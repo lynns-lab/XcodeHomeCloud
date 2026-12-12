@@ -43,11 +43,14 @@ final class PublicRunnerControls {
             switch change.operation {
             case .checkNativeRunners(let ids):
                 let installation = installation
-                remaining = try await installation.withStorageLock {
-                    guard let native = try Self.nativeRepositoryIDs(in: installation) else {
-                        throw HostSettingsError("The public VM service cannot verify native runner removal.")
+                // A native installer can hold the lock across network requests. Keep reporting VM status.
+                remaining = try await HostLink.within(PairedMacs.settingsInterval) {
+                    try await installation.withStorageLock {
+                        guard let native = try Self.nativeRepositoryIDs(in: installation) else {
+                            throw HostSettingsError("The public VM service cannot verify native runner removal.")
+                        }
+                        return native.intersection(ids)
                     }
-                    return native.intersection(ids)
                 }
             case .setPaused(let paused):
                 try installation.savePaused(paused)
