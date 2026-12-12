@@ -36,10 +36,19 @@ final class PublicRunnerControls {
         isPaused = installation.isPaused()
     }
 
-    func apply(_ change: PublicRunnerChange) {
+    func apply(_ change: PublicRunnerChange) async {
         guard receipt?.id != change.id else { return }
         do {
+            var remaining: Set<Int>?
             switch change.operation {
+            case .checkNativeRunners(let ids):
+                let installation = installation
+                remaining = try await installation.withStorageLock {
+                    guard let native = try Self.nativeRepositoryIDs(in: installation) else {
+                        throw HostSettingsError("The public VM service cannot verify native runner removal.")
+                    }
+                    return native.intersection(ids)
+                }
             case .setPaused(let paused):
                 try installation.savePaused(paused)
                 isPaused = paused
@@ -50,7 +59,7 @@ final class PublicRunnerControls {
                 guard let storage else { throw HostSettingsError("VM storage is unavailable.") }
                 try storage.request(path)
             }
-            receipt = .init(id: change.id, error: nil)
+            receipt = .init(id: change.id, error: nil, nativeRepositoryIDs: remaining)
         } catch {
             receipt = .init(id: change.id, error: error.localizedDescription)
         }
@@ -58,7 +67,7 @@ final class PublicRunnerControls {
 
     // The service holds the native host lock. Only the paired manager needs these IDs.
     // A legacy registration without an ID or an unreadable folder cannot prove absence.
-    @concurrent static func nativeRepositoryIDs(in installation: HostInstallation) async throws -> Set<Int>? {
+    private nonisolated static func nativeRepositoryIDs(in installation: HostInstallation) throws -> Set<Int>? {
         try installation.storage()?.requireAvailableParent()
         let scan = try installation.runnerDirectories()
         guard scan.unreadable.isEmpty else { return nil }
@@ -279,11 +288,8 @@ extension VMImage {
             }
         }
         var volumeSample: (folder: URL, volumes: [RunnerVolume]?, free: Int64?)?
-        var nativeRepositoryIDs: Set<Int>?
         let disks = Task {
             while !Task.isCancelled {
-                // A standalone installer can still change the native inventory between samples.
-                nativeRepositoryIDs = try? await PublicRunnerControls.nativeRepositoryIDs(in: installation)
                 let folder = storage.directory
                 let volumes = await RunnerVolume.mountedExternalVolumes(storageDirectory: folder)
                 let free = await VMStorage.availableBytes(in: folder)
@@ -307,7 +313,7 @@ extension VMImage {
                     cpuCount: image.cpuCount, memoryBytes: image.memoryBytes, volumeFreeBytes: usage?.free,
                     guest: reports.compactMap(\.guest).first, hostSample: sample,
                     isPaused: controls.isPaused, receipt: controls.receipt, storage: storage.status(volumes: usage?.volumes),
-                    vmCount: controls.vmCount, slots: reports, repositories: repositories, nativeRepositoryIDs: nativeRepositoryIDs
+                    vmCount: controls.vmCount, slots: reports, repositories: repositories, supportsNativeCheck: true
                 )
                 let reported = controls.reportedState(current)
                 do {
@@ -318,12 +324,12 @@ extension VMImage {
                         controls.updateRepositories(selected)
                         delivered = sample.clock
                         if let change {
-                            controls.apply(change)
+                            await controls.apply(change)
                             continue
                         }
                     }
                     if case .publicRunnerChange(let change) = reply {
-                        controls.apply(change)
+                        await controls.apply(change)
                         delivered = sample.clock
                         continue
                     }

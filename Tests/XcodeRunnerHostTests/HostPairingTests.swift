@@ -1257,25 +1257,25 @@ struct HostPairingTests {
         #expect(first.suffix.isEmpty && second.suffix != first.suffix)
         #expect(PublicVMSlot.directoryName(1) != PublicVMSlot.directoryName(2))
         #expect(second.report == nil)
-        controls.apply(.init(id: UUID(), operation: .setVMCount(2)))
+        await controls.apply(.init(id: UUID(), operation: .setVMCount(2)))
         #expect(try VMStorage(initial: root, record: file).vmCount == 2)
         try controls.checkAdmission(slot: 1)
         try controls.checkAdmission(slot: 2)
         first.state = .running
         second.state = .startingJob
-        controls.apply(.init(id: UUID(), operation: .setVMCount(1)))
+        await controls.apply(.init(id: UUID(), operation: .setVMCount(1)))
         #expect(first.report?.state == .running)
         #expect(second.report?.state == .finishing)
         #expect(throws: PublicRunnerControls.Paused.self) { try controls.checkAdmission(slot: 2) }
         try controls.checkAdmission(slot: 1)
         second.state = .preparingVM
         #expect(second.report == nil)
-        controls.apply(.init(id: UUID(), operation: .setVMCount(3)))
+        await controls.apply(.init(id: UUID(), operation: .setVMCount(3)))
         #expect(controls.receipt?.error != nil && controls.vmCount == 1)
-        controls.apply(.init(id: UUID(), operation: .setVMCount(2)))
-        controls.apply(.init(id: UUID(), operation: .setPaused(true)))
+        await controls.apply(.init(id: UUID(), operation: .setVMCount(2)))
+        await controls.apply(.init(id: UUID(), operation: .setPaused(true)))
         #expect(first.report?.state == .finishing && second.report?.state == .paused)
-        controls.apply(.init(id: UUID(), operation: .setPaused(false)))
+        await controls.apply(.init(id: UUID(), operation: .setPaused(false)))
         #expect(!first.draining && !second.draining)
         try settings.request(root.deletingLastPathComponent().appending(path: UUID().uuidString).path)
         #expect(first.draining && second.draining)
@@ -1431,27 +1431,14 @@ struct HostPairingTests {
             cpuCount: 6, memoryBytes: 12 * 1024 * 1024 * 1024, volumeFreeBytes: 50_000_000_000,
             guest: .init(macOS: "27.2.1", xcode: "27.3", preflight: usage), hostSample: latest, isPaused: false
         )
-        let paired = try #require(host.managedMacs.settings(of: mac.id))
-        #expect(!paired.hasNoNativeRunner(for: repository.id))
-        let folder = RunnerDirectory(url: try runner.installation.runnersRoot().appending(path: "Previous"))
-        try FileManager.default.createDirectory(at: folder.url, withIntermediateDirectories: true)
-        try Data().write(to: folder.registrationFile)
-        #expect(try await PublicRunnerControls.nativeRepositoryIDs(in: runner.installation) == nil)
-        try folder.configureJobRunner(repositoryID: 42, labels: [], workloadLabel: nil)
-        try folder.markUnregistering(from: 43)
-        var poolDetails = details
-        poolDetails.nativeRepositoryIDs = try await PublicRunnerControls.nativeRepositoryIDs(in: runner.installation)
-        let poolReport = HostLinkRequest.publicRunnerReport(repositoryID: nil, state: .waitingForJob, details: poolDetails, activity: [first, latest])
+        details.supportsNativeCheck = true
+        let poolReport = HostLinkRequest.publicRunnerReport(repositoryID: nil, state: .waitingForJob, details: details, activity: [first, latest])
         let plan = try await HostLink.send(poolReport, to: endpoint, key: mac.pairing.symmetricKey, identity: mac.id.uuidString)
         guard case .publicRunnerPlan(let repositories, change: nil) = plan else {
             Issue.record("The manager did not answer the public pool.")
             return
         }
         #expect(repositories.isEmpty)
-        #expect(paired.publicVM?.details == details)
-        #expect(paired.hasNoNativeRunner(for: repository.id))
-        #expect(!paired.hasNoNativeRunner(for: 42))
-        #expect(!paired.hasNoNativeRunner(for: 43))
         let storage = try VMStorage(initial: runner.installation.hostRoot, record: root.appending(path: "vm.json"))
         details.storage = storage.status(volumes: [])
         details.vmCount = 1
@@ -1464,7 +1451,6 @@ struct HostPairingTests {
         }
         await dashboard.checkStatus(of: shown.id, at: hostEndpoint)
         #expect(pane.publicVM?.details == details)
-        #expect(!paired.hasNoNativeRunner(for: repository.id))
         #expect(pane.resourceHistory.samples == [latest])
         #expect(try await managed.readActivity(of: mac.id, after: first.clock) == [latest])
         let activity = Task { await pane.watchActivity() }
@@ -1475,6 +1461,32 @@ struct HostPairingTests {
         // The service polls its manager as it would during a real job. Only an acknowledged change updates the toggle.
         let controls = PublicRunnerControls(installation: runner.installation, storage: storage)
         let target = try #require(pane.publicVM?.target)
+        let paired = try #require(host.managedMacs.settings(of: mac.id))
+        let folder = RunnerDirectory(url: try runner.installation.runnersRoot().appending(path: "Previous"))
+        try FileManager.default.createDirectory(at: folder.url, withIntermediateDirectories: true)
+        try Data().write(to: folder.registrationFile)
+        for known in [false, true] {
+            let check = Task { try await paired.requestPublicChange(.checkNativeRunners([repository.id, 42, 43]), target: target) }
+            defer { check.cancel() }
+            try await waitUntil { paired.awaitingPublicChange }
+            guard case .publicRunnerChange(let change) = try await HostLink.send(
+                update, to: endpoint, key: mac.pairing.symmetricKey, identity: mac.id.uuidString
+            ) else {
+                Issue.record("The manager did not request the native registration check.")
+                return
+            }
+            if known {
+                try folder.configureJobRunner(repositoryID: 42, labels: [], workloadLabel: nil)
+                try folder.markUnregistering(from: 43)
+            }
+            await controls.apply(change)
+            details.receipt = controls.receipt
+            let result = HostLinkRequest.publicRunnerReport(repositoryID: repository.id, state: .running, details: details, activity: [])
+            _ = try await HostLink.send(result, to: endpoint, key: mac.pairing.symmetricKey, identity: mac.id.uuidString)
+            if known { #expect(try await check.value.nativeRepositoryIDs == [42, 43]) }
+            else { await #expect(throws: HostSettingsError.self) { try await check.value } }
+            #expect(paired.publicVM?.details?.receipt?.nativeRepositoryIDs == nil)
+        }
         let stale = PublicRunnerChange.Target(session: UUID(), repository: target.repository)
         await managed.setPublicPaused(true, target: stale, of: mac.id)
         #expect(pane.pauseError != nil)
@@ -1490,7 +1502,7 @@ struct HostPairingTests {
                 return
             }
             #expect(pane.isChangingPause)
-            controls.apply(change)
+            await controls.apply(change)
             #expect(PublicRunnerControls(installation: runner.installation).isPaused == paused)
             #expect(controls.reportedState(.waitingForJob) == (paused ? .paused : .waitingForJob))
             #expect(controls.reportedState(.startingJob) == (paused ? .finishing : .startingJob))
@@ -1516,7 +1528,7 @@ struct HostPairingTests {
             Issue.record("Missing VM count request.")
             return
         }
-        controls.apply(countChange)
+        await controls.apply(countChange)
         details.vmCount = controls.vmCount
         details.receipt = controls.receipt
         details.slots = [
@@ -1546,7 +1558,7 @@ struct HostPairingTests {
             Issue.record("Missing VM storage request.")
             return
         }
-        controls.apply(edit)
+        await controls.apply(edit)
         #expect(throws: PublicRunnerControls.Paused.self) { try controls.checkAdmission() }
         #expect(controls.reportedState(.running) == .finishing)
         details.receipt = controls.receipt

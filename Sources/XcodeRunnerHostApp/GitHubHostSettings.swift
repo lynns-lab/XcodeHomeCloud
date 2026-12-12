@@ -589,8 +589,16 @@ final class GitHubHostSettings {
     ) async throws -> [RepositoryRunnerStatus] {
         if let settings = pairedMacs.settings(of: mac.id), settings.publicVM != nil {
             // A selected repository can still have a native registration from before it became public.
-            let pending = unlinked.filter { !settings.hasNoNativeRunner(for: $0.id) }
-            return Self.unreconciled([], unlinked: pending, problem: .failed("The public VM service cannot verify native runner removal."))
+            guard !unlinked.isEmpty else { return [] }
+            do {
+                guard let target = settings.publicVM?.target else { throw HostSettingsError("Update the public runner to check native registrations.") }
+                let receipt = try await settings.requestPublicChange(.checkNativeRunners(Set(unlinked.map(\.id))), target: target)
+                guard let ids = receipt.nativeRepositoryIDs else { throw HostSettingsError("Could not verify native runner removal.") }
+                return Self.unreconciled([], unlinked: unlinked.filter { ids.contains($0.id) },
+                                         problem: .failed("Remove the remaining native registration on this Mac."))
+            } catch {
+                return Self.unreconciled([], unlinked: unlinked, problem: .failed(error.localizedDescription))
+            }
         }
         // A Mac that does not answer keeps its runners until both sides are read again at the next synchronization.
         let report: HostSettingsReport
