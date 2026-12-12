@@ -282,9 +282,8 @@ extension VMImage {
         var nativeRepositoryIDs: Set<Int>?
         let disks = Task {
             while !Task.isCancelled {
-                if nativeRepositoryIDs == nil {
-                    nativeRepositoryIDs = try? await PublicRunnerControls.nativeRepositoryIDs(in: installation)
-                }
+                // A standalone installer can still change the native inventory between samples.
+                nativeRepositoryIDs = try? await PublicRunnerControls.nativeRepositoryIDs(in: installation)
                 let folder = storage.directory
                 let volumes = await RunnerVolume.mountedExternalVolumes(storageDirectory: folder)
                 let free = await VMStorage.availableBytes(in: folder)
@@ -308,13 +307,12 @@ extension VMImage {
                     cpuCount: image.cpuCount, memoryBytes: image.memoryBytes, volumeFreeBytes: usage?.free,
                     guest: reports.compactMap(\.guest).first, hostSample: sample,
                     isPaused: controls.isPaused, receipt: controls.receipt, storage: storage.status(volumes: usage?.volumes),
-                    vmCount: controls.vmCount, slots: reports, repositories: repositories
+                    vmCount: controls.vmCount, slots: reports, repositories: repositories, nativeRepositoryIDs: nativeRepositoryIDs
                 )
                 let reported = controls.reportedState(current)
                 do {
                     let reply = try await manager.sendToManager(.publicRunnerReport(
-                        repositoryID: repositoryID, state: reported, details: details, activity: history.samples(after: delivered),
-                        nativeRepositoryIDs: nativeRepositoryIDs
+                        repositoryID: repositoryID, state: reported, details: details, activity: history.samples(after: delivered)
                     ))
                     if case .publicRunnerPlan(let selected, let change) = reply {
                         controls.updateRepositories(selected)

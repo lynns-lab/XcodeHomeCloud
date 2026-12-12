@@ -588,10 +588,10 @@ final class PairedMacs: MacList {
         guard let owner = managingHost, owner.management.manager == nil, mac(pairing.id)?.pairing == pairing else {
             return try await reply(.refused("This Mac is no longer managed by this host."))
         }
-        func recordVM(
-            _ id: Int?, _ state: RunnerServiceState, details: PublicRunnerStatus.Details? = nil,
-            activity: [RunnerMetricSample] = [], nativeRepositoryIDs: Set<Int>? = nil
-        ) {
+        func recordVM(_ id: Int?, _ state: RunnerServiceState, details: PublicRunnerStatus.Details? = nil, activity: [RunnerMetricSample] = []) {
+            var details = details
+            let nativeRepositoryIDs = details?.nativeRepositoryIDs
+            details?.nativeRepositoryIDs = nil
             let title = id.map { id in owner.github.selectableRepositories.first { $0.id == id }?.fullName }
                 ?? PublicRunnerStatus.poolTitle(details?.repositories ?? [])
             settings[pairing.id]?.show(
@@ -610,8 +610,8 @@ final class PairedMacs: MacList {
         case .publicRunner(let id, let state):
             recordVM(id, state)
             return try await reply(.completed)
-        case .publicRunnerReport(let id, let state, let details, let activity, let nativeRepositoryIDs):
-            recordVM(id, state, details: details, activity: activity, nativeRepositoryIDs: nativeRepositoryIDs)
+        case .publicRunnerReport(let id, let state, let details, let activity):
+            recordVM(id, state, details: details, activity: activity)
             let response = settings[pairing.id]?.publicRunnerReply() ?? .completed
             if id == nil {
                 let change: PublicRunnerChange?

@@ -1439,16 +1439,16 @@ struct HostPairingTests {
         #expect(try await PublicRunnerControls.nativeRepositoryIDs(in: runner.installation) == nil)
         try folder.configureJobRunner(repositoryID: 42, labels: [], workloadLabel: nil)
         try folder.markUnregistering(from: 43)
-        let inventory = try await PublicRunnerControls.nativeRepositoryIDs(in: runner.installation)
-        let poolReport = HostLinkRequest.publicRunnerReport(
-            repositoryID: nil, state: .waitingForJob, details: details, activity: [first, latest], nativeRepositoryIDs: inventory
-        )
+        var poolDetails = details
+        poolDetails.nativeRepositoryIDs = try await PublicRunnerControls.nativeRepositoryIDs(in: runner.installation)
+        let poolReport = HostLinkRequest.publicRunnerReport(repositoryID: nil, state: .waitingForJob, details: poolDetails, activity: [first, latest])
         let plan = try await HostLink.send(poolReport, to: endpoint, key: mac.pairing.symmetricKey, identity: mac.id.uuidString)
         guard case .publicRunnerPlan(let repositories, change: nil) = plan else {
             Issue.record("The manager did not answer the public pool.")
             return
         }
         #expect(repositories.isEmpty)
+        #expect(paired.publicVM?.details == details)
         #expect(paired.hasNoNativeRunner(for: repository.id))
         #expect(!paired.hasNoNativeRunner(for: 42))
         #expect(!paired.hasNoNativeRunner(for: 43))
@@ -1464,6 +1464,7 @@ struct HostPairingTests {
         }
         await dashboard.checkStatus(of: shown.id, at: hostEndpoint)
         #expect(pane.publicVM?.details == details)
+        #expect(!paired.hasNoNativeRunner(for: repository.id))
         #expect(pane.resourceHistory.samples == [latest])
         #expect(try await managed.readActivity(of: mac.id, after: first.clock) == [latest])
         let activity = Task { await pane.watchActivity() }

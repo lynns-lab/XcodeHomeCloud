@@ -178,6 +178,8 @@ struct PublicRunnerStatus: Codable, Equatable, Sendable {
         var vmCount: Int?
         var slots: [Slot]?
         var repositories: [Repository]?
+        /// Only for the manager to reconcile native registrations. Omitted from the relayed dashboard report.
+        var nativeRepositoryIDs: Set<Int>?
     }
 
     struct Repository: Codable, Equatable, Sendable, Identifiable {
