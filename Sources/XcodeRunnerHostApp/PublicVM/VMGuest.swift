@@ -42,10 +42,18 @@ enum VMGuest {
         guard getuid() == 0, isGuest else { throw HostSettingsError("Expected the guest launch daemon.") }
         let handle = try await openPort(VMWire.clock)
         defer { try? handle.close() }
-        let seconds = try await VMWire(handle.fileDescriptor).receive(Int.self, timeout: .seconds(10))
-        var time = timeval(tv_sec: seconds, tv_usec: 0)
-        guard settimeofday(&time, nil) == 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
+        let wire = try VMWire(handle.fileDescriptor)
+        func setClock(_ seconds: Int) throws {
+            var time = timeval(tv_sec: seconds, tv_usec: 0)
+            guard settimeofday(&time, nil) == 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
+        }
+        try setClock(await wire.receive(Int.self, timeout: .seconds(10)))
         try Data().write(to: URL(filePath: "/var/run/xhr-clock-ready"), options: .atomic)
+
+        // A paused guest has no network time source. Only the host can send on this socket.
+        let resumed = try await wire.receive(Int.self, timeout: nil)
+        try setClock(resumed)
+        try await wire.send(resumed)
     }
     static var isGuest: Bool {
         var value: Int32 = 0
@@ -87,7 +95,7 @@ enum VMGuest {
             let warm = try build(changed: false)
             let version = ProcessInfo.processInfo.operatingSystemVersion
             let xcode = Bundle(url: URL(filePath: "/Applications/Xcode.app"))?.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
-            try await wire.send(VMReport(usage: warm, macOS: "\(version.majorVersion).\(version.minorVersion).\(version.patchVersion)", xcode: xcode))
+            try await wire.send(VMReport(usage: warm, macOS: "\(version.majorVersion).\(version.minorVersion).\(version.patchVersion)", xcode: xcode, supportsClockResync: true))
             let job = try await wire.receive(VMTask.self, timeout: nil)
             switch job {
             case .sealCache:

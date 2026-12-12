@@ -401,6 +401,7 @@ extension VMImage {
                             run: { _, registered, launched in
                                 try slot.consume(id)
                                 handedOff = true
+                                try await listener.resumeForJob()
                                 try await Self.dispatchJob(on: wire, set: set, name: name, registered: registered, launched: launched,
                                                            retire: { try await listener.retire() }) {
                                     try await check(.acceptPublicVMJob)
@@ -466,6 +467,7 @@ extension VMImage {
                             slot.state = .preparingVM
                             slot.worker = nil
                         }
+                        try await listener.pauseWhileWaiting()
                         // One slot, one admission pool and one disposable guest, regardless of repository count.
                         let selection = controls.repositoryIDs
                         await withTaskGroup(of: Void.self) { group in
