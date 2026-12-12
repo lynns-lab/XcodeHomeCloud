@@ -339,6 +339,12 @@ final class GitHubHostSettings {
 
     var savedRepositoryIDs: Set<Int> { Set(configuration.repositories.map(\.id)) }
 
+    var selectedPublicRepositories: [GitHubRepository] {
+        guard account != nil else { return [] }
+        let selected = savedRepositoryIDs
+        return repositories.filter { selected.contains($0.id) && RepositoryScope($0) == .publicRunners }
+    }
+
     var repositorySettings: HostGitHubRepositorySettings {
         HostGitHubRepositorySettings(
             selectedRepositoryIDs: savedRepositoryIDs.sorted(),
@@ -753,6 +759,18 @@ extension GitHubHostSettings {
             throw GitHubError.queueReadPaused(until: Date().addingTimeInterval(retryAfter))
         }
         return reply
+    }
+
+    /// A deselected repository cannot grant a new listener. The manager can still remove this pairing's set.
+    func retirePublicRunner(repositoryID: Int, pairing: UUID, slot: Int) async throws {
+        guard PublicRunnerStatus.supportedVMCounts.contains(slot), management?.manager == nil,
+              let repository = repositories.first(where: { $0.id == repositoryID }) else {
+            throw HostSettingsError("The public repository is no longer available for runner cleanup.")
+        }
+        let name = PublicRunnerStatus.listenerName(pairing: pairing, slot: slot)
+        try await authenticated { token in
+            try await client.removeJobScaleSet(name, in: repository, accessToken: token)
+        }
     }
 
     func authorizeRunner(repositoryID: Int, access: GitHubRunnerAccess) async throws -> HostLinkReply {

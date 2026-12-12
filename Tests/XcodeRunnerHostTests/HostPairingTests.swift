@@ -1147,6 +1147,7 @@ struct HostPairingTests {
         native.save()
         try await waitUntil { !native.isSaving && !host.github.isSavingSelection }
         #expect(host.github.savedRepositoryIDs == [repository.id, privateRepo.id, publicRepo.id])
+        #expect(host.github.selectedPublicRepositories == [publicRepo])
 
         await dashboard.signOut(of: shown.id, confirmedLogin: "previous-account")
         #expect(settings.github?.accountLogin == "owner")
@@ -1180,6 +1181,68 @@ struct HostPairingTests {
     }
 
     #if arch(arm64)
+    @Test func publicRepositoriesCompeteForOneGuestAndKeepSeparateSessions() async throws {
+        let installation = HostInstallation(homeDirectory: .temporaryDirectory.appending(path: UUID().uuidString))
+        let controls = PublicRunnerControls(installation: installation)
+        let first = GitHubRepository(id: 1, fullName: "owner/A", isPrivate: false, visibility: "public")
+        let second = GitHubRepository(id: 2, fullName: "owner/B", isPrivate: false, visibility: "public")
+        let slot = PublicVMSlot(1, controls: controls)
+        controls.updateRepositories([first, second, .init(id: 3, fullName: "o/Unknown"),
+                                     .init(id: 4, fullName: "o/Private", isPrivate: true, visibility: "private")])
+        #expect(controls.repositoryIDs == [1, 2])
+        try slot.claim(first.id, name: first.fullName)
+        #expect(throws: PublicRunnerControls.Paused.self) { try slot.claim(second.id, name: second.fullName) }
+        slot.release() // GitHub withdrew the first offer before dispatch.
+        try slot.claim(second.id, name: second.fullName)
+        try slot.consume(second.id)
+        controls.updateRepositories([first])
+        #expect(slot.report?.repository == second.fullName)
+        slot.release()
+        #expect(throws: PublicRunnerControls.Paused.self) { try slot.claim(first.id, name: first.fullName) }
+        slot.freshGuest()
+        #expect(throws: PublicRunnerControls.Paused.self) { try slot.claim(second.id, name: second.fullName) }
+        try slot.claim(first.id, name: first.fullName)
+        try slot.consume(first.id)
+        #expect(slot.report?.repository == first.fullName)
+        let root = installation.homeDirectory
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let pairing = UUID()
+        let prefix = PublicRunnerStatus.listenerName(pairing: pairing, slot: 1)
+        let session = root.appending(path: "\(prefix)-1.json")
+        let legacy = root.appending(path: "Session-1.json")
+        try Data("legacy session".utf8).write(to: legacy)
+        try slot.markRegistration(2, at: root.appending(path: "\(prefix)-2.json"))
+        let otherSlot = PublicVMSlot(2, controls: controls)
+        try otherSlot.markRegistration(2, at: root.appending(path: "\(prefix)-2-2.json"))
+        let restored = PublicVMSlot(1, controls: controls)
+        try restored.restoreRegistrations(in: root, pairing: pairing, image: root)
+        #expect(restored.registered == [1, 2])
+        #expect(try Data(contentsOf: session) == Data("legacy session".utf8))
+        controls.updateRepositories([])
+        restored.problems[3] = "Approval missing"
+        #expect(restored.report == nil)
+        restored.listening.insert(2)
+        restored.reconcile { id in
+            try await restored.retire(repositoryID: id, file: session) {}
+        }
+        await restored.finishRetirements()
+        #expect(restored.registered == [2])
+        restored.listening.remove(2)
+        restored.reconcile { _ in throw HostSettingsError("Permission denied") }
+        await restored.finishRetirements()
+        #expect(restored.problems[3] == nil && restored.registered == [2])
+        #expect(restored.report?.error?.contains("Permission denied") == true)
+        controls.updateRepositories([first])
+        restored.listenerEnded = true
+        #expect(throws: PublicRunnerControls.Paused.self) { try restored.claim(1, name: first.fullName) }
+        restored.freshGuest()
+        try restored.claim(1, name: first.fullName)
+        let fixed = PublicRunnerControls(installation: installation, pinnedRepositoryID: second.id)
+        fixed.updateRepositories([first])
+        #expect(fixed.repositoryIDs == [second.id])
+    }
+
     @Test func concurrentPublicVMsDrainOnlyTheRetiringSlot() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -1187,7 +1250,7 @@ struct HostPairingTests {
         try FileManager.default.createDirectory(at: installation.hostRoot, withIntermediateDirectories: true)
         let file = installation.hostRoot.appending(path: "settings.json")
         let settings = try VMStorage(initial: root, record: file)
-        let controls = PublicRunnerControls(installation: installation, storage: settings)
+        let controls = PublicRunnerControls(installation: installation, storage: settings, pinnedRepositoryID: 7)
         let first = PublicVMSlot(1, controls: controls)
         let second = PublicVMSlot(2, controls: controls)
         #expect(controls.vmCount == 1)
@@ -1221,13 +1284,15 @@ struct HostPairingTests {
         }
         #expect(settings.status(volumes: nil).error?.contains("Guest cleanup failed.") == true)
         #expect(!first.draining && !second.draining)
-        let session = root.appending(path: "second.json")
-        try await second.retire(file: session) { Issue.record("An unused slot has no registration.") }
-        try second.markRegistration(at: session)
+        let pairing = UUID()
+        let session = root.appending(path: "\(PublicRunnerStatus.listenerName(pairing: pairing, slot: 2))-7.json")
+        try await second.retire(repositoryID: 7, file: session) { Issue.record("An unused slot has no registration.") }
+        try second.markRegistration(7, at: session)
         let restored = PublicVMSlot(2, controls: controls)
+        try restored.restoreRegistrations(in: root, pairing: pairing, image: root)
         var removals = 0
-        try await restored.retire(file: session) { removals += 1 }
-        try await restored.retire(file: session) { removals += 1 }
+        try await restored.retire(repositoryID: 7, file: session) { removals += 1 }
+        try await restored.retire(repositoryID: 7, file: session) { removals += 1 }
         #expect(removals == 1)
     }
     #endif
@@ -1366,6 +1431,13 @@ struct HostPairingTests {
             cpuCount: 6, memoryBytes: 12 * 1024 * 1024 * 1024, volumeFreeBytes: 50_000_000_000,
             guest: .init(macOS: "27.2.1", xcode: "27.3", preflight: usage), hostSample: latest, isPaused: false
         )
+        let poolReport = HostLinkRequest.publicRunnerReport(repositoryID: nil, state: .waitingForJob, details: details, activity: [first, latest])
+        let plan = try await HostLink.send(poolReport, to: endpoint, key: mac.pairing.symmetricKey, identity: mac.id.uuidString)
+        guard case .publicRunnerPlan(let repositories, change: nil) = plan else {
+            Issue.record("The manager did not answer the public pool.")
+            return
+        }
+        #expect(repositories.isEmpty)
         let storage = try VMStorage(initial: runner.installation.hostRoot, record: root.appending(path: "vm.json"))
         details.storage = storage.status(volumes: [])
         details.vmCount = 1

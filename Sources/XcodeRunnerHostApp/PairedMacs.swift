@@ -577,20 +577,34 @@ final class PairedMacs: MacList {
         guard let owner = managingHost, owner.management.manager == nil, mac(pairing.id)?.pairing == pairing else {
             return try await reply(.refused("This Mac is no longer managed by this host."))
         }
-        func recordVM(_ id: Int, _ state: RunnerServiceState, details: PublicRunnerStatus.Details? = nil, activity: [RunnerMetricSample] = []) {
-            let repository = owner.github.selectableRepositories.first { $0.id == id }
+        func recordVM(_ id: Int?, _ state: RunnerServiceState, details: PublicRunnerStatus.Details? = nil, activity: [RunnerMetricSample] = []) {
+            let title = id.map { id in owner.github.selectableRepositories.first { $0.id == id }?.fullName }
+                ?? PublicRunnerStatus.poolTitle(details?.repositories ?? [])
             settings[pairing.id]?.show(
-                publicVM: PublicRunnerStatus(repositoryID: id, repository: repository?.fullName, state: state, details: details),
+                publicVM: PublicRunnerStatus(repositoryID: id ?? PublicRunnerStatus.poolTarget, repository: title, state: state, details: details),
                 activity: activity, expiresAfter: Self.settingsInterval * 6
             )
         }
         switch request {
+        case .retirePublicRunner(let id, let slot):
+            do {
+                try await owner.github.retirePublicRunner(repositoryID: id, pairing: pairing.id, slot: slot)
+            } catch {
+                return try await reply(.refused(error.localizedDescription))
+            }
+            return try await reply(.completed)
         case .publicRunner(let id, let state):
             recordVM(id, state)
             return try await reply(.completed)
         case .publicRunnerReport(let id, let state, let details, let activity):
             recordVM(id, state, details: details, activity: activity)
-            return try await reply(settings[pairing.id]?.publicRunnerReply() ?? .completed)
+            let response = settings[pairing.id]?.publicRunnerReply() ?? .completed
+            if id == nil {
+                let change: PublicRunnerChange?
+                if case .publicRunnerChange(let pending) = response { change = pending } else { change = nil }
+                return try await reply(.publicRunnerPlan(owner.github.selectedPublicRepositories, change: change))
+            }
+            return try await reply(response)
         default: break
         }
         if case let .runnerAdmission(repositoryID, access) = request {
@@ -1409,7 +1423,7 @@ extension HostLinkRequest {
         switch self {
         case .runs, .settings(.read), .github(.read):
             HostLink.requestTimeout
-        case .actions, .settings, .syncJobOptions, .github, .runnerAdmission, .publicRunner, .publicRunnerReport, .fetchPackage, .packageData, .packageEnd:
+        case .actions, .settings, .syncJobOptions, .github, .runnerAdmission, .retirePublicRunner, .publicRunner, .publicRunnerReport, .fetchPackage, .packageData, .packageEnd:
             PairedMacs.changeTimeout
         case .macs(let request):
             // The host reads or changes one of its Macs before it answers, within its own time limits.

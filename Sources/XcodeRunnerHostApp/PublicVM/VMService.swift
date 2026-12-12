@@ -12,11 +12,25 @@ final class PublicRunnerControls {
     private(set) var isPaused: Bool
     private(set) var receipt: PublicRunnerChange.Receipt?
 
+    let pinnedRepositoryID: Int?
+    private(set) var repositories: [GitHubRepository] = []
+    private(set) var receivedPlan = false
+    var incompatibleManager = false
+    var repositoryIDs: Set<Int> { pinnedRepositoryID.map { [$0] } ?? Set(repositories.map(\.id)) }
+
+    func updateRepositories(_ selected: [GitHubRepository]) {
+        guard pinnedRepositoryID == nil else { return }
+        let eligible = selected.filter { RepositoryScope($0) == .publicRunners }
+        if repositories != eligible { repositories = eligible }
+        receivedPlan = true
+    }
+
     let storage: VMStorage?
     var vmCount: Int { storage?.vmCount ?? 1 }
-    var shouldDrain: Bool { isPaused || storage?.pending != nil }
+    var shouldDrain: Bool { isPaused || storage?.pending != nil || incompatibleManager }
 
-    init(installation: HostInstallation, storage: VMStorage? = nil) {
+    init(installation: HostInstallation, storage: VMStorage? = nil, pinnedRepositoryID: Int? = nil) {
+        self.pinnedRepositoryID = pinnedRepositoryID
         self.storage = storage
         self.installation = installation
         isPaused = installation.isPaused()
@@ -55,13 +69,77 @@ final class PublicRunnerControls {
 }
 
 #if arch(arm64)
-@MainActor final class PublicVMSlot {
+@MainActor @Observable final class PublicVMSlot {
     let number: Int
     let controls: PublicRunnerControls
     var state: RunnerServiceState = .preparingVM
     weak var worker: VMListener?
     var failure: String?
-    var activeSet: GitHubRunnerScaleSet?
+    var activeSets: [Int: GitHubRunnerScaleSet] = [:]
+    private(set) var registered: Set<Int> = []
+    var dispatchFailure: (any Error)?
+    var retryCleanupAfter: [Int: ContinuousClock.Instant] = [:]
+    var problems: [Int: String] = [:]
+    private(set) var serving: String?
+    private(set) var claimed: Int?
+    private(set) var consumed = false
+    var listening: Set<Int> = []
+    var listenerEnded = false
+    var desired: Set<Int> { number > controls.vmCount ? [] : controls.repositoryIDs }
+
+    // Cleanup touches only the manager and session records. Only a listener reopening the
+    // same registration needs to wait for it. Shutdown joins every outstanding deletion.
+    private(set) var retirements: [Int: Task<Void, Never>] = [:]
+
+    func reconcile(retire: @escaping @MainActor (Int) async throws -> Void) {
+        let selected = desired
+        let obsolete = registered.subtracting(selected)
+        problems = problems.filter { selected.contains($0.key) || obsolete.contains($0.key) }
+        for id in obsolete where !listening.contains(id) && retirements[id] == nil {
+            if let retry = retryCleanupAfter[id], retry > .now { continue }
+            retirements[id] = Task {
+                defer { retirements[id] = nil }
+                guard !desired.contains(id) else { return }
+                do { try await retire(id) }
+                catch {
+                    retryCleanupAfter[id] = .now.advanced(by: .seconds(60))
+                    problems[id] = error.localizedDescription
+                }
+            }
+        }
+    }
+
+    func finishRetirements() async {
+        for task in retirements.values { await task.value }
+    }
+
+    /// All listeners for this slot compete for one preflighted guest. A withdrawn offer leaves it reusable.
+    func claim(_ id: Int, name: String) throws {
+        try controls.checkAdmission(slot: number)
+        guard !listenerEnded, !consumed, claimed == nil, controls.repositoryIDs.contains(id) else { throw PublicRunnerControls.Paused() }
+        claimed = id
+        serving = name
+        state = .startingJob
+    }
+
+    func consume(_ id: Int) throws {
+        guard claimed == id, !consumed else { throw PublicRunnerControls.Paused() }
+        consumed = true
+    }
+
+    func release() {
+        claimed = nil
+        serving = nil
+        state = consumed ? .preparingVM : .waitingForJob
+    }
+
+    func freshGuest() {
+        listenerEnded = false
+        consumed = false
+        dispatchFailure = nil
+        release()
+        state = .preparingVM
+    }
 
     init(_ number: Int, controls: PublicRunnerControls) {
         self.number = number
@@ -75,16 +153,41 @@ final class PublicRunnerControls {
     // A GitHub session is short-lived. The scale set survives between sessions and across crashes.
     func registration(at file: URL) -> URL { file.appendingPathExtension("registered") }
 
-    func markRegistration(at file: URL) throws {
-        guard number > 1 else { return }
-        try Data().write(to: registration(at: file), options: .atomic)
+    func restoreRegistrations(in root: URL, pairing: UUID, image: URL) throws {
+        let prefix = PublicRunnerStatus.listenerName(pairing: pairing, slot: number) + "-"
+        if number == 1 {
+            // Before movable storage the pinned listener kept its session beside the image.
+            for file in try FileManager.default.contentsOfDirectory(atPath: image.path) where file.hasPrefix("Session-") {
+                guard let id = Int(file.dropFirst("Session-".count).dropLast(".json".count)), id > 0,
+                      file == "Session-\(id).json" else { continue }
+                if let pinned = controls.pinnedRepositoryID, id != pinned { continue }
+                let session = root.appending(path: "\(prefix)\(id).json")
+                if !FileManager.default.fileExists(atPath: session.path) {
+                    try FileManager.default.moveItem(at: image.appending(path: file), to: session)
+                }
+            }
+        }
+        for file in try FileManager.default.contentsOfDirectory(atPath: root.path) where file.hasPrefix(prefix) {
+            // The first slot on an older pinned runner persisted only the session file.
+            let suffix = file.hasSuffix(".json.registered") ? ".json.registered" : ".json"
+            guard let id = Int(file.dropFirst(prefix.count).dropLast(suffix.count)), id > 0,
+                  file == "\(prefix)\(id)\(suffix)" else { continue }
+            if let pinned = controls.pinnedRepositoryID, id != pinned { continue }
+            try markRegistration(id, at: root.appending(path: "\(prefix)\(id).json"))
+        }
     }
 
-    func retire(file: URL, removeByName: () async throws -> Void) async throws {
-        if let activeSet {
-            try await activeSet.removeScaleSet()
-            self.activeSet = nil
-        } else if number == 1 || FileManager.default.fileExists(atPath: registration(at: file).path) {
+    func markRegistration(_ id: Int, at file: URL) throws {
+        guard !registered.contains(id) else { return }
+        try Data().write(to: registration(at: file), options: .atomic)
+        registered.insert(id)
+    }
+
+    func retire(repositoryID: Int, file: URL, removeByName: () async throws -> Void) async throws {
+        // A deselected repository can no longer renew its credentials on this Mac.
+        if let set = activeSets[repositoryID], controls.repositoryIDs.contains(repositoryID) {
+            try await set.removeScaleSet()
+        } else if (number == 1 && controls.pinnedRepositoryID != nil) || registered.contains(repositoryID) {
             try await removeByName()
         } else {
             return
@@ -93,22 +196,31 @@ final class PublicRunnerControls {
             do { try FileManager.default.removeItem(at: record) }
             catch CocoaError.fileNoSuchFile {}
         }
+        registered.remove(repositoryID)
+        activeSets[repositoryID] = nil
+        problems[repositoryID] = nil
+        retryCleanupAfter[repositoryID] = nil
     }
 
     var report: PublicRunnerStatus.Slot? {
         let current = state == .startingJob && worker?.workerStarted == true ? .running : state
         let busy = current == .running || current == .startingJob
-        if number > controls.vmCount && !busy && failure == nil { return nil }
-        let status: RunnerServiceState = if failure != nil { .init(rawValue: "Needs attention") }
+        let cleanup = problems.filter { registered.contains($0.key) && !desired.contains($0.key) }
+            .map { "Repository \($0.key) cleanup: \($0.value)" }.sorted()
+        if (number > controls.vmCount || controls.repositoryIDs.isEmpty) && !busy && failure == nil && cleanup.isEmpty { return nil }
+        let unavailable = !busy && !controls.repositoryIDs.isEmpty && controls.repositoryIDs.allSatisfy { problems[$0] != nil }
+        let status: RunnerServiceState = if failure != nil || (!cleanup.isEmpty && !busy) || (unavailable && !draining) { .init(rawValue: "Needs attention") }
         else if draining { busy ? .finishing : .paused }
         else { current }
-        return .init(number: number, state: status, guest: state == .preparingVM ? nil : worker?.guest, error: failure)
+        let issues = [failure, controls.pinnedRepositoryID.flatMap { problems[$0] }].compactMap { $0 } + cleanup
+        let error = issues.isEmpty ? nil : issues.joined(separator: "\n")
+        return .init(number: number, state: status, guest: worker?.guest, error: error, repository: serving)
     }
 }
 
 @available(macOS 27, *)
 extension VMImage {
-    static func serve(initial: URL, repositoryID: Int) async throws {
+    static func serve(initial: URL, repositoryID: Int?) async throws {
         let installation = HostInstallation()
         let fd = open(installation.ownershipLock.path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
         guard fd >= 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
@@ -122,32 +234,18 @@ extension VMImage {
             throw HostSettingsError("Pair this Mac with a managing host first.")
         }
         let key = SHA256.hash(data: Data(initial.path.utf8)).map { String(format: "%02x", $0) }.joined()
-        let record = installation.hostRoot.appending(path: "vm-\(manager.id)-\(repositoryID)-\(key).json")
+        let mode = repositoryID.map(String.init) ?? "pool"
+        let record = installation.hostRoot.appending(path: "vm-\(manager.id)-\(mode)-\(key).json")
         let storage = try VMStorage(initial: initial, record: record)
-        let controls = PublicRunnerControls(installation: installation, storage: storage)
+        let controls = PublicRunnerControls(installation: installation, storage: storage, pinnedRepositoryID: repositoryID)
         try storage.checkActive()
         var image = try VMImage(root: storage.directory)
         for number in PublicRunnerStatus.supportedVMCounts { try image.discardInterruptedGuest(slot: number) }
         let timeline = GitHubJobTimeline(logsDirectory: installation.logsDirectory)
-        let baseName = "xhr-public-\(manager.id.uuidString.lowercased())"
-        // Session recovery follows the scale set across moves, even if a restart interrupted a drain.
-        let sessionFile = installation.hostRoot.appending(path: "\(baseName)-\(repositoryID).json")
-        let legacySession = image.root.appending(path: "Session-\(repositoryID).json")
-        if !FileManager.default.fileExists(atPath: sessionFile.path), FileManager.default.fileExists(atPath: legacySession.path) {
-            try FileManager.default.moveItem(at: legacySession, to: sessionFile)
-        }
-        let request: @MainActor @Sendable (GitHubRunnerAccess) async throws -> HostLinkReply = { access in
-            // Pause gates acquisition. An acquired job still needs authorization for dispatch and cleanup.
-            try Task.checkCancellation()
-            return try await GitHubHostSettings.requestAdmission(from: manager, repositoryID: repositoryID, access: access)
-        }
-        let renew: @MainActor @Sendable () async throws -> GitHubRunnerScaleSet.Grant = {
-            guard case .runnerGrant(let grant) = try await request(.connectPublicVM) else { throw HostLinkError.unexpectedReply }
-            return grant
-        }
-
+        let baseName = PublicRunnerStatus.listenerName(pairing: manager.id, slot: 1)
         // Status is independent of admission. Losing a dashboard update must not abort a running job.
         let slots = PublicRunnerStatus.supportedVMCounts.map { PublicVMSlot($0, controls: controls) }
+        for slot in slots { try slot.restoreRegistrations(in: installation.hostRoot, pairing: manager.id, image: image.root) }
         var sampler = RunnerMetricSampler()
         var history = RunnerMetricHistory()
         history.append(sampler.sample())
@@ -174,18 +272,30 @@ extension VMImage {
                 let reports = slots.compactMap(\.report)
                 let states = reports.map(\.state)
                 let priority: [RunnerServiceState] = [.running, .startingJob, .finishing, .init(rawValue: "Needs attention"), .waitingForJob]
-                let current = priority.first(where: states.contains) ?? .preparingVM
+                let current = priority.first(where: states.contains) ?? (controls.repositoryIDs.isEmpty
+                    ? RunnerServiceState(rawValue: "Waiting for repositories") : .preparingVM)
+                let repositories: [PublicRunnerStatus.Repository]? = repositoryID == nil ? controls.repositories.map { repository in
+                    .init(id: repository.id, fullName: repository.fullName, error: slots.prefix(controls.vmCount).compactMap { $0.problems[repository.id] }.first)
+                } : nil
                 let details = PublicRunnerStatus.Details(
                     cpuCount: image.cpuCount, memoryBytes: image.memoryBytes, volumeFreeBytes: usage?.free,
                     guest: reports.compactMap(\.guest).first, hostSample: sample,
                     isPaused: controls.isPaused, receipt: controls.receipt, storage: storage.status(volumes: usage?.volumes),
-                    vmCount: controls.vmCount, slots: reports
+                    vmCount: controls.vmCount, slots: reports, repositories: repositories
                 )
                 let reported = controls.reportedState(current)
                 do {
                     let reply = try await manager.sendToManager(.publicRunnerReport(
                         repositoryID: repositoryID, state: reported, details: details, activity: history.samples(after: delivered)
                     ))
+                    if case .publicRunnerPlan(let selected, let change) = reply {
+                        controls.updateRepositories(selected)
+                        delivered = sample.clock
+                        if let change {
+                            controls.apply(change)
+                            continue
+                        }
+                    }
                     if case .publicRunnerChange(let change) = reply {
                         controls.apply(change)
                         delivered = sample.clock
@@ -193,7 +303,12 @@ extension VMImage {
                     }
                     if case .completed = reply { delivered = sample.clock }
                 } catch HostLinkError.incompatible(.older) {
-                    _ = try? await manager.sendToManager(.publicRunner(repositoryID: repositoryID, state: reported))
+                    if let repositoryID {
+                        _ = try? await manager.sendToManager(.publicRunner(repositoryID: repositoryID, state: reported))
+                    } else {
+                        controls.incompatibleManager = true
+                        return
+                    }
                 } catch {
                     // The next heartbeat includes undelivered samples still in the two-minute history.
                 }
@@ -206,86 +321,162 @@ extension VMImage {
             sampling.cancel()
         }
 
-        @MainActor @Sendable func retire(_ slot: PublicVMSlot) async throws {
+        @MainActor func sessionFile(_ slot: PublicVMSlot, id: Int) -> URL {
+            installation.hostRoot.appending(path: "\(baseName)\(slot.suffix)-\(id).json")
+        }
+
+        @MainActor @Sendable func grant(for id: Int) async throws -> GitHubRunnerScaleSet.Grant {
+            try Task.checkCancellation()
+            let reply = try await GitHubHostSettings.requestAdmission(from: manager, repositoryID: id, access: .connectPublicVM)
+            guard case .runnerGrant(let grant) = reply else { throw HostLinkError.unexpectedReply }
+            return grant
+        }
+
+        @MainActor @Sendable func retire(_ slot: PublicVMSlot, id: Int) async throws {
+            try await slot.retire(repositoryID: id, file: sessionFile(slot, id: id)) {
+                if repositoryID == nil {
+                    let reply = try await manager.sendToManager(
+                        .retirePublicRunner(repositoryID: id, slot: slot.number), timeout: PairedMacs.changeTimeout
+                    )
+                    if case .refused(let message) = reply { throw HostSettingsError(message) }
+                    guard case .completed = reply else { throw HostLinkError.unexpectedReply }
+                    return
+                }
+                let registration = try await grant(for: id)
+                try await GitHubRunnerScaleSet.remove(name: baseName + slot.suffix, repository: registration.repository,
+                    registrationToken: registration.registrationToken, transport: { try await URLSession.shared.data(for: $0) })
+            }
+        }
+
+        @MainActor @Sendable func listen(
+            to id: Int, selection: Set<Int>, slot: PublicVMSlot, pool: HostExecutionPool, wire: VMWire, listener: VMListener
+        ) async {
             let name = baseName + slot.suffix
-            let file = installation.hostRoot.appending(path: "\(name)-\(repositoryID).json")
-            try await slot.retire(file: file) {
-                let grant = try await renew()
-                try await GitHubRunnerScaleSet.remove(name: name, repository: grant.repository,
-                    registrationToken: grant.registrationToken, transport: { try await URLSession.shared.data(for: $0) })
+            let file = sessionFile(slot, id: id)
+            // A quick resume must not leave a partially stopped group serving only some repositories.
+            slot.listening.insert(id)
+            defer {
+                slot.listening.remove(id)
+                slot.listenerEnded = true
+            }
+            let stopped: @MainActor @Sendable () -> Bool = {
+                slot.listenerEnded || slot.draining || slot.consumed || selection != controls.repositoryIDs || !wire.isWaiting
+            }
+            let check: @MainActor @Sendable (GitHubRunnerAccess) async throws -> Void = { access in
+                let reply = try await GitHubHostSettings.requestAdmission(from: manager, repositoryID: id, access: access)
+                guard case .completed = reply else { throw HostLinkError.unexpectedReply }
+            }
+
+            await slot.retirements[id]?.value
+            while !Task.isCancelled && !stopped() {
+                var handedOff = false
+                do {
+                    let registration = try await grant(for: id)
+                    guard !stopped() else { break }
+                    try slot.markRegistration(id, at: file)
+                    slot.activeSets[id] = nil
+                    let set = try await GitHubRunnerScaleSet.connect(
+                        grant: registration, name: name, labels: ["self-hosted", "macOS", "ARM64", PublicRunnerStatus.label],
+                        owner: name, sessionFile: file, renewGrant: { try await grant(for: id) }, serviceOwned: true
+                    )
+                    slot.activeSets[id] = set
+                    slot.problems[id] = nil
+                    let trace = GitHubJobTimeline.Context(timeline: timeline, repositoryID: id, workload: .macOS, listener: .init(name: name))
+                    try await Self.withCleanup {
+                        guard !stopped() else { return }
+                        if slot.claimed == nil { slot.state = .waitingForJob }
+                        print("Waiting for one public job in \(registration.repository).")
+                        try await set.listen(
+                            pool: pool, trace: trace, hasCapacity: { !stopped() && slot.claimed == nil },
+                            isolatedGuest: true, stopWhenIdle: stopped, workerIsRunning: { listener.workerStarted },
+                            whileAuthorized: { access in
+                                guard !stopped() else { throw PublicRunnerControls.Paused() }
+                                try await check(access == .acceptJob ? .acceptPublicVMJob : .checkConnection)
+                            },
+                            begin: {
+                                guard !stopped() else { throw PublicRunnerControls.Paused() }
+                                try slot.claim(id, name: registration.repository)
+                            },
+                            finish: { slot.release() },
+                            run: { _, registered, launched in
+                                try slot.consume(id)
+                                handedOff = true
+                                try await Self.dispatchJob(on: wire, set: set, name: name, registered: registered, launched: launched,
+                                                           retire: { try await listener.retire() }) {
+                                    try await check(.acceptPublicVMJob)
+                                }
+                            }
+                        )
+                    } cleanup: {
+                        try await set.close()
+                    }
+                } catch is PublicRunnerControls.Paused {
+                    return
+                } catch {
+                    if Task.isCancelled && error is CancellationError { return }
+                    if handedOff { slot.dispatchFailure = error }
+                    slot.problems[id] = error.localizedDescription
+                    FileHandle.standardError.write(Data("VM \(slot.number), repository \(id): \(error.localizedDescription)\n".utf8))
+                    // A repository without the required fork policy must not block the other listeners.
+                    for _ in 0..<60 {
+                        if stopped() { return }
+                        do { try await Task.sleep(for: .seconds(1)) } catch { return }
+                    }
+                }
+            }
+        }
+
+        // Reconcile between heartbeats even when a different repository owns a long-running job.
+        let cleanup = Task {
+            while !Task.isCancelled {
+                if repositoryID != nil || controls.receivedPlan {
+                    for slot in slots { slot.reconcile { try await retire(slot, id: $0) } }
+                }
+                do { try await Task.sleep(for: PairedMacs.settingsInterval) } catch { return }
             }
         }
 
         @MainActor @Sendable func run(_ slot: PublicVMSlot, on image: VMImage) async {
-            let name = baseName + slot.suffix
-            let file = installation.hostRoot.appending(path: "\(name)-\(repositoryID).json")
-            while !Task.isCancelled && storage.pending == nil {
+            while !Task.isCancelled && !controls.incompatibleManager && storage.pending == nil {
                 do {
-                    if slot.draining {
+                    let selected = controls.repositoryIDs
+                    if repositoryID == nil && !controls.receivedPlan {
+                        try await Task.sleep(for: .seconds(1))
+                        continue
+                    }
+                    slot.reconcile { try await retire(slot, id: $0) }
+                    guard selected == controls.repositoryIDs else { continue }
+                    if slot.draining || selected.isEmpty {
                         if slot.failure != nil {
                             try storage.checkActive()
                             try image.discardInterruptedGuest(slot: slot.number)
                         }
-                        if slot.number > controls.vmCount { try await retire(slot) }
                         slot.failure = nil
                         try await Task.sleep(for: .seconds(1))
                         continue
                     }
                     try storage.checkActive()
-                    let root = image.root
-                    let pool = HostExecutionPool(directory: root.appending(path: "Pool" + slot.suffix))
+                    let pool = HostExecutionPool(directory: image.root.appending(path: "Pool" + slot.suffix))
                     _ = try await pool.configure(maximumConcurrentJobs: 1)
                     try await image.withGuest(slot: slot.number) { wire, listener in
+                        slot.freshGuest()
                         slot.worker = listener
                         slot.failure = nil
                         defer {
                             slot.state = .preparingVM
                             slot.worker = nil
                         }
-                        var dispatched = false
-                        // GitHub may withdraw an offer before acquisition. Nothing has entered the guest in that case.
-                        while !dispatched && !Task.isCancelled && !slot.draining && wire.isWaiting {
-                            let grant = try await renew()
-                            try slot.markRegistration(at: file)
-                            slot.activeSet = nil
-                            let set = try await GitHubRunnerScaleSet.connect(
-                                grant: grant, name: name, labels: ["self-hosted", "macOS", "ARM64", PublicRunnerStatus.label],
-                                owner: name, sessionFile: file, renewGrant: renew, serviceOwned: true
-                            )
-                            slot.activeSet = set
-                            let trace = GitHubJobTimeline.Context(timeline: timeline, repositoryID: repositoryID, workload: .macOS,
-                                                                  listener: .init(name: name))
-                            try await Self.withCleanup {
-                                print("Waiting for one public job in \(grant.repository).")
-                                slot.state = .waitingForJob
-                                try await set.listen(
-                                    pool: pool, trace: trace, hasCapacity: { !slot.draining && wire.isWaiting },
-                                    isolatedGuest: true, stopWhenIdle: { slot.draining }, workerIsRunning: { listener.workerStarted },
-                                    whileAuthorized: { access in
-                                        guard wire.isWaiting else { throw HostSettingsError("The idle VM disconnected.") }
-                                        let check: GitHubRunnerAccess = access == .acceptJob ? .acceptPublicVMJob : .checkConnection
-                                        guard case .completed = try await request(check) else { throw HostLinkError.unexpectedReply }
-                                    },
-                                    begin: {
-                                        try controls.checkAdmission(slot: slot.number)
-                                        slot.state = .startingJob
-                                    },
-                                    finish: { slot.state = dispatched ? .preparingVM : .waitingForJob },
-                                    run: { _, registered, launched in
-                                        dispatched = true
-                                        try await Self.dispatchJob(on: wire, set: set, name: name, registered: registered, launched: launched,
-                                                                   retire: { try await listener.retire() }) {
-                                            guard case .completed = try await request(.acceptPublicVMJob) else { throw HostLinkError.unexpectedReply }
-                                        }
-                                    }
-                                )
-                            } cleanup: {
-                                try await set.close()
+                        // One slot, one admission pool and one disposable guest, regardless of repository count.
+                        let selection = controls.repositoryIDs
+                        await withTaskGroup(of: Void.self) { group in
+                            for id in selection {
+                                group.addTask {
+                                    await listen(to: id, selection: selection, slot: slot, pool: pool, wire: wire, listener: listener)
+                                }
                             }
                         }
+                        if let error = slot.dispatchFailure { throw error }
                     }
-                } catch is PublicRunnerControls.Paused {
-                    continue
                 } catch {
                     // A failed boot or listener must not cancel another slot's assigned job.
                     if Task.isCancelled && error is CancellationError { return }
@@ -299,6 +490,9 @@ extension VMImage {
 
         try await Self.withCleanup {
             while !Task.isCancelled {
+                if controls.incompatibleManager {
+                    throw HostSettingsError("Update XcodeHomeRunner on the managing host before using --selected-repositories.")
+                }
                 if storage.pending != nil {
                     let verified = await storage.moveIfNeeded(prepare: {
                         for slot in slots { try image.discardInterruptedGuest(slot: slot.number) }
@@ -319,12 +513,15 @@ extension VMImage {
                 }
             }
         } cleanup: {
-            var failures = slots.compactMap { slot in slot.failure.map { "VM \(slot.number): \($0)" } }
+            cleanup.cancel()
+            await cleanup.value
+            var failures = [String]()
             for slot in slots {
-                do {
-                    try await retire(slot)
-                } catch {
-                    failures.append("VM \(slot.number): \(error.localizedDescription)")
+                if let failure = slot.failure { failures.append("VM \(slot.number): \(failure)") }
+                await slot.finishRetirements()
+                for id in controls.repositoryIDs.union(slot.registered) {
+                    do { try await retire(slot, id: id) }
+                    catch { failures.append("VM \(slot.number), repository \(id): \(error.localizedDescription)") }
                 }
             }
             if !failures.isEmpty { throw HostSettingsError(failures.joined(separator: "\n")) }

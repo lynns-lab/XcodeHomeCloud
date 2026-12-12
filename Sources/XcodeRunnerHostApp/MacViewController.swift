@@ -79,7 +79,17 @@ private struct PublicRunnerSections: View {
                 }
                 if let error = model.pauseError { ErrorText(error) }
             }
-            LabeledContent("Repository") { Text(vm.repositoryTitle).textSelection(.enabled) }
+            if let repositories = vm.details?.repositories {
+                LabeledContent("Public repositories", value: repositories.count.formatted())
+                ForEach(repositories) { repository in
+                    Text(repository.fullName).textSelection(.enabled)
+                    if let message = repository.error { ErrorText(message) }
+                }
+                Text("Select Public Runners in the sidebar to change the repositories this Mac serves.")
+                    .font(.callout).foregroundStyle(.secondary)
+            } else {
+                LabeledContent("Repository") { Text(vm.repositoryTitle).textSelection(.enabled) }
+            }
             LabeledContent("Runner label") { Text(PublicRunnerStatus.label).textSelection(.enabled) }
             if let count = vm.details?.vmCount, let target = vm.target {
                 Picker("Concurrent VMs", selection: Binding(
@@ -111,6 +121,7 @@ private struct PublicRunnerSections: View {
                 Section("Virtual Machines") {
                     ForEach(slots) { slot in
                         LabeledContent("VM \(slot.number)", value: slot.state.rawValue)
+                        if let name = slot.repository { LabeledContent("Repository", value: name) }
                         if let guest = slot.guest { LabeledContent("Preflight cache hits", value: guest.preflight.summary) }
                         if let error = slot.error { ErrorText(error) }
                     }

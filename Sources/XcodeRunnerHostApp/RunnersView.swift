@@ -65,9 +65,11 @@ struct RunnersView: View {
             Label(mac.name, systemImage: "desktopcomputer").font(.headline)
         }
         if let vm = mac.publicVM {
-            LabeledContent("Repository", value: vm.repositoryTitle)
+            LabeledContent(vm.details?.repositories != nil ? "Repositories" : "Repository", value: vm.repositoryTitle)
             if let slots = vm.details?.slots, vm.state != .offline {
-                ForEach(slots) { slot in LabeledContent("VM \(slot.number)", value: slot.state.rawValue) }
+                ForEach(slots) { slot in
+                    LabeledContent("VM \(slot.number)", value: [slot.state.rawValue, slot.repository].compactMap { $0 }.joined(separator: " · "))
+                }
             }
         } else if let workloads = mac.slots.workloads {
             ForEach(workloads) { work in

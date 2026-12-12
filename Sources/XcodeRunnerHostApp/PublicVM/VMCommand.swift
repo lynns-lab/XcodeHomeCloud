@@ -56,7 +56,15 @@ struct VMCommand: AsyncParsableCommand {
     struct Serve: AsyncParsableCommand {
         static let configuration = CommandConfiguration(abstract: "Accept public Actions jobs on a dedicated paired Mac until interrupted.")
         @OptionGroup var options: Options
-        @Option(help: "GitHub ID of a selected public repository.") var repositoryID: Int
+        @Option(help: "Pin this service to one selected public repository.") var repositoryID: Int?
+        @Flag(help: "Serve the public repositories selected on the paired host.") var selectedRepositories = false
+
+        func validate() throws {
+            guard (repositoryID != nil) != selectedRepositories else {
+                throw ValidationError("Pass either --selected-repositories or --repository-id ID.")
+            }
+        }
+
         @MainActor func run() async throws {
             try await VMImage.serve(initial: URL(filePath: options.image, directoryHint: .isDirectory), repositoryID: repositoryID)
         }

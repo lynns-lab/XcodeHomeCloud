@@ -636,7 +636,9 @@ struct HostControl: AsyncParsableCommand {
             let slots = mac.slots
             if let vm = mac.publicVM {
                 let slots = vm.state == .offline ? [] : vm.details?.slots ?? []
-                let states = slots.map { "VM \($0.number) \($0.state.rawValue)" }
+                let states = slots.map { slot in
+                    ["VM \(slot.number) \(slot.state.rawValue)", slot.repository].compactMap { $0 }.joined(separator: " ")
+                }
                 return (["\(mac.name)  Public VM", vm.repositoryTitle, vm.state.rawValue] + states).joined(separator: " · ")
             }
             var rows = ["\(mac.name)  \(slots.summary)"]
