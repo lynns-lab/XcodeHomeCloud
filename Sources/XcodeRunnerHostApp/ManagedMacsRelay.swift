@@ -142,11 +142,13 @@ struct PublicRunnerChange: Codable, Sendable {
         case setPaused(Bool)
         case saveStorage(directory: String)
         case setVMCount(Int)
+        case checkNativeRunners(Set<Int>)
     }
 
     struct Receipt: Codable, Equatable, Sendable {
         let id: UUID
         let error: String?
+        var nativeRepositoryIDs: Set<Int>?
     }
 
     let id: UUID
@@ -178,6 +180,7 @@ struct PublicRunnerStatus: Codable, Equatable, Sendable {
         var vmCount: Int?
         var slots: [Slot]?
         var repositories: [Repository]?
+        var supportsNativeCheck: Bool?
     }
 
     struct Repository: Codable, Equatable, Sendable, Identifiable {

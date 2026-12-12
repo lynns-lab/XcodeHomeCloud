@@ -36,10 +36,22 @@ final class PublicRunnerControls {
         isPaused = installation.isPaused()
     }
 
-    func apply(_ change: PublicRunnerChange) {
+    func apply(_ change: PublicRunnerChange) async {
         guard receipt?.id != change.id else { return }
         do {
+            var remaining: Set<Int>?
             switch change.operation {
+            case .checkNativeRunners(let ids):
+                let installation = installation
+                // A native installer can hold the lock across network requests. Keep reporting VM status.
+                remaining = try await HostLink.within(PairedMacs.settingsInterval) {
+                    try await installation.withStorageLock {
+                        guard let native = try Self.nativeRepositoryIDs(in: installation) else {
+                            throw HostSettingsError("The public VM service cannot verify native runner removal.")
+                        }
+                        return native.intersection(ids)
+                    }
+                }
             case .setPaused(let paused):
                 try installation.savePaused(paused)
                 isPaused = paused
@@ -50,10 +62,33 @@ final class PublicRunnerControls {
                 guard let storage else { throw HostSettingsError("VM storage is unavailable.") }
                 try storage.request(path)
             }
-            receipt = .init(id: change.id, error: nil)
+            receipt = .init(id: change.id, error: nil, nativeRepositoryIDs: remaining)
         } catch {
             receipt = .init(id: change.id, error: error.localizedDescription)
         }
+    }
+
+    // The service holds the native host lock. Only the paired manager needs these IDs.
+    // A legacy registration without an ID or an unreadable folder cannot prove absence.
+    private nonisolated static func nativeRepositoryIDs(in installation: HostInstallation) throws -> Set<Int>? {
+        try installation.storage()?.requireAvailableParent()
+        let scan = try installation.runnerDirectories()
+        guard scan.unreadable.isEmpty else { return nil }
+        var ids = Set<Int>()
+        for directory in scan.directories where try !directory.isRemoved() {
+            for marker in try [directory.incompleteInstallationOwner(), directory.unregisteringRepository()] {
+                if let marker {
+                    guard let id = Int(marker) else { return nil }
+                    ids.insert(id)
+                }
+            }
+            if let job = try directory.jobRegistration() {
+                ids.insert(job.repositoryID)
+            } else if try directory.hasRegistration() {
+                return nil
+            }
+        }
+        return ids
     }
 
     func checkAdmission(slot: Int = 1) throws {
@@ -281,7 +316,7 @@ extension VMImage {
                     cpuCount: image.cpuCount, memoryBytes: image.memoryBytes, volumeFreeBytes: usage?.free,
                     guest: reports.compactMap(\.guest).first, hostSample: sample,
                     isPaused: controls.isPaused, receipt: controls.receipt, storage: storage.status(volumes: usage?.volumes),
-                    vmCount: controls.vmCount, slots: reports, repositories: repositories
+                    vmCount: controls.vmCount, slots: reports, repositories: repositories, supportsNativeCheck: true
                 )
                 let reported = controls.reportedState(current)
                 do {
@@ -292,12 +327,12 @@ extension VMImage {
                         controls.updateRepositories(selected)
                         delivered = sample.clock
                         if let change {
-                            controls.apply(change)
+                            await controls.apply(change)
                             continue
                         }
                     }
                     if case .publicRunnerChange(let change) = reply {
-                        controls.apply(change)
+                        await controls.apply(change)
                         delivered = sample.clock
                         continue
                     }

@@ -383,7 +383,7 @@ struct GitHubClientTests {
                 workerIsRunning: { scenario != .assignedBeforeHook },
                 whileAuthorized: { _ in }, begin: { try controls.checkAdmission() }, finish: { retired = true }, run: { _, registered, launched in
                     if scenario == .recovered {
-                        controls.apply(.init(id: UUID(), operation: .setPaused(true)))
+                        await controls.apply(.init(id: UUID(), operation: .setPaused(true)))
                         #expect(controls.isPaused)
                     }
                     registered(9)
