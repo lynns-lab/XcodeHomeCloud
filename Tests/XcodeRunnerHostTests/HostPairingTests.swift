@@ -1431,13 +1431,27 @@ struct HostPairingTests {
             cpuCount: 6, memoryBytes: 12 * 1024 * 1024 * 1024, volumeFreeBytes: 50_000_000_000,
             guest: .init(macOS: "27.2.1", xcode: "27.3", preflight: usage), hostSample: latest, isPaused: false
         )
-        let poolReport = HostLinkRequest.publicRunnerReport(repositoryID: nil, state: .waitingForJob, details: details, activity: [first, latest])
+        let paired = try #require(host.managedMacs.settings(of: mac.id))
+        #expect(!paired.hasNoNativeRunner(for: repository.id))
+        let folder = RunnerDirectory(url: try runner.installation.runnersRoot().appending(path: "Previous"))
+        try FileManager.default.createDirectory(at: folder.url, withIntermediateDirectories: true)
+        try Data().write(to: folder.registrationFile)
+        #expect(try await PublicRunnerControls.nativeRepositoryIDs(in: runner.installation) == nil)
+        try folder.configureJobRunner(repositoryID: 42, labels: [], workloadLabel: nil)
+        try folder.markUnregistering(from: 43)
+        let inventory = try await PublicRunnerControls.nativeRepositoryIDs(in: runner.installation)
+        let poolReport = HostLinkRequest.publicRunnerReport(
+            repositoryID: nil, state: .waitingForJob, details: details, activity: [first, latest], nativeRepositoryIDs: inventory
+        )
         let plan = try await HostLink.send(poolReport, to: endpoint, key: mac.pairing.symmetricKey, identity: mac.id.uuidString)
         guard case .publicRunnerPlan(let repositories, change: nil) = plan else {
             Issue.record("The manager did not answer the public pool.")
             return
         }
         #expect(repositories.isEmpty)
+        #expect(paired.hasNoNativeRunner(for: repository.id))
+        #expect(!paired.hasNoNativeRunner(for: 42))
+        #expect(!paired.hasNoNativeRunner(for: 43))
         let storage = try VMStorage(initial: runner.installation.hostRoot, record: root.appending(path: "vm.json"))
         details.storage = storage.status(volumes: [])
         details.vmCount = 1

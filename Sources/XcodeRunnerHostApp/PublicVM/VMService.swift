@@ -56,6 +56,29 @@ final class PublicRunnerControls {
         }
     }
 
+    // The service holds the native host lock. Only the paired manager needs these IDs.
+    // A legacy registration without an ID or an unreadable folder cannot prove absence.
+    @concurrent static func nativeRepositoryIDs(in installation: HostInstallation) async throws -> Set<Int>? {
+        try installation.storage()?.requireAvailableParent()
+        let scan = try installation.runnerDirectories()
+        guard scan.unreadable.isEmpty else { return nil }
+        var ids = Set<Int>()
+        for directory in scan.directories where try !directory.isRemoved() {
+            for marker in try [directory.incompleteInstallationOwner(), directory.unregisteringRepository()] {
+                if let marker {
+                    guard let id = Int(marker) else { return nil }
+                    ids.insert(id)
+                }
+            }
+            if let job = try directory.jobRegistration() {
+                ids.insert(job.repositoryID)
+            } else if try directory.hasRegistration() {
+                return nil
+            }
+        }
+        return ids
+    }
+
     func checkAdmission(slot: Int = 1) throws {
         try Task.checkCancellation()
         if shouldDrain || slot > vmCount { throw Paused() }
@@ -256,8 +279,12 @@ extension VMImage {
             }
         }
         var volumeSample: (folder: URL, volumes: [RunnerVolume]?, free: Int64?)?
+        var nativeRepositoryIDs: Set<Int>?
         let disks = Task {
             while !Task.isCancelled {
+                if nativeRepositoryIDs == nil {
+                    nativeRepositoryIDs = try? await PublicRunnerControls.nativeRepositoryIDs(in: installation)
+                }
                 let folder = storage.directory
                 let volumes = await RunnerVolume.mountedExternalVolumes(storageDirectory: folder)
                 let free = await VMStorage.availableBytes(in: folder)
@@ -286,7 +313,8 @@ extension VMImage {
                 let reported = controls.reportedState(current)
                 do {
                     let reply = try await manager.sendToManager(.publicRunnerReport(
-                        repositoryID: repositoryID, state: reported, details: details, activity: history.samples(after: delivered)
+                        repositoryID: repositoryID, state: reported, details: details, activity: history.samples(after: delivered),
+                        nativeRepositoryIDs: nativeRepositoryIDs
                     ))
                     if case .publicRunnerPlan(let selected, let change) = reply {
                         controls.updateRepositories(selected)

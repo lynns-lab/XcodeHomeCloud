@@ -24,6 +24,13 @@ final class PairedMacSettings {
     private var nativeReport: HostSettingsReport?
     var report: HostSettingsReport? { readAt == nil ? nil : nativeReport }
     private(set) var publicVM: PublicRunnerStatus?
+    private var nativeRepositoryIDs: Set<Int>?
+
+    func hasNoNativeRunner(for id: Int) -> Bool {
+        guard let publicVM, publicVM.state != .offline, let nativeRepositoryIDs else { return false }
+        return !nativeRepositoryIDs.contains(id)
+    }
+
     var storageEdit: (target: PublicRunnerChange.Target, path: String)?
     var savingPublicStorage = false
     var storageFailure: String?
@@ -100,7 +107,11 @@ final class PairedMacSettings {
         !writes.isEmpty || isSavingJobOptions || isChangingPause || isRestarting || isChangingGitHub
     }
 
-    func show(publicVM: PublicRunnerStatus?, activity: [RunnerMetricSample] = [], expiresAfter lifetime: Duration? = nil) {
+    func show(
+        publicVM: PublicRunnerStatus?, activity: [RunnerMetricSample] = [], nativeRepositoryIDs: Set<Int>? = nil,
+        expiresAfter lifetime: Duration? = nil
+    ) {
+        self.nativeRepositoryIDs = nativeRepositoryIDs
         publicExpiry?.cancel()
         self.publicVM = publicVM
         if let edit = storageEdit, edit.target != publicVM?.target || edit.path == publicVM?.details?.storage?.directory.path
@@ -577,12 +588,15 @@ final class PairedMacs: MacList {
         guard let owner = managingHost, owner.management.manager == nil, mac(pairing.id)?.pairing == pairing else {
             return try await reply(.refused("This Mac is no longer managed by this host."))
         }
-        func recordVM(_ id: Int?, _ state: RunnerServiceState, details: PublicRunnerStatus.Details? = nil, activity: [RunnerMetricSample] = []) {
+        func recordVM(
+            _ id: Int?, _ state: RunnerServiceState, details: PublicRunnerStatus.Details? = nil,
+            activity: [RunnerMetricSample] = [], nativeRepositoryIDs: Set<Int>? = nil
+        ) {
             let title = id.map { id in owner.github.selectableRepositories.first { $0.id == id }?.fullName }
                 ?? PublicRunnerStatus.poolTitle(details?.repositories ?? [])
             settings[pairing.id]?.show(
                 publicVM: PublicRunnerStatus(repositoryID: id ?? PublicRunnerStatus.poolTarget, repository: title, state: state, details: details),
-                activity: activity, expiresAfter: Self.settingsInterval * 6
+                activity: activity, nativeRepositoryIDs: nativeRepositoryIDs, expiresAfter: Self.settingsInterval * 6
             )
         }
         switch request {
@@ -596,8 +610,8 @@ final class PairedMacs: MacList {
         case .publicRunner(let id, let state):
             recordVM(id, state)
             return try await reply(.completed)
-        case .publicRunnerReport(let id, let state, let details, let activity):
-            recordVM(id, state, details: details, activity: activity)
+        case .publicRunnerReport(let id, let state, let details, let activity, let nativeRepositoryIDs):
+            recordVM(id, state, details: details, activity: activity, nativeRepositoryIDs: nativeRepositoryIDs)
             let response = settings[pairing.id]?.publicRunnerReply() ?? .completed
             if id == nil {
                 let change: PublicRunnerChange?

@@ -38,7 +38,10 @@ enum HostLinkRequest: Codable, Sendable {
     case runnerAdmission(repositoryID: Int, access: GitHubRunnerAccess)
     case retirePublicRunner(repositoryID: Int, slot: Int)
     case publicRunner(repositoryID: Int, state: RunnerServiceState)
-    case publicRunnerReport(repositoryID: Int?, state: RunnerServiceState, details: PublicRunnerStatus.Details, activity: [RunnerMetricSample])
+    case publicRunnerReport(
+        repositoryID: Int?, state: RunnerServiceState, details: PublicRunnerStatus.Details,
+        activity: [RunnerMetricSample], nativeRepositoryIDs: Set<Int>? = nil
+    )
     case packageData(Data)
     case packageEnd
     case actions(repository: Int, attempt: ActionAttempt?)
