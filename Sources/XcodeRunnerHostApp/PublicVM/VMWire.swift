@@ -15,6 +15,7 @@ struct VMReport: Codable {
     var xcode: String?
     var error: String?
     var exitStatus: Int32?
+    var supportsClockResync: Bool?
 }
 
 /// The guest gets one job after preflight. No path, executable or host operation is selected by the guest.
@@ -129,6 +130,27 @@ struct VMWire: Sendable {
 
     private weak var machine: VZVirtualMachine?
 
+    private var resumeClock: VMWire?
+
+    func pauseWhileWaiting() async throws {
+        // Images with a one-shot clock daemon must keep running between preflight and dispatch.
+        guard resumeClock != nil else { return }
+        guard let machine else { throw HostSettingsError("The VM is no longer available.") }
+        try await machine.pause()
+    }
+
+    func resumeForJob() async throws {
+        guard let resumeClock else { return }
+        guard let machine else { throw HostSettingsError("The VM is no longer available.") }
+        try await machine.resume()
+        let now = Int(Date().timeIntervalSince1970)
+        try await resumeClock.send(now)
+        guard try await resumeClock.receive(Int.self, timeout: .seconds(10)) == now else {
+            throw HostSettingsError("The guest did not confirm the updated clock.")
+        }
+        print("Resumed the VM and synchronized its clock.")
+    }
+
     func retire() async throws {
         if let machine, machine.canStop { try await machine.stop() }
     }
@@ -144,6 +166,10 @@ struct VMWire: Sendable {
         let report = try await wire.receive(VMReport.self, timeout: .seconds(600))
         if let failure = report.error { throw HostSettingsError("Guest preflight failed: \(failure)") }
         guard let usage = report.usage else { throw HostSettingsError("Missing guest cache diagnostics.") }
+        if report.supportsClockResync == true {
+            guard let clock else { throw HostSettingsError("The guest clock is unavailable.") }
+            resumeClock = try VMWire(clock.fileDescriptor)
+        }
         guest = .init(macOS: report.macOS, xcode: report.xcode, preflight: usage)
         print("VM ready. Preflight cache hits \(usage.summary)")
         return wire

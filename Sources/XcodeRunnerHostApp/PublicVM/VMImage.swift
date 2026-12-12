@@ -166,6 +166,8 @@ import XcodeRunnerHostSupport
         for task in [VMTask.writeMarkers, .checkIsolation] {
             try await withGuest { wire, listener in
                 guard let ready = listener.guest?.preflight, ready.hits > 0 else { throw HostSettingsError("Xcode did not reuse the trusted cache.") }
+                try await listener.pauseWhileWaiting()
+                try await listener.resumeForJob()
                 try await wire.send(task)
                 let usage = try await wire.result()
                 print("\(task) passed with \(usage.summary) cache hits.")
