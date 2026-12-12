@@ -28,11 +28,13 @@ final class PairedMacSettings {
     var savingPublicStorage = false
     var storageFailure: String?
     @ObservationIgnored private var publicExpiry: Task<Void, Never>?
-    @ObservationIgnored private var pendingChange: (
+    private typealias Pending = (
         change: PublicRunnerChange, target: PublicRunnerChange.Target, reply: AsyncStream<PublicRunnerChange.Receipt>.Continuation
-    )?
+    )
+    @ObservationIgnored private var pendingChange: Pending?
+    @ObservationIgnored private var pendingCheck: Pending?
 
-    var awaitingPublicChange: Bool { pendingChange != nil }
+    var awaitingPublicChange: Bool { pendingChange != nil || pendingCheck != nil }
 
     @discardableResult
     func requestPublicChange(_ operation: PublicRunnerChange.Operation, target: PublicRunnerChange.Target) async throws -> PublicRunnerChange.Receipt {
@@ -45,14 +47,23 @@ final class PairedMacSettings {
         if case .saveStorage = operation, publicVM?.details?.storage == nil {
             throw HostSettingsError("Update the public runner before changing its storage.")
         }
-        if case .checkNativeRunners = operation, publicVM?.details?.supportsNativeCheck != true {
-            throw HostSettingsError("Update the public runner to check native registrations.")
-        }
-        guard !awaitingPublicChange else { throw HostSettingsError("Another change is being saved on this runner.") }
         let change = PublicRunnerChange(id: UUID(), operation: operation)
         let (answers, reply) = AsyncStream<PublicRunnerChange.Receipt>.makeStream()
-        pendingChange = (change, target, reply)
-        defer { reply.finish(); pendingChange = nil }
+        if case .checkNativeRunners = operation {
+            guard publicVM?.details?.supportsNativeCheck == true else {
+                throw HostSettingsError("Update the public runner to check native registrations.")
+            }
+            guard pendingCheck == nil else { throw HostSettingsError("A registration check is already in progress.") }
+            pendingCheck = (change, target, reply)
+        } else {
+            guard pendingChange == nil else { throw HostSettingsError("Another change is being saved on this runner.") }
+            pendingChange = (change, target, reply)
+        }
+        defer {
+            reply.finish()
+            if pendingChange?.change.id == change.id { pendingChange = nil }
+            if pendingCheck?.change.id == change.id { pendingCheck = nil }
+        }
         let receipt = try await HostLink.within(PairedMacs.settingsInterval * 6) {
             var iterator = answers.makeAsyncIterator()
             guard let answer = await iterator.next() else { throw CancellationError() }
@@ -63,19 +74,20 @@ final class PairedMacSettings {
     }
 
     func publicRunnerReply(nativeRepositoryIDs: Set<Int>? = nil) -> HostLinkReply {
-        guard let pendingChange else { return .completed }
-        guard pendingChange.target == publicVM?.target else {
-            pendingChange.reply.yield(.init(id: pendingChange.change.id, error: "The public service restarted. Check its settings."))
-            return .completed
+        // A registration check must not block a pause or a storage edit.
+        var next: PublicRunnerChange?
+        for pending in [pendingChange, pendingCheck].compactMap({ $0 }) {
+            if pending.target != publicVM?.target {
+                pending.reply.yield(.init(id: pending.change.id, error: "The public service restarted. Check its settings."))
+            } else if var receipt = publicVM?.details?.receipt, receipt.id == pending.change.id {
+                receipt.nativeRepositoryIDs = nativeRepositoryIDs
+                pending.reply.yield(receipt)
+            } else if next == nil {
+                next = pending.change
+            }
         }
-        if var receipt = publicVM?.details?.receipt, receipt.id == pendingChange.change.id {
-            receipt.nativeRepositoryIDs = nativeRepositoryIDs
-            pendingChange.reply.yield(receipt)
-            return .completed
-        }
-        return .publicRunnerChange(pendingChange.change)
+        return next.map(HostLinkReply.publicRunnerChange) ?? .completed
     }
-
 
     /// When `report` was read.
     private(set) var readAt: Date?
