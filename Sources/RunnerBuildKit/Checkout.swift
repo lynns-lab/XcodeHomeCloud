@@ -283,6 +283,22 @@ package struct Checkout: Equatable, Sendable {
             }
             return false
         }
+        func typeIfPresent(_ item: URL) throws -> FileAttributeType? {
+            do { return try fileType(at: item) }
+            catch CocoaError.fileReadNoSuchFile { return nil }
+        }
+
+        // Git still lists indexed descendants after a directory becomes a file or symlink.
+        // Send the replacement itself and never enumerate those old paths through the link.
+        var directories: [String: Bool] = ["": true]
+        func isDirectory(_ path: String) throws -> Bool {
+            if let known = directories[path] { return known }
+            let present = try isDirectory((path as NSString).deletingLastPathComponent)
+                && typeIfPresent(repository.appending(path: path)) == .typeDirectory
+            directories[path] = present
+            return present
+        }
+
         for entry in listed.split(separator: "\0") {
             // Git lists a repository that it does not track with a trailing slash.
             var path = String(entry.dropFirst(2))
@@ -296,11 +312,11 @@ package struct Checkout: Equatable, Sendable {
             guard seen.insert(path).inserted else { continue }
             let url = repository.appending(path: path)
             // A link is sent as a link, and a file deleted from the working tree is not sent.
-            guard let type = try? FileManager.default.attributesOfItem(atPath: url.path(percentEncoded: false))[.type]
-                    as? FileAttributeType else { continue }
+            guard try isDirectory((path as NSString).deletingLastPathComponent),
+                  let type = try typeIfPresent(url) else { continue }
             if type == .typeDirectory {
                 // A submodule that is not checked out is an empty folder.
-                guard FileManager.default.fileExists(atPath: url.appending(path: ".git").path(percentEncoded: false)) else { continue }
+                guard try typeIfPresent(url.appending(path: ".git")) != nil else { continue }
                 files += try await Self.files(in: url, under: prefix + path + "/")
             } else {
                 files.append(prefix + path)

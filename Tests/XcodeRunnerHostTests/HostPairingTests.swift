@@ -2434,6 +2434,39 @@ struct HostPairingTests {
         #expect(Set(files) == [link.lastPathComponent, sources.lastPathComponent + "/new.swift", "XcodeRunnerOutput/" + job.lastPathComponent + "/tracked.txt"])
     }
 
+    @Test func checkoutDistinguishesDeletedFilesFromUnreadableInputs() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        let sources = root.appending(path: "Sources")
+        let file = sources.appending(path: "Input.swift")
+        let manager = FileManager.default
+        try manager.createDirectory(at: sources, withIntermediateDirectories: true)
+        defer { try? manager.removeItem(at: root) }
+        try git("init", "--quiet", in: root)
+        try Data().write(to: file)
+        try git("add", "Sources/Input.swift", in: root)
+        let checkout = try await Checkout.containing(root)
+
+        do {
+            try manager.setAttributes([.posixPermissions: 0o000], ofItemAtPath: sources.path)
+            defer { try? manager.setAttributes([.posixPermissions: 0o700], ofItemAtPath: sources.path) }
+            let failure = await #expect(throws: CocoaError.self) { _ = try await checkout.files() }
+            #expect(failure?.code == .fileReadNoPermission)
+        }
+
+        try manager.removeItem(at: file)
+        #expect(try await checkout.files().isEmpty)
+        try manager.removeItem(at: sources)
+        try Data().write(to: sources)
+        #expect(try await checkout.files() == ["Sources"])
+
+        try manager.removeItem(at: sources)
+        let replacement = root.appending(path: "New")
+        try manager.createDirectory(at: replacement, withIntermediateDirectories: false)
+        try Data().write(to: replacement.appending(path: "Input.swift"))
+        try manager.createSymbolicLink(atPath: sources.path, withDestinationPath: "New")
+        #expect(try await checkout.files().sorted() == ["New/Input.swift", "Sources"])
+    }
+
     @Test func checkoutAddsOnlyTheSelectedIgnoredPaths() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         let package = root.appending(path: "Generated/Local Package")
