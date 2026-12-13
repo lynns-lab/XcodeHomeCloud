@@ -1,8 +1,6 @@
 name: Xcode CI
 
 on:
-  push:
-    branches: [main]
   pull_request:
     branches: [main]
     types: [opened, synchronize, reopened, closed]
@@ -13,7 +11,7 @@ permissions:
 
 # A closed PR uses the same group but skips the VM. Its ref may already be main.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.number || (github.event_name == 'push' && github.ref) || github.run_id }}
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.number || github.run_id }}
   cancel-in-progress: true
 
 defaults:
@@ -94,7 +92,7 @@ jobs:
           python3 Scripts/check-runner-host.py "$RUNNER_TEMP/RunnerHost/XcodeHomeRunner.app" \
             "$RUNNER_TEMP/RunnerHost/XcodeHomeRunner.app/Contents/Helpers/xcode-runner"
       - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true'
+        if: success() && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true'
         with:
           path: ${{ runner.temp }}/PackageCAS
           key: ${{ steps.cache.outputs.cache-primary-key }}
