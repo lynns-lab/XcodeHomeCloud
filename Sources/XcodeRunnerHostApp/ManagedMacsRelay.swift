@@ -9,6 +9,7 @@ enum ManagedMacsRequest: Codable, Sendable {
     case read(refreshing: HostPairing.ID?)
     case listRunners
     case changePublic(PublicRunnerChange.Operation, target: PublicRunnerChange.Target, mac: HostPairing.ID)
+    case changeHostedVM(PublicRunnerChange.Operation, target: PublicRunnerChange.Target, mac: HostPairing.ID)
     case configurePool(HostExecutionPool.ConfigurationUpdate, mac: HostPairing.ID)
     case configureRunner(HostExecutionPool.ConfigurationUpdate, mac: HostPairing.ID)
     static func limits(_ update: HostExecutionPool.ConfigurationUpdate, mac: HostPairing.ID) -> Self {
@@ -265,6 +266,9 @@ struct RunnerMacStatus: Codable, Equatable, Identifiable, Sendable {
     func withNativeCapacity(from poll: [RunnerMacStatus]) -> Self {
         guard !isDedicatedVM, let sample = poll.first(where: { $0.id == id && !$0.isDedicatedVM }) else { return self }
         var latest = publicVM
+        if id != nil && sample.slots.state == "unknown" && sample.publicVM == nil {
+            latest?.state = .offline
+        }
         if let current = publicVM?.details?.hostSample.clock, publicVM?.state != .offline,
            let fresh = sample.publicVM, let next = fresh.details?.hostSample.clock,
            current.session == next.session, current.elapsed < next.elapsed {
@@ -408,8 +412,14 @@ final class ManagedMacsRelay {
             case .saveRunnerLabels(let labels, let mac):
                 try await relay(.saveRunnerLabels(labels), to: mac)
                 registrationsChanged = true
+            case .changeHostedVM(let operation, let target, let mac):
+                try await relay(.changeVM(operation, target: target), to: mac)
             case .changePublic(let operation, let target, let mac):
-                try await macs.changePublic(operation, target: target, of: mac)
+                // Older dashboards send dedicated-agent commands for whole-Mac pauses and storage moves.
+                guard let dedicated = macs.settings(of: mac), dedicated.publicVM?.target == target else {
+                    throw HostSettingsError("Update XcodeHomeRunner before changing a Mac with hosted VMs.")
+                }
+                try await dedicated.requestPublicChange(operation, target: target)
             case .setPaused(let isPaused, let mac):
                 try await relay(.setPaused(isPaused), to: mac)
             case .restartStoppingVMs(let mac):

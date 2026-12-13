@@ -1459,7 +1459,7 @@ extension HostLinkRequest {
             switch request {
             case .read(refreshing: nil), .discover, .pair, .confirmCode, .cancelPairing: HostLink.requestTimeout
             case .read, .listRunners: HostLink.requestTimeout * 3
-            case .changePublic, .configurePool, .configureRunner, .saveStorage, .saveXcode, .saveBuildService, .saveRunnerLabels, .setPaused, .restart, .restartStoppingVMs,
+            case .changePublic, .changeHostedVM, .configurePool, .configureRunner, .saveStorage, .saveXcode, .saveBuildService, .saveRunnerLabels, .setPaused, .restart, .restartStoppingVMs,
                  .remove:
                 PairedMacs.changeTimeout
             }

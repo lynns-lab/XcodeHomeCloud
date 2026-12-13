@@ -219,6 +219,8 @@ struct HostSettingsBridgeTests {
         #expect(merged.withNativeCapacity(from: [polledVM]).publicVM?.state == .waitingForMemory)
         #expect(polledVM.withNativeCapacity(from: [merged]).publicVM?.state == .waitingForMemory)
         #expect(capacity.withNativeCapacity(from: [polledVM]).publicVM == nil)
+        let failed = RunnerMacStatus(id: id, name: "Runner", slots: .init(state: "unknown", reason: "Timeout"))
+        #expect(merged.withNativeCapacity(from: [failed]).publicVM?.state == .offline)
         #expect(HostControl.Runners.summary(merged).contains("owner/Project"))
         let live = try fields(HostControl.Status.Output(dedicated))
         #expect(live["status"] as? [String: [String: String]] == ["online": [:]])

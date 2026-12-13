@@ -754,7 +754,10 @@ struct HostControl: AsyncParsableCommand {
             guard let target = (current.settings?.publicVM ?? current.publicVM)?.target else {
                 throw HostSettingsError("No active VM service on this Mac.")
             }
-            try write(try await managed(mac, on: host) { .changePublic(operation, target: target, mac: $0) })
+            try write(try await managed(mac, on: host) { id in
+                if current.settings?.publicVM?.target == target { return .changeHostedVM(operation, target: target, mac: id) }
+                return .changePublic(operation, target: target, mac: id)
+            })
         } else {
             guard let target = try await settings(host: host, mac: nil)?.publicVM?.target else {
                 throw HostSettingsError("No active VM service on this Mac.")
@@ -869,7 +872,7 @@ struct HostControl: AsyncParsableCommand {
         guard let mac else { return try await perform(.settings(request), on: host) }
         try write(try await managed(mac, on: host) { id in
             switch request {
-            case .changeVM(let operation, let target): .changePublic(operation, target: target, mac: id)
+            case .changeVM(let operation, let target): .changeHostedVM(operation, target: target, mac: id)
             case .saveJobOptions: throw HostSettingsError("Job defaults belong to the managing host.")
             case .read: .read(refreshing: id)
             case .configurePool(let changes), .configureRunner(let changes): .limits(changes, mac: id)
