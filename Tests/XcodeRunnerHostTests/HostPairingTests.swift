@@ -244,6 +244,60 @@ struct HostPairingTests {
         await macs.shutDown()
     }
 
+    @Test func dashboardRefreshKeepsEarlierRepliesWhenTheLastReadFails() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let host = managedMac(at: root)
+        let dashboard = PairedMacs(store: MemorySecretStore(), name: "Dashboard", role: .dashboard, browses: false)
+        let shown = try await pair(dashboard, with: host.management)
+        let (server, endpoint) = try await listener(key: shown.pairing.symmetricKey, identity: shown.id.uuidString) { request, reply, next in
+            guard case .settings(.read) = request else { throw HostLinkError.unexpectedReply }
+            try await reply(await host.answer(.read))
+            guard case .github(.read) = try await next() else { throw HostLinkError.unexpectedReply }
+            try await reply(await host.github.answer(.read))
+            guard case .macs(.read(refreshing: nil)) = try await next() else { throw HostLinkError.unexpectedReply }
+            try await reply(.refused("Inventory unavailable"))
+        }
+        defer { server.cancel() }
+        await dashboard.checkStatus(of: shown.id, at: endpoint)
+        #expect(dashboard.status(of: shown.id) == .unreachable("Inventory unavailable"))
+        #expect(dashboard.settings[shown.id]?.report != nil)
+        #expect(dashboard.settings[shown.id]?.github != nil)
+        await host.management.shutDown()
+        await dashboard.shutDown()
+    }
+
+    @Test func statusReadsSettingsOnceAndReportsFailedJobDefaults() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let manager = managedMac(at: root.appending(path: "Manager"))
+        let worker = managedMac(at: root.appending(path: "Worker"))
+        let macs = manager.managedMacs
+        let mac = try await pair(macs, with: worker.management)
+        try manager.saveJobOptions([.environment: [.init(name: "LANG", value: "fr")]])
+        let reads = Mutex(0)
+        let (server, endpoint) = try await listener(key: mac.pairing.symmetricKey, identity: mac.id.uuidString) { request, reply, _ in
+            switch request {
+            case .settings(.read):
+                reads.withLock { $0 += 1 }
+                try await reply(await worker.answer(.read))
+            case .syncJobOptions: try await reply(.refused("Could not save job defaults"))
+            default: throw HostLinkError.unexpectedReply
+            }
+        }
+        defer { server.cancel() }
+        await macs.checkStatus(of: mac.id, at: endpoint)
+        #expect(reads.withLock { $0 } == 1)
+        #expect(macs.status(of: mac.id) == .online)
+        #expect(macs.settings[mac.id]?.report != nil)
+        #expect(macs.settings[mac.id]?.jobOptionsSyncError == "Could not save job defaults")
+        await #expect(throws: HostLinkError.refused("Could not save job defaults")) {
+            try await macs.synchronizedSettings(of: mac, at: endpoint)
+        }
+        await worker.management.shutDown()
+        await macs.shutDown()
+    }
+
     @Test func aMacChangesEndpointsWhileReceivingJobDefaults() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -268,18 +322,18 @@ struct HostPairingTests {
             try await reply(try await answer(request))
         }
         let replacement = try await listener(key: mac.pairing.symmetricKey, identity: mac.id.uuidString) { request, reply, _ in
-            let snapshot = try await answer(request)
-            // This first read matches the latest defaults, but predates the write accepted at the old endpoint.
-            release.continuation.finish()
-            try await reply(snapshot)
+            try await reply(try await answer(request))
         }
         let first = Task { await macs.checkStatus(of: mac.id, at: old.endpoint) }
         var arrivals = requested.stream.makeAsyncIterator()
         _ = await arrivals.next()
         try manager.saveJobOptions([.environment: []])
-        await macs.checkStatus(of: mac.id, at: replacement.endpoint)
+        let moved = Task { await macs.checkStatus(of: mac.id, at: replacement.endpoint) }
+        try await waitUntil { macs.endpoint(for: mac) == replacement.endpoint }
+        // The old write completes after the endpoint changes. The new read must observe that write.
         release.continuation.finish()
         await first.value
+        await moved.value
 
         #expect(macs.status(of: mac.id) == .online)
         #expect(worker.jobOptions?.environment == [])
@@ -332,6 +386,43 @@ struct HostPairingTests {
         let reports = try await [one.value, two.value]
         #expect(concurrentReads.withLock { $0 } == 1)
         #expect(reports.allSatisfy { $0.jobOptions?.environment == options })
+        await worker.management.shutDown()
+        await macs.shutDown()
+    }
+
+    @Test func aReadAfterSavingLabelsDoesNotShareAnEarlierSnapshot() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let manager = managedMac(at: root.appending(path: "Manager"))
+        let worker = managedMac(at: root.appending(path: "Worker"))
+        let macs = manager.managedMacs
+        let mac = try await pair(macs, with: worker.management)
+        let hold = Mutex(false)
+        let captured = AsyncStream<Void>.makeStream()
+        let resume = AsyncStream<Void>.makeStream()
+        let runner = try await listener(key: mac.pairing.symmetricKey, identity: mac.id.uuidString) { request, reply, _ in
+            guard case .settings(let action) = request else { throw HostLinkError.unexpectedReply }
+            let snapshot = await worker.answer(action)
+            if case .read = action, hold.withLock({ $0 }) {
+                captured.continuation.yield(())
+                for await _ in resume.stream {}
+            }
+            try await reply(snapshot)
+        }
+        defer { runner.task.cancel() }
+        await macs.checkStatus(of: mac.id, at: runner.endpoint)
+        let settings = try #require(macs.settings[mac.id])
+        hold.withLock { $0 = true }
+        let earlier = Task { try await macs.synchronizedSettings(of: mac, at: runner.endpoint) }
+        var reads = captured.stream.makeAsyncIterator()
+        _ = await reads.next()
+        settings.runnerDraft.runnerLabels = "fast"
+        #expect(await macs.saveRunnerLabels(of: mac.id))
+        // Let the in-flight read finish once the second caller suspends on the main actor.
+        Task { @MainActor in resume.continuation.finish() }
+        let fresh = try await macs.synchronizedSettings(of: mac, at: runner.endpoint)
+        #expect(try await earlier.value.runnerLabels != fresh.runnerLabels)
+        #expect(fresh.runnerLabels == ["fast"])
         await worker.management.shutDown()
         await macs.shutDown()
     }
@@ -3732,6 +3823,40 @@ struct HostPairingTests {
             }
         }
         await management.shutDown()
+    }
+
+    @Test(arguments: [true, false])
+    func packageChunksUseBinaryEncodingOnlyWhenNegotiated(binary: Bool) async throws {
+        let key = SymmetricKey(size: .bits256)
+        let data = Data((0..<65536).map { UInt8(truncatingIfNeeded: $0) })
+        let (server, endpoint) = try await listener(key: key) { request, reply, _ in
+            guard case .packageData(let received) = request, received == data else { throw HostLinkError.unexpectedReply }
+            try await reply(.packageData(received))
+        }
+        defer { server.cancel() }
+        let tls = HostLink.clientTLS()
+        let options = binary ? tls.applicationProtocols([HostLink.chunkProtocol]) : tls
+        let connection = NetworkConnection(to: endpoint) { options }
+        try await HostLink.authenticate(connection, key: key, identity: "listener", as: .client)
+        let messages = HostLink.Messages<Versioned<HostLinkRequest>, Versioned<HostLinkReply>>(authenticated: connection)
+        #expect(messages.binaryChunks == binary)
+        let request = HostLinkRequest.packageData(data)
+        try await messages.send(Versioned(request, version: HostLink.version), isChunk: request.isChunk)
+        let header = try await connection.receive(exactly: 4).content
+        let count = header.reduce(0) { $0 << 8 | Int($1) }
+        let bytes = try await connection.receive(exactly: count).content
+        let answer: Versioned<HostLinkReply>
+        if binary {
+            #expect(bytes.count < data.base64EncodedData().count)
+            answer = try PropertyListDecoder().decode(Versioned<HostLinkReply>.self, from: bytes)
+        } else {
+            answer = try JSONDecoder().decode(Versioned<HostLinkReply>.self, from: bytes)
+        }
+        guard case .packageData(let returned) = answer.payload else {
+            Issue.record("Expected the package data.")
+            return
+        }
+        #expect(returned == data)
     }
 
     @Test func managementAuthenticatesEachTLS13ConnectionBeforeReadingRequests() async throws {
