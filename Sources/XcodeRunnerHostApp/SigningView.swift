@@ -1,4 +1,5 @@
 import AppKit
+import DistributionKit
 import SwiftUI
 import XcodeRunnerHostProtocol
 

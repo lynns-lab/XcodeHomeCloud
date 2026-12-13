@@ -5,11 +5,13 @@ import Subprocess
 import XcodeRunnerHostProtocol
 
 /// Write-only on the paired link. The persisted environment contains identifiers, never these bytes.
-struct SigningUpdate: Codable, Sendable {
-    var certificate: Data?
-    var password = ""
-    var apiKey: Data?
-    var profiles: [Data] = []
+package struct SigningUpdate: Codable, Sendable {
+    package var certificate: Data?
+    package var password = ""
+    package var apiKey: Data?
+    package var profiles: [Data] = []
+
+    package init() {}
 
     static func fingerprint(of data: Data, password: String, install: Bool) throws -> String {
         var items: CFArray?

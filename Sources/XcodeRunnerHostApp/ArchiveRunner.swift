@@ -1,4 +1,5 @@
-import CryptoKit
+import ArtifactStoreKit
+import DistributionKit
 import Foundation
 import Network
 import ParameterStoreKit
@@ -7,49 +8,12 @@ import XcodeRunnerHostProtocol
 import XcodeRunnerHostSupport
 import XcodeRunnerKit
 
-/// The only input that may cross the manager-to-runner link in addition to source bytes.
-struct ArchiveJob: Codable, Sendable {
-    let project: String
-    let scheme: String
-    let number: Int
-    let team: String
-    let bundleID: String
-    let bundleIDs: Set<String>
-    let version: String
-
-    init(_ plan: ArchivePlan) {
-        project = plan.environment.project
-        scheme = plan.environment.scheme
-        number = plan.number
-        team = plan.environment.teamID
-        bundleID = plan.environment.bundleID
-        bundleIDs = Set(plan.environment.profiles.keys)
-        version = plan.environment.version
-    }
-}
-
 enum ArchiveEvent: Codable, Sendable {
     case busy, accepted, bytes(Data), finished(String)
 }
 
-@MainActor
-protocol DistributionService {
-    func latest(_ environment: SigningEnvironment) async throws -> Int
-    func build(_ plan: ArchivePlan, to file: URL) async throws -> (digest: String, runner: String)
-    func upload(_ plan: ArchivePlan, file: URL, digest: String, willSend: @MainActor () async throws -> Void) async throws
-    func status(_ plan: ArchivePlan) async throws -> TestFlightStatus?
-}
-
 struct LocalDistributionService: DistributionService {
     unowned let settings: HostSettingsModel
-
-    @concurrent static func digest(_ url: URL) async throws -> String {
-        let input = try FileHandle(forReadingFrom: url)
-        defer { try? input.close() }
-        var hash = SHA256()
-        while let data = try input.read(upToCount: 1 << 20), !data.isEmpty { hash.update(data: data) }
-        return hash.finalize().map { String(format: "%02x", $0) }.joined()
-    }
 
     func latest(_ environment: SigningEnvironment) async throws -> Int {
         try await AppStoreConnect(environment, root: settings.installation.hostRoot).latest(environment)
@@ -101,7 +65,7 @@ struct LocalDistributionService: DistributionService {
                     catch { reasons.append(error.localizedDescription); continue }
                     try requireDispatch()
                     try await settings.runArchive(job, slot: slot, source: tar, result: file)
-                    return (try await Self.digest(file), HostPane.macName)
+                    return (try await ArtifactStore.digest(file), HostPane.macName)
                 }
             }
             guard busy else {
@@ -127,16 +91,16 @@ struct LocalDistributionService: DistributionService {
                 default: throw HostLinkError.unexpectedReply
                 }
                 try await beforeTransfer()
-                try await Self.stream(source) { data in try await link.send(.archiveChunk(data)) }
+                try await ArtifactStore.stream(source) { data in try await link.send(.archiveChunk(data)) }
                 try await link.send(.archiveChunk(Data()))
-                let output = try Self.output(result)
+                let output = try ArtifactStore.output(result)
                 defer { try? output.close() }
                 while true {
                     switch try await link.receive() {
                     case .archiveEvent(.bytes(let bytes)): try output.write(contentsOf: bytes)
                     case .archiveEvent(.finished(let digest)):
                         try output.synchronize()
-                        guard try await Self.digest(result) == digest else { throw HostSettingsError("Archive transfer failed verification.") }
+                        guard try await ArtifactStore.digest(result) == digest else { throw HostSettingsError("Archive transfer failed verification.") }
                         return digest
                     case .refused(let reason): throw HostSettingsError(reason)
                     default: throw HostLinkError.unexpectedReply
@@ -150,37 +114,28 @@ struct LocalDistributionService: DistributionService {
         }
     }
 
-    nonisolated static func output(_ url: URL) throws -> FileHandle {
-        let fd = open(url.path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
-        guard fd >= 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
-        return FileHandle(fileDescriptor: fd, closeOnDealloc: true)
-    }
-
-    @concurrent static func stream(_ url: URL, send: @Sendable (Data) async throws -> Void) async throws {
-        let file = try FileHandle(forReadingFrom: url)
-        defer { try? file.close() }
-        while let bytes = try file.read(upToCount: 256 * 1024), !bytes.isEmpty {
-            try Task.checkCancellation()
-            try await send(bytes)
-        }
-    }
-
-    @concurrent private static func copyArchive(_ file: URL, to copy: URL, expected: String) async throws {
-        try FileManager.default.copyItem(at: file, to: copy)
-        guard try await digest(copy) == expected else { throw HostSettingsError("Archive changed before signing.") }
-    }
-
     func upload(_ plan: ArchivePlan, file: URL, digest: String, willSend: @MainActor () async throws -> Void) async throws {
         let store = try AppStoreConnect(plan.environment, root: settings.installation.hostRoot)
         let developer = try settings.distributionDeveloperDirectory()
         try await settings.operations.withArchiveWorkspace { work, lease in
-            let tools = ArchiveTools(root: work, developer: developer, lease: lease)
-            let copy = work.appending(path: "Archive.zip")
-            try await Self.copyArchive(file, to: copy, expected: digest)
-            let package = try await tools.prepareUpload(plan, zip: copy)
-            guard try await store.status(plan) == nil else { throw HostSettingsError("The build is already on App Store Connect.") }
-            try await tools.upload(package, credentials: store.credentials, willSend: willSend)
+            try await ArchiveTools(root: work, developer: developer, lease: lease)
+                .deliver(plan, archive: file, digest: digest, store: store, willSend: willSend)
         }
+    }
+}
+
+extension HostSettingsModel: DistributionHost {
+    var isRunning: Bool { hostState == .running }
+
+    func authorizesDashboard(_ id: UUID) -> Bool {
+        management.manager == nil && hostState != .stopping && management.dashboards.contains { $0.id == id }
+    }
+
+    func hasPrivateRepository(_ id: Int) -> Bool { github.selectedPrivateRepository(id) != nil }
+    func canDistribute(_ environment: SigningEnvironment) -> Bool { github.canDistribute(environment) }
+
+    func releaseCommit(_ environment: SigningEnvironment) async throws -> String {
+        try await github.releaseCommit(environment)
     }
 }
 
@@ -220,7 +175,7 @@ extension HostSettingsModel {
             try await operations.withArchiveWorkspace { folder, _ in
                 let source = folder.appending(path: "Source.tar.gz")
                 let result = folder.appending(path: "Archive.zip")
-                let output = try LocalDistributionService.output(source)
+                let output = try ArtifactStore.output(source)
                 try await reply(.archiveEvent(.accepted))
                 while true {
                     guard case .archiveChunk(let bytes) = try await HostLink.within(.seconds(60), next) else { throw HostLinkError.unexpectedReply }
@@ -229,8 +184,8 @@ extension HostSettingsModel {
                 }
                 try output.close()
                 try await self.runArchive(job, slot: slot, source: source, result: result)
-                let digest = try await LocalDistributionService.digest(result)
-                try await LocalDistributionService.stream(result) { data in try await reply(.archiveEvent(.bytes(data))) }
+                let digest = try await ArtifactStore.digest(result)
+                try await ArtifactStore.stream(result) { data in try await reply(.archiveEvent(.bytes(data))) }
                 try await reply(.archiveEvent(.finished(digest)))
             }
         } catch HostAvailability.busy { try await reply(.archiveEvent(.busy)) }

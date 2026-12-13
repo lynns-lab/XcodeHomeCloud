@@ -1,3 +1,4 @@
+import DistributionKit
 import Foundation
 import Testing
 import XcodeRunnerHostProtocol

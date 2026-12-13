@@ -1,14 +1,22 @@
+import ArtifactStoreKit
 import Foundation
 import Subprocess
 import XcodeRunnerHostProtocol
+import XcodeRunnerHostSupport
 
 /// The runner creates the archive without a distribution identity. Only the manager exports and uploads it.
-struct ArchiveTools {
+package struct ArchiveTools {
     let root: URL
     let developer: String?
-    var lease: Int32?
+    let lease: Int32
     var archiveURL: URL { root.appending(path: "App.xcarchive") }
     var options: URL { root.appending(path: "ExportOptions.plist") }
+
+    package init(root: URL, developer: String?, lease: Int32) {
+        self.root = root
+        self.developer = developer
+        self.lease = lease
+    }
 
     private func command(_ executable: String, _ arguments: [String], step: String, capture: Bool = false, inheriting descriptor: Int32? = nil) async throws -> String {
         let log = root.appending(path: "build.log")
@@ -18,7 +26,7 @@ struct ArchiveTools {
         var environment = ["HOME": NSHomeDirectory(), "PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "GIT_TERMINAL_PROMPT": "0"]
         if let developer { environment["DEVELOPER_DIR"] = developer }
         var platform = PlatformOptions()
-        if let lease { platform.inheritRemoteOperation(lease, slot: descriptor) }
+        platform.inheritRemoteOperation(lease, slot: descriptor)
         let process = try await Subprocess.run(.path(.init(executable)), arguments: .init(arguments),
             environment: .custom(Dictionary(uniqueKeysWithValues: environment.map { (Environment.Key(stringLiteral: $0.key), $0.value) })),
             workingDirectory: .init(root.path), platformOptions: platform,
@@ -43,7 +51,7 @@ struct ArchiveTools {
                 "DEVELOPMENT_TEAM=\(job.team)", "CODE_SIGNING_ALLOWED=NO", "CURRENT_PROJECT_VERSION=\(job.number)"]
     }
 
-    func archive(_ job: ArchiveJob, source: URL, zip: URL, slot: Int32) async throws {
+    package func archive(_ job: ArchiveJob, source: URL, zip: URL, slot: Int32) async throws {
         let checkout = root.appending(path: "Source")
         try FileManager.default.createDirectory(at: checkout, withIntermediateDirectories: false)
         _ = try await command("/usr/bin/tar", ["-xzf", source.path, "-C", checkout.path, "--strip-components", "1"], step: "Open checkout")
@@ -130,5 +138,22 @@ struct ArchiveTools {
         try handle.write(contentsOf: data)
         try handle.seek(toOffset: 0)
         return handle
+    }
+}
+
+extension ArchiveTools {
+    @concurrent private static func copyArchive(_ file: URL, to copy: URL, expected: String) async throws {
+        try FileManager.default.copyItem(at: file, to: copy)
+        guard try await ArtifactStore.digest(copy) == expected else { throw HostSettingsError("Archive changed before signing.") }
+    }
+
+    @MainActor
+    package func deliver(_ plan: ArchivePlan, archive: URL, digest: String, store: AppStoreConnect,
+                         willSend: @MainActor () async throws -> Void) async throws {
+        let copy = root.appending(path: "Archive.zip")
+        try await Self.copyArchive(archive, to: copy, expected: digest)
+        let package = try await prepareUpload(plan, zip: copy)
+        guard try await store.status(plan) == nil else { throw HostSettingsError("The build is already on App Store Connect.") }
+        try await upload(package, credentials: store.credentials, willSend: willSend)
     }
 }

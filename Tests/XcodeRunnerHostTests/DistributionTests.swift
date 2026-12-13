@@ -1,4 +1,5 @@
-import CryptoKit
+import ArtifactStoreKit
+@testable import DistributionKit
 import Foundation
 import Testing
 import XcodeRunnerHostProtocol
@@ -18,7 +19,7 @@ struct DistributionTests {
         func build(_ plan: ArchivePlan, to file: URL) async throws -> (digest: String, runner: String) {
             builds += 1
             try Data(plan.commit.utf8).write(to: file, options: .withoutOverwriting)
-            return (try await LocalDistributionService.digest(file), "Private Mac")
+            return (try await ArtifactStore.digest(file), "Private Mac")
         }
 
         func upload(_ plan: ArchivePlan, file: URL, digest: String, willSend: @MainActor () async throws -> Void) async throws {
@@ -144,6 +145,32 @@ struct DistributionTests {
         }
     }
 
+    @Test func maintenanceRemovesOnlyExpiredArchivesAndRecoversAfterDeletion() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let service = Service()
+        let manager = DistributionManager(root: root, service: service)
+        let recent = run()
+        var expired = run()
+        expired.created = Date.distantPast
+        try await manager.execute(recent) { _ in }
+        try await manager.execute(expired) { _ in }
+        let file = root.appending(path: "Distribution.json")
+        let beforeCleanup = try Data(contentsOf: file)
+        await manager.maintain()
+        #expect(!FileManager.default.fileExists(atPath: root.appending(path: expired.id.uuidString + ".zip").path))
+        #expect(try Data(contentsOf: root.appending(path: recent.id.uuidString + ".zip")) == Data(recent.plan.commit.utf8))
+
+        // Resume after a crash between deleting the archive and saving the ledger.
+        try beforeCleanup.write(to: file, options: .atomic)
+        let restored = DistributionManager(root: root, service: service)
+        await restored.maintain()
+        let saved = try JSONDecoder().decode(DistributionLedger.self, from: Data(contentsOf: file))
+        #expect(saved.runs.filter(\.removed).map(\.id) == [expired.id])
+        #expect(saved.runs.filter(\.canUpload).map(\.id) == [recent.id])
+    }
+
     @Test func integerBuildNumbersAdvancePastDottedBuilds() throws {
         let latest = try AppStoreConnect.buildNumberFloor("42.3.1")
         var env = environment()
@@ -226,7 +253,8 @@ struct DistributionTests {
         env = environment()
         env.keyID = "../test"
         #expect(throws: HostSettingsError.self) { try env.validate() }
-        let update = SigningUpdate(apiKey: Data("invalid".utf8))
+        var update = SigningUpdate()
+        update.apiKey = Data("invalid".utf8)
         let old = environment()
         await #expect(throws: (any Error).self) { _ = try await update.prepare(old, previous: old) }
     }
