@@ -32,11 +32,12 @@ final class RunBrowser {
     var filter = Filter.all
 
     enum Filter: String, CaseIterable {
-        case all = "All", active = "In progress", failed = "Failed", succeeded = "Succeeded"
+        case all = "All", active = "In progress", attention = "Needs attention", failed = "Failed", succeeded = "Succeeded"
 
         func includes(_ run: HostRun) -> Bool {
             switch self {
             case .all: true
+            case .attention: run.cleanupWarning == true
             case .active: run.finishedAt == nil
             case .failed: run.state == .failed || run.state == .interrupted
             case .succeeded: run.state == .succeeded && !run.skipped
@@ -46,21 +47,25 @@ final class RunBrowser {
 
     enum Source: String, CaseIterable { case all = "All", mac = "Mac", github = "GitHub Actions" }
     enum ID: Hashable {
+        case distribution(UUID)
         case mac(HostRun.ID)
         case github(String, Int, Int64, Int?)
     }
     enum Item: Identifiable {
+        case distribution(DistributionRun)
         case mac(HostRun)
         case github(ActionsView.Selection)
 
         var id: ID {
             switch self {
+            case .distribution(let run): .distribution(run.id)
             case .mac(let run): .mac(run.id)
             case .github(let item): .github(item.source.login, item.source.repository.id, item.run.id, item.run.runAttempt)
             }
         }
         var date: Date {
             switch self {
+            case .distribution(let run): run.created
             case .mac(let run): run.requestedAt
             case .github(let item): item.run.createdAt
             }
@@ -79,6 +84,14 @@ final class RunBrowser {
         }
         var result: [Item] = []
         if source != .github {
+            for run in report?.distributions ?? [] where matches(run.title, run.plan.environment.repository, run.plan.commit, run.plan.environment.scheme) {
+                let attention = [.unknown, .compliance].contains(run.stage) || run.cleanupWarning != nil
+                switch filter {
+                case .attention where !attention, .succeeded where !run.stage.succeeded, .active where !run.stage.inProgress,
+                     .failed where run.stage.inProgress || run.stage.succeeded || attention: continue
+                default: result.append(.distribution(run))
+                }
+            }
             for r in report?.runs ?? [] where filter.includes(r) && matches(r.title, r.project, r.dashboard, r.runner ?? "") {
                 result.append(.mac(r))
             }
@@ -89,6 +102,7 @@ final class RunBrowser {
                     let action = ActionsView.Selection(source: current, run: run)
                     guard matches(action.title, action.source.repository.fullName, run.displayTitle ?? "", run.headBranch ?? "", run.headSha) else { continue }
                     switch filter {
+                    case .attention where run.conclusion != "action_required": continue
                     case .active where !["queued", "waiting", "pending", "requested", "in_progress"].contains(run.status ?? ""), .failed where action.status.state != .failed,
                          .succeeded where action.status.state != .succeeded: continue
                     default: result.append(.github(action))
@@ -266,6 +280,8 @@ struct RunsView: View {
             Group {
                 if let current {
                     switch current {
+                    case .distribution(let run):
+                        DistributionDetail(run: run, model: model, host: host, present: present).id(run.id)
                     case .mac(let run): detail(run).id(run.id)
                     case .github(let item): ActionsView(model: model, host: host, selection: item, watchesHost: false).id(current.id)
                     }
@@ -291,6 +307,7 @@ struct RunsView: View {
     private func open(_ ids: Set<RunBrowser.ID>, in rows: [RunBrowser.Item]) {
         guard let item = rows.first(where: { ids.contains($0.id) }) else { return }
         switch item {
+        case .distribution: browser.selected = item.id
         case .mac(let run): showRun(run)
         case .github(let action): showAction(action)
         }
@@ -299,6 +316,19 @@ struct RunsView: View {
     @ViewBuilder private func row(_ item: RunBrowser.Item) -> some View {
         HStack(alignment: .top, spacing: 8) {
             switch item {
+            case .distribution(let run):
+                let state: HostRun.State = run.stage.inProgress ? .running : run.stage.succeeded ? .succeeded :
+                    run.stage.checksApple ? .queued : .failed
+                Image(systemName: state.symbol).foregroundStyle(state.tint)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(run.title).font(.headline)
+                    Text(run.plan.environment.repository)
+                    HStack {
+                        Text(run.stage.rawValue)
+                        Spacer()
+                        Text(run.created, format: .relative(presentation: .numeric))
+                    }.font(.caption).foregroundStyle(.secondary)
+                }
             case .mac(let run):
                 Image(systemName: run.skipped ? "forward.end.circle" : run.state.symbol)
                     .foregroundStyle(run.skipped ? Color.secondary : run.state.tint).accessibilityLabel(run.outcome)

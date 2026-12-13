@@ -101,8 +101,8 @@ struct OverviewView: View {
                             }
                     }
                 }
-                if github.managerName == nil, let url = github.addOrganizationURL {
-                    Link("Add Organization…", destination: url)
+                if github.managerName == nil {
+                    Link("Add Organization…", destination: github.addOrganizationURL)
                         .accessibilityIdentifier("add-github-organization")
                 }
             } else if github.isConnecting {
@@ -167,20 +167,14 @@ struct OverviewView: View {
                             Text(name == github.accountLogin ? "\(name) · Personal" : name).tag(name)
                         }
                     }
-                    if let url = github.addOrganizationURL { Link("Add Organization…", destination: url) }
-                    if let url = github.ownerSettings?[currentOwner] {
+                    Link("Add Organization…", destination: github.addOrganizationURL)
+                    if let url = github.ownerSettings[currentOwner] {
                         Link("Manage \(currentOwner) on GitHub…", destination: url)
                     }
-                }
-                if github.supportsRepositoryEdits != true {
-                    ErrorText("Update XcodeHomeRunner on the managing host to edit each group separately.")
                 }
                 if let error = github.errorMessage { ErrorText(error) }
                 if model.canRetryRegistration {
                     Button("Retry Registration") { model.retryRegistration() }
-                } else if github.supportsRegistrationRetry != true && github.hasRegistrationError {
-                    Text("This host retries registration periodically. Update the host to retry immediately.")
-                        .font(.callout).foregroundStyle(.secondary)
                 }
                 if model.scope == .publicRunners, let runners = model.publicRunners,
                    !runners.contains(where: { ($0.details?.vmCount ?? 1) > 0 }) {
@@ -228,20 +222,18 @@ struct OverviewView: View {
                             }
                         )) {
                             Text(repository.fullName)
-                            if github.changedVisibility?.contains(repository.id) == true {
+                            if github.changedVisibility.contains(repository.id) {
                                 Text("Visibility changed. Deselect and save, then select again to authorize jobs.")
                             } else if github.savedRepositoryIDs.contains(repository.id), let state = model.publicAvailability(for: repository.id) {
                                 Text(state)
                             } else if repository.visibility == "internal" {
                                 Text("Internal · Native execution disabled")
-                            } else if repository.isPrivate == false && repository.visibility == nil {
-                                Text("Public · Older hosts can run jobs directly. Update the host before using runners.")
                             } else if model.scope == .other {
                                 Text("Visibility unverified · Runner registration unavailable")
                             }
                             if let status = statuses[repository.id] { registrationStatus(status) }
                         }
-                        .disabled(model.isSavingRepositories || github.isBusy || !isSignedIn || github.supportsRepositoryEdits != true)
+                        .disabled(model.isSavingRepositories || github.isBusy || !isSignedIn)
                     }
                 }
             }
@@ -293,14 +285,30 @@ final class EnvironmentsController: NSHostingController<EnvironmentsView>, Savin
 
 struct EnvironmentsView: View {
     let model: OverviewModel
-    @State private var selected: HostJobOptions.Kind? = .buildSettings
+    enum Selection: Hashable {
+        case shared(HostJobOptions.Kind)
+        case signing(Int)
+    }
+    @State private var selected: Selection? = .shared(.buildSettings)
+    @State private var remote: DistributionReport?
+    @State private var error: String?
+
+    private var repositories: [GitHubRepository] {
+        guard let github = model.github, github.managerName == nil else { return [] }
+        return github.repositories(in: .privateRunners).filter { github.savedRepositoryIDs.contains($0.id) }
+    }
 
     var body: some View {
         HSplitView {
             List(selection: $selected) {
                 Section("Shared · xcodebuild") {
-                    Label("Build Settings", systemImage: "hammer").tag(HostJobOptions.Kind.buildSettings)
-                    Label("Environment Variables", systemImage: "terminal").tag(HostJobOptions.Kind.environment)
+                    Label("Build Settings", systemImage: "hammer").tag(Selection.shared(.buildSettings))
+                    Label("Environment Variables", systemImage: "terminal").tag(Selection.shared(.environment))
+                }
+                Section("Private Repositories") {
+                    ForEach(repositories) { repo in
+                        Label(repo.fullName, systemImage: "lock").tag(Selection.signing(repo.id))
+                    }
                 }
             }
             .listStyle(.inset)
@@ -311,7 +319,13 @@ struct EnvironmentsView: View {
                 } else if let manager = model.github?.managerName {
                     ContentUnavailableView("Managed by \(manager)", systemImage: "desktopcomputer",
                         description: Text("Edit shared settings on \(manager)."))
-                } else if let kind = selected, model.jobOptions != nil {
+                } else if case .signing(let id) = selected, let repo = repositories.first(where: { $0.id == id }) {
+                    SigningView(repository: repo, settings: model.localManager,
+                                remote: remote?.environments.first { $0.id == id }) { request in
+                        remote = try await model.distributionReport(request)
+                    }.id(id)
+                    if let error { ErrorText(error) }
+                } else if case .shared(let kind) = selected, model.jobOptions != nil {
                     JobOptionsSection(model: model, kind: kind).id(kind)
                 } else if model.jobOptionsError == nil {
                     ContentUnavailableView("No shared settings", systemImage: "key",
@@ -322,6 +336,15 @@ struct EnvironmentsView: View {
             .padding().frame(minWidth: 300, maxWidth: .infinity, maxHeight: .infinity)
         }
         .task { await model.watch() }
+        .task(id: selected) {
+            guard case .signing = selected else { return }
+            error = nil
+            remote = nil
+            do {
+                let report = try await model.distributionReport()
+                if !Task.isCancelled { remote = report }
+            } catch { if !Task.isCancelled { self.error = error.localizedDescription } }
+        }
     }
 }
 

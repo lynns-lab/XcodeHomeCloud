@@ -340,7 +340,7 @@ actor RunnerProvisioner {
                 var local = try ownership.get()
                 knownRunners = Self.managedRunners(local: local, remote: remote)
                 for runner in local where knownRunners.contains(where: runner.matches) {
-                    if try runner.folder.supportsJobRegistration && runner.folder.unregisteringRepository() == String(repository.id) {
+                    if try runner.folder.unregisteringRepository() == String(repository.id) {
                         try await mac.retainRegistration(runner.folder.name)
                     }
                 }
@@ -621,10 +621,9 @@ actor RunnerProvisioner {
     }
 
     private func configureJobRunner(_ runner: LocalRunner, repository: GitHubRepository, labels: [String], developerDirectory: String?) async throws {
-        // Older paired Macs continue to run their original service until they upgrade.
         let directory = labels.contains(where: RunnerEnvironment.requiresSelectedXcode) ? developerDirectory : nil
         let needsWorkload = runner.job?.workloadLabel == nil && labels.contains { RunnerWorkload(rawValue: $0) != nil }
-        if runner.folder.supportsJobRegistration, runner.job?.labels != labels || runner.job?.developerDirectory != directory || needsWorkload {
+        if runner.job?.labels != labels || runner.job?.developerDirectory != directory || needsWorkload {
             try await mac.configureJobRunner(runner.folder.name, repositoryID: repository.id, labels: labels, developerDirectory: directory)
         }
     }

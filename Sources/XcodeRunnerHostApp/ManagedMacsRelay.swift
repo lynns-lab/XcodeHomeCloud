@@ -11,11 +11,7 @@ enum ManagedMacsRequest: Codable, Sendable {
     case changePublic(PublicRunnerChange.Operation, target: PublicRunnerChange.Target, mac: HostPairing.ID)
     case prepareVM(VMSetupRequest, mac: HostPairing.ID)
     case changeHostedVM(PublicRunnerChange.Operation, target: PublicRunnerChange.Target, mac: HostPairing.ID)
-    case configurePool(HostExecutionPool.ConfigurationUpdate, mac: HostPairing.ID)
     case configureRunner(HostExecutionPool.ConfigurationUpdate, mac: HostPairing.ID)
-    static func limits(_ update: HostExecutionPool.ConfigurationUpdate, mac: HostPairing.ID) -> Self {
-        update.vmCount == nil ? .configurePool(update, mac: mac) : .configureRunner(update, mac: mac)
-    }
     case saveStorage(directory: String, mac: HostPairing.ID)
     case saveXcode(developerDirectory: String?, mac: HostPairing.ID)
     case saveBuildService(path: String?, mac: HostPairing.ID)
@@ -188,8 +184,6 @@ struct PublicRunnerStatus: Codable, Equatable, Sendable {
         var vmCount: Int?
         var slots: [Slot]?
         var repositories: [Repository]?
-        var supportsNativeCheck: Bool?
-        /// Older VM-only agents never shared a Mac with a native service.
         var hosted: Bool?
     }
 
@@ -298,8 +292,8 @@ struct ManagedMacsReport: Codable, Equatable, Sendable {
     /// a read can be older than the answer to a change that was sent before it.
     let revision: Int
     let macs: [Mac]
-    /// Native capacity and public VM status, starting with the host. Older hosts only reported their pairings.
-    var runnerMacs: [RunnerMacStatus]?
+    /// Native capacity and public VM status, starting with the host.
+    var runnerMacs: [RunnerMacStatus]
     let message: String?
     /// Whether the host can pair with another Mac. A host that another Mac manages cannot.
     let canAddMacs: Bool
@@ -394,12 +388,12 @@ final class ManagedMacsRelay {
                 let own = RunnerMacStatus(name: host.management.name, slots: await host.readRunnerSlots())
                 let slots = [own] + (await peers)
                 var inventory = report(for: dashboard, on: host)
-                inventory.runnerMacs = inventory.runnerMacs?.map { $0.withNativeCapacity(from: slots) }
+                inventory.runnerMacs = inventory.runnerMacs.map { $0.withNativeCapacity(from: slots) }
                 return (.macs(inventory), false)
             case .read(let refreshing):
                 if let refreshing { await macs.refresh(refreshing) }
-            case .configurePool(let changes, let mac), .configureRunner(let changes, let mac):
-                try await relay(.limits(changes), to: mac)
+            case .configureRunner(let changes, let mac):
+                try await relay(.configureRunner(changes), to: mac)
                 // The dashboard sends a limit only when it was edited. This host's last read of the Mac may be older
                 // than the limit that the edit replaced, so it does not decide whether the limit changed.
                 registrationsChanged = changes.changesLimits
@@ -418,9 +412,8 @@ final class ManagedMacsRelay {
             case .changeHostedVM(let operation, let target, let mac):
                 try await relay(.changeVM(operation, target: target), to: mac)
             case .changePublic(let operation, let target, let mac):
-                // Older dashboards send dedicated-agent commands for whole-Mac pauses and storage moves.
                 guard let dedicated = macs.settings(of: mac), dedicated.publicVM?.target == target else {
-                    throw HostSettingsError("Update XcodeHomeRunner before changing a Mac with hosted VMs.")
+                    throw HostSettingsError("The public runner changed. Refresh its settings and try again.")
                 }
                 try await dedicated.requestPublicChange(operation, target: target)
             case .setPaused(let isPaused, let mac):

@@ -35,7 +35,7 @@ struct MacPaneView: View {
                 } else {
                     if model.report?.resourceSample != nil {
                         RunnerResourceGraphs(history: model.resourceHistory)
-                            .task(id: model.report?.supportsActivityHistory) { await model.watchActivity() }
+                            .task { await model.watchActivity() }
                     }
                     OverviewSection(model: model)
                     if let report = model.report, let draft = model.draft {
@@ -224,15 +224,13 @@ private struct OverviewSection: View {
         if let report = model.report, let draft = model.draft {
             @Bindable var draft = draft
             Section("Concurrency") {
-                TextField(report.additionalPoolStatus == nil ? "Maximum concurrent jobs" : "Simulator jobs", text: $draft.pool.capacityInput)
+                TextField("Simulator jobs", text: $draft.pool.capacityInput)
                     .disabled(model.isSaving(.pool))
                     .accessibilityIdentifier("execution-limit")
-                if report.additionalPoolStatus != nil {
-                    TextField("macOS builds and tests", text: $draft.pool.macOSInput)
-                        .disabled(model.isSaving(.pool))
-                    TextField("Short checks", text: $draft.pool.checksInput)
-                        .disabled(model.isSaving(.pool))
-                }
+                TextField("macOS builds and tests", text: $draft.pool.macOSInput)
+                    .disabled(model.isSaving(.pool))
+                TextField("Short checks", text: $draft.pool.checksInput)
+                    .disabled(model.isSaving(.pool))
                 if let setup = report.vmSetup, (report.poolStatus?.configuration.vmCount ?? 0) == 0 {
                     VMSetupRow(model: model, status: setup)
                 } else if let maximum = report.maximumVMCount {
@@ -356,30 +354,25 @@ private struct XcodeSection: View {
             }
             .disabled(model.isSaving(.xcode))
             .accessibilityIdentifier("xcode-for-jobs")
-            if report.supportsSimulatorRuntimes == true {
-                Button("Simulator Runtimes…") { showsRuntimes = true }
-                    .sheet(isPresented: $showsRuntimes) { SimulatorRuntimesView(model: model) }
-            }
+            Button("Simulator Runtimes…") { showsRuntimes = true }
+                .sheet(isPresented: $showsRuntimes) { SimulatorRuntimesView(model: model) }
             if let problem = model.savedXcodeProblem { ErrorText(problem) }
             if let error = report.xcodeError { ErrorText(error) }
             if let error = draft.errors[.xcode] { ErrorText(error) }
-            // A Mac that runs a version without the setting reports none.
-            if report.reportsBuildService {
-                TextField("Build service", text: $draft.buildService, prompt: Text("None"))
-                    .disabled(model.isSaving(.buildService))
-                    .accessibilityIdentifier("build-service")
-                if model.canChooseFiles {
-                    HStack {
-                        Spacer()
-                        Button("Choose…") { model.chooseBuildService() }
-                            .disabled(model.isSaving(.buildService))
-                            .accessibilityIdentifier("choose-build-service")
-                    }
+            TextField("Build service", text: $draft.buildService, prompt: Text("None"))
+                .disabled(model.isSaving(.buildService))
+                .accessibilityIdentifier("build-service")
+            if model.canChooseFiles {
+                HStack {
+                    Spacer()
+                    Button("Choose…") { model.chooseBuildService() }
+                        .disabled(model.isSaving(.buildService))
+                        .accessibilityIdentifier("choose-build-service")
                 }
-                if let problem = model.savedBuildServiceProblem { ErrorText(problem) }
-                if let error = report.buildServiceError { ErrorText(error) }
-                if let error = draft.errors[.buildService] { ErrorText(error) }
             }
+            if let problem = model.savedBuildServiceProblem { ErrorText(problem) }
+            if let error = report.buildServiceError { ErrorText(error) }
+            if let error = draft.errors[.buildService] { ErrorText(error) }
         }
     }
 }

@@ -51,9 +51,6 @@ final class PairedMacSettings {
         let change = PublicRunnerChange(id: UUID(), operation: operation)
         let (answers, reply) = AsyncStream<PublicRunnerChange.Receipt>.makeStream()
         if case .checkNativeRunners = operation {
-            guard publicVM?.details?.supportsNativeCheck == true else {
-                throw HostSettingsError("Update the public runner to check native registrations.")
-            }
             guard pendingCheck == nil else { throw HostSettingsError("A registration check is already in progress.") }
             pendingCheck = (change, target, reply)
         } else {
@@ -200,10 +197,6 @@ final class PairedMacSettings {
             changes = try runnerDraft.pool.changes(isNewPool: report.isNewPool)
         } catch {
             runnerDraft.errors[.pool] = error.localizedDescription
-            return false
-        }
-        if (changes.macOSJobs != nil || changes.checkJobs != nil), report.additionalPoolStatus == nil {
-            runnerDraft.errors[.pool] = "Update XcodeHomeRunner on \(macName) to configure macOS jobs."
             return false
         }
         let saved = await save(.pool, on: macName) { try await send(changes) }
@@ -435,9 +428,7 @@ final class PairedMacs: MacList {
     func endpoint(for mac: PairedMac) -> NWEndpoint? { endpoints[mac.id] }
     /// Every management service found, by pairing ID. A Mac advertises its new pairing before this host saves it.
     private var advertised: [HostPairing.ID: NWEndpoint] = [:]
-    /// The found services that advertise no version. Those Macs run a version from before messages carried one, and
-    /// do not answer a message that does.
-    private var unversioned: Set<HostPairing.ID> = []
+    private var advertisedMismatches: [HostPairing.ID: VersionMismatch] = [:]
     @ObservationIgnored private var statusChecks: [HostPairing.ID: Task<Void, Never>] = [:]
     private(set) var isShuttingDown = false
     private var browsing: Task<Void, Never>?
@@ -487,7 +478,6 @@ final class PairedMacs: MacList {
         if mac(id)?.pairing.needsPairing == true { return .rejected }
         if browsingError != nil { return .checking }
         let status = statuses[id] ?? .notFound
-        // Older dashboards use this field to decide whether to expose cached native settings.
         if status == .online, settings[id]?.publicVM != nil { return .notFound }
         return status
     }
@@ -500,7 +490,7 @@ final class PairedMacs: MacList {
             WaitingMac(
                 id: mac.id, name: mac.name,
                 // The Mac answers only its own version, so the Macs could not exchange settings after they paired.
-                mismatch: mac.version < HostLink.oldestVersion ? .older : nil
+                mismatch: VersionMismatch(theirs: mac.version, own: version)
             )
         }
     }
@@ -715,7 +705,7 @@ final class PairedMacs: MacList {
         guard let mac = pairableMacs.first(where: { $0.id == id }) else {
             throw HostLinkError.unreachable("The Mac is no longer waiting to pair.")
         }
-        guard mac.version >= HostLink.oldestVersion else { throw HostLinkError.incompatible(.older) }
+        if let mismatch = VersionMismatch(theirs: mac.version, own: version) { throw HostLinkError.incompatible(mismatch) }
         return try await pair(at: mac.endpoint).listed
     }
 
@@ -965,8 +955,7 @@ final class PairedMacs: MacList {
                     if let error = current.jobOptionsReadError { throw HostSettingsError(error) }
                     if current.jobOptions == desired { return (current, nil) }
                     guard current.jobOptions != nil else {
-                        if desired == HostJobOptions() { return (current, nil) }
-                        throw HostSettingsError("Update XcodeHomeRunner on \(mac.name) to receive this host’s job defaults.")
+                        throw HostSettingsError("Could not read job defaults on \(mac.name).")
                     }
                     let reply = try await send(.syncJobOptions(desired), to: mac, at: endpoint)
                     if case .refused(let reason) = reply { throw HostLinkError.refused(reason) }
@@ -1045,7 +1034,7 @@ final class PairedMacs: MacList {
                 report = update.report
                 settings[id]?.jobOptionsSyncError = update.syncError?.localizedDescription
             case .dashboard:
-                guard !unversioned.contains(id) else { throw HostLinkError.incompatible(.older) }
+                if let mismatch = advertisedMismatches[id] { throw HostLinkError.incompatible(mismatch) }
                 // One refresh owns one authenticated connection. Keep earlier replies if a later read fails.
                 try await HostLink.exchange(
                     with: endpoint, key: mac.pairing.symmetricKey, identity: id.uuidString, version: version
@@ -1090,7 +1079,7 @@ final class PairedMacs: MacList {
     func applyPoolConfiguration(of id: HostPairing.ID) async -> Bool {
         guard let mac = mac(id), let settings = settings[id] else { return false }
         return await settings.applyPoolConfiguration(on: mac.name) { changes in
-            try await self.requestSettings(.limits(changes), from: mac)
+            try await self.requestSettings(.configureRunner(changes), from: mac)
         }
     }
 
@@ -1173,16 +1162,21 @@ final class PairedMacs: MacList {
         if let endpoint = endpoints[id] { await checkStatus(of: id, at: endpoint) }
     }
 
-    /// Sends a request to a paired Mac. A Mac that advertises no version does not answer a message that carries one,
-    /// so it is not asked.
     private func send(
         _ request: HostLinkRequest, to mac: PairedMac, at endpoint: NWEndpoint, timeout: Duration = HostLink.requestTimeout
     ) async throws -> HostLinkReply {
-        guard !unversioned.contains(mac.id) else { throw HostLinkError.incompatible(.older) }
+        if let mismatch = advertisedMismatches[mac.id] { throw HostLinkError.incompatible(mismatch) }
         return try await HostLink.send(
             request, to: endpoint, key: mac.pairing.symmetricKey, identity: mac.id.uuidString, version: version,
             timeout: timeout
         )
+    }
+
+    func distribution(_ request: DistributionRequest, on host: PairedMac) async throws -> DistributionReport {
+        guard case .distribution(let report) = try await dashboardReply(.distribution(request), from: host) else {
+            throw HostLinkError.unexpectedReply
+        }
+        return report
     }
 
     func dashboardReply(_ request: HostLinkRequest, from host: PairedMac) async throws -> HostLinkReply {
@@ -1368,11 +1362,14 @@ final class PairedMacs: MacList {
 
     private func managementServicesChanged(_ found: [Bonjour.Endpoint]) {
         advertised = [:]
-        unversioned = []
+        let previous = advertisedMismatches
+        advertisedMismatches = [:]
         for service in found {
             guard let value = service.txtRecord[HostLink.pairingKeyName], let id = UUID(uuidString: value) else { continue }
             advertised[id] = service.nwEndpoint
-            if service.txtRecord[HostLink.versionKeyName] == nil { unversioned.insert(id) }
+            let remote = service.txtRecord[HostLink.versionKeyName].flatMap { Int($0) } ?? 0
+            advertisedMismatches[id] = VersionMismatch(theirs: remote, own: version)
+            if advertisedMismatches[id] != previous[id] { setEndpoint(nil, for: id) }
         }
         advertisedServicesChanged()
     }
@@ -1486,14 +1483,14 @@ extension HostLinkRequest {
         switch self {
         case .runs, .settings(.read), .github(.read):
             HostLink.requestTimeout
-        case .actions, .settings, .syncJobOptions, .github, .runnerAdmission, .retirePublicRunner, .publicRepositories, .publicRunner, .publicRunnerReport, .fetchPackage, .packageData, .packageEnd:
+        case .distribution, .buildArchive, .archiveChunk, .actions, .settings, .syncJobOptions, .github, .runnerAdmission, .retirePublicRunner, .publicRepositories, .publicRunner, .publicRunnerReport, .fetchPackage, .packageData, .packageEnd:
             PairedMacs.changeTimeout
         case .macs(let request):
             // The host reads or changes one of its Macs before it answers, within its own time limits.
             switch request {
             case .read(refreshing: nil), .discover, .pair, .confirmCode, .cancelPairing: HostLink.requestTimeout
             case .read, .listRunners: HostLink.requestTimeout * 3
-            case .prepareVM, .changePublic, .changeHostedVM, .configurePool, .configureRunner, .saveStorage, .saveXcode, .saveBuildService, .saveRunnerLabels, .setPaused, .restart, .restartStoppingVMs,
+            case .prepareVM, .changePublic, .changeHostedVM, .configureRunner, .saveStorage, .saveXcode, .saveBuildService, .saveRunnerLabels, .setPaused, .restart, .restartStoppingVMs,
                  .remove:
                 PairedMacs.changeTimeout
             }

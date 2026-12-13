@@ -68,8 +68,8 @@ extension HostSettingsReport {
     }
 
     private var nativeActivityTitle: String {
-        if let slots = runnerSlots, slots.state == "unknown" || slots.state == "unavailable" {
-            return slots.reason ?? slots.state.capitalized
+        if runnerSlots.state == "unknown" || runnerSlots.state == "unavailable" {
+            return runnerSlots.reason ?? runnerSlots.state.capitalized
         }
         guard hostState == .running else { return stateTitle }
         guard let counts = jobCounts, poolError == nil else { return isPaused ? "Paused" : jobSummary }

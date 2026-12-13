@@ -232,7 +232,7 @@ struct RunnerFolder: Codable, Sendable {
     private let installationOwner: Reading<String?>
     /// `nil` when the folder has no registration settings or their presence could not be read.
     private let registrationSettings: Reading<Registration>?
-    private let jobSettings: Reading<RunnerDirectory.JobRegistration?>?
+    private let jobSettings: Reading<RunnerDirectory.JobRegistration?>
 
     init(reading directory: RunnerDirectory) {
         jobSettings = Reading(directory.jobRegistration)
@@ -260,8 +260,7 @@ struct RunnerFolder: Codable, Sendable {
     func unregisteringRepository() throws -> String? { try unregistering.get() }
     func incompleteInstallationOwner() throws -> String? { try installationOwner.get() }
 
-    var supportsJobRegistration: Bool { jobSettings != nil }
-    func jobRegistration() throws -> RunnerDirectory.JobRegistration? { try jobSettings?.get() }
+    func jobRegistration() throws -> RunnerDirectory.JobRegistration? { try jobSettings.get() }
 
     func registration() throws -> Registration {
         guard try registered.get(), let registrationSettings else {

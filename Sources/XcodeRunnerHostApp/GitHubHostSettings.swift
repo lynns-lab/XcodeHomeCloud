@@ -288,7 +288,6 @@ final class GitHubHostSettings {
             signInCode: deviceAuthorization.map { .init(userCode: $0.userCode, verificationURI: $0.verificationURI) },
             isBusy: isBusy, canReloadRepositories: canReloadRepositories, canDisconnect: canDisconnect,
             isLoadingRepositories: isLoadingRepositories, isSavingSelection: isSavingSelection, isSynchronizing: isSynchronizing,
-            supportsRegistrationRetry: true,
             selectableRepositories: selectableRepositories, hasListedRepositories: !repositories.isEmpty,
             savedRepositoryIDs: savedRepositoryIDs,
             runnerStatuses: runnerStatuses.map(RepositoryRunnerReport.init),
@@ -300,7 +299,6 @@ final class GitHubHostSettings {
                       url.scheme == "https", url.host == "github.com" else { return nil }
                 return (login, url)
             }, uniquingKeysWith: { first, _ in first }),
-            supportsRepositoryEdits: true,
             changedVisibility: changedVisibility
         )
     }
@@ -701,6 +699,48 @@ final class GitHubHostSettings {
         } catch {
             return .refused(error.localizedDescription)
         }
+    }
+
+    func distributionRepository(_ id: Int) -> GitHubRepository? {
+        guard management?.manager == nil, !isShuttingDown, account != nil,
+              let approved = configuration.repositories.first(where: { $0.id == id }),
+              approvedScope(approved) == .privateRunners, !changedVisibility.contains(id) else { return nil }
+        return selectableRepositories.first { $0.id == id && $0.allowsNativeRunner }
+    }
+
+    func canDistribute(_ env: SigningEnvironment) -> Bool {
+        distributionRepository(env.id)?.fullName == env.repository
+    }
+
+    func downloadRelease(_ plan: ArchivePlan, to file: URL) async throws {
+        guard canDistribute(plan.environment) else { throw HostSettingsError("Select a verified private repository on this host.") }
+        let generation = accountGeneration
+        try await authenticated { token in
+            var request = URLRequest(url: URL(string: "https://api.github.com/repositories/\(plan.environment.id)/tarball/\(plan.commit)")!)
+            request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
+            request.cachePolicy = .reloadIgnoringLocalCacheData
+            let (download, response) = try await URLSession(configuration: .ephemeral).download(for: request)
+            defer { try? FileManager.default.removeItem(at: download) }
+            guard let response = response as? HTTPURLResponse, response.statusCode == 200 else {
+                throw HostSettingsError("GitHub could not provide the release source. Check Contents read access.")
+            }
+            guard generation == accountGeneration, canDistribute(plan.environment) else { throw GitHubError.authenticationChanged }
+            try await Self.moveRelease(download, to: file)
+        }
+    }
+
+    @concurrent private static func moveRelease(_ download: URL, to file: URL) async throws {
+        try FileManager.default.moveItem(at: download, to: file)
+    }
+
+    func releaseCommit(_ env: SigningEnvironment) async throws -> String {
+        guard canDistribute(env) else { throw HostSettingsError("Select a verified private repository on this host.") }
+        let generation = accountGeneration
+        let sha = try await authenticated { token in
+            try await client.releaseCommit(env, accessToken: token)
+        }
+        guard generation == accountGeneration, canDistribute(env) else { throw GitHubError.authenticationChanged }
+        return sha
     }
 
     func actions(in repository: Int, attempt: ActionAttempt?) async -> HostLinkReply {

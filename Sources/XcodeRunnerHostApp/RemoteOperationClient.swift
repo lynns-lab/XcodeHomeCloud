@@ -498,7 +498,7 @@ final class RemoteOperationProgress: Sendable {
         case connecting(String)
         case selectingRunner
         case waitingForSlot
-        case transferring(String?)
+        case transferring(String)
         case waitingForStart(String)
 
         var message: String {
@@ -506,7 +506,7 @@ final class RemoteOperationProgress: Sendable {
             case .connecting(let host): "Connecting to \(host)"
             case .selectingRunner: "Looking for an eligible runner"
             case .waitingForSlot: "Waiting for an eligible slot"
-            case .transferring(let runner): runner.map { "Transferring checkout to \($0)" } ?? "Transferring checkout"
+            case .transferring(let runner): "Transferring checkout to \(runner)"
             case .waitingForStart(let runner): "Checkout sent. Waiting for \(runner) to start"
             }
         }
@@ -631,8 +631,6 @@ enum RemoteOperationClient {
         private let renewals: (stream: AsyncStream<Void>, continuation: AsyncStream<Void>.Continuation)?
         private(set) var token: UUID?
         private var monitored: Bool { token != nil }
-        private var legacy: Bool
-        private var incompatible = false
         private var failure: (any Error)?
         private var pendingAdmission: AsyncStream<any Error>.Continuation?
         private var retryDeadline: ContinuousClock.Instant?
@@ -672,14 +670,12 @@ enum RemoteOperationClient {
             close()
         }
 
-        init(relayKeepalives: Bool = false, legacy: Bool = false) {
+        init(relayKeepalives: Bool = false) {
             renewals = relayKeepalives ? AsyncStream.makeStream(bufferingPolicy: .bufferingNewest(1)) : nil
-            self.legacy = legacy
         }
 
         func connect(_ id: UUID, to host: PairedMac, at endpoint: NWEndpoint) async throws -> UUID? {
             try check()
-            guard !incompatible else { return nil }
             if connection == nil {
                 let (stream, signal) = AsyncStream<Void>.makeStream()
                 ready = stream
@@ -691,35 +687,18 @@ enum RemoteOperationClient {
                         ready = nil
                     }
                     do {
-                        if !legacy {
-                            let acknowledge: @MainActor @Sendable (UUID) -> Void = { token in
-                                self.token = token
-                                signal.finish()
-                            }
-                            do {
-                                do { try await monitor(id, on: host, at: endpoint, ready: acknowledge) }
-                                catch let error as HostLinkError where !monitored && error.isConnectionFailure {
-                                    // No waiter has been requested yet. Retry a failed handshake once.
-                                    try await Task.sleep(for: .seconds(1))
-                                    try await monitor(id, on: host, at: endpoint, ready: acknowledge)
-                                }
-                                return
-                            } catch HostLinkError.incompatible(.older) where !monitored {
-                                legacy = true
-                            }
-                        }
-                        try await HostLink.exchange(with: endpoint, key: host.pairing.symmetricKey, identity: host.id.uuidString) { link in
-                            try await HostLink.within(HostLink.requestTimeout) {
-                                try await link.send(.operation(.holdSubmission(id)))
-                                guard case .completed = try await link.receive() else { throw HostLinkError.unexpectedReply }
-                            }
+                        let acknowledge: @MainActor @Sendable (UUID) -> Void = { token in
+                            self.token = token
                             signal.finish()
-                            _ = try await link.receive()
                         }
-                    } catch HostLinkError.incompatible(.older) {
-                        incompatible = true
+                        do { try await monitor(id, on: host, at: endpoint, ready: acknowledge) }
+                        catch let error as HostLinkError where !monitored && error.isConnectionFailure {
+                            // No waiter has been requested yet. Retry a failed handshake once.
+                            try await Task.sleep(for: .seconds(1))
+                            try await monitor(id, on: host, at: endpoint, ready: acknowledge)
+                        }
                     } catch {
-                        if !legacy && !Task.isCancelled { fail(error) }
+                        if !Task.isCancelled { fail(error) }
                     }
                 }
             }
@@ -740,7 +719,7 @@ enum RemoteOperationClient {
                     guard case .completed = answer else { throw unexpected(answer) }
                 }
                 await ready(token)
-                let _: Void = try await withKeepalive(to: link, enabled: true, pulses: pulses) {
+                let _: Void = try await withKeepalive(to: link, pulses: pulses) {
                     throw unexpected(try await link.receive())
                 }
             }
@@ -804,7 +783,7 @@ enum RemoteOperationClient {
         } catch HostLinkError.timedOut {
             throw HostLinkError.unreachable("\(host.name) was not found on the local network.")
         }
-        guard found.version >= HostLink.oldestVersion else { throw HostLinkError.incompatible(.older) }
+        if let mismatch = VersionMismatch(theirs: found.version, own: HostLink.version) { throw HostLinkError.incompatible(mismatch) }
         return found.endpoint
     }
 
@@ -856,10 +835,9 @@ enum RemoteOperationClient {
     }
 
     private static func withKeepalive<Result: Sendable>(
-        to link: HostLink.Exchange, enabled: Bool, pulses: AsyncStream<Void>? = nil,
+        to link: HostLink.Exchange, pulses: AsyncStream<Void>? = nil,
         _ body: @escaping @Sendable () async throws -> Result
     ) async throws -> Result {
-        guard enabled else { return try await body() }
         return try await withThrowingTaskGroup(of: Result.self) { group in
             group.addTask { try await body() }
             group.addTask {
@@ -900,7 +878,6 @@ enum RemoteOperationClient {
         let operation = RemoteOperation(
             repository: checkout.repository, name: checkout.name, directory: checkout.directory, command: command,
             submission: submission,
-            supportsKeepalive: true,
             submissionHold: await hold?.token,
             githubRepository: checkout.githubRepository
         )
@@ -913,10 +890,10 @@ enum RemoteOperationClient {
         let results: ReceivedResults
         do {
             results = try await exchange(request, with: host, at: endpoint, version: version, hold: hold, progress: progress) { accepted, exchange in
-                guard case .operation(.accepted(let hostCheckout, let hostOutput, let runner, let keepalive)) = accepted else {
+                guard case .operation(.accepted(let hostCheckout, let hostOutput, let runner)) = accepted else {
                     throw unexpected(accepted)
                 }
-                let received = try await withKeepalive(to: exchange, enabled: keepalive == true) {
+                let received = try await withKeepalive(to: exchange) {
                     let received = try await receiveResults(
                         afterSending: checkout, to: exchange, hostCheckout: hostCheckout, hostOutput: hostOutput, runner: runner,
                         workflow: workflow, outputDirectory: outputDirectory, includePaths: includePaths, hold: hold,
@@ -969,15 +946,14 @@ enum RemoteOperationClient {
     }
 
     private static func receiveResults(
-        afterSending checkout: Checkout, to exchange: HostLink.Exchange, hostCheckout: String, hostOutput: String, runner: String?,
+        afterSending checkout: Checkout, to exchange: HostLink.Exchange, hostCheckout: String, hostOutput: String, runner: String,
         workflow: WorkflowInvocation?, outputDirectory: URL, includePaths: [String], hold: SubmissionHold?, progress: RemoteOperationProgress?,
         output: @Sendable (Data) throws -> Void
     ) async throws -> ReceivedResults {
         progress?.show(.transferring(runner))
         try await send(checkout.files(including: includePaths, excludingResultsIn: outputDirectory),
                        of: checkout, workflow: workflow, through: exchange)
-        if let runner { progress?.show(.waitingForStart(runner)) }
-        else { progress?.finish() }
+        progress?.show(.waitingForStart(runner))
         var rewriter = PathRewriter([
             (hostCheckout, checkout.root.path(percentEncoded: false)), (hostOutput, outputDirectory.path(percentEncoded: false)),
         ])

@@ -242,12 +242,35 @@ final class HostManagement {
                             return
                         }
                         try await reply(settings.github.actions(in: repository, attempt: attempt))
+                    case .archiveChunk:
+                        try await reply(.refused("Start an archive first."))
+                    case .buildArchive(let job):
+                        guard role == .manager, let settings = await self.settings, await settings.management.manager?.id == pairing.id else {
+                            try await reply(.refused("Only the managing Mac can schedule an archive."))
+                            return
+                        }
+                        try await settings.acceptArchive(job, next: next, reply: reply)
+                    case .distribution(let request):
+                        guard role == .dashboard, let settings = await self.settings, await settings.management.manager == nil else {
+                            try await reply(.refused("Only a dashboard paired to the managing host can request distribution."))
+                            return
+                        }
+                        let answer: HostLinkReply
+                        do { answer = .distribution(try await settings.distribution.answer(request, from: pairing.id, settings: settings)) }
+                        catch { answer = .refused(error.localizedDescription) }
+                        try await reply(answer)
                     case .runs:
                         guard role == .dashboard, let settings = await self.settings else {
                             try await reply(.refused("Only paired dashboards can read run history."))
                             return
                         }
-                        try await reply(.runs(await settings.operations.history.report()))
+                        var report = await settings.operations.history.report()
+                        let deliveries = await settings.distribution.history(settings: settings)
+                        if !deliveries.isEmpty { report.distributions = deliveries }
+                        if let warning = await settings.distribution.issue {
+                            report.warning = [report.warning, warning].compactMap { $0 }.joined(separator: " ")
+                        }
+                        try await reply(.runs(report))
                     case .runners(let request):
                         guard role == .manager, let github = await self.settings?.github else {
                             try await reply(.refused(role == .manager
@@ -256,13 +279,11 @@ final class HostManagement {
                             return
                         }
                         try await reply(await github.answer(request))
-                    case .operation(.holdSubmission(let id)), .operation(.monitorSubmission(let id, _)):
+                    case .operation(.monitorSubmission(let id, let token)):
                         guard let settings = await self.settings else {
                             try await reply(.refused("This Mac cannot hold an execution request."))
                             return
                         }
-                        let token: UUID?
-                        if case .operation(.monitorSubmission(_, let hold)) = request { token = hold } else { token = nil }
                         try await settings.operations.holdSubmission(id, from: pairing.id, token: token, next: next, reply: reply)
                     case .operation(.start(let operation)):
                         guard case .xcode(let build) = operation.command, role == .dashboard, let settings = await self.settings else {
@@ -369,7 +390,7 @@ final class HostManagement {
                 try await withThrowingTaskGroup { group in
                     group.addTask {
                         try await HostLink.acceptPairing(
-                            name: self.name, hostID: self.hostID, role: role,
+                            name: self.name, hostID: self.hostID, role: role, version: self.version,
                             advertising: self.advertises
                                 ? .bonjour(name: self.name, type: HostLink.pairingService, txtRecord: txtRecord) : nil,
                             ready: { port in await self.pairingListenerIsReady(port, window: window.id) },
@@ -526,7 +547,7 @@ final class HostManagement {
     /// Records whether a paired Mac's request came from a version of the app that this Mac reads.
     private func connected(_ id: HostPairing.ID, version: Int) {
         guard listeners[id] != nil else { return }
-        versionMismatches[id] = version >= HostLink.oldestVersion ? nil : .older
+        versionMismatches[id] = VersionMismatch(theirs: version, own: self.version)
     }
 
     private func closePairingWindow(_ window: UUID, message: String?) {

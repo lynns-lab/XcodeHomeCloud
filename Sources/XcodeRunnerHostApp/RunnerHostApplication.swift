@@ -652,6 +652,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate {
                 remoteOperationMaintenance = Task {
                     while !Task.isCancelled {
                         await settings.operations.recoverLeftovers()
+                        await settings.distribution.maintain()
                         do { try await Task.sleep(for: .seconds(300)) } catch { break }
                     }
                 }
@@ -959,6 +960,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate {
                     print("VM cleanup did not finish before host shutdown.")
                 }
             }
+            await settings.distribution.shutdown()
             await settings.github.shutDown()
             await settings.management.shutDown()
             await settings.managedMacsRelay.shutDown()

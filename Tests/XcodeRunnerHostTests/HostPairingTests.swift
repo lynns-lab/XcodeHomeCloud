@@ -170,7 +170,7 @@ struct HostPairingTests {
             try await HostLink.exchange(with: try local(management.managementPort), key: SymmetricKey(size: .bits256),
                                         identity: mac.id.uuidString, forOperation: true) { link in
                 try await HostLink.within(HostLink.requestTimeout) {
-                    try await link.send(.operation(.holdSubmission(UUID())))
+                    try await link.send(.operation(.monitorSubmission(UUID(), hold: UUID())))
                     return try await link.receive()
                 }
             }
@@ -380,12 +380,14 @@ struct HostPairingTests {
         }
         var callers = started.stream.makeAsyncIterator()
         _ = await callers.next()
-        let options = [HostJobOptions.Entry(name: "LANG", value: "fr")]
+        let options = [HostJobOptions.Entry(name: "DEVELOPER_DIR", value: "")]
         try manager.saveJobOptions([.environment: options])
         resumeRead.continuation.finish()
         let reports = try await [one.value, two.value]
         #expect(concurrentReads.withLock { $0 } == 1)
         #expect(reports.allSatisfy { $0.jobOptions?.environment == options })
+        #expect(try manager.distributionDeveloperDirectory() == "")
+        #expect(try worker.distributionDeveloperDirectory() == "")
         await worker.management.shutDown()
         await macs.shutDown()
     }
@@ -1600,10 +1602,10 @@ struct HostPairingTests {
         let native = try #require(pane.report)
         var slowPoll = host.managedMacsRelay.report(for: shown.id, on: host)
         let priorCapacity = await host.managedMacs.readRunnerSlots()
-        slowPoll.runnerMacs = [try #require(slowPoll.runnerMacs?.first)] + priorCapacity
+        slowPoll.runnerMacs = [try #require(slowPoll.runnerMacs.first)] + priorCapacity
         await dashboard.checkStatus(of: shown.id, at: hostEndpoint)
         model.pane = .settings(.runners)
-        try model.showRunners(slowPoll, on: shown.id)
+        model.showRunners(slowPoll, on: shown.id)
         #expect(model.inventory(for: shown.id)?.last == priorCapacity.last)
         model.pane = .settings(.managedMac(mac.id))
 
@@ -1636,7 +1638,6 @@ struct HostPairingTests {
             cpuCount: 6, memoryBytes: 12 * 1024 * 1024 * 1024, volumeFreeBytes: 50_000_000_000,
             guest: .init(macOS: "27.2.1", xcode: "27.3", preflight: usage), hostSample: latest, isPaused: false
         )
-        details.supportsNativeCheck = true
         let poolReport = HostLinkRequest.publicRunnerReport(repositoryID: nil, state: .waitingForJob, details: details, activity: [first, latest])
         let plan = try await HostLink.send(poolReport, to: endpoint, key: mac.pairing.managerKey, identity: mac.id.uuidString)
         guard case .publicRunnerPlan(let repositories, change: nil) = plan else {
@@ -1785,10 +1786,10 @@ struct HostPairingTests {
         // Dashboards that predate VM status use this field to decide whether native settings are editable.
         #expect(inventory.macs.first?.status != .online)
         #expect(pane.connection?.status == .online)
-        try model.showRunners(slowPoll, on: shown.id)
+        model.showRunners(slowPoll, on: shown.id)
         #expect(model.inventory(for: shown.id)?.last?.publicVM == pane.publicVM)
-        try model.showRunners(inventory, on: shown.id)
-        let status = try #require(inventory.runnerMacs?.last)
+        model.showRunners(inventory, on: shown.id)
+        let status = try #require(inventory.runnerMacs.last)
         #expect(status.publicVM == pane.publicVM)
         #expect(status.slots.available == 0 && status.slots.workloads == nil)
         #expect(HostControl.Runners.summary(status).contains(repository.fullName))
@@ -1822,7 +1823,7 @@ struct HostPairingTests {
         _ = await runner.answer(.saveRunnerLabels(["new"]))
         await host.managedMacs.checkStatus(of: mac.id, at: nativeEndpoint)
         await dashboard.checkStatus(of: shown.id, at: hostEndpoint)
-        try model.showRunners(inventory, on: shown.id)
+        model.showRunners(inventory, on: shown.id)
         #expect(model.inventory(for: shown.id)?.last?.publicVM == nil)
         #expect(pane.draft?.runnerLabels == "new")
         #expect(!pane.hasEdits)
@@ -1937,8 +1938,8 @@ struct HostPairingTests {
             Issue.record("The host did not return its runner Macs.")
             return
         }
-        #expect(inventory.runnerMacs?.map(\.name) == [shown.name, managed.name])
-        let pausedSlots = try #require(inventory.runnerMacs?.last?.slots)
+        #expect(inventory.runnerMacs.map(\.name) == [shown.name, managed.name])
+        let pausedSlots = try #require(inventory.runnerMacs.last?.slots)
         #expect(pausedSlots.state == "paused" && pausedSlots.available == 0 && pausedSlots.limit == 2)
         #expect(pausedSlots.active == 0 && pausedSlots.waiting == 0)
         #expect(pausedSlots.workloads?.map(\.limit) == [2, 0, 0])
@@ -2733,36 +2734,6 @@ struct HostPairingTests {
         }
     }
 
-    @Test func forwardedWaiterLivesUntilTheManagerReleasesItsConnection() async throws {
-        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: root) }
-        let manager = managedMac(at: root.appending(path: "Manager"))
-        let worker = managedMac(at: root.appending(path: "Worker"), operationKeepaliveTimeout: .seconds(3))
-        worker.storageDidBecomeAvailable(try worker.installation.initializeStorage())
-        try await worker.pool.configure(maximumConcurrentJobs: 1)
-        let mac = try await pair(manager.managedMacs, with: worker.management)
-        try await waitUntil { worker.management.managementPort != nil }
-        let endpoint = try local(worker.management.managementPort)
-        let submission = RemoteOperation.Submission(id: UUID(), requestedAt: Date())
-        let job = RemoteOperation(repository: "Project", name: "Project", directory: "", command: .xcode(.init(.build)),
-                                  submission: submission)
-        try await worker.pool.withSlot {
-            try await HostLink.exchange(with: endpoint, key: mac.pairing.symmetricKey, identity: mac.id.uuidString) { link in
-                try await link.send(.operation(.holdSubmission(submission.id)))
-                guard case .completed = try await link.receive() else { throw HostLinkError.unexpectedReply }
-                let reply = try await HostLink.send(.operation(.startIfAvailable(job, allowRuntimeDownload: false)),
-                    to: endpoint, key: mac.pairing.symmetricKey, identity: mac.id.uuidString)
-                guard case .operation(.busy) = reply else { throw HostLinkError.unexpectedReply }
-                // A legacy manager can take longer than the keepalive deadline to try another Mac.
-                try await Task.sleep(for: .seconds(6))
-                #expect(try await worker.pool.status()?.waitingJobCount == 1)
-            }
-            try await waitUntil { try await worker.pool.status()?.waitingJobCount == 0 }
-        }
-        await worker.management.shutDown()
-        await manager.managedMacs.shutDown()
-    }
-
     @Test(arguments: [false, true])
     func dashboardWaitersReleaseAcrossMacsWhenTheHoldEnds(silent: Bool) async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
@@ -3295,7 +3266,7 @@ struct HostPairingTests {
                 Issue.record("The host did not return its runner Macs.")
                 return
             }
-            let runner = try #require(inventory.runnerMacs?.first)
+            let runner = try #require(inventory.runnerMacs.first)
             let slots = runner.slots
             #expect(slots.state == "available" && slots.available == 4 && slots.limit == 6)
             #expect(slots.active == 1 && slots.waiting == 12)
@@ -3360,12 +3331,11 @@ struct HostPairingTests {
         let logs = worker.installation.logsDirectory.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: logs, withIntermediateDirectories: true)
 
-        let operation = RemoteOperation(repository: "test", name: "Project", directory: "", command: .xcode(.init(.test)),
-                                        supportsKeepalive: true)
+        let operation = RemoteOperation(repository: "test", name: "Project", directory: "", command: .xcode(.init(.test)))
         let started = Output()
         let detachedPID = worker.installation.hostRoot.appending(path: "detached-pid")
         try await RemoteOperationClient.exchange(.dispatch(operation, allowRuntimeDownload: false), with: shown, at: endpoint) { accepted, link in
-            guard case .operation(.accepted(_, _, "Runner", true)) = accepted else { throw HostLinkError.unexpectedReply }
+            guard case .operation(.accepted(_, _, "Runner")) = accepted else { throw HostLinkError.unexpectedReply }
             // An empty tar archive is enough for the fixture tool.
             try await link.send(.operation(.files(Data(repeating: 0, count: 1024))))
             try await link.send(.operation(.filesEnd))
@@ -3413,8 +3383,7 @@ struct HostPairingTests {
         if invalidResults {
             try Data().write(to: host.installation.hostRoot.appending(path: "invalid-detached-result"))
         }
-        let operation = RemoteOperation(repository: "test", name: "Project", directory: "", command: .xcode(.init(.test)),
-                                        supportsKeepalive: true)
+        let operation = RemoteOperation(repository: "test", name: "Project", directory: "", command: .xcode(.init(.test)))
         let detachedPID = host.installation.hostRoot.appending(path: "detached-pid")
         let pid = try await RemoteOperationClient.exchange(.dispatch(operation, allowRuntimeDownload: false), with: shown, at: endpoint) { _, link in
             try await link.send(.operation(.files(Data(repeating: 0, count: 1024))))
@@ -3451,7 +3420,7 @@ struct HostPairingTests {
         try await host.pool.configure(maximumConcurrentJobs: 1)
         let operation = RemoteOperation(repository: "test", name: "Project", directory: "", command: .xcode(.init(.build)))
         try await RemoteOperationClient.exchange(.dispatch(operation, allowRuntimeDownload: false), with: shown, at: endpoint) { accepted, link in
-            guard case .operation(.accepted(_, _, _, nil)) = accepted else { throw HostLinkError.unexpectedReply }
+            guard case .operation(.accepted) = accepted else { throw HostLinkError.unexpectedReply }
             try await link.send(.operation(.files(Data("Not a tar archive.".utf8))))
             try await link.send(.operation(.filesEnd))
             guard case .refused(let reason) = try await link.receive(), reason.contains("could not unpack the checkout") else {
@@ -3464,97 +3433,20 @@ struct HostPairingTests {
         await host.management.shutDown()
     }
 
-    @Test func remoteCommandsKeepTheFlatMessageFormatOfPairedMacs() throws {
-        let build = #"{"repository":"repo","name":"App","directory":"","action":"build-for-testing","arguments":["--scheme=App"]}"#
-        let workflow = #"""
-        {"repository":"repo","name":"App","directory":"","action":"workflow","arguments":[],
-         "workflow":{"file":"ci.yml","event":"push","repository":"owner/App","sha":"abc","ref":"main",
-                     "base":"main","definition":"jobs: {}","localWorkflows":{},"output":"json"}}
-        """#
-        for message in [build, workflow] {
-            let data = Data(message.utf8)
-            let operation = try JSONDecoder().decode(RemoteOperation.self, from: data)
-            let encoded = try JSONEncoder().encode(operation)
-            let original = try #require(JSONSerialization.jsonObject(with: data) as? NSDictionary)
-            #expect(try original.isEqual(JSONSerialization.jsonObject(with: encoded)))
-        }
-    }
-
-    @Test func macsThatRunDifferentVersionsWorkTogether() async throws {
-        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: root) }
-        let managerStore = MemorySecretStore()
-        let managed = managedMac(at: root)
-        let management = managed.management
-        let macs = PairedMacs(store: managerStore, name: "Manager", role: .manager, browses: false)
-        let mac = try await pair(macs, with: management)
-        try await waitUntil { management.managementPort != nil }
-        let endpoint = try local(management.managementPort)
-
-        // The managing host is updated first, and still reads and changes the Mac.
-        let updated = PairedMacs(
-            store: managerStore, name: "Manager", role: .manager, browses: false, version: HostLink.version + 1
-        )
-        await updated.checkStatus(of: mac.id, at: endpoint)
-        #expect(updated.status(of: mac.id) == .online)
-        #expect(management.versionMismatches.isEmpty)
-        let settings = try #require(updated.settings[mac.id])
-        settings.runnerDraft.runnerLabels = "fast"
-        #expect(await updated.saveRunnerLabels(of: mac.id))
-        #expect(managed.runnerLabels == ["fast"])
-
-        // A request that only the newer version has fails by itself, and the Mac answers the next one.
-        let connection = NetworkConnection(to: endpoint) { HostLink.clientTLS() }
-        try await HostLink.authenticate(connection, key: mac.pairing.symmetricKey, identity: mac.id.uuidString, as: .client)
-        let requests = HostLink.Messages<Versioned<LaterRequest>, Versioned<HostLinkReply>>(connection: connection, limit: HostLink.messageLimit)
-        try await requests.send(Versioned(LaterRequest.later, version: HostLink.version + 1))
-        let unknown = try await requests.receive()
-        #expect(unknown.version == HostLink.version)
-        guard case .unsupported? = unknown.payload else {
-            Issue.record("The Mac answered a request that it cannot read with \(String(describing: unknown.payload))")
-            return
-        }
-        try await requests.send(Versioned(LaterRequest.settings(.read), version: HostLink.version + 1))
-        guard case .settings? = try await requests.receive().payload else {
-            Issue.record("The Mac did not answer the request after the one that it could not read")
-            return
-        }
-
-        // A message that only the newer version has is answered the same way after a request that takes several.
+    @Test func mismatchedConnectionsNeverSendOrHandleRequests() async throws {
         let key = SymmetricKey(size: .bits256)
-        let waiting = try await listener(key: key) { _, reply, next in
-            _ = try await next()
-            try await reply(.completed)
+        let (server, endpoint) = try await listener(key: key) { _, _, _ in
+            Issue.record("A mismatched connection reached the request handler.")
         }
-        let following = NetworkConnection(to: waiting.endpoint) { HostLink.clientTLS() }
-        try await HostLink.authenticate(following, key: key, identity: "listener", as: .client)
-        let followUp = HostLink.Messages<Versioned<LaterRequest>, Versioned<HostLinkReply>>(connection: following, limit: HostLink.messageLimit)
-        try await followUp.send(Versioned(LaterRequest.settings(.read), version: HostLink.version + 1))
-        try await followUp.send(Versioned(LaterRequest.later, version: HostLink.version + 1))
-        guard case .unsupported? = try await followUp.receive().payload else {
-            Issue.record("The Mac did not say that it cannot read a following message")
-            return
+        defer { server.cancel() }
+        for offset in [-1, 1] {
+            let expected: VersionMismatch = offset < 0 ? .newer : .older
+            await #expect(throws: HostLinkError.incompatible(expected)) {
+                try await HostLink.exchange(with: endpoint, key: key, identity: "listener", version: HostLink.version + offset) { _ in
+                    Issue.record("The sender was allowed to start a mismatched request.")
+                }
+            }
         }
-        waiting.task.cancel()
-
-        // The newer Mac names the Mac to update for the request that its version does not have.
-        let older = try await listener(key: key) { _, reply, _ in try await reply(.unsupported) }
-        await #expect(throws: HostLinkError.incompatible(.older)) {
-            try await HostLink.send(
-                .settings(.read), to: older.endpoint, key: key, identity: "listener", version: HostLink.version + 1
-            )
-        }
-        older.task.cancel()
-
-        // Macs of different versions pair.
-        let other = HostManagement(store: MemorySecretStore(), name: "Other", advertises: false)
-        let paired = try await pair(updated, with: other)
-        #expect(other.manager?.id == paired.id)
-        await other.shutDown()
-
-        await management.shutDown()
-        await macs.shutDown()
-        await updated.shutDown()
     }
 
     @Test func aMacWhoseVersionIsNotReadSaysWhichOneToUpdate() async throws {
@@ -3568,10 +3460,16 @@ struct HostPairingTests {
         try await waitUntil { management.managementPort != nil }
         let endpoint = try local(management.managementPort)
 
-        // The Mac is updated, and the managing host still runs a version from before the Mac's oldest one. The Mac
-        // does not answer it, and each Mac names the other one's version.
+        let updated = PairedMacs(
+            store: managerStore, name: "Manager", role: .manager, browses: false, version: HostLink.version + 1
+        )
+        await updated.checkStatus(of: mac.id, at: endpoint)
+        #expect(updated.status(of: mac.id) == .incompatible(.older))
+        #expect(management.versionMismatches == [mac.id: .newer])
+        #expect(updated.settings[mac.id]?.report == nil)
+
         let outdated = PairedMacs(
-            store: managerStore, name: "Manager", role: .manager, browses: false, version: HostLink.oldestVersion - 1
+            store: managerStore, name: "Manager", role: .manager, browses: false, version: HostLink.version - 1
         )
         await outdated.checkStatus(of: mac.id, at: endpoint)
         #expect(outdated.status(of: mac.id) == .incompatible(.newer))
@@ -3586,7 +3484,7 @@ struct HostPairingTests {
         // A Mac that waits to pair with such a version is listed with the reason, and does not pair.
         macs.discoverPairableMacs()
         macs.pairableMacsChanged([
-            .init(id: "waiting", name: "Waiting", endpoint: endpoint, version: HostLink.oldestVersion - 1),
+            .init(id: "waiting", name: "Waiting", endpoint: endpoint, version: HostLink.version - 1),
         ])
         #expect(macs.waitingMacs == [WaitingMac(id: "waiting", name: "Waiting", mismatch: .older)])
         await #expect(throws: HostLinkError.incompatible(.older)) { try await macs.pair(with: "waiting") }
@@ -3596,35 +3494,16 @@ struct HostPairingTests {
         await #expect(throws: HostLinkError.refused("Other runs a newer version of XcodeHomeRunner. Update Manager to pair.")) {
             try await outdated.pair(at: waiting)
         }
+        await #expect(throws: HostLinkError.refused("Manager runs a newer version of XcodeHomeRunner. Update Other to pair.")) {
+            try await updated.pair(at: waiting)
+        }
         #expect(other.manager == nil)
         await other.shutDown()
 
         await management.shutDown()
         await macs.shutDown()
+        await updated.shutDown()
         await outdated.shutDown()
-    }
-
-    @Test func aReportFromANewerVersionIsReadWithWhatThisVersionDoesNotKnow() throws {
-        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: root) }
-        let managed = managedMac(at: root)
-        managed.runners = [
-            RunnerSettingsRow(directory: root.appending(path: "runner"), name: "runner", state: .running, configurationError: nil),
-        ]
-        var report = try #require(
-            JSONSerialization.jsonObject(with: JSONEncoder().encode(HostSettingsReport(managed))) as? [String: Any]
-        )
-        // A newer version adds a value, and names states that this version does not have.
-        report["laterValue"] = ["enabled": true]
-        report["hostState"] = "Updating"
-        var runner = try #require((report["runners"] as? [[String: Any]])?.first)
-        runner["state"] = "Draining"
-        report["runners"] = [runner]
-
-        let read = try JSONDecoder().decode(HostSettingsReport.self, from: JSONSerialization.data(withJSONObject: report))
-        #expect(read.hostState.rawValue == "Updating")
-        #expect(read.runners.map(\.state.rawValue) == ["Draining"])
-        #expect(read.runners.map(\.name) == ["runner"])
     }
 
     @Test func aMacRefusesAPairingRequestForAnotherRole() async throws {
@@ -3749,7 +3628,7 @@ struct HostPairingTests {
                         = try await messages.receive() else { return }
                 let result = try XWingMLKEM768X25519.PublicKey(rawRepresentation: publicKey).encapsulate()
                 let hostID = UUID()
-                try await messages.send(.encapsulation(result.encapsulated, name: "Impostor", hostID: hostID))
+                try await messages.send(.encapsulation(result.encapsulated, name: "Impostor", hostID: hostID, version: version))
                 guard case .reveal(let nonce) = try await messages.receive() else { return }
                 let agreement = try PairingAgreement(
                     secret: result.sharedSecret, binding: HostLink.channelBinding(connection),
@@ -3825,8 +3704,7 @@ struct HostPairingTests {
         await management.shutDown()
     }
 
-    @Test(arguments: [true, false])
-    func packageChunksUseBinaryEncodingOnlyWhenNegotiated(binary: Bool) async throws {
+    @Test func packageChunksUseBinaryEncoding() async throws {
         let key = SymmetricKey(size: .bits256)
         let data = Data((0..<65536).map { UInt8(truncatingIfNeeded: $0) })
         let (server, endpoint) = try await listener(key: key) { request, reply, _ in
@@ -3834,25 +3712,17 @@ struct HostPairingTests {
             try await reply(.packageData(received))
         }
         defer { server.cancel() }
-        let tls = HostLink.clientTLS()
-        let options = binary ? tls.applicationProtocols([HostLink.chunkProtocol]) : tls
-        let connection = NetworkConnection(to: endpoint) { options }
+        let connection = NetworkConnection(to: endpoint) { HostLink.clientTLS() }
         try await HostLink.authenticate(connection, key: key, identity: "listener", as: .client)
-        let messages = HostLink.Messages<Versioned<HostLinkRequest>, Versioned<HostLinkReply>>(authenticated: connection)
-        #expect(messages.binaryChunks == binary)
+        let messages = HostLink.Messages<HostLinkRequest, HostLinkReply>(authenticated: connection)
         let request = HostLinkRequest.packageData(data)
-        try await messages.send(Versioned(request, version: HostLink.version), isChunk: request.isChunk)
+        try await messages.send(request, isChunk: request.isChunk)
         let header = try await connection.receive(exactly: 4).content
         let count = header.reduce(0) { $0 << 8 | Int($1) }
         let bytes = try await connection.receive(exactly: count).content
-        let answer: Versioned<HostLinkReply>
-        if binary {
-            #expect(bytes.count < data.base64EncodedData().count)
-            answer = try PropertyListDecoder().decode(Versioned<HostLinkReply>.self, from: bytes)
-        } else {
-            answer = try JSONDecoder().decode(Versioned<HostLinkReply>.self, from: bytes)
-        }
-        guard case .packageData(let returned) = answer.payload else {
+        #expect(bytes.count < data.base64EncodedData().count)
+        let answer = try PropertyListDecoder().decode(HostLinkReply.self, from: bytes)
+        guard case .packageData(let returned) = answer else {
             Issue.record("Expected the package data.")
             return
         }
@@ -3872,11 +3742,11 @@ struct HostPairingTests {
         try await HostLink.authenticate(first, key: key, identity: "listener", as: .client)
         let metadata = try #require(first.metadata(definition: NWProtocolTLS.definition) as? NWProtocolTLS.Metadata)
         #expect(sec_protocol_metadata_get_negotiated_tls_protocol_version(metadata.securityProtocolMetadata) == .TLSv13)
-        let request = Versioned(HostLinkRequest.settings(.read), version: HostLink.version)
-        typealias Client = HostLink.Messages<Versioned<HostLinkRequest>, Versioned<HostLinkReply>>
+        let request = HostLinkRequest.settings(.read)
+        typealias Client = HostLink.Messages<HostLinkRequest, HostLinkReply>
         let messages = Client(connection: first, limit: HostLink.messageLimit)
         try await messages.send(request)
-        guard case .completed? = try await messages.receive().payload else {
+        guard case .completed = try await messages.receive() else {
             Issue.record("Expected an authenticated reply.")
             return
         }
@@ -3897,12 +3767,6 @@ struct HostPairingTests {
         }
         #expect(handled.withLock { $0 } == 1)
     }
-}
-
-/// The requests of a later version: one that this version does not have, and one that it has.
-private enum LaterRequest: Codable, Sendable {
-    case later
-    case settings(HostSettingsRequest)
 }
 
 /// Installs that a managed Mac ran, each leaving a hosted runner as the installer does.

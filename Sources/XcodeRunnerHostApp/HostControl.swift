@@ -90,7 +90,7 @@ struct HostControl: AsyncParsableCommand {
             let update = HostExecutionPool.ConfigurationUpdate(
                 maximumConcurrentJobs: maximumJobs, simulatorRetention: retention, macOSJobs: macOSJobs, checkJobs: checkJobs, vmCount: vmCount
             )
-            if !update.isEmpty { requests.append(.limits(update)) }
+            if !update.isEmpty { requests.append(.configureRunner(update)) }
             if let xcode { requests.append(.saveXcode(developerDirectory: xcode == "system" ? nil : xcode)) }
             if let buildService { requests.append(.saveBuildService(path: buildService == "none" ? nil : buildService)) }
             if let storage = nativeStorage ?? storage { requests.append(.saveStorage(directory: storage)) }
@@ -124,11 +124,6 @@ struct HostControl: AsyncParsableCommand {
                 }
                 try await HostControl.setVMCount(vmCount, mac: name, on: host)
                 return
-            }
-            if macOSJobs != nil || checkJobs != nil {
-                guard try await HostControl.settings(host: host, mac: mac.mac)?.additionalPoolStatus != nil else {
-                    throw HostSettingsError("Update XcodeHomeRunner on the selected Mac to configure macOS jobs.")
-                }
             }
             for request in settingsRequests { try await HostControl.perform(request, host: host, mac: mac.mac) }
             if let selection { try await HostControl.perform(.github(.selectRepositoriesWithPrivateRunners(selection)), on: host) }
@@ -446,7 +441,7 @@ struct HostControl: AsyncParsableCommand {
                 }
                 try HostControl.write(choices.map {
                     Entry(id: $0.id, fullName: $0.fullName, selected: report.savedRepositoryIDs.contains($0.id),
-                          requiresReauthorization: report.changedVisibility?.contains($0.id))
+                          requiresReauthorization: report.changedVisibility.contains($0.id))
                 })
                 return
             }
@@ -454,7 +449,7 @@ struct HostControl: AsyncParsableCommand {
             guard matches.count == 1, let choice = matches.first else {
                 throw HostSettingsError("Reload GitHub repositories and check the name and visibility of \(repository).")
             }
-            if action == .add, report.changedVisibility?.contains(choice.id) == true {
+            if action == .add, report.changedVisibility.contains(choice.id) {
                 throw HostSettingsError("Repository visibility changed. Remove \(choice.fullName) and add it again with --visibility \(visibility.rawValue) to authorize jobs.")
             }
             let edits = RepositoryEdits(scope: scope, login: login, added: action == .add ? [choice.id] : [],
@@ -591,7 +586,7 @@ struct HostControl: AsyncParsableCommand {
 
             private enum CodingKeys: String, CodingKey {
                 case id, name, status, readAt, buildProvenance, publicVM
-                case vmSetup, maximumVMCount, activeVMJobs, vmError, runnerSlots, resourceSample, supportsActivityHistory, additionalPoolStatus, hostState, isPaused
+                case vmSetup, maximumVMCount, activeVMJobs, vmError, runnerSlots, resourceSample, additionalPoolStatus, hostState, isPaused
                 case runnerLabels, environmentLabels, runners, runnerScanError, poolStatus, hasLoadedPoolStatus
                 case poolError, simulatorPoolError, configurationCleanupError
                 case savedStorageDirectory, activeStorageDirectory, externalVolumes, storageError
@@ -627,10 +622,9 @@ struct HostControl: AsyncParsableCommand {
                 try container.encodeIfPresent(report.vmSetup, forKey: .vmSetup)
                 try container.encodeIfPresent(report.vmError, forKey: .vmError)
                 try container.encodeIfPresent(report.maximumVMCount, forKey: .maximumVMCount)
-                try container.encodeIfPresent(report.runnerSlots, forKey: .runnerSlots)
+                try container.encode(report.runnerSlots, forKey: .runnerSlots)
                 try container.encodeIfPresent(report.resourceSample, forKey: .resourceSample)
-                try container.encodeIfPresent(report.supportsActivityHistory, forKey: .supportsActivityHistory)
-                try container.encodeIfPresent(report.additionalPoolStatus, forKey: .additionalPoolStatus)
+                try container.encode(report.additionalPoolStatus, forKey: .additionalPoolStatus)
                 try container.encode(report.hostState, forKey: .hostState)
                 try container.encode(report.isPaused, forKey: .isPaused)
                 try container.encode(report.runnerLabels, forKey: .runnerLabels)
@@ -651,9 +645,7 @@ struct HostControl: AsyncParsableCommand {
                 try container.encode(report.savedXcodeIsMissing, forKey: .savedXcodeIsMissing)
                 try container.encodeIfPresent(report.xcodeError, forKey: .xcodeError)
                 try container.encodeIfPresent(report.savedBuildService, forKey: .savedBuildService)
-                if report.reportsBuildService {
-                    try container.encode(report.savedBuildServiceIsMissing, forKey: .buildServiceIsMissing)
-                }
+                try container.encode(report.savedBuildServiceIsMissing, forKey: .buildServiceIsMissing)
                 try container.encodeIfPresent(report.buildServiceError, forKey: .buildServiceError)
                 try container.encodeIfPresent(report.jobOptions, forKey: .jobOptions)
                 try container.encodeIfPresent(report.jobOptionsReadError, forKey: .jobOptionsReadError)
@@ -724,10 +716,10 @@ struct HostControl: AsyncParsableCommand {
             }
             let name = paired?.name ?? HostPane.macName
             do {
-                guard case .macs(let report) = try await HostControl.reply(to: .macs(.listRunners), on: paired),
-                      let runners = report.runnerMacs else {
-                    throw HostSettingsError("Update XcodeHomeRunner on \(name) to read runner availability.")
+                guard case .macs(let report) = try await HostControl.reply(to: .macs(.listRunners), on: paired) else {
+                    throw HostControl.unexpectedAnswer
                 }
+                let runners = report.runnerMacs
                 if text {
                     for runner in runners { print(Self.summary(runner)) }
                     if let message = report.message { try FileHandle.standardError.write(contentsOf: Data((message + "\n").utf8)) }
@@ -870,7 +862,7 @@ struct HostControl: AsyncParsableCommand {
             case .changeVM(let operation, let target): .changeHostedVM(operation, target: target, mac: id)
             case .saveJobOptions: throw HostSettingsError("Job defaults belong to the managing host.")
             case .read: .read(refreshing: id)
-            case .configurePool(let changes), .configureRunner(let changes): .limits(changes, mac: id)
+            case .configureRunner(let changes): .configureRunner(changes, mac: id)
             case .saveStorage(let directory): .saveStorage(directory: directory, mac: id)
             case .saveXcode(let developerDirectory): .saveXcode(developerDirectory: developerDirectory, mac: id)
             case .saveBuildService(let path): .saveBuildService(path: path, mac: id)
@@ -1011,7 +1003,7 @@ struct HostControl: AsyncParsableCommand {
         }
         guard case .macs(let report) = try await reply(to: .macs(change), on: host, over: bridge),
               var answered = report.macs.first(where: { $0.id == id }) else { throw unexpectedAnswer }
-        answered.publicVM = report.runnerMacs?.first { $0.id == id }?.publicVM
+        answered.publicVM = report.runnerMacs.first { $0.id == id }?.publicVM
         return answered
     }
 
@@ -1022,7 +1014,7 @@ struct HostControl: AsyncParsableCommand {
         }
         let change = ManagedMacsRequest.changePublic(.setVMCount(count), target: target, mac: id)
         guard case .macs(let report) = try await reply(to: .macs(change), on: host),
-              let updated = report.runnerMacs?.first(where: { $0.id == id })?.publicVM else { throw unexpectedAnswer }
+              let updated = report.runnerMacs.first(where: { $0.id == id })?.publicVM else { throw unexpectedAnswer }
         try write(updated)
     }
 
@@ -1047,7 +1039,7 @@ struct HostControl: AsyncParsableCommand {
         guard named.count == 1 else {
             throw HostSettingsError("The host manages \(named.count) Macs named \(mac). Pass the ID of one.")
         }
-        return (match.id, list.runnerMacs?.first { $0.id == match.id && $0.isDedicatedVM }?.publicVM)
+        return (match.id, list.runnerMacs.first { $0.id == match.id && $0.isDedicatedVM }?.publicVM)
     }
 
     /// Signs the host out or reloads its repositories, and prints its answer. The host reports what went wrong with

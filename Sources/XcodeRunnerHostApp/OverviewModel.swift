@@ -60,6 +60,16 @@ final class OverviewModel: PaneSaving {
         pairManagedMac = addMac
     }
 
+    var localManager: HostSettingsModel? {
+        if case .thisMac(let settings) = source, settings.management.manager == nil { return settings }
+        return nil
+    }
+
+    func distributionReport(_ request: DistributionRequest = .list) async throws -> DistributionReport? {
+        guard case .host(let hosts, let host) = source else { return nil }
+        return try await hosts.distribution(request, on: host)
+    }
+
     var mac: MacReference {
         switch source {
         case .thisMac: .thisMac
@@ -132,7 +142,6 @@ final class OverviewModel: PaneSaving {
     var canRetryRegistration: Bool {
         guard let github, github.accountLogin != nil, github.managerName == nil, !github.isBusy,
               !isSaving, !github.isLoadingRepositories, !isWaitingForGitHub, selection == savedSelection else { return false }
-        guard github.supportsRegistrationRetry == true else { return false }
         if github.errorMessage != nil { return true }
         let visible = visibleIDs
         return github.runnerStatuses.contains { status in
@@ -212,7 +221,7 @@ final class OverviewModel: PaneSaving {
         if editsEnvironment { return false }
         guard let github, github.accountLogin != nil, github.managerName == nil else { return false }
         return !github.isBusy && !github.isLoadingRepositories && !isWaitingForGitHub
-            && selection != savedSelection && github.supportsRepositoryEdits == true
+            && selection != savedSelection
     }
 
     private var canSaveOptions: Bool { editsEnvironment && jobOptions != nil && draft?.jobOptions.isEmpty == false }

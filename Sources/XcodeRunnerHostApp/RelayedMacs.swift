@@ -70,7 +70,7 @@ final class RelayedMacs: MacList {
                 if settings.publicVM != nil { settings.show(publicVM: nil) }
                 if !settings.isChanging { settings.show(read, readAt: readAt) }
             } else {
-                settings.show(publicVM: report.runnerMacs?.first { $0.id == mac.id }?.publicVM)
+                settings.show(publicVM: report.runnerMacs.first { $0.id == mac.id }?.publicVM)
             }
         }
         settings = next
@@ -89,7 +89,7 @@ final class RelayedMacs: MacList {
     func applyPoolConfiguration(of id: HostPairing.ID) async -> Bool {
         guard let settings = settings[id], let mac = listedMacs.first(where: { $0.id == id }) else { return false }
         return await settings.applyPoolConfiguration(on: mac.name) { changes in
-            try await self.change(.limits(changes, mac: id), of: id)
+            try await self.change(.configureRunner(changes, mac: id), of: id)
         }
     }
 

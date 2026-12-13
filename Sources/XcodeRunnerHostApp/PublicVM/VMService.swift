@@ -379,7 +379,7 @@ extension VMImage {
                     cpuCount: image.cpuCount, memoryBytes: image.memoryBytes, volumeFreeBytes: usage?.free,
                     guest: reports.compactMap(\.guest).first, hostSample: sample,
                     isPaused: controls.isPaused, receipt: controls.receipt, storage: storage.status(volumes: usage?.volumes),
-                    vmCount: controls.vmCount, slots: reports, repositories: repositories, supportsNativeCheck: true, hosted: settings == nil ? nil : true
+                    vmCount: controls.vmCount, slots: reports, repositories: repositories, hosted: settings == nil ? nil : true
                 )
                 let reported = controls.reportedState(current)
                 do {
