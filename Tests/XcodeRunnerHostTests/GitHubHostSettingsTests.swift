@@ -111,7 +111,7 @@ struct GitHubHostSettingsTests {
         #expect(source.matches(.init(login: source.login, repository: .init(id: 1, fullName: "owner/Renamed"))))
         #expect(!source.matches(.init(login: "other", repository: source.repository)))
         let browser = RunBrowser()
-        browser.actions = runs.map { .init(source: source, run: $0) }
+        browser.actions[source.id] = runs
         let pairing = HostPairing(id: UUID(), name: "Dashboard", key: Data())
         let operation = RemoteOperation(repository: "App", name: "Reader", directory: "", command: .xcode(.init(.build)))
         let local = HostRun(operation: operation, dashboard: pairing, requestedAt: run.createdAt.addingTimeInterval(-10))

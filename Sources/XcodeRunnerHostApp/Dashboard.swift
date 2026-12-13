@@ -516,7 +516,7 @@ final class DashboardSplitViewController: PaneSplitViewController, NavigationSta
             self?.showRun(run)
         } showAction: { [weak self] selection in
             guard let self else { return }
-            let detail = hosting(ActionsView(model: model, host: host, selection: selection))
+            let detail = hosting(ActionsView(model: model, host: host, selection: selection, sourceChanged: { [weak self] in self?.updateToolbar() }))
             detail.title = selection.title
             navigation?.pushViewController(detail, animated: animate)
         } present: { [weak self] plan in

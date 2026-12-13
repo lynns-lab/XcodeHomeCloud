@@ -68,7 +68,8 @@ final class RunBrowser {
     }
     var source = Source.all
     var selected: ID?
-    var actions: [ActionsView.Selection] = []
+    var actions: [ActionsView.Source.ID: [ActionRun]] = [:]
+    private var loadedAt: [ActionsView.Source.ID: Int] = [:]
     var actionErrors: [String] = []
     var loadingActions = false
 
@@ -83,27 +84,29 @@ final class RunBrowser {
             }
         }
         if source != .mac {
-            for entry in actions {
-                guard let current = sources.first(where: entry.source.matches) else { continue }
-                let action = ActionsView.Selection(source: current, run: entry.run)
-                let run = action.run
-                guard matches(action.title, action.source.repository.fullName, run.displayTitle ?? "", run.headBranch ?? "", run.headSha) else { continue }
-                switch filter {
-                case .active where !["queued", "waiting", "pending", "requested", "in_progress"].contains(run.status ?? ""), .failed where action.status.state != .failed,
-                     .succeeded where action.status.state != .succeeded: continue
-                default: result.append(.github(action))
+            for current in sources {
+                for run in actions[current.id] ?? [] {
+                    let action = ActionsView.Selection(source: current, run: run)
+                    guard matches(action.title, action.source.repository.fullName, run.displayTitle ?? "", run.headBranch ?? "", run.headSha) else { continue }
+                    switch filter {
+                    case .active where !["queued", "waiting", "pending", "requested", "in_progress"].contains(run.status ?? ""), .failed where action.status.state != .failed,
+                         .succeeded where action.status.state != .succeeded: continue
+                    default: result.append(.github(action))
+                    }
                 }
             }
         }
         return result.sorted { $0.date > $1.date }
     }
 
-    func loadActions(_ sources: [ActionsView.Source], pairing: PairedMacs, host: PairedMac) async {
-        actions.removeAll { item in !sources.contains(where: item.source.matches) }
+    func loadActions(_ sources: [ActionsView.Source], refresh: Int, pairing: PairedMacs, host: PairedMac) async {
+        let ids = Set(sources.map(\.id))
+        actions = actions.filter { ids.contains($0.key) }
+        loadedAt = loadedAt.filter { ids.contains($0.key) }
         actionErrors = []
         loadingActions = true
         defer { if !Task.isCancelled { loadingActions = false } }
-        for source in sources {
+        for source in sources where loadedAt[source.id] != refresh {
             guard !Task.isCancelled else { return }
             do {
                 let request = HostLinkRequest.actions(repository: source.repository.id, attempt: nil)
@@ -111,11 +114,11 @@ final class RunBrowser {
                     throw HostLinkError.unexpectedReply
                 }
                 try Task.checkCancellation()
-                actions.removeAll { $0.source.matches(source) }
-                actions += list.map { ActionsView.Selection(source: source, run: $0) }
+                actions[source.id] = list
+                loadedAt[source.id] = refresh
             } catch {
                 guard !Task.isCancelled else { return }
-                actions.removeAll { $0.source.matches(source) }
+                actions[source.id] = nil
                 actionErrors.append("\(source.repository.fullName): \(error.localizedDescription)")
             }
         }
@@ -281,7 +284,7 @@ struct RunsView: View {
         }
         .task(id: query) {
             guard let query else { return }
-            await browser.loadActions(query.sources, pairing: pairing, host: host)
+            await browser.loadActions(query.sources, refresh: query.refresh, pairing: pairing, host: host)
         }
     }
 

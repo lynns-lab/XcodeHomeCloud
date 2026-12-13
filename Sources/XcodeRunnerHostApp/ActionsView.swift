@@ -65,8 +65,13 @@ struct ActionsView: View {
         let login: String
         let repository: GitHubRepository
 
+        struct ID: Hashable {
+            let login: String
+            let repository: Int
+        }
+        var id: ID { ID(login: login, repository: repository.id) }
         func matches(_ other: Self) -> Bool {
-            login == other.login && repository.id == other.repository.id
+            id == other.id
         }
 
         static func selected(in report: GitHubReport?) -> [Self] {
@@ -88,6 +93,7 @@ struct ActionsView: View {
     let host: PairedMac
     let selection: Selection
     var watchesHost = true
+    var sourceChanged: (() -> Void)?
     @State private var jobs: [ActionJob]?
     @State private var failure: String?
 
@@ -112,6 +118,7 @@ struct ActionsView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .onChange(of: currentSource) { sourceChanged?() }
         .task(id: model.isNavigating) {
             if watchesHost && !model.isNavigating { await model.pairing.watchSettings(of: host.id) }
         }
