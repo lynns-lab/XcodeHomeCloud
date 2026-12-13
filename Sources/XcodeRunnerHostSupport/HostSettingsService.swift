@@ -254,7 +254,7 @@ package struct HostSettingsService: Sendable {
         var errors: [String] = []
         switch update {
         case .pool(let changes) where changes.vmCount != nil:
-            if case .cleanupFailed(let error) = try await hostRequest(.configureRunner(changes)) { errors.append(error) }
+            if case .cleanupFailed(let error) = try await hostRequest(.updateRunnerLimits(changes, root: installation.hostRoot)) { errors.append(error) }
         case .pool(let changes):
             do { try await pool.configureHosted(changes) }
             catch let failure as HostExecutionPool.ConfigurationCleanupFailure { errors.append(failure.localizedDescription) }
@@ -297,7 +297,7 @@ package struct HostSettingsService: Sendable {
         var checks = count("checkJobs")
         let capacity: Int?
         do {
-            if case .vmCapacity(let count) = try await hostRequest(.getVMCapacity) { capacity = count }
+            if case .vmCapacity(let count) = try await hostRequest(.getVMCapacity(root: installation.hostRoot)) { capacity = count }
             else { capacity = nil }
         } catch { capacity = nil }
         var vms = HostSetting(key: "vmCount", scope: .pool, type: "integer", defaultValue: .integer(0),
@@ -316,6 +316,10 @@ package struct HostSettingsService: Sendable {
             let configuration = try pool.configuration()
             macOS.value = configuration.map { .integer($0.macOSJobs ?? 0) } ?? .null
             vms.value = configuration.map { .integer($0.vmCount ?? 0) } ?? .null
+            if capacity == 0, (configuration?.vmCount ?? 0) > 0 {
+                vms.editable = true
+                vms.unavailableReason = nil
+            }
             checks.value = configuration.map { .integer($0.checkJobs ?? 0) } ?? .null
             maximum.value = configuration.map { .integer($0.maximumConcurrentJobs) } ?? .null
             retention.value = configuration.map { .retention($0.simulatorRetention) } ?? .null

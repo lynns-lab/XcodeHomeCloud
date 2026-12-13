@@ -74,6 +74,10 @@ struct HostSettingsServiceTests {
         let vm = try #require(catalog.settings.first { $0.key == "vmCount" })
         #expect(!vm.editable && vm.constraints["maximum"] == .integer(0))
         #expect(catalog.settings.filter { $0.key != "vmCount" }.allSatisfy { $0.editable })
+        try await service.pool.configureHosted(.init(maximumConcurrentJobs: 1, vmCount: 1))
+        let unavailable = await service.getSettings(scope: .pool)
+        let disable = try #require(unavailable.settings.first { $0.key == "vmCount" })
+        #expect(disable.editable && disable.constraints["maximum"] == .integer(0))
 
         // Without the running host the saved values are still read, and the catalog says that they cannot be changed.
         let stopped = await HostSettingsService(installation: installation, hostRequest: { _ in

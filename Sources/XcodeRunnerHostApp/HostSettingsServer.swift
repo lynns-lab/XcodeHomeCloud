@@ -123,8 +123,11 @@ final class HostSettingsRequestHandler: NSObject, HostSettingsBridgeProtocol {
             return try await change(.saveRunnerLabels(labels))
         case .setPaused(let isPaused):
             return try await change(.setPaused(isPaused))
-        case .getVMCapacity: return (.vmCapacity(settings.maximumVMCount), nil)
-        case .configureRunner(let changes):
+        case .getVMCapacity(let root):
+            guard root == settings.installation.hostRoot else { throw HostSettingsError("The running host uses a different installation.") }
+            return (.vmCapacity(settings.maximumVMCount), nil)
+        case .updateRunnerLimits(let changes, let root):
+            guard root == settings.installation.hostRoot else { throw HostSettingsError("The running host uses a different installation.") }
             return try await change(.configureRunner(changes))
         case .getRepositories:
             return (.repositories(github.repositorySettings), nil)

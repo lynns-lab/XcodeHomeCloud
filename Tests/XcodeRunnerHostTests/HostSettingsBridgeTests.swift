@@ -83,6 +83,15 @@ struct HostSettingsBridgeTests {
             return report
         }
 
+        let differentRoot = root.appending(path: "Different")
+        await #expect(throws: HostSettingsError.self) {
+            try await bridge.request(.updateRunnerLimits(.init(macOSJobs: 1, vmCount: 0), root: differentRoot))
+        }
+        let capacity = try await bridge.request(.getVMCapacity(root: installation.hostRoot))
+        guard case .vmCapacity(0) = capacity else {
+            Issue.record("A host without a template must allow disabling VMs.")
+            return
+        }
         #expect(try await perform(.settings(.setPaused(true))).isPaused)
         #expect(installation.isPaused())
         #expect(try await perform(.settings(.saveRunnerLabels(["fast", "gpu"]))).runnerLabels == ["fast", "gpu"])

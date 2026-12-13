@@ -1252,6 +1252,7 @@ struct HostPairingTests {
         #expect(fixed.repositories == [second])
         fixed.managerChanged = true
         #expect(fixed.shouldDrain)
+        #expect(PublicVMSlot(1, controls: fixed).desired.isEmpty)
         #expect(throws: PublicRunnerControls.Paused.self) { try fixed.checkAdmission() }
         fixed.hostedCount = 1
         fixed.updateRepositories([first])

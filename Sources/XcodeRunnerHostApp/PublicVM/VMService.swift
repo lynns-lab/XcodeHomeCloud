@@ -155,7 +155,7 @@ final class PublicRunnerControls {
     }
     var listening: Set<Int> = []
     var listenerEnded = false
-    var desired: Set<Int> { number > controls.vmCount ? [] : controls.repositoryIDs }
+    var desired: Set<Int> { controls.managerChanged || number > controls.vmCount ? [] : controls.repositoryIDs }
 
     // Cleanup touches only the manager and session records. Only a listener reopening the
     // same registration needs to wait for it. Shutdown joins every outstanding deletion.
