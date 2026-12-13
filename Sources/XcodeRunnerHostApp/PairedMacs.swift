@@ -433,9 +433,7 @@ final class PairedMacs: MacList {
     func endpoint(for mac: PairedMac) -> NWEndpoint? { endpoints[mac.id] }
     /// Every management service found, by pairing ID. A Mac advertises its new pairing before this host saves it.
     private var advertised: [HostPairing.ID: NWEndpoint] = [:]
-    /// The found services that advertise no version. Those Macs run a version from before messages carried one, and
-    /// do not answer a message that does.
-    private var unversioned: Set<HostPairing.ID> = []
+    private var advertisedMismatches: [HostPairing.ID: VersionMismatch] = [:]
     @ObservationIgnored private var statusChecks: [HostPairing.ID: Task<Void, Never>] = [:]
     private(set) var isShuttingDown = false
     private var browsing: Task<Void, Never>?
@@ -498,7 +496,7 @@ final class PairedMacs: MacList {
             WaitingMac(
                 id: mac.id, name: mac.name,
                 // The Mac answers only its own version, so the Macs could not exchange settings after they paired.
-                mismatch: mac.version < HostLink.oldestVersion ? .older : nil
+                mismatch: VersionMismatch(theirs: mac.version, own: version)
             )
         }
     }
@@ -713,7 +711,7 @@ final class PairedMacs: MacList {
         guard let mac = pairableMacs.first(where: { $0.id == id }) else {
             throw HostLinkError.unreachable("The Mac is no longer waiting to pair.")
         }
-        guard mac.version >= HostLink.oldestVersion else { throw HostLinkError.incompatible(.older) }
+        if let mismatch = VersionMismatch(theirs: mac.version, own: version) { throw HostLinkError.incompatible(mismatch) }
         return try await pair(at: mac.endpoint).listed
     }
 
@@ -1158,12 +1156,10 @@ final class PairedMacs: MacList {
         if let endpoint = endpoints[id] { await checkStatus(of: id, at: endpoint) }
     }
 
-    /// Sends a request to a paired Mac. A Mac that advertises no version does not answer a message that carries one,
-    /// so it is not asked.
     private func send(
         _ request: HostLinkRequest, to mac: PairedMac, at endpoint: NWEndpoint, timeout: Duration = HostLink.requestTimeout
     ) async throws -> HostLinkReply {
-        guard !unversioned.contains(mac.id) else { throw HostLinkError.incompatible(.older) }
+        if let mismatch = advertisedMismatches[mac.id] { throw HostLinkError.incompatible(mismatch) }
         return try await HostLink.send(
             request, to: endpoint, key: mac.pairing.symmetricKey, identity: mac.id.uuidString, version: version,
             timeout: timeout
@@ -1383,11 +1379,14 @@ final class PairedMacs: MacList {
 
     private func managementServicesChanged(_ found: [Bonjour.Endpoint]) {
         advertised = [:]
-        unversioned = []
+        let previous = advertisedMismatches
+        advertisedMismatches = [:]
         for service in found {
             guard let value = service.txtRecord[HostLink.pairingKeyName], let id = UUID(uuidString: value) else { continue }
             advertised[id] = service.nwEndpoint
-            if service.txtRecord[HostLink.versionKeyName] == nil { unversioned.insert(id) }
+            let remote = service.txtRecord[HostLink.versionKeyName].flatMap { Int($0) } ?? 0
+            advertisedMismatches[id] = VersionMismatch(theirs: remote, own: version)
+            if advertisedMismatches[id] != previous[id] { setEndpoint(nil, for: id) }
         }
         advertisedServicesChanged()
     }

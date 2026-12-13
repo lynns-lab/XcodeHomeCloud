@@ -392,7 +392,7 @@ final class HostManagement {
                 try await withThrowingTaskGroup { group in
                     group.addTask {
                         try await HostLink.acceptPairing(
-                            name: self.name, hostID: self.hostID, role: role,
+                            name: self.name, hostID: self.hostID, role: role, version: self.version,
                             advertising: self.advertises
                                 ? .bonjour(name: self.name, type: HostLink.pairingService, txtRecord: txtRecord) : nil,
                             ready: { port in await self.pairingListenerIsReady(port, window: window.id) },
@@ -549,7 +549,7 @@ final class HostManagement {
     /// Records whether a paired Mac's request came from a version of the app that this Mac reads.
     private func connected(_ id: HostPairing.ID, version: Int) {
         guard listeners[id] != nil else { return }
-        versionMismatches[id] = version >= HostLink.oldestVersion ? nil : .older
+        versionMismatches[id] = VersionMismatch(theirs: version, own: self.version)
     }
 
     private func closePairingWindow(_ window: UUID, message: String?) {

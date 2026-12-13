@@ -1,6 +1,6 @@
 # Set up and manage a host
 
-The dashboard runs on the Mac where you work. The host receives jobs and runs them itself or assigns them to paired runners. Runners need Apple silicon, macOS 26 or later, and Xcode 27.1 or later. Keep the runner account logged in and use trusted checkouts. Jobs have that account’s access to files and settings.
+The dashboard runs on the Mac where you work. The host receives jobs and runs them itself or assigns them to paired runners. Runners need Apple silicon, macOS 26 or later, and Xcode 27.1 or later. Update the dashboard, managing host and runners together. Pairing and requests require matching protocol versions. Keep the runner account logged in and use trusted checkouts. Jobs have that account’s access to files and settings.
 
 ## Install
 
@@ -38,7 +38,7 @@ Press **⌘F** to search runs by project, scheme or Mac. Use the status filter n
 
 Open a run to follow its progress. On the Mac that started a dashboard job, choose **Stop** to cancel it or **Run Again…** to review the options and submit the current contents of the checkout. Once the command exits, **Cancel Transfer…** discards an incomplete download after confirmation. Other paired Macs can see the status and timing. Logs, test results and workflow artifacts stay on the submitting Mac.
 
-A workflow in which every job was skipped appears as **Skipped** when the runner and managing host both report workflow outcomes. Check the local workflow summary for results from older hosts.
+A workflow in which every job was skipped appears as **Skipped**.
 
 The dashboard saves files under `XcodeRunnerOutput` at the checkout root. The CLI uses the output folder you specify. Both index returned files in the submitting Mac’s caches. If the cache is cleared, use Finder to open the original output.
 

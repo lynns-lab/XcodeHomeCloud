@@ -3391,81 +3391,20 @@ struct HostPairingTests {
         }
     }
 
-    @Test func macsThatRunDifferentVersionsWorkTogether() async throws {
-        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: root) }
-        let managerStore = MemorySecretStore()
-        let managed = managedMac(at: root)
-        let management = managed.management
-        let macs = PairedMacs(store: managerStore, name: "Manager", role: .manager, browses: false)
-        let mac = try await pair(macs, with: management)
-        try await waitUntil { management.managementPort != nil }
-        let endpoint = try local(management.managementPort)
-
-        // The managing host is updated first, and still reads and changes the Mac.
-        let updated = PairedMacs(
-            store: managerStore, name: "Manager", role: .manager, browses: false, version: HostLink.version + 1
-        )
-        await updated.checkStatus(of: mac.id, at: endpoint)
-        #expect(updated.status(of: mac.id) == .online)
-        #expect(management.versionMismatches.isEmpty)
-        let settings = try #require(updated.settings[mac.id])
-        settings.runnerDraft.runnerLabels = "fast"
-        #expect(await updated.saveRunnerLabels(of: mac.id))
-        #expect(managed.runnerLabels == ["fast"])
-
-        // A request that only the newer version has fails by itself, and the Mac answers the next one.
-        let connection = NetworkConnection(to: endpoint) { HostLink.clientTLS() }
-        try await HostLink.authenticate(connection, key: mac.pairing.symmetricKey, identity: mac.id.uuidString, as: .client)
-        let requests = HostLink.Messages<Versioned<LaterRequest>, Versioned<HostLinkReply>>(connection: connection, limit: HostLink.messageLimit)
-        try await requests.send(Versioned(LaterRequest.later, version: HostLink.version + 1))
-        let unknown = try await requests.receive()
-        #expect(unknown.version == HostLink.version)
-        guard case .unsupported? = unknown.payload else {
-            Issue.record("The Mac answered a request that it cannot read with \(String(describing: unknown.payload))")
-            return
-        }
-        try await requests.send(Versioned(LaterRequest.settings(.read), version: HostLink.version + 1))
-        guard case .settings? = try await requests.receive().payload else {
-            Issue.record("The Mac did not answer the request after the one that it could not read")
-            return
-        }
-
-        // A message that only the newer version has is answered the same way after a request that takes several.
+    @Test func mismatchedConnectionsNeverSendOrHandleRequests() async throws {
         let key = SymmetricKey(size: .bits256)
-        let waiting = try await listener(key: key) { _, reply, next in
-            _ = try await next()
-            try await reply(.completed)
+        let (server, endpoint) = try await listener(key: key) { _, _, _ in
+            Issue.record("A mismatched connection reached the request handler.")
         }
-        let following = NetworkConnection(to: waiting.endpoint) { HostLink.clientTLS() }
-        try await HostLink.authenticate(following, key: key, identity: "listener", as: .client)
-        let followUp = HostLink.Messages<Versioned<LaterRequest>, Versioned<HostLinkReply>>(connection: following, limit: HostLink.messageLimit)
-        try await followUp.send(Versioned(LaterRequest.settings(.read), version: HostLink.version + 1))
-        try await followUp.send(Versioned(LaterRequest.later, version: HostLink.version + 1))
-        guard case .unsupported? = try await followUp.receive().payload else {
-            Issue.record("The Mac did not say that it cannot read a following message")
-            return
+        defer { server.cancel() }
+        for offset in [-1, 1] {
+            let expected: VersionMismatch = offset < 0 ? .newer : .older
+            await #expect(throws: HostLinkError.incompatible(expected)) {
+                try await HostLink.exchange(with: endpoint, key: key, identity: "listener", version: HostLink.version + offset) { _ in
+                    Issue.record("The sender was allowed to start a mismatched request.")
+                }
+            }
         }
-        waiting.task.cancel()
-
-        // The newer Mac names the Mac to update for the request that its version does not have.
-        let older = try await listener(key: key) { _, reply, _ in try await reply(.unsupported) }
-        await #expect(throws: HostLinkError.incompatible(.older)) {
-            try await HostLink.send(
-                .settings(.read), to: older.endpoint, key: key, identity: "listener", version: HostLink.version + 1
-            )
-        }
-        older.task.cancel()
-
-        // Macs of different versions pair.
-        let other = HostManagement(store: MemorySecretStore(), name: "Other", advertises: false)
-        let paired = try await pair(updated, with: other)
-        #expect(other.manager?.id == paired.id)
-        await other.shutDown()
-
-        await management.shutDown()
-        await macs.shutDown()
-        await updated.shutDown()
     }
 
     @Test func aMacWhoseVersionIsNotReadSaysWhichOneToUpdate() async throws {
@@ -3479,10 +3418,16 @@ struct HostPairingTests {
         try await waitUntil { management.managementPort != nil }
         let endpoint = try local(management.managementPort)
 
-        // The Mac is updated, and the managing host still runs a version from before the Mac's oldest one. The Mac
-        // does not answer it, and each Mac names the other one's version.
+        let updated = PairedMacs(
+            store: managerStore, name: "Manager", role: .manager, browses: false, version: HostLink.version + 1
+        )
+        await updated.checkStatus(of: mac.id, at: endpoint)
+        #expect(updated.status(of: mac.id) == .incompatible(.older))
+        #expect(management.versionMismatches == [mac.id: .newer])
+        #expect(updated.settings[mac.id]?.report == nil)
+
         let outdated = PairedMacs(
-            store: managerStore, name: "Manager", role: .manager, browses: false, version: HostLink.oldestVersion - 1
+            store: managerStore, name: "Manager", role: .manager, browses: false, version: HostLink.version - 1
         )
         await outdated.checkStatus(of: mac.id, at: endpoint)
         #expect(outdated.status(of: mac.id) == .incompatible(.newer))
@@ -3497,7 +3442,7 @@ struct HostPairingTests {
         // A Mac that waits to pair with such a version is listed with the reason, and does not pair.
         macs.discoverPairableMacs()
         macs.pairableMacsChanged([
-            .init(id: "waiting", name: "Waiting", endpoint: endpoint, version: HostLink.oldestVersion - 1),
+            .init(id: "waiting", name: "Waiting", endpoint: endpoint, version: HostLink.version - 1),
         ])
         #expect(macs.waitingMacs == [WaitingMac(id: "waiting", name: "Waiting", mismatch: .older)])
         await #expect(throws: HostLinkError.incompatible(.older)) { try await macs.pair(with: "waiting") }
@@ -3507,35 +3452,16 @@ struct HostPairingTests {
         await #expect(throws: HostLinkError.refused("Other runs a newer version of XcodeHomeRunner. Update Manager to pair.")) {
             try await outdated.pair(at: waiting)
         }
+        await #expect(throws: HostLinkError.refused("Manager runs a newer version of XcodeHomeRunner. Update Other to pair.")) {
+            try await updated.pair(at: waiting)
+        }
         #expect(other.manager == nil)
         await other.shutDown()
 
         await management.shutDown()
         await macs.shutDown()
+        await updated.shutDown()
         await outdated.shutDown()
-    }
-
-    @Test func aReportFromANewerVersionIsReadWithWhatThisVersionDoesNotKnow() throws {
-        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: root) }
-        let managed = managedMac(at: root)
-        managed.runners = [
-            RunnerSettingsRow(directory: root.appending(path: "runner"), name: "runner", state: .running, configurationError: nil),
-        ]
-        var report = try #require(
-            JSONSerialization.jsonObject(with: JSONEncoder().encode(HostSettingsReport(managed))) as? [String: Any]
-        )
-        // A newer version adds a value, and names states that this version does not have.
-        report["laterValue"] = ["enabled": true]
-        report["hostState"] = "Updating"
-        var runner = try #require((report["runners"] as? [[String: Any]])?.first)
-        runner["state"] = "Draining"
-        report["runners"] = [runner]
-
-        let read = try JSONDecoder().decode(HostSettingsReport.self, from: JSONSerialization.data(withJSONObject: report))
-        #expect(read.hostState.rawValue == "Updating")
-        #expect(read.runners.map(\.state.rawValue) == ["Draining"])
-        #expect(read.runners.map(\.name) == ["runner"])
     }
 
     @Test func aMacRefusesAPairingRequestForAnotherRole() async throws {
@@ -3660,7 +3586,7 @@ struct HostPairingTests {
                         = try await messages.receive() else { return }
                 let result = try XWingMLKEM768X25519.PublicKey(rawRepresentation: publicKey).encapsulate()
                 let hostID = UUID()
-                try await messages.send(.encapsulation(result.encapsulated, name: "Impostor", hostID: hostID))
+                try await messages.send(.encapsulation(result.encapsulated, name: "Impostor", hostID: hostID, version: version))
                 guard case .reveal(let nonce) = try await messages.receive() else { return }
                 let agreement = try PairingAgreement(
                     secret: result.sharedSecret, binding: HostLink.channelBinding(connection),
@@ -3749,11 +3675,11 @@ struct HostPairingTests {
         try await HostLink.authenticate(first, key: key, identity: "listener", as: .client)
         let metadata = try #require(first.metadata(definition: NWProtocolTLS.definition) as? NWProtocolTLS.Metadata)
         #expect(sec_protocol_metadata_get_negotiated_tls_protocol_version(metadata.securityProtocolMetadata) == .TLSv13)
-        let request = Versioned(HostLinkRequest.settings(.read), version: HostLink.version)
-        typealias Client = HostLink.Messages<Versioned<HostLinkRequest>, Versioned<HostLinkReply>>
+        let request = HostLinkRequest.settings(.read)
+        typealias Client = HostLink.Messages<HostLinkRequest, HostLinkReply>
         let messages = Client(connection: first, limit: HostLink.messageLimit)
         try await messages.send(request)
-        guard case .completed? = try await messages.receive().payload else {
+        guard case .completed = try await messages.receive() else {
             Issue.record("Expected an authenticated reply.")
             return
         }
@@ -3774,12 +3700,6 @@ struct HostPairingTests {
         }
         #expect(handled.withLock { $0 } == 1)
     }
-}
-
-/// The requests of a later version: one that this version does not have, and one that it has.
-private enum LaterRequest: Codable, Sendable {
-    case later
-    case settings(HostSettingsRequest)
 }
 
 /// Installs that a managed Mac ran, each leaving a hosted runner as the installer does.

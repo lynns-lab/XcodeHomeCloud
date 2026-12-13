@@ -804,7 +804,7 @@ enum RemoteOperationClient {
         } catch HostLinkError.timedOut {
             throw HostLinkError.unreachable("\(host.name) was not found on the local network.")
         }
-        guard found.version >= HostLink.oldestVersion else { throw HostLinkError.incompatible(.older) }
+        if let mismatch = VersionMismatch(theirs: found.version, own: HostLink.version) { throw HostLinkError.incompatible(mismatch) }
         return found.endpoint
     }
 
