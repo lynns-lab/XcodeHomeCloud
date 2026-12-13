@@ -65,6 +65,10 @@ struct ActionsView: View {
         let login: String
         let repository: GitHubRepository
 
+        func matches(_ other: Self) -> Bool {
+            login == other.login && repository.id == other.repository.id
+        }
+
         static func selected(in report: GitHubReport?) -> [Self] {
             guard let report, report.managerName == nil, let login = report.accountLogin else { return [] }
             return report.selectableRepositories.compactMap {
@@ -88,7 +92,7 @@ struct ActionsView: View {
     @State private var failure: String?
 
     var body: some View {
-        let available = Source.selected(in: model.pairing.answer(of: host.id)?.github).contains(selection.source)
+        let available = Source.selected(in: model.pairing.answer(of: host.id)?.github).contains { $0.matches(selection.source) }
         let refresh = available && !model.isNavigating ? model.refresh : nil
         VStack {
             if !available {

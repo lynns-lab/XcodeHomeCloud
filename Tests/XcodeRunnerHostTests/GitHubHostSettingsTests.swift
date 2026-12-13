@@ -108,6 +108,8 @@ struct GitHubHostSettingsTests {
         #expect(runs.last?.runAttempt == nil)
         let run = try #require(runs.first)
         let source = try #require(ActionsView.Source.selected(in: model.report).first)
+        #expect(source.matches(.init(login: source.login, repository: .init(id: 1, fullName: "owner/Renamed"))))
+        #expect(!source.matches(.init(login: "other", repository: source.repository)))
         let browser = RunBrowser()
         browser.actions = runs.map { .init(source: source, run: $0) }
         let pairing = HostPairing(id: UUID(), name: "Dashboard", key: Data())

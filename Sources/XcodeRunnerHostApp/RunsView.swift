@@ -210,6 +210,30 @@ struct RunsView: View {
         let refresh: Int
     }
 
+    @ViewBuilder private var noWorkflows: some View {
+        let report = pairing.answer(of: host.id)?.github
+        if let manager = report?.managerName {
+            ContentUnavailableView("Managed by \(manager)", systemImage: "desktopcomputer",
+                description: Text("Pair your dashboard with \(manager) to view GitHub Actions."))
+        } else if report == nil {
+            ContentUnavailableView("Waiting for \(host.name)", systemImage: "network.slash")
+        } else if report?.accountLogin == nil {
+            ContentUnavailableView {
+                Label("Connect GitHub", systemImage: "arrow.triangle.branch")
+            } actions: { Button("Open Settings") { model.pane = .settings(.overview) } }
+        } else {
+            ContentUnavailableView {
+                Label("Select repositories", systemImage: "folder")
+            } actions: {
+                Button("Private Repositories") { model.pane = .settings(.repositories(.privateRunners)) }
+                Button("Public Repositories") { model.pane = .settings(.repositories(.publicRunners)) }
+                if report?.repositories(in: .other).isEmpty == false {
+                    Button("Other Repositories") { model.pane = .settings(.overview) }
+                }
+            }
+        }
+    }
+
     private var history: some View {
         let sources = ActionsView.Source.selected(in: pairing.answer(of: host.id)?.github)
         let query = model.isNavigating || browser.source == .mac ? nil : Query(sources: sources, refresh: model.refresh)
@@ -243,11 +267,13 @@ struct RunsView: View {
                 } else if (browser.source != .github && report == nil && browser.failure == nil) ||
                             (browser.source != .mac && browser.loadingActions) {
                     ProgressView("Loading runs…")
+                } else if browser.source == .github && sources.isEmpty {
+                    noWorkflows
                 } else if !browser.search.isEmpty {
                     ContentUnavailableView.search(text: browser.search)
                 } else {
                     ContentUnavailableView("No matching runs", systemImage: "play.rectangle",
-                        description: Text("Change the filters or press ⌘N to start a run."))
+                        description: browser.source == .github ? Text("Change the filters or refresh to check GitHub.") : Text("Change the filters or press ⌘N to start a run."))
                 }
             }.frame(minWidth: 290, maxWidth: .infinity, maxHeight: .infinity)
         }
