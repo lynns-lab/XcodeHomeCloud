@@ -117,7 +117,7 @@ class PaneSplitViewController: NSSplitViewController, NSToolbarDelegate, NSMenuI
         sidebarItem.minimumThickness = 180
         sidebarItem.maximumThickness = 320
         let detailItem = NSSplitViewItem(viewController: detail)
-        detailItem.minimumThickness = 400
+        detailItem.minimumThickness = 560
         addSplitViewItem(sidebarItem)
         addSplitViewItem(detailItem)
     }
@@ -292,7 +292,7 @@ func makePaneWindowController(content: PaneSplitViewController, autosaveName: St
     window.styleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
     window.isReleasedWhenClosed = false
     window.tabbingMode = .disallowed
-    window.contentMinSize = NSSize(width: 640, height: 420)
+    window.contentMinSize = NSSize(width: 760, height: 420)
     window.center()
     window.setFrameAutosaveName(autosaveName)
     return NSWindowController(window: window)

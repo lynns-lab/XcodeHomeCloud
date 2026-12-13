@@ -107,6 +107,30 @@ struct GitHubHostSettingsTests {
         #expect(runs.count == 2)
         #expect(runs.last?.runAttempt == nil)
         let run = try #require(runs.first)
+        let source = try #require(ActionsView.Source.selected(in: model.report).first)
+        #expect(source.matches(.init(login: source.login, repository: .init(id: 1, fullName: "owner/Renamed"))))
+        #expect(!source.matches(.init(login: "other", repository: source.repository)))
+        let browser = RunBrowser()
+        browser.actions[source.id] = runs
+        let pairing = HostPairing(id: UUID(), name: "Dashboard", key: Data())
+        let operation = RemoteOperation(repository: "App", name: "Reader", directory: "", command: .xcode(.init(.build)))
+        let local = HostRun(operation: operation, dashboard: pairing, requestedAt: run.createdAt.addingTimeInterval(-10))
+        browser.report = RunReport(runs: [local])
+        let first = RunBrowser.ID.github("owner", 1, 42, 2)
+        #expect(browser.items(in: [source]).map(\.id) == [first, .mac(local.id), .github("owner", 1, 41, nil)])
+        let renamed = ActionsView.Source(login: source.login, repository: .init(id: 1, fullName: "owner/Renamed"))
+        guard case .github(let updated) = browser.items(in: [renamed]).first else { throw HostLinkError.unexpectedReply }
+        #expect(updated.source == renamed)
+        browser.filter = .failed
+        #expect(browser.items(in: [source]).map(\.id) == [first])
+        browser.filter = .all
+        browser.source = .github
+        browser.search = "abc123"
+        #expect(browser.items(in: [source]).map(\.id) == [first])
+        #expect(browser.items(in: []).isEmpty)
+        browser.source = .mac
+        browser.search = "Reader"
+        #expect(browser.items(in: [source]).map(\.id) == [.mac(local.id)])
         guard case .actionJobs(let result) = await model.actions(in: 1, attempt: .init(run: run.id, number: run.runAttempt)),
               case .refused(let denied) = await model.actions(in: 1, attempt: nil) else { throw HostLinkError.unexpectedReply }
         #expect(result.map(\.name) == ["Build", "Test"])

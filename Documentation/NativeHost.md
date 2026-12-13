@@ -24,7 +24,7 @@ A dashboard pairs with one host. To change hosts, disconnect the current one fir
 
 ## Review GitHub Actions
 
-Select **GitHub Actions** in the dashboard and choose a repository saved under **Repositories**. The managing host fetches the 30 most recent runs for the first repository when you open the page. Select another repository or refresh to load its latest runs. Select a run to inspect its attempt, jobs and steps. **View job log** opens the job on GitHub.
+Open **Runs** to see dashboard and CLI submissions alongside the 30 most recent GitHub Actions runs for each selected repository. Filter by source or status, or search for a repository, branch or commit. Select a workflow run to inspect its attempt, jobs and steps. **View job log** opens the job on GitHub.
 
 The host needs access to the repository with **Actions: Read**. Its GitHub token stays on the host. Jobs submitted through **New Run** use the current checkout and appear in **Runs**.
 
@@ -34,7 +34,7 @@ The host needs access to the repository with **Actions: Read**. Its GitHub token
 2. Choose a workspace, project, `Package.swift` or workflow YAML file in a Git checkout on this Mac. Confirm the shared scheme and destination, or choose a workflow event.
 3. Start the run. The dashboard sends uncommitted changes and unignored new files along with tracked sources. Closing the window keeps the job running. Quitting the app stops active dashboard jobs. It gives unfinished result transfers up to a minute and waits for downloaded archives to finish unpacking.
 
-Press **⌘F** to search runs by project, scheme or Mac. Use the status filter next to the search field to narrow the list. In **Runs** and **GitHub Actions**, use the toolbar arrows or **⌘[** and **⌘]** to move between the list and a run. Press **⌘R** to refresh the current page.
+Press **⌘F** to search runs by project, scheme or Mac. Use the status filter next to the search field to narrow the list. Double-click a run to open its details across the window. Use the toolbar arrows or **⌘[** and **⌘]** to move between the list and a run. Press **⌘R** to refresh the current page.
 
 Open a run to follow its progress. On the Mac that started a dashboard job, choose **Stop** to cancel it or **Run Again…** to review the options and submit the current contents of the checkout. Once the command exits, **Cancel Transfer…** discards an incomplete download after confirmation. Other paired Macs can see the status and timing. Logs, test results and workflow artifacts stay on the submitting Mac.
 
@@ -209,7 +209,7 @@ New hosts start with **Public VMs** off. Choose **2** to run two public jobs tog
 
 To move a VM template, enter an absolute path in **VM Storage** and choose **Move VM Storage**, or use `xcode-runner host configure --mac "Runner" --vm-storage /Volumes/Builds/PublicVM`. Choose a new folder under a private directory on a local APFS volume with ownership enabled. Check that no other users have write access through sharing or ACLs. The command confirms the saved request. Check **Storage** for progress or errors. Once jobs finish, the runner copies the trusted template and cache and verifies two guests before switching. The original stays in place. Mount the selected disk before starting the service. Drain the jobs and stop the host before running `seed` or `verify` on the active folder. The host holds the image lock even while paused or configured for zero guests. Restart the host after maintenance.
 
-**All Runners** shows available slots and waiting jobs for native builds, tests and private Actions jobs. A disabled queue has a limit of zero. Choose **Runner Settings…** on that Mac to change its Xcode, storage, labels or job limits. To run your first macOS build, give **macOS builds and tests** at least one slot and save the change. Set shared **Build Settings** and **Environment Variables** on the managing host. Hosted `xcode-runner` commands use these defaults. Override them with `--setting` or `--environment`. Use `--developer-directory` or `DEVELOPER_DIR` to override the runner’s Xcode for a job.
+**All Runners** shows available slots and waiting jobs for native builds, tests and private Actions jobs. A disabled queue has a limit of zero. Choose **Runner Settings…** on that Mac to change its Xcode, storage, labels or job limits. To run your first macOS build, give **macOS builds and tests** at least one slot and save the change. Open **Environments** to edit shared **Build Settings** and **Environment Variables** on the managing host. These values are shared with runners. Keep secrets out of both tables. Hosted `xcode-runner` commands use these defaults. Override them with `--setting` or `--environment`. Use `--developer-directory` or `DEVELOPER_DIR` to override the runner’s Xcode for a job.
 
 Use `host runners --text` for a workload summary. The default `host runners` output is JSON with names, IDs, free slots and workload counts when the runner reports them. Use `"$runner" host status --mac NAME` for one managed runner, or omit `--mac` for the paired host. Use `--local` for the service on the current Mac.
 

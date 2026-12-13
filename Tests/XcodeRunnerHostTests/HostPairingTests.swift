@@ -1119,9 +1119,12 @@ struct HostPairingTests {
         try await waitUntil { !reopened.isSaving && !host.github.isSavingSelection }
         #expect(host.github.savedRepositoryIDs == latest)
         let option = HostJobOptions.Entry(name: "LANG", value: "en_US.UTF-8")
-        reopened[jobOptions: .environment] = [option]
-        reopened.save()
-        try await waitUntil { !reopened.isSaving }
+        let environments = OverviewModel(hosts: dashboard, host: shown, addMac: {})
+        environments.editsEnvironment = true
+        environments[jobOptions: .environment] = [option]
+        #expect(!reopened.canSave)
+        environments.save()
+        try await waitUntil { !environments.isSaving }
         #expect(host.github.savedRepositoryIDs == latest)
         #expect(reopened.selection == latest)
         try await waitUntil { !host.github.isSavingSelection }
@@ -1729,6 +1732,7 @@ struct HostPairingTests {
         #expect(runner.management.dashboards.isEmpty)
 
         let overview = OverviewModel(hosts: dashboard, host: shown, addMac: {})
+        overview.editsEnvironment = true
         let batchMode = HostJobOptions.Entry(name: "SWIFT_ENABLE_BATCH_MODE", value: "NO")
         let enabled = HostJobOptions.Entry(name: "TEST_RUNNER_LANGUAGE", value: "ja")
         let disabled = HostJobOptions.Entry(name: "EXTRA", value: "off", isEnabled: false)

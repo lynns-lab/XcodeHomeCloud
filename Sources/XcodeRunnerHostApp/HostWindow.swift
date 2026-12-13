@@ -7,6 +7,7 @@ import XcodeRunnerGitHub
 enum HostPane: Hashable {
     /// The Mac's role, status, GitHub sign-in, repositories, and pairings.
     case overview
+    case environments
     case runners
     case repositories(RepositoryScope)
     /// This Mac's runner services and execution settings, listed under Runners.
@@ -17,6 +18,7 @@ enum HostPane: Hashable {
     @MainActor func title(in settings: HostSettingsModel) -> String {
         switch self {
         case .overview: "Settings"
+        case .environments: "Environments"
         case .runners: "All Runners"
         case .repositories(let scope): scope.title
         case .mac: Self.macName
@@ -27,6 +29,7 @@ enum HostPane: Hashable {
     var icon: SidebarRow.Icon {
         switch self {
         case .overview: .symbol("gear")
+        case .environments: .symbol("key")
         case .runners: .symbol("server.rack")
         case .repositories: .symbol("folder")
         case .mac, .managedMac: .symbol("desktopcomputer")
@@ -55,6 +58,7 @@ final class HostWindowModel: PaneWindowModel {
         }
         return [
             SidebarGroup(title: nil, rows: [
+                row(.environments, subtitle: nil),
                 row(.overview, subtitle: report.stateTitle, status: .init(symbol: report.stateSymbol, color: report.stateTint)),
             ]),
         ] + SidebarGroup.runners(host: row(.mac, subtitle: report.runnerActivityTitle), managed: settings.managedMacs,
@@ -91,6 +95,8 @@ final class HostSplitViewController: PaneSplitViewController {
             let controller = NSHostingController(rootView: HostRunnersView(model: model))
             controller.sizingOptions = []
             return controller
+        case .environments:
+            return EnvironmentsController(model: OverviewModel(settings: settings, addMac: {}))
         case .overview:
             return OverviewViewController(model: OverviewModel(settings: settings) { [weak self] in self?.addMac() })
         case .repositories(let scope):

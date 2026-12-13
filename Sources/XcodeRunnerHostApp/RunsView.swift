@@ -44,10 +44,83 @@ final class RunBrowser {
         }
     }
 
-    var filtered: [HostRun] {
-        (report?.runs ?? []).filter { run in
-            filter.includes(run) && (search.isEmpty || [run.title, run.project, run.dashboard, run.runner ?? ""]
-                .contains { $0.localizedStandardContains(search) })
+    enum Source: String, CaseIterable { case all = "All", mac = "Mac", github = "GitHub Actions" }
+    enum ID: Hashable {
+        case mac(HostRun.ID)
+        case github(String, Int, Int64, Int?)
+    }
+    enum Item: Identifiable {
+        case mac(HostRun)
+        case github(ActionsView.Selection)
+
+        var id: ID {
+            switch self {
+            case .mac(let run): .mac(run.id)
+            case .github(let item): .github(item.source.login, item.source.repository.id, item.run.id, item.run.runAttempt)
+            }
+        }
+        var date: Date {
+            switch self {
+            case .mac(let run): run.requestedAt
+            case .github(let item): item.run.createdAt
+            }
+        }
+    }
+    var source = Source.all
+    var selected: ID?
+    var actions: [ActionsView.Source.ID: [ActionRun]] = [:]
+    private var loadedAt: [ActionsView.Source.ID: Int] = [:]
+    var actionErrors: [String] = []
+    var loadingActions = false
+
+    func items(in sources: [ActionsView.Source]) -> [Item] {
+        func matches(_ fields: String...) -> Bool {
+            search.isEmpty || fields.contains { $0.localizedStandardContains(search) }
+        }
+        var result: [Item] = []
+        if source != .github {
+            for r in report?.runs ?? [] where filter.includes(r) && matches(r.title, r.project, r.dashboard, r.runner ?? "") {
+                result.append(.mac(r))
+            }
+        }
+        if source != .mac {
+            for current in sources {
+                for run in actions[current.id] ?? [] {
+                    let action = ActionsView.Selection(source: current, run: run)
+                    guard matches(action.title, action.source.repository.fullName, run.displayTitle ?? "", run.headBranch ?? "", run.headSha) else { continue }
+                    switch filter {
+                    case .active where !["queued", "waiting", "pending", "requested", "in_progress"].contains(run.status ?? ""), .failed where action.status.state != .failed,
+                         .succeeded where action.status.state != .succeeded: continue
+                    default: result.append(.github(action))
+                    }
+                }
+            }
+        }
+        return result.sorted { $0.date > $1.date }
+    }
+
+    func loadActions(_ sources: [ActionsView.Source], refresh: Int, pairing: PairedMacs, host: PairedMac) async {
+        let ids = Set(sources.map(\.id))
+        actions = actions.filter { ids.contains($0.key) }
+        loadedAt = loadedAt.filter { ids.contains($0.key) }
+        actionErrors = []
+        loadingActions = true
+        defer { if !Task.isCancelled { loadingActions = false } }
+        for source in sources where loadedAt[source.id] != refresh {
+            guard !Task.isCancelled else { return }
+            do {
+                let request = HostLinkRequest.actions(repository: source.repository.id, attempt: nil)
+                guard case .actionRuns(let list) = try await pairing.dashboardReply(request, from: host) else {
+                    throw HostLinkError.unexpectedReply
+                }
+                try Task.checkCancellation()
+                actions[source.id] = list
+                loadedAt[source.id] = refresh
+            } catch {
+                guard !Task.isCancelled else { return }
+                actions[source.id] = nil
+                actionErrors.append("\(source.repository.fullName): \(error.localizedDescription)")
+            }
         }
     }
 }
@@ -58,13 +131,15 @@ struct RunsView: View {
     let browser: RunBrowser
     let selection: HostRun.ID?
     let showRun: (HostRun) -> Void
+    let showAction: (ActionsView.Selection) -> Void
     let present: (RunPlan) -> Void
     private var pairing: PairedMacs { model.pairing }
     private var jobs: DashboardJobs { pairing.dashboardJobs }
     private var report: RunReport? { browser.report }
 
     private var pending: [DashboardJob] {
-        jobs.jobs.filter { job in
+        guard browser.source != .github else { return [] }
+        return jobs.jobs.filter { job in
             job.id.dashboard == host.id && report?.runs.contains { $0.id == job.id } != true
         }
     }
@@ -102,37 +177,8 @@ struct RunsView: View {
                 } else {
                     ContentUnavailableView("Run no longer in history", systemImage: "clock")
                 }
-            } else if let report {
-                if report.runs.isEmpty {
-                    ContentUnavailableView("No runs yet", systemImage: "play.rectangle", description:
-                        Text("Click + in the toolbar or press ⌘N to start a build, test or workflow from this Mac."))
-                } else {
-                    let filtered = browser.filtered
-                    TimelineView(.periodic(from: .now, by: 1)) { time in
-                        List(filtered) { run in
-                            Button { showRun(run) } label: {
-                                row(run, now: time.date).contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                        }
-                        .listStyle(.inset)
-                        .overlay {
-                            if filtered.isEmpty {
-                                if browser.search.isEmpty {
-                                    ContentUnavailableView("No matching runs", systemImage: "line.3.horizontal.decrease.circle",
-                                                           description: Text("Choose All in the status filter to see every run."))
-                                } else {
-                                    ContentUnavailableView.search(text: browser.search)
-                                }
-                            }
-                        }
-                    }
-                }
-            } else if browser.failure == nil {
-                ProgressView("Loading runs…").frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                ContentUnavailableView("History unavailable", systemImage: "network.slash", description:
-                    Text("Check the host connection and update XcodeHomeRunner on both Macs."))
+                history
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
@@ -164,36 +210,128 @@ struct RunsView: View {
         }
     }
 
-    private func row(_ run: HostRun, now: Date) -> some View {
-        HStack(spacing: 12) {
-            Image(systemName: run.skipped ? "forward.end.circle" : run.state.symbol).foregroundStyle(run.skipped ? Color.secondary : run.state.tint).font(.title2).accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 4) {
-                Text(run.title).font(.headline)
-                if let issue = jobs.jobs.first(where: { $0.id == run.id })?.issue {
-                    Label(issue, systemImage: "exclamationmark.triangle").foregroundStyle(.orange).help(issue)
+    private struct Query: Equatable {
+        let sources: [ActionsView.Source]
+        let refresh: Int
+    }
+
+    @ViewBuilder private var noWorkflows: some View {
+        let report = pairing.answer(of: host.id)?.github
+        if let manager = report?.managerName {
+            ContentUnavailableView("Managed by \(manager)", systemImage: "desktopcomputer",
+                description: Text("Pair your dashboard with \(manager) to view GitHub Actions."))
+        } else if report == nil {
+            ContentUnavailableView("Waiting for \(host.name)", systemImage: "network.slash")
+        } else if report?.accountLogin == nil {
+            ContentUnavailableView {
+                Label("Connect GitHub", systemImage: "arrow.triangle.branch")
+            } actions: { Button("Open Settings") { model.pane = .settings(.overview) } }
+        } else {
+            ContentUnavailableView {
+                Label("Select repositories", systemImage: "folder")
+            } actions: {
+                Button("Private Repositories") { model.pane = .settings(.repositories(.privateRunners)) }
+                Button("Public Repositories") { model.pane = .settings(.repositories(.publicRunners)) }
+                if report?.repositories(in: .other).isEmpty == false {
+                    Button("Other Repositories") { model.pane = .settings(.overview) }
+                }
+            }
+        }
+    }
+
+    private var history: some View {
+        let sources = ActionsView.Source.selected(in: pairing.answer(of: host.id)?.github)
+        let query = model.isNavigating || browser.source == .mac ? nil : Query(sources: sources, refresh: model.refresh)
+        let rows = browser.items(in: sources)
+        let current = rows.first { $0.id == browser.selected } ?? rows.first
+        return HSplitView {
+            VStack(alignment: .leading, spacing: 0) {
+                if browser.source != .mac, !browser.actionErrors.isEmpty {
+                    DisclosureGroup("GitHub errors (\(browser.actionErrors.count))") {
+                        ForEach(browser.actionErrors, id: \.self) { Text($0).textSelection(.enabled) }
+                        Button("Try Again") { model.refresh += 1 }
+                    }.font(.callout).padding(8)
+                }
+                List(selection: Binding(get: { current?.id }, set: { browser.selected = $0 })) {
+                    ForEach(rows) { item in
+                        row(item).tag(item.id)
+                    }
+                }
+                .listStyle(.inset)
+                .contextMenu(forSelectionType: RunBrowser.ID.self) { ids in
+                    Button("Open Run") { open(ids, in: rows) }
+                } primaryAction: { ids in open(ids, in: rows) }
+            }
+            .frame(minWidth: 210, idealWidth: 280, maxWidth: 420)
+            Group {
+                if let current {
+                    switch current {
+                    case .mac(let run): detail(run).id(run.id)
+                    case .github(let item): ActionsView(model: model, host: host, selection: item, watchesHost: false).id(current.id)
+                    }
+                } else if (browser.source != .github && report == nil && browser.failure == nil) ||
+                            (browser.source != .mac && browser.loadingActions) {
+                    ProgressView("Loading runs…")
+                } else if browser.source == .github && sources.isEmpty {
+                    noWorkflows
+                } else if !browser.search.isEmpty {
+                    ContentUnavailableView.search(text: browser.search)
                 } else {
+                    ContentUnavailableView("No matching runs", systemImage: "play.rectangle",
+                        description: browser.source == .github ? Text("Change the filters or refresh to check GitHub.") : Text("Change the filters or press ⌘N to start a run."))
+                }
+            }.frame(minWidth: 290, maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .task(id: query) {
+            guard let query else { return }
+            await browser.loadActions(query.sources, refresh: query.refresh, pairing: pairing, host: host)
+        }
+    }
+
+    private func open(_ ids: Set<RunBrowser.ID>, in rows: [RunBrowser.Item]) {
+        guard let item = rows.first(where: { ids.contains($0.id) }) else { return }
+        switch item {
+        case .mac(let run): showRun(run)
+        case .github(let action): showAction(action)
+        }
+    }
+
+    @ViewBuilder private func row(_ item: RunBrowser.Item) -> some View {
+        HStack(alignment: .top, spacing: 8) {
+            switch item {
+            case .mac(let run):
+                Image(systemName: run.skipped ? "forward.end.circle" : run.state.symbol)
+                    .foregroundStyle(run.skipped ? Color.secondary : run.state.tint).accessibilityLabel(run.outcome)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(run.title).font(.headline)
                     Text(run.project)
+                    if let issue = jobs.jobs.first(where: { $0.id == run.id })?.issue {
+                        Label(issue, systemImage: "exclamationmark.triangle").help(issue)
+                    }
+                    HStack {
+                        Label("Mac", systemImage: "terminal")
+                        if let cache = run.compilationCache { Text(cache.percent).help("Compilation cache hits") }
+                        Spacer()
+                        if run.finishedAt == nil {
+                            Text(run.requestedAt, style: .timer).monospacedDigit()
+                        } else {
+                            Text(run.requestedAt, format: .relative(presentation: .numeric))
+                        }
+                    }.font(.caption).foregroundStyle(.secondary)
                 }
-                Text([run.dashboard, run.runner].compactMap { $0 }.joined(separator: " → "))
-                    .font(.callout).foregroundStyle(.secondary)
-            }
-            Spacer(minLength: 4)
-            if let cache = run.compilationCache {
-                VStack(alignment: .trailing, spacing: 4) {
-                    Text(cache.percent).fontWeight(.medium).monospacedDigit()
-                    Text("Cache hits").foregroundStyle(.secondary)
+            case .github(let action):
+                action.status.labelStyle(.iconOnly)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(action.title).font(.headline)
+                    Text(action.source.repository.fullName)
+                    HStack {
+                        Label("GitHub Actions", systemImage: "arrow.triangle.branch")
+                        Spacer()
+                        Text(action.run.createdAt, format: .relative(presentation: .numeric))
+                    }.font(.caption).foregroundStyle(.secondary)
                 }
-                .font(.callout).help("\(cache.hits) hits in \(cache.cacheableTasks) cacheable tasks")
-                .accessibilityElement(children: .combine)
             }
-            VStack(alignment: .trailing, spacing: 4) {
-                Text(run.outcome.capitalized).fontWeight(.medium)
-                Text(run.requestedAt, format: .relative(presentation: .numeric)).foregroundStyle(.secondary)
-                Text(Duration.seconds(max(0, (run.finishedAt ?? now).timeIntervalSince(run.requestedAt))), format: .time(pattern: .minuteSecond))
-                    .monospacedDigit().foregroundStyle(.secondary)
-            }.font(.callout)
-            Image(systemName: "chevron.right").foregroundStyle(.tertiary)
-        }.lineLimit(1).padding(.vertical, 6)
+        }.lineLimit(1).padding(.vertical, 5)
     }
 
     private func detail(_ run: HostRun) -> some View {
@@ -217,6 +355,11 @@ struct RunsView: View {
                 }
             }
             Section("Timeline") {
+                if let end = run.finishedAt {
+                    LabeledContent("Duration", value: Duration.seconds(max(0, end.timeIntervalSince(run.requestedAt))).formatted(.time(pattern: .minuteSecond)))
+                } else {
+                    LabeledContent("Elapsed") { Text(run.requestedAt, style: .timer).monospacedDigit() }
+                }
                 LabeledContent("Submitted", value: run.requestedAt.formatted(date: .abbreviated, time: .standard))
                 if let start = run.startedAt {
                     LabeledContent("Started", value: start.formatted(date: .abbreviated, time: .standard))

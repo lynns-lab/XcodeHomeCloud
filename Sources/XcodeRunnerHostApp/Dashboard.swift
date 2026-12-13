@@ -341,7 +341,6 @@ final class Dashboard: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenuIt
 
 enum DashboardPage: Hashable {
     case runs
-    case actions
     case settings(HostPane)
 }
 
@@ -398,8 +397,8 @@ final class DashboardWindowModel: PaneWindowModel {
                     icon: .symbol("play.rectangle")
                 ),
                 SidebarRow(
-                    pane: DashboardPane(host: host.id, pane: .actions), title: "GitHub Actions",
-                    icon: .symbol("arrow.triangle.branch")
+                    pane: DashboardPane(host: host.id, pane: .settings(.environments)), title: "Environments",
+                    icon: HostPane.environments.icon
                 ),
                 SidebarRow(
                     pane: DashboardPane(host: host.id, pane: .settings(.overview)), title: "Settings",
@@ -435,7 +434,7 @@ final class DashboardWindowModel: PaneWindowModel {
         guard let host = pairing.dashboardHost else { return "Dashboard" }
         return switch shownPane {
         case .runs: "Runs"
-        case .actions: "GitHub Actions"
+        case .settings(.environments): "Environments"
         case .settings(.runners): "All Runners"
         case .settings(.overview): "Settings"
         case .settings(.repositories(let scope)): scope.title
@@ -470,7 +469,7 @@ final class DashboardSplitViewController: PaneSplitViewController, NavigationSta
         model.isNavigating = false
         resetOnArrival = false
         runs = nil
-        refresh.isEnabled = model.shownPane != .actions
+        refresh.isEnabled = true
         defer { updateToolbar() }
         guard let host = pairing.dashboardHost else {
             return NoMacsViewController(pairing: pairing, canPairHost: canPairHost) { [weak self] in self?.showMacOnDashboard(nil) }
@@ -478,8 +477,8 @@ final class DashboardSplitViewController: PaneSplitViewController, NavigationSta
         switch model.shownPane {
         case .settings(.runners):
             return hosting(RunnersView(model: model, host: host))
-        case .actions:
-            return stack(root: actionsPage(host: host, selection: nil))
+        case .settings(.environments):
+            return EnvironmentsController(model: OverviewModel(hosts: pairing, host: host, addMac: {}))
         case .runs:
             let browser = RunBrowser()
             runs = browser
@@ -515,6 +514,11 @@ final class DashboardSplitViewController: PaneSplitViewController, NavigationSta
     private func runsPage(host: PairedMac, browser: RunBrowser, selection: HostRun.ID?) -> NSViewController {
         hosting(RunsView(model: model, host: host, browser: browser, selection: selection) { [weak self] run in
             self?.showRun(run)
+        } showAction: { [weak self] selection in
+            guard let self else { return }
+            let detail = hosting(ActionsView(model: model, host: host, selection: selection, sourceChanged: { [weak self] in self?.updateToolbar() }))
+            detail.title = selection.title
+            navigation?.pushViewController(detail, animated: animate)
         } present: { [weak self] plan in
             self?.presentRun(plan)
         })
@@ -534,6 +538,8 @@ final class DashboardSplitViewController: PaneSplitViewController, NavigationSta
             pairing.dashboardJobs.submit(plan, to: host)
             runs.search = ""
             runs.filter = .all
+            runs.source = .all
+            runs.selected = nil
             resetHistory()
             updateToolbar()
             model.refresh += 1
@@ -546,28 +552,6 @@ final class DashboardSplitViewController: PaneSplitViewController, NavigationSta
         let detail = runsPage(host: host, browser: runs, selection: run.id)
         detail.title = run.title
         navigation?.pushViewController(detail, animated: animate)
-    }
-
-    private func actionsPage(host: PairedMac, selection: ActionsView.Selection?) -> NSViewController {
-        hosting(ActionsView(model: model, host: host, selection: selection) { [weak self] selection in
-            guard let self else { return }
-            let detail = actionsPage(host: host, selection: selection)
-            detail.title = "\(selection.run.name ?? "Workflow") #\(selection.run.runNumber)"
-            navigation?.pushViewController(detail, animated: animate)
-        } sourceChanged: { [weak self] source in
-            guard let self, model.shownPane == .actions, pairing.dashboardHost?.id == host.id else { return }
-            if selection != nil, source != nil {
-                updateToolbar()
-            } else {
-                resetHistory()
-            }
-        } setRefreshEnabled: { [weak self] enabled in
-            self?.refresh.isEnabled = enabled
-        })
-    }
-
-    private var actionDetail: ActionsView? {
-        (navigation?.topViewController as? NSHostingController<ActionsView>)?.rootView
     }
 
     private func resetHistory() {
@@ -583,7 +567,6 @@ final class DashboardSplitViewController: PaneSplitViewController, NavigationSta
                                    operation: NavigationStackOperation, animated: Bool) {
         guard controller === navigation else { return }
         model.isNavigating = true
-        if model.shownPane == .actions { refresh.isEnabled = false }
     }
 
     func navigationStackController(_ controller: NavigationStackController, didShow viewController: NSViewController,
@@ -634,10 +617,18 @@ final class DashboardSplitViewController: PaneSplitViewController, NavigationSta
         item.isBordered = true
         item.showsIndicator = false
         let menu = NSMenu()
+        menu.addItem(.sectionHeader(title: "Status"))
         for filter in RunBrowser.Filter.allCases {
             let option = menu.addItem(withTitle: filter.rawValue, action: #selector(filterRuns), keyEquivalent: "")
             option.target = self
             option.representedObject = filter
+        }
+        menu.addItem(.separator())
+        menu.addItem(.sectionHeader(title: "Source"))
+        for source in RunBrowser.Source.allCases {
+            let option = menu.addItem(withTitle: source.rawValue, action: #selector(filterRuns), keyEquivalent: "")
+            option.target = self
+            option.representedObject = source
         }
         item.menu = menu
         return item
@@ -649,7 +640,8 @@ final class DashboardSplitViewController: PaneSplitViewController, NavigationSta
     private func updateToolbar() {
         title = detailTitle ?? model.title
         let host = pairing.dashboardHost
-        let subtitle = actionDetail?.detailSource?.repository.fullName ?? host?.name
+        let workflow = navigation?.topViewController as? NSHostingController<ActionsView>
+        let subtitle = workflow?.rootView.currentSource?.repository.fullName ?? host?.name
         viewIfLoaded?.window?.subtitle = navigation != nil || model.shownPane == .settings(.runners) ? subtitle ?? "" : ""
         back.isHidden = navigation == nil
         forward.isHidden = navigation == nil
@@ -662,10 +654,16 @@ final class DashboardSplitViewController: PaneSplitViewController, NavigationSta
         let query = runs?.search ?? ""
         if search.searchField.stringValue != query { search.searchField.stringValue = query }
         let selected = runs?.filter ?? .all
-        filter.toolTip = "Filter by Status (\(selected.rawValue))"
-        filter.image = NSImage(systemSymbolName: selected == .all ? "line.3.horizontal.decrease.circle" : "line.3.horizontal.decrease.circle.fill",
-                               accessibilityDescription: filter.toolTip)
-        for item in filter.menu.items { item.state = (item.representedObject as? RunBrowser.Filter) == selected ? .on : .off }
+        let source = runs?.source ?? .all
+        filter.toolTip = "Filter Runs · \(selected.rawValue) · \(source.rawValue)"
+        filter.image = NSImage(systemSymbolName: "line.3.horizontal.decrease", accessibilityDescription: filter.toolTip)
+        filter.isBordered = true
+        filter.style = selected != .all || source != .all ? .prominent : .plain
+        for item in filter.menu.items {
+            let checked = (item.representedObject as? RunBrowser.Filter) == selected ||
+                (item.representedObject as? RunBrowser.Source) == source
+            item.state = checked ? .on : .off
+        }
     }
 
     func controlTextDidChange(_ obj: Notification) {
@@ -673,8 +671,8 @@ final class DashboardSplitViewController: PaneSplitViewController, NavigationSta
     }
 
     @objc private func filterRuns(_ sender: NSMenuItem) {
-        guard let status = sender.representedObject as? RunBrowser.Filter else { return }
-        runs?.filter = status
+        if let status = sender.representedObject as? RunBrowser.Filter { runs?.filter = status }
+        if let source = sender.representedObject as? RunBrowser.Source { runs?.source = source }
         updateToolbar()
     }
 
@@ -682,7 +680,6 @@ final class DashboardSplitViewController: PaneSplitViewController, NavigationSta
     @objc func goForward(_ sender: Any?) { navigation?.goForward(animated: animate) }
     @objc private func refreshPage(_ sender: Any?) {
         guard refresh.isEnabled else { return }
-        if model.shownPane == .actions { refresh.isEnabled = false }
         model.refresh += 1
     }
     @objc private func startRun(_ sender: Any?) { presentRun(RunPlan()) }
