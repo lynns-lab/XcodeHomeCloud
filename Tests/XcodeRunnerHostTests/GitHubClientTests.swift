@@ -449,27 +449,27 @@ struct GitHubClientTests {
     }
 
     enum LabelChange: CaseIterable {
-        case idle, busy, staleXcodeOffer, staleXcodeAssignment, staleXcodeOrphan
+        case idle, busy, stalePublicOffer, staleXcodeOffer, staleXcodeAssignment, staleXcodeOrphan
     }
 
     @Test(arguments: LabelChange.allCases)
     func replacesStaleScaleSetLabelsAfterRegisteredRunnersFinish(_ change: LabelChange) async throws {
         let sets = "/_apis/runtime/runnerscalesets"
         let runners = "/_apis/distributedtask/pools/0/agents"
-        let lostXcode = change != .idle && change != .busy
+        let requiresNewQueue = change != .idle && change != .busy
         let hasActiveRunner = change == .busy || change == .staleXcodeAssignment
         let hasOrphan = change == .staleXcodeOrphan
-        let oldLabel = lostXcode ? "ios-simulator-27.2" : "old"
+        let oldLabel = change == .stalePublicOffer ? PublicRunnerStatus.label : requiresNewQueue ? "ios-simulator-27.2" : "old"
         let old = #"{"id":1,"labels":[{"type":"System","name":"\#(oldLabel)"}]}"#
         let fresh = #"{"id":2,"labels":[{"type":"System","name":"new"}]}"#
         let assigned = change == .staleXcodeAssignment ? 1 : 0
-        let available = change == .staleXcodeOffer ? 1 : 0
+        let available = change == .staleXcodeOffer || change == .stalePublicOffer ? 1 : 0
         let registered = hasActiveRunner || hasOrphan ? 1 : 0
         var replies: [GitHubTestTransport.Reply] = [
             .init(path: "/actions/runner-registration", body: #"{"url":"https://example.com","token":"admin"}"#),
             .init(path: sets, body: #"{"value":[\#(old)]}"#),
         ]
-        if !lostXcode { replies.append(.init(path: sets + "/1", body: old)) }
+        if !requiresNewQueue { replies.append(.init(path: sets + "/1", body: old)) }
         replies.append(.init(path: sets + "/1", body: #"{"statistics":{"totalAvailableJobs":\#(available),"totalAcquiredJobs":0,"totalAssignedJobs":\#(assigned),"totalRunningJobs":0,"totalRegisteredRunners":\#(registered)}}"#))
         if change == .staleXcodeAssignment { replies.append(.init(path: runners, body: #"{"value":[]}"#)) }
         if hasOrphan {
@@ -513,7 +513,7 @@ struct GitHubClientTests {
         let requests = await transport.requests
         #expect(requests.contains { $0.httpMethod == "DELETE" && $0.url?.path == sets + "/1" } == !hasActiveRunner)
         #expect(requests.contains { $0.httpMethod == "DELETE" && $0.url?.path == runners + "/9" } == hasOrphan)
-        #expect(requests.contains { $0.httpMethod == "PATCH" } == !lostXcode)
+        #expect(requests.contains { $0.httpMethod == "PATCH" } == !requiresNewQueue)
     }
 
     @Test func jobTimelineRepairsAnInterruptedWriteAndRotatesCompleteRecords() async throws {

@@ -1250,11 +1250,19 @@ struct HostPairingTests {
         #expect(fixed.repositoryIDs == [second.id])
         fixed.updateRepositories([first, second])
         #expect(fixed.repositories == [second])
+        fixed.hostedCount = 1
+        fixed.updateRepositories([first])
+        #expect(fixed.repositoryIDs.isEmpty)
+        fixed.updateRepositories([first, second])
+        #expect(fixed.repositoryIDs == [second.id])
 
         let args = ["/bin/xcode-runner", "host", "vm", "serve", "--image", "/Volumes/VM/Runner"]
         let pin = VMDeployment.LegacyService(programArguments: args + ["--repository-id", "2"])
         let selected = VMDeployment.LegacyService(programArguments: args + ["--selected-repositories"])
         let original = URL(filePath: "/Volumes/VM/Runner", directoryHint: .isDirectory)
+        let previous = VMDeployment(initial: original, repositoryID: nil, manager: nil, pairing: UUID())
+        #expect(VMDeployment.identity(for: nil, localID: nil, previous: previous) == previous.pairing)
+        #expect(VMDeployment.identity(for: pairing, localID: nil, previous: previous) == pairing)
         #expect(pin.matches(original, repositoryID: 2))
         #expect(!pin.matches(original, repositoryID: nil))
         #expect(selected.matches(original, repositoryID: nil))

@@ -19,7 +19,11 @@ final class PublicRunnerControls {
     private(set) var repositories: [GitHubRepository] = []
     private(set) var receivedPlan = false
     var incompatibleManager = false
-    var repositoryIDs: Set<Int> { pinnedRepositoryID.map { [$0] } ?? Set(repositories.map(\.id)) }
+    var usesLegacyPin: Bool { hostedCount == nil && pinnedRepositoryID != nil }
+    var repositoryIDs: Set<Int> {
+        if usesLegacyPin, let pinnedRepositoryID { return [pinnedRepositoryID] }
+        return Set(repositories.map(\.id))
+    }
 
     func updateRepositories(_ selected: [GitHubRepository]) {
         let eligible = selected.filter {
@@ -249,7 +253,7 @@ final class PublicRunnerControls {
         // A deselected repository can no longer renew its credentials on this Mac.
         if let set = activeSets[repositoryID], controls.repositoryIDs.contains(repositoryID) {
             try await set.removeScaleSet()
-        } else if (number == 1 && controls.pinnedRepositoryID != nil) || registered.contains(repositoryID) {
+        } else if (number == 1 && controls.usesLegacyPin) || registered.contains(repositoryID) {
             try await removeByName()
         } else {
             return
@@ -462,7 +466,7 @@ extension VMImage {
                     try await settings.github.retirePublicRunner(repositoryID: id, pairing: pairing, slot: slot.number)
                     return
                 }
-                if repositoryID == nil, let manager {
+                if !controls.usesLegacyPin, let manager {
                     let reply = try await manager.sendToManager(
                         .retirePublicRunner(repositoryID: id, slot: slot.number), timeout: PairedMacs.changeTimeout
                     )
@@ -562,7 +566,7 @@ extension VMImage {
         // Reconcile between heartbeats even when a different repository owns a long-running job.
         let cleanup = Task {
             while !Task.isCancelled {
-                if repositoryID != nil || controls.receivedPlan {
+                if controls.usesLegacyPin || controls.receivedPlan {
                     for slot in slots { slot.reconcile { try await retire(slot, id: $0) } }
                 }
                 do { try await Task.sleep(for: PairedMacs.settingsInterval) } catch { return }
@@ -573,7 +577,7 @@ extension VMImage {
             while !Task.isCancelled && !controls.incompatibleManager && storage.pending == nil {
                 do {
                     let selected = controls.repositoryIDs
-                    if repositoryID == nil && !controls.receivedPlan {
+                    if !controls.usesLegacyPin && !controls.receivedPlan {
                         try await Task.sleep(for: .seconds(1))
                         continue
                     }

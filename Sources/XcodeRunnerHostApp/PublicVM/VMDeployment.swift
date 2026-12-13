@@ -40,6 +40,12 @@ import XcodeRunnerVM
         }
     }
 
+    static func identity(for manager: UUID?, localID: UUID?, previous: Self?) -> UUID {
+        if let manager { return manager }
+        if let previous, previous.manager == nil { return previous.pairing }
+        return localID ?? UUID()
+    }
+
     static func attach(_ initial: URL, repositoryID: Int?, adopt: Bool) async throws {
         let installation = HostInstallation()
         let file = installation.hostRoot.appending(path: "public-vm.json")
@@ -62,9 +68,15 @@ import XcodeRunnerVM
                 throw HostSettingsError("Use the original dedicated agent’s image and repository options on a paired Mac with public VMs off.")
             }
         }
-        let deployment = Self(initial: initial, repositoryID: repositoryID, manager: manager, pairing: manager ?? record?.hostID ?? UUID())
+        let previous: Self?
+        do { previous = try JSONDecoder().decode(Self.self, from: Data(contentsOf: file)) }
+        catch CocoaError.fileReadNoSuchFile { previous = nil }
+        let deployment = Self(initial: initial, repositoryID: repositoryID, manager: manager,
+                              pairing: identity(for: manager, localID: record?.hostID, previous: previous))
         let path = storageRecord(initial, repositoryID: repositoryID, pairing: deployment.pairing, installation: installation)
-        let storage = try VMStorage(initial: initial, record: path)
+        let reattaching = previous?.initial.path == initial.path && previous?.repositoryID == repositoryID &&
+            previous?.pairing == deployment.pairing
+        let storage = try VMStorage(initial: reattaching ? nil : initial, record: path)
         try storage.checkActive()
         guard storage.pending == nil else { throw HostSettingsError("Finish moving VM storage first.") }
         let image = try VMImage(root: storage.directory)
@@ -74,11 +86,17 @@ import XcodeRunnerVM
         guard !adopt || PublicRunnerStatus.supportedVMCounts.contains(count) && count <= capacity(memory: image.memoryBytes) else {
             throw HostSettingsError("The saved VM count is unavailable on this Mac.")
         }
-        if !adopt { try await pool.configureHosted(.init(vmCount: 0), defaultMaximum: HostInstallation.defaultMaximumConcurrentJobs) }
+        func commit(_ update: HostExecutionPool.ConfigurationUpdate) async throws {
+            do { try await pool.configureHosted(update, defaultMaximum: HostInstallation.defaultMaximumConcurrentJobs) }
+            catch let failure as HostExecutionPool.ConfigurationCleanupFailure {
+                FileHandle.standardError.write(Data("Limits saved. Simulator cleanup needs attention: \(failure.localizedDescription)\n".utf8))
+            }
+        }
+        if !adopt { try await commit(.init(vmCount: 0)) }
         // Publish the verified identity while VM admission is off. The pool write is the only enable step.
         try JSONEncoder().encode(deployment).write(to: file, options: .atomic)
         if adopt {
-            try await pool.configureHosted(.init(maximumConcurrentJobs: 0, macOSJobs: 0, checkJobs: 0, vmCount: count))
+            try await commit(.init(maximumConcurrentJobs: 0, macOSJobs: 0, checkJobs: 0, vmCount: count))
         }
         print("Attached \(storage.directory.path). Public VM limit: \(count).")
     }

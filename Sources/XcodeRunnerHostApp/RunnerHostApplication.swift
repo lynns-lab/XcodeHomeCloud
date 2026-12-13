@@ -1185,7 +1185,9 @@ private final class RunnerHost: NSObject, NSApplicationDelegate {
                 let name = registration.name
                 let xcode = try await githubXcode(for: registration)
                 let supported = xcode?.routingLabels ?? []
-                let labels = registration.labels.filter { !RunnerEnvironment.requiresSelectedXcode($0) || supported.contains($0) }
+                let labels = registration.labels.filter {
+                    $0.lowercased() != PublicRunnerStatus.label && (!RunnerEnvironment.requiresSelectedXcode($0) || supported.contains($0))
+                }
                 let advertisedXcodeLabels = Set(labels.filter(RunnerEnvironment.requiresSelectedXcode))
                 let registeredXcodeLabels = Set(registration.labels.filter(RunnerEnvironment.requiresSelectedXcode))
                 let pinnedDeveloperDirectory = advertisedXcodeLabels.isEmpty ? nil : xcode?.developerDirectory
