@@ -175,6 +175,13 @@ final class MacPaneModel: PaneSaving {
     private(set) var vmChangeError: String?
     private(set) var changingVM = false
 
+    func prepareVM(_ setup: VMSetupRequest) async throws {
+        switch source {
+        case .thisMac(let settings): try settings.prepareVM(setup)
+        case .listed(let macs, let id): try await macs.prepareVM(setup, on: id)
+        }
+    }
+
     func changeVM(_ operation: PublicRunnerChange.Operation, target: PublicRunnerChange.Target) {
         guard !changingVM else { return }
         changingVM = true

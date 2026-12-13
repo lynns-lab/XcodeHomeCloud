@@ -41,6 +41,10 @@
       "kind": "group",
       "path": "../Scripts",
       "children": [
+        { "path": "make-public-tools.sh", "target-membership": [ "XcodeHomeRunner/copy/Copy Host Setup" ] },
+        { "path": "provision-public-vm.sh", "target-membership": [ "XcodeHomeRunner/copy/Copy Host Setup" ] },
+        { "path": "setup-public-guest.sh", "target-membership": [ "XcodeHomeRunner/copy/Copy Host Setup" ] },
+        { "path": "public-guest-address.py", "target-membership": [ "XcodeHomeRunner/copy/Copy Host Setup" ] },
         { "path": "install-github-runner.sh", "target-membership": [ "XcodeHomeRunner/copy/Copy Host Setup" ] },
         { "path": "enable-hosted-runner.sh", "target-membership": [ "XcodeHomeRunner/copy/Copy Host Setup" ] },
         { "path": "cleanup-runner-temp.sh", "target-membership": [ "XcodeHomeRunner/copy/Copy Host Setup" ] },
@@ -49,6 +53,15 @@
         { "path": "cleanup-runner-temp.py", "target-membership": [ "XcodeHomeRunner/copy/Copy Host Setup" ] },
         { "path": "install-runner-host.sh", "target-membership": [ "XcodeHomeRunner/copy/Copy Host Setup" ] },
         { "path": "authorize-first-launch.sh", "target-membership": [ "XcodeHomeRunner/copy/Copy Host Setup" ] },
+      ],
+    },
+    {
+      "kind": "group",
+      "path": "../Tests/Fixtures/BuildProbe",
+      "children": [
+        { "path": "Package.swift", "target-membership": [ "XcodeHomeRunner/copy/Copy VM Probe" ] },
+        { "path": "Sources", "type": "folder", "target-membership": [ "XcodeHomeRunner/copy/Copy VM Probe" ] },
+        { "path": "Tests", "type": "folder", "target-membership": [ "XcodeHomeRunner/copy/Copy VM Probe" ] },
       ],
     },
     { "kind": "folder", "path": "xcode-runner", "target-membership": [ "xcode-runner" ] },
@@ -82,6 +95,11 @@
           "name": "Copy Host Setup",
           "bundle-base-path": "resources-directory",
           "relative-path": "HostSetup",
+        }, {
+          "kind": "copy",
+          "name": "Copy VM Probe",
+          "bundle-base-path": "resources-directory",
+          "relative-path": "HostSetup/BuildProbe",
         }, {
           "kind": "copy",
           "name": "Embed Command Line Tool",

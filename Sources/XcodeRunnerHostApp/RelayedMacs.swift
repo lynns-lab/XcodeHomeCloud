@@ -129,6 +129,10 @@ final class RelayedMacs: MacList {
         }
     }
 
+    func prepareVM(_ setup: VMSetupRequest, on id: HostPairing.ID) async throws {
+        try await request(.prepareVM(setup, mac: id))
+    }
+
     func changePublic(_ operation: PublicRunnerChange.Operation, target: PublicRunnerChange.Target, of id: HostPairing.ID) async throws {
         if settings[id]?.report?.publicVM?.target == target {
             try await request(.changeHostedVM(operation, target: target, mac: id))

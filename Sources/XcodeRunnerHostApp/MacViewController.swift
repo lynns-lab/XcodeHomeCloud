@@ -233,7 +233,9 @@ private struct OverviewSection: View {
                     TextField("Short checks", text: $draft.pool.checksInput)
                         .disabled(model.isSaving(.pool))
                 }
-                if let maximum = report.maximumVMCount {
+                if let setup = report.vmSetup, (report.poolStatus?.configuration.vmCount ?? 0) == 0 {
+                    VMSetupRow(model: model, status: setup)
+                } else if let maximum = report.maximumVMCount {
                     Picker("Public VMs", selection: $draft.pool.vmCount) {
                         ForEach(0...max(maximum, draft.pool.vmCount), id: \.self) { count in
                             Text(count == 0 ? "Off" : String(count)).tag(count)
@@ -242,8 +244,12 @@ private struct OverviewSection: View {
                     .disabled(model.isSaving(.pool) || (maximum == 0 && draft.pool.vmCount == 0))
                     .accessibilityIdentifier("public-vm-count")
                     if let error = report.vmError { ErrorText(error) }
-                    else if maximum == 0 {
-                        Text("To enable public jobs, stop this host and run xcode-runner host vm attach --image <folder> on this Mac.").textSelection(.enabled).foregroundStyle(.secondary)
+                    else if report.vmSetup != nil {
+                        Text("Set Public VMs to Off and save before setting up a new image.")
+                            .font(.callout).foregroundStyle(.secondary)
+                    } else if maximum == 0 {
+                        Text("VM setup requires Apple silicon, macOS 27 or later and an updated runner app.")
+                            .font(.callout).foregroundStyle(.secondary)
                     }
                 }
                 if let error = draft.errors[.pool] { ErrorText(error) }

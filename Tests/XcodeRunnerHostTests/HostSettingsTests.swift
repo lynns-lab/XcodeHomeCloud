@@ -35,6 +35,85 @@ struct HostSettingsTests {
         try FileManager.default.removeItem(at: root)
     }
 
+    @Test func vmSetupRequiresConsentAndKeepsTheRunnerOffUntilVerification() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let xcode = InstalledXcode(application: URL(filePath: "/Applications/Xcode.app"), version: "27.3", build: nil)
+        let settings = HostSettingsModel(installation: HostInstallation(homeDirectory: root), installedXcodes: { [xcode] })
+        settings.restartHost = {}
+        await settings.configureDefaultPool()
+        await settings.refreshPoolStatus()
+        let before = try settings.pool.configuration()
+        let (stream, continuation) = AsyncStream<VMSetupRequest>.makeStream()
+        defer { continuation.finish() }
+        settings.vmSetupRequests = continuation
+        settings.vmSetup = VMSetupStatus()
+        let path = "/Applications/Xcode.app"
+        let args = ["--xcode", path + "/", "--mac", "Runner"]
+        let noConsent = try VMCommand.Setup.parse(args)
+        #expect(throws: (any Error).self) { try noConsent.request() }
+        #expect(throws: HostSettingsError.self) {
+            try settings.prepareVM(.create(directory: nil, xcode: path, restoreImage: nil, acceptGuestXcodeLicense: false))
+        }
+        #expect(throws: HostSettingsError.self) {
+            try settings.prepareVM(.create(directory: nil, xcode: "/Other.app", restoreImage: nil, acceptGuestXcodeLicense: true))
+        }
+        let command = try VMCommand.Setup.parse(args + ["--accept-guest-xcode-license"])
+        let request = try command.request()
+        guard case .settings(let report) = await settings.answer(.prepareVM(request)) else {
+            Issue.record("The host refused a new image with an installed Xcode.")
+            return
+        }
+        #expect(report.vmSetup?.isRunning == true)
+        #expect(!report.canRestart)
+        #expect(report.maximumVMCount == 0)
+        #expect(throws: HostSettingsError.self) { try settings.prepareVM(request) }
+        guard case .refused(let reason) = await settings.answer(.configureRunner(.init(vmCount: 1))) else {
+            Issue.record("The host enabled public VMs during setup.")
+            return
+        }
+        #expect(reason.contains("Prepare and verify a public VM image"))
+        continuation.finish()
+        var iterator = stream.makeAsyncIterator()
+        guard case .create(_, let selected, _, true) = await iterator.next() else {
+            Issue.record("The VM installer never received the request.")
+            return
+        }
+        #expect(selected == path)
+        #expect(await iterator.next() == nil)
+        #expect(try settings.pool.configuration() == before)
+    }
+
+    #if arch(arm64)
+    @Test func failedVMSetupCanRetryWithoutOverwritingAnExistingDirectory() async throws {
+        guard #available(macOS 27, *) else { return }
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: root) }
+        let link = root.appending(path: "Link")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: root)
+        let directory = try VMStorage.createImageDirectory(link.appending(path: "Image"))
+        #expect(directory.path == root.resolvingSymlinksInPath().appending(path: "Image").path)
+        let marker = directory.appending(path: "marker")
+        try Data([1]).write(to: marker)
+        #expect(throws: HostSettingsError.self) { try VMStorage.createImageDirectory(directory) }
+        let settings = model(at: root)
+        let monitor = Task { await VMDeployment.monitor(settings) }
+        defer { monitor.cancel() }
+        try await waitUntil { settings.vmSetup != nil }
+        for _ in 0..<2 {
+            try settings.prepareVM(.existing(directory: directory.path))
+            try await waitUntil { settings.vmSetup?.error != nil }
+            #expect(settings.maximumVMCount == 0)
+            #expect(!FileManager.default.fileExists(atPath: settings.installation.hostRoot.appending(path: "public-vm.json").path))
+        }
+        #expect(try Data(contentsOf: marker) == Data([1]))
+        monitor.cancel()
+        await monitor.value
+        #expect(settings.vmSetup == nil)
+    }
+    #endif
+
     @Test func vmLimitsShareOneSaveButNeverCountAsNativeSlots() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

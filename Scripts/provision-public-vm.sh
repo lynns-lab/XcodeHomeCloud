@@ -3,7 +3,7 @@
 set -euo pipefail
 umask 077
 if [[ $# != 5 || $5 != --accept-guest-xcode-license ]]; then
-    echo "Usage: $0 IMAGE_DIR TOOLS.asif XcodeHomeRunner.app RUNNER.tar.gz --accept-guest-xcode-license" >&2
+    echo "Usage: $0 IMAGE_DIR TOOLS.asif XcodeHomeRunner.app RUNNER.tar.gz|--download-runner --accept-guest-xcode-license" >&2
     exit 2
 fi
 scripts=$(cd "$(dirname "$0")" && pwd)
@@ -11,11 +11,10 @@ image=$(cd "$1" && pwd)
 tools=$2
 app=$(cd "$3" && pwd)
 runner=$4
-# The checksum is from the actions/runner v2.339.0 release for macOS arm64.
-echo "663c02b9a236af59c56083952e19e0e8a92db6118f6dd6bb57f65bb40085d1a0  $runner" | shasum -a 256 -c -
 temporary=$(mktemp -d)
 guest_pid=
 cleanup() {
+    trap '' TERM
     if [[ -n "$guest_pid" ]]; then
         kill "$guest_pid" 2>/dev/null || true
         wait "$guest_pid" || true
@@ -23,6 +22,26 @@ cleanup() {
     rm -rf "$temporary"
 }
 trap cleanup EXIT
+trap 'exit 143' TERM
+# The checksum is from the actions/runner v2.339.0 release for macOS arm64.
+matches_release() {
+    [[ $(shasum -a 256 <"$1") == "663c02b9a236af59c56083952e19e0e8a92db6118f6dd6bb57f65bb40085d1a0  -" ]]
+}
+if [[ $runner == --download-runner ]]; then
+    archive=actions-runner-osx-arm64-2.339.0.tar.gz
+    runner="$temporary/$archive"
+    cached="$HOME/Library/Application Support/XcodeRunnerKit/Downloads/$archive"
+    if [[ ! -f "$cached" ]] || ! cp "$cached" "$runner" || ! matches_release "$runner"; then
+        curl -q --connect-timeout 30 --max-time 900 --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+            --output "$runner" "https://github.com/actions/runner/releases/download/v2.339.0/$archive"
+    fi
+fi
+matches_release "$runner" || {
+    echo "The Actions runner archive does not match the pinned release." >&2
+    exit 1
+}
+fixtures="$scripts/../Tests/Fixtures"
+if [[ -d "$scripts/BuildProbe" ]]; then fixtures="$scripts"; fi
 ditto "$app" "$temporary/XcodeHomeRunner.app"
 codesign --verify --strict "$temporary/XcodeHomeRunner.app"
 cli="$temporary/XcodeHomeRunner.app/Contents/Helpers/xcode-runner"
@@ -45,7 +64,7 @@ guest() {
     SSH_ASKPASS="$temporary/ask" SSH_ASKPASS_REQUIRE=force DISPLAY=local \
         ssh -F /dev/null -T -o IdentityAgent=none -o PubkeyAuthentication=no -o ForwardAgent=no \
         -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$temporary/known_hosts" \
-        -o NumberOfPasswordPrompts=1 -o ConnectTimeout=12 -o LogLevel=ERROR "builder@$address" "$@"
+        -o NumberOfPasswordPrompts=1 -o ConnectTimeout=12 -o ServerAliveInterval=30 -o LogLevel=ERROR "builder@$address" "$@"
 }
 guest 'test "$(id -un)" = builder && test "$(sysctl -n kern.hv_vmm_present)" = 1 && test -d /Volumes/XHRTrustedTools/Xcode.app' </dev/null
 for role in agent clock; do
@@ -67,7 +86,7 @@ done
 guest 'mkdir actions-runner && tar -xzf - -C actions-runner' <"$runner"
 COPYFILE_DISABLE=1 tar -cf - -C "$temporary" agent.plist clock.plist \
     -C "$scripts" setup-public-guest.sh \
-    -C "$scripts/../Tests/Fixtures" BuildProbe/Package.swift BuildProbe/Sources BuildProbe/Tests \
+    -C "$fixtures" BuildProbe/Package.swift BuildProbe/Sources BuildProbe/Tests \
     -C "$temporary" XcodeHomeRunner.app | guest 'tar -xf -'
 guest 'sudo -k -S -p "" /bin/bash setup-public-guest.sh' <"$temporary/password"
 guest 'rm -rf XcodeHomeRunner.app agent.plist clock.plist setup-public-guest.sh' </dev/null

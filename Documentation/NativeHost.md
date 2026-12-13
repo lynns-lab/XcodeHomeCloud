@@ -132,6 +132,21 @@ For each enabled VM slot, the host starts a sandboxed helper and gives it a book
 
 ### Prepare the guest
 
+In **Runners**, select the Mac and choose **Concurrency → Public VMs → Set Up**. Choose **Create New** and select Xcode on that Mac. Setup checks that its Swift toolchain can load the verification package before downloading macOS. Leave the restore image blank to download macOS from Apple. Leave the new image folder blank for managed storage, or name a new folder on a private APFS volume with ownership enabled. Use **Use Existing** to verify a trusted template you already prepared.
+
+The CLI can start the same setup on the paired host. Use `--mac NAME` for a Mac it manages or `--local` for this Mac’s running service. All paths refer to the target Mac. Creating an image downloads the Actions runner and **accepts the Xcode license in the guest**. Only proceed if authorized.
+
+```sh
+xcode-runner host vm setup --xcode /Applications/Xcode.app --accept-guest-xcode-license
+xcode-runner host status
+```
+
+For a local IPSW, pass `--restore-image /path/to/Restore.ipsw`. To register an existing template, run `xcode-runner host vm setup --existing --image /path/to/template`.
+
+Setup continues after you disconnect. Check the selected Mac’s pane or `vmSetup` in `host status` with the same destination options. The host verifies isolation and compiler cache reuse before it makes the VM count editable. It keeps public jobs off and native limits unchanged. If creation fails, check the reported folder before retrying with a new one. If only verification failed, retry with **Use Existing**. Keep the host running throughout setup.
+
+### Prepare an image manually
+
 Run these commands from a trusted checkout. Use a macOS 27 or later restore image from Apple, an installed Xcode, the signed app and the [macOS arm64 runner archive](https://github.com/actions/runner/releases/tag/v2.339.0). The script checks the archive against the pinned release digest. The Xcode installation must include everything needed to run macOS tests offline.
 
 ```sh
@@ -161,8 +176,8 @@ With an updated guest agent, the host pauses each guest after preflight and resu
 ### Accept public jobs
 
 1. Update the manager and dashboard first. Pair additional Macs before attaching their images. In **Repositories → Public**, select the repositories and choose **Save**. Require approval for all external contributors on GitHub. Review the workflow and code before approval. Use read-only tokens and avoid privileged triggers that check out untrusted code.
-2. Drain jobs and stop the host on the Mac with the image. Run `"$runner" host vm attach --image "$image"` there. This verifies two fresh guests and leaves public jobs off. Restart the installed host.
-3. Under **Runners**, select the Mac and set **Concurrency → Public VMs** to 1 or 2. Choose **Save** to enable public jobs. Set the three native limits to zero for a public-only Mac. Keep the manager running. Selecting **Off** keeps the image and lets running jobs finish.
+2. [Set up the image](#prepare-the-guest) if you have not registered one yet. To replace a registered template, drain jobs, stop the host and run `"$runner" host vm attach --image "$image"` on that Mac. Restart the host.
+3. Under **Runners**, select the Mac and set **Concurrency → Public VMs** to 1 or 2. Choose **Save** to enable public jobs. The CLI equivalent for one guest is `xcode-runner host configure --vm-count 1`. Set the three native limits to zero for a public-only Mac. Keep the manager running. Selecting **Off** keeps the image and lets running jobs finish.
 
 Use `runs-on: [self-hosted, macOS, ARM64, xcode-runnerkit-public]`. The manager checks visibility and fork approval before registration and dispatch. All selected public repositories share the VM slots. The worker receives only the single-job configuration and retires its guest after one job.
 

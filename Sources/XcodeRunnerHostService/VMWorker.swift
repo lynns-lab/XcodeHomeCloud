@@ -19,7 +19,7 @@ import XcodeRunnerVM
         return poll(&event, 1, 0) > 0 && event.revents & Int16(POLLIN) != 0
     }
 
-    private static func executable() throws -> URL {
+    package static func executable() throws -> URL {
         let executable = Bundle.main.bundleURL.appending(path: "Contents/Helpers/XcodeRunnerVMWorker")
         let flags = SecCSFlags()
         var caller: SecStaticCode?
@@ -65,7 +65,7 @@ import XcodeRunnerVM
     }
 
     private func preflight(in directory: URL) async throws {
-        try await wire.send(directory.bookmarkData(options: []))
+        try await wire.send(VMFiles.GuestFolder(directory))
         let report = try await wire.receive(VMReport.self, timeout: .seconds(900))
         if let error = report.error { throw HostSettingsError(error) }
         guard let usage = report.usage, usage.cacheableTasks > 0, (0...usage.cacheableTasks).contains(usage.hits) else {

@@ -52,7 +52,7 @@ final class HostManagement {
     private let advertises: Bool
     private let listeningEndpoint: NWEndpoint?
     private let version: Int
-    private var hostID = UUID()
+    private(set) var hostID = UUID()
     private(set) var manager: HostPairing?
     private var hasReadPairings = false
     /// The Macs that show this Mac in their window. They change its settings and leave its runners to this Mac or

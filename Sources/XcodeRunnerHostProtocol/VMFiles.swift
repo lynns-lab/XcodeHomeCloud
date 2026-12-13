@@ -1,6 +1,43 @@
 import Foundation
 
 package enum VMFiles {
+    /// A bookmark passed once to the embedded worker. The sandbox can mark a fresh home-relative
+    /// bookmark stale even when it resolves to the original folder. Check the folder itself on both sides.
+    package struct GuestFolder: Codable, Sendable {
+        private let bookmark: Data
+        private let device: dev_t
+        private let inode: ino_t
+
+        package init(_ directory: URL) throws {
+            let info = try Self.attributes(directory)
+            device = info.st_dev
+            inode = info.st_ino
+            bookmark = try directory.bookmarkData(options: [])
+        }
+
+        package func resolve() throws -> URL {
+            var stale = false
+            let directory = try URL(resolvingBookmarkData: bookmark, options: [.withoutUI], bookmarkDataIsStale: &stale)
+            do {
+                let info = try Self.attributes(directory)
+                guard info.st_dev == device, info.st_ino == inode else {
+                    throw HostSettingsError("The guest folder changed.")
+                }
+                return directory
+            } catch {
+                directory.stopAccessingSecurityScopedResource()
+                throw error
+            }
+        }
+
+        private static func attributes(_ directory: URL) throws -> stat {
+            var info = stat()
+            guard lstat(directory.path, &info) == 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
+            guard info.st_mode & S_IFMT == S_IFDIR else { throw HostSettingsError("Expected a guest folder.") }
+            return info
+        }
+    }
+
     /// Files cloned for each job. Setup-only files and host registrations stay in the trusted directory.
     package static func guestSources(in directory: URL) throws -> [URL] {
         try ["HardwareModel", "AuxiliaryStorage", "Cache.asif", "System.asif"].map { name in

@@ -17,11 +17,9 @@ import XcodeRunnerHostProtocol
             guard getppid() == parent else { return }
             let control = try VMWire(STDIN_FILENO)
             do {
-                let bookmark = try await control.receive(Data.self, timeout: .seconds(30))
-                var stale = false
-                let root = try URL(resolvingBookmarkData: bookmark, options: [.withoutUI], bookmarkDataIsStale: &stale)
+                let folder = try await control.receive(VMFiles.GuestFolder.self, timeout: .seconds(30))
+                let root = try folder.resolve()
                 defer { root.stopAccessingSecurityScopedResource() }
-                guard !stale else { throw HostSettingsError("The guest folder changed.") }
                 let image = try VMImage(root: root)
                 try await image.withGuest { wire, listener in
                     guard let guest = listener.guest else { throw HostSettingsError("Missing VM preflight.") }

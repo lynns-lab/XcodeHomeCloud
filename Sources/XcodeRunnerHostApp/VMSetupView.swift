@@ -1,0 +1,138 @@
+import AppKit
+import SwiftUI
+import XcodeRunnerHostSupport
+
+struct VMSetupRow: View {
+    let model: MacPaneModel
+    let status: VMSetupStatus
+    @State private var showsSetup = false
+
+    var body: some View {
+        LabeledContent("Public VMs") {
+            if let step = status.step {
+                ProgressView().controlSize(.small)
+                Text(step).foregroundStyle(.secondary)
+            } else {
+                Button("Set Up…") { showsSetup = true }
+                    .accessibilityIdentifier("set-up-public-vms")
+                    .sheet(isPresented: $showsSetup) { VMSetupSheet(model: model) }
+            }
+        }
+        if let error = status.error {
+            ErrorText(error)
+            if let directory = status.directory {
+                LabeledContent("Image folder") { Text(directory).textSelection(.enabled) }
+            }
+        } else if !status.isRunning {
+            Text("Set up a macOS image before choosing how many public jobs can run at once.")
+                .font(.callout).foregroundStyle(.secondary)
+        }
+    }
+}
+
+private struct VMSetupSheet: View {
+    let model: MacPaneModel
+    @Environment(\.dismiss) private var dismiss
+    @State private var existing = false
+    @State private var image = ""
+    @State private var restore = ""
+    @State private var xcode = ""
+    @State private var accepted = false
+    @State private var starting = false
+    @State private var failure: String?
+
+    private var xcodes: [InstalledXcode] { model.report?.installedXcodes ?? [] }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Set Up Public VMs on \(model.mac.subject)").font(.title2.bold())
+            Picker("Image", selection: $existing) {
+                Text("Create New").tag(false)
+                Text("Use Existing").tag(true)
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .onChange(of: existing) { image = ""; failure = nil }
+            Form {
+                Section {
+                    if !existing {
+                        if xcodes.isEmpty {
+                            Text("Install Xcode on \(model.mac.object) to create an image.")
+                        } else {
+                            Picker("Guest Xcode", selection: $xcode) {
+                                ForEach(xcodes) { item in
+                                    Text(item.name).tag(item.applicationPath).help(item.applicationPath)
+                                }
+                            }
+                            .onChange(of: xcode) { accepted = false }
+                        }
+                        pathField("Restore image", path: $restore, prompt: "Download from Apple", folder: false)
+                    }
+                    pathField(existing ? "Image folder" : "New image folder", path: $image,
+                              prompt: existing ? "Required" : "Managed by XcodeHomeRunner", folder: true)
+                } footer: {
+                    Text("Paths are on \(model.mac.object). Use a private APFS folder with ownership enabled.")
+                }
+                Section {
+                    if existing {
+                        Text("Only use a trusted template prepared with XcodeHomeRunner. Each public job starts from a copy of this image.")
+                    } else {
+                        Toggle("I’m authorized to accept the Xcode license in this guest.", isOn: $accepted)
+                            .toggleStyle(.checkbox)
+                    }
+                } footer: {
+                    Text("Setup runs on \(model.mac.object) and verifies two isolated guests. Public jobs stay off until you choose a VM count and save.")
+                }
+            }
+            .formStyle(.grouped)
+            if let failure { ErrorText(failure) }
+            HStack {
+                Spacer()
+                Button("Cancel", role: .cancel) { dismiss() }.keyboardShortcut(.cancelAction)
+                Button(existing ? "Verify and Register" : "Create and Verify") { start() }
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(existing ? image.isEmpty : !accepted || !xcodes.contains { $0.applicationPath == xcode })
+            }
+        }
+        .padding(20)
+        .frame(width: 540, height: 460)
+        .disabled(starting)
+        .interactiveDismissDisabled(starting)
+        .onAppear {
+            let selected = model.report?.savedDeveloperDirectory
+            xcode = (xcodes.first { $0.developerDirectory == selected } ?? xcodes.first)?.applicationPath ?? ""
+        }
+    }
+
+    private func pathField(_ label: LocalizedStringKey, path: Binding<String>, prompt: LocalizedStringKey, folder: Bool) -> some View {
+        HStack {
+            TextField(label, text: path, prompt: Text(prompt))
+            if model.canChooseFiles {
+                Button("Choose…") {
+                    let panel = NSOpenPanel()
+                    panel.canChooseDirectories = folder
+                    panel.canChooseFiles = !folder
+                    panel.allowsMultipleSelection = false
+                    if folder && !existing { panel.prompt = "Choose Parent Folder" }
+                    panel.begin { response in
+                        guard response == .OK, let url = panel.url else { return }
+                        path.wrappedValue = folder && !existing ? url.appending(path: "PublicVM").path : url.path
+                    }
+                }
+            }
+        }
+    }
+
+    private func start() {
+        let request: VMSetupRequest = existing ? .existing(directory: image) : .create(
+            directory: image.isEmpty ? nil : image, xcode: xcode,
+            restoreImage: restore.isEmpty ? nil : restore, acceptGuestXcodeLicense: accepted
+        )
+        starting = true
+        Task {
+            defer { starting = false }
+            do { try await model.prepareVM(request); dismiss() }
+            catch { failure = error.localizedDescription }
+        }
+    }
+}

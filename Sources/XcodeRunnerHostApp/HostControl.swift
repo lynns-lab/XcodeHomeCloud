@@ -15,16 +15,9 @@ struct HostControl: AsyncParsableCommand {
         commandName: "xcode-runner host",
         abstract: "Manage the paired host and its runners, or the local service on an unpaired host Mac.",
         subcommands: [
-            Status.self, Runs.self, Runners.self, Runtimes.self, Configure.self, Pause.self, Resume.self, Restart.self, Labels.self, GitHub.self, Repositories.self, Pairing.self, Macs.self,
-        ] + virtualMachineCommands
+            Status.self, Runs.self, Runners.self, Runtimes.self, Configure.self, Pause.self, Resume.self, Restart.self, Labels.self, GitHub.self, Repositories.self, Pairing.self, Macs.self, VMCommand.self,
+        ]
     )
-
-    private static var virtualMachineCommands: [any ParsableCommand.Type] {
-        #if arch(arm64)
-        if #available(macOS 27, *) { return [VMCommand.self] }
-        #endif
-        return []
-    }
 
     /// The settings that a Mac's pane saves with Save, for the host on this Mac or on another one.
     /// `xcode-runner host settings` changes the same settings on this Mac, with a catalog of their types.
@@ -598,7 +591,7 @@ struct HostControl: AsyncParsableCommand {
 
             private enum CodingKeys: String, CodingKey {
                 case id, name, status, readAt, buildProvenance, publicVM
-                case maximumVMCount, activeVMJobs, vmError, runnerSlots, resourceSample, supportsActivityHistory, additionalPoolStatus, hostState, isPaused
+                case vmSetup, maximumVMCount, activeVMJobs, vmError, runnerSlots, resourceSample, supportsActivityHistory, additionalPoolStatus, hostState, isPaused
                 case runnerLabels, environmentLabels, runners, runnerScanError, poolStatus, hasLoadedPoolStatus
                 case poolError, simulatorPoolError, configurationCleanupError
                 case savedStorageDirectory, activeStorageDirectory, externalVolumes, storageError
@@ -631,6 +624,7 @@ struct HostControl: AsyncParsableCommand {
                 if let mac, mac.status != .online { vm?.state = .offline }
                 try container.encodeIfPresent(vm, forKey: .publicVM)
                 try container.encodeIfPresent(report.activeVMJobs, forKey: .activeVMJobs)
+                try container.encodeIfPresent(report.vmSetup, forKey: .vmSetup)
                 try container.encodeIfPresent(report.vmError, forKey: .vmError)
                 try container.encodeIfPresent(report.maximumVMCount, forKey: .maximumVMCount)
                 try container.encodeIfPresent(report.runnerSlots, forKey: .runnerSlots)
@@ -872,6 +866,7 @@ struct HostControl: AsyncParsableCommand {
         guard let mac else { return try await perform(.settings(request), on: host) }
         try write(try await managed(mac, on: host) { id in
             switch request {
+            case .prepareVM(let setup): .prepareVM(setup, mac: id)
             case .changeVM(let operation, let target): .changeHostedVM(operation, target: target, mac: id)
             case .saveJobOptions: throw HostSettingsError("Job defaults belong to the managing host.")
             case .read: .read(refreshing: id)

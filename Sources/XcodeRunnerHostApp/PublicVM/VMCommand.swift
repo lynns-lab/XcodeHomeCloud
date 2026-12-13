@@ -1,16 +1,57 @@
-#if arch(arm64)
 import ArgumentParser
 import Foundation
+
+struct VMCommand: AsyncParsableCommand {
+    static let configuration = CommandConfiguration(
+        commandName: "vm", abstract: "Prepare and verify isolated public runners.",
+        subcommands: [Setup.self] + localCommands
+    )
+
+    private static var localCommands: [any ParsableCommand.Type] {
+        #if arch(arm64)
+        if #available(macOS 27, *) {
+            return [Install.self, Provision.self, Seed.self, Verify.self, Attach.self, Serve.self, Agent.self]
+        }
+        #endif
+        return []
+    }
+
+    struct Setup: AsyncParsableCommand {
+        static let configuration = CommandConfiguration(
+            abstract: "Start public VM setup on a running host. Follow progress with host status. Public jobs stay off."
+        )
+        @OptionGroup var mac: MacOption
+        @Option(help: "New image folder on the runner, or the trusted template folder with --existing.") var image: String?
+        @Flag(help: "Verify and register a prepared template instead of creating one.") var existing = false
+        @Option(help: "Path to the installed Xcode app on the runner Mac.") var xcode: String?
+        @Option(help: "Path to a macOS IPSW on the runner. By default the runner downloads macOS from Apple.") var restoreImage: String?
+        @Flag(help: "Authorize Xcode license acceptance inside the new guest.") var acceptGuestXcodeLicense = false
+
+        func request() throws -> VMSetupRequest {
+            if existing {
+                guard let image, xcode == nil, restoreImage == nil, !acceptGuestXcodeLicense else {
+                    throw ValidationError("Use --existing with --image and no installation options.")
+                }
+                return .existing(directory: image)
+            }
+            guard let xcode, acceptGuestXcodeLicense else {
+                throw ValidationError("To create a template, specify --xcode and --accept-guest-xcode-license.")
+            }
+            return .create(directory: image, xcode: xcode, restoreImage: restoreImage, acceptGuestXcodeLicense: acceptGuestXcodeLicense)
+        }
+
+        @MainActor func run() async throws {
+            try await HostControl.perform(.prepareVM(request()), host: mac.destination(), mac: mac.mac)
+        }
+    }
+}
+
+#if arch(arm64)
 import XcodeRunnerHostService
 import XcodeRunnerVM
 
 @available(macOS 27, *)
-struct VMCommand: AsyncParsableCommand {
-    static let configuration = CommandConfiguration(
-        commandName: "vm", abstract: "Prepare and verify isolated public runners on this Mac.",
-        subcommands: [Install.self, Provision.self, Seed.self, Verify.self, Attach.self, Serve.self, Agent.self]
-    )
-
+extension VMCommand {
     struct Options: ParsableArguments {
         @Option(help: "Local directory for this runner image.") var image: String
         @MainActor func perform(_ body: @MainActor (VMImage) async throws -> Void) async throws {

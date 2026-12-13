@@ -284,6 +284,7 @@ struct HostSettingsReport: Codable, Equatable, Sendable {
     /// Older runners and relays only pass the latest sample in their settings reports.
     let publicVM: PublicRunnerStatus?
     let activeVMJobs: Int?
+    let vmSetup: VMSetupStatus?
     let maximumVMCount: Int?
     let vmError: String?
     let supportsActivityHistory: Bool?
@@ -328,6 +329,7 @@ struct HostSettingsReport: Codable, Equatable, Sendable {
         additionalPoolStatus = settings.additionalPoolStatus
         publicVM = settings.publicVM
         activeVMJobs = settings.vmControls?.activeSlots.count
+        vmSetup = settings.vmSetup
         maximumVMCount = settings.maximumVMCount
         if let count = settings.vmControls?.hostedCount, count > settings.maximumVMCount, settings.vmError == nil {
             vmError = "The saved limit is \(count) VMs. This Mac can prepare \(settings.maximumVMCount)."
@@ -488,6 +490,20 @@ final class HostSettingsModel {
     }
     let runnerDraft = RunnerSettingsDraft()
     var publicVM: PublicRunnerStatus?
+    var vmSetup: VMSetupStatus?
+    var vmSetupRequests: AsyncStream<VMSetupRequest>.Continuation?
+
+    func prepareVM(_ setup: VMSetupRequest) throws {
+        guard let status = vmSetup, !status.isRunning, let vmSetupRequests, !hasAcceptedRestart, hostState != .stopping else {
+            throw HostSettingsError("VM setup is unavailable or already running. Refresh this Mac and try again.")
+        }
+        let setup = try setup.validated(xcodes: installedXcodes)
+        guard case .enqueued = vmSetupRequests.yield(setup) else {
+            throw HostSettingsError("VM setup stopped. Refresh this Mac and try again.")
+        }
+        vmSetup = VMSetupStatus(step: "Starting setup")
+    }
+
     var maximumVMCount = 0
     var vmError: String?
     var vmControls: PublicRunnerControls?
@@ -672,7 +688,7 @@ final class HostSettingsModel {
 
     /// A restart waits for a save in progress, whose folder or limit the next launch would otherwise not have.
     var canRestart: Bool {
-        restartHost != nil && hostState != .stopping && !hasAcceptedRestart && writes.isDisjoint(with: [.pool, .storage])
+        restartHost != nil && vmSetup?.isRunning != true && hostState != .stopping && !hasAcceptedRestart && writes.isDisjoint(with: [.pool, .storage])
     }
 
     /// Restarts the host, which applies a saved storage folder. Runner services stop until it has started again.
@@ -1030,6 +1046,7 @@ final class HostSettingsModel {
         do {
             switch request {
             case .read: break
+            case .prepareVM(let setup): try prepareVM(setup)
             case .changeVM(let operation, let target): try await changeVM(operation, target: target)
             case .configurePool(let changes), .configureRunner(let changes): try await applyPairedMacChanges(changes)
             case .saveStorage(let directory): try await savePairedMacStorage(directory)
