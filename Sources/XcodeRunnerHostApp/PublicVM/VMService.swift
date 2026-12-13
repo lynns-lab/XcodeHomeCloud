@@ -361,7 +361,7 @@ extension VMImage {
                 let usage = volumeSample?.folder == storage.directory ? volumeSample : nil
                 let reports = slots.compactMap(\.report)
                 let states = reports.map(\.state)
-                let priority: [RunnerServiceState] = [.running, .startingJob, .finishing, .init(rawValue: "Needs attention"), .waitingForJob]
+                let priority: [RunnerServiceState] = [.running, .startingJob, .finishing, .init(rawValue: "Needs attention"), .waitingForJob, .waitingForMemory]
                 let current = priority.first(where: states.contains) ?? (controls.vmCount == 0 ? RunnerServiceState(rawValue: "Off") : controls.repositoryIDs.isEmpty
                     ? RunnerServiceState(rawValue: "Waiting for repositories") : .preparingVM)
                 let repositories: [PublicRunnerStatus.Repository]? = repositoryID == nil ? controls.repositories.map { repository in
@@ -602,7 +602,7 @@ extension VMImage {
                     }
                     try storage.checkActive()
                     if let pressure = controls.memoryPressure, pressure == 2 || pressure == 4 {
-                        slot.state = .init(rawValue: "Waiting for memory")
+                        slot.state = .waitingForMemory
                         try await Task.sleep(for: .seconds(5))
                         continue
                     }

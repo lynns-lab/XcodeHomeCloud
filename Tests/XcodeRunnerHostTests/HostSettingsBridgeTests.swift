@@ -204,6 +204,11 @@ struct HostSettingsBridgeTests {
         let runner = RunnerMacStatus(id: id, name: "Runner", slots: .init(state: "unknown"), publicVM: shared)
         let merged = runner.withNativeCapacity(from: [capacity])
         #expect(merged.slots == capacity.slots && merged.publicVM == shared)
+        var polledVM = merged
+        polledVM.publicVM?.details?.hostSample = sampler.sample()
+        polledVM.publicVM?.state = .waitingForMemory
+        #expect(merged.withNativeCapacity(from: [polledVM]).publicVM?.state == .waitingForMemory)
+        #expect(polledVM.withNativeCapacity(from: [merged]).publicVM?.state == .waitingForMemory)
         #expect(HostControl.Runners.summary(merged).contains("owner/Project"))
         let live = try fields(HostControl.Status.Output(dedicated))
         #expect(live["status"] as? [String: [String: String]] == ["online": [:]])

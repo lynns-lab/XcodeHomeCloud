@@ -176,7 +176,8 @@ final class HostManagement {
                             try await reply(.refused("\(self.name) cannot report runner slots."))
                             return
                         }
-                        try await reply(.runnerSlots(await settings.readRunnerSlots()))
+                        let slots = await settings.readRunnerSlots()
+                        try await reply(.runnerSlots(slots, publicVM: await settings.publicVM))
                     case .syncJobOptions(let options):
                         guard role == .manager, let settings = await self.settings else {
                             try await reply(.refused("Only the managing host can supply job defaults."))

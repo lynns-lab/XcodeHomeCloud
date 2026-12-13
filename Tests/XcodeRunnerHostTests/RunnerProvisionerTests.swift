@@ -342,11 +342,11 @@ struct RunnerProvisionerTests {
         defer { try? FileManager.default.removeItem(at: root) }
         try await client.addRunner(
             repository: firstRepository, identifier: 1, name: "existing-first",
-            labels: ["self-hosted", "macOS", "ARM64", "ci-host", "xcode-runnerkit", "ci-interactive"]
+            labels: ["self-hosted", "macOS", "ARM64", "ci-host", "xcode-runnerkit", PublicRunnerStatus.label, "ci-interactive"]
         )
         try await client.addRunner(
             repository: firstRepository, identifier: 2, name: "existing-second",
-            labels: ["self-hosted", "macOS", "ARM64", "ci-host", "xcode-runnerkit", "ci-batch"]
+            labels: ["self-hosted", "macOS", "ARM64", "ci-host", "xcode-runnerkit", PublicRunnerStatus.label, "ci-batch"]
         )
         _ = try await provisioner.reconcile(repositories: [firstRepository, secondRepository], capacity: 3, token: "access-token")
         let requests = await client.installations

@@ -297,7 +297,7 @@ enum HostLinkReply: Codable, Sendable {
     case actionRuns([ActionRun])
     case actionJobs([ActionJob])
     case runs(RunReport)
-    case runnerSlots(RunnerSlots)
+    case runnerSlots(RunnerSlots, publicVM: PublicRunnerStatus? = nil)
     case publicRunnerChange(PublicRunnerChange)
     case publicRunnerPlan([GitHubRepository], change: PublicRunnerChange?)
     case runnerGrant(GitHubRunnerScaleSet.Grant)

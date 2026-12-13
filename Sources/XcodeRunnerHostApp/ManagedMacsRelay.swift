@@ -179,7 +179,7 @@ struct PublicRunnerStatus: Codable, Equatable, Sendable {
         let memoryBytes: UInt64
         let volumeFreeBytes: Int64?
         let guest: Guest?
-        let hostSample: RunnerMetricSample
+        var hostSample: RunnerMetricSample
         var isPaused: Bool?
         var receipt: PublicRunnerChange.Receipt?
         var storage: Storage?
@@ -247,6 +247,7 @@ struct PublicRunnerStatus: Codable, Equatable, Sendable {
 
 extension RunnerServiceState {
     static let preparingVM = Self(rawValue: "Preparing VM")
+    static let waitingForMemory = Self(rawValue: "Waiting for memory")
     static let waitingForJob = Self(rawValue: "Waiting for a job")
     static let startingJob = Self(rawValue: "Starting job")
     static let offline = Self(rawValue: "Offline")
@@ -260,10 +261,16 @@ struct RunnerMacStatus: Codable, Equatable, Identifiable, Sendable {
 
     var isDedicatedVM: Bool { publicVM != nil && publicVM?.details?.hosted != true }
 
-    /// Polling supplies only native capacity. Pairings and VM state can change while the poll is in flight.
+    /// An older poll cannot replace a new session or a newer update from the same worker.
     func withNativeCapacity(from poll: [RunnerMacStatus]) -> Self {
         guard !isDedicatedVM, let sample = poll.first(where: { $0.id == id && !$0.isDedicatedVM }) else { return self }
-        return Self(id: id, name: name, slots: sample.slots, publicVM: publicVM)
+        var latest = publicVM
+        if let fresh = sample.publicVM, let next = fresh.details?.hostSample.clock, publicVM?.state != .offline {
+            if let current = publicVM?.details?.hostSample.clock {
+                if current.session == next.session && current.elapsed < next.elapsed { latest = fresh }
+            } else { latest = fresh }
+        }
+        return Self(id: id, name: name, slots: sample.slots, publicVM: latest)
     }
 }
 

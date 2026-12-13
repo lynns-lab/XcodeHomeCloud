@@ -1399,10 +1399,10 @@ final class PairedMacs: MacList {
                     let slots: RunnerSlots
                     do {
                         guard let endpoint else { throw HostLinkError.unreachable(mac.name) }
-                        guard case .runnerSlots(let report) = try await self.send(.runnerSlots, to: mac, at: endpoint, timeout: HostLinkRequest.runnerSlots.replyTimeout) else {
+                        guard case .runnerSlots(let report, let vm) = try await self.send(.runnerSlots, to: mac, at: endpoint, timeout: HostLinkRequest.runnerSlots.replyTimeout) else {
                             throw HostLinkError.unexpectedReply
                         }
-                        slots = report
+                        return RunnerMacStatus(id: mac.id, name: mac.name, slots: report, publicVM: vm)
                     } catch {
                         slots = RunnerSlots(state: "unknown", available: nil, reason: error.localizedDescription)
                     }
