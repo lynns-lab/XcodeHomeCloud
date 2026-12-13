@@ -265,10 +265,10 @@ struct RunnerMacStatus: Codable, Equatable, Identifiable, Sendable {
     func withNativeCapacity(from poll: [RunnerMacStatus]) -> Self {
         guard !isDedicatedVM, let sample = poll.first(where: { $0.id == id && !$0.isDedicatedVM }) else { return self }
         var latest = publicVM
-        if let fresh = sample.publicVM, let next = fresh.details?.hostSample.clock, publicVM?.state != .offline {
-            if let current = publicVM?.details?.hostSample.clock {
-                if current.session == next.session && current.elapsed < next.elapsed { latest = fresh }
-            } else { latest = fresh }
+        if let current = publicVM?.details?.hostSample.clock, publicVM?.state != .offline,
+           let fresh = sample.publicVM, let next = fresh.details?.hostSample.clock,
+           current.session == next.session, current.elapsed < next.elapsed {
+            latest = fresh
         }
         return Self(id: id, name: name, slots: sample.slots, publicVM: latest)
     }

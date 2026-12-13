@@ -606,7 +606,7 @@ extension VMImage {
                         try await Task.sleep(for: .seconds(5))
                         continue
                     }
-                    let pool = HostExecutionPool(directory: image.root.appending(path: "Pool" + slot.suffix))
+                    let pool = HostExecutionPool(directory: installation.hostRoot.appending(path: "PublicVM/Pool" + slot.suffix))
                     _ = try await pool.configure(maximumConcurrentJobs: 1)
                     slot.state = .preparingVM
                     try await VMWorker.withGuest(image: image, slot: slot.number) { wire, listener in

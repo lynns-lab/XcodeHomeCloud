@@ -218,6 +218,7 @@ struct HostSettingsBridgeTests {
         polledVM.publicVM?.state = .waitingForMemory
         #expect(merged.withNativeCapacity(from: [polledVM]).publicVM?.state == .waitingForMemory)
         #expect(polledVM.withNativeCapacity(from: [merged]).publicVM?.state == .waitingForMemory)
+        #expect(capacity.withNativeCapacity(from: [polledVM]).publicVM == nil)
         #expect(HostControl.Runners.summary(merged).contains("owner/Project"))
         let live = try fields(HostControl.Status.Output(dedicated))
         #expect(live["status"] as? [String: [String: String]] == ["online": [:]])
