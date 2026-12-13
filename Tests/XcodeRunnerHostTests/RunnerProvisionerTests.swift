@@ -471,6 +471,60 @@ struct RunnerProvisionerTests {
         #expect(await client.archiveRequests == 0)
     }
 
+    @Test func nativeRoutingUsesTheSelectedXcodeAndAvailableSimulatorRuntimes() async throws {
+        let selected = try #require(try await RunnerEnvironment.selectedXcode(selection: nil, includeRuntimes: false))
+        let developer = URL(filePath: selected.developerDirectory)
+        let app = developer.deletingLastPathComponent().deletingLastPathComponent()
+        let selection = app.appending(path: "Contents/..").path(percentEncoded: false)
+        let xcode = try #require(try await RunnerEnvironment.selectedXcode(selection: selection, includeRuntimes: true))
+        #expect(xcode.version == selected.version)
+        #expect(xcode.developerDirectory == selected.developerDirectory)
+        #expect(xcode.runtimeError == nil)
+        let runtimes = try await SimulatorTool(managingRuntimesAt: developer).installedRuntimes()
+        let available = runtimes.filter(\.isAvailable)
+        #expect(Set(xcode.runtimes.map(\.identifier)) == Set(available.map(\.identifier)))
+        for runtime in xcode.runtimes {
+            #expect(available.contains { $0.identifier == runtime.identifier && $0.version == runtime.version })
+        }
+    }
+
+    @MainActor @Test func inventoryRestoresRoutingEvenWhenTheRegistrationDidNotChange() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let installation = HostInstallation(homeDirectory: root)
+        let developer = root.appending(path: "Xcode.app/Contents/Developer")
+        let tools = developer.appending(path: "usr/bin")
+        try FileManager.default.createDirectory(at: tools, withIntermediateDirectories: true)
+        try PropertyListEncoder().encode(["CFBundleShortVersionString": "27.2"])
+            .write(to: developer.deletingLastPathComponent().appending(path: "version.plist"))
+        let tool = tools.appending(path: "xcodebuild")
+        let executable = Data("#!/bin/sh\nexit 0\n".utf8)
+        try executable.write(to: tool)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: tool.path)
+        _ = try installation.saveDeveloperDirectory(developer)
+        let host = HostSettingsModel(installation: installation)
+        func inventory() async throws -> RunnerEnvironment.Detection {
+            guard case .runners = await host.github.answer(.inventory) else { throw HostLinkError.unexpectedReply }
+            return try #require(host.runnerEnvironment)
+        }
+        let initial = try await inventory()
+        let directory = try #require(initial.developerDirectory)
+        let registered = Set(initial.labels.filter(RunnerEnvironment.requiresSelectedXcode))
+        #expect(registered == ["xcode-27", "xcode-27.2"])
+        #expect(initial.runtimeError != nil)
+
+        // A partially installed Xcode loses its labels at connection time, between inventory reads.
+        for incomplete in ["#", "#!/missing/interpreter\n"] {
+            try Data(incomplete.utf8).write(to: tool)
+            #expect(try await RunnerEnvironment.probeXcode(in: directory, includeRuntimes: false) == nil)
+        }
+        #expect(!initial.changesRouting(since: initial, directory: directory, registered: registered, advertised: []))
+        try executable.write(to: tool)
+        let restored = try await inventory()
+        #expect(restored.changesRouting(since: initial, directory: directory, registered: registered, advertised: []))
+        #expect(!restored.changesRouting(since: initial, directory: directory, registered: registered, advertised: registered))
+    }
+
     @Test func registersMacOSWorkloadsSeparatelyFromExistingSimulatorRunners() async throws {
         let detected = RunnerEnvironment.labels(macOS: .init(majorVersion: 27, minorVersion: 2, patchVersion: 1),
             selected: "27.2", installed: ["26.6", "27.2"], runtimes: [

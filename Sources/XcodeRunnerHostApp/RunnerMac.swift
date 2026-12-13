@@ -1,21 +1,35 @@
 import Foundation
-import Subprocess
+import NeoSimulatorDeviceIO
 import XcodeRunnerGitHub
 import XcodeRunnerHostProtocol
 import XcodeRunnerHostSupport
 import XcodeRunnerKit
 
-/// Version labels describe the software on the executing Mac. The selected Xcode supplies simctl.
+/// Version labels describe the software on the executing Mac.
 enum RunnerEnvironment {
-    struct Detection: Sendable {
+    final class Detection: Sendable {
         let labels: [String]
-        var developerDirectory: String? = nil
+        let developerDirectory: String?
+        let runtimeError: String?
+
+        init(labels: [String], developerDirectory: String? = nil, runtimeError: String? = nil) {
+            self.labels = labels
+            self.developerDirectory = developerDirectory
+            self.runtimeError = runtimeError
+        }
+
+        func changesRouting(since initial: Detection?, directory: String?, registered: Set<String>, advertised: Set<String>) -> Bool {
+            // The managing host updates the registration separately when it changes the selected Xcode.
+            guard self !== initial, directory == nil || directory == developerDirectory else { return false }
+            return registered.intersection(labels) != advertised
+        }
     }
 
     struct Xcode {
         let developerDirectory: String
         let version: String
         let runtimes: [Runtime]
+        var runtimeError: String?
 
         var routingLabels: Set<String> {
             RunnerEnvironment.labels(macOS: ProcessInfo.processInfo.operatingSystemVersion,
@@ -23,7 +37,7 @@ enum RunnerEnvironment {
         }
     }
 
-    struct Runtime: Decodable {
+    struct Runtime: Sendable {
         let identifier: String
         let version: String
         let isAvailable: Bool
@@ -81,7 +95,7 @@ enum RunnerEnvironment {
         let installed = InstalledXcode.installed().map(\.version)
         return Detection(labels: labels(macOS: ProcessInfo.processInfo.operatingSystemVersion,
             selected: xcode?.version, installed: installed, runtimes: xcode?.runtimes ?? []).sorted(),
-            developerDirectory: xcode?.developerDirectory)
+            developerDirectory: xcode?.developerDirectory, runtimeError: xcode?.runtimeError)
     }
 
     static func selectedXcode(for installation: HostInstallation, jobXcode: String?, includeRuntimes: Bool) async throws -> Xcode? {
@@ -90,32 +104,27 @@ enum RunnerEnvironment {
     }
 
     static func selectedXcode(selection: String?, includeRuntimes: Bool) async throws -> Xcode? {
-        let environment: Subprocess.Environment = selection.map { .inherit.updating(["DEVELOPER_DIR": $0]) } ?? .inherit
-        let result = try await Subprocess.run(.path("/usr/bin/xcode-select"), arguments: ["-p"], environment: environment,
-            output: .string(limit: 4096), error: .discarded)
-        let path = result.standardOutput.trimmingCharacters(in: .newlines)
-        guard result.terminationStatus.isSuccess, !path.isEmpty else { return nil }
-        let directory = URL(filePath: path).standardizedFileURL.resolvingSymlinksInPath().path(percentEncoded: false)
-        return try await probeXcode(in: directory, includeRuntimes: includeRuntimes)
+        guard let directory = try await XcodeInstallationInspector().selectedDeveloperDirectory(selection: selection) else { return nil }
+        return try await probeXcode(in: directory.path, includeRuntimes: includeRuntimes)
     }
 
     static func probeXcode(in directory: String, includeRuntimes: Bool) async throws -> Xcode? {
-        let environment: Subprocess.Environment = .inherit.updating(["DEVELOPER_DIR": directory])
-        let xcode = try await Subprocess.run(.path("/usr/bin/xcodebuild"), arguments: ["-version"], environment: environment,
-            output: .string(limit: 4096), error: .string(limit: 4096))
-        let versionLine = xcode.standardOutput.split(separator: "\n").first { $0.hasPrefix("Xcode ") }
-        guard xcode.terminationStatus.isSuccess,
-              let selected = versionLine?.split(whereSeparator: \.isWhitespace).dropFirst().first else { return nil }
+        guard let version = try await XcodeInstallationInspector().version(in: URL(filePath: directory)) else { return nil }
         var runtimes: [Runtime] = []
+        var runtimeError: String?
         if includeRuntimes {
-            let simctl = try await Subprocess.run(.path("/usr/bin/xcrun"), arguments: ["simctl", "list", "runtimes", "--json"],
-                environment: environment, output: .bytes(limit: 1 << 22), error: .string(limit: 4096))
-            if simctl.terminationStatus.isSuccess {
-                struct Listing: Decodable { let runtimes: [Runtime] }
-                runtimes = (try? JSONDecoder().decode(Listing.self, from: Data(simctl.standardOutput)).runtimes) ?? []
+            do {
+                let interface = try await CoreSimulatorInterface.load()
+                runtimes = try await interface.availableRuntimes(in: directory).map {
+                    Runtime(identifier: $0.identifier, version: $0.version, isAvailable: true)
+                }
+            } catch {
+                // Simulator discovery can fail independently of Xcode's native macOS support.
+                try Task.checkCancellation()
+                runtimeError = "Could not read Simulator runtimes: \(error.localizedDescription)"
             }
         }
-        return Xcode(developerDirectory: directory, version: String(selected), runtimes: runtimes)
+        return Xcode(developerDirectory: directory, version: version, runtimes: runtimes, runtimeError: runtimeError)
     }
 }
 
@@ -292,6 +301,7 @@ struct LocalRunnerMac: RunnerMac {
             let detected = try await detectEnvironment(installation)
             inventory.environmentLabels = detected.labels
             inventory.developerDirectory = detected.developerDirectory
+            inventory.environmentError = detected.runtimeError
         }
         catch is CancellationError { throw CancellationError() }
         catch {

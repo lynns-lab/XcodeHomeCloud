@@ -14,6 +14,7 @@ let package = Package(
         .library(name: "XcodeRunnerHostApp", targets: ["XcodeRunnerHostApp"]),
     ],
     dependencies: [
+        .package(url: "https://github.com/lynnswap/ABIBridge.git", exact: "0.21.0"),
         .package(url: "https://github.com/lynnswap/NavigationStackController.git", from: "0.2.1"),
         .package(url: "https://github.com/swiftlang/swift-subprocess.git", from: "1.0.1"),
         .package(url: "https://github.com/apple/swift-argument-parser.git", from: "1.8.2"),
@@ -62,9 +63,15 @@ let package = Package(
             dependencies: ["XcodeRunnerCLI"],
             swiftSettings: [.swiftLanguageMode(.v6), .defaultIsolation(nil)]
         ),
+        .target(name: "NeoSimulatorNative"),
+        .target(name: "NeoSimulatorDeviceIO", dependencies: [
+            "NeoSimulatorNative",
+            .product(name: "ABIBridge", package: "ABIBridge"),
+        ]),
         .target(
             name: "XcodeRunnerHostApp",
             dependencies: [
+                "NeoSimulatorDeviceIO",
                 "XcodeRunnerGitHub", "XcodeRunnerVM", "XcodeRunnerHostService",
                 "XcodeRunnerKit", "XcodeRunnerHostSupport", "XcodeRunnerHostProtocol",
                 .product(name: "NavigationStackController", package: "NavigationStackController"),
