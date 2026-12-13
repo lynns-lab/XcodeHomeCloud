@@ -70,7 +70,7 @@ final class RelayedMacs: MacList {
                 if settings.publicVM != nil { settings.show(publicVM: nil) }
                 if !settings.isChanging { settings.show(read, readAt: readAt) }
             } else {
-                settings.show(publicVM: report.runnerMacs?.first { $0.id == mac.id }?.publicVM)
+                settings.show(publicVM: report.runnerMacs.first { $0.id == mac.id }?.publicVM)
             }
         }
         settings = next

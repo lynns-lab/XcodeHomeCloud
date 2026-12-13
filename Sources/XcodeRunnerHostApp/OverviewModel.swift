@@ -142,7 +142,6 @@ final class OverviewModel: PaneSaving {
     var canRetryRegistration: Bool {
         guard let github, github.accountLogin != nil, github.managerName == nil, !github.isBusy,
               !isSaving, !github.isLoadingRepositories, !isWaitingForGitHub, selection == savedSelection else { return false }
-        guard github.supportsRegistrationRetry == true else { return false }
         if github.errorMessage != nil { return true }
         let visible = visibleIDs
         return github.runnerStatuses.contains { status in
@@ -222,7 +221,7 @@ final class OverviewModel: PaneSaving {
         if editsEnvironment { return false }
         guard let github, github.accountLogin != nil, github.managerName == nil else { return false }
         return !github.isBusy && !github.isLoadingRepositories && !isWaitingForGitHub
-            && selection != savedSelection && github.supportsRepositoryEdits == true
+            && selection != savedSelection
     }
 
     private var canSaveOptions: Bool { editsEnvironment && jobOptions != nil && draft?.jobOptions.isEmpty == false }

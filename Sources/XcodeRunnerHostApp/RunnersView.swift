@@ -32,7 +32,7 @@ struct RunnersView: View {
                     let answer = try await pairing.dashboardReply(.macs(.listRunners), from: host)
                     try Task.checkCancellation()
                     guard case .macs(let report) = answer else { throw HostLinkError.unexpectedReply }
-                    try model.showRunners(report, on: host.id)
+                    model.showRunners(report, on: host.id)
                     notice = report.message
                 } catch {
                     guard !Task.isCancelled else { return }

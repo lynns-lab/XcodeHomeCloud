@@ -359,13 +359,9 @@ final class DashboardWindowModel: PaneWindowModel {
     fileprivate(set) var isNavigating = false
     var runnerInventory: (host: UUID, macs: [RunnerMacStatus])?
 
-    func showRunners(_ report: ManagedMacsReport, on host: UUID) throws {
-        guard let macs = report.runnerMacs else {
-            throw HostSettingsError("Update XcodeHomeRunner on the host to read runner availability.")
-        }
-        // Earlier hosts numbered the report before polling. A settings read can overtake the slot reply.
+    func showRunners(_ report: ManagedMacsReport, on host: UUID) {
         pairing.macsManaged(by: host).show(report)
-        runnerInventory = (host, macs.filter { !$0.isDedicatedVM })
+        runnerInventory = (host, report.runnerMacs.filter { !$0.isDedicatedVM })
     }
 
     func inventory(for host: UUID) -> [RunnerMacStatus]? {

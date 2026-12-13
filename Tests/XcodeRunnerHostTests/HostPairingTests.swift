@@ -1511,10 +1511,10 @@ struct HostPairingTests {
         let native = try #require(pane.report)
         var slowPoll = host.managedMacsRelay.report(for: shown.id, on: host)
         let priorCapacity = await host.managedMacs.readRunnerSlots()
-        slowPoll.runnerMacs = [try #require(slowPoll.runnerMacs?.first)] + priorCapacity
+        slowPoll.runnerMacs = [try #require(slowPoll.runnerMacs.first)] + priorCapacity
         await dashboard.checkStatus(of: shown.id, at: hostEndpoint)
         model.pane = .settings(.runners)
-        try model.showRunners(slowPoll, on: shown.id)
+        model.showRunners(slowPoll, on: shown.id)
         #expect(model.inventory(for: shown.id)?.last == priorCapacity.last)
         model.pane = .settings(.managedMac(mac.id))
 
@@ -1547,7 +1547,6 @@ struct HostPairingTests {
             cpuCount: 6, memoryBytes: 12 * 1024 * 1024 * 1024, volumeFreeBytes: 50_000_000_000,
             guest: .init(macOS: "27.2.1", xcode: "27.3", preflight: usage), hostSample: latest, isPaused: false
         )
-        details.supportsNativeCheck = true
         let poolReport = HostLinkRequest.publicRunnerReport(repositoryID: nil, state: .waitingForJob, details: details, activity: [first, latest])
         let plan = try await HostLink.send(poolReport, to: endpoint, key: mac.pairing.managerKey, identity: mac.id.uuidString)
         guard case .publicRunnerPlan(let repositories, change: nil) = plan else {
@@ -1696,10 +1695,10 @@ struct HostPairingTests {
         // Dashboards that predate VM status use this field to decide whether native settings are editable.
         #expect(inventory.macs.first?.status != .online)
         #expect(pane.connection?.status == .online)
-        try model.showRunners(slowPoll, on: shown.id)
+        model.showRunners(slowPoll, on: shown.id)
         #expect(model.inventory(for: shown.id)?.last?.publicVM == pane.publicVM)
-        try model.showRunners(inventory, on: shown.id)
-        let status = try #require(inventory.runnerMacs?.last)
+        model.showRunners(inventory, on: shown.id)
+        let status = try #require(inventory.runnerMacs.last)
         #expect(status.publicVM == pane.publicVM)
         #expect(status.slots.available == 0 && status.slots.workloads == nil)
         #expect(HostControl.Runners.summary(status).contains(repository.fullName))
@@ -1733,7 +1732,7 @@ struct HostPairingTests {
         _ = await runner.answer(.saveRunnerLabels(["new"]))
         await host.managedMacs.checkStatus(of: mac.id, at: nativeEndpoint)
         await dashboard.checkStatus(of: shown.id, at: hostEndpoint)
-        try model.showRunners(inventory, on: shown.id)
+        model.showRunners(inventory, on: shown.id)
         #expect(model.inventory(for: shown.id)?.last?.publicVM == nil)
         #expect(pane.draft?.runnerLabels == "new")
         #expect(!pane.hasEdits)
@@ -1848,8 +1847,8 @@ struct HostPairingTests {
             Issue.record("The host did not return its runner Macs.")
             return
         }
-        #expect(inventory.runnerMacs?.map(\.name) == [shown.name, managed.name])
-        let pausedSlots = try #require(inventory.runnerMacs?.last?.slots)
+        #expect(inventory.runnerMacs.map(\.name) == [shown.name, managed.name])
+        let pausedSlots = try #require(inventory.runnerMacs.last?.slots)
         #expect(pausedSlots.state == "paused" && pausedSlots.available == 0 && pausedSlots.limit == 2)
         #expect(pausedSlots.active == 0 && pausedSlots.waiting == 0)
         #expect(pausedSlots.workloads?.map(\.limit) == [2, 0, 0])
@@ -3176,7 +3175,7 @@ struct HostPairingTests {
                 Issue.record("The host did not return its runner Macs.")
                 return
             }
-            let runner = try #require(inventory.runnerMacs?.first)
+            let runner = try #require(inventory.runnerMacs.first)
             let slots = runner.slots
             #expect(slots.state == "available" && slots.available == 4 && slots.limit == 6)
             #expect(slots.active == 1 && slots.waiting == 12)

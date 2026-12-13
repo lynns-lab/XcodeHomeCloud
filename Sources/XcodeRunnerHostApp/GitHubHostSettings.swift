@@ -288,7 +288,6 @@ final class GitHubHostSettings {
             signInCode: deviceAuthorization.map { .init(userCode: $0.userCode, verificationURI: $0.verificationURI) },
             isBusy: isBusy, canReloadRepositories: canReloadRepositories, canDisconnect: canDisconnect,
             isLoadingRepositories: isLoadingRepositories, isSavingSelection: isSavingSelection, isSynchronizing: isSynchronizing,
-            supportsRegistrationRetry: true,
             selectableRepositories: selectableRepositories, hasListedRepositories: !repositories.isEmpty,
             savedRepositoryIDs: savedRepositoryIDs,
             runnerStatuses: runnerStatuses.map(RepositoryRunnerReport.init),
@@ -300,7 +299,6 @@ final class GitHubHostSettings {
                       url.scheme == "https", url.host == "github.com" else { return nil }
                 return (login, url)
             }, uniquingKeysWith: { first, _ in first }),
-            supportsRepositoryEdits: true,
             changedVisibility: changedVisibility
         )
     }

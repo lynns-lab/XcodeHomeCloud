@@ -205,7 +205,7 @@ extension HostExecutionPool.Status {
 }
 
 extension HostSettingsReport {
-    var workloadStatuses: [String: HostExecutionPool.Status] { additionalPoolStatus ?? [:] }
+    var workloadStatuses: [String: HostExecutionPool.Status] { additionalPoolStatus }
 
     /// Whether Save saves every pool setting, because the pool has none saved.
     var isNewPool: Bool { poolStatus == nil && poolError == nil }
@@ -276,20 +276,16 @@ extension HostSettingsReport {
 
 /// What a Mac sends the Macs paired with it about its status and settings.
 struct HostSettingsReport: Codable, Equatable, Sendable {
-    /// Missing on older hosts and builds without embedded provenance.
+    /// Missing on builds without embedded provenance.
     let buildProvenance: BuildProvenance?
-    /// Missing on hosts from before working-tree capacity reporting.
-    let runnerSlots: RunnerSlots?
+    let runnerSlots: RunnerSlots
     let resourceSample: RunnerMetricSample?
-    /// Older runners and relays only pass the latest sample in their settings reports.
     let publicVM: PublicRunnerStatus?
     let activeVMJobs: Int?
     let vmSetup: VMSetupStatus?
     let maximumVMCount: Int?
     let vmError: String?
-    let supportsActivityHistory: Bool?
-    let supportsSimulatorRuntimes: Bool?
-    let additionalPoolStatus: [String: HostExecutionPool.Status]?
+    let additionalPoolStatus: [String: HostExecutionPool.Status]
     let hostState: HostState
     let isPaused: Bool
     let runnerLabels: [String]
@@ -310,11 +306,7 @@ struct HostSettingsReport: Codable, Equatable, Sendable {
     let savedXcodeIsMissing: Bool
     let xcodeError: String?
     let savedBuildService: URL?
-    /// `nil` in the report of a Mac that runs a version without the setting.
-    private let buildServiceIsMissing: Bool?
-    var savedBuildServiceIsMissing: Bool { buildServiceIsMissing ?? false }
-    /// Whether the Mac reports its build service. One that runs a version without the setting can have one saved.
-    var reportsBuildService: Bool { buildServiceIsMissing != nil }
+    let savedBuildServiceIsMissing: Bool
     let buildServiceError: String?
     let jobOptions: HostJobOptions?
     let jobOptionsReadError: String?
@@ -334,8 +326,6 @@ struct HostSettingsReport: Codable, Equatable, Sendable {
         if let count = settings.vmControls?.hostedCount, count > settings.maximumVMCount, settings.vmError == nil {
             vmError = "The saved limit is \(count) VMs. This Mac can prepare \(settings.maximumVMCount)."
         } else { vmError = settings.vmError }
-        supportsActivityHistory = true
-        supportsSimulatorRuntimes = true
         hostState = settings.hostState
         isPaused = settings.isPaused
         runnerLabels = settings.runnerLabels
@@ -356,7 +346,7 @@ struct HostSettingsReport: Codable, Equatable, Sendable {
         savedXcodeIsMissing = settings.savedXcodeIsMissing
         xcodeError = settings.xcodeError
         savedBuildService = settings.savedBuildService
-        buildServiceIsMissing = settings.savedBuildServiceIsMissing
+        savedBuildServiceIsMissing = settings.savedBuildServiceIsMissing
         buildServiceError = settings.buildServiceError
         jobOptions = settings.jobOptions
         jobOptionsReadError = settings.jobOptionsReadError
@@ -426,7 +416,7 @@ final class RunnerSettingsDraft {
         if RunnerLabels.parse(runnerLabels) != report.runnerLabels { fields.insert(.runnerLabels) }
         if selectedXcode != report.savedDeveloperDirectory?.path(percentEncoded: false) { fields.insert(.xcode) }
         // An unread build service path can only be replaced by an edit.
-        if report.reportsBuildService, buildService != report.savedBuildService?.path(percentEncoded: false) ?? "" {
+        if buildService != report.savedBuildService?.path(percentEncoded: false) ?? "" {
             fields.insert(.buildService)
         }
         if storageDirectory != report.savedStorageDirectory?.path(percentEncoded: false) ?? "" { fields.insert(.storage) }

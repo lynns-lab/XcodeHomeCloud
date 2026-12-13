@@ -132,7 +132,6 @@ final class MacPaneModel: PaneSaving {
         liveActivity = nil
         guard case .listed(let macs, let id) = source else { return }
         let isPublic = publicVM?.details != nil
-        guard isPublic || report?.supportsActivityHistory == true else { return }
         while !Task.isCancelled {
             do {
                 let clock = liveActivity?.samples.last?.clock

@@ -51,9 +51,6 @@ final class PairedMacSettings {
         let change = PublicRunnerChange(id: UUID(), operation: operation)
         let (answers, reply) = AsyncStream<PublicRunnerChange.Receipt>.makeStream()
         if case .checkNativeRunners = operation {
-            guard publicVM?.details?.supportsNativeCheck == true else {
-                throw HostSettingsError("Update the public runner to check native registrations.")
-            }
             guard pendingCheck == nil else { throw HostSettingsError("A registration check is already in progress.") }
             pendingCheck = (change, target, reply)
         } else {
@@ -200,10 +197,6 @@ final class PairedMacSettings {
             changes = try runnerDraft.pool.changes(isNewPool: report.isNewPool)
         } catch {
             runnerDraft.errors[.pool] = error.localizedDescription
-            return false
-        }
-        if (changes.macOSJobs != nil || changes.checkJobs != nil), report.additionalPoolStatus == nil {
-            runnerDraft.errors[.pool] = "Update XcodeHomeRunner on \(macName) to configure macOS jobs."
             return false
         }
         let saved = await save(.pool, on: macName) { try await send(changes) }
@@ -483,7 +476,6 @@ final class PairedMacs: MacList {
         if mac(id)?.pairing.needsPairing == true { return .rejected }
         if browsingError != nil { return .checking }
         let status = statuses[id] ?? .notFound
-        // Older dashboards use this field to decide whether to expose cached native settings.
         if status == .online, settings[id]?.publicVM != nil { return .notFound }
         return status
     }
@@ -952,8 +944,7 @@ final class PairedMacs: MacList {
                 if let error = current.jobOptionsReadError { throw HostSettingsError(error) }
                 if current.jobOptions == desired { return current }
                 guard current.jobOptions != nil else {
-                    if desired == HostJobOptions() { return current }
-                    throw HostSettingsError("Update XcodeHomeRunner on \(mac.name) to receive this host’s job defaults.")
+                    throw HostSettingsError("Could not read job defaults on \(mac.name).")
                 }
                 let reply = try await send(.syncJobOptions(desired), to: mac, at: endpoint)
                 if case .refused(let reason) = reply { throw HostLinkError.refused(reason) }
@@ -1025,7 +1016,6 @@ final class PairedMacs: MacList {
             let read = try await requestSettings(.read, from: mac, at: endpoint)
             report = read
             if role == .manager {
-                // An older runner can still be managed when it cannot apply build defaults.
                 var syncError: String?
                 do {
                     report = try await synchronizedSettings(of: mac, at: endpoint)

@@ -77,8 +77,6 @@ struct GitHubReport: Codable, Equatable, Sendable {
     let isLoadingRepositories: Bool
     let isSavingSelection: Bool
     let isSynchronizing: Bool
-    /// Older hosts can reconcile periodically, but a dashboard can only request it by replacing their selection.
-    let supportsRegistrationRetry: Bool?
     /// The repositories that can be selected: the saved ones and the ones that GitHub lists.
     let selectableRepositories: [GitHubRepository]
     /// Whether GitHub listed a repository that the app is installed on.
@@ -90,15 +88,14 @@ struct GitHubReport: Codable, Equatable, Sendable {
     /// The page where the person chooses the GitHub App's repositories: the settings of the app's installation for
     /// the person's account, or the page that installs the app.
     let installationURL: URL
-    /// The host app's installation picker. Older hosts only send the repository settings URL.
-    let addOrganizationURL: URL?
+    /// The host app's installation picker.
+    let addOrganizationURL: URL
     /// The Mac that manages the host and registers its runners in its place.
     let managerName: String?
     let managesMacs: Bool
 
-    var ownerSettings: [String: URL]?
-    var supportsRepositoryEdits: Bool?
-    var changedVisibility: Set<Int>?
+    let ownerSettings: [String: URL]
+    let changedVisibility: Set<Int>
 
     func repositories(in scope: RepositoryScope) -> [GitHubRepository] {
         selectableRepositories.filter { RepositoryScope($0) == scope }

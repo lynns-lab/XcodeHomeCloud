@@ -101,8 +101,8 @@ struct OverviewView: View {
                             }
                     }
                 }
-                if github.managerName == nil, let url = github.addOrganizationURL {
-                    Link("Add Organization…", destination: url)
+                if github.managerName == nil {
+                    Link("Add Organization…", destination: github.addOrganizationURL)
                         .accessibilityIdentifier("add-github-organization")
                 }
             } else if github.isConnecting {
@@ -167,20 +167,14 @@ struct OverviewView: View {
                             Text(name == github.accountLogin ? "\(name) · Personal" : name).tag(name)
                         }
                     }
-                    if let url = github.addOrganizationURL { Link("Add Organization…", destination: url) }
-                    if let url = github.ownerSettings?[currentOwner] {
+                    Link("Add Organization…", destination: github.addOrganizationURL)
+                    if let url = github.ownerSettings[currentOwner] {
                         Link("Manage \(currentOwner) on GitHub…", destination: url)
                     }
-                }
-                if github.supportsRepositoryEdits != true {
-                    ErrorText("Update XcodeHomeRunner on the managing host to edit each group separately.")
                 }
                 if let error = github.errorMessage { ErrorText(error) }
                 if model.canRetryRegistration {
                     Button("Retry Registration") { model.retryRegistration() }
-                } else if github.supportsRegistrationRetry != true && github.hasRegistrationError {
-                    Text("This host retries registration periodically. Update the host to retry immediately.")
-                        .font(.callout).foregroundStyle(.secondary)
                 }
                 if model.scope == .publicRunners, let runners = model.publicRunners,
                    !runners.contains(where: { ($0.details?.vmCount ?? 1) > 0 }) {
@@ -228,20 +222,18 @@ struct OverviewView: View {
                             }
                         )) {
                             Text(repository.fullName)
-                            if github.changedVisibility?.contains(repository.id) == true {
+                            if github.changedVisibility.contains(repository.id) {
                                 Text("Visibility changed. Deselect and save, then select again to authorize jobs.")
                             } else if github.savedRepositoryIDs.contains(repository.id), let state = model.publicAvailability(for: repository.id) {
                                 Text(state)
                             } else if repository.visibility == "internal" {
                                 Text("Internal · Native execution disabled")
-                            } else if repository.isPrivate == false && repository.visibility == nil {
-                                Text("Public · Older hosts can run jobs directly. Update the host before using runners.")
                             } else if model.scope == .other {
                                 Text("Visibility unverified · Runner registration unavailable")
                             }
                             if let status = statuses[repository.id] { registrationStatus(status) }
                         }
-                        .disabled(model.isSavingRepositories || github.isBusy || !isSignedIn || github.supportsRepositoryEdits != true)
+                        .disabled(model.isSavingRepositories || github.isBusy || !isSignedIn)
                     }
                 }
             }
