@@ -912,17 +912,6 @@ private actor OperationProcesses {
     }
 }
 
-extension PlatformOptions {
-    mutating func inheritRemoteOperation(_ lease: Int32, slot: Int32? = nil) {
-        preSpawnProcessConfigurator = { _, actions in
-            for descriptor in [lease, slot].compactMap({ $0 }) {
-                let code = posix_spawn_file_actions_addinherit_np(&actions, descriptor)
-                guard code == 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(code)) }
-            }
-        }
-    }
-}
-
 /// Records directory identities before checkout transfer. A kernel lease outlives this process if
 /// a command survives it, so both normal cleanup and startup recovery wait until the folders are free.
 private actor RemoteOperationStorage {

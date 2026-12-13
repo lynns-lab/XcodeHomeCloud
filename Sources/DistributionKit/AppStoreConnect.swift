@@ -1,11 +1,9 @@
 import CryptoKit
 import Foundation
-import ParameterStoreKit
 import SecretsManagerKit
 import XcodeRunnerHostProtocol
-import XcodeRunnerHostSupport
 
-struct TestFlightStatus: Codable, Equatable, Sendable {
+package struct TestFlightStatus: Codable, Equatable, Sendable {
     let id: String
     var stage: DistributionRun.Stage
     var message: String?
@@ -52,11 +50,11 @@ struct StoreCredentials: Codable {
     }
 }
 
-struct AppStoreConnect {
+package struct AppStoreConnect {
     let credentials: StoreCredentials
     let session: URLSession
 
-    init(_ env: SigningEnvironment, root: URL) throws {
+    package init(_ env: SigningEnvironment, root: URL) throws {
         guard let data = try StoreCredentials.store(for: env.id, root: root).read() else {
             throw HostSettingsError("Register an App Store Connect key in the managing host.")
         }
@@ -90,7 +88,7 @@ struct AppStoreConnect {
         let data: [Build]
     }
 
-    func latest(_ env: SigningEnvironment) async throws -> Int {
+    package func latest(_ env: SigningEnvironment) async throws -> Int {
         struct App: Decodable {
             struct Entry: Decodable {
                 struct Attributes: Decodable { let bundleId: String }
@@ -117,7 +115,7 @@ struct AppStoreConnect {
         return number
     }
 
-    func status(_ plan: ArchivePlan) async throws -> TestFlightStatus? {
+    package func status(_ plan: ArchivePlan) async throws -> TestFlightStatus? {
         struct Details: Decodable {
             struct Entry: Decodable {
                 struct Attributes: Decodable { let internalBuildState: String? }

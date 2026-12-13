@@ -1,3 +1,4 @@
+import DistributionKit
 import SwiftUI
 
 extension HostRun.State {

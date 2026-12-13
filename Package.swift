@@ -33,6 +33,11 @@ let package = Package(
         .target(name: "SecretsManagerKit", dependencies: [
             "XcodeRunnerHostProtocol", .product(name: "Subprocess", package: "swift-subprocess"),
         ]),
+        .target(name: "ArtifactStoreKit"),
+        .target(name: "DistributionKit", dependencies: [
+            "ArtifactStoreKit", "SecretsManagerKit", "XcodeRunnerHostProtocol", "XcodeRunnerHostSupport",
+            .product(name: "Subprocess", package: "swift-subprocess"),
+        ]),
         .target(name: "XcodeRunnerGitHub", dependencies: ["XcodeRunnerHostProtocol"]),
         .target(name: "XcodeRunnerVM", dependencies: [
             "XcodeRunnerHostProtocol", .product(name: "Subprocess", package: "swift-subprocess"),
@@ -43,7 +48,10 @@ let package = Package(
         // Host installation layout and storage, shared by the CLI and the host app but not the library product.
         .target(
             name: "XcodeRunnerHostSupport",
-            dependencies: ["ParameterStoreKit", "XcodeRunnerKit", "XcodeRunnerHostProtocol"],
+            dependencies: [
+                "ParameterStoreKit", "XcodeRunnerKit", "XcodeRunnerHostProtocol",
+                .product(name: "Subprocess", package: "swift-subprocess"),
+            ],
             swiftSettings: [.swiftLanguageMode(.v6), .defaultIsolation(nil)]
         ),
         .target(
@@ -77,6 +85,7 @@ let package = Package(
         .target(
             name: "XcodeRunnerHostApp",
             dependencies: [
+                "ArtifactStoreKit", "DistributionKit",
                 "ParameterStoreKit", "SecretsManagerKit",
                 "NeoSimulatorDeviceIO",
                 .product(name: "X509", package: "swift-certificates"),
@@ -103,7 +112,7 @@ let package = Package(
         ),
         .testTarget(
             name: "XcodeRunnerHostTests",
-            dependencies: ["ParameterStoreKit", "SecretsManagerKit", "XcodeRunnerHostApp", "XcodeRunnerHostSupport", "XcodeRunnerHostProtocol", "XcodeRunnerGitHub", "XcodeRunnerVM", "XcodeRunnerHostService"],
+            dependencies: ["ArtifactStoreKit", "DistributionKit", "ParameterStoreKit", "SecretsManagerKit", "XcodeRunnerHostApp", "XcodeRunnerHostSupport", "XcodeRunnerHostProtocol", "XcodeRunnerGitHub", "XcodeRunnerVM", "XcodeRunnerHostService"],
             swiftSettings: [.swiftLanguageMode(.v6), .defaultIsolation(nil)]
         ),
     ]

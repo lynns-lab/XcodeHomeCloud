@@ -1,4 +1,5 @@
 import AppKit
+import DistributionKit
 import Foundation
 import Network
 import Observation
