@@ -81,14 +81,16 @@ struct HostPairingTests {
     private func managedMac(
         named name: String = "Managed", store: MemorySecretStore = MemorySecretStore(), at root: URL,
         github: ((HostInstallation) -> GitHubHostSettings)? = nil, operationTool: URL = URL(filePath: "/usr/bin/false"),
-        operationKeepaliveTimeout: Duration = RemoteOperation.keepaliveTimeout
+        operationKeepaliveTimeout: Duration = RemoteOperation.keepaliveTimeout,
+        repositoryStore: ((Int) -> any SecretStore)? = nil
     ) -> HostSettingsModel {
         let installation = HostInstallation(homeDirectory: root.appending(path: "Home"))
         return HostSettingsModel(
             installation: installation, github: github?(installation),
             management: HostManagement(store: store, name: name, advertises: false),
             managedMacs: PairedMacs(store: MemorySecretStore(), name: name, role: .manager, browses: false),
-            installedXcodes: { [xcode] in [xcode] }, operationTool: operationTool, operationKeepaliveTimeout: operationKeepaliveTimeout
+            installedXcodes: { [xcode] in [xcode] }, operationTool: operationTool, operationKeepaliveTimeout: operationKeepaliveTimeout,
+            repositoryStore: repositoryStore
         )
     }
 
@@ -2039,6 +2041,9 @@ struct HostPairingTests {
             touch "$output/Job/CleanupBlocked"
             chflags uchg "$output/Job/CleanupBlocked" || exit 1
         fi
+        if [ "$XCODE_RUNNER_REPOSITORY_INPUT" = 1 ]; then
+            /usr/bin/python3 -c 'import sys, json; data = json.load(sys.stdin); print(data["variables"]["REGION"], data["secrets"]["API_KEY"])' || exit 1
+        fi
         echo "arguments: $*"
         echo "cache namespace: $XCODE_RUNNER_DASHBOARD_CACHE_NAMESPACE"
         echo "Cache hit"
@@ -2090,7 +2095,8 @@ struct HostPairingTests {
     /// knows.
     private func hostAndCheckout(
         at root: URL, operationKeepaliveTimeout: Duration = RemoteOperation.keepaliveTimeout,
-        githubRepository: GitHubRepository? = nil
+        githubRepository: GitHubRepository? = nil, github: ((HostInstallation) -> GitHubHostSettings)? = nil,
+        repositoryStore: ((Int) -> any SecretStore)? = nil
     ) async throws -> (host: HostSettingsModel, storage: HostInstallation.Storage, shown: PairedMac, endpoint: NWEndpoint, checkout: URL) {
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         let installation = HostInstallation(homeDirectory: root.appending(path: "Home"))
@@ -2098,7 +2104,8 @@ struct HostPairingTests {
             try GitHubHostConfiguration(repositories: [githubRepository])
                 .save(to: installation.hostRoot.appending(path: "github-host.json"))
         }
-        let host = managedMac(at: root, operationTool: try operationTool(at: root), operationKeepaliveTimeout: operationKeepaliveTimeout)
+        let host = managedMac(at: root, github: github, operationTool: try operationTool(at: root),
+                              operationKeepaliveTimeout: operationKeepaliveTimeout, repositoryStore: repositoryStore)
         let storage = try installation.initializeStorage()
         host.storageDidBecomeAvailable(storage)
         let dashboard = PairedMacs(store: MemorySecretStore(), name: "Dashboard", role: .dashboard, browses: false)
@@ -2132,6 +2139,212 @@ struct HostPairingTests {
         [storage.workDirectory, storage.buildDirectory].flatMap {
             (try? FileManager.default.contentsOfDirectory(atPath: $0.appending(path: "Remote").path(percentEncoded: false))) ?? []
         }
+    }
+
+
+    @Test func repositoryEnvironmentStaysOnTheManagerUntilAnOptedInRun() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let repository = GitHubRepository(id: 101, fullName: "Owner/Project", isPrivate: true, visibility: "private")
+        let record = #"{"id":101,"full_name":"Owner/Project","private":true,"visibility":"private"}"#
+        let transport = GitHubTestTransport([
+            .init(path: "/user/installations", body: #"{"installations":[{"id":10}]}"#),
+            .init(path: "/user/installations/10/repositories", body: "{\"repositories\":[\(record)]}"),
+            .init(path: "/repositories/101", body: record),
+            .init(path: "/repositories/101", body: record),
+            .init(path: "/repositories/101", body: record),
+            .init(path: "/repositories/101", body: #"{"id":101,"full_name":"Owner/Project","private":false,"visibility":"public"}"#),
+        ])
+        let client = await transport.client
+        let credentials = MemorySecretStore()
+        try credentials.write(JSONEncoder().encode(GitHubCredentials(
+            clientID: "app", account: GitHubAccount(id: 1, login: "Owner"), accessToken: "token",
+            refreshToken: nil, expiresAt: nil, refreshExpiresAt: nil
+        )))
+        let store = MemorySecretStore()
+        let (host, storage, shown, endpoint, directory) = try await hostAndCheckout(
+            at: root, githubRepository: repository, github: { installation in
+                GitHubHostSettings(detectEnvironment: { _ in .init(labels: []) }, installation: installation,
+                    pool: HostExecutionPool(directory: installation.poolDirectory), client: client,
+                    authentication: GitHubAuthentication(clientID: "app", client: client, store: credentials))
+            }, repositoryStore: { id in
+                #expect(id == repository.id)
+                return store
+            })
+        await host.github.restore()
+        let worker = managedMac(named: "Runner", at: root.appending(path: "Runner"), operationTool: try operationTool(at: root))
+        let workerStorage = try worker.installation.initializeStorage()
+        worker.storageDidBecomeAvailable(workerStorage)
+        try await host.pool.configure(maximumConcurrentJobs: 1)
+        try await worker.pool.configure(maximumConcurrentJobs: 1)
+        let paired = try await pair(host.managedMacs, with: worker.management)
+        try await waitUntil { worker.management.managementPort != nil }
+        await host.managedMacs.checkStatus(of: paired.id, at: try local(worker.management.managementPort))
+
+        func edit(_ kind: RepositoryKeyKind, _ action: RepositoryEnvironmentRequest.Action) async throws -> [RepositoryEntry] {
+            let reply = try await HostLink.send(.repositoryEntries(.init(repository: repository, kind: kind, action: action)),
+                to: endpoint, key: shown.pairing.symmetricKey, identity: shown.id.uuidString)
+            if case .refused(let reason) = reply { throw HostSettingsError(reason) }
+            guard case .repositoryEntries(let entries) = reply else { throw HostLinkError.unexpectedReply }
+            return entries
+        }
+        let initial = try await edit(.secret, .set("api_key", "old", replacing: false))
+        #expect(initial.first?.name == "API_KEY")
+        #expect(initial.first?.value == nil)
+        let updated = try await edit(.secret, .set("API_KEY", "test-marker-451", replacing: true))
+        #expect(updated.first?.value == nil)
+        let variables = try await edit(.variable, .set("REGION", "test-region", replacing: false))
+        #expect(variables.first?.value == "test-region")
+        await #expect(throws: HostSettingsError.self) { try await edit(.variable, .set("API_KEY", "shadow", replacing: false)) }
+
+        let checkout = try await Checkout.containing(directory.appending(path: "App/Empty"))
+        func run(_ name: RepositoryEnvironmentSelection?) async throws -> String {
+            let log = Output()
+            let output = root.appending(path: UUID().uuidString)
+            _ = try await RemoteOperationClient.run(
+                ["build", "--scheme=App"], in: checkout, host: shown, outputDirectory: output, repositoryEnvironment: name,
+                endpoint: { _ in endpoint }
+            ) { log.append($0) }
+            #expect(FileManager.default.fileExists(atPath: output.appending(path: "Job/Results.xcresult").path) == (name == nil))
+            return log.text
+        }
+        await #expect(throws: RemoteOperationFailure.self) { try await run(.init(commandLine: "other/Project")) }
+        let command = RemoteOperation(repository: checkout.repository, name: checkout.name, directory: checkout.directory,
+                                      command: .xcode(.init(.build)), githubRepository: checkout.githubRepository,
+                                      repositoryEnvironment: .init(commandLine: "owner/project"))
+        #expect(try host.preparingEnvironment(command).repositoryEnvironment?.id == repository.id)
+        let stale = GitHubRepository(id: 202, fullName: repository.fullName, isPrivate: true, visibility: "private")
+        let plan = try JSONDecoder().decode(RunPlan.self, from: JSONEncoder().encode(RunPlan(repositoryEnvironment: .init(stale))))
+        do {
+            _ = try await run(plan.repositoryEnvironment)
+            Issue.record("The previous repository’s name was reused.")
+        } catch {
+            #expect(error.localizedDescription.contains("selection changed"))
+        }
+        for (selection, expected) in [(RepositoryEnvironmentSelection(repository), storage), (.init(commandLine: "owner/project"), workerStorage)] {
+            let text = try await run(selection)
+            #expect(text.contains("host storage: \(expected.directory.path(percentEncoded: false))"))
+            #expect(text.contains("test-region ***"))
+            #expect(!text.contains("test-marker-451"))
+        }
+        let ordinary = try await run(nil)
+        #expect(!ordinary.contains("test-region"))
+        _ = try await edit(.secret, .set("API_KEY", "first-id ", replacing: true))
+        _ = try await edit(.secret, .set("OTHER_KEY", "last-id", replacing: false))
+        _ = try await edit(.variable, .set("RUNNER_LABEL", "xcode-runnerkit-checks", replacing: false))
+        _ = try await edit(.variable, .set("SIMULATOR_LABEL", "xcode-runnerkit-simulator", replacing: false))
+        try Data("""
+        on: workflow_dispatch
+        jobs:
+          skipped:
+            if: false
+            runs-on: ${{ vars.SIMULATOR_LABEL }}
+            steps:
+              - run: exit 1
+          check:
+            runs-on: ${{ vars['RUNNER_LABEL'] }}
+            steps:
+              - run: echo check
+        """.utf8).write(to: directory.appending(path: "ci.yml"))
+        for mac in [host, worker] {
+            try await mac.pool.configureHosted(.init(maximumConcurrentJobs: 0, macOSJobs: 1, checkJobs: 1))
+            let engine = mac.installation.hostRoot.appending(path: "WorkflowEngine/act-0.2.98-xrk8/xrk-act")
+            try FileManager.default.createDirectory(at: engine.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data("""
+            #!/usr/bin/python3
+            import os, sys, json
+            with open(sys.argv[sys.argv.index('--var-file') + 1]) as file:
+                assert json.load(file)['RUNNER_LABEL'] == 'xcode-runnerkit-checks'
+            assert 'API_KEY' not in os.environ and 'first-id ' not in sys.argv
+            source = sys.argv[sys.argv.index('--secret-file') + 1]
+            if 'XCODE_RUNNER_PLAN' in os.environ:
+                assert source == '/dev/null'
+                sys.exit(0)
+            assert 'XCODE_RUNNER_PRIVATE_WORKFLOW=1' in sys.argv
+            with open(source) as file:
+                secrets = json.load(file)
+            for key in ('API_KEY', 'OTHER_KEY'):
+                value = secrets[key]
+                print(json.dumps({'jobID': value, 'job': value, 'jobResult': 'success', 'msg': value}))
+            """.utf8).write(to: engine)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: engine.path)
+        }
+        let workflowCheckout = try await Checkout.containing(directory)
+        let report = Output()
+        let code = try await RemoteOperationClient.run(
+            ["workflow", "ci.yml", "workflow_dispatch", "", "json"], in: workflowCheckout, host: shown,
+            outputDirectory: root.appending(path: "Workflow"), repositoryEnvironment: .init(repository),
+            endpoint: { _ in endpoint }, output: { report.append($0) })
+        #expect(code == 0)
+        let summary = try JSONDecoder().decode(WorkflowSummary.self, from: Data(report.text.utf8))
+        #expect(summary.jobs.map(\.name) == ["***", "***"])
+        let log = try String(contentsOfFile: #require(summary.log), encoding: .utf8)
+        #expect(!log.contains("first-id") && !log.contains("last-id"))
+        _ = try await edit(.secret, .remove("OTHER_KEY"))
+        _ = try await edit(.variable, .remove("RUNNER_LABEL"))
+        _ = try await edit(.variable, .remove("SIMULATOR_LABEL"))
+        do {
+            _ = try await run(.init(repository))
+            Issue.record("A public repository received private values.")
+        } catch {
+            #expect(error.localizedDescription.contains("no longer private"))
+        }
+        #expect(try await edit(.secret, .remove("API_KEY")).isEmpty)
+        #expect(try await edit(.variable, .remove("REGION")).isEmpty)
+        #expect(store.read() == nil)
+        await worker.management.shutDown()
+        await host.managedMacs.shutDown()
+        await host.management.shutDown()
+    }
+
+    @Test func repositoryValuesUseTheBuildAndTestEnvironmentWithoutCommandLineSecrets() throws {
+        var values = RepositoryValues()
+        values.secrets["API_KEY"] = "abc123\n第二行"
+        values.variables["REGION"] = "test"
+        var request = XcodeBuildRequest(source: .package(.temporaryDirectory), scheme: "App",
+                                        outputDirectory: .temporaryDirectory)
+        values.apply(to: &request)
+        #expect(request.secretEnvironment["TEST_RUNNER_API_KEY"] == values.secrets["API_KEY"])
+        #expect(request.environment["REGION"] == "test")
+        #expect(request.arguments == ["-hideShellScriptEnvironment"])
+        var mask = SecretMask(Array(request.secretEnvironment.values) + ["é", "e\u{301}", "prefix-A", "A1234567890"])
+        var result = Data()
+        for byte in "key abc123\n第二行 abc123 é e\u{301} prefix-A1234567890 done".utf8 { result.append(mask.consume(Data([byte]))) }
+        result.append(mask.consume(Data(), finishing: true))
+        #expect(String(decoding: result, as: UTF8.self) == "key ***\n*** *** *** *** *** done")
+    }
+
+    @Test func actionsEntriesUseTheSelectedScopeAndStandardInput() async throws {
+        let directory = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let tool = directory.appending(path: "gh")
+        try Data(#"""
+        #!/usr/bin/python3
+        import json, sys
+        args = sys.argv[1:]
+        if args == ['api', 'repos/Owner/App']:
+            print('{"id":101,"full_name":"Owner/App","private":true,"visibility":"private"}')
+        elif args == ['secret', 'list', '--json', 'name', '--repo', 'github.com/Owner/App', '--env', 'Staging']:
+            print('[{"name":"TOKEN"}]')
+        elif args == ['secret', 'set', 'TOKEN', '--repo', 'github.com/Owner/App', '--env', 'Staging']:
+            assert sys.stdin.read() == "fake $token\nsecond line"
+        elif args == ['variable', 'list', '--json', 'name,value', '--repo', 'github.com/Owner/App']:
+            print('[{"name":"REGION","value":"test"}]')
+        elif args != ['variable', 'delete', 'REGION', '--repo', 'github.com/Owner/App']:
+            sys.exit(1)
+        """#.utf8).write(to: tool)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: tool.path)
+        let repository = GitHubRepository(id: 101, fullName: "Owner/App", isPrivate: true, visibility: "private")
+        var api = GitHubActionsEnvironment(repository: repository, environment: "Staging", executable: tool.path)
+        try await api.change(.secret, .set("TOKEN", "fake $token\nsecond line", replacing: true))
+        api.environment = nil
+        let entries = try await api.list(.variable)
+        #expect(entries.first?.value == "test")
+        try await api.change(.variable, .remove("REGION"))
+        let stale = GitHubActionsEnvironment(repository: GitHubRepository(id: 202, fullName: "Owner/App",
+            isPrivate: true, visibility: "private"), executable: tool.path)
+        await #expect(throws: HostSettingsError.self) { try await stale.list(.variable) }
     }
 
     @Test func dashboardJobsRunFromTheSelectedCheckoutAndKeepTheirLocalFiles() async throws {
@@ -2586,7 +2799,53 @@ struct HostPairingTests {
         #expect(workflow.repository == "owner/project")
         #expect(workflow.ref == "refs/heads/feature")
         #expect(workflow.localWorkflows == ["shared.yml": shared])
-        #expect(workflow.workloadLabel == "xcode-runnerkit-checks")
+        #expect(workflow.minimumWorkload == .checks)
+        try Data("""
+        jobs:
+          build: {runs-on: xcode-runnerkit-checks, steps: []}
+          recovery:
+            needs: build
+            if: ${{ !(true && success()) }}
+            runs-on: ${{ vars.RECOVERY }}
+            steps: []
+          mainOnly:
+            needs: build
+            if: (github.ref == 'refs/heads/main' && (success()))
+            runs-on: xcode-runnerkit-simulator
+            steps: []
+          other:
+            needs: build
+            if: failure()
+            strategy:
+              matrix:
+                runner: [xcode-runnerkit-checks]
+                runtime: [macOS]
+            runs-on: ['${{ matrix.runner }}', '${{ matrix.runtime }}']
+            steps: []
+        """.utf8).write(to: workflows.appending(path: "shared.yml"))
+        var recovery = try await checkout.workflow(file: "../ci.yml", event: "push")
+        recovery.planningVariables = ["RECOVERY": "xcode-runnerkit-simulator"]
+        #expect(recovery.minimumWorkload == .simulator)
+        recovery.planningVariables = ["RECOVERY": "xcode-runnerkit-checks"]
+        #expect(recovery.minimumWorkload == .checks)
+        let expanded = try #require(recovery.localWorkflows["shared.yml"])
+            .replacingOccurrences(of: "runtime: [macOS]", with: "runtime: [macOS, ios-simulator-18.0]")
+        try Data(expanded.utf8).write(to: workflows.appending(path: "shared.yml"))
+        var simulator = try await checkout.workflow(file: "../ci.yml", event: "push")
+        simulator.planningVariables = recovery.planningVariables
+        #expect(simulator.minimumWorkload == .simulator)
+        try Data("""
+        jobs:
+          filtered:
+            strategy:
+              matrix:
+                runner: [xcode-runnerkit-checks, xcode-runnerkit-public]
+                exclude:
+                  - runner: xcode-runnerkit-public
+            runs-on: ${{ matrix.runner }}
+            steps: []
+        """.utf8).write(to: workflows.appending(path: "shared.yml"))
+        _ = try await checkout.workflow(file: "../ci.yml", event: "push")
         try Data("shared.yml\n".utf8).write(to: root.appending(path: ".gitignore"))
         await #expect(throws: RemoteOperationFailure.self) {
             try await checkout.workflow(file: "../ci.yml", event: "push")

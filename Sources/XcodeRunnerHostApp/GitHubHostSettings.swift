@@ -701,15 +701,28 @@ final class GitHubHostSettings {
         }
     }
 
-    func distributionRepository(_ id: Int) -> GitHubRepository? {
+    func selectedPrivateRepository(_ id: Int) -> GitHubRepository? {
         guard management?.manager == nil, !isShuttingDown, account != nil,
               let approved = configuration.repositories.first(where: { $0.id == id }),
               approvedScope(approved) == .privateRunners, !changedVisibility.contains(id) else { return nil }
         return selectableRepositories.first { $0.id == id && $0.allowsNativeRunner }
     }
 
+    func verifyPrivateRepository(_ repository: GitHubRepository) async throws {
+        guard selectedPrivateRepository(repository.id) == repository else {
+            throw HostSettingsError("Select a verified private repository on this host.")
+        }
+        let generation = accountGeneration
+        try await authenticated { token in
+            try await client.verifyPrivateRepository(id: repository.id, name: repository.fullName, accessToken: token)
+        }
+        guard generation == accountGeneration, selectedPrivateRepository(repository.id) == repository else {
+            throw GitHubError.authenticationChanged
+        }
+    }
+
     func canDistribute(_ env: SigningEnvironment) -> Bool {
-        distributionRepository(env.id)?.fullName == env.repository
+        selectedPrivateRepository(env.id)?.fullName == env.repository
     }
 
     func downloadRelease(_ plan: ArchivePlan, to file: URL) async throws {

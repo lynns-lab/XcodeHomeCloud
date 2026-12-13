@@ -65,6 +65,16 @@ final class OverviewModel: PaneSaving {
         return nil
     }
 
+    func repositoryEntries(_ request: RepositoryEnvironmentRequest) async throws -> [RepositoryEntry] {
+        switch source {
+        case .thisMac(let settings): return try settings.repositoryEntries(request)
+        case .host(let hosts, let host):
+            guard case .repositoryEntries(let entries) = try await hosts.dashboardReply(.repositoryEntries(request), from: host)
+            else { throw HostLinkError.unexpectedReply }
+            return entries
+        }
+    }
+
     func distributionReport(_ request: DistributionRequest = .list) async throws -> DistributionReport? {
         guard case .host(let hosts, let host) = source else { return nil }
         return try await hosts.distribution(request, on: host)

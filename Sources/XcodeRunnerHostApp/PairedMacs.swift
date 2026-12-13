@@ -1483,7 +1483,7 @@ extension HostLinkRequest {
         switch self {
         case .runs, .settings(.read), .github(.read):
             HostLink.requestTimeout
-        case .distribution, .buildArchive, .archiveChunk, .actions, .settings, .syncJobOptions, .github, .runnerAdmission, .retirePublicRunner, .publicRepositories, .publicRunner, .publicRunnerReport, .fetchPackage, .packageData, .packageEnd:
+        case .repositoryEntries, .distribution, .buildArchive, .archiveChunk, .actions, .settings, .syncJobOptions, .github, .runnerAdmission, .retirePublicRunner, .publicRepositories, .publicRunner, .publicRunnerReport, .fetchPackage, .packageData, .packageEnd:
             PairedMacs.changeTimeout
         case .macs(let request):
             // The host reads or changes one of its Macs before it answers, within its own time limits.

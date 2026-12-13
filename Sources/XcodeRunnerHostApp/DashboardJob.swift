@@ -9,6 +9,7 @@ struct RunPlan: Codable, Sendable {
     enum Action: String, CaseIterable, Codable { case build, test, workflow, archive }
     var action: Action = .build
     var archiveRepository: Int?
+    var repositoryEnvironment: RepositoryEnvironmentSelection?
     var source: URL?
     var scheme = ""
     var destination = "platform=macOS"
@@ -196,7 +197,8 @@ final class DashboardJob: Identifiable {
                 catch { warning = "Could not save the options for Run Again. " + error.localizedDescription }
                 let code = try await RemoteOperationClient.run(
                     input.command, in: checkout, host: host,
-                    outputDirectory: checkout.root.appending(path: "XcodeRunnerOutput"), endpoint: endpoint,
+                    outputDirectory: checkout.root.appending(path: "XcodeRunnerOutput"),
+                    repositoryEnvironment: plan.repositoryEnvironment, endpoint: endpoint,
                     submissionID: id.submission,
                     resultStage: { stage in
                         self.stage = stage
@@ -233,6 +235,16 @@ struct NewRunView: View {
     @State private var busy = false
     @State private var error: String?
 
+    private var environments: [RepositoryEnvironmentSelection] {
+        let repositories = pairing.answer(of: host.id)?.github.environmentRepositories(in: .privateRunners) ?? []
+        return repositories.map(RepositoryEnvironmentSelection.init)
+    }
+
+    private var unavailable: RepositoryEnvironmentSelection? {
+        guard let selected = plan.repositoryEnvironment, !environments.contains(selected) else { return nil }
+        return selected
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("New Run").font(.title2.bold())
@@ -250,6 +262,15 @@ struct NewRunView: View {
                 }, busy: $busy, initial: plan.archiveRepository)
             } else {
                 Form {
+                    Picker("Repository environment", selection: $plan.repositoryEnvironment) {
+                        Text("Off").tag(RepositoryEnvironmentSelection?.none)
+                        if let unavailable {
+                            Text("\(unavailable.name) (Unavailable)").tag(Optional(unavailable)).disabled(true)
+                        }
+                        ForEach(environments, id: \.self) { option in
+                            Text(option.name).tag(Optional(option))
+                        }
+                    }
                     LabeledContent(plan.action == .workflow ? "Workflow" : "Project") {
                         Text(plan.source.map { ($0.path(percentEncoded: false) as NSString).abbreviatingWithTildeInPath } ?? (plan.action == .workflow ? "Choose a YAML file" : "Workspace, project or Package.swift"))
                             .truncationMode(.middle).lineLimit(1).help(plan.source?.path ?? "")
@@ -274,6 +295,10 @@ struct NewRunView: View {
                         }
                     }
                 }
+                if plan.repositoryEnvironment != nil {
+                    Text("Only use trusted code. The runner and checkout get this repository’s XcodeHomeRunner values. Runs with secrets return logs only, without result bundles or artifacts.")
+                        .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
                 Text("This sends the current Git checkout, including uncommitted changes and unignored new files, to a runner managed by \(host.name).")
                     .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 if let error { Label(error, systemImage: "exclamationmark.triangle").foregroundStyle(.red) }
@@ -285,7 +310,7 @@ struct NewRunView: View {
                             _ = try plan.invocation()
                             finish(plan)
                         } catch { self.error = error.localizedDescription }
-                    }.keyboardShortcut(.defaultAction).disabled(plan.source == nil)
+                    }.keyboardShortcut(.defaultAction).disabled(plan.source == nil || unavailable != nil)
                 }
             }
         }.padding(24).frame(width: 510)

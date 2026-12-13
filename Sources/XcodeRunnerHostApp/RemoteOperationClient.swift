@@ -351,7 +351,30 @@ struct Checkout: Equatable, Sendable {
                 register(node, node.value)
               end
             end
+            # Planning assumes success. A positive success() operand can only disable a
+            # job later. Keep a reservation if it is negated, compared or passed to a function.
+            def may_recover(condition)
+              text = condition.to_s.strip.sub(/\A\$\{\{/, "").sub(/\}\}\z/, "").gsub(/'(?:[^']|'')*'/, "literal")
+              return true if text.match?(/\b(?:failure|cancelled)\s*\(/i)
+              return false unless text.gsub!(/\bsuccess\s*\(\s*\)/i, "@")
+              groups = [+""]
+              (text + ")").each_char do |char|
+                if char == "("
+                  groups.push(+"")
+                elsif char == ")"
+                  group = groups.pop
+                  operands = group.split(/&&|\|\|/).map(&:strip)
+                  return true if operands.any? { |term| term.include?("@") && term != "@" }
+                  return false if groups.empty?
+                  groups.last << (operands.include?("@") ? "@" : "value")
+                else
+                  groups.last << char
+                end
+              end
+              true
+            end
             queue, seen, definitions, runs_on = [[entry, false]], {}, {}, []
+            direct_labels = []
             role = /\Axcode-runnerkit-(simulator|macos|checks)\z/i
             until queue.empty?
               file, inherited_defer = queue.pop
@@ -362,22 +385,29 @@ struct Checkout: Equatable, Sendable {
               workflow = WorkflowStrings.new(Psych::ScalarScanner.new(loader), loader).accept(Psych.parse(text))
               (workflow.fetch("jobs", {}) || {}).each_value do |job|
                 routing = [job["if"], job["runs-on"], job.dig("strategy", "matrix")]
-                deferred = inherited_defer || routing.to_s.match?(/\bneeds\b/i)
+                outcome_dependent = job.key?("needs") && routing.any? { |field| may_recover(field) }
+                deferred = inherited_defer || outcome_dependent || routing.to_s.match?(/\bneeds\b/i)
                 unless job.key?("uses")
                   labels = job["runs-on"]
                   labels = labels["labels"] if labels.is_a?(Hash)
                   labels = Array(labels).map(&:to_s)
+                  direct_labels.concat(labels)
                   # act defers jobs whose routing depends on unavailable step outputs. Reserve enough capacity
                   # for those jobs, and keep ordinary unlabelled workflows on the legacy Simulator queue.
                   matrix = job.dig("strategy", "matrix")
-                  explicit = labels.any? do |label|
-                    next true if role.match?(label)
-                    axis = label.match(/\A\$\{\{\s*matrix\.([\w-]+)\s*\}\}\z/i)
-                    next false unless axis && matrix.is_a?(Hash)
-                    values = Array(matrix[axis[1]]) + Array(matrix["include"]).map { |row| row[axis[1]] if row.is_a?(Hash) }.compact
-                    !values.empty? && values.all? { |value| role.match?(value.to_s) }
+                  # Capacity is the maximum across all possible labels. Keep the axes
+                  # separate so planning does not expand the matrix's Cartesian product.
+                  axes = labels.map do |label|
+                    axis = label.match(/\A\$\{\{\s*matrix\s*(?:\.([\w-]+)|\[\s*'([\w-]+)'\s*\])\s*\}\}\z/i)
+                    next [label] unless axis && matrix.is_a?(Hash)
+                    key = axis[1] || axis[2]
+                    includes = Array(matrix["include"])
+                    next [label] unless includes.all? { |row| row.is_a?(Hash) }
+                    values = Array(matrix[key]) + includes.map { |row| row[key] }.compact
+                    values.empty? ? [label] : values.map(&:to_s).uniq
                   end
-                  runs_on << labels if deferred || !explicit
+                  explicit = axes.any? { |values| values.all? { |value| role.match?(value) } }
+                  runs_on << {axes: axes, deferred: deferred} if deferred || !explicit
                 end
                 path = job["uses"].to_s.delete_prefix("./")
                 next unless job["uses"].to_s.start_with?("./.github/workflows/")
@@ -386,26 +416,25 @@ struct Checkout: Equatable, Sendable {
                 queue << [path, deferred]
               end
             end
-            print JSON.generate({definitions: definitions, labels: runs_on})
+            print JSON.generate({definitions: definitions, labels: runs_on, directLabels: direct_labels.uniq})
             """#, root.path, file]),
             input: .string(String(decoding: try JSONEncoder().encode(allowed), as: UTF8.self)),
             output: .string(limit: 1 << 24), error: .string(limit: 4096))
         guard references.terminationStatus.isSuccess else { throw RemoteOperationFailure(references.standardError) }
         struct Workflows: Decodable {
             let definitions: [String: String]
-            let labels: [[String]]
+            let labels: [WorkflowInvocation.Routing]
+            let directLabels: [String]
         }
         let workflows = try JSONDecoder().decode(Workflows.self, from: Data(references.standardOutput.utf8))
-        // The host planner selects the smallest eligible pool above this minimum.
-        guard !workflows.labels.joined().contains(where: { $0.lowercased() == PublicRunnerStatus.label }) else {
+        // Only the workflow engine evaluates which matrix entries survive exclusions.
+        guard !workflows.directLabels.contains(where: { $0.lowercased() == PublicRunnerStatus.label }) else {
             throw RemoteOperationFailure("Use GitHub Actions to dispatch jobs with the public VM label.")
         }
-        let kinds = workflows.labels.map { RunnerWorkload(labels: $0) }
-        let workload = RunnerWorkload.allCases.first(where: kinds.contains) ?? .checks
         let localWorkflows = workflows.definitions
         return WorkflowInvocation(
             file: file, event: event, repository: repository,
-            sha: sha, ref: ref, base: base, definition: definition, localWorkflows: localWorkflows, workloadLabel: workload.rawValue
+            sha: sha, ref: ref, base: base, definition: definition, localWorkflows: localWorkflows, routingLabels: workflows.labels
         )
     }
 
@@ -834,7 +863,7 @@ enum RemoteOperationClient {
         }
     }
 
-    private static func withKeepalive<Result: Sendable>(
+    static func withKeepalive<Result: Sendable>(
         to link: HostLink.Exchange, pulses: AsyncStream<Void>? = nil,
         _ body: @escaping @Sendable () async throws -> Result
     ) async throws -> Result {
@@ -870,6 +899,7 @@ enum RemoteOperationClient {
         _ command: RemoteOperation.Command, in checkout: Checkout, on host: PairedMac, at endpoint: NWEndpoint,
         outputDirectory: URL, automatic: Bool = false, submission: RemoteOperation.Submission? = nil, allowRuntimeDownload: Bool = false, version: Int = HostLink.version,
         hold: SubmissionHold? = nil, progress: RemoteOperationProgress? = nil, includePaths: [String] = [],
+        repositoryEnvironment: RepositoryEnvironmentSelection? = nil,
         warning: @escaping @Sendable (String) -> Void = { _ in },
         received: @escaping @Sendable ([URL]) throws -> Void = { _ in },
         output: @escaping @Sendable (Data) throws -> Void
@@ -879,7 +909,7 @@ enum RemoteOperationClient {
             repository: checkout.repository, name: checkout.name, directory: checkout.directory, command: command,
             submission: submission,
             submissionHold: await hold?.token,
-            githubRepository: checkout.githubRepository
+            githubRepository: checkout.githubRepository, repositoryEnvironment: repositoryEnvironment
         )
         let workflow = operation.workflow
         let request: RemoteOperationRequest
@@ -1028,7 +1058,8 @@ enum RemoteOperationClient {
     /// - Parameter command: The command and its options.
     /// - Returns: The process's exit status, which is the command's unless this Mac or the host could not run it.
     @MainActor static func run(
-        _ command: [String], installation: HostInstallation, outputDirectory: URL, includePaths: [String] = []
+        _ command: [String], installation: HostInstallation, outputDirectory: URL, includePaths: [String] = [],
+        repositoryEnvironment: String? = nil
     ) async -> Int32 {
         let terminal = RemoteOperationTerminalOutput()
         defer { terminal.finish() }
@@ -1040,7 +1071,8 @@ enum RemoteOperationClient {
             let id = HostRun.ID(dashboard: host.id, submission: UUID())
             let file = LocalRun.file(for: id, in: installation)
             return try await run(
-                command, in: checkout, host: host, outputDirectory: outputDirectory, includePaths: includePaths, endpoint: find,
+                command, in: checkout, host: host, outputDirectory: outputDirectory, includePaths: includePaths,
+                repositoryEnvironment: repositoryEnvironment.map(RepositoryEnvironmentSelection.init(commandLine:)), endpoint: find,
                 submissionID: id.submission, received: { folders in
                     try LocalRun(folders: folders, plan: nil).save(to: file)
                     DistributedNotificationCenter.default().postNotificationName(
@@ -1066,6 +1098,7 @@ enum RemoteOperationClient {
 
     static func run(
         _ command: [String], in checkout: Checkout, host: PairedMac, outputDirectory: URL, includePaths: [String] = [],
+        repositoryEnvironment: RepositoryEnvironmentSelection? = nil,
         endpoint: @Sendable (PairedMac) async throws -> NWEndpoint, dispatchRetryTimeout: Duration = RemoteOperation.keepaliveTimeout,
         submissionID: UUID = UUID(),
         resultStage: @escaping @MainActor @Sendable (RemoteOperationProgress.ResultStage) -> Void = { _ in },
@@ -1073,6 +1106,9 @@ enum RemoteOperationClient {
         progress: @escaping @Sendable (String) -> Void = { _ in },
         output: @escaping @Sendable (Data) throws -> Void
     ) async throws -> Int32 {
+        if let repositoryEnvironment, repositoryEnvironment.name.lowercased() != checkout.githubRepository?.lowercased() {
+            throw RemoteOperationFailure("The requested repository environment must match this checkout’s GitHub remote.")
+        }
         try checkout.validateIncludedPaths(includePaths, excludingResultsIn: outputDirectory)
         let reporter = RemoteOperationProgress(resultStage: resultStage, write: progress)
         reporter.show(.connecting(host.name))
@@ -1081,7 +1117,7 @@ enum RemoteOperationClient {
             defer { group.cancelAll() }
             return try await run(command, in: checkout, host: host, outputDirectory: outputDirectory, endpoint: endpoint,
                                  dispatchRetryTimeout: dispatchRetryTimeout, reporter: reporter, includePaths: includePaths,
-                                 submissionID: submissionID, received: received, output: output)
+                                 repositoryEnvironment: repositoryEnvironment, submissionID: submissionID, received: received, output: output)
         }
     }
 
@@ -1091,6 +1127,7 @@ enum RemoteOperationClient {
         dispatchRetryTimeout: Duration,
         reporter: RemoteOperationProgress,
         includePaths: [String],
+        repositoryEnvironment: RepositoryEnvironmentSelection?,
         submissionID: UUID,
         received: @escaping @Sendable ([URL]) throws -> Void,
         output: @escaping @Sendable (Data) throws -> Void
@@ -1130,7 +1167,7 @@ enum RemoteOperationClient {
                 return try await run(invocation, in: checkout, on: host, at: address, outputDirectory: outputDirectory,
                                      automatic: true, submission: submission,
                                      allowRuntimeDownload: allowRuntimeDownload, hold: hold, progress: reporter, includePaths: includePaths,
-                                     warning: { reporter.finish("Warning: \($0)") }, received: received, output: output)
+                                     repositoryEnvironment: repositoryEnvironment, warning: { reporter.finish("Warning: \($0)") }, received: received, output: output)
             } catch HostAvailability.needsRuntimeDownload where !allowRuntimeDownload {
                 allowRuntimeDownload = true
             } catch HostAvailability.busy {

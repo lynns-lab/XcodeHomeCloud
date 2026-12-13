@@ -18,6 +18,8 @@ The host waits for a free slot on a Mac with a matching Xcode and destination. T
 
 The dashboard receives `xcodebuild.log` and any `Results.xcresult` in `XcodeRunnerOutput`. Set `--output-directory` to choose another location. A submitted job stays attached to the CLI connection. Closing the dashboard window leaves the CLI running.
 
+To use [XcodeHomeRunner secrets and variables](NativeHost.md#repository-secrets-and-variables) in a trusted private checkout, add `--repository-environment OWNER/REPO` before `--`. For example, run `"$runner" test --package . --scheme App --repository-environment owner/App`. When a run uses secrets, it returns masked logs and omits result bundles and workflow artifacts.
+
 ### Send generated inputs
 
 The dashboard sends tracked edits and unignored new files, including submodule contents. It skips untracked files under previous result folders identified by a UUID and a runner log, even if the output directory changes. If a build needs an ignored path, generate it first and pass `--include-path Generated/LocalPackage`. Repeat for additional paths inside the checkout. Explicit directory selections include ignored descendants and any previous results within the selection. They exclude Git metadata. Choose paths that do not overlap the current output directory. To send the contents behind a symlink, specify the target path.

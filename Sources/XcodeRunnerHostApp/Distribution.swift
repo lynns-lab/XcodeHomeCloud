@@ -362,13 +362,13 @@ final class DistributionManager {
             _ = try run.resumed(with: current, forUpload: false)
             await check(run)
         }
-        let visible = ledger.environments.filter { settings.github.distributionRepository($0.id) != nil }
+        let visible = ledger.environments.filter { settings.github.selectedPrivateRepository($0.id) != nil }
         return DistributionReport(environments: visible, runs: history(settings: settings),
                                   plan: offer, warning: warning)
     }
 
     func history(settings: HostSettingsModel) -> [DistributionRun] {
-        let visible = ledger.environments.filter { settings.github.distributionRepository($0.id) != nil }
+        let visible = ledger.environments.filter { settings.github.selectedPrivateRepository($0.id) != nil }
         let ids = Set(visible.map(\.id))
         return ledger.history(for: ids)
     }

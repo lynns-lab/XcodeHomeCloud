@@ -43,13 +43,26 @@ A workflow in which every job was skipped appears as **Skipped**.
 The dashboard saves files under `XcodeRunnerOutput` at the checkout root. The CLI uses the output folder you specify. Both index returned files in the submitting Mac’s caches. If the cache is cleared, use Finder to open the original output.
 
 
+## Repository secrets and variables
+
+In **Environments**, select a saved repository. Choose the storage destination, then **Secrets** or **Variables**. You can replace a secret without displaying its previous value. Variables are visible. Signing is optional and separate.
+
+- **GitHub Actions** uses the GitHub CLI signed in on the Mac where you edit the value. Install `gh` in `/opt/homebrew/bin` or `/usr/local/bin` and run `gh auth login` with access to the repository. Select **Repository** or an existing GitHub environment. Public repositories offer this destination only.
+- **XcodeHomeRunner** stores a private repository’s values in the managing Mac’s Keychain. All paired dashboards can edit and use them. The stores are independent. Enter a value in each store if both need it.
+
+For a trusted private checkout, select **Repository environment** in **New Run** or pass `--repository-environment OWNER/REPO` to a remote build, test or `workflow run`. Candidate native runners can use variables to evaluate workflow conditions and labels. The manager verifies the selected repository’s identity and private visibility with GitHub before providing secrets to the assigned runner. The option defaults to off. GitHub jobs, public VMs and archives never receive these values through this option.
+
+Builds and tests get environment variables, including the corresponding `TEST_RUNNER_` entries for Xcode tests. Repository values take precedence over shared variables. Use distinct names for secrets and variables. Dashboard workflows use `${{ secrets.NAME }}` and `${{ vars.NAME }}`.
+
+Trust the dashboard, native runners and the entire checkout, including local edits and dependencies. The checkout can read the values. Matching the Git remote helps catch mistakes but cannot prove that the code is trustworthy. Logs mask literal secret lines. Transformed values can still appear in output. Runs with secrets omit result bundles and workflow artifacts because those files can contain credentials. Nested workflow builds use temporary output by default. A workflow that writes files elsewhere, including with an explicit `--output-directory`, is responsible for protecting and removing them.
+
 ## Archive a private iOS app for TestFlight
 
 Update XcodeHomeRunner on the dashboard, managing Mac and private runners. The GitHub App needs **Contents: Read** on the selected private repository. Give at least one private runner an iOS slot under **Simulator jobs**. Public VM slots never take archive requests. Use compatible Xcode versions on the runner and the managing Mac.
 
 ### Set up signing
 
-1. Save the repository under **Repositories → Private**. In **Environments**, select the repository and choose **Set Up Signing**. You can do this from a paired dashboard or on the managing Mac.
+1. Save the repository under **Repositories → Private**. In **Environments**, select the repository and choose **Signing & TestFlight → Set Up Signing**. You can do this from a paired dashboard or on the managing Mac.
 2. Enter a trusted branch, the path to the project or workspace from the repository root, the shared scheme and the marketing version. The scheme must archive an iOS app in Release. Leave the build number blank to allocate the next integer. The app and its extensions must use the supplied `CURRENT_PROJECT_VERSION`.
 3. Enter the team ID and bundle ID. Choose the Apple Distribution identity and private key in a password-protected .p12 and select the App Store provisioning profiles for all bundles together. Replacing a certificate requires matching profiles.
 4. Enter the numeric Apple ID from App Store Connect, the team API key ID and issuer ID. Select the .p8 and save. The key needs permission to read build status and upload the app.
@@ -106,7 +119,7 @@ Each Mac that runs workflows needs the [matching workflow engine](Development.md
   .github/workflows/ci.yml --event pull_request --base main --json
 ```
 
-Jobs run serially on one Mac against the submitted checkout. Use GitHub Actions for workflows requiring repository secrets, a full GitHub webhook payload or cross-run concurrency. Results are in `XcodeRunnerOutput/<run ID>/`, including `summary.json`, `workflow.log` and uploaded artifacts.
+Jobs run serially on one Mac against the submitted checkout. For local workflow inputs, see [Repository secrets and variables](#repository-secrets-and-variables). Use GitHub Actions for GitHub-stored secrets, a full GitHub webhook payload or cross-run concurrency. Results are in `XcodeRunnerOutput/<run ID>/`, including `summary.json`, `workflow.log` and uploaded artifacts.
 
 ## Connect GitHub
 
