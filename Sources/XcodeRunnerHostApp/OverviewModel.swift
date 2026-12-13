@@ -1,5 +1,7 @@
 import Foundation
 import Observation
+import ParameterStoreKit
+import SecretsManagerKit
 import XcodeRunnerGitHub
 import XcodeRunnerHostProtocol
 import XcodeRunnerHostSupport

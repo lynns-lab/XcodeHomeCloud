@@ -1,0 +1,59 @@
+import Foundation
+
+/// Shared xcodebuild defaults. The current pairing determines which snapshot applies.
+package struct ParameterStore: Sendable {
+    private let file: URL
+
+    package init(hostRoot: URL) {
+        file = hostRoot.appending(path: "JobDefaults/options.json")
+    }
+
+    /// The CLI reads the effective values for each job, including jobs taken directly from GitHub.
+    package struct Snapshot: Codable, Sendable {
+        fileprivate var local = HostJobOptions()
+        fileprivate var manager: UUID?
+        fileprivate var inherited = HostJobOptions()
+        package func options(managedBy owner: UUID?) -> HostJobOptions {
+            guard let owner else { return local }
+            return owner == manager ? inherited : HostJobOptions()
+        }
+
+        package var hasEnabledEntries: Bool {
+            [local, inherited].contains { $0.buildSettings.contains(where: \.isEnabled) || $0.environment.contains(where: \.isEnabled) }
+        }
+    }
+
+    package func read() throws -> Snapshot {
+        do {
+            return try JSONDecoder().decode(Snapshot.self, from: Data(contentsOf: file))
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+            return Snapshot()
+        }
+    }
+
+    private func save(_ snapshot: Snapshot) throws {
+        try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o700])
+        try JSONEncoder().encode(snapshot).write(to: file, options: .atomic)
+    }
+
+    @discardableResult
+    package func update(_ edits: HostJobOptions.Edits) throws -> HostJobOptions {
+        var snapshot = try read()
+        snapshot.manager = nil
+        snapshot.inherited = HostJobOptions()
+        for (kind, entries) in edits {
+            snapshot.local[kind] = entries
+            _ = try snapshot.local.values(for: kind)
+        }
+        try save(snapshot)
+        return snapshot.local
+    }
+
+    package func inherit(_ options: HostJobOptions, from manager: UUID) throws {
+        var snapshot = try read()
+        snapshot.manager = manager
+        snapshot.inherited = options
+        try save(snapshot)
+    }
+}

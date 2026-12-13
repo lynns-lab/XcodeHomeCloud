@@ -1,7 +1,8 @@
 import AppKit
+import ParameterStoreKit
 import SwiftUI
-import XcodeRunnerHostSupport
 import XcodeRunnerHostProtocol
+import XcodeRunnerHostSupport
 
 /// The Settings pane: a Mac's roles, GitHub sign-in, repositories, and pairings with other Macs.
 @MainActor

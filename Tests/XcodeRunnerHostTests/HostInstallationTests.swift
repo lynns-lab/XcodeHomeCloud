@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import ParameterStoreKit
 import Synchronization
 import Testing
 import XcodeRunnerKit
@@ -104,6 +105,31 @@ struct HostInstallationTests {
         #expect(try String(contentsOf: retained, encoding: .utf8) == "retained")
     }
 
+    @Test func parameterEditsAreAtomicAndKeepLocalSettingsAcrossManagementChanges() throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let file = root.appending(path: "JobDefaults/options.json")
+        try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let record = #"{"local":{"environment":[],"buildSettings":[{"id":"664665C9-68F5-497E-970F-1B5449781710","isEnabled":true,"name":"MODE","value":"local"}]},"inherited":{"environment":[],"buildSettings":[]}}"#
+        try Data(record.utf8).write(to: file)
+        let store = ParameterStore(hostRoot: root)
+        let manager = UUID()
+        var inherited = HostJobOptions()
+        inherited.environment = [.init(name: "REGION", value: "managed")]
+        try store.inherit(inherited, from: manager)
+        let snapshot = try store.read()
+        #expect(snapshot.options(managedBy: manager) == inherited)
+        #expect(snapshot.options(managedBy: UUID()) == HostJobOptions())
+        #expect(snapshot.options(managedBy: nil).buildSettings.first?.value == "local")
+        #expect(throws: (any Error).self) {
+            try store.update([.environment: [.init(name: "BAD=NAME", value: "wrong")]])
+        }
+        #expect(try store.read().options(managedBy: manager) == inherited)
+        let updated = try store.update([.environment: [.init(name: "REGION", value: "local")]])
+        #expect(updated.buildSettings == snapshot.options(managedBy: nil).buildSettings)
+        #expect(try store.read().options(managedBy: manager) == HostJobOptions())
+    }
+
     @Test func hostedJobsUseEnabledDefaultsAndKeepExplicitOverrides() throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -115,10 +141,10 @@ struct HostInstallationTests {
             .init(name: "SECOND", value: "host"),
             .init(name: "DISABLED", value: "unused", isEnabled: false),
         ]
-        var record = try installation.jobOptionsRecord()
-        record.local.buildSettings = entries + [.init(name: "THIRD", value: "host")]
-        record.local.environment = entries
-        try installation.saveJobOptionsRecord(record)
+        try installation.parameters.update([
+            .buildSettings: entries + [.init(name: "THIRD", value: "host")],
+            .environment: entries,
+        ])
         var request = XcodeBuildRequest(source: .package(root), scheme: "Fixture", destination: .specifier("platform=macOS"), outputDirectory: root)
         request.arguments = ["THIRD=from command line"]
         request.buildSettings["FIRST"] = "job"

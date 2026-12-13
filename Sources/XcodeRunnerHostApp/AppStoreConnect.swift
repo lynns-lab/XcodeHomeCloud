@@ -1,5 +1,7 @@
 import CryptoKit
 import Foundation
+import ParameterStoreKit
+import SecretsManagerKit
 import XcodeRunnerHostProtocol
 import XcodeRunnerHostSupport
 
@@ -31,8 +33,7 @@ struct StoreCredentials: Codable {
     let pem: Data
 
     static func store(for repository: Int, root: URL) -> KeychainSecretStore {
-        KeychainSecretStore(service: "lynnpd.xcodehomerunner.distribution", hostRoot: root,
-                            name: "appstore-\(repository)")
+        KeychainSecretStore.appStoreConnect(repositoryID: repository, hostRoot: root)
     }
 
     func token(now: Date = Date()) throws -> String {

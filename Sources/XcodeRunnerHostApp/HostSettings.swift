@@ -1,6 +1,8 @@
 import AppKit
 import Foundation
 import Observation
+import ParameterStoreKit
+import SecretsManagerKit
 import XcodeRunnerHostProtocol
 import XcodeRunnerHostSupport
 import XcodeRunnerKit
@@ -563,7 +565,7 @@ final class HostSettingsModel {
     }
 
     func optionsForJobs() throws -> HostJobOptions {
-        let options = try installation.jobOptionsRecord().options(managedBy: management.manager?.id)
+        let options = try installation.parameters.read().options(managedBy: management.manager?.id)
         jobOptions = options
         jobOptionsReadError = nil
         return options
@@ -571,24 +573,13 @@ final class HostSettingsModel {
 
     func saveJobOptions(_ edits: HostJobOptions.Edits) throws {
         guard management.manager == nil else { throw HostSettingsError("Edit job defaults on the managing host.") }
-        var record = try installation.jobOptionsRecord()
-        record.manager = nil
-        record.inherited = HostJobOptions()
-        for (kind, entries) in edits {
-            record.local[kind] = entries
-            _ = try record.local.values(for: kind)
-        }
-        try installation.saveJobOptionsRecord(record)
-        jobOptions = record.local
+        jobOptions = try installation.parameters.update(edits)
         jobOptionsReadError = nil
     }
 
     func applyJobOptions(_ options: HostJobOptions, from manager: UUID) throws {
         guard management.manager?.id == manager else { throw HostSettingsError("Only the managing host can supply job defaults.") }
-        var record = try installation.jobOptionsRecord()
-        record.manager = manager
-        record.inherited = options
-        try installation.saveJobOptionsRecord(record)
+        try installation.parameters.inherit(options, from: manager)
         jobOptions = options
         jobOptionsReadError = nil
     }
@@ -615,7 +606,7 @@ final class HostSettingsModel {
         repositoryStore: ((Int) -> any SecretStore)? = nil
     ) {
         self.repositoryStore = repositoryStore ?? { id in
-            KeychainSecretStore(service: "lynnpd.xcodehomerunner.repository", hostRoot: installation.hostRoot, name: String(id))
+            KeychainSecretStore.repository(id, hostRoot: installation.hostRoot)
         }
         self.installation = installation
         self.isPaused = installation.isPaused()
@@ -630,7 +621,7 @@ final class HostSettingsModel {
                                            keepaliveTimeout: operationKeepaliveTimeout)
         self.github = github ?? GitHubHostSettings(detectEnvironment: { installation in
             let owner = await hostManagement.manager?.id
-            let defaults = try installation.jobOptionsRecord().options(managedBy: owner)
+            let defaults = try installation.parameters.read().options(managedBy: owner)
             let environment = try await RunnerEnvironment.detect(installation, jobXcode: defaults.values(for: .environment)["DEVELOPER_DIR"])
             await MainActor.run { hostManagement.settings?.runnerEnvironment = environment }
             return environment

@@ -1,4 +1,5 @@
 import Foundation
+import SecretsManagerKit
 
 struct GitHubDeviceAuthorization: Sendable {
     let deviceCode: String

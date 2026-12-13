@@ -1,6 +1,12 @@
 import AppKit
+import SecretsManagerKit
 import SwiftUI
 import XcodeRunnerHostProtocol
+
+private extension RepositoryKeyKind {
+    var title: String { self == .secret ? "Secrets" : "Variables" }
+    var singular: String { self == .secret ? "Secret" : "Variable" }
+}
 
 struct RepositoryEnvironmentView: View {
     let model: OverviewModel

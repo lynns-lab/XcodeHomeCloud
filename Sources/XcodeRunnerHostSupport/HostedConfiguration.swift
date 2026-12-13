@@ -1,0 +1,21 @@
+import Foundation
+import ParameterStoreKit
+
+extension HostInstallation {
+    package var parameters: ParameterStore { ParameterStore(hostRoot: hostRoot) }
+
+    package static func hostedConfiguration(
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) throws -> (storage: Storage, poolDirectory: URL, buildServiceExecutableURL: URL?, developerDirectory: URL?, hostRoot: URL, jobOptions: ParameterStore.Snapshot, isWorkflow: Bool, usesPackageAccess: Bool)? {
+        guard let hosted = try hostedLocations(environment) else { return nil }
+        return (
+            Storage(directory: hosted.storageDirectory),
+            hosted.poolDirectory,
+            try buildServiceExecutableURL(hostRoot: hosted.hostRoot),
+            try developerDirectory(hostRoot: hosted.hostRoot),
+            hosted.hostRoot, try ParameterStore(hostRoot: hosted.hostRoot).read(),
+            hosted.isWorkflow,
+            FileManager.default.fileExists(atPath: hosted.hostRoot.appending(path: "github-packages.gitconfig").path)
+        )
+    }
+}

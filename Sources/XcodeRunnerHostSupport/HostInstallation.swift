@@ -13,53 +13,6 @@ extension URL {
     }
 }
 
-/// Defaults for xcodebuild jobs on a host and its managed runners.
-package struct HostJobOptions: Codable, Equatable, Sendable {
-    package struct Entry: Codable, Equatable, Identifiable, Sendable {
-        package let id: UUID
-        package var isEnabled: Bool
-        package var name: String
-        package var value: String
-
-        package init(name: String = "", value: String = "", isEnabled: Bool = true) {
-            self.id = UUID()
-            self.name = name
-            self.value = value
-            self.isEnabled = isEnabled
-        }
-    }
-
-    package enum Kind: String, Codable, Sendable { case buildSettings, environment }
-
-    package typealias Edits = [Kind: [Entry]]
-
-    package var buildSettings: [Entry] = []
-    package var environment: [Entry] = []
-    package init() {}
-
-    package subscript(kind: Kind) -> [Entry] {
-        get {
-            switch kind {
-            case .buildSettings: buildSettings
-            case .environment: environment
-            }
-        }
-        set {
-            switch kind {
-            case .buildSettings: buildSettings = newValue
-            case .environment: environment = newValue
-            }
-        }
-    }
-
-    package var enabledEntries: Self {
-        var result = Self()
-        result.buildSettings = buildSettings.filter(\.isEnabled)
-        result.environment = environment.filter(\.isEnabled)
-        return result
-    }
-}
-
 package struct HostInstallation: Sendable {
     package let homeDirectory: URL
 
@@ -116,38 +69,6 @@ package struct HostInstallation: Sendable {
     private var buildServiceRecord: URL { hostRoot.appending(path: "build-service-path") }
     private var developerDirectoryRecord: URL { Self.developerDirectoryRecord(hostRoot: hostRoot) }
 
-    /// The CLI reads the effective values for each job, including jobs taken directly from GitHub.
-    package struct JobOptionsRecord: Codable, Sendable {
-        package var local = HostJobOptions()
-        package var manager: UUID?
-        package var inherited = HostJobOptions()
-        package func options(managedBy owner: UUID?) -> HostJobOptions {
-            guard let owner else { return local }
-            return owner == manager ? inherited : HostJobOptions()
-        }
-
-        package var hasEnabledEntries: Bool {
-            [local, inherited].contains { $0.buildSettings.contains(where: \.isEnabled) || $0.environment.contains(where: \.isEnabled) }
-        }
-    }
-
-    package func jobOptionsRecord() throws -> JobOptionsRecord { try Self.jobOptionsRecord(hostRoot: hostRoot) }
-
-    private static func jobOptionsRecord(hostRoot: URL) throws -> JobOptionsRecord {
-        do {
-            let data = try Data(contentsOf: hostRoot.appending(path: "JobDefaults/options.json"))
-            return try JSONDecoder().decode(JobOptionsRecord.self, from: data)
-        } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
-            return JobOptionsRecord()
-        }
-    }
-
-    package func saveJobOptionsRecord(_ record: JobOptionsRecord) throws {
-        let directory = hostRoot.appending(path: "JobDefaults", directoryHint: .isDirectory)
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        try JSONEncoder().encode(record).write(to: directory.appending(path: "options.json"), options: .atomic)
-    }
-
     /// The Xcode that hosted operations use when they name none, as its `Contents/Developer` directory.
     package func developerDirectory() throws -> URL? {
         try Self.developerDirectory(hostRoot: hostRoot)
@@ -155,7 +76,7 @@ package struct HostInstallation: Sendable {
 
     private static func developerDirectoryRecord(hostRoot: URL) -> URL { hostRoot.appending(path: "developer-directory") }
 
-    private static func developerDirectory(hostRoot: URL) throws -> URL? {
+    static func developerDirectory(hostRoot: URL) throws -> URL? {
         let record = developerDirectoryRecord(hostRoot: hostRoot)
         let data: Data
         do { data = try Data(contentsOf: record) }
@@ -235,7 +156,7 @@ package struct HostInstallation: Sendable {
         try Self.buildServiceExecutableURL(hostRoot: hostRoot)
     }
 
-    private static func buildServiceExecutableURL(hostRoot: URL) throws -> URL? {
+    static func buildServiceExecutableURL(hostRoot: URL) throws -> URL? {
         let record = hostRoot.appending(path: "build-service-path")
         let data: Data
         do { data = try Data(contentsOf: record) }
@@ -421,21 +342,6 @@ package struct HostInstallation: Sendable {
         return values
     }
 
-    package static func hostedConfiguration(
-        environment: [String: String] = ProcessInfo.processInfo.environment
-    ) throws -> (storage: Storage, poolDirectory: URL, buildServiceExecutableURL: URL?, developerDirectory: URL?, hostRoot: URL, jobOptions: JobOptionsRecord, isWorkflow: Bool, usesPackageAccess: Bool)? {
-        guard let hosted = try hostedLocations(environment) else { return nil }
-        return (
-            Storage(directory: hosted.storageDirectory),
-            hosted.poolDirectory,
-            try buildServiceExecutableURL(hostRoot: hosted.hostRoot),
-            try developerDirectory(hostRoot: hosted.hostRoot),
-            hosted.hostRoot, try jobOptionsRecord(hostRoot: hosted.hostRoot),
-            hosted.isWorkflow,
-            FileManager.default.fileExists(atPath: hosted.hostRoot.appending(path: "github-packages.gitconfig").path)
-        )
-    }
-
     /// The pool a hosted job uses. Unlike hostedConfiguration, this reads no saved host settings.
     package static func hostedPoolDirectory(
         environment: [String: String] = ProcessInfo.processInfo.environment
@@ -443,7 +349,7 @@ package struct HostInstallation: Sendable {
         try hostedLocations(environment)?.poolDirectory
     }
 
-    private static func hostedLocations(_ environment: [String: String]) throws -> (storageDirectory: URL, hostRoot: URL, poolDirectory: URL, isWorkflow: Bool)? {
+    static func hostedLocations(_ environment: [String: String]) throws -> (storageDirectory: URL, hostRoot: URL, poolDirectory: URL, isWorkflow: Bool)? {
         let directory = environment["XCODE_RUNNER_HOST_STORAGE_DIRECTORY"]
         let root = environment["XCODE_RUNNER_HOST_ROOT"]
         guard directory != nil || root != nil else { return nil }
