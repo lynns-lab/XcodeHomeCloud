@@ -85,7 +85,7 @@ private struct PublicRunnerSections: View {
                     Text(repository.fullName).textSelection(.enabled)
                     if let message = repository.error { ErrorText(message) }
                 }
-                Text("Select Public Runners in the sidebar to change the repositories this Mac serves.")
+                Text("Select Public under Repositories to change the repositories this Mac serves.")
                     .font(.callout).foregroundStyle(.secondary)
             } else {
                 LabeledContent("Repository") { Text(vm.repositoryTitle).textSelection(.enabled) }

@@ -33,7 +33,7 @@ The host stages obsolete compiler cache generations under `.obsolete-generations
 
 ## Diagnose a queued GitHub job
 
-Check the job’s `runs-on` labels against the runner’s current environment and workload limit. A paused Mac or a limit of zero accepts no new jobs for that queue. Check **Settings → GitHub** for sign-in errors and select **Private Runners** or **Public Runners** for repository permissions. The managing host needs **Actions: read** to discover queued jobs in private repositories.
+Check the job’s `runs-on` labels against the runner’s current environment and workload limit. A paused Mac or a limit of zero accepts no new jobs for that queue. Check **Settings → GitHub** for sign-in errors and select **Repositories → Private** or **Repositories → Public** for repository permissions. The managing host needs **Actions: read** to discover queued jobs in private repositories.
 
 For a specific wait, inspect `logs/github-job-timeline.jsonl` on the executing Mac. Entries use UTC. Read `github-job-timeline.previous.jsonl` first if the period crosses a rotation.
 

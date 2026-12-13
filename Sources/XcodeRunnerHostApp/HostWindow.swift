@@ -1,10 +1,12 @@
 import AppKit
+import SwiftUI
 import Observation
 
 /// A pane in the host window's sidebar.
 enum HostPane: Hashable {
     /// The Mac's role, status, GitHub sign-in, repositories, and pairings.
     case overview
+    case runners
     case repositories(RepositoryScope)
     /// This Mac's runner services and execution settings, listed under Runners.
     case mac
@@ -14,6 +16,7 @@ enum HostPane: Hashable {
     @MainActor func title(in settings: HostSettingsModel) -> String {
         switch self {
         case .overview: "Settings"
+        case .runners: "All Runners"
         case .repositories(let scope): scope.title
         case .mac: Self.macName
         case .managedMac(let id): settings.managedMacs.mac(id)?.name ?? "Mac"
@@ -23,6 +26,7 @@ enum HostPane: Hashable {
     var icon: SidebarRow.Icon {
         switch self {
         case .overview: .symbol("gear")
+        case .runners: .symbol("server.rack")
         case .repositories: .symbol("folder")
         case .mac, .managedMac: .symbol("desktopcomputer")
         }
@@ -53,7 +57,7 @@ final class HostWindowModel: PaneWindowModel {
                 row(.overview, subtitle: report.stateTitle, status: .init(symbol: report.stateSymbol, color: report.stateTint)),
             ]),
         ] + SidebarGroup.runners(host: row(.mac, subtitle: report.runnerActivityTitle), managed: settings.managedMacs,
-                                 repositories: { HostPane.repositories($0) }) { mac in
+                                 pane: { $0 }) { mac in
             let status = settings.managedMacs.status(of: mac.id)
             return row(.managedMac(mac.id), subtitle: settings.managedMacs.runnerActivityTitle(of: mac),
                        status: .init(symbol: status.systemImage, color: status.tint))
@@ -82,6 +86,10 @@ final class HostSplitViewController: PaneSplitViewController {
 
     override func makePaneViewController() -> NSViewController {
         switch model.pane {
+        case .runners:
+            let controller = NSHostingController(rootView: HostRunnersView(model: model))
+            controller.sizingOptions = []
+            return controller
         case .overview:
             return OverviewViewController(model: OverviewModel(settings: settings) { [weak self] in self?.addMac() })
         case .repositories(let scope):

@@ -98,11 +98,9 @@ final class OverviewModel: PaneSaving {
         }
     }
 
-    /// Whether the selection can be applied now: it differs from the saved one, or registering runners for the saved
-    /// one failed, which applying it again retries.
-    private var canApplySelection: Bool {
-        guard let github, !github.isBusy, !github.isLoadingRepositories else { return false }
-        if selection != savedSelection { return github.supportsRepositoryEdits == true }
+    var canRetryRegistration: Bool {
+        guard let github, github.accountLogin != nil, github.managerName == nil, !github.isBusy,
+              !isSaving, !github.isLoadingRepositories, !isWaitingForGitHub, selection == savedSelection else { return false }
         guard github.supportsRegistrationRetry == true else { return false }
         if github.errorMessage != nil { return true }
         let visible = visibleIDs
@@ -181,7 +179,8 @@ final class OverviewModel: PaneSaving {
 
     private var canSaveSelection: Bool {
         guard let github, github.accountLogin != nil, github.managerName == nil else { return false }
-        return canApplySelection && !isWaitingForGitHub
+        return !github.isBusy && !github.isLoadingRepositories && !isWaitingForGitHub
+            && selection != savedSelection && github.supportsRepositoryEdits == true
     }
 
     private var canSaveOptions: Bool { scope == .other && jobOptions != nil && draft?.jobOptions.isEmpty == false }
@@ -205,11 +204,21 @@ final class OverviewModel: PaneSaving {
         }
     }
 
+    func retryRegistration() {
+        guard canRetryRegistration else { return }
+        apply([.repositories])
+    }
+
     func save() {
-        guard canSave, let draft else { return }
+        guard canSave else { return }
         var fields: [HostSettingsDraft.Field] = []
         if canSaveOptions { fields.append(.jobOptions) }
         if canSaveSelection { fields.append(.repositories) }
+        apply(fields)
+    }
+
+    private func apply(_ fields: [HostSettingsDraft.Field]) {
+        guard let draft else { return }
         let editedSelection: RepositoryEdits?
         if let login = github?.accountLogin, selection != savedSelection {
             editedSelection = RepositoryEdits(scope: scope, login: login, added: selection.subtracting(savedSelection),

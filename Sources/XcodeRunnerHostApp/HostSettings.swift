@@ -897,7 +897,9 @@ final class HostSettingsModel {
             }
             return sample.forHost(self)
         } catch {
-            return RunnerSlots(state: "unknown", available: nil, reason: error.localizedDescription).forHost(self)
+            let unavailable = RunnerSlots(state: "unknown", available: nil, reason: error.localizedDescription)
+            if !Task.isCancelled, slotRead != nil { sampledSlots = unavailable }
+            return unavailable.forHost(self)
         }
     }
 

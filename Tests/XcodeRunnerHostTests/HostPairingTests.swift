@@ -1109,9 +1109,14 @@ struct HostPairingTests {
         await dashboard.checkStatus(of: shown.id, at: endpoint)
         #expect(settings.github?.errorMessage?.contains("pending until host storage is ready") == true)
 
-        // Another dashboard edits the host before this one retries registration alongside a build option.
+        #expect(!reopened.canSave && reopened.canRetryRegistration)
+        // Another dashboard edits the host before this one retries registration.
+
         let latest: Set<Int> = [repository.id, organizationRepository.id]
         try host.github.saveSelection(latest)
+        reopened.retryRegistration()
+        try await waitUntil { !reopened.isSaving && !host.github.isSavingSelection }
+        #expect(host.github.savedRepositoryIDs == latest)
         let option = HostJobOptions.Entry(name: "LANG", value: "en_US.UTF-8")
         reopened[jobOptions: .environment] = [option]
         reopened.save()
@@ -1386,7 +1391,7 @@ struct HostPairingTests {
         let model = DashboardWindowModel(pairing: dashboard, pane: .managedMac(mac.id))
         let pane = MacPaneModel(macs: managed, id: mac.id, relay: (dashboard, shown.id), removed: {})
         await dashboard.checkStatus(of: shown.id, at: hostEndpoint)
-        #expect(managed.runnerGroup(for: mac.id) == .unknown)
+        #expect(model.sidebarGroups.last?.rows.last?.title == mac.name)
         let restarted = ManagedMacsRelay().report(for: shown.id, on: host)
         _ = await runner.answer(.saveRunnerLabels(["old"]))
         await host.managedMacs.checkStatus(of: mac.id, at: nativeEndpoint)
@@ -1397,7 +1402,7 @@ struct HostPairingTests {
         let priorCapacity = await host.managedMacs.readRunnerSlots()
         slowPoll.runnerMacs = [try #require(slowPoll.runnerMacs?.first)] + priorCapacity
         await dashboard.checkStatus(of: shown.id, at: hostEndpoint)
-        model.pane = .runners
+        model.pane = .settings(.runners)
         try model.showRunners(slowPoll, on: shown.id)
         #expect(model.inventory(for: shown.id)?.last == priorCapacity.last)
         model.pane = .settings(.managedMac(mac.id))
@@ -1415,8 +1420,8 @@ struct HostPairingTests {
                 return
             }
             await dashboard.checkStatus(of: shown.id, at: hostEndpoint)
-            #expect(model.sidebarGroups.compactMap(\.title) == ["Private Runners", "Public Runners"])
-            #expect(model.sidebarGroups.last?.rows.first?.subtitle == state.rawValue)
+            #expect(model.sidebarGroups.compactMap(\.title) == ["Repositories", "Runners"])
+            #expect(model.sidebarGroups.last?.rows.last?.subtitle == state.rawValue)
             #expect(model.shownPane == .settings(.managedMac(mac.id)))
             #expect(pane.publicVM?.repository == repository.fullName)
             #expect(pane.publicVM?.state == state)
@@ -1569,14 +1574,14 @@ struct HostPairingTests {
         #expect(pane.publicVM?.details?.storage?.pending?.path == newFolder)
         #expect(!pane.canEditPublicStorage && !pane.hasEdits)
         let hostModel = HostWindowModel(settings: host)
-        #expect(hostModel.sidebarGroups.last?.title == "Public Runners")
-        #expect(hostModel.sidebarGroups.last?.rows.map(\.title) == [mac.name])
+        #expect(hostModel.sidebarGroups.last?.title == "Runners")
+        #expect(hostModel.sidebarGroups.last?.rows.map(\.title) == ["All Runners", HostPane.macName, mac.name])
         #expect(host.managedMacs.nativeMacs.isEmpty)
         guard case .macs(let inventory) = try await dashboard.dashboardReply(.macs(.listRunners), from: shown) else {
             Issue.record("The dashboard could not read the VM inventory.")
             return
         }
-        model.pane = .runners
+        model.pane = .settings(.runners)
         // Dashboards that predate VM status use this field to decide whether native settings are editable.
         #expect(inventory.macs.first?.status != .online)
         #expect(pane.connection?.status == .online)
@@ -1597,8 +1602,8 @@ struct HostPairingTests {
         try await waitUntil { settings.publicVM?.state == .offline }
         await dashboard.checkStatus(of: shown.id, at: hostEndpoint)
         #expect(pane.publicVM?.state == .offline)
-        #expect(model.sidebarGroups.last?.title == "Public Runners")
-        #expect(model.sidebarGroups.last?.rows.first?.subtitle == "Offline")
+        #expect(model.sidebarGroups.last?.title == "Runners")
+        #expect(model.sidebarGroups.last?.rows.last?.subtitle == "Offline")
 
         let unavailable = try await listener(key: mac.pairing.symmetricKey, identity: mac.id.uuidString) { _, reply, _ in
             try await reply(.refused("Native service unavailable"))
@@ -1611,7 +1616,7 @@ struct HostPairingTests {
 
         // A restarted manager has no service report until the first heartbeat or native read.
         managed.show(restarted)
-        #expect(managed.runnerGroup(for: mac.id) == .unknown)
+        #expect(model.sidebarGroups.last?.rows.last?.title == mac.name)
         #expect(pane.report == nil && pane.publicVM == nil)
 
         _ = await runner.answer(.saveRunnerLabels(["new"]))
@@ -1621,15 +1626,15 @@ struct HostPairingTests {
         #expect(model.inventory(for: shown.id)?.last?.publicVM == nil)
         #expect(pane.draft?.runnerLabels == "new")
         #expect(!pane.hasEdits)
-        #expect(model.sidebarGroups.compactMap(\.title) == ["Private Runners", "Public Runners"])
-        #expect(model.sidebarGroups[1].rows.map(\.title) == [shown.name, mac.name])
-        #expect(model.sidebarGroups.last?.rows.isEmpty == true)
-        model.select(try #require(model.sidebarGroups.last?.pane))
+        #expect(model.sidebarGroups.compactMap(\.title) == ["Repositories", "Runners"])
+        #expect(model.sidebarGroups[1].rows.map(\.title) == ["Private", "Public"])
+        #expect(model.sidebarGroups[2].rows.map(\.title) == ["All Runners", shown.name, mac.name])
+        model.select(model.sidebarGroups[1].rows[1].pane)
         #expect(model.shownPane == .settings(.repositories(.publicRunners)))
         #expect(model.title == "Public Repositories")
-        hostModel.select(try #require(hostModel.sidebarGroups[1].pane))
+        hostModel.select(hostModel.sidebarGroups[1].rows[0].pane)
         #expect(hostModel.pane == .repositories(.privateRunners))
-        model.select(try #require(model.sidebarGroups[1].rows.last?.pane))
+        model.select(try #require(model.sidebarGroups.last?.rows.last?.pane))
         #expect(model.shownPane == .settings(.managedMac(mac.id)))
         #expect(pane.publicVM == nil && pane.report != nil && pane.showsSave)
         #expect(host.managedMacs.nativeMacs == [mac])
