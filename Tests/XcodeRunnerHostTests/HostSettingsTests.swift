@@ -265,6 +265,12 @@ struct HostSettingsTests {
         #expect(!settings.runnerDraft.pool.keepsSimulatorsForever)
         #expect(settings.runnerDraft.pool.simulatorIdleRetentionInput == "5")
         await settings.applyPoolConfiguration()
+        #expect(settings.runnerDraft.errors[.pool] != nil)
+        #expect(try settings.pool.configuration()?.simulatorRetention == .forever)
+        settings.runnerDraft.pool.revert()
+        settings.runnerDraft.pool.keepsSimulatorsForever = false
+        settings.runnerDraft.pool.simulatorIdleRetentionInput = "5"
+        await settings.applyPoolConfiguration()
         #expect(settings.poolStatus?.configuration.simulatorRetention == .idleTimeout(minutes: 5))
         try await settings.pool.configure(simulatorRetention: .forever)
         await settings.refreshPoolStatus()
@@ -318,6 +324,11 @@ struct HostSettingsTests {
         await settings.refreshPoolStatus()
         #expect(settings.poolStatus?.configuration.maximumConcurrentJobs == 4)
         #expect(settings.runnerDraft.pool.capacityInput == "3")
+        await settings.applyPoolConfiguration()
+        #expect(settings.runnerDraft.errors[.pool] != nil)
+        #expect(try settings.pool.configuration()?.maximumConcurrentJobs == 4)
+        settings.runnerDraft.pool.revert()
+        settings.runnerDraft.pool.capacityInput = "3"
         await settings.applyPoolConfiguration()
         #expect(settings.poolStatus?.configuration.maximumConcurrentJobs == 3)
         try await settings.pool.configure(maximumConcurrentJobs: 2)

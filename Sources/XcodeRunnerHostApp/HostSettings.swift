@@ -110,7 +110,8 @@ struct PoolSettingsDraft: Equatable {
     /// Shows newly read settings in the inputs that were not edited.
     mutating func update(from saved: HostExecutionPool.Configuration?) {
         let next = saved ?? HostExecutionPool.Configuration(maximumConcurrentJobs: HostInstallation.defaultMaximumConcurrentJobs)
-        var origin = expected ?? base
+        // Text entered during the first read has no previous persisted value to compare.
+        var origin = expected ?? next
         if capacityInput == String(base.maximumConcurrentJobs) { origin.maximumConcurrentJobs = next.maximumConcurrentJobs }
         if macOSInput == String(base.macOSJobs ?? 0) { origin.macOSJobs = next.macOSJobs }
         if checksInput == String(base.checkJobs ?? 0) { origin.checkJobs = next.checkJobs }
@@ -144,7 +145,7 @@ struct PoolSettingsDraft: Equatable {
         vmCount = saved.vmCount ?? 0
         show(saved.simulatorRetention)
         base = saved
-        expected = nil
+        expected = saved
     }
 
     /// The edited settings, or the error that the settings window shows for an invalid input.
