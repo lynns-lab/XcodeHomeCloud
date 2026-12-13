@@ -620,7 +620,9 @@ struct HostControl: AsyncParsableCommand {
                 try container.encode(provenance, forKey: .buildProvenance)
                 guard let report else { return }
 
-                try container.encodeIfPresent(report.publicVM, forKey: .publicVM)
+                var vm = mac?.publicVM ?? report.publicVM
+                if let mac, mac.status != .online { vm?.state = .offline }
+                try container.encodeIfPresent(vm, forKey: .publicVM)
                 try container.encodeIfPresent(report.vmError, forKey: .vmError)
                 try container.encodeIfPresent(report.maximumVMCount, forKey: .maximumVMCount)
                 try container.encodeIfPresent(report.runnerSlots, forKey: .runnerSlots)

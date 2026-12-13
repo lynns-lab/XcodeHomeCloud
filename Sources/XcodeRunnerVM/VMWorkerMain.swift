@@ -28,7 +28,12 @@ import XcodeRunnerHostProtocol
                     listener.onStart = { FileHandle.standardOutput.write(Data([1])) }
                     try await listener.pauseWhileWaiting()
                     try await control.send(VMReport(usage: guest.preflight, macOS: guest.macOS, xcode: guest.xcode))
-                    guard try await control.receive(Bool.self, timeout: nil) else { return }
+                    while control.isWaiting {
+                        guard wire.isWaiting else { throw HostSettingsError("The idle VM disconnected.") }
+                        try await Task.sleep(for: .milliseconds(250))
+                    }
+                    guard try await control.receive(Bool.self, timeout: .seconds(10)) else { return }
+                    guard wire.isWaiting else { throw HostSettingsError("The idle VM disconnected.") }
                     try await listener.resumeForJob()
                     try await control.send(VMReport(exitStatus: 0))
                     let task = try await control.receive(VMTask.self, timeout: .seconds(180))

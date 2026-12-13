@@ -1268,7 +1268,10 @@ struct HostPairingTests {
         let installation = HostInstallation(homeDirectory: root)
         try FileManager.default.createDirectory(at: installation.hostRoot, withIntermediateDirectories: true)
         let file = installation.hostRoot.appending(path: "settings.json")
+        #expect(throws: CocoaError.self) { try VMStorage(record: file) }
         let settings = try VMStorage(initial: root, record: file)
+        try settings.pin()
+        #expect(try VMStorage(record: file).directory == settings.directory)
         let controls = PublicRunnerControls(installation: installation, storage: settings, pinnedRepositoryID: 7)
         let first = PublicVMSlot(1, controls: controls)
         let second = PublicVMSlot(2, controls: controls)

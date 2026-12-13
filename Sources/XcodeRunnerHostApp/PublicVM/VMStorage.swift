@@ -82,11 +82,12 @@ final class VMStorage {
     private(set) var isCopying = false
     private(set) var saveFailure: String?
 
-    init(initial: URL, record: URL) throws {
+    init(initial: URL? = nil, record: URL) throws {
         file = record
         do {
             selection = try JSONDecoder().decode(Selection.self, from: Data(contentsOf: record))
-        } catch CocoaError.fileReadNoSuchFile {
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+            guard let initial else { throw error }
             selection = try Selection(active: Location(initial))
             // Only a saved setting pins the initial image across service launches.
         }

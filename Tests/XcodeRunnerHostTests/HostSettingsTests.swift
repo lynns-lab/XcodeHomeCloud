@@ -115,6 +115,9 @@ struct HostSettingsTests {
         #expect(controls.vmCount == 1)
         try controls.checkAdmission()
         #expect(throws: PublicRunnerControls.Paused.self) { try controls.checkAdmission(slot: 2) }
+        try await settings.pool.configureHosted(.init(vmCount: 0))
+        #expect(controls.vmCount == 1)
+        #expect(throws: PublicRunnerControls.Paused.self) { try controls.checkAdmission() }
         _ = await settings.answer(.configureRunner(.init(vmCount: 0)))
         #expect(throws: PublicRunnerControls.Paused.self) { try controls.checkAdmission() }
         #expect(try settings.pool.configuration()?.macOSJobs == 3)

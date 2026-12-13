@@ -21,11 +21,10 @@ import XcodeRunnerVM
         return Int(min(2, ProcessInfo.processInfo.physicalMemory / memory))
     }
 
-    static func storage(_ initial: URL, repositoryID: Int?, pairing: UUID, installation: HostInstallation) throws -> VMStorage {
+    static func storageRecord(_ initial: URL, repositoryID: Int?, pairing: UUID, installation: HostInstallation) -> URL {
         let key = SHA256.hash(data: Data(initial.path.utf8)).map { String(format: "%02x", $0) }.joined()
         let mode = repositoryID.map(String.init) ?? "pool"
-        let record = installation.hostRoot.appending(path: "vm-\(pairing)-\(mode)-\(key).json")
-        return try VMStorage(initial: initial, record: record)
+        return installation.hostRoot.appending(path: "vm-\(pairing)-\(mode)-\(key).json")
     }
 
     struct LegacyService: Decodable {
@@ -64,7 +63,8 @@ import XcodeRunnerVM
             }
         }
         let deployment = Self(initial: initial, repositoryID: repositoryID, manager: manager, pairing: manager ?? record?.hostID ?? UUID())
-        let storage = try storage(initial, repositoryID: repositoryID, pairing: deployment.pairing, installation: installation)
+        let path = storageRecord(initial, repositoryID: repositoryID, pairing: deployment.pairing, installation: installation)
+        let storage = try VMStorage(initial: initial, record: path)
         try storage.checkActive()
         guard storage.pending == nil else { throw HostSettingsError("Finish moving VM storage first.") }
         let image = try VMImage(root: storage.directory)
@@ -97,7 +97,8 @@ import XcodeRunnerVM
                 guard manager?.id == saved.manager else {
                     throw HostSettingsError("The managing Mac changed. Reattach the VM image to confirm the new pairing.")
                 }
-                let storage = try storage(saved.initial, repositoryID: saved.repositoryID, pairing: saved.pairing, installation: installation)
+                let path = storageRecord(saved.initial, repositoryID: saved.repositoryID, pairing: saved.pairing, installation: installation)
+                let storage = try VMStorage(record: path)
                 try await VMImage.serve(storage: storage, repositoryID: saved.repositoryID, manager: manager,
                                         pairing: saved.pairing, settings: settings)
             } catch {

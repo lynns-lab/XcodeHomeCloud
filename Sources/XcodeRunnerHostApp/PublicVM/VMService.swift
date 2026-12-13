@@ -113,6 +113,8 @@ final class PublicRunnerControls {
     func checkAdmission(slot: Int = 1) throws {
         try Task.checkCancellation()
         if shouldDrain || slot > vmCount { throw Paused() }
+        // A saved reduction takes effect even while the host is cleaning up retired Simulators.
+        if let host, slot > (try host.pool.configuration()?.vmCount ?? 0) { throw Paused() }
     }
 
     func reportedState(_ state: RunnerServiceState) -> RunnerServiceState {
@@ -293,7 +295,8 @@ extension VMImage {
               let manager = try JSONDecoder().decode(HostManagement.Record.self, from: data).manager else {
             throw HostSettingsError("Pair this Mac with a managing host first.")
         }
-        let storage = try VMDeployment.storage(initial, repositoryID: repositoryID, pairing: manager.id, installation: installation)
+        let path = VMDeployment.storageRecord(initial, repositoryID: repositoryID, pairing: manager.id, installation: installation)
+        let storage = try VMStorage(initial: initial, record: path)
         try await serve(storage: storage, repositoryID: repositoryID, manager: manager, pairing: manager.id, settings: nil)
     }
 
