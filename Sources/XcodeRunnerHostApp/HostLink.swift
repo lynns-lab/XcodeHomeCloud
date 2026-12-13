@@ -423,7 +423,7 @@ enum HostLink {
     /// The TXT record key of both services holding `version`, so a Mac can tell before it connects.
     static let versionKeyName = "version"
     /// Increment whenever the protocol changes. Each connection requires an exact match.
-    static let version = 45
+    static let version = 46
 
     private struct Greeting: Codable, Sendable {
         let version: Int

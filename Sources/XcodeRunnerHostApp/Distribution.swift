@@ -166,6 +166,17 @@ struct DistributionLedger: Codable {
         return last + 1
     }
 
+    func history(for repositories: Set<Int>, now: Date = Date()) -> [DistributionRun] {
+        var results: [DistributionRun] = []
+        for run in runs where repositories.contains(run.plan.environment.id) {
+            let retained = !run.removed && run.digest != nil && run.expires > now
+            if results.count < 200 || retained || run.stage.inProgress || run.stage.checksApple {
+                results.append(run)
+            }
+        }
+        return results
+    }
+
     func environment(_ id: Int) throws -> SigningEnvironment {
         guard let env = environments.first(where: { $0.id == id }) else {
             throw HostSettingsError("Set up signing in Environments for this repository.")
@@ -351,15 +362,15 @@ final class DistributionManager {
             _ = try run.resumed(with: current, forUpload: false)
             await check(run)
         }
-        let visible = ledger.environments.filter { settings.github.canDistribute($0) }
+        let visible = ledger.environments.filter { settings.github.distributionRepository($0.id) != nil }
         return DistributionReport(environments: visible, runs: history(settings: settings),
                                   plan: offer, warning: warning)
     }
 
     func history(settings: HostSettingsModel) -> [DistributionRun] {
-        let visible = ledger.environments.filter { settings.github.canDistribute($0) }
+        let visible = ledger.environments.filter { settings.github.distributionRepository($0.id) != nil }
         let ids = Set(visible.map(\.id))
-        return Array(ledger.runs.lazy.filter { ids.contains($0.plan.environment.id) }.prefix(200))
+        return ledger.history(for: ids)
     }
 
     private func begin(_ run: DistributionRun, settings: HostSettingsModel, dashboard: UUID? = nil) throws {

@@ -22,6 +22,9 @@ struct SigningView: View {
             Section("iOS Release") {
                 LabeledContent("Repository", value: repository.fullName)
                 if let env = existing {
+                    if env.repository != repository.fullName {
+                        Text("Previously configured for \(env.repository). Review and save signing settings for the new name before archiving.")
+                    }
                     LabeledContent("Branch", value: env.branch)
                     LabeledContent("Project", value: env.project)
                     LabeledContent("Scheme", value: env.scheme)

@@ -128,6 +128,33 @@ struct DistributionTests {
         #expect(service.builds == 1 && service.uploads == 1)
     }
 
+    @Test func retainedArchivesStayAvailableOutsideRecentHistory() throws {
+        var archive = run()
+        archive.stage = .archived
+        archive.digest = "digest"
+        var recent = run()
+        recent.stage = .ready
+        var ledger = DistributionLedger(runs: Array(repeating: recent, count: 200) + [archive])
+        #expect(ledger.history(for: [17]).last?.id == archive.id)
+        #expect(ledger.history(for: [17], now: archive.expires).count == 200)
+        #expect(ledger.history(for: [18]).isEmpty)
+        for stage: DistributionRun.Stage in [.preparing, .sending, .processing, .ready] {
+            ledger.runs[200].stage = stage
+            #expect(ledger.history(for: [17]).last?.id == archive.id)
+        }
+    }
+
+    @Test func integerBuildNumbersAdvancePastDottedBuilds() throws {
+        let latest = try AppStoreConnect.buildNumberFloor("42.3.1")
+        var env = environment()
+        let ledger = DistributionLedger()
+        #expect(try ledger.nextNumber(for: env, latest: latest) == 43)
+        env.buildNumber = 44
+        #expect(try ledger.nextNumber(for: env, latest: latest) == 44)
+        env.buildNumber = 42
+        #expect(throws: HostSettingsError.self) { _ = try ledger.nextNumber(for: env, latest: latest) }
+    }
+
     @Test func changedArchiveCannotBeUploaded() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)

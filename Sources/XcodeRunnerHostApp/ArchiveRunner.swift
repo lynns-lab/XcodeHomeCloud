@@ -1,6 +1,7 @@
 import CryptoKit
 import Foundation
 import Network
+import Synchronization
 import XcodeRunnerHostProtocol
 import XcodeRunnerHostSupport
 import XcodeRunnerKit
@@ -11,12 +12,18 @@ struct ArchiveJob: Codable, Sendable {
     let scheme: String
     let number: Int
     let team: String
+    let bundleID: String
+    let bundleIDs: Set<String>
+    let version: String
 
     init(_ plan: ArchivePlan) {
         project = plan.environment.project
         scheme = plan.environment.scheme
         number = plan.number
         team = plan.environment.teamID
+        bundleID = plan.environment.bundleID
+        bundleIDs = Set(plan.environment.profiles.keys)
+        version = plan.environment.version
     }
 }
 
@@ -105,36 +112,40 @@ struct LocalDistributionService: DistributionService {
 
     private static func remote(_ job: ArchiveJob, source: URL, to result: URL, mac: PairedMac, endpoint: NWEndpoint,
                                beforeTransfer: @escaping @MainActor @Sendable () throws -> Void) async throws -> String {
-        try await HostLink.exchange(with: endpoint, key: mac.pairing.symmetricKey, identity: mac.id.uuidString, forOperation: true) { link in
-            let reply: HostLinkReply
-            do {
-                reply = try await HostLink.within(HostLink.requestTimeout) {
+        let accepted = Mutex(false)
+        do {
+            return try await HostLink.exchange(with: endpoint, key: mac.pairing.symmetricKey, identity: mac.id.uuidString, forOperation: true) { link in
+                let reply = try await HostLink.within(HostLink.requestTimeout) {
                     try await link.send(.buildArchive(job))
                     return try await link.receive()
                 }
-            } catch { throw HostAvailability.unavailable(error.localizedDescription) }
-            switch reply {
-            case .archiveEvent(.busy): throw HostAvailability.busy
-            case .archiveEvent(.accepted): break
-            case .refused(let reason): throw HostAvailability.unavailable(reason)
-            default: throw HostLinkError.unexpectedReply
-            }
-            try await beforeTransfer()
-            try await Self.stream(source) { data in try await link.send(.archiveChunk(data)) }
-            try await link.send(.archiveChunk(Data()))
-            let output = try Self.output(result)
-            defer { try? output.close() }
-            while true {
-                switch try await link.receive() {
-                case .archiveEvent(.bytes(let bytes)): try output.write(contentsOf: bytes)
-                case .archiveEvent(.finished(let digest)):
-                    try output.synchronize()
-                    guard try await Self.digest(result) == digest else { throw HostSettingsError("Archive transfer failed verification.") }
-                    return digest
-                case .refused(let reason): throw HostSettingsError(reason)
+                switch reply {
+                case .archiveEvent(.busy): throw HostAvailability.busy
+                case .archiveEvent(.accepted): accepted.withLock { $0 = true }
+                case .refused(let reason): throw HostAvailability.unavailable(reason)
                 default: throw HostLinkError.unexpectedReply
                 }
+                try await beforeTransfer()
+                try await Self.stream(source) { data in try await link.send(.archiveChunk(data)) }
+                try await link.send(.archiveChunk(Data()))
+                let output = try Self.output(result)
+                defer { try? output.close() }
+                while true {
+                    switch try await link.receive() {
+                    case .archiveEvent(.bytes(let bytes)): try output.write(contentsOf: bytes)
+                    case .archiveEvent(.finished(let digest)):
+                        try output.synchronize()
+                        guard try await Self.digest(result) == digest else { throw HostSettingsError("Archive transfer failed verification.") }
+                        return digest
+                    case .refused(let reason): throw HostSettingsError(reason)
+                    default: throw HostLinkError.unexpectedReply
+                    }
+                }
             }
+        } catch {
+            try Task.checkCancellation()
+            if accepted.withLock({ $0 }) || error is HostAvailability { throw error }
+            throw HostAvailability.unavailable(error.localizedDescription)
         }
     }
 

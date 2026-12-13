@@ -701,11 +701,15 @@ final class GitHubHostSettings {
         }
     }
 
-    func canDistribute(_ env: SigningEnvironment) -> Bool {
+    func distributionRepository(_ id: Int) -> GitHubRepository? {
         guard management?.manager == nil, !isShuttingDown, account != nil,
-              let approved = configuration.repositories.first(where: { $0.id == env.id }),
-              approvedScope(approved) == .privateRunners, !changedVisibility.contains(env.id) else { return false }
-        return selectableRepositories.contains { $0.id == env.id && $0.fullName == env.repository && $0.allowsNativeRunner }
+              let approved = configuration.repositories.first(where: { $0.id == id }),
+              approvedScope(approved) == .privateRunners, !changedVisibility.contains(id) else { return nil }
+        return selectableRepositories.first { $0.id == id && $0.allowsNativeRunner }
+    }
+
+    func canDistribute(_ env: SigningEnvironment) -> Bool {
+        distributionRepository(env.id)?.fullName == env.repository
     }
 
     func downloadRelease(_ plan: ArchivePlan, to file: URL) async throws {

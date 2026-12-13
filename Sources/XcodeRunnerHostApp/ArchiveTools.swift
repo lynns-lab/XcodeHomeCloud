@@ -49,14 +49,14 @@ struct ArchiveTools {
         _ = try await command("/usr/bin/tar", ["-xzf", source.path, "-C", checkout.path, "--strip-components", "1"], step: "Open checkout")
         let args = try Self.buildArguments(job, source: checkout, root: root)
         _ = try await command("/usr/bin/xcodebuild", args, step: "Archive", inheriting: slot)
+        try await verify(job, applications: archiveURL.appending(path: "Products/Applications"), signed: false)
         _ = try await command("/usr/bin/ditto", ["-c", "-k", "--keepParent", archiveURL.path, zip.path], step: "Save archive")
     }
 
-    func verify(_ plan: ArchivePlan, applications: URL, signed: Bool) async throws {
+    func verify(_ job: ArchiveJob, applications: URL, signed: Bool) async throws {
         let apps = try FileManager.default.contentsOfDirectory(at: applications, includingPropertiesForKeys: nil).filter { $0.pathExtension == "app" }
         guard apps.count == 1, let app = apps.first else { throw HostSettingsError("Expected one iOS app in this archive.") }
         if signed { _ = try await command("/usr/bin/codesign", ["--verify", "--deep", "--strict", app.path], step: "Verify code signature") }
-        let env = plan.environment
         let fm = FileManager.default
         var failed: (any Error)?
         guard let contents = fm.enumerator(at: app, includingPropertiesForKeys: nil, errorHandler: { _, error in
@@ -68,16 +68,16 @@ struct ArchiveTools {
         for bundle in bundles {
             let info = try Data(contentsOf: bundle.appending(path: "Info.plist"))
             let plist = try PropertyListSerialization.propertyList(from: info, format: nil) as? [String: Any]
-            guard let identifier = plist?["CFBundleIdentifier"] as? String, env.profiles[identifier] != nil,
-                  bundle != app || (identifier == env.bundleID && plist?["DTPlatformName"] as? String == "iphoneos"),
-                  plist?["CFBundleShortVersionString"] as? String == env.version,
-                  plist?["CFBundleVersion"] as? String == String(plan.number) else {
+            guard let identifier = plist?["CFBundleIdentifier"] as? String, job.bundleIDs.contains(identifier),
+                  bundle != app || (identifier == job.bundleID && plist?["DTPlatformName"] as? String == "iphoneos"),
+                  plist?["CFBundleShortVersionString"] as? String == job.version,
+                  plist?["CFBundleVersion"] as? String == String(job.number) else {
                 throw HostSettingsError("Check the bundle IDs, platform, version and build number of the archived app and extensions.")
             }
             guard signed else { continue }
             let identity = try await command("/usr/bin/codesign", ["-d", "--verbose=2", bundle.path], step: "Verify team", capture: true)
             let lines = identity.split(separator: "\n")
-            guard lines.contains("TeamIdentifier=\(env.teamID)"), lines.contains("Identifier=\(identifier)"),
+            guard lines.contains("TeamIdentifier=\(job.team)"), lines.contains("Identifier=\(identifier)"),
                   lines.contains(where: { $0.hasPrefix("Authority=Apple Distribution:") }) else {
                 throw HostSettingsError("The archive was not signed by the expected distribution team.")
             }
@@ -98,7 +98,7 @@ struct ArchiveTools {
         try FileManager.default.createDirectory(at: input, withIntermediateDirectories: false)
         _ = try await command("/usr/bin/ditto", ["-x", "-k", zip.path, input.path], step: "Open archive")
         let archive = input.appending(path: "App.xcarchive")
-        try await verify(plan, applications: archive.appending(path: "Products/Applications"), signed: false)
+        try await verify(ArchiveJob(plan), applications: archive.appending(path: "Products/Applications"), signed: false)
         try Self.exportOptions(plan).write(to: options, options: .withoutOverwriting)
         let output = root.appending(path: "Export")
         _ = try await command("/usr/bin/xcodebuild", ["-exportArchive", "-archivePath", archive.path,
@@ -107,7 +107,7 @@ struct ArchiveTools {
         guard packages.count == 1, let ipa = packages.first else { throw HostSettingsError("Expected a single signed iOS package.") }
         let check = root.appending(path: "Check")
         _ = try await command("/usr/bin/ditto", ["-x", "-k", ipa.path, check.path], step: "Read signed app")
-        try await verify(plan, applications: check.appending(path: "Payload"), signed: true)
+        try await verify(ArchiveJob(plan), applications: check.appending(path: "Payload"), signed: true)
         return ipa
     }
 

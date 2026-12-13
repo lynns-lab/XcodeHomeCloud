@@ -103,8 +103,15 @@ struct AppStoreConnect {
             "filter[app]": env.appID, "filter[preReleaseVersion.platform]": "IOS", "sort": "-version", "limit": "1"
         ])
         guard let value = builds.data.first?.attributes.version else { return 0 }
-        guard let number = Int(value), number >= 0 else {
-            throw HostSettingsError("Automatic build numbers require integer CFBundleVersion values.")
+        return try Self.buildNumberFloor(value)
+    }
+
+    // We submit integer build numbers. The next integer after 42.3.1 must exceed 42.
+    static func buildNumberFloor(_ value: String) throws -> Int {
+        let parts = value.split(separator: ".", omittingEmptySubsequences: false)
+        guard (1...3).contains(parts.count), parts.allSatisfy({ !$0.isEmpty && $0.utf8.allSatisfy { (48...57).contains($0) } }),
+              let first = parts.first, let number = Int(first) else {
+            throw HostSettingsError("Could not read the previous CFBundleVersion from App Store Connect.")
         }
         return number
     }
