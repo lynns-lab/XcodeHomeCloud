@@ -39,7 +39,9 @@ final class OverviewModel: PaneSaving {
         }
         if ready > 0 { return ready == 1 ? "1 VM ready" : "\(ready) VMs ready" }
         let errors = matches.compactMap { vm in vm.details?.repositories?.first { $0.id == id }?.error }
-        return errors.first ?? matches.map { $0.state.rawValue }.sorted().first
+        return errors.first ?? matches.map {
+            $0.state == .waitingForJob ? "Waiting for a VM listener" : $0.state.rawValue
+        }.sorted().first
     }
     private let pairManagedMac: @MainActor () -> Void
     init(settings: HostSettingsModel, scope: RepositoryScope = .other, addMac: @escaping @MainActor () -> Void) {

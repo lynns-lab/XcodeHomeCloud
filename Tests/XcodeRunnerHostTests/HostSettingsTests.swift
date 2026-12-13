@@ -104,6 +104,10 @@ struct HostSettingsTests {
         let controls = PublicRunnerControls(installation: settings.installation)
         controls.attach(to: settings, count: 2)
         settings.vmControls = controls
+        settings.maximumVMCount = 1
+        #expect(controls.vmCount == 1)
+        #expect(throws: PublicRunnerControls.Paused.self) { try controls.checkAdmission(slot: 2) }
+        #expect(HostSettingsReport(settings).vmError != nil)
         settings.maximumVMCount = 2
         var sampler = RunnerMetricSampler()
         settings.publicVM = .init(repositoryID: 0, repository: nil, state: .waitingForJob,

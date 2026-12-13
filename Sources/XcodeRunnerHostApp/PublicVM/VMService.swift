@@ -39,7 +39,10 @@ final class PublicRunnerControls {
     var memoryPressure: Int32?
     var hostedCount: Int?
     weak var host: HostSettingsModel?
-    var vmCount: Int { hostedCount ?? storage?.vmCount ?? 1 }
+    var vmCount: Int {
+        if let hostedCount, let host { return min(hostedCount, host.maximumVMCount) }
+        return hostedCount ?? storage?.vmCount ?? 1
+    }
     var vmPauseFile: URL { installation.hostRoot.appending(path: "public-vm-paused") }
     func attach(to settings: HostSettingsModel, count: Int) {
         host = settings
@@ -323,9 +326,9 @@ extension VMImage {
         for slot in slots { try slot.restoreRegistrations(in: installation.hostRoot, pairing: pairing, image: image.root) }
         if let settings {
             let count = try settings.pool.configuration()?.vmCount ?? 0
+            settings.maximumVMCount = VMDeployment.capacity(memory: image.memoryBytes)
             controls.attach(to: settings, count: count)
             settings.vmControls = controls
-            settings.maximumVMCount = VMDeployment.capacity(memory: image.memoryBytes)
             settings.vmError = nil
         }
         defer {

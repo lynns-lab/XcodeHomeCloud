@@ -530,6 +530,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate {
     private var dashboardItem: NSMenuItem?
     private var monitoring: Task<Void, Never>?
     private var virtualMachines: Task<Void, Never>?
+    private var vmShutdown: AsyncStream<Void>?
     private var queueReads: [Int: Task<Void, Never>] = [:]
     private var nextQueueRead: [Int: ContinuousClock.Instant] = [:]
     private var poolMonitoring: Task<Void, Never>?
@@ -608,7 +609,12 @@ private final class RunnerHost: NSObject, NSApplicationDelegate {
         settings.managedMacs.start()
         #if arch(arm64)
         if #available(macOS 27, *) {
-            virtualMachines = Task { await VMDeployment.monitor(settings) }
+            let (completion, finished) = AsyncStream<Void>.makeStream()
+            vmShutdown = completion
+            virtualMachines = Task {
+                defer { finished.finish() }
+                await VMDeployment.monitor(settings)
+            }
         }
         #endif
         DistributedNotificationCenter.default().addObserver(
@@ -943,7 +949,16 @@ private final class RunnerHost: NSObject, NSApplicationDelegate {
             for runner in runners.values { runner.task.cancel() }
             // Registration and management requests can both be waiting for a read from a managed Mac.
             async let stopManagedMacs: Void = settings.managedMacs.shutDown()
-            await virtualMachines?.value
+            if let completion = vmShutdown {
+                do {
+                    try await HostLink.within(.seconds(10)) {
+                        for await _ in completion {}
+                    }
+                } catch {
+                    // Leave the registration records intact for the next launch if the manager is unreachable.
+                    print("VM cleanup did not finish before host shutdown.")
+                }
+            }
             await settings.github.shutDown()
             await settings.management.shutDown()
             await settings.managedMacsRelay.shutDown()

@@ -328,7 +328,9 @@ struct HostSettingsReport: Codable, Equatable, Sendable {
         publicVM = settings.publicVM
         activeVMJobs = settings.vmControls?.activeSlots.count
         maximumVMCount = settings.maximumVMCount
-        vmError = settings.vmError
+        if let count = settings.vmControls?.hostedCount, count > settings.maximumVMCount, settings.vmError == nil {
+            vmError = "The saved limit is \(count) VMs. This Mac can prepare \(settings.maximumVMCount)."
+        } else { vmError = settings.vmError }
         supportsActivityHistory = true
         supportsSimulatorRuntimes = true
         hostState = settings.hostState
