@@ -1340,6 +1340,25 @@ struct HostPairingTests {
     }
     #endif
 
+    @Test func guestBookmarkCannotOpenAReplacementFolderAtTheSamePath() throws {
+        let files = FileManager.default
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? files.removeItem(at: root) }
+        let guest = root.appending(path: ".xhr-transient-vm", directoryHint: .isDirectory)
+        try files.createDirectory(at: guest, withIntermediateDirectories: true)
+        let data = try JSONEncoder().encode(VMFiles.GuestFolder(guest))
+        let folder = try JSONDecoder().decode(VMFiles.GuestFolder.self, from: data)
+        let opened = try folder.resolve()
+        #expect(opened.resolvingSymlinksInPath().path == guest.resolvingSymlinksInPath().path)
+        opened.stopAccessingSecurityScopedResource()
+
+        let old = root.appending(path: "Old")
+        try files.moveItem(at: guest, to: old)
+        try files.createDirectory(at: guest, withIntermediateDirectories: false)
+        try files.removeItem(at: old)
+        #expect(throws: (any Error).self) { try folder.resolve() }
+    }
+
     @Test func publicStorageSwitchesOnlyAfterVerifyingTheCopiedTemplate() async throws {
         let files = FileManager.default
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)

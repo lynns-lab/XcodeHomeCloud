@@ -65,7 +65,7 @@ import XcodeRunnerVM
     }
 
     private func preflight(in directory: URL) async throws {
-        try await wire.send(directory.bookmarkData(options: []))
+        try await wire.send(VMFiles.GuestFolder(directory))
         let report = try await wire.receive(VMReport.self, timeout: .seconds(900))
         if let error = report.error { throw HostSettingsError(error) }
         guard let usage = report.usage, usage.cacheableTasks > 0, (0...usage.cacheableTasks).contains(usage.hits) else {
