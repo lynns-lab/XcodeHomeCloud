@@ -58,6 +58,7 @@ protocol MacList: AnyObject, Observable {
     @discardableResult func saveRunnerLabels(of id: HostPairing.ID) async -> Bool
     /// Pauses or resumes a Mac, which stops or starts its runner services without changing their registrations.
     func setPaused(_ isPaused: Bool, of id: HostPairing.ID) async
+    func prepareVM(_ setup: VMSetupRequest, on id: HostPairing.ID) async throws
     func changePublic(_ operation: PublicRunnerChange.Operation, target: PublicRunnerChange.Target, of id: HostPairing.ID) async throws
     /// Restarts a Mac's host, which applies its saved storage folder.
     func restart(_ id: HostPairing.ID) async

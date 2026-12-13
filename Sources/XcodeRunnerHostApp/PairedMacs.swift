@@ -1119,6 +1119,10 @@ final class PairedMacs: MacList {
         }
     }
 
+    func prepareVM(_ setup: VMSetupRequest, on id: HostPairing.ID) async throws {
+        _ = try await relay(.prepareVM(setup), to: id)
+    }
+
     func changePublic(_ operation: PublicRunnerChange.Operation, target: PublicRunnerChange.Target, of id: HostPairing.ID) async throws {
         guard let settings = settings[id] else { throw HostLinkError.unreachable("The Mac is no longer paired.") }
         if settings.report?.publicVM?.target == target, settings.publicVM == nil {
@@ -1459,7 +1463,7 @@ extension HostLinkRequest {
             switch request {
             case .read(refreshing: nil), .discover, .pair, .confirmCode, .cancelPairing: HostLink.requestTimeout
             case .read, .listRunners: HostLink.requestTimeout * 3
-            case .changePublic, .changeHostedVM, .configurePool, .configureRunner, .saveStorage, .saveXcode, .saveBuildService, .saveRunnerLabels, .setPaused, .restart, .restartStoppingVMs,
+            case .prepareVM, .changePublic, .changeHostedVM, .configurePool, .configureRunner, .saveStorage, .saveXcode, .saveBuildService, .saveRunnerLabels, .setPaused, .restart, .restartStoppingVMs,
                  .remove:
                 PairedMacs.changeTimeout
             }

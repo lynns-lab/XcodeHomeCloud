@@ -108,7 +108,10 @@ import XcodeRunnerVM
             do {
                 let data: Data
                 do { data = try Data(contentsOf: file) }
-                catch CocoaError.fileReadNoSuchFile { return }
+                catch CocoaError.fileReadNoSuchFile {
+                    await waitForSetup(settings, file: file)
+                    continue
+                }
                 let saved = try JSONDecoder().decode(Self.self, from: data)
                 try settings.management.restorePairingsIfNeeded()
                 let manager = settings.management.manager

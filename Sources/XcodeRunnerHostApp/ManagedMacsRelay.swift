@@ -9,6 +9,7 @@ enum ManagedMacsRequest: Codable, Sendable {
     case read(refreshing: HostPairing.ID?)
     case listRunners
     case changePublic(PublicRunnerChange.Operation, target: PublicRunnerChange.Target, mac: HostPairing.ID)
+    case prepareVM(VMSetupRequest, mac: HostPairing.ID)
     case changeHostedVM(PublicRunnerChange.Operation, target: PublicRunnerChange.Target, mac: HostPairing.ID)
     case configurePool(HostExecutionPool.ConfigurationUpdate, mac: HostPairing.ID)
     case configureRunner(HostExecutionPool.ConfigurationUpdate, mac: HostPairing.ID)
@@ -412,6 +413,8 @@ final class ManagedMacsRelay {
             case .saveRunnerLabels(let labels, let mac):
                 try await relay(.saveRunnerLabels(labels), to: mac)
                 registrationsChanged = true
+            case .prepareVM(let setup, let mac):
+                try await relay(.prepareVM(setup), to: mac)
             case .changeHostedVM(let operation, let target, let mac):
                 try await relay(.changeVM(operation, target: target), to: mac)
             case .changePublic(let operation, let target, let mac):

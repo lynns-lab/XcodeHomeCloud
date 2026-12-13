@@ -101,13 +101,28 @@ final class VMStorage {
 
     func checkActive() throws { try selection.active.check() }
 
+    private static func newDirectory(_ url: URL) -> URL {
+        let requested = url.standardizedFileURL
+        let parent = requested.deletingLastPathComponent().resolvingSymlinksInPath()
+        return parent.appending(component: requested.lastPathComponent, directoryHint: .isDirectory)
+    }
+
+    @discardableResult
+    static func createImageDirectory(_ url: URL) throws -> URL {
+        let destination = try Location(newDirectory(url), new: true)
+        guard mkdir(destination.directory.path, 0o700) == 0 else {
+            if errno == EEXIST { throw HostSettingsError("Choose a new folder. The runner keeps existing files intact.") }
+            throw POSIXError(.init(rawValue: errno) ?? .EIO)
+        }
+        return destination.directory
+    }
+
     func request(_ path: String) throws {
         guard pending == nil else { throw HostSettingsError("A VM storage change is already in progress.") }
         guard path.hasPrefix("/"), !path.utf8.contains(0) else { throw HostSettingsError("Enter an absolute folder path on the runner Mac.") }
         let requested = URL(filePath: path, directoryHint: .isDirectory).standardizedFileURL
         guard requested.path != directory.path else { return }
-        let parent = requested.deletingLastPathComponent().resolvingSymlinksInPath()
-        let url = parent.appending(component: requested.lastPathComponent, directoryHint: .isDirectory)
+        let url = Self.newDirectory(requested)
         let destination = try Location(url, new: true)
         try checkDestination(destination)
         guard !FileManager.default.fileExists(atPath: url.path) else {

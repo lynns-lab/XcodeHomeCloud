@@ -1728,6 +1728,21 @@ struct HostPairingTests {
         // The settings report carries only the latest sample. Opening Activity also retrieves the runner's history.
         let pane = MacPaneModel(macs: macs, id: managed.id, relay: (dashboard, shown.id), removed: {})
         #expect(pane.report?.externalVolumes == mountedVolumes)
+        let (requests, queue) = AsyncStream<VMSetupRequest>.makeStream()
+        runner.vmSetup = VMSetupStatus()
+        runner.vmSetupRequests = queue
+        try await pane.prepareVM(.existing(directory: "/Volumes/VM/Runner"))
+        #expect(pane.report?.vmSetup?.isRunning == true)
+        #expect(host.vmSetup == nil)
+        queue.finish()
+        var iterator = requests.makeAsyncIterator()
+        guard case .existing(let folder) = await iterator.next() else {
+            Issue.record("Setup did not reach the selected Mac.")
+            return
+        }
+        #expect(folder == "/Volumes/VM/Runner")
+        runner.vmSetup = nil
+        runner.vmSetupRequests = nil
         let activity = Task { await pane.watchActivity() }
         defer { activity.cancel() }
         try await waitUntil { pane.resourceHistory.samples == runner.resourceHistory.samples }

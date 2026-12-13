@@ -19,7 +19,7 @@ import XcodeRunnerVM
         return poll(&event, 1, 0) > 0 && event.revents & Int16(POLLIN) != 0
     }
 
-    private static func executable() throws -> URL {
+    package static func executable() throws -> URL {
         let executable = Bundle.main.bundleURL.appending(path: "Contents/Helpers/XcodeRunnerVMWorker")
         let flags = SecCSFlags()
         var caller: SecStaticCode?
