@@ -62,21 +62,27 @@ struct LocalDistributionService: DistributionService {
     private func schedule(_ plan: ArchivePlan, tar: URL, file: URL) async throws -> (digest: String, runner: String) {
         let job = ArchiveJob(plan)
         let peers = settings.managedMacs
+        let requireDispatch: @MainActor @Sendable () throws -> Void = { [settings] in
+            try Task.checkCancellation()
+            guard settings.hostState == .running, settings.github.canDistribute(plan.environment) else {
+                throw HostSettingsError("The host stopped or the repository is no longer selected.")
+            }
+        }
         while true {
             var busy = false
             var reasons: [String] = []
             for mac in settings.operations.archiveOrder(peers: peers.nativeMacs) {
-                try Task.checkCancellation()
-                guard settings.hostState == .running, settings.github.canDistribute(plan.environment) else {
-                    throw HostSettingsError("The host stopped or the repository is no longer selected.")
-                }
+                try requireDispatch()
                 if let mac {
                     guard let endpoint = peers.endpoint(for: mac) else { continue }
                     do { _ = try await peers.synchronizedSettings(of: mac, at: endpoint) }
                     catch { reasons.append("\(mac.name): \(error.localizedDescription)"); continue }
-                    try Task.checkCancellation()
+                    try requireDispatch()
                     do {
-                        let digest = try await Self.remote(job, source: tar, to: file, mac: mac, endpoint: endpoint)
+                        let digest = try await Self.remote(job, source: tar, to: file, mac: mac, endpoint: endpoint) {
+                            try requireDispatch()
+                            guard peers.mac(mac.id) != nil else { throw HostSettingsError("The runner is no longer paired.") }
+                        }
                         return (digest, mac.name)
                     } catch HostAvailability.busy { busy = true }
                     catch HostAvailability.unavailable(let reason) { reasons.append("\(mac.name): \(reason)") }
@@ -85,6 +91,7 @@ struct LocalDistributionService: DistributionService {
                     do { slot = try await settings.archiveSlot() }
                     catch HostAvailability.busy { busy = true; continue }
                     catch { reasons.append(error.localizedDescription); continue }
+                    try requireDispatch()
                     try await settings.runArchive(job, slot: slot, source: tar, result: file)
                     return (try await Self.digest(file), HostPane.macName)
                 }
@@ -96,7 +103,8 @@ struct LocalDistributionService: DistributionService {
         }
     }
 
-    private static func remote(_ job: ArchiveJob, source: URL, to result: URL, mac: PairedMac, endpoint: NWEndpoint) async throws -> String {
+    private static func remote(_ job: ArchiveJob, source: URL, to result: URL, mac: PairedMac, endpoint: NWEndpoint,
+                               beforeTransfer: @escaping @MainActor @Sendable () throws -> Void) async throws -> String {
         try await HostLink.exchange(with: endpoint, key: mac.pairing.symmetricKey, identity: mac.id.uuidString, forOperation: true) { link in
             let reply: HostLinkReply
             do {
@@ -111,6 +119,7 @@ struct LocalDistributionService: DistributionService {
             case .refused(let reason): throw HostAvailability.unavailable(reason)
             default: throw HostLinkError.unexpectedReply
             }
+            try await beforeTransfer()
             try await Self.stream(source) { data in try await link.send(.archiveChunk(data)) }
             try await link.send(.archiveChunk(Data()))
             let output = try Self.output(result)
@@ -144,14 +153,18 @@ struct LocalDistributionService: DistributionService {
         }
     }
 
+    @concurrent private static func copyArchive(_ file: URL, to copy: URL, expected: String) async throws {
+        try FileManager.default.copyItem(at: file, to: copy)
+        guard try await digest(copy) == expected else { throw HostSettingsError("Archive changed before signing.") }
+    }
+
     func upload(_ plan: ArchivePlan, file: URL, digest: String, willSend: @MainActor () async throws -> Void) async throws {
         let store = try AppStoreConnect(plan.environment, root: settings.installation.hostRoot)
         let developer = try settings.distributionDeveloperDirectory()
         try await settings.operations.withArchiveWorkspace { work, lease in
             let tools = ArchiveTools(root: work, developer: developer, lease: lease)
             let copy = work.appending(path: "Archive.zip")
-            try FileManager.default.copyItem(at: file, to: copy)
-            guard try await Self.digest(copy) == digest else { throw HostSettingsError("Archive changed before signing.") }
+            try await Self.copyArchive(file, to: copy, expected: digest)
             let package = try await tools.prepareUpload(plan, zip: copy)
             guard try await store.status(plan) == nil else { throw HostSettingsError("The build is already on App Store Connect.") }
             try await tools.upload(package, credentials: store.credentials, willSend: willSend)

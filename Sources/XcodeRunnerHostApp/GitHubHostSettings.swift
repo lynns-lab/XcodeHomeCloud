@@ -723,8 +723,12 @@ final class GitHubHostSettings {
                 throw HostSettingsError("GitHub could not provide the release source. Check Contents read access.")
             }
             guard generation == accountGeneration, canDistribute(plan.environment) else { throw GitHubError.authenticationChanged }
-            try FileManager.default.moveItem(at: download, to: file)
+            try await Self.moveRelease(download, to: file)
         }
+    }
+
+    @concurrent private static func moveRelease(_ download: URL, to file: URL) async throws {
+        try FileManager.default.moveItem(at: download, to: file)
     }
 
     func releaseCommit(_ env: SigningEnvironment) async throws -> String {
