@@ -221,7 +221,8 @@ struct GitHubHostSettingsTests {
         let installation = HostInstallation(homeDirectory: root)
         let record = installation.hostRoot.appending(path: "github-host.json")
         let saved = GitHubRepository(id: 1, fullName: "owner/Project", isPrivate: false, visibility: "public")
-        try GitHubHostConfiguration(repositories: [saved]).save(to: record)
+        let legacy = GitHubRepository(id: 3, fullName: "owner/Legacy", isPrivate: true)
+        try GitHubHostConfiguration(repositories: [saved, legacy]).save(to: record)
         let store = MemorySecretStore()
         try store.write(JSONEncoder().encode(GitHubCredentials(
             clientID: "app", account: GitHubAccount(id: 1, login: "owner"), accessToken: "token",
@@ -229,13 +230,13 @@ struct GitHubHostSettingsTests {
         )))
         let transport = GitHubTestTransport([
             .init(path: "/user/installations", body: #"{"installations":[{"id":10}]}"#),
-            .init(path: "/user/installations/10/repositories", body: #"{"repositories":[{"id":1,"full_name":"owner/Project","private":true,"visibility":"private"},{"id":2,"full_name":"owner/Other","private":false,"visibility":"public"}]}"#),
+            .init(path: "/user/installations/10/repositories", body: #"{"repositories":[{"id":1,"full_name":"owner/Project","private":true,"visibility":"private"},{"id":2,"full_name":"owner/Other","private":false,"visibility":"public"},{"id":3,"full_name":"owner/Legacy","private":true,"visibility":"private"}]}"#),
         ])
         let client = await transport.client
         let model = GitHubHostSettings(installation: installation, pool: HostExecutionPool(directory: installation.poolDirectory),
             client: client, authentication: GitHubAuthentication(clientID: "app", client: client, store: store))
         await model.restore()
-        try model.saveSelection([1, 2])
+        try model.saveSelection([1, 2, 3])
         #expect(model.report.changedVisibility == [1])
         #expect(model.selectedPublicRepositories.map(\.id) == [2])
         #expect(try GitHubHostConfiguration.load(from: record).repositories.first == saved)

@@ -113,4 +113,5 @@ package enum HostSettingsBridgeResponse: Codable, Sendable {
     case repositories(HostGitHubRepositorySettings, synchronizationError: String? = nil)
     case rejectedSelection(HostGitHubRepositorySettings, reason: String)
     case saved
+    case cleanupFailed(String)
 }

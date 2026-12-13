@@ -259,7 +259,7 @@ package struct HostSettingsService: Sendable {
         var errors: [String] = []
         switch update {
         case .pool(let changes) where changes.vmCount != nil:
-            _ = try await hostRequest(.configureRunner(changes))
+            if case .cleanupFailed(let error) = try await hostRequest(.configureRunner(changes)) { errors.append(error) }
         case .pool(let changes):
             do { try await pool.configureHosted(changes) }
             catch let failure as HostExecutionPool.ConfigurationCleanupFailure { errors.append(failure.localizedDescription) }
@@ -278,7 +278,7 @@ package struct HostSettingsService: Sendable {
                     settings: [Self.repositorySetting(saved, editable: true)], errors: errors
                 )
             case .rejectedSelection(_, let reason): throw HostSettingsError(reason)
-            case .saved: throw HostSettingsError("The host did not return the saved repository selection.")
+            case .saved, .cleanupFailed: throw HostSettingsError("The host did not return the saved repository selection.")
             }
         case .runnerLabels(let labels):
             _ = try await hostRequest(.updateRunnerLabels(labels))

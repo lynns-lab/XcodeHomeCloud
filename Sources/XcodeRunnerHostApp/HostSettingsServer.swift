@@ -77,6 +77,10 @@ final class HostSettingsRequestHandler: NSObject, HostSettingsBridgeProtocol {
     private func change(_ request: HostSettingsRequest) async throws -> (HostSettingsBridgeResponse, FollowUp?) {
         let answer = await answer(.settings(request))
         if case .refused(let reason) = answer.reply { throw HostSettingsError(reason) }
+        if case .configureRunner = request, case .settings(let report) = answer.reply,
+           let error = report.configurationCleanupError {
+            return (.cleanupFailed(error), answer.followUp)
+        }
         return (.saved, answer.followUp)
     }
 

@@ -342,7 +342,7 @@ final class GitHubHostSettings {
 
     // Selections predating the visibility field could only authorize native execution.
     private func approvedScope(_ saved: GitHubRepository) -> RepositoryScope {
-        if saved.visibility == nil, saved.isPrivate == nil { return .privateRunners }
+        if saved.visibility == nil, saved.isPrivate != false { return .privateRunners }
         return RepositoryScope(saved)
     }
 

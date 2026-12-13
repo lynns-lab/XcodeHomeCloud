@@ -97,6 +97,7 @@ enum RunnerLabels {
 struct PoolSettingsDraft: Equatable {
     /// The saved settings that the inputs were last updated from.
     private(set) var base = HostExecutionPool.Configuration(maximumConcurrentJobs: HostInstallation.defaultMaximumConcurrentJobs)
+    private var expected: HostExecutionPool.Configuration?
     var capacityInput = String(HostInstallation.defaultMaximumConcurrentJobs)
     var macOSInput = "0"
     var checksInput = "0"
@@ -107,6 +108,13 @@ struct PoolSettingsDraft: Equatable {
     /// Shows newly read settings in the inputs that were not edited.
     mutating func update(from saved: HostExecutionPool.Configuration?) {
         let next = saved ?? HostExecutionPool.Configuration(maximumConcurrentJobs: HostInstallation.defaultMaximumConcurrentJobs)
+        var origin = expected ?? base
+        if capacityInput == String(base.maximumConcurrentJobs) { origin.maximumConcurrentJobs = next.maximumConcurrentJobs }
+        if macOSInput == String(base.macOSJobs ?? 0) { origin.macOSJobs = next.macOSJobs }
+        if checksInput == String(base.checkJobs ?? 0) { origin.checkJobs = next.checkJobs }
+        if vmCount == (base.vmCount ?? 0) { origin.vmCount = next.vmCount }
+        if shows(base.simulatorRetention) { origin.simulatorRetention = next.simulatorRetention }
+        expected = origin
         if saved != nil, capacityInput == String(base.maximumConcurrentJobs) {
             capacityInput = String(next.maximumConcurrentJobs)
         }
@@ -134,6 +142,7 @@ struct PoolSettingsDraft: Equatable {
         vmCount = saved.vmCount ?? 0
         show(saved.simulatorRetention)
         base = saved
+        expected = nil
     }
 
     /// The edited settings, or the error that the settings window shows for an invalid input.
@@ -159,7 +168,7 @@ struct PoolSettingsDraft: Equatable {
             macOSJobs: macOS != (base.macOSJobs ?? 0) ? macOS : nil,
             checkJobs: checks != (base.checkJobs ?? 0) ? checks : nil,
             vmCount: vmCount != (base.vmCount ?? 0) ? vmCount : nil,
-            expected: isNewPool ? nil : base
+            expected: isNewPool ? nil : (expected ?? base)
         )
     }
 

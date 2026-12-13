@@ -45,6 +45,19 @@ struct HostSettingsTests {
             .write(to: pool.directory.appending(path: "configuration.json"))
         let legacy = try #require(try pool.configuration())
         #expect(legacy.vmCount == nil)
+        var draft = PoolSettingsDraft()
+        draft.reset(to: legacy)
+        draft.vmCount = 2
+        var external = legacy
+        external.vmCount = 1
+        external.macOSJobs = 5
+        draft.update(from: external)
+        draft.update(from: external)
+        let pending = try draft.changes(isNewPool: false)
+        #expect(pending.expected?.vmCount == nil)
+        #expect(pending.expected?.macOSJobs == 5)
+        draft.revert()
+        #expect(draft.vmCount == 1)
         await settings.refreshPoolStatus()
         let change = HostExecutionPool.ConfigurationUpdate(maximumConcurrentJobs: 1, vmCount: 2, expected: legacy)
         guard case .refused = await settings.answer(.configureRunner(change)) else {
