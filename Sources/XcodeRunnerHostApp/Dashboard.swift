@@ -640,7 +640,8 @@ final class DashboardSplitViewController: PaneSplitViewController, NavigationSta
     private func updateToolbar() {
         title = detailTitle ?? model.title
         let host = pairing.dashboardHost
-        let subtitle = host?.name
+        let workflow = navigation?.topViewController as? NSHostingController<ActionsView>
+        let subtitle = workflow?.rootView.currentSource?.repository.fullName ?? host?.name
         viewIfLoaded?.window?.subtitle = navigation != nil || model.shownPane == .settings(.runners) ? subtitle ?? "" : ""
         back.isHidden = navigation == nil
         forward.isHidden = navigation == nil

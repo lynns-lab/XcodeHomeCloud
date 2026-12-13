@@ -83,7 +83,9 @@ final class RunBrowser {
             }
         }
         if source != .mac {
-            for action in actions where sources.contains(action.source) {
+            for entry in actions {
+                guard let current = sources.first(where: entry.source.matches) else { continue }
+                let action = ActionsView.Selection(source: current, run: entry.run)
                 let run = action.run
                 guard matches(action.title, action.source.repository.fullName, run.displayTitle ?? "", run.headBranch ?? "", run.headSha) else { continue }
                 switch filter {
@@ -97,7 +99,7 @@ final class RunBrowser {
     }
 
     func loadActions(_ sources: [ActionsView.Source], pairing: PairedMacs, host: PairedMac) async {
-        actions.removeAll { !sources.contains($0.source) }
+        actions.removeAll { item in !sources.contains(where: item.source.matches) }
         actionErrors = []
         loadingActions = true
         defer { if !Task.isCancelled { loadingActions = false } }
@@ -109,11 +111,11 @@ final class RunBrowser {
                     throw HostLinkError.unexpectedReply
                 }
                 try Task.checkCancellation()
-                actions.removeAll { $0.source == source }
+                actions.removeAll { $0.source.matches(source) }
                 actions += list.map { ActionsView.Selection(source: source, run: $0) }
             } catch {
                 guard !Task.isCancelled else { return }
-                actions.removeAll { $0.source == source }
+                actions.removeAll { $0.source.matches(source) }
                 actionErrors.append("\(source.repository.fullName): \(error.localizedDescription)")
             }
         }
@@ -307,7 +309,11 @@ struct RunsView: View {
                         Label("Mac", systemImage: "terminal")
                         if let cache = run.compilationCache { Text(cache.percent).help("Compilation cache hits") }
                         Spacer()
-                        Text(run.requestedAt, format: .relative(presentation: .numeric))
+                        if run.finishedAt == nil {
+                            Text(run.requestedAt, style: .timer).monospacedDigit()
+                        } else {
+                            Text(run.requestedAt, format: .relative(presentation: .numeric))
+                        }
                     }.font(.caption).foregroundStyle(.secondary)
                 }
             case .github(let action):
@@ -348,6 +354,8 @@ struct RunsView: View {
             Section("Timeline") {
                 if let end = run.finishedAt {
                     LabeledContent("Duration", value: Duration.seconds(max(0, end.timeIntervalSince(run.requestedAt))).formatted(.time(pattern: .minuteSecond)))
+                } else {
+                    LabeledContent("Elapsed") { Text(run.requestedAt, style: .timer).monospacedDigit() }
                 }
                 LabeledContent("Submitted", value: run.requestedAt.formatted(date: .abbreviated, time: .standard))
                 if let start = run.startedAt {

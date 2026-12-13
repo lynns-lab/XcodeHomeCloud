@@ -118,6 +118,9 @@ struct GitHubHostSettingsTests {
         browser.report = RunReport(runs: [local])
         let first = RunBrowser.ID.github("owner", 1, 42, 2)
         #expect(browser.items(in: [source]).map(\.id) == [first, .mac(local.id), .github("owner", 1, 41, nil)])
+        let renamed = ActionsView.Source(login: source.login, repository: .init(id: 1, fullName: "owner/Renamed"))
+        guard case .github(let updated) = browser.items(in: [renamed]).first else { throw HostLinkError.unexpectedReply }
+        #expect(updated.source == renamed)
         browser.filter = .failed
         #expect(browser.items(in: [source]).map(\.id) == [first])
         browser.filter = .all

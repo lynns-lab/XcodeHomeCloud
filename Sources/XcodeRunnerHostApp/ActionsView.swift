@@ -91,8 +91,12 @@ struct ActionsView: View {
     @State private var jobs: [ActionJob]?
     @State private var failure: String?
 
+    var currentSource: Source? {
+        Source.selected(in: model.pairing.answer(of: host.id)?.github).first(where: selection.source.matches)
+    }
+
     var body: some View {
-        let available = Source.selected(in: model.pairing.answer(of: host.id)?.github).contains { $0.matches(selection.source) }
+        let available = currentSource != nil
         let refresh = available && !model.isNavigating ? model.refresh : nil
         VStack {
             if !available {
@@ -137,6 +141,7 @@ struct ActionsView: View {
     private func detail(_ run: ActionRun, jobs: [ActionJob]) -> some View {
         List {
             Section {
+                if let currentSource { Text(currentSource.repository.fullName).foregroundStyle(.secondary) }
                 Text(run.displayTitle ?? run.name ?? "Workflow").font(.title3.bold())
                 let attempt = run.runAttempt.map { "Attempt \($0)" } ?? "Latest attempt"
                 Text("Run #\(run.runNumber) · \(attempt) · \(run.headBranch ?? String(run.headSha.prefix(7)))")
