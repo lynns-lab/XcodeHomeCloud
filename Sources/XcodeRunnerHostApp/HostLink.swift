@@ -257,16 +257,34 @@ struct WorkflowInvocation: Codable, Equatable, Sendable {
     let definition: String
     let localWorkflows: [String: String]
     var output: WorkflowOutput = .concise
-    let routingLabels: [[String]]
+    struct Routing: Codable, Equatable, Sendable {
+        let axes: [[String]]
+        let deferred: Bool
+    }
+    let routingLabels: [Routing]
     var planningVariables: [String: String] = [:]
 
     var minimumWorkload: RunnerWorkload {
-        let kinds = routingLabels.map { labels in
-            RunnerWorkload(labels: labels.map { label in
-                let expression = /\$\{\{\s*vars\s*(?:\.(\w+)|\[\s*'(\w+)'\s*\])\s*\}\}/.ignoresCase()
-                guard let match = label.wholeMatch(of: expression), let key = match.1 ?? match.2 else { return label }
-                return planningVariables[key.uppercased()] ?? label
-            })
+        let kinds = routingLabels.compactMap { job -> RunnerWorkload? in
+            let expression = /\$\{\{\s*vars\s*(?:\.(\w+)|\[\s*'(\w+)'\s*\])\s*\}\}/.ignoresCase()
+            let axes = job.axes.map { choices in
+                choices.map { label in
+                    guard let match = label.wholeMatch(of: expression), let key = match.1 ?? match.2 else {
+                        return label.lowercased()
+                    }
+                    return (planningVariables[key.uppercased()] ?? label).lowercased()
+                }
+            }
+            // Unlabelled jobs use the Simulator queue. Let the planner evaluate conditions
+            // for explicit jobs unless they depend on results that don't exist yet.
+            guard axes.contains(where: { $0.allSatisfy { RunnerWorkload(rawValue: $0) != nil } }) else { return .simulator }
+            guard job.deferred else { return nil }
+            let required = axes.joined()
+            let workloads = required.compactMap(RunnerWorkload.init(rawValue:))
+            if required.contains(where: { $0.contains("${{") || $0 == "xcode-runnerkit" || RunnerEnvironment.isSimulatorLabel($0) }) {
+                return .simulator
+            }
+            return RunnerWorkload.allCases.first(where: workloads.contains) ?? .simulator
         }
         return RunnerWorkload.allCases.first(where: kinds.contains) ?? .checks
     }

@@ -2209,6 +2209,10 @@ struct HostPairingTests {
             return log.text
         }
         await #expect(throws: RemoteOperationFailure.self) { try await run(.init(commandLine: "other/Project")) }
+        let command = RemoteOperation(repository: checkout.repository, name: checkout.name, directory: checkout.directory,
+                                      command: .xcode(.init(.build)), githubRepository: checkout.githubRepository,
+                                      repositoryEnvironment: .init(commandLine: "owner/project"))
+        #expect(try host.preparingEnvironment(command).repositoryEnvironment?.id == repository.id)
         let stale = GitHubRepository(id: 202, fullName: repository.fullName, isPrivate: true, visibility: "private")
         let plan = try JSONDecoder().decode(RunPlan.self, from: JSONEncoder().encode(RunPlan(repositoryEnvironment: .init(stale))))
         do {
@@ -2228,9 +2232,15 @@ struct HostPairingTests {
         _ = try await edit(.secret, .set("API_KEY", "first-id ", replacing: true))
         _ = try await edit(.secret, .set("OTHER_KEY", "last-id", replacing: false))
         _ = try await edit(.variable, .set("RUNNER_LABEL", "xcode-runnerkit-checks", replacing: false))
+        _ = try await edit(.variable, .set("SIMULATOR_LABEL", "xcode-runnerkit-simulator", replacing: false))
         try Data("""
         on: workflow_dispatch
         jobs:
+          skipped:
+            if: false
+            runs-on: ${{ vars.SIMULATOR_LABEL }}
+            steps:
+              - run: exit 1
           check:
             runs-on: ${{ vars['RUNNER_LABEL'] }}
             steps:
@@ -2272,6 +2282,7 @@ struct HostPairingTests {
         #expect(!log.contains("first-id") && !log.contains("last-id"))
         _ = try await edit(.secret, .remove("OTHER_KEY"))
         _ = try await edit(.variable, .remove("RUNNER_LABEL"))
+        _ = try await edit(.variable, .remove("SIMULATOR_LABEL"))
         do {
             _ = try await run(.init(repository))
             Issue.record("A public repository received private values.")
@@ -2789,6 +2800,52 @@ struct HostPairingTests {
         #expect(workflow.ref == "refs/heads/feature")
         #expect(workflow.localWorkflows == ["shared.yml": shared])
         #expect(workflow.minimumWorkload == .checks)
+        try Data("""
+        jobs:
+          build: {runs-on: xcode-runnerkit-checks, steps: []}
+          recovery:
+            needs: build
+            if: ${{ !(true && success()) }}
+            runs-on: ${{ vars.RECOVERY }}
+            steps: []
+          mainOnly:
+            needs: build
+            if: (github.ref == 'refs/heads/main' && (success()))
+            runs-on: xcode-runnerkit-simulator
+            steps: []
+          other:
+            needs: build
+            if: failure()
+            strategy:
+              matrix:
+                runner: [xcode-runnerkit-checks]
+                runtime: [macOS]
+            runs-on: ['${{ matrix.runner }}', '${{ matrix.runtime }}']
+            steps: []
+        """.utf8).write(to: workflows.appending(path: "shared.yml"))
+        var recovery = try await checkout.workflow(file: "../ci.yml", event: "push")
+        recovery.planningVariables = ["RECOVERY": "xcode-runnerkit-simulator"]
+        #expect(recovery.minimumWorkload == .simulator)
+        recovery.planningVariables = ["RECOVERY": "xcode-runnerkit-checks"]
+        #expect(recovery.minimumWorkload == .checks)
+        let expanded = try #require(recovery.localWorkflows["shared.yml"])
+            .replacingOccurrences(of: "runtime: [macOS]", with: "runtime: [macOS, ios-simulator-18.0]")
+        try Data(expanded.utf8).write(to: workflows.appending(path: "shared.yml"))
+        var simulator = try await checkout.workflow(file: "../ci.yml", event: "push")
+        simulator.planningVariables = recovery.planningVariables
+        #expect(simulator.minimumWorkload == .simulator)
+        try Data("""
+        jobs:
+          filtered:
+            strategy:
+              matrix:
+                runner: [xcode-runnerkit-checks, xcode-runnerkit-public]
+                exclude:
+                  - runner: xcode-runnerkit-public
+            runs-on: ${{ matrix.runner }}
+            steps: []
+        """.utf8).write(to: workflows.appending(path: "shared.yml"))
+        _ = try await checkout.workflow(file: "../ci.yml", event: "push")
         try Data("shared.yml\n".utf8).write(to: root.appending(path: ".gitignore"))
         await #expect(throws: RemoteOperationFailure.self) {
             try await checkout.workflow(file: "../ci.yml", event: "push")

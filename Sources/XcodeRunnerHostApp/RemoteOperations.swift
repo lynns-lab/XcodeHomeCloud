@@ -46,6 +46,7 @@ final class RemoteOperations {
         var ended = false
         var dispatching = false
         var firstRunnerIndex: Int?
+        var environmentRepositoryID: Int?
         var authorizingHold: Hold?
 
         init(key: HostRun.ID) { self.key = key }
@@ -1381,6 +1382,13 @@ extension HostSettingsModel {
         var busy = false
         var needsDownload = false
         var reasons: [String] = []
+        let operation = includingManagedMacs ? try preparingEnvironment(operation) : operation
+        if includingManagedMacs, let request {
+            if let original = request.environmentRepositoryID, operation.repositoryEnvironment?.id != original {
+                throw HostSettingsError("The selected repository changed while waiting for a runner.")
+            }
+            request.environmentRepositoryID = operation.repositoryEnvironment?.id
+        }
         // Only a manager can supply an ID on the wire. A dashboard supplies the checkout's name.
         let cacheRepositoryID: Int?
         if !includingManagedMacs, let forwardedID = operation.cacheRepositoryID {
@@ -1388,7 +1396,6 @@ extension HostSettingsModel {
         } else {
             cacheRepositoryID = await github.compilationCacheRepositoryID(for: operation.githubRepository)
         }
-        let operation = includingManagedMacs ? try preparingEnvironment(operation) : operation
         @MainActor @Sendable func loadValues() async throws -> RepositoryValues? {
             guard includingManagedMacs, operation.repositoryEnvironment != nil else { return nil }
             do {

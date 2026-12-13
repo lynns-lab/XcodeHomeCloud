@@ -104,19 +104,23 @@ extension HostSettingsModel {
 
     func preparingEnvironment(_ operation: RemoteOperation) throws -> RemoteOperation {
         let selected = try operation.repositoryEnvironment.map { _ in try environmentRepository(for: operation) }
-        guard var workflow = operation.workflow else { return operation }
+        var prepared = operation
+        prepared.repositoryEnvironment = selected.map(RepositoryEnvironmentSelection.init)
+        guard var workflow = operation.workflow else { return prepared }
         workflow.planningVariables = [:]
         if let repository = selected {
             do { workflow.planningVariables = try RepositoryEnvironment(store: repositoryStore(repository.id)).read().variables }
             catch { throw HostSettingsError(error.localizedDescription) }
         }
-        var prepared = operation
         prepared.command = .workflow(workflow)
         return prepared
     }
 
     func repositoryValues(for operation: RemoteOperation) async throws -> RepositoryValues {
         let repository = try environmentRepository(for: operation)
+        guard operation.repositoryEnvironment?.id == repository.id else {
+            throw HostSettingsError("The repository changed during dispatch.")
+        }
         try await github.verifyPrivateRepository(repository)
         let values = try RepositoryEnvironment(store: repositoryStore(repository.id)).read()
         if let workflow = operation.workflow, workflow.planningVariables != values.variables {
