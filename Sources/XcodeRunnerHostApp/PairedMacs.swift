@@ -428,7 +428,9 @@ final class PairedMacs: MacList {
     private(set) var isPairing = false
     static let alreadyPairing = HostLinkError.refused("\(HostPane.macName) is already pairing with a Mac.")
     @ObservationIgnored weak var managingHost: HostSettingsModel?
-    private var updates: [UUID: (endpoint: NWEndpoint, task: Task<HostSettingsReport, any Error>)] = [:]
+    // A failed write still leaves a usable status report. Dispatch must also see the write error.
+    private typealias SettingsUpdate = (report: HostSettingsReport, syncError: (any Error)?)
+    private var updates: [UUID: (endpoint: NWEndpoint, changeCount: Int?, task: Task<SettingsUpdate, any Error>)] = [:]
     private var endpoints: [HostPairing.ID: NWEndpoint] = [:]
     func endpoint(for mac: PairedMac) -> NWEndpoint? { endpoints[mac.id] }
     /// Every management service found, by pairing ID. A Mac advertises its new pairing before this host saves it.
@@ -934,36 +936,48 @@ final class PairedMacs: MacList {
     }
 
     func synchronizedSettings(of mac: PairedMac, at endpoint: NWEndpoint) async throws -> HostSettingsReport {
+        let update = try await updateSettings(of: mac, at: endpoint)
+        if let error = update.syncError { throw error }
+        return update.report
+    }
+
+    private func updateSettings(of mac: PairedMac, at endpoint: NWEndpoint) async throws -> SettingsUpdate {
         guard let owner = managingHost else {
-            return try await requestSettings(.read, from: mac, at: endpoint)
+            return (try await requestSettings(.read, from: mac, at: endpoint), nil)
         }
         while let update = updates[mac.id] {
-            if update.endpoint == endpoint { return try await update.task.value }
+            if update.endpoint == endpoint, update.changeCount == settings[mac.id]?.changeCount {
+                return try await update.task.value
+            }
             _ = await update.task.result
             guard endpoints[mac.id] == endpoint else { throw HostLinkError.unreachable("\(mac.name)'s address changed.") }
         }
         guard !isShuttingDown, !Task.isCancelled else { throw CancellationError() }
-        let update = Task {
+        let update = Task<SettingsUpdate, any Error> {
             defer { updates[mac.id] = nil }
             var current = try await requestSettings(.read, from: mac, at: endpoint)
-            while true {
-                guard endpoints[mac.id] == endpoint else { throw HostLinkError.unreachable("\(mac.name)'s address changed.") }
-                guard let desired = owner.jobOptions?.enabledEntries else {
-                    throw HostSettingsError(owner.jobOptionsReadError ?? "Could not read the host's job defaults.")
+            do {
+                while true {
+                    guard endpoints[mac.id] == endpoint else { throw HostLinkError.unreachable("\(mac.name)'s address changed.") }
+                    guard let desired = owner.jobOptions?.enabledEntries else {
+                        throw HostSettingsError(owner.jobOptionsReadError ?? "Could not read the host's job defaults.")
+                    }
+                    if let error = current.jobOptionsReadError { throw HostSettingsError(error) }
+                    if current.jobOptions == desired { return (current, nil) }
+                    guard current.jobOptions != nil else {
+                        if desired == HostJobOptions() { return (current, nil) }
+                        throw HostSettingsError("Update XcodeHomeRunner on \(mac.name) to receive this host’s job defaults.")
+                    }
+                    let reply = try await send(.syncJobOptions(desired), to: mac, at: endpoint)
+                    if case .refused(let reason) = reply { throw HostLinkError.refused(reason) }
+                    guard case .settings(let saved) = reply, saved.jobOptions == desired else { throw HostLinkError.unexpectedReply }
+                    current = saved
                 }
-                if let error = current.jobOptionsReadError { throw HostSettingsError(error) }
-                if current.jobOptions == desired { return current }
-                guard current.jobOptions != nil else {
-                    if desired == HostJobOptions() { return current }
-                    throw HostSettingsError("Update XcodeHomeRunner on \(mac.name) to receive this host’s job defaults.")
-                }
-                let reply = try await send(.syncJobOptions(desired), to: mac, at: endpoint)
-                if case .refused(let reason) = reply { throw HostLinkError.refused(reason) }
-                guard case .settings(let saved) = reply, saved.jobOptions == desired else { throw HostLinkError.unexpectedReply }
-                current = saved
+            } catch {
+                return (current, error)
             }
         }
-        updates[mac.id] = (endpoint, update)
+        updates[mac.id] = (endpoint, settings[mac.id]?.changeCount, update)
         return try await update.value
     }
 
@@ -1024,21 +1038,22 @@ final class PairedMacs: MacList {
         var github: GitHubReport?
         var managed: ManagedMacsReport?
         do {
-            let read = try await requestSettings(.read, from: mac, at: endpoint)
-            report = read
-            if role == .manager {
-                // An older runner can still be managed when it cannot apply build defaults.
-                var syncError: String?
-                do {
-                    report = try await synchronizedSettings(of: mac, at: endpoint)
-                } catch { syncError = error.localizedDescription }
+            switch role {
+            case .manager:
+                let update = try await updateSettings(of: mac, at: endpoint)
                 guard !Task.isCancelled else { return }
-                settings[id]?.jobOptionsSyncError = syncError
-            }
-            // A dashboard shows the host's GitHub settings and the Macs it manages too. A managing host has its own.
-            if role == .dashboard {
-                github = try await requestGitHub(.read, from: mac, at: endpoint)
-                managed = try await requestManagedMacs(.read(refreshing: nil), from: mac, at: endpoint)
+                report = update.report
+                settings[id]?.jobOptionsSyncError = update.syncError?.localizedDescription
+            case .dashboard:
+                guard !unversioned.contains(id) else { throw HostLinkError.incompatible(.older) }
+                // One refresh owns one authenticated connection. Keep earlier replies if a later read fails.
+                try await HostLink.exchange(
+                    with: endpoint, key: mac.pairing.symmetricKey, identity: id.uuidString, version: version
+                ) { @MainActor link in
+                    report = try await link.request(.settings(.read)).settingsReport()
+                    github = try await link.request(.github(.read)).githubReport()
+                    managed = try await link.request(.macs(.read(refreshing: nil))).managedMacsReport()
+                }
             }
             status = .online
         } catch HostLinkError.rejected {
@@ -1186,12 +1201,7 @@ final class PairedMacs: MacList {
             throw HostLinkError.unreachable("\(mac.name) was not found on the local network.")
         }
         let request = HostLinkRequest.settings(request)
-        let reply = try await send(request, to: mac, at: endpoint, timeout: request.replyTimeout)
-        switch reply {
-        case .settings(let report): return report
-        case .refused(let message): throw HostLinkError.refused(message)
-        default: throw HostLinkError.unexpectedReply
-        }
+        return try await send(request, to: mac, at: endpoint, timeout: request.replyTimeout).settingsReport()
     }
 
     /// Starts the host's GitHub sign-in and, once GitHub issued its code, opens GitHub's page for it in this Mac's
@@ -1257,40 +1267,22 @@ final class PairedMacs: MacList {
         }
     }
 
-    private func requestGitHub(
-        _ request: GitHubRequest, from mac: PairedMac, at endpoint: NWEndpoint? = nil
-    ) async throws -> GitHubReport {
-        guard let endpoint = endpoint ?? endpoints[mac.id] else {
+    private func requestGitHub(_ request: GitHubRequest, from mac: PairedMac) async throws -> GitHubReport {
+        guard let endpoint = endpoints[mac.id] else {
             throw HostLinkError.unreachable("\(mac.name) was not found on the local network.")
         }
         let request = HostLinkRequest.github(request)
-        let reply = try await send(request, to: mac, at: endpoint, timeout: request.replyTimeout)
-        switch reply {
-        case .github(let report): return report
-        case .refused(let message): throw HostLinkError.refused(message)
-        default: throw HostLinkError.unexpectedReply
-        }
+        return try await send(request, to: mac, at: endpoint, timeout: request.replyTimeout).githubReport()
     }
 
     /// Sends a request about the Macs that a host manages, for the dashboard that shows the host.
     func requestManagedMacs(_ request: ManagedMacsRequest, from id: HostPairing.ID) async throws -> ManagedMacsReport {
         guard let mac = mac(id) else { throw HostLinkError.unreachable("The Mac is no longer paired.") }
-        return try await requestManagedMacs(request, from: mac)
-    }
-
-    private func requestManagedMacs(
-        _ request: ManagedMacsRequest, from mac: PairedMac, at endpoint: NWEndpoint? = nil
-    ) async throws -> ManagedMacsReport {
-        guard let endpoint = endpoint ?? endpoints[mac.id] else {
+        guard let endpoint = endpoints[id] else {
             throw HostLinkError.unreachable("\(mac.name) was not found on the local network.")
         }
         let request = HostLinkRequest.macs(request)
-        let reply = try await send(request, to: mac, at: endpoint, timeout: request.replyTimeout)
-        switch reply {
-        case .macs(let report): return report
-        case .refused(let message): throw HostLinkError.refused(message)
-        default: throw HostLinkError.unexpectedReply
-        }
+        return try await send(request, to: mac, at: endpoint, timeout: request.replyTimeout).managedMacsReport()
     }
 
     /// Reads a Mac's settings now, without showing them in its pane.
@@ -1449,6 +1441,41 @@ final class PairedMacs: MacList {
             return "Allow XcodeHomeRunner in System Settings > Privacy & Security > Local Network to find other Macs."
         }
         return "Could not look for Macs on the local network: \(error.localizedDescription)"
+    }
+}
+
+private extension HostLink.Exchange {
+    @MainActor func request(_ request: HostLinkRequest) async throws -> HostLinkReply {
+        try await HostLink.within(request.replyTimeout) {
+            try await send(request)
+            return try await receive()
+        }
+    }
+}
+
+private extension HostLinkReply {
+    func settingsReport() throws -> HostSettingsReport {
+        switch self {
+        case .settings(let report): return report
+        case .refused(let message): throw HostLinkError.refused(message)
+        default: throw HostLinkError.unexpectedReply
+        }
+    }
+
+    func githubReport() throws -> GitHubReport {
+        switch self {
+        case .github(let report): return report
+        case .refused(let message): throw HostLinkError.refused(message)
+        default: throw HostLinkError.unexpectedReply
+        }
+    }
+
+    func managedMacsReport() throws -> ManagedMacsReport {
+        switch self {
+        case .macs(let report): return report
+        case .refused(let message): throw HostLinkError.refused(message)
+        default: throw HostLinkError.unexpectedReply
+        }
     }
 }
 
