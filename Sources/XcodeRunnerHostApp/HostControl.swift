@@ -1,4 +1,5 @@
 import ArgumentParser
+import ComputeKit
 import Foundation
 import ParameterStoreKit
 import SecretsManagerKit
@@ -17,7 +18,7 @@ struct HostControl: AsyncParsableCommand {
         commandName: "xcode-runner host",
         abstract: "Manage the paired host and its runners, or the local service on an unpaired host Mac.",
         subcommands: [
-            Status.self, Runs.self, Runners.self, Runtimes.self, Configure.self, Pause.self, Resume.self, Restart.self, Labels.self, GitHub.self, Repositories.self, Pairing.self, Macs.self, VMCommand.self,
+            Status.self, Runs.self, Runners.self, Runtimes.self, Configure.self, Pause.self, Resume.self, Restart.self, Labels.self, GitHub.self, Repositories.self, Secrets.self, Pairing.self, Macs.self, VMCommand.self,
         ]
     )
 
@@ -413,6 +414,33 @@ struct HostControl: AsyncParsableCommand {
         }
     }
 
+    struct Secrets: AsyncParsableCommand {
+        static let configuration = CommandConfiguration(
+            abstract: "List secret names stored on the paired managing Mac for a selected private repository."
+        )
+        @Option(help: "Private repository in owner/name form.") var repository: String
+
+        @MainActor func run() async throws {
+            guard let host = try RemoteOperationClient.pairedHost(installation: HostInstallation()) else {
+                throw HostSettingsError("Pair a managing host in XcodeHomeRunner first.")
+            }
+            let report = try await HostControl.github(on: host)
+            let request = try Self.request(for: repository, in: report)
+            guard case .repositoryEntries(let entries) = try await HostControl.reply(to: .repositoryEntries(request), on: host) else {
+                throw HostControl.unexpectedAnswer
+            }
+            try HostControl.write(entries.map(\.name))
+        }
+
+        static func request(for name: String, in report: GitHubReport) throws -> RepositoryEnvironmentRequest {
+            let matches = report.environmentRepositories(in: .privateRunners).filter { $0.fullName.caseInsensitiveCompare(name) == .orderedSame }
+            guard matches.count == 1, let repository = matches.first else {
+                throw HostSettingsError("Select this private repository on the managing Mac first.")
+            }
+            return .init(repository: repository, kind: .secret, action: .list)
+        }
+    }
+
     /// The GitHub pane's controls. The repository selection is a setting of `xcode-runner host settings`.
     struct Repositories: AsyncParsableCommand {
         static let configuration = CommandConfiguration(abstract: "List or update one repository group on the managing host.")
@@ -683,11 +711,7 @@ struct HostControl: AsyncParsableCommand {
     struct Runners: AsyncParsableCommand {
         static let configuration = CommandConfiguration(abstract: "List the host's runner Macs and available Xcode slots.")
 
-        struct Group: Encodable {
-            let host: String
-            let runnerMacs: [RunnerMacStatus]?
-            let error: String?
-        }
+        typealias Group = RunnerGroup<RunnerMacStatus>
 
         @Flag(help: "Show per-workload limits and queued jobs as text. The default is JSON.") var text = false
 

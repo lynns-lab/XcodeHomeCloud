@@ -1,6 +1,7 @@
 import AppKit
 import Foundation
 import Network
+import RunnerBuildKit
 import SwiftUI
 import Synchronization
 import XcodeRunnerHostSupport
@@ -29,29 +30,12 @@ struct RunPlan: Codable, Sendable {
             }
             return (directory, ["workflow", source.lastPathComponent, event, event == "pull_request" ? base : "", "concise"])
         }
-        let selector: String
-        switch source.pathExtension {
-        case "xcworkspace": selector = "--workspace=" + source.lastPathComponent
-        case "xcodeproj": selector = "--project=" + source.lastPathComponent
-        default:
-            guard source.lastPathComponent == "Package.swift" else {
-                throw RemoteOperationFailure("Choose an Xcode project, workspace or Package.swift.")
-            }
-            selector = "--package=."
-        }
-        guard !scheme.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            throw RemoteOperationFailure("Enter a shared scheme.")
-        }
-        var arguments = [action.rawValue, selector, "--scheme=" + scheme]
-        if !destination.isEmpty { arguments.append("--destination=" + destination) }
-        var xcode: [String] = []
-        if !configuration.isEmpty { xcode += ["-configuration", configuration] }
-        if action == .test {
-            if !testPlan.isEmpty { xcode += ["-testPlan", testPlan] }
-            if !onlyTesting.isEmpty { xcode.append("-only-testing:" + onlyTesting) }
-        }
-        if !xcode.isEmpty { arguments += ["--"] + xcode }
-        return (directory, arguments)
+        var request = CloudBuildRequest(source: source, scheme: scheme, action: action == .test ? .test : .build,
+                                        destination: destination)
+        request.configuration = configuration
+        request.testPlan = testPlan
+        request.onlyTesting = onlyTesting
+        return try request.invocation()
     }
 }
 

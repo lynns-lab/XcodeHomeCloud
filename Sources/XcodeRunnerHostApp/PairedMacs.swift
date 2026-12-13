@@ -1,4 +1,5 @@
 import AppKit
+import ComputeKit
 import DistributionKit
 import Foundation
 import Network

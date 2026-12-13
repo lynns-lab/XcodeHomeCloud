@@ -3,6 +3,7 @@
 XcodeRunnerKit runs `xcodebuild` on the Mac calling your Swift code. Use it
 to build a project, run selected tests, or collect logs and result bundles
 from your own macOS tool. For builds on a paired Mac, use the
+[XcodeHomeCloudKit client](../../Documentation/CloudClient.md) or the
 [XcodeHomeRunner app and CLI](../../README.md).
 
 ## Add the SDK

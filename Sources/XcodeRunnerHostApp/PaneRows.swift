@@ -1,4 +1,5 @@
 import AppKit
+import ComputeKit
 import SwiftUI
 import XcodeRunnerKit
 

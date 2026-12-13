@@ -101,11 +101,6 @@ struct PackageFetch: Codable, Sendable {
 
     static let idleTimeout: TimeInterval = 120
 
-    static func validRepository(_ name: String) -> Bool {
-        guard name.wholeMatch(of: #/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+/#) != nil else { return false }
-        return !name.split(separator: "/").contains { $0 == "." || $0 == ".." }
-    }
-
     static func serviceName(_ pairing: UUID) -> String { "packages-" + pairing.uuidString }
 
     /// Git's loopback HTTP helper invokes the signed app so the pairing key stays in Keychain.

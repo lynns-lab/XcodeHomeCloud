@@ -1,5 +1,7 @@
 import Foundation
+import RunnerBuildKit
 import Testing
+import XcodeHomeCloudKit
 import XcodeRunnerHostProtocol
 import XcodeRunnerHostSupport
 import XcodeRunnerKit
@@ -222,6 +224,15 @@ struct HostSettingsBridgeTests {
         let failed = RunnerMacStatus(id: id, name: "Runner", slots: .init(state: "unknown", reason: "Timeout"))
         #expect(merged.withNativeCapacity(from: [failed]).publicVM?.state == .offline)
         #expect(HostControl.Runners.summary(merged).contains("owner/Project"))
+        let group = HostControl.Runners.Group(host: "Host", runnerMacs: [merged], error: "One peer was unreachable.")
+        let inventory = try RunnerInventory(report: encoder.encode([group]))
+        #expect(inventory.warning == group.error)
+        let observed = try #require(inventory.runners.first)
+        #expect(observed.slots == merged.slots && observed.publicVM?.details?.vmCount == 2)
+        #expect(observed.publicVM?.state == shared.state.rawValue)
+        let failure = HostControl.Runners.Group(host: "Host", runnerMacs: nil, error: "Offline")
+        #expect(try RunnerInventory.failureReason(encoder.encode([failure])) == "Offline")
+        #expect(throws: (any Error).self) { _ = try RunnerInventory(report: Data("[]".utf8)) }
         let live = try fields(HostControl.Status.Output(dedicated))
         #expect(live["status"] as? [String: [String: String]] == ["online": [:]])
         let vm = try #require(live["publicVM"] as? [String: Any])

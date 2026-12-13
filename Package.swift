@@ -5,6 +5,7 @@ let package = Package(
     name: "XcodeRunnerKit",
     platforms: [.macOS(.v26)],
     products: [
+        .library(name: "XcodeHomeCloudKit", targets: ["XcodeHomeCloudKit"]),
         .library(name: "XcodeRunnerKit", targets: ["XcodeRunnerKit"]),
         .executable(name: "xcode-runner", targets: ["XcodeRunnerTool"]),
         // The CLI's implementation, linked by the xcode-runner tool that the host app embeds. Not a supported library API.
@@ -28,6 +29,13 @@ let package = Package(
             exclude: ["README.md"],
             swiftSettings: [.swiftLanguageMode(.v6), .defaultIsolation(nil)]
         ),
+        .target(name: "ComputeKit", dependencies: ["XcodeRunnerKit"]),
+        .target(name: "RunnerBuildKit", dependencies: [
+            .product(name: "Subprocess", package: "swift-subprocess"),
+        ]),
+        .target(name: "XcodeHomeCloudKit", dependencies: [
+            "ComputeKit", "RunnerBuildKit", .product(name: "Subprocess", package: "swift-subprocess"),
+        ]),
         .target(name: "XcodeRunnerHostProtocol", dependencies: ["XcodeRunnerKit"]),
         .target(name: "ParameterStoreKit", dependencies: ["XcodeRunnerKit", "XcodeRunnerHostProtocol"]),
         .target(name: "SecretsManagerKit", dependencies: [
@@ -62,6 +70,7 @@ let package = Package(
         .target(
             name: "XcodeRunnerCLI",
             dependencies: [
+                "RunnerBuildKit",
                 "ParameterStoreKit",
                 .product(name: "Subprocess", package: "swift-subprocess"),
                 "XcodeRunnerSkill",
@@ -85,6 +94,7 @@ let package = Package(
         .target(
             name: "XcodeRunnerHostApp",
             dependencies: [
+                "ComputeKit", "RunnerBuildKit",
                 "ArtifactStoreKit", "DistributionKit",
                 "ParameterStoreKit", "SecretsManagerKit",
                 "NeoSimulatorDeviceIO",
@@ -112,7 +122,11 @@ let package = Package(
         ),
         .testTarget(
             name: "XcodeRunnerHostTests",
-            dependencies: ["ArtifactStoreKit", "DistributionKit", "ParameterStoreKit", "SecretsManagerKit", "XcodeRunnerHostApp", "XcodeRunnerHostSupport", "XcodeRunnerHostProtocol", "XcodeRunnerGitHub", "XcodeRunnerVM", "XcodeRunnerHostService"],
+            dependencies: [
+                "ComputeKit", "RunnerBuildKit", "XcodeHomeCloudKit", "ArtifactStoreKit", "DistributionKit",
+                "ParameterStoreKit", "SecretsManagerKit", "XcodeRunnerHostApp", "XcodeRunnerHostSupport",
+                "XcodeRunnerHostProtocol", "XcodeRunnerGitHub", "XcodeRunnerVM", "XcodeRunnerHostService",
+            ],
             swiftSettings: [.swiftLanguageMode(.v6), .defaultIsolation(nil)]
         ),
     ]

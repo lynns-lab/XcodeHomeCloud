@@ -3,6 +3,7 @@ import DistributionKit
 import Foundation
 import Network
 import Observation
+import RunnerBuildKit
 import XcodeRunnerGitHub
 import XcodeRunnerHostProtocol
 import XcodeRunnerHostSupport
@@ -143,7 +144,7 @@ final class GitHubHostSettings {
     }
 
     func compilationCacheRepositoryID(for name: String?) async -> Int? {
-        guard let name, PackageFetch.validRepository(name) else { return nil }
+        guard let name, Checkout.validRepository(name) else { return nil }
         if let repository = (repositories + configuration.repositories).first(where: {
             $0.fullName.caseInsensitiveCompare(name) == .orderedSame
         }) { return repository.id }
@@ -962,7 +963,7 @@ extension GitHubHostSettings {
         next: @escaping @Sendable () async throws -> HostLinkRequest
     ) async throws {
         if let packageAccess, !(await packageAccess.isRunning) { await preparePackageAccess() }
-        guard management?.manager == nil, PackageFetch.validRepository(fetch.repository) else {
+        guard management?.manager == nil, Checkout.validRepository(fetch.repository) else {
             throw HostSettingsError("Invalid package fetch for this host.")
         }
         struct Relay: Decodable { let port: UInt16; let authorization: String }

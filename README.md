@@ -8,4 +8,4 @@ XcodeHomeCloud turns your Macs into a shared pool for Xcode builds, tests and Te
 - [Run a GitHub Actions workflow before pushing](Documentation/NativeHost.md#run-a-workflow-from-a-dashboard)
 - [Connect a host to GitHub Actions](Documentation/NativeHost.md#connect-github)
 
-[Swift SDK](Sources/XcodeRunnerKit/README.md) · [Build from source](Documentation/Development.md) · [MIT license](LICENSE)
+[Paired builds in Swift](Documentation/CloudClient.md) · [Local Swift SDK](Sources/XcodeRunnerKit/README.md) · [Build from source](Documentation/Development.md) · [MIT license](LICENSE)
