@@ -5,19 +5,20 @@ import XcodeRunnerHostProtocol
 /// The runner creates the archive without a distribution identity. Only the manager exports and uploads it.
 struct ArchiveTools {
     let root: URL
-    let developer: URL?
+    let developer: String?
+    var lease: Int32?
     var archiveURL: URL { root.appending(path: "App.xcarchive") }
     var options: URL { root.appending(path: "ExportOptions.plist") }
 
-    private func command(_ executable: String, _ arguments: [String], step: String, capture: Bool = false, slot: Int32? = nil) async throws -> String {
+    private func command(_ executable: String, _ arguments: [String], step: String, capture: Bool = false, inheriting descriptor: Int32? = nil) async throws -> String {
         let log = root.appending(path: "build.log")
         let fd = open(log.path, O_WRONLY | O_TRUNC | O_CREAT | O_NOFOLLOW, 0o600)
         guard fd >= 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
         defer { close(fd) }
         var environment = ["HOME": NSHomeDirectory(), "PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "GIT_TERMINAL_PROMPT": "0"]
-        if let developer { environment["DEVELOPER_DIR"] = developer.path }
+        if let developer { environment["DEVELOPER_DIR"] = developer }
         var platform = PlatformOptions()
-        if let slot { platform.inheritRemoteOperation(slot) }
+        if let lease { platform.inheritRemoteOperation(lease, slot: descriptor) }
         let process = try await Subprocess.run(.path(.init(executable)), arguments: .init(arguments),
             environment: .custom(Dictionary(uniqueKeysWithValues: environment.map { (Environment.Key(stringLiteral: $0.key), $0.value) })),
             workingDirectory: .init(root.path), platformOptions: platform,
@@ -47,7 +48,7 @@ struct ArchiveTools {
         try FileManager.default.createDirectory(at: checkout, withIntermediateDirectories: false)
         _ = try await command("/usr/bin/tar", ["-xzf", source.path, "-C", checkout.path, "--strip-components", "1"], step: "Open checkout")
         let args = try Self.buildArguments(job, source: checkout, root: root)
-        _ = try await command("/usr/bin/xcodebuild", args, step: "Archive", slot: slot)
+        _ = try await command("/usr/bin/xcodebuild", args, step: "Archive", inheriting: slot)
         _ = try await command("/usr/bin/ditto", ["-c", "-k", "--keepParent", archiveURL.path, zip.path], step: "Save archive")
     }
 
@@ -110,13 +111,24 @@ struct ArchiveTools {
         return ipa
     }
 
-    func upload(_ ipa: URL, credentials: StoreCredentials) async throws {
-        let keys = root.appending(path: "private_keys")
-        try FileManager.default.createDirectory(at: keys, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
-        let file = keys.appending(path: "AuthKey_\(credentials.key).p8")
-        try credentials.pem.write(to: file, options: .withoutOverwriting)
-        defer { try? FileManager.default.removeItem(at: file) }
+    @MainActor func upload(_ ipa: URL, credentials: StoreCredentials, willSend: @MainActor () async throws -> Void) async throws {
+        // altool accepts a descriptor path. Unlink the file before putting key bytes in it, including on crash.
+        let key = try Self.authenticationFile(credentials.pem)
+        defer { try? key.close() }
+        try await willSend()
         _ = try await command("/usr/bin/xcrun", ["altool", "--upload-package", ipa.path,
-            "--api-key", credentials.key, "--api-issuer", credentials.issuer.uuidString.lowercased()], step: "Upload")
+            "--p8-file-path", "/dev/fd/\(key.fileDescriptor)", "--api-key", credentials.key,
+            "--api-issuer", credentials.issuer.uuidString.lowercased()], step: "Upload", inheriting: key.fileDescriptor)
+    }
+
+    static func authenticationFile(_ data: Data) throws -> FileHandle {
+        var name = Array(URL.temporaryDirectory.appending(path: "xhr-upload-XXXXXX").path.utf8CString)
+        let fd = mkstemp(&name)
+        guard fd >= 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        guard unlink(name) == 0, fcntl(fd, F_SETFD, FD_CLOEXEC) == 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
+        try handle.write(contentsOf: data)
+        try handle.seek(toOffset: 0)
+        return handle
     }
 }

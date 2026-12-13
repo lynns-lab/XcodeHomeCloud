@@ -30,8 +30,8 @@ struct StoreCredentials: Codable {
     let issuer: UUID
     let pem: Data
 
-    static func store(for repository: Int) -> KeychainSecretStore {
-        KeychainSecretStore(service: "lynnpd.xcodehomerunner.distribution", hostRoot: HostInstallation().hostRoot,
+    static func store(for repository: Int, root: URL) -> KeychainSecretStore {
+        KeychainSecretStore(service: "lynnpd.xcodehomerunner.distribution", hostRoot: root,
                             name: "appstore-\(repository)")
     }
 
@@ -55,8 +55,8 @@ struct AppStoreConnect {
     let credentials: StoreCredentials
     let session: URLSession
 
-    init(_ env: SigningEnvironment) throws {
-        guard let data = try StoreCredentials.store(for: env.id).read() else {
+    init(_ env: SigningEnvironment, root: URL) throws {
+        guard let data = try StoreCredentials.store(for: env.id, root: root).read() else {
             throw HostSettingsError("Register an App Store Connect key in the managing host.")
         }
         credentials = try JSONDecoder().decode(StoreCredentials.self, from: data)

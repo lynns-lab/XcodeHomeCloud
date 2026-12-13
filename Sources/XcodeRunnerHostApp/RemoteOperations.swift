@@ -532,6 +532,22 @@ final class RemoteOperations {
         }
     }
 
+    func withArchiveWorkspace<Value>(_ operation: (URL, Int32) async throws -> Value) async throws -> Value {
+        guard let storage else { throw HostSettingsError("No build storage available.") }
+        try await Self.requireStorage(storage)
+        let allocation = try await operationStorage.prepare(in: storage, repository: "Distribution", workflow: false)
+        do {
+            let value = try await operation(allocation.checkout.url, allocation.lease.fileDescriptor)
+            let warnings = await operationStorage.finish(allocation)
+            for message in warnings { Logger().error("Archive cleanup deferred: \(message, privacy: .private)") }
+            return value
+        } catch {
+            let warnings = await operationStorage.finish(allocation)
+            guard !warnings.isEmpty else { throw error }
+            throw HostSettingsError(([error.localizedDescription] + warnings).joined(separator: " "))
+        }
+    }
+
     func recoverLeftovers() async {
         guard let storage else { return }
         await operationStorage.recover(in: storage)

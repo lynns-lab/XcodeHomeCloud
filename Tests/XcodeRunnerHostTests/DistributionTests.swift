@@ -21,8 +21,9 @@ struct DistributionTests {
             return (try await LocalDistributionService.digest(file), "Private Mac")
         }
 
-        func upload(_ plan: ArchivePlan, file: URL, digest: String) async throws {
-            if refuse { throw UploadPreparationFailure(errorDescription: "No certificate") }
+        func upload(_ plan: ArchivePlan, file: URL, digest: String, willSend: @MainActor () async throws -> Void) async throws {
+            if refuse { throw HostSettingsError("No certificate") }
+            try await willSend()
             uploads += 1
             if disconnect { throw HostLinkError.timedOut }
         }
@@ -85,8 +86,10 @@ struct DistributionTests {
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
         let service = Service()
-        let manager = DistributionManager(root: root, service: service)
         let initial = run()
+        let settings = DistributionLedger(environments: [initial.plan.environment])
+        try JSONEncoder().encode(settings).write(to: root.appending(path: "Distribution.json"))
+        let manager = DistributionManager(root: root, service: service)
         try await manager.execute(initial) { _ in }
         var archive = try #require(manager.ledger.runs.first)
         #expect(archive.canUpload && archive.stage == .archived)
@@ -110,7 +113,17 @@ struct DistributionTests {
         await restored.check(unknown)
         #expect(restored.ledger.runs.first?.stage == .compliance)
         service.status = .init(id: "build", processing: "VALID", beta: "READY_FOR_BETA_TESTING")
+        let file = root.appending(path: "Distribution.json")
+        let original = root.appending(path: "Saved.json")
+        try FileManager.default.moveItem(at: file, to: original)
+        try FileManager.default.createDirectory(at: file, withIntermediateDirectories: false)
         await restored.maintain()
+        #expect(restored.issue != nil)
+        #expect(restored.ledger.runs.first?.stage == .compliance)
+        try FileManager.default.removeItem(at: file)
+        try FileManager.default.moveItem(at: original, to: file)
+        await restored.maintain()
+        #expect(restored.issue == nil)
         #expect(restored.ledger.runs.first?.stage == .ready)
         #expect(service.builds == 1 && service.uploads == 1)
     }
@@ -130,6 +143,45 @@ struct DistributionTests {
         try await manager.execute(item) { _ in }
         #expect(service.uploads == 0)
         #expect(manager.ledger.runs.first?.message?.contains("changed") == true)
+    }
+
+    @Test func releasePermissionIsCheckedAfterSigningAndBeforeTransfer() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let service = Service()
+        let manager = DistributionManager(root: root, service: service)
+        var initial = run()
+        initial.plan.delivery = .standard
+        var checks = 0
+        try await manager.execute(initial) { _ in
+            checks += 1
+            if checks == 3 {
+                let restored = DistributionManager(root: root, service: service)
+                #expect(restored.ledger.runs.first?.canUpload == true)
+                throw HostSettingsError("Unpaired during export")
+            }
+        }
+        #expect(manager.ledger.runs.first?.stage == .failed)
+        #expect(manager.ledger.runs.first?.message == "Unpaired during export")
+        #expect(service.uploads == 0)
+    }
+
+    @Test func anArchiveKeepsItsVersionAfterSettingsChange() throws {
+        let item = run()
+        var next = item.plan.environment
+        next.revision = UUID()
+        next.version = "2.0"
+        next.retentionDays = 2
+        next.keyID = "ROTATED"
+        let resumed = try item.resumed(with: next, forUpload: true)
+        #expect(resumed.environment.keyID == "ROTATED")
+        #expect(resumed.version == item.plan.version)
+        next.branch = "different"
+        #expect(throws: HostSettingsError.self) { _ = try item.resumed(with: next, forUpload: true) }
+        #expect(try item.resumed(with: next, forUpload: false).version == item.plan.version)
+        next.appID = "4321"
+        #expect(throws: HostSettingsError.self) { _ = try item.resumed(with: next, forUpload: false) }
     }
 
     @Test func interruptionAfterExportDoesNotAutomaticallyRepeatTheUpload() {

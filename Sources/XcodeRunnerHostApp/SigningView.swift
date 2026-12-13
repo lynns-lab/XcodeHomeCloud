@@ -61,7 +61,7 @@ struct SigningView: View {
                         }
                 }
             }
-            if let error = settings?.distribution.issue ?? issue { ErrorText(error) }
+            if let error = issue ?? settings?.distribution.issue { ErrorText(error) }
         }
         .formStyle(.grouped).textSelection(.enabled).disabled(removing)
         .sheet(item: $editing) { entry in

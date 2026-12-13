@@ -281,12 +281,14 @@ struct HostPairingTests {
         }
         var callers = started.stream.makeAsyncIterator()
         _ = await callers.next()
-        let options = [HostJobOptions.Entry(name: "LANG", value: "fr")]
+        let options = [HostJobOptions.Entry(name: "DEVELOPER_DIR", value: "")]
         try manager.saveJobOptions([.environment: options])
         resumeRead.continuation.finish()
         let reports = try await [one.value, two.value]
         #expect(concurrentReads.withLock { $0 } == 1)
         #expect(reports.allSatisfy { $0.jobOptions?.environment == options })
+        #expect(try manager.distributionDeveloperDirectory() == "")
+        #expect(try worker.distributionDeveloperDirectory() == "")
         await worker.management.shutDown()
         await macs.shutDown()
     }

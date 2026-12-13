@@ -28,12 +28,8 @@ enum ArchiveEvent: Codable, Sendable {
 protocol DistributionService {
     func latest(_ environment: SigningEnvironment) async throws -> Int
     func build(_ plan: ArchivePlan, to file: URL) async throws -> (digest: String, runner: String)
-    func upload(_ plan: ArchivePlan, file: URL, digest: String) async throws
+    func upload(_ plan: ArchivePlan, file: URL, digest: String, willSend: @MainActor () async throws -> Void) async throws
     func status(_ plan: ArchivePlan) async throws -> TestFlightStatus?
-}
-
-struct UploadPreparationFailure: LocalizedError {
-    let errorDescription: String?
 }
 
 struct LocalDistributionService: DistributionService {
@@ -48,18 +44,22 @@ struct LocalDistributionService: DistributionService {
     }
 
     func latest(_ environment: SigningEnvironment) async throws -> Int {
-        try await AppStoreConnect(environment).latest(environment)
+        try await AppStoreConnect(environment, root: settings.installation.hostRoot).latest(environment)
     }
 
     func status(_ plan: ArchivePlan) async throws -> TestFlightStatus? {
-        try await AppStoreConnect(plan.environment).status(plan)
+        try await AppStoreConnect(plan.environment, root: settings.installation.hostRoot).status(plan)
     }
 
     func build(_ plan: ArchivePlan, to file: URL) async throws -> (digest: String, runner: String) {
-        let directory = file.deletingLastPathComponent()
-        let tar = directory.appending(path: plan.id.uuidString + ".tar.gz")
-        try await settings.github.downloadRelease(plan, to: tar)
-        defer { try? FileManager.default.removeItem(at: tar) }
+        try await settings.operations.withArchiveWorkspace { folder, _ in
+            let tar = folder.appending(path: "Source.tar.gz")
+            try await settings.github.downloadRelease(plan, to: tar)
+            return try await schedule(plan, tar: tar, file: file)
+        }
+    }
+
+    private func schedule(_ plan: ArchivePlan, tar: URL, file: URL) async throws -> (digest: String, runner: String) {
         let job = ArchiveJob(plan)
         let peers = settings.managedMacs
         while true {
@@ -72,6 +72,9 @@ struct LocalDistributionService: DistributionService {
                 }
                 if let mac {
                     guard let endpoint = peers.endpoint(for: mac) else { continue }
+                    do { _ = try await peers.synchronizedSettings(of: mac, at: endpoint) }
+                    catch { reasons.append("\(mac.name): \(error.localizedDescription)"); continue }
+                    try Task.checkCancellation()
                     do {
                         let digest = try await Self.remote(job, source: tar, to: file, mac: mac, endpoint: endpoint)
                         return (digest, mac.name)
@@ -141,26 +144,26 @@ struct LocalDistributionService: DistributionService {
         }
     }
 
-    func upload(_ plan: ArchivePlan, file: URL, digest: String) async throws {
-        let work = URL.temporaryDirectory.appending(path: UUID().uuidString)
-        let store: AppStoreConnect
-        let package: URL
-        let tools = ArchiveTools(root: work, developer: try settings.installation.developerDirectory())
-        defer { try? FileManager.default.removeItem(at: work) }
-        do {
-            try FileManager.default.createDirectory(at: work, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+    func upload(_ plan: ArchivePlan, file: URL, digest: String, willSend: @MainActor () async throws -> Void) async throws {
+        let store = try AppStoreConnect(plan.environment, root: settings.installation.hostRoot)
+        let developer = try settings.distributionDeveloperDirectory()
+        try await settings.operations.withArchiveWorkspace { work, lease in
+            let tools = ArchiveTools(root: work, developer: developer, lease: lease)
             let copy = work.appending(path: "Archive.zip")
             try FileManager.default.copyItem(at: file, to: copy)
             guard try await Self.digest(copy) == digest else { throw HostSettingsError("Archive changed before signing.") }
-            store = try AppStoreConnect(plan.environment)
-            package = try await tools.prepareUpload(plan, zip: copy)
+            let package = try await tools.prepareUpload(plan, zip: copy)
             guard try await store.status(plan) == nil else { throw HostSettingsError("The build is already on App Store Connect.") }
-        } catch { throw UploadPreparationFailure(errorDescription: error.localizedDescription) }
-        try await tools.upload(package, credentials: store.credentials)
+            try await tools.upload(package, credentials: store.credentials, willSend: willSend)
+        }
     }
 }
 
 extension HostSettingsModel {
+    func distributionDeveloperDirectory() throws -> String? {
+        try optionsForJobs().values(for: .environment)["DEVELOPER_DIR"] ?? installation.developerDirectory()?.path
+    }
+
     func archiveSlot() async throws -> HostExecutionPool.Reservation {
         guard !isPaused, hostState == .running, let storage = operations.storage else {
             throw HostSettingsError("The runner is paused or unavailable.")
@@ -175,13 +178,13 @@ extension HostSettingsModel {
     }
 
     func runArchive(_ job: ArchiveJob, slot: HostExecutionPool.Reservation, source: URL, result: URL) async throws {
-        guard let storage = operations.storage, !isPaused else { throw HostSettingsError("Runner unavailable.") }
-        let root = storage.workDirectory.appending(path: UUID().uuidString)
-        let developer = try installation.developerDirectory()
-        try await slot.withDescriptor { descriptor in
-            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-            defer { try? FileManager.default.removeItem(at: root) }
-            try await ArchiveTools(root: root, developer: developer).archive(job, source: source, zip: result, slot: descriptor)
+        guard !isPaused else { throw HostSettingsError("Runner unavailable.") }
+        let developer = try distributionDeveloperDirectory()
+        try await operations.withArchiveWorkspace { root, lease in
+            try await slot.withDescriptor { descriptor in
+                try await ArchiveTools(root: root, developer: developer, lease: lease)
+                    .archive(job, source: source, zip: result, slot: descriptor)
+            }
         }
     }
 
@@ -189,24 +192,22 @@ extension HostSettingsModel {
                        reply: @escaping @Sendable (HostLinkReply) async throws -> Void) async throws {
         do {
             let slot = try await archiveSlot()
-            guard let storage = operations.storage else { throw HostSettingsError("No build storage available.") }
-            let folder = storage.workDirectory.appending(path: UUID().uuidString)
-            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-            defer { try? FileManager.default.removeItem(at: folder) }
-            let source = folder.appending(path: "Source.tar.gz")
-            let result = folder.appending(path: "Archive.zip")
-            let output = try LocalDistributionService.output(source)
-            try await reply(.archiveEvent(.accepted))
-            while true {
-                guard case .archiveChunk(let bytes) = try await HostLink.within(.seconds(60), next) else { throw HostLinkError.unexpectedReply }
-                if bytes.isEmpty { break }
-                try output.write(contentsOf: bytes)
+            try await operations.withArchiveWorkspace { folder, _ in
+                let source = folder.appending(path: "Source.tar.gz")
+                let result = folder.appending(path: "Archive.zip")
+                let output = try LocalDistributionService.output(source)
+                try await reply(.archiveEvent(.accepted))
+                while true {
+                    guard case .archiveChunk(let bytes) = try await HostLink.within(.seconds(60), next) else { throw HostLinkError.unexpectedReply }
+                    if bytes.isEmpty { break }
+                    try output.write(contentsOf: bytes)
+                }
+                try output.close()
+                try await self.runArchive(job, slot: slot, source: source, result: result)
+                let digest = try await LocalDistributionService.digest(result)
+                try await LocalDistributionService.stream(result) { data in try await reply(.archiveEvent(.bytes(data))) }
+                try await reply(.archiveEvent(.finished(digest)))
             }
-            try output.close()
-            try await runArchive(job, slot: slot, source: source, result: result)
-            let digest = try await LocalDistributionService.digest(result)
-            try await LocalDistributionService.stream(result) { data in try await reply(.archiveEvent(.bytes(data))) }
-            try await reply(.archiveEvent(.finished(digest)))
         } catch HostAvailability.busy { try await reply(.archiveEvent(.busy)) }
         catch { try await reply(.refused(error.localizedDescription)) }
     }

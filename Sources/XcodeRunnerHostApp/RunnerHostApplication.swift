@@ -960,6 +960,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate {
                     print("VM cleanup did not finish before host shutdown.")
                 }
             }
+            await settings.distribution.shutdown()
             await settings.github.shutDown()
             await settings.management.shutDown()
             await settings.managedMacsRelay.shutDown()
