@@ -787,6 +787,7 @@ enum RemoteOperationClient {
     /// Throws `HostLinkError.incompatible` when the host runs a version of the app whose messages this Mac does not
     /// read.
     static func find(_ host: PairedMac) async throws -> NWEndpoint {
+        guard !host.pairing.needsPairing else { throw HostLinkError.rejected }
         let identifier = host.id.uuidString
         let browser = NetworkBrowser(for: .bonjour(HostLink.managementService, includeTxtRecord: true))
         let found: (endpoint: NWEndpoint, version: Int)
@@ -899,7 +900,7 @@ enum RemoteOperationClient {
         let operation = RemoteOperation(
             repository: checkout.repository, name: checkout.name, directory: checkout.directory, command: command,
             submission: submission,
-            supportsKeepalive: version >= RemoteOperation.keepaliveVersion ? true : nil,
+            supportsKeepalive: true,
             submissionHold: await hold?.token,
             githubRepository: checkout.githubRepository
         )

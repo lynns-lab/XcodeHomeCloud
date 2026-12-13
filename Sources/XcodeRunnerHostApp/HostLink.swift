@@ -3,6 +3,7 @@ import Foundation
 import Network
 import Security
 import Synchronization
+import X509
 import XcodeRunnerHostProtocol
 import XcodeRunnerHostSupport
 import XcodeRunnerKit
@@ -18,18 +19,38 @@ enum PairingRole: String, Codable, Sendable {
 /// A pairing between two Macs, kept by both of them: a managing host and a Mac it manages, or a dashboard and a host
 /// it shows.
 struct HostPairing: Codable, Equatable, Identifiable, Sendable {
-    /// Names this pairing on each connection as the TLS pre-shared key identity.
+    /// Identifies this pairing in Bonjour and in both connection proofs.
     let id: UUID
     /// The other Mac's computer name when they paired.
     let name: String
-    let key: Data
+    // Management and pending runner removals depend on the stored Mac identities. Keep them even
+    // without a current credential, but never accept the former TLS PSK as an X-Wing pairing key.
+    let key: Data?
+    private enum CodingKeys: String, CodingKey {
+        case id, name
+        case key = "xWingKey"
+    }
 
-    var symmetricKey: SymmetricKey { SymmetricKey(data: key) }
+    var needsPairing: Bool { key?.count != 32 }
+
+    var symmetricKey: SymmetricKey {
+        get throws {
+            guard let key, !needsPairing else { throw HostLinkError.rejected }
+            return SymmetricKey(data: key)
+        }
+    }
+
+    /// The reverse service on the managing Mac must not authenticate as the runner it manages.
+    var managerKey: SymmetricKey {
+        get throws {
+            try HKDF<SHA256>.deriveKey(inputKeyMaterial: symmetricKey, info: Data("XcodeHomeRunner to manager".utf8), outputByteCount: 32)
+        }
+    }
 
     func sendToManager(_ request: HostLinkRequest, timeout: Duration = HostLink.requestTimeout) async throws -> HostLinkReply {
         let endpoint = NWEndpoint.service(name: PackageFetch.serviceName(id), type: HostLink.managementService,
                                           domain: "local.", interface: nil)
-        return try await HostLink.send(request, to: endpoint, key: symmetricKey, identity: id.uuidString, timeout: timeout)
+        return try await HostLink.send(request, to: endpoint, key: managerKey, identity: id.uuidString, timeout: timeout)
     }
 }
 
@@ -165,7 +186,6 @@ enum RemoteOperationRequest: Codable, Sendable {
 
 /// An operation that a dashboard asks a host to run with a snapshot of its checkout.
 struct RemoteOperation: Equatable, Sendable {
-    static let keepaliveVersion = 24
     static let keepaliveInterval = Duration.seconds(5)
     static let keepaliveTimeout = Duration.seconds(60)
 
@@ -330,20 +350,17 @@ enum HostLinkReply: Codable, Sendable {
 
 /// A message from the Mac that asks to pair to a Mac that waits to pair.
 enum PairingRequest: Codable, Sendable {
-    /// Commits to the asking Mac's public key, and sends the other values that the code covers, before the Mac sends
-    /// its key. Someone in between then has to choose every value before learning the one that decides the code.
-    ///
-    /// - Parameter version: The version of the asking Mac's messages. A Mac from before messages carried a version
-    ///   sends none.
-    case begin(commitment: Data, pairingID: UUID, requesterName: String, role: PairingRole, version: Int?)
-    case reveal(publicKey: Data)
+    /// The requester commits to a random nonce before seeing the Mac's encapsulation. Neither Mac can
+    /// choose its contribution after learning all the inputs to the six-digit code.
+    case begin(publicKey: Data, commitment: Data, pairingID: UUID, requesterName: String, role: PairingRole, version: Int)
+    case reveal(nonce: Data)
     /// Sent after the person confirms on the asking Mac that both Macs show the same code.
     case confirm(Data)
 }
 
 enum PairingReply: Codable, Sendable {
     /// `hostID` stays the same when the Mac pairs again, so the asking Mac replaces its earlier pairing.
-    case publicKey(Data, name: String, hostID: UUID)
+    case encapsulation(Data, name: String, hostID: UUID)
     /// Sent after the person allows the pairing on the Mac and the Mac saves it.
     case paired(Data)
     case refused(String)
@@ -389,13 +406,14 @@ struct Versioned<Payload: Codable & Sendable>: Codable, Sendable {
 }
 
 enum HostLinkError: LocalizedError, Equatable {
-    /// The TLS handshake failed: the other Mac does not have this key.
+    /// The other Mac did not prove possession of the pairing key on this connection.
     case rejected
     /// The other Mac runs another version of the app, and one of the Macs could not read the other's message.
     case incompatible(VersionMismatch)
     case unreachable(String)
     case timedOut
     case refused(String)
+    case messageTooLarge(limit: Int)
     case unexpectedReply
 
     var isConnectionFailure: Bool {
@@ -406,23 +424,18 @@ enum HostLinkError: LocalizedError, Equatable {
     }
 
     init(_ error: NWError) {
-        // A Mac that stops listening while the connection is made closes it in the handshake without an alert. A Mac
-        // without the key answers with one.
-        if case .tls(let status) = error, status != errSSLClosedNoNotify {
-            self = .rejected
-        } else {
-            self = .unreachable(error.localizedDescription)
-        }
+        self = .unreachable(error.localizedDescription)
     }
 
     var errorDescription: String? {
         switch self {
-        case .rejected: "The Mac did not accept the key."
+        case .rejected: "Could not verify the pairing. Disconnect the Macs and pair them again."
         case .incompatible(.older): "The Mac runs an older version of XcodeHomeRunner. Update it."
         case .incompatible(.newer): "The Mac runs a newer version of XcodeHomeRunner. Update this Mac."
         case .unreachable(let message): "The Mac could not be reached: \(message)"
         case .timedOut: "The Mac did not answer."
         case .refused(let message): message
+        case .messageTooLarge(let limit): "A message exceeded the limit of \(limit) bytes."
         case .unexpectedReply: "The Mac sent an unexpected reply."
         }
     }
@@ -436,41 +449,34 @@ struct PairingAgreement: Sendable {
         case mac
     }
 
-    /// The pre-shared key for the paired Macs' connections. It never crosses the network.
+    /// The pairing key stays in the Keychain. It never crosses the network.
     let key: Data
-    /// Six digits that both Macs show. Anyone else taking part in the exchange changes the code on at least one Mac.
     let code: String
     private let confirmationKey: SymmetricKey
 
-    init(privateKey: Curve25519.KeyAgreement.PrivateKey, peerPublicKey: Data, transcript: Data) throws {
-        let secret = try privateKey.sharedSecretFromKeyAgreement(
-            with: Curve25519.KeyAgreement.PublicKey(rawRepresentation: peerPublicKey)
-        )
-        let salt = Data(SHA256.hash(data: transcript))
+    init(
+        secret: SymmetricKey, binding: Data, publicKey: Data, nonce: Data, encapsulation: Data,
+        pairingID: UUID, requesterName: String, role: PairingRole, version: Int, macName: String, hostID: UUID
+    ) {
+        let parts = [
+            binding, publicKey, nonce, encapsulation, Data(pairingID.uuidString.utf8), Data(requesterName.utf8),
+            Data(role.rawValue.utf8), Data(String(version).utf8), Data(macName.utf8), Data(hostID.uuidString.utf8),
+        ]
+        var transcript = SHA256()
+        for part in parts {
+            withUnsafeBytes(of: UInt64(part.count).bigEndian) { transcript.update(bufferPointer: $0) }
+            transcript.update(data: part)
+        }
+        let salt = Data(transcript.finalize())
         func derive(_ purpose: String) -> SymmetricKey {
-            secret.hkdfDerivedSymmetricKey(
-                using: SHA256.self, salt: salt, sharedInfo: Data("XcodeHomeRunner \(purpose)".utf8), outputByteCount: 32
+            HKDF<SHA256>.deriveKey(
+                inputKeyMaterial: secret, salt: salt, info: Data("XcodeHomeRunner \(purpose)".utf8), outputByteCount: 32
             )
         }
         key = derive("management key").withUnsafeBytes { Data($0) }
         confirmationKey = derive("pairing confirmation")
-        let digest = SHA256.hash(data: Data("XcodeHomeRunner pairing code".utf8) + transcript)
-        code = String(format: "%06d", digest.prefix(4).reduce(UInt32(0)) { $0 << 8 | UInt32($1) } % 1_000_000)
-    }
-
-    /// Every value exchanged while pairing, so that a changed value changes the code.
-    static func transcript(
-        commitment: Data, requesterKey: Data, macKey: Data, pairingID: UUID, requesterName: String, role: PairingRole,
-        macName: String, hostID: UUID
-    ) -> Data {
-        let parts = [
-            commitment, requesterKey, macKey, Data(pairingID.uuidString.utf8), Data(requesterName.utf8),
-            Data(role.rawValue.utf8), Data(macName.utf8), Data(hostID.uuidString.utf8),
-        ]
-        return parts.reduce(into: Data()) { transcript, part in
-            withUnsafeBytes(of: UInt32(part.count).bigEndian) { transcript.append(contentsOf: $0) }
-            transcript.append(part)
-        }
+        let digits = derive("pairing code").withUnsafeBytes { $0.prefix(4).reduce(UInt32(0)) { $0 << 8 | UInt32($1) } }
+        code = String(format: "%06d", digits % 1_000_000)
     }
 
     /// Shows the other Mac that this Mac derived the same keys.
@@ -507,13 +513,12 @@ enum HostLink {
     /// - A new value in a reply or a report is optional.
     /// - A state that a report names is a type that keeps a raw value it does not know, as `HostState` does. Enums
     ///   that reports carry gain no cases.
-    static let version = 44
-    /// The oldest version whose messages this version reads. A Mac that runs an earlier one is shown as running
-    /// another version, and the Macs do not pair. Versions before 7 answered only their own version.
+    static let version = 45
+    /// Version 44 introduced TLS 1.3 channel binding and X-Wing pairing. Earlier peers cannot authenticate.
     ///
     /// Raise it to `version` only with a change that cannot keep to the rules above.
-    static let oldestVersion = 7
-    /// A connection whose key the other Mac rejects keeps waiting instead of failing, so requests stop after this long.
+    static let oldestVersion = 44
+    /// Bound the handshake even when the peer never answers.
     static let requestTimeout = Duration.seconds(10)
 
     /// A run lasting a full retry interval ends the previous streak of short-lived attempts.
@@ -541,35 +546,109 @@ enum HostLink {
         }
     }
 
-    typealias ServerProtocol = Coder<Versioned<HostLinkReply>, Versioned<HostLinkRequest>, NetworkJSONCoder>
-    typealias ClientProtocol = Coder<Versioned<HostLinkRequest>, Versioned<HostLinkReply>, NetworkJSONCoder>
-    typealias PairingServerProtocol = Coder<PairingReply, PairingRequest, NetworkJSONCoder>
-
-    /// TLS with the pairing key as the pre-shared key. The ephemeral ECDH exchange keeps recorded connections secret
-    /// if the key leaks later. Network.framework negotiates external pre-shared keys only up to TLS 1.2.
-    static func tlsParameters(key: SymmetricKey, identity: String) -> NWParameters {
-        let tls = NWProtocolTLS.Options()
-        let options = tls.securityProtocolOptions
-        let keyData = key.withUnsafeBytes { DispatchData(bytes: $0) }
-        let identityData = Data(identity.utf8).withUnsafeBytes { DispatchData(bytes: $0) }
-        sec_protocol_options_add_pre_shared_key(options, keyData as __DispatchData, identityData as __DispatchData)
-        sec_protocol_options_set_max_tls_protocol_version(options, .TLSv12)
-        sec_protocol_options_append_tls_ciphersuite(
-            options, tls_ciphersuite_t(rawValue: UInt16(TLS_ECDHE_PSK_WITH_CHACHA20_POLY1305_SHA256))!
+    /// A listener needs a signing identity for TLS 1.3. It lives only as long as the listener.
+    /// The peers authenticate the TLS channel using the pairing code or the stored key (RFC 9266).
+    static func serverTLS() throws -> TLS {
+        let attributes: [CFString: Any] = [kSecAttrKeyType: kSecAttrKeyTypeECSECPrimeRandom, kSecAttrKeySizeInBits: 256]
+        var error: Unmanaged<CFError>?
+        guard let key = SecKeyCreateRandomKey(attributes as CFDictionary, &error) else {
+            if let error { throw error.takeRetainedValue() }
+            throw HostLinkError.unreachable("Could not generate the TLS signing key.")
+        }
+        let signingKey = try Certificate.PrivateKey(key)
+        let name = try DistinguishedName { CommonName("XcodeHomeRunner") }
+        let now = Date()
+        let certificate = try Certificate(
+            version: .v3, serialNumber: .init(), publicKey: signingKey.publicKey,
+            notValidBefore: now, notValidAfter: now.addingTimeInterval(365 * 24 * 60 * 60),
+            issuer: name, subject: name, signatureAlgorithm: .ecdsaWithSHA256, extensions: .init(),
+            issuerPrivateKey: signingKey
         )
-        return NWParameters(tls: tls)
+        guard let identity = SecIdentityCreate(nil, try SecCertificate.makeWithCertificate(certificate), key),
+              let local = sec_identity_create(identity) else {
+            throw HostLinkError.unreachable("Could not create the TLS identity.")
+        }
+        return TLS().version(min: .TLSv13).earlyDataEnabled(false).ticketsEnabled(false).localIdentity(local)
     }
 
-    static func clientParameters(key: SymmetricKey, identity: String, operation: Bool = false) -> NWParametersBuilder<ClientProtocol> {
+    static func clientTLS(operation: Bool = false) -> TLS {
         let tcp = operation ? TCP().keepalive(idleTimeInSeconds: 5, count: 12, intervalInSeconds: 5).retransmitConnectionDropTime(60) : TCP()
-        return .parameters(initialParameters: tlsParameters(key: key, identity: identity)) {
-            Coder(sending: Versioned<HostLinkRequest>.self, receiving: Versioned<HostLinkReply>.self, using: .json) { tcp }
+        // Bonjour names and the temporary certificate are not trust anchors. Check the channel proof
+        // before sending even the first request, including on connections initiated by a runner.
+        return TLS { tcp }.version(min: .TLSv13).earlyDataEnabled(false).ticketsEnabled(false).peerAuthentication(.none)
+    }
+
+    static func channelBinding(_ connection: NetworkConnection<TLS>) throws -> Data {
+        let label = "EXPORTER-Channel-Binding"
+        guard let tls = connection.metadata(definition: NWProtocolTLS.definition) as? NWProtocolTLS.Metadata,
+              let bytes = sec_protocol_metadata_create_secret(tls.securityProtocolMetadata, label.utf8.count, label, 32)
+        else { throw HostLinkError.unreachable("Could not obtain the TLS channel binding.") }
+        return Data(bytes as DispatchData)
+    }
+
+    // A TLS close can return a short final buffer. Check its length before interpreting a header.
+    private static func read(_ count: Int, on connection: NetworkConnection<TLS>) async throws -> Data {
+        let bytes = try await connection.receive(exactly: count).content
+        guard bytes.count == count else { throw NWError.posix(.ECONNRESET) }
+        return bytes
+    }
+
+    enum Peer: String {
+        case client, server
+
+        /// Different labels keep one side's proof from serving as the other's.
+        func proofInput(binding: Data, identity: String) -> Data {
+            Data("XcodeHomeRunner \(rawValue)".utf8) + binding + Data(identity.utf8)
         }
     }
 
-    static func serverParameters(key: SymmetricKey, identity: String) -> NWParametersBuilder<ServerProtocol> {
-        .parameters(initialParameters: tlsParameters(key: key, identity: identity)) {
-            Coder(sending: Versioned<HostLinkReply>.self, receiving: Versioned<HostLinkRequest>.self, using: .json) { TCP() }
+    /// Finish a fixed-size exchange before accepting any length or decoding any application data.
+    static func authenticate(_ connection: NetworkConnection<TLS>, key: SymmetricKey, identity: String, as local: Peer) async throws {
+        try await within(requestTimeout) {
+            // The first send/receive starts TLS. The exporter is available once that completes.
+            let hello = Data([1])
+            switch local {
+            case .client: try await connection.send(hello)
+            case .server:
+                guard try await read(hello.count, on: connection) == hello else { throw HostLinkError.rejected }
+            }
+            let binding = try channelBinding(connection)
+            let remote: Peer = local == .client ? .server : .client
+            let input = local.proofInput(binding: binding, identity: identity)
+            let proof = Data(HMAC<SHA256>.authenticationCode(for: input, using: key))
+            if local == .server { try await connection.send(proof) }
+            let received = try await read(proof.count, on: connection)
+            guard HMAC<SHA256>.isValidAuthenticationCode(
+                received, authenticating: remote.proofInput(binding: binding, identity: identity), using: key
+            ) else { throw HostLinkError.rejected }
+            if local == .client { try await connection.send(proof) }
+        }
+    }
+
+    /// Pairing carries names, keys and proofs before the Macs trust one another. Authenticated messages
+    /// also carry workflow definitions (up to 16 MiB of reusable workflows) and reports. Archives and
+    /// package bodies travel in chunks, so neither limit bounds the size of a checkout or result.
+    static let pairingMessageLimit = 64 * 1024
+    static let messageLimit = 64 * 1024 * 1024
+
+    struct Messages<Outgoing: Encodable & Sendable, Incoming: Decodable & Sendable>: Sendable {
+        let connection: NetworkConnection<TLS>
+        let limit: Int
+
+        func send(_ message: Outgoing) async throws {
+            let bytes = try JSONEncoder().encode(message)
+            guard bytes.count <= limit else { throw HostLinkError.messageTooLarge(limit: limit) }
+            let header = withUnsafeBytes(of: UInt32(bytes.count).bigEndian) { Data($0) }
+            try await connection.send(header + bytes)
+        }
+
+        func receive() async throws -> Incoming {
+            let header = try await read(4, on: connection)
+            let length = header.reduce(0) { $0 << 8 | Int($1) }
+            guard length > 0 else { throw HostLinkError.unexpectedReply }
+            guard length <= limit else { throw HostLinkError.messageTooLarge(limit: limit) }
+            let bytes = try await read(length, on: connection)
+            return try JSONDecoder().decode(Incoming.self, from: bytes)
         }
     }
 
@@ -585,8 +664,8 @@ enum HostLink {
         _ request: HostLinkRequest, to endpoint: NWEndpoint, key: SymmetricKey, identity: String,
         version: Int = version, timeout: Duration = requestTimeout
     ) async throws -> HostLinkReply {
-        try await exchange(with: endpoint, key: key, identity: identity, version: version) { exchange in
-            try await within(timeout) {
+        try await within(timeout) {
+            try await exchange(with: endpoint, key: key, identity: identity, version: version) { exchange in
                 try await exchange.send(request)
                 return try await exchange.receive()
             }
@@ -609,15 +688,17 @@ enum HostLink {
         with endpoint: NWEndpoint, key: SymmetricKey, identity: String, version: Int = version, forOperation: Bool = false,
         _ body: @escaping @Sendable (Exchange) async throws -> Result
     ) async throws -> Result {
-        let connection = NetworkConnection(to: endpoint, using: clientParameters(key: key, identity: identity, operation: forOperation))
+        let connection = NetworkConnection(to: endpoint) { clientTLS(operation: forOperation) }
         return try await whileConnected(connection, waitForPath: forOperation) { connection in
-            try await body(Exchange(
+            try await authenticate(connection, key: key, identity: identity, as: .client)
+            let messages = Messages<Versioned<HostLinkRequest>, Versioned<HostLinkReply>>(connection: connection, limit: messageLimit)
+            return try await body(Exchange(
                 send: { request in
                     try Task.checkCancellation()
-                    try await connection.send(Versioned(request, version: version))
+                    try await messages.send(Versioned(request, version: version))
                 },
                 receive: {
-                    let reply = try await connection.receive().content
+                    let reply = try await messages.receive()
                     // A version from before `oldestVersion` answers only its own version.
                     guard reply.version >= oldestVersion else { throw HostLinkError.incompatible(.older) }
                     switch reply.payload {
@@ -656,7 +737,8 @@ enum HostLink {
             _ next: @escaping @Sendable () async throws -> HostLinkRequest
         ) async throws -> Void
     ) async throws {
-        let parameters = serverParameters(key: key, identity: identity).localEndpoint(localEndpoint)
+        let tls = try serverTLS()
+        let parameters = NWParametersBuilder.parameters { tls }.localEndpoint(localEndpoint)
         let listener = try NetworkListener(for: service, using: parameters)
         // A state update queued on the main actor must not publish a port after this attempt has ended.
         let isListening = Mutex(true)
@@ -672,24 +754,26 @@ enum HostLink {
         }
         try await listener.run { connection in
             do {
+                try await authenticate(connection, key: key, identity: identity, as: .server)
+                let messages = Messages<Versioned<HostLinkReply>, Versioned<HostLinkRequest>>(connection: connection, limit: messageLimit)
                 // A request handler can finish after the listener is cancelled. Starting another receive then
                 // can make Network.framework try to set up the cancelled connection again.
                 while !Task.isCancelled {
-                    let message = try await connection.receive().content
+                    let message = try await messages.receive()
                     await connected(message.version)
                     guard message.version >= oldestVersion, let request = message.payload else {
-                        try await connection.send(Versioned(HostLinkReply.unsupported, version: version))
+                        try await messages.send(Versioned(.unsupported, version: version))
                         continue
                     }
-                    // An earlier manager can still administer this Mac but could issue a token for a public repository.
-                    if message.version < 32, case .runners(.installPrivateRunner) = request {
-                        let refusal = HostLinkReply.refused("Update the managing Mac to verify repository visibility and fork approval before registering runners.")
-                        try await connection.send(Versioned(refusal, version: version))
-                        continue
-                    }
-                    try await handle(request, { try await connection.send(Versioned($0, version: version)) }) {
-                        guard let request = try await connection.receive().content.payload else {
-                            try await connection.send(Versioned(HostLinkReply.unsupported, version: version))
+                    try await handle(request, { reply in
+                        do { try await messages.send(Versioned(reply, version: version)) }
+                        catch let error as HostLinkError {
+                            try await messages.send(Versioned(.refused(error.localizedDescription), version: version))
+                            throw error
+                        }
+                    }) {
+                        guard let request = try await messages.receive().payload else {
+                            try await messages.send(Versioned(.unsupported, version: version))
                             throw HostLinkError.unexpectedReply
                         }
                         return request
@@ -711,37 +795,35 @@ enum HostLink {
         at endpoint: NWEndpoint, pairingID: UUID, requesterName: String, role: PairingRole, version: Int = version,
         confirm: @escaping @Sendable (_ macName: String, _ code: String) async throws -> Void
     ) async throws -> (pairing: HostPairing, hostID: UUID) {
-        let connection = NetworkConnection(to: endpoint) {
-            Coder(sending: PairingRequest.self, receiving: PairingReply.self, using: .json) { TCP() }
-        }
+        let connection = NetworkConnection(to: endpoint) { clientTLS() }
         return try await whileConnected(connection) { connection in
-            let privateKey = Curve25519.KeyAgreement.PrivateKey()
+            let messages = Messages<PairingRequest, PairingReply>(connection: connection, limit: pairingMessageLimit)
+            let privateKey = try XWingMLKEM768X25519.PrivateKey()
             let publicKey = privateKey.publicKey.rawRepresentation
-            let commitment = Data(SHA256.hash(data: publicKey))
+            let nonce = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0) }
             let reply = try await within(requestTimeout) {
-                try await connection.send(PairingRequest.begin(
-                    commitment: commitment, pairingID: pairingID, requesterName: requesterName, role: role, version: version
+                try await messages.send(.begin(
+                    publicKey: publicKey, commitment: Data(SHA256.hash(data: nonce)), pairingID: pairingID,
+                    requesterName: requesterName, role: role, version: version
                 ))
-                return try await connection.receive().content
+                return try await messages.receive()
             }
-            guard case .publicKey(let macKey, let macName, let hostID) = reply else { throw unexpected(reply) }
-            try await connection.send(PairingRequest.reveal(publicKey: publicKey))
+            guard case .encapsulation(let encapsulation, let macName, let hostID) = reply else { throw unexpected(reply) }
             let agreement = try PairingAgreement(
-                privateKey: privateKey, peerPublicKey: macKey,
-                transcript: PairingAgreement.transcript(
-                    commitment: commitment, requesterKey: publicKey, macKey: macKey, pairingID: pairingID,
-                    requesterName: requesterName, role: role, macName: macName, hostID: hostID
-                )
+                secret: privateKey.decapsulate(encapsulation), binding: channelBinding(connection),
+                publicKey: publicKey, nonce: nonce, encapsulation: encapsulation, pairingID: pairingID,
+                requesterName: requesterName, role: role, version: version, macName: macName, hostID: hostID
             )
+            try await messages.send(.reveal(nonce: nonce))
             // The Mac can refuse while the person compares the codes here, and the person can allow the pairing on the
             // Mac first.
             let outcome = try await withThrowingTaskGroup(of: PairingReply?.self) { group in
                 group.addTask {
-                    try await within(.seconds(HostManagement.pairingDuration)) { try await connection.receive().content }
+                    try await within(.seconds(HostManagement.pairingDuration)) { try await messages.receive() }
                 }
                 group.addTask {
                     try await confirm(macName, agreement.code)
-                    try await connection.send(PairingRequest.confirm(agreement.proof(from: .requester)))
+                    try await messages.send(.confirm(agreement.proof(from: .requester)))
                     return nil
                 }
                 defer { group.cancelAll() }
@@ -768,7 +850,7 @@ enum HostLink {
     ///
     /// - Parameters:
     ///   - role: What the Mac that pairs may do. A request for another role is refused.
-    ///   - begin: Takes a request before this Mac sends its key, or throws to refuse it.
+    ///   - begin: Takes a request before this Mac encapsulates the secret, or throws to refuse it.
     ///   - allow: Shows the code for a request and returns once the person allows the pairing on this Mac.
     ///   - save: Keeps the pairing once the person allowed it and the asking Mac confirmed the code.
     ///   - ended: Called after each connection, once the asking Mac got the reply.
@@ -780,9 +862,8 @@ enum HostLink {
         save: @escaping @Sendable (HostPairing) async throws -> Void,
         ended: @escaping @Sendable (_ connection: UUID) async -> Void
     ) async throws {
-        let listener = try NetworkListener(for: service) {
-            Coder(sending: PairingReply.self, receiving: PairingRequest.self, using: .json) { TCP() }
-        }
+        let tls = try serverTLS()
+        let listener = try NetworkListener(for: service) { tls }
         listener.onStateUpdate { listener, state in
             guard case .ready = state, let port = listener.port else { return }
             Task { await ready(port) }
@@ -801,22 +882,23 @@ enum HostLink {
 
     /// Answers one Mac's request to pair, with the pairing's proof or the reason this Mac refused.
     private static func answerPairing(
-        on connection: NetworkConnection<PairingServerProtocol>, name: String, hostID: UUID, role: PairingRole,
+        on connection: NetworkConnection<TLS>, name: String, hostID: UUID, role: PairingRole,
         begin: @escaping @Sendable (_ requesterName: String) async throws -> Void,
         allow: @escaping @Sendable (_ code: String) async throws -> Void,
         save: @escaping @Sendable (HostPairing) async throws -> Void
     ) async {
+        let messages = Messages<PairingReply, PairingRequest>(connection: connection, limit: pairingMessageLimit)
         let notVerified = PairingRefusal("\(name) could not verify the pairing request.")
         enum Step { case allowed, confirmed }
         // Cancelling a pending receive closes the connection, so the reply is sent before the group cancels it.
         await withThrowingTaskGroup(of: Step.self) { group in
             do {
-                guard case .begin(let commitment, let pairingID, let requesterName, let requestedRole, let requesterVersion)
-                        = try await within(requestTimeout, { try await connection.receive().content }) else {
+                guard case .begin(let publicKey, let commitment, let pairingID, let requesterName, let requestedRole, let requesterVersion)
+                        = try await within(requestTimeout, { try await messages.receive() }) else {
                     throw notVerified
                 }
                 // This Mac would not answer the requests of a version that it does not read.
-                guard let requesterVersion, requesterVersion >= oldestVersion else {
+                guard requesterVersion >= oldestVersion else {
                     throw PairingRefusal("\(name) runs a newer version of XcodeHomeRunner. Update \(requesterName) to pair.")
                 }
                 // The person opened this Mac to one role, so a request cannot choose another.
@@ -825,22 +907,19 @@ enum HostLink {
                         ? "\(name) is waiting for a managing Mac, not a dashboard."
                         : "\(name) is waiting for a dashboard, not a managing Mac.")
                 }
-                // Each key this Mac sends gives someone in between another chance at a matching code, so a request is
-                // taken before the key is sent.
+                // Each encapsulation gives an intermediary another chance at a matching code.
+                // Reserve the pairing window before sending it.
                 try await begin(requesterName)
-                let privateKey = Curve25519.KeyAgreement.PrivateKey()
-                let publicKey = privateKey.publicKey.rawRepresentation
-                try await connection.send(PairingReply.publicKey(publicKey, name: name, hostID: hostID))
-                guard case .reveal(let requesterKey) = try await within(requestTimeout, { try await connection.receive().content }),
-                      Data(SHA256.hash(data: requesterKey)) == commitment else {
+                let result = try XWingMLKEM768X25519.PublicKey(rawRepresentation: publicKey).encapsulate()
+                try await messages.send(.encapsulation(result.encapsulated, name: name, hostID: hostID))
+                guard case .reveal(let nonce) = try await within(requestTimeout, { try await messages.receive() }),
+                      Data(SHA256.hash(data: nonce)) == commitment else {
                     throw notVerified
                 }
                 let agreement = try PairingAgreement(
-                    privateKey: privateKey, peerPublicKey: requesterKey,
-                    transcript: PairingAgreement.transcript(
-                        commitment: commitment, requesterKey: requesterKey, macKey: publicKey, pairingID: pairingID,
-                        requesterName: requesterName, role: role, macName: name, hostID: hostID
-                    )
+                    secret: result.sharedSecret, binding: channelBinding(connection),
+                    publicKey: publicKey, nonce: nonce, encapsulation: result.encapsulated, pairingID: pairingID,
+                    requesterName: requesterName, role: role, version: requesterVersion, macName: name, hostID: hostID
                 )
                 // Pairing needs both the person's permission here and the asking Mac's confirmation, in either order.
                 group.addTask {
@@ -848,7 +927,7 @@ enum HostLink {
                     return .allowed
                 }
                 group.addTask {
-                    guard case .confirm(let proof) = try await connection.receive().content,
+                    guard case .confirm(let proof) = try await messages.receive(),
                           agreement.isValid(proof, from: .requester) else { throw notVerified }
                     return .confirmed
                 }
@@ -863,15 +942,15 @@ enum HostLink {
                         // The asking Mac sends nothing more, so a message or the end of the connection means that
                         // it stopped pairing while the person here decides.
                         group.addTask {
-                            _ = try await connection.receive()
+                            _ = try await messages.receive()
                             throw notVerified
                         }
                     }
                 }
                 try await save(HostPairing(id: pairingID, name: requesterName, key: agreement.key))
-                try? await connection.send(PairingReply.paired(agreement.proof(from: .mac)))
+                try? await messages.send(.paired(agreement.proof(from: .mac)))
             } catch let refusal as PairingRefusal {
-                try? await connection.send(PairingReply.refused(refusal.message))
+                try? await messages.send(.refused(refusal.message))
             } catch {
                 // The asking Mac left, or this Mac stopped waiting to pair.
             }
@@ -885,9 +964,9 @@ enum HostLink {
     }
 
     /// An operation has its own deadlines and can wait through a recoverable path change.
-    private static func whileConnected<ApplicationProtocol: SendableMetatype, Result: Sendable>(
-        _ connection: NetworkConnection<ApplicationProtocol>, waitForPath: Bool = false,
-        _ body: @escaping @Sendable (NetworkConnection<ApplicationProtocol>) async throws -> Result
+    private static func whileConnected<Result: Sendable>(
+        _ connection: NetworkConnection<TLS>, waitForPath: Bool = false,
+        _ body: @escaping @Sendable (NetworkConnection<TLS>) async throws -> Result
     ) async throws -> Result {
         let failures = AsyncStream<NWError>.makeStream()
         let connected = Mutex(false)
