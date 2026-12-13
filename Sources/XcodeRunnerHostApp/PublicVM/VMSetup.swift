@@ -69,6 +69,7 @@ extension VMDeployment {
                 guard try settings.pool.configuration()?.vmCount ?? 0 == 0 else {
                     throw HostSettingsError("Turn off public VMs before registering an image.")
                 }
+                guard settings.management.manager?.needsPairing != true else { throw HostLinkError.rejected }
                 let manager = settings.management.manager?.id
                 let pairing = manager ?? settings.management.hostID
                 _ = try VMWorker.executable()
