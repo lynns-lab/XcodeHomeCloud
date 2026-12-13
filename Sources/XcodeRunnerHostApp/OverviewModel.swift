@@ -181,7 +181,7 @@ final class OverviewModel: PaneSaving {
     var jobOptions: HostJobOptions? {
         switch source {
         case .thisMac(let settings): settings.management.manager == nil ? settings.jobOptions : nil
-        case .host(let hosts, let host): hosts.answer(of: host.id)?.report.jobOptions
+        case .host(let hosts, let host): github?.managerName == nil ? hosts.answer(of: host.id)?.report.jobOptions : nil
         }
     }
 

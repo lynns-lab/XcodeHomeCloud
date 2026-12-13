@@ -308,6 +308,9 @@ struct EnvironmentsView: View {
             VStack(alignment: .leading) {
                 if let connection = model.connection {
                     Form { MacConnectionRows(connection: connection) }.formStyle(.grouped)
+                } else if let manager = model.github?.managerName {
+                    ContentUnavailableView("Managed by \(manager)", systemImage: "desktopcomputer",
+                        description: Text("Edit shared settings on \(manager)."))
                 } else if let kind = selected, model.jobOptions != nil {
                     JobOptionsSection(model: model, kind: kind).id(kind)
                 } else if model.jobOptionsError == nil {
