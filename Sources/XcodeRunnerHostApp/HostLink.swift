@@ -81,6 +81,13 @@ enum HostLinkRequest: Codable, Sendable {
     case operation(RemoteOperationRequest)
     /// Asks the Mac to forget this pairing.
     case unpair
+
+    var isChunk: Bool {
+        switch self {
+        case .packageData, .operation(.files), .archiveChunk: true
+        default: false
+        }
+    }
 }
 
 /// Reads or changes a paired Mac's settings. The Mac answers with its settings afterwards.
@@ -285,6 +292,13 @@ enum HostLinkReply: Codable, Sendable {
     case completed
     case unpaired
     case refused(String)
+
+    var isChunk: Bool {
+        switch self {
+        case .packageData, .operation(.results), .operation(.output(_, nil)), .archiveEvent(.bytes): true
+        default: false
+        }
+    }
 }
 
 /// A message from the Mac that asks to pair to a Mac that waits to pair.
@@ -423,7 +437,7 @@ enum HostLink {
     /// The TXT record key of both services holding `version`, so a Mac can tell before it connects.
     static let versionKeyName = "version"
     /// Increment whenever the protocol changes. Each connection requires an exact match.
-    static let version = 46
+    static let version = 47
 
     private struct Greeting: Codable, Sendable {
         let version: Int
@@ -558,9 +572,29 @@ enum HostLink {
     struct Messages<Outgoing: Encodable & Sendable, Incoming: Decodable & Sendable>: Sendable {
         let connection: NetworkConnection<TLS>
         let limit: Int
+        let binaryChunks: Bool
 
-        func send(_ message: Outgoing) async throws {
-            let bytes = try JSONEncoder().encode(message)
+        init(connection: NetworkConnection<TLS>, limit: Int) {
+            self.connection = connection
+            self.limit = limit
+            binaryChunks = false
+        }
+
+        init(authenticated connection: NetworkConnection<TLS>) {
+            self.connection = connection
+            limit = messageLimit
+            binaryChunks = true
+        }
+
+        func send(_ message: Outgoing, isChunk: Bool = false) async throws {
+            let bytes: Data
+            if binaryChunks && isChunk {
+                let encoder = PropertyListEncoder()
+                encoder.outputFormat = .binary
+                bytes = try encoder.encode(message)
+            } else {
+                bytes = try JSONEncoder().encode(message)
+            }
             guard bytes.count <= limit else { throw HostLinkError.messageTooLarge(limit: limit) }
             let header = withUnsafeBytes(of: UInt32(bytes.count).bigEndian) { Data($0) }
             try await connection.send(header + bytes)
@@ -572,6 +606,9 @@ enum HostLink {
             guard length > 0 else { throw HostLinkError.unexpectedReply }
             guard length <= limit else { throw HostLinkError.messageTooLarge(limit: limit) }
             let bytes = try await read(length, on: connection)
+            if binaryChunks && bytes.starts(with: "bplist00".utf8) {
+                return try PropertyListDecoder().decode(Incoming.self, from: bytes)
+            }
             return try JSONDecoder().decode(Incoming.self, from: bytes)
         }
     }
@@ -607,14 +644,16 @@ enum HostLink {
         with endpoint: NWEndpoint, key: SymmetricKey, identity: String, version: Int = version, forOperation: Bool = false,
         _ body: @escaping @Sendable (Exchange) async throws -> Result
     ) async throws -> Result {
-        let connection = NetworkConnection(to: endpoint) { clientTLS(operation: forOperation) }
+        let connection = NetworkConnection(to: endpoint) {
+            clientTLS(operation: forOperation)
+        }
         return try await whileConnected(connection, waitForPath: forOperation) { connection in
             try await authenticate(connection, key: key, identity: identity, as: .client, version: version)
-            let messages = Messages<HostLinkRequest, HostLinkReply>(connection: connection, limit: messageLimit)
+            let messages = Messages<HostLinkRequest, HostLinkReply>(authenticated: connection)
             return try await body(Exchange(
                 send: { request in
                     try Task.checkCancellation()
-                    try await messages.send(request)
+                    try await messages.send(request, isChunk: request.isChunk)
                 },
                 receive: { try await messages.receive() }
             ))
@@ -659,11 +698,11 @@ enum HostLink {
         try await listener.run { connection in
             do {
                 try await authenticate(connection, key: key, identity: identity, as: .server, version: version, connected: connected)
-                let messages = Messages<HostLinkReply, HostLinkRequest>(connection: connection, limit: messageLimit)
+                let messages = Messages<HostLinkReply, HostLinkRequest>(authenticated: connection)
                 while !Task.isCancelled {
                     let request = try await messages.receive()
                     try await handle(request, { reply in
-                        do { try await messages.send(reply) }
+                        do { try await messages.send(reply, isChunk: reply.isChunk) }
                         catch let error as HostLinkError {
                             try await messages.send(.refused(error.localizedDescription))
                             throw error
