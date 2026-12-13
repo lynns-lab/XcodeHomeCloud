@@ -90,7 +90,7 @@ struct HostControl: AsyncParsableCommand {
             let update = HostExecutionPool.ConfigurationUpdate(
                 maximumConcurrentJobs: maximumJobs, simulatorRetention: retention, macOSJobs: macOSJobs, checkJobs: checkJobs, vmCount: vmCount
             )
-            if !update.isEmpty { requests.append(.limits(update)) }
+            if !update.isEmpty { requests.append(.configureRunner(update)) }
             if let xcode { requests.append(.saveXcode(developerDirectory: xcode == "system" ? nil : xcode)) }
             if let buildService { requests.append(.saveBuildService(path: buildService == "none" ? nil : buildService)) }
             if let storage = nativeStorage ?? storage { requests.append(.saveStorage(directory: storage)) }
@@ -870,7 +870,7 @@ struct HostControl: AsyncParsableCommand {
             case .changeVM(let operation, let target): .changeHostedVM(operation, target: target, mac: id)
             case .saveJobOptions: throw HostSettingsError("Job defaults belong to the managing host.")
             case .read: .read(refreshing: id)
-            case .configurePool(let changes), .configureRunner(let changes): .limits(changes, mac: id)
+            case .configureRunner(let changes): .configureRunner(changes, mac: id)
             case .saveStorage(let directory): .saveStorage(directory: directory, mac: id)
             case .saveXcode(let developerDirectory): .saveXcode(developerDirectory: developerDirectory, mac: id)
             case .saveBuildService(let path): .saveBuildService(path: path, mac: id)

@@ -132,19 +132,13 @@ final class RunHistory {
         save()
     }
 
-    func setLegacyRunner(_ name: String, for id: HostRun.ID) {
-        guard let index = runs.firstIndex(where: { $0.id == id }) else { return }
-        runs[index].runner = name
-        save()
-    }
-
     func record(_ reply: HostLinkReply, for id: HostRun.ID) {
         guard let index = runs.firstIndex(where: { $0.id == id }), runs[index].finishedAt == nil else { return }
         var run = runs[index]
         switch reply {
-        case .operation(.accepted(_, _, let name, _)):
-            run.runner = name ?? run.runner
-            run.state = name == nil ? .running : .transferring
+        case .operation(.accepted(_, _, let name)):
+            run.runner = name
+            run.state = .transferring
         case .operation(.output(_, .some(let name))):
             run.runner = name
             run.state = .running

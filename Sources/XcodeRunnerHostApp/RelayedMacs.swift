@@ -89,7 +89,7 @@ final class RelayedMacs: MacList {
     func applyPoolConfiguration(of id: HostPairing.ID) async -> Bool {
         guard let settings = settings[id], let mac = listedMacs.first(where: { $0.id == id }) else { return false }
         return await settings.applyPoolConfiguration(on: mac.name) { changes in
-            try await self.change(.limits(changes, mac: id), of: id)
+            try await self.change(.configureRunner(changes, mac: id), of: id)
         }
     }
 

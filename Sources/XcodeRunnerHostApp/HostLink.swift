@@ -86,14 +86,9 @@ enum HostLinkRequest: Codable, Sendable {
 /// Reads or changes a paired Mac's settings. The Mac answers with its settings afterwards.
 enum HostSettingsRequest: Codable, Sendable {
     case read
-    case configurePool(HostExecutionPool.ConfigurationUpdate)
-    // Older peers must reject the entire write instead of dropping just the VM count.
     case configureRunner(HostExecutionPool.ConfigurationUpdate)
     case prepareVM(VMSetupRequest)
     case changeVM(PublicRunnerChange.Operation, target: PublicRunnerChange.Target)
-    static func limits(_ update: HostExecutionPool.ConfigurationUpdate) -> Self {
-        update.vmCount == nil ? .configurePool(update) : .configureRunner(update)
-    }
     case saveStorage(directory: String)
     /// Saves the Xcode that the Mac's jobs use when they name none, as its `Contents/Developer` directory, or `nil`
     /// for the Xcode that `xcode-select` names.
@@ -124,7 +119,6 @@ enum GitHubRequest: Codable, Sendable {
     case signOut
     case disconnectAccount(String)
     case reloadRepositories
-    /// Use a distinct request so earlier hosts cannot register native runners for public selections.
     case selectRepositoriesWithPrivateRunners(Set<Int>)
     case editRepositories(RepositoryEdits)
     /// Reconciles the host's current saved selection without writing repositories from a dashboard's last read.
@@ -156,8 +150,6 @@ enum RunnerRequest: Codable, Sendable {
 /// dashboard sends `start`, the checkout's files, and `filesEnd`, and the host answers with `RemoteOperationEvent`s
 /// until `finished`. The host stops the operation when the connection ends before the dashboard sends `received`.
 enum RemoteOperationRequest: Codable, Sendable {
-    /// A paired dashboard or managing host holds this connection while routing a submission.
-    case holdSubmission(UUID)
     /// Hold a submission whose client sends keepalives until a runner accepts it.
     case monitorSubmission(UUID, hold: UUID)
     case start(RemoteOperation)
@@ -165,7 +157,7 @@ enum RemoteOperationRequest: Codable, Sendable {
     case startIfAvailable(RemoteOperation, allowRuntimeDownload: Bool)
     /// Ask a paired host to choose among its own execution pool and its managed Macs.
     case dispatch(RemoteOperation, allowRuntimeDownload: Bool)
-    /// A workflow reserves one slot for its jobs on the selected Mac. Older hosts do not accept this request.
+    /// A workflow reserves one slot for its jobs on the selected Mac.
     case workflow(RemoteOperation, dispatch: Bool)
 
     var dispatches: Bool {
@@ -185,7 +177,7 @@ enum RemoteOperationRequest: Codable, Sendable {
 }
 
 /// An operation that a dashboard asks a host to run with a snapshot of its checkout.
-struct RemoteOperation: Equatable, Sendable {
+struct RemoteOperation: Codable, Equatable, Sendable {
     static let keepaliveInterval = Duration.seconds(5)
     static let keepaliveTimeout = Duration.seconds(60)
 
@@ -195,7 +187,7 @@ struct RemoteOperation: Equatable, Sendable {
     let name: String
     /// The directory inside the checkout that the operation runs in, or an empty string for the checkout itself.
     let directory: String
-    enum Command: Equatable, Sendable {
+    enum Command: Codable, Equatable, Sendable {
         case xcode(XcodeInvocation)
         case workflow(WorkflowInvocation)
     }
@@ -210,7 +202,6 @@ struct RemoteOperation: Equatable, Sendable {
         let requestedAt: Date
     }
     var submission: Submission? = nil
-    var supportsKeepalive: Bool? = nil
     /// Set after this hop acknowledges a monitored submission. An attempt may only use that live hold.
     var submissionHold: UUID? = nil
     var githubRepository: String? = nil
@@ -218,57 +209,7 @@ struct RemoteOperation: Equatable, Sendable {
     var cacheRepositoryID: Int? = nil
 }
 
-// Paired Macs exchange the action and its arguments at the top level, including an empty argument list for workflows.
-extension RemoteOperation: Codable {
-    private enum CodingKeys: String, CodingKey {
-        case repository, name, directory, action, arguments, workflow
-        case submission, supportsKeepalive, submissionHold, githubRepository, cacheRepositoryID
-    }
-
-    init(from decoder: any Decoder) throws {
-        let values = try decoder.container(keyedBy: CodingKeys.self)
-        repository = try values.decode(String.self, forKey: .repository)
-        name = try values.decode(String.self, forKey: .name)
-        directory = try values.decode(String.self, forKey: .directory)
-        let action = try values.decode(String.self, forKey: .action)
-        if action == "workflow" {
-            command = .workflow(try values.decode(WorkflowInvocation.self, forKey: .workflow))
-        } else {
-            guard let action = XcodeBuildAction(rawValue: action) else {
-                throw DecodingError.dataCorruptedError(forKey: .action, in: values, debugDescription: "Unknown Xcode action.")
-            }
-            command = .xcode(XcodeInvocation(action, arguments: try values.decode([String].self, forKey: .arguments)))
-        }
-        submission = try values.decodeIfPresent(Submission.self, forKey: .submission)
-        supportsKeepalive = try values.decodeIfPresent(Bool.self, forKey: .supportsKeepalive)
-        submissionHold = try values.decodeIfPresent(UUID.self, forKey: .submissionHold)
-        githubRepository = try values.decodeIfPresent(String.self, forKey: .githubRepository)
-        cacheRepositoryID = try values.decodeIfPresent(Int.self, forKey: .cacheRepositoryID)
-    }
-
-    func encode(to encoder: any Encoder) throws {
-        var values = encoder.container(keyedBy: CodingKeys.self)
-        try values.encode(repository, forKey: .repository)
-        try values.encode(name, forKey: .name)
-        try values.encode(directory, forKey: .directory)
-        switch command {
-        case .xcode(let build):
-            try values.encode(build.action.rawValue, forKey: .action)
-            try values.encode(build.arguments, forKey: .arguments)
-        case .workflow(let workflow):
-            try values.encode("workflow", forKey: .action)
-            try values.encode([String](), forKey: .arguments)
-            try values.encode(workflow, forKey: .workflow)
-        }
-        try values.encodeIfPresent(submission, forKey: .submission)
-        try values.encodeIfPresent(supportsKeepalive, forKey: .supportsKeepalive)
-        try values.encodeIfPresent(submissionHold, forKey: .submissionHold)
-        try values.encodeIfPresent(githubRepository, forKey: .githubRepository)
-        try values.encodeIfPresent(cacheRepositoryID, forKey: .cacheRepositoryID)
-    }
-}
-
-struct XcodeInvocation: Equatable, Sendable {
+struct XcodeInvocation: Codable, Equatable, Sendable {
     let action: XcodeBuildAction
     /// Options for the hosted CLI, excluding the host's own folders.
     let arguments: [String]
@@ -304,14 +245,14 @@ enum RemoteOperationEvent: Codable, Sendable {
     case busy
     case unavailable(String)
     /// The host takes the operation. Its output names the checkout and the operation's output by these folders.
-    case accepted(checkoutDirectory: String, outputDirectory: String, runner: String? = nil, keepalive: Bool? = nil)
+    case accepted(checkoutDirectory: String, outputDirectory: String, runner: String)
     /// A start announcement carries the runner separately so a dashboard can show it outside command output.
     case output(Data, startedOn: String? = nil)
     /// The command's exit status. The log and result bundle follow.
     case exited(Int32, workflowSkipped: Bool? = nil, compilationCache: CompilationCacheUsage? = nil)
     /// A piece of a tar archive of the log and result bundle.
     case results(Data)
-    /// A complete result can have a separate host cleanup warning. Older peers ignore the optional field.
+    /// A complete result can have a separate host cleanup warning.
     case finished(cleanupWarning: String? = nil)
 }
 

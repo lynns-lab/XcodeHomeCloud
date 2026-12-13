@@ -1049,7 +1049,7 @@ final class HostSettingsModel {
             case .read: break
             case .prepareVM(let setup): try prepareVM(setup)
             case .changeVM(let operation, let target): try await changeVM(operation, target: target)
-            case .configurePool(let changes), .configureRunner(let changes): try await applyPairedMacChanges(changes)
+            case .configureRunner(let changes): try await applyPairedMacChanges(changes)
             case .saveStorage(let directory): try await savePairedMacStorage(directory)
             case .saveXcode(let developerDirectory): try saveDeveloperDirectory(developerDirectory)
             case .saveBuildService(let path): try saveBuildService(path)
@@ -1109,7 +1109,7 @@ final class HostSettingsModel {
     func finish(_ request: HostSettingsRequest, answeredWith answer: HostLinkReply, registersRunners: Bool) async {
         guard case .settings = answer else { return }
         let registrationsChanged = switch request {
-        case .configurePool(let changes), .configureRunner(let changes): changes.changesLimits
+        case .configureRunner(let changes): changes.changesLimits
         case .saveRunnerLabels, .saveXcode, .saveJobOptions: true
         default: false
         }

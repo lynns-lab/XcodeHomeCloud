@@ -51,7 +51,7 @@ public enum XcodeBuildSource: Sendable, Equatable {
 }
 
 /// An operation supported by xcodebuild.
-public enum XcodeBuildAction: String, Sendable, CaseIterable {
+public enum XcodeBuildAction: String, Codable, Sendable, CaseIterable {
     case build
     case buildForTesting = "build-for-testing"
     case test

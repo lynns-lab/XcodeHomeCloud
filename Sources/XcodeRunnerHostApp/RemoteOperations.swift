@@ -47,7 +47,6 @@ final class RemoteOperations {
         var dispatching = false
         var firstRunnerIndex: Int?
         var authorizingHold: Hold?
-        var legacyHoldDisconnected = false
 
         init(key: HostRun.ID) { self.key = key }
 
@@ -67,16 +66,15 @@ final class RemoteOperations {
     }
 
     @MainActor fileprivate final class Hold {
-        let token: UUID?
+        let token: UUID
         var deadline: ContinuousClock.Instant
 
-        init(token: UUID?, timeout: Duration) {
+        init(token: UUID, timeout: Duration) {
             self.token = token
             deadline = ContinuousClock.now.advanced(by: timeout)
         }
 
-        var monitored: Bool { token != nil }
-        var isExpired: Bool { monitored && ContinuousClock.now >= deadline }
+        var isExpired: Bool { ContinuousClock.now >= deadline }
 
         func waitUntilExpired() async throws {
             while ContinuousClock.now < deadline { try await Task.sleep(until: deadline) }
@@ -221,10 +219,9 @@ final class RemoteOperations {
     }
 
     fileprivate func retainSubmission(_ request: Pending?, on mac: PairedMac, at endpoint: NWEndpoint) async throws -> UUID? {
-        guard let request, !request.legacyHoldDisconnected else { return nil }
+        guard let request else { return nil }
         try request.checkWaiting()
-        let relaysKeepalives = request.hold?.monitored == true
-        let hold = request.peers[mac.id] ?? RemoteOperationClient.SubmissionHold(relayKeepalives: relaysKeepalives, legacy: !relaysKeepalives)
+        let hold = request.peers[mac.id] ?? RemoteOperationClient.SubmissionHold(relayKeepalives: request.hold != nil)
         request.peers[mac.id] = hold
         return try await hold.connect(request.key.submission, to: mac, at: endpoint)
     }
@@ -233,23 +230,16 @@ final class RemoteOperations {
         request?.peers[mac]?.canRetryDispatch(for: keepaliveTimeout) == true
     }
 
-    func holdSubmission(_ submission: UUID, from sender: UUID, token: UUID?,
+    func holdSubmission(_ submission: UUID, from sender: UUID, token: UUID,
                         next: @escaping @Sendable () async throws -> HostLinkRequest,
                         reply: @escaping @Sendable (HostLinkReply) async throws -> Void) async throws {
         let request = pendingSubmission(HostRun.ID(dashboard: sender, submission: submission))
         let hold = Hold(token: token, timeout: keepaliveTimeout)
         request.expires?.cancel()
         request.hold = hold
-        request.legacyHoldDisconnected = false
         let timeout = keepaliveTimeout
         do {
             try await HostLink.within(HostLink.requestTimeout) { try await reply(.completed) }
-            // Older peers can spend longer than the silence deadline preparing one dispatch attempt.
-            guard hold.monitored else {
-                _ = try await next()
-                endHold(hold, for: request, reason: "unexpectedMessage")
-                return
-            }
             try await withThrowingTaskGroup(of: Void.self) { group in
                 group.addTask {
                     while true {
@@ -279,13 +269,6 @@ final class RemoteOperations {
     private func endHold(_ hold: Hold, for request: Pending, reason: String) {
         guard request.hold === hold else { return }
         request.hold = nil
-        if !hold.monitored, request.dispatching, !request.ended {
-            // A legacy hold is optional. A request on a separate connection can still finish dispatching.
-            clearLocalWaiter(request, reason: reason)
-            releasePeers(request)
-            request.legacyHoldDisconnected = true
-            return
-        }
         request.ended = true
         endDispatch(request, reason: reason)
     }
@@ -399,13 +382,12 @@ final class RemoteOperations {
         let runner = runnerName
         let contact = DashboardContact(timeout: keepaliveTimeout)
         let receive: @Sendable () async throws -> HostLinkRequest = {
-            guard operation.supportsKeepalive == true else { return try await next() }
             return try await contact.receive(next, reply: reply)
         }
         do {
             try await reply(.operation(.accepted(
                 checkoutDirectory: checkout.path(percentEncoded: false), outputDirectory: output.path(percentEncoded: false),
-                runner: runner, keepalive: operation.supportsKeepalive
+                runner: runner
             )))
         } catch {
             recordStop(operation, workload: workload, output: output, reason: Self.stopReason(for: error))
@@ -1341,7 +1323,6 @@ extension HostSettingsModel {
             }
             request?.dispatching = true
             if operation.submissionHold != nil { request?.authorizingHold = request?.hold }
-            request?.legacyHoldDisconnected = false
             defer {
                 request?.authorizingHold = nil
                 request?.dispatching = false
@@ -1353,7 +1334,7 @@ extension HostSettingsModel {
             } : nil
             let send = run.map { operations.history.tracking($0, tracksQueue: request != nil, reply: reply) } ?? reply
             do {
-                try await dispatch(operation, from: dashboard, pending: request, historyID: run?.id, includingManagedMacs: includingManagedMacs,
+                try await dispatch(operation, from: dashboard, pending: request, includingManagedMacs: includingManagedMacs,
                                    allowRuntimeDownload: allowRuntimeDownload, next: next, reply: send)
                 if request == nil, let run { operations.history.interrupt(run.id) }
             } catch {
@@ -1367,7 +1348,7 @@ extension HostSettingsModel {
 
     private func dispatch(
         _ operation: RemoteOperation, from dashboard: HostPairing.ID, pending request: RemoteOperations.Pending?,
-        historyID: HostRun.ID?, includingManagedMacs: Bool, allowRuntimeDownload: Bool,
+        includingManagedMacs: Bool, allowRuntimeDownload: Bool,
         next: @escaping @Sendable () async throws -> HostLinkRequest,
         reply: @escaping @Sendable (HostLinkReply) async throws -> Void
     ) async throws {
@@ -1392,7 +1373,6 @@ extension HostSettingsModel {
                 var routed = RemoteOperation(
                     repository: "\(dashboard.uuidString)/\(operation.repository)", name: operation.name,
                     directory: operation.directory, command: operation.command, submission: operation.submission,
-                    supportsKeepalive: operation.supportsKeepalive,
                     githubRepository: operation.githubRepository, cacheRepositoryID: cacheRepositoryID
                 )
                 guard let endpoint = managedMacs.endpoint(for: mac) else {
@@ -1417,10 +1397,6 @@ extension HostSettingsModel {
                         hold: request?.peers[mac.id], accept: { answer in
                             do {
                                 try await self.operations.sendAcceptance(answer, for: request, reply: reply)
-                                // An absent name tells the dashboard not to wait for a start announcement.
-                                if let historyID, case .operation(.accepted(_, _, nil, _)) = answer {
-                                    self.operations.history.setLegacyRunner(mac.name, for: historyID)
-                                }
                             }
                             catch {
                                 // This worker has already accepted. Retain the other waiters for the next attempt.

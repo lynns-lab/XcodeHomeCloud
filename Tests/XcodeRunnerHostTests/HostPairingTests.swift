@@ -170,7 +170,7 @@ struct HostPairingTests {
             try await HostLink.exchange(with: try local(management.managementPort), key: SymmetricKey(size: .bits256),
                                         identity: mac.id.uuidString, forOperation: true) { link in
                 try await HostLink.within(HostLink.requestTimeout) {
-                    try await link.send(.operation(.holdSubmission(UUID())))
+                    try await link.send(.operation(.monitorSubmission(UUID(), hold: UUID())))
                     return try await link.receive()
                 }
             }
@@ -2644,36 +2644,6 @@ struct HostPairingTests {
         }
     }
 
-    @Test func forwardedWaiterLivesUntilTheManagerReleasesItsConnection() async throws {
-        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: root) }
-        let manager = managedMac(at: root.appending(path: "Manager"))
-        let worker = managedMac(at: root.appending(path: "Worker"), operationKeepaliveTimeout: .seconds(3))
-        worker.storageDidBecomeAvailable(try worker.installation.initializeStorage())
-        try await worker.pool.configure(maximumConcurrentJobs: 1)
-        let mac = try await pair(manager.managedMacs, with: worker.management)
-        try await waitUntil { worker.management.managementPort != nil }
-        let endpoint = try local(worker.management.managementPort)
-        let submission = RemoteOperation.Submission(id: UUID(), requestedAt: Date())
-        let job = RemoteOperation(repository: "Project", name: "Project", directory: "", command: .xcode(.init(.build)),
-                                  submission: submission)
-        try await worker.pool.withSlot {
-            try await HostLink.exchange(with: endpoint, key: mac.pairing.symmetricKey, identity: mac.id.uuidString) { link in
-                try await link.send(.operation(.holdSubmission(submission.id)))
-                guard case .completed = try await link.receive() else { throw HostLinkError.unexpectedReply }
-                let reply = try await HostLink.send(.operation(.startIfAvailable(job, allowRuntimeDownload: false)),
-                    to: endpoint, key: mac.pairing.symmetricKey, identity: mac.id.uuidString)
-                guard case .operation(.busy) = reply else { throw HostLinkError.unexpectedReply }
-                // A legacy manager can take longer than the keepalive deadline to try another Mac.
-                try await Task.sleep(for: .seconds(6))
-                #expect(try await worker.pool.status()?.waitingJobCount == 1)
-            }
-            try await waitUntil { try await worker.pool.status()?.waitingJobCount == 0 }
-        }
-        await worker.management.shutDown()
-        await manager.managedMacs.shutDown()
-    }
-
     @Test(arguments: [false, true])
     func dashboardWaitersReleaseAcrossMacsWhenTheHoldEnds(silent: Bool) async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
@@ -3271,12 +3241,11 @@ struct HostPairingTests {
         let logs = worker.installation.logsDirectory.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: logs, withIntermediateDirectories: true)
 
-        let operation = RemoteOperation(repository: "test", name: "Project", directory: "", command: .xcode(.init(.test)),
-                                        supportsKeepalive: true)
+        let operation = RemoteOperation(repository: "test", name: "Project", directory: "", command: .xcode(.init(.test)))
         let started = Output()
         let detachedPID = worker.installation.hostRoot.appending(path: "detached-pid")
         try await RemoteOperationClient.exchange(.dispatch(operation, allowRuntimeDownload: false), with: shown, at: endpoint) { accepted, link in
-            guard case .operation(.accepted(_, _, "Runner", true)) = accepted else { throw HostLinkError.unexpectedReply }
+            guard case .operation(.accepted(_, _, "Runner")) = accepted else { throw HostLinkError.unexpectedReply }
             // An empty tar archive is enough for the fixture tool.
             try await link.send(.operation(.files(Data(repeating: 0, count: 1024))))
             try await link.send(.operation(.filesEnd))
@@ -3324,8 +3293,7 @@ struct HostPairingTests {
         if invalidResults {
             try Data().write(to: host.installation.hostRoot.appending(path: "invalid-detached-result"))
         }
-        let operation = RemoteOperation(repository: "test", name: "Project", directory: "", command: .xcode(.init(.test)),
-                                        supportsKeepalive: true)
+        let operation = RemoteOperation(repository: "test", name: "Project", directory: "", command: .xcode(.init(.test)))
         let detachedPID = host.installation.hostRoot.appending(path: "detached-pid")
         let pid = try await RemoteOperationClient.exchange(.dispatch(operation, allowRuntimeDownload: false), with: shown, at: endpoint) { _, link in
             try await link.send(.operation(.files(Data(repeating: 0, count: 1024))))
@@ -3362,7 +3330,7 @@ struct HostPairingTests {
         try await host.pool.configure(maximumConcurrentJobs: 1)
         let operation = RemoteOperation(repository: "test", name: "Project", directory: "", command: .xcode(.init(.build)))
         try await RemoteOperationClient.exchange(.dispatch(operation, allowRuntimeDownload: false), with: shown, at: endpoint) { accepted, link in
-            guard case .operation(.accepted(_, _, _, nil)) = accepted else { throw HostLinkError.unexpectedReply }
+            guard case .operation(.accepted) = accepted else { throw HostLinkError.unexpectedReply }
             try await link.send(.operation(.files(Data("Not a tar archive.".utf8))))
             try await link.send(.operation(.filesEnd))
             guard case .refused(let reason) = try await link.receive(), reason.contains("could not unpack the checkout") else {
@@ -3373,22 +3341,6 @@ struct HostPairingTests {
             }
         }
         await host.management.shutDown()
-    }
-
-    @Test func remoteCommandsKeepTheFlatMessageFormatOfPairedMacs() throws {
-        let build = #"{"repository":"repo","name":"App","directory":"","action":"build-for-testing","arguments":["--scheme=App"]}"#
-        let workflow = #"""
-        {"repository":"repo","name":"App","directory":"","action":"workflow","arguments":[],
-         "workflow":{"file":"ci.yml","event":"push","repository":"owner/App","sha":"abc","ref":"main",
-                     "base":"main","definition":"jobs: {}","localWorkflows":{},"output":"json"}}
-        """#
-        for message in [build, workflow] {
-            let data = Data(message.utf8)
-            let operation = try JSONDecoder().decode(RemoteOperation.self, from: data)
-            let encoded = try JSONEncoder().encode(operation)
-            let original = try #require(JSONSerialization.jsonObject(with: data) as? NSDictionary)
-            #expect(try original.isEqual(JSONSerialization.jsonObject(with: encoded)))
-        }
     }
 
     @Test func mismatchedConnectionsNeverSendOrHandleRequests() async throws {

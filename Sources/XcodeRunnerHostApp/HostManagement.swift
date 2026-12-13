@@ -279,13 +279,11 @@ final class HostManagement {
                             return
                         }
                         try await reply(await github.answer(request))
-                    case .operation(.holdSubmission(let id)), .operation(.monitorSubmission(let id, _)):
+                    case .operation(.monitorSubmission(let id, let token)):
                         guard let settings = await self.settings else {
                             try await reply(.refused("This Mac cannot hold an execution request."))
                             return
                         }
-                        let token: UUID?
-                        if case .operation(.monitorSubmission(_, let hold)) = request { token = hold } else { token = nil }
                         try await settings.operations.holdSubmission(id, from: pairing.id, token: token, next: next, reply: reply)
                     case .operation(.start(let operation)):
                         guard case .xcode(let build) = operation.command, role == .dashboard, let settings = await self.settings else {
