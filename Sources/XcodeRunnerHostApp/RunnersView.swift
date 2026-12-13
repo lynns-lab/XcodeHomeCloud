@@ -52,13 +52,14 @@ struct HostRunnersView: View {
     var body: some View {
         let host = model.settings
         let managed = host.managedMacs
-        let current = [RunnerMacStatus(name: HostPane.macName, slots: host.runnerSlots)]
-            + managed.listedMacs.map { managed.runnerStatus(of: $0) }
-        RunnerList(inventory: current.map { $0.withNativeCapacity(from: samples) }) { model.pane = $0 }
+        let own = RunnerMacStatus(name: HostPane.macName, slots: host.runnerSlots)
+        let peers = managed.listedMacs.map { managed.runnerStatus(of: $0).withNativeCapacity(from: samples) }
+        RunnerList(inventory: [own] + peers) { model.pane = $0 }
             .task {
                 while !Task.isCancelled {
-                    let own = RunnerMacStatus(name: HostPane.macName, slots: await host.readRunnerSlots())
-                    samples = [own] + (await managed.readRunnerSlots())
+                    async let refresh = host.readRunnerSlots()
+                    samples = await managed.readRunnerSlots()
+                    _ = await refresh
                     do { try await Task.sleep(for: PairedMacs.settingsInterval) } catch { return }
                 }
             }
