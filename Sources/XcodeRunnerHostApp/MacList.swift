@@ -76,12 +76,6 @@ protocol MacList: AnyObject, Observable {
     func confirmCode()
 }
 
-enum RunnerGroup: String, CaseIterable {
-    case privateRunners = "Private Runners"
-    case publicRunners = "Public Runners"
-    case unknown = "Other Runners"
-}
-
 extension MacList {
     func status(of id: HostPairing.ID) -> PairedMacs.Status {
         if let vm = settings(of: id)?.publicVM, vm.state != .offline { return .online }
@@ -93,14 +87,6 @@ extension MacList {
         await settings.setPaused(paused, on: mac.name) { value in
             try await changePublic(.setPaused(value), target: target, of: id)
         }
-    }
-
-    /// A disconnected Mac with no report could be running either service.
-    func runnerGroup(for id: HostPairing.ID?) -> RunnerGroup {
-        guard let id else { return .privateRunners }
-        let settings = settings(of: id)
-        if settings?.publicVM != nil { return .publicRunners }
-        return settings?.report == nil ? .unknown : .privateRunners
     }
 
     func runnerActivityTitle(of mac: ListedMac) -> String {

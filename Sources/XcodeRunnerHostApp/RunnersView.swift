@@ -14,21 +14,7 @@ struct RunnersView: View {
                     .frame(maxWidth: .infinity, alignment: .leading).padding()
             }
             if let inventory = model.inventory(for: host.id) {
-                Form {
-                    let managed = pairing.macsManaged(by: host.id)
-                    let groups = Dictionary(grouping: inventory) { managed.runnerGroup(for: $0.id) }
-                    ForEach(RunnerGroup.allCases, id: \.self) { group in
-                        if let runners = groups[group] {
-                            ForEach(runners) { mac in
-                                Section {
-                                    runnerRows(mac)
-                                } header: {
-                                    if mac.id == runners.first?.id { Text(group.rawValue) }
-                                }
-                            }
-                        }
-                    }
-                }.formStyle(.grouped)
+                RunnerList(inventory: inventory) { model.pane = .settings($0) }
             } else if notice == nil {
                 ProgressView("Reading runner capacity…").frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
@@ -57,6 +43,39 @@ struct RunnersView: View {
             }
         }
     }
+}
+
+struct HostRunnersView: View {
+    let model: HostWindowModel
+    @State private var samples: [RunnerMacStatus] = []
+
+    var body: some View {
+        let host = model.settings
+        let managed = host.managedMacs
+        let current = [RunnerMacStatus(name: HostPane.macName, slots: host.runnerSlots)]
+            + managed.listedMacs.map { managed.runnerStatus(of: $0) }
+        RunnerList(inventory: current.map { $0.withNativeCapacity(from: samples) }) { model.pane = $0 }
+            .task {
+                while !Task.isCancelled {
+                    let own = RunnerMacStatus(name: HostPane.macName, slots: await host.readRunnerSlots())
+                    samples = [own] + (await managed.readRunnerSlots())
+                    do { try await Task.sleep(for: PairedMacs.settingsInterval) } catch { return }
+                }
+            }
+    }
+}
+
+private struct RunnerList: View {
+    let inventory: [RunnerMacStatus]
+    let open: (HostPane) -> Void
+
+    var body: some View {
+        Form {
+            ForEach(inventory) { mac in
+                Section { runnerRows(mac) }
+            }
+        }.formStyle(.grouped)
+    }
 
     @ViewBuilder private func runnerRows(_ mac: RunnerMacStatus) -> some View {
         LabeledContent {
@@ -84,7 +103,7 @@ struct RunnersView: View {
             }
         }
         Button("Runner Settings…", systemImage: "slider.horizontal.3") {
-            model.pane = .settings(mac.id.map(HostPane.managedMac) ?? .mac)
+            open(mac.id.map(HostPane.managedMac) ?? .mac)
         }
     }
 }

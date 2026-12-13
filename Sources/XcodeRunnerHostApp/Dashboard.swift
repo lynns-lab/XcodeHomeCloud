@@ -341,7 +341,6 @@ final class Dashboard: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenuIt
 enum DashboardPage: Hashable {
     case runs
     case actions
-    case runners
     case settings(HostPane)
 }
 
@@ -370,7 +369,7 @@ final class DashboardWindowModel: PaneWindowModel {
     }
 
     func inventory(for host: UUID) -> [RunnerMacStatus]? {
-        guard pane == .runners, let runnerInventory, runnerInventory.host == host else { return nil }
+        guard pane == .settings(.runners), let runnerInventory, runnerInventory.host == host else { return nil }
         return pairing.macsManaged(by: host).runnerMacs?.map { $0.withNativeCapacity(from: runnerInventory.macs) }
     }
 
@@ -402,10 +401,6 @@ final class DashboardWindowModel: PaneWindowModel {
                     icon: .symbol("arrow.triangle.branch")
                 ),
                 SidebarRow(
-                    pane: DashboardPane(host: host.id, pane: .runners), title: "Runners",
-                    icon: .symbol("server.rack")
-                ),
-                SidebarRow(
                     pane: DashboardPane(host: host.id, pane: .settings(.overview)), title: "Settings",
                     subtitle: answer?.report.stateTitle ?? connection.title, icon: HostPane.overview.icon,
                     status: answer.map { .init(symbol: $0.report.stateSymbol, color: $0.report.stateTint) }
@@ -417,7 +412,7 @@ final class DashboardWindowModel: PaneWindowModel {
                              subtitle: live?.first?.slots.activity ?? answer?.report.runnerActivityTitle ?? connection.title,
                              icon: HostPane.mac.icon),
             managed: managed,
-            repositories: { DashboardPane(host: host.id, pane: .settings(.repositories($0))) }
+            pane: { DashboardPane(host: host.id, pane: .settings($0)) }
         ) { mac in
             let status = answer == nil ? nil : managed.status(of: mac.id)
             let activity = live?.first(where: { $0.id == mac.id })?.slots.activity ?? managed.runnerActivityTitle(of: mac)
@@ -440,7 +435,7 @@ final class DashboardWindowModel: PaneWindowModel {
         return switch shownPane {
         case .runs: "Runs"
         case .actions: "GitHub Actions"
-        case .runners: "Runners"
+        case .settings(.runners): "All Runners"
         case .settings(.overview): "Settings"
         case .settings(.repositories(let scope)): scope.title
         case .settings(.mac): host.name
@@ -480,7 +475,7 @@ final class DashboardSplitViewController: PaneSplitViewController, NavigationSta
             return NoMacsViewController(pairing: pairing, canPairHost: canPairHost) { [weak self] in self?.showMacOnDashboard(nil) }
         }
         switch model.shownPane {
-        case .runners:
+        case .settings(.runners):
             return hosting(RunnersView(model: model, host: host))
         case .actions:
             return stack(root: actionsPage(host: host, selection: nil))
@@ -652,12 +647,12 @@ final class DashboardSplitViewController: PaneSplitViewController, NavigationSta
         title = detailTitle ?? model.title
         let host = pairing.dashboardHost
         let subtitle = actionDetail?.detailSource?.repository.fullName ?? host?.name
-        viewIfLoaded?.window?.subtitle = navigation != nil || model.shownPane == .runners ? subtitle ?? "" : ""
+        viewIfLoaded?.window?.subtitle = navigation != nil || model.shownPane == .settings(.runners) ? subtitle ?? "" : ""
         back.isHidden = navigation == nil
         forward.isHidden = navigation == nil
         back.isEnabled = navigation?.canGoBack == true
         forward.isEnabled = navigation?.canGoForward == true
-        refresh.isHidden = host == nil || (navigation == nil && model.shownPane != .runners)
+        refresh.isHidden = host == nil || (navigation == nil && model.shownPane != .settings(.runners))
         newRun.isHidden = runs == nil
         filter.isHidden = runs == nil || back.isEnabled
         search.isHidden = filter.isHidden

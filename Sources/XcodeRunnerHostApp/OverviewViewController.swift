@@ -166,7 +166,9 @@ struct OverviewView: View {
                     ErrorText("Update XcodeHomeRunner on the managing host to edit each group separately.")
                 }
                 if let error = github.errorMessage { ErrorText(error) }
-                if github.supportsRegistrationRetry != true && github.hasRegistrationError {
+                if model.canRetryRegistration {
+                    Button("Retry Registration") { model.retryRegistration() }
+                } else if github.supportsRegistrationRetry != true && github.hasRegistrationError {
                     Text("This host retries registration periodically. Update the host to retry immediately.")
                         .font(.callout).foregroundStyle(.secondary)
                 }
