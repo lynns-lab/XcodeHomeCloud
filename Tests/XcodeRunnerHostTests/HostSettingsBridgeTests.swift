@@ -320,10 +320,11 @@ struct HostSettingsBridgeTests {
         let developer = root.appending(path: "Fixture Xcode.app/Contents/Developer")
         let tools = developer.appending(path: "usr/bin")
         try FileManager.default.createDirectory(at: tools, withIntermediateDirectories: true)
+        try PropertyListEncoder().encode(["CFBundleShortVersionString": "27.2"])
+            .write(to: developer.deletingLastPathComponent().appending(path: "version.plist"))
         for (name, script) in [
             "xcodebuild": """
                 case "$1" in
-                    -version) echo 'Xcode 27.2';;
                     -downloadPlatform) test "$2 $3 $4" = 'iOS -buildVersion 26.5' && touch "$DEVELOPER_DIR/installed";;
                     *) exit 1;;
                 esac

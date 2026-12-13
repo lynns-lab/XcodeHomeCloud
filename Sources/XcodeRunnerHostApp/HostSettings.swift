@@ -476,6 +476,7 @@ final class HostSettingsModel {
     private let listInstalledXcodes: @Sendable () -> [InstalledXcode]
     /// Runs the builds and tests that dashboards send to this Mac.
     let operations: RemoteOperations
+    private(set) var runnerEnvironment: RunnerEnvironment.Detection?
     private(set) var resourceHistory = RunnerMetricHistory()
     @ObservationIgnored private var resourceSampler = RunnerMetricSampler()
 
@@ -634,7 +635,9 @@ final class HostSettingsModel {
         self.github = github ?? GitHubHostSettings(detectEnvironment: { installation in
             let owner = await hostManagement.manager?.id
             let defaults = try installation.jobOptionsRecord().options(managedBy: owner)
-            return try await RunnerEnvironment.detect(installation, jobXcode: defaults.values(for: .environment)["DEVELOPER_DIR"])
+            let environment = try await RunnerEnvironment.detect(installation, jobXcode: defaults.values(for: .environment)["DEVELOPER_DIR"])
+            await MainActor.run { hostManagement.settings?.runnerEnvironment = environment }
+            return environment
         }, installation: installation, pool: pool)
         self.managedMacs = managedMacs ?? PairedMacs(
             store: KeychainSecretStore.managedMacs(hostRoot: installation.hostRoot), name: HostPane.macName, role: .manager

@@ -1198,6 +1198,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate {
                 }
                 let grant = try await renew()
                 let name = registration.name
+                let initialEnvironment = settings.runnerEnvironment
                 let xcode = try await githubXcode(for: registration)
                 let supported = xcode?.routingLabels ?? []
                 let labels = registration.labels.filter {
@@ -1230,7 +1231,13 @@ private final class RunnerHost: NSObject, NSApplicationDelegate {
                 do {
                     try await set.listen(pool: kind.pool(in: settings.pool), trace: trace, hasCapacity: {
                         capacity?.offered.contains(name) == true
-                    }, jobCapacity: capacity, workerIsRunning: {
+                    }, jobCapacity: capacity, stopWhenIdle: {
+                        // A sync can restore a temporarily unavailable label without changing the registration file.
+                        self.settings.runnerEnvironment?.changesRouting(
+                            since: initialEnvironment, directory: registration.developerDirectory,
+                            registered: registeredXcodeLabels, advertised: advertisedXcodeLabels
+                        ) == true
+                    }, workerIsRunning: {
                         guard let group = self.serviceGroups[directory.name] else { return false }
                         return try Self.jobWorker(inGroup: group) != nil
                     }, whileAuthorized: { access in
@@ -1238,7 +1245,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate {
                         guard !self.installation.isPaused(), try !directory.isRemoved(),
                               try directory.unregisteringRepository() == nil else { throw CancellationError() }
                         _ = try await self.authorization(registration.repositoryID, access)
-                        try await validateXcode()
+                        if access == .acceptJob { try await validateXcode() }
                         try Task.checkCancellation()
                     }, begin: {
                         guard try directory.jobRegistration() == registration else { throw CancellationError() }

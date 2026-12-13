@@ -443,14 +443,14 @@ for remove_xcode, wide_environment in ((None, False), (None, True), ('before-acq
         tools = root/'Fixture Xcode.app/Contents/Developer/usr/bin'
         tools.mkdir(parents=True)
         developer = tools.parents[1].resolve()
+        (developer.parent/'version.plist').write_bytes(plistlib.dumps({'CFBundleShortVersionString': '27.2'}))
         for name, script in {
             'xcrun': 'tool="$1"; shift; exec "$(dirname "$0")/$tool" "$@"',
             'xcodebuild': '''if [ "$1" = -version ]; then
-    printf "Xcode 27.2\\nBuild version 27B48\\n"
-else
-    printf 'Fixture build selected %s\\n' "$DEVELOPER_DIR"
-fi''',
-            'simctl': """echo '{"runtimes":[{"identifier":"com.apple.CoreSimulator.SimRuntime.iOS-27-2","version":"27.2","isAvailable":true}]}'""",
+    touch "$DEVELOPER_DIR/unexpected-version-probe"
+    exit 1
+fi
+printf 'Fixture build selected %s\\n' "$DEVELOPER_DIR"''',
         }.items():
             (tools/name).write_text('#!/bin/sh\n' + script + '\n')
             (tools/name).chmod(0o755)
@@ -458,11 +458,10 @@ fi''',
         runner = fixture(runners, 'xcode')
         registration_path = runner/'.xcode-home-runner-job.json'
         registration = json.loads(registration_path.read_text())
-        runtime = 'ios-simulator-27.2'
-        registration.update(labels=['fixture', 'xcode-27.2', runtime], developerDirectory=str(developer))
+        registration.update(labels=['fixture', 'xcode-27.2'], developerDirectory=str(developer))
         registration_path.write_text(json.dumps(registration))
         (runner/'no-work').touch()
-        (runner/'required-label').write_text(runtime)
+        (runner/'required-label').write_text('xcode-27.2')
         if wide_environment:
             environment_bytes = 'DEVELOPER_DIR=/different-xcode\r\nOTHER=kept\r\n'.encode('utf-16')
             expected_environment = '\r\nOTHER=kept\r\n'.encode('utf-16')
@@ -477,16 +476,28 @@ fi''',
             try:
                 wait_for(lambda:(runner/'subscribed').exists(), 'Xcode runner did not connect')
                 routing = runner/'routing-labels'
+                assert not (developer/'unexpected-version-probe').exists()
                 assert json.loads(routing.read_text()) == registration['labels']
                 if remove_xcode == 'before-acquire':
                     (tools/'xcodebuild').unlink()
+                    # Polling must keep the current labels until inventory sync or admission.
+                    timeline = host_root/'logs/github-job-timeline.jsonl'
+
+                    def empty_polls():
+                        if not timeline.exists():
+                            return 0
+                        return sum(json.loads(line).get('httpStatus') == 202 for line in timeline.read_bytes().split(b'\n')[:-1])
+
+                    before = empty_polls()
+                    wait_for(lambda: empty_polls() >= before + 2, 'The idle runner stopped polling')
+                    assert json.loads(routing.read_text()) == registration['labels']
                 elif remove_xcode == 'during-jit':
                     (runner/'remove-xcode-at-jit').write_text(str(tools/'xcodebuild'))
                 (runner/'no-work').unlink()
                 if remove_xcode:
                     wait_for(lambda:json.loads(routing.read_text()) == ['fixture'], 'Unavailable Xcode labels were retained')
                     if remove_xcode == 'before-acquire':
-                        assert not (runner/'acquired').exists(), 'An offer for the unavailable runtime was acquired'
+                        assert not (runner/'acquired').exists(), 'An offer for the unavailable Xcode was acquired'
                     else:
                         assert (runner/'removed-jit-runner').exists(), 'The unused JIT runner was retained'
                         assert not (runner/'pid.json').exists(), 'A worker started after Xcode disappeared during JIT setup'
