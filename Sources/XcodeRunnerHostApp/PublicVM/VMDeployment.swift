@@ -58,6 +58,7 @@ import XcodeRunnerVM
         }
         let data = try KeychainSecretStore.managingHost(hostRoot: installation.hostRoot).read()
         let record = try data.map { try JSONDecoder().decode(HostManagement.Record.self, from: $0) }
+        guard record?.manager?.needsPairing != true else { throw HostLinkError.rejected }
         let manager = record?.manager?.id
         let pool = HostExecutionPool(directory: installation.poolDirectory)
         if adopt {

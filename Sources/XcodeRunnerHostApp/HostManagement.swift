@@ -130,6 +130,10 @@ final class HostManagement {
 
     private func listen(to pairing: HostPairing, as role: PairingRole) {
         guard listeners[pairing.id] == nil else { return }
+        guard !pairing.needsPairing else {
+            listeningErrors[pairing.id] = "Disconnect \(pairing.name) and pair again to accept connections."
+            return
+        }
         let txtRecord = NWTXTRecord([HostLink.pairingKeyName: pairing.id.uuidString, HostLink.versionKeyName: String(version)])
         // This Mac advertises one service for each pairing, and a service name has to be its only one of that type.
         let serviceName = role == .manager ? name : pairing.id.uuidString
