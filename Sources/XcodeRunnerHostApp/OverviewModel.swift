@@ -33,8 +33,9 @@ final class OverviewModel: PaneSaving {
         }
         guard !matches.isEmpty else { return "Waiting for a VM runner" }
         let ready = matches.reduce(0) { total, vm in
-            let error = vm.details?.repositories?.first { $0.id == id }?.error
-            return total + (error == nil ? vm.readyCount : 0)
+            guard vm.state != .offline, vm.details?.isPaused != true else { return total }
+            let repository = vm.details?.repositories?.first { $0.id == id }
+            return total + (repository?.readyCount ?? (repository?.error == nil ? vm.readyCount : 0))
         }
         if ready > 0 { return ready == 1 ? "1 VM ready" : "\(ready) VMs ready" }
         let errors = matches.compactMap { vm in vm.details?.repositories?.first { $0.id == id }?.error }

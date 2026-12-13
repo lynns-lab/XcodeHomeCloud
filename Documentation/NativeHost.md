@@ -170,7 +170,7 @@ The host listens for jobs while the guest is paused. Once a repository claims th
 
 ### Migrate a dedicated VM service
 
-Pause the old service, let active jobs finish and stop its launch agent. Keep its launch definition and pool settings for rollback. Use the original image argument even if you moved the disks. For a pinned service, include the original `--repository-id ID`. The ID and original path identify the saved storage and count.
+Pause the old service, let active jobs finish and stop its launch agent. Keep its launch definition at ~/Library/LaunchAgents/lynnpd.xcodehomerunner.public-vm.plist so the command can verify its arguments. Back up the pool settings for rollback. Use the original image argument even if you moved the disks. For a pinned service, include the original `--repository-id ID`. The ID and original path identify the saved storage and count.
 
 ```sh
 "$runner" host vm attach --adopt --image "$image"

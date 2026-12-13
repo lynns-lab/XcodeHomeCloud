@@ -194,6 +194,7 @@ struct PublicRunnerStatus: Codable, Equatable, Sendable {
         let id: Int
         let fullName: String
         let error: String?
+        var readyCount: Int?
     }
 
     struct Slot: Codable, Equatable, Sendable, Identifiable {

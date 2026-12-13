@@ -28,6 +28,19 @@ import XcodeRunnerVM
         return try VMStorage(initial: initial, record: record)
     }
 
+    struct LegacyService: Decodable {
+        let programArguments: [String]
+        enum CodingKeys: String, CodingKey { case programArguments = "ProgramArguments" }
+
+        func matches(_ initial: URL, repositoryID: Int?) -> Bool {
+            guard Array(programArguments.dropFirst().prefix(3)) == ["host", "vm", "serve"] else { return false }
+            // Parse the same argument syntax as the old service, including --option=value.
+            guard let command = try? VMCommand.Serve.parse(Array(programArguments.dropFirst(4))) else { return false }
+            return initial.path == URL(filePath: command.options.image, directoryHint: .isDirectory).path &&
+                command.repositoryID == repositoryID && command.selectedRepositories == (repositoryID == nil)
+        }
+    }
+
     static func attach(_ initial: URL, repositoryID: Int?, adopt: Bool) async throws {
         let installation = HostInstallation()
         let file = installation.hostRoot.appending(path: "public-vm.json")
@@ -41,7 +54,15 @@ import XcodeRunnerVM
         let data = try KeychainSecretStore.managingHost(hostRoot: installation.hostRoot).read()
         let record = try data.map { try JSONDecoder().decode(HostManagement.Record.self, from: $0) }
         let manager = record?.manager?.id
-        if adopt && manager == nil { throw HostSettingsError("No paired VM service to adopt.") }
+        let pool = HostExecutionPool(directory: installation.poolDirectory)
+        if adopt {
+            let plist = installation.homeDirectory.appending(path: "Library/LaunchAgents/lynnpd.xcodehomerunner.public-vm.plist")
+            let service = try PropertyListDecoder().decode(LegacyService.self, from: Data(contentsOf: plist))
+            guard manager != nil, service.matches(initial, repositoryID: repositoryID),
+                  try pool.configuration()?.vmCount ?? 0 == 0 else {
+                throw HostSettingsError("Use the original dedicated agent’s image and repository options on a paired Mac with public VMs off.")
+            }
+        }
         let deployment = Self(initial: initial, repositoryID: repositoryID, manager: manager, pairing: manager ?? record?.hostID ?? UUID())
         let storage = try storage(initial, repositoryID: repositoryID, pairing: deployment.pairing, installation: installation)
         try storage.checkActive()
@@ -49,17 +70,16 @@ import XcodeRunnerVM
         let image = try VMImage(root: storage.directory)
         try await VMWorker.verify(image)
         try storage.pin()
-        let pool = HostExecutionPool(directory: installation.poolDirectory)
         let count = adopt ? storage.vmCount : 0
-        if adopt {
-            guard PublicRunnerStatus.supportedVMCounts.contains(count), count <= capacity(memory: image.memoryBytes) else {
-                throw HostSettingsError("The saved VM count is unavailable on this Mac.")
-            }
-            try await pool.configureHosted(.init(maximumConcurrentJobs: 0, macOSJobs: 0, checkJobs: 0, vmCount: count))
-        } else {
-            try await pool.configureHosted(.init(vmCount: 0), defaultMaximum: HostInstallation.defaultMaximumConcurrentJobs)
+        guard !adopt || PublicRunnerStatus.supportedVMCounts.contains(count) && count <= capacity(memory: image.memoryBytes) else {
+            throw HostSettingsError("The saved VM count is unavailable on this Mac.")
         }
+        if !adopt { try await pool.configureHosted(.init(vmCount: 0), defaultMaximum: HostInstallation.defaultMaximumConcurrentJobs) }
+        // Publish the verified identity while VM admission is off. The pool write is the only enable step.
         try JSONEncoder().encode(deployment).write(to: file, options: .atomic)
+        if adopt {
+            try await pool.configureHosted(.init(maximumConcurrentJobs: 0, macOSJobs: 0, checkJobs: 0, vmCount: count))
+        }
         print("Attached \(storage.directory.path). Public VM limit: \(count).")
     }
 

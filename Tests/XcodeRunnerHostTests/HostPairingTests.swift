@@ -1248,6 +1248,17 @@ struct HostPairingTests {
         let fixed = PublicRunnerControls(installation: installation, pinnedRepositoryID: second.id)
         fixed.updateRepositories([first])
         #expect(fixed.repositoryIDs == [second.id])
+        fixed.updateRepositories([first, second])
+        #expect(fixed.repositories == [second])
+
+        let args = ["/bin/xcode-runner", "host", "vm", "serve", "--image", "/Volumes/VM/Runner"]
+        let pin = VMDeployment.LegacyService(programArguments: args + ["--repository-id", "2"])
+        let selected = VMDeployment.LegacyService(programArguments: args + ["--selected-repositories"])
+        let original = URL(filePath: "/Volumes/VM/Runner", directoryHint: .isDirectory)
+        #expect(pin.matches(original, repositoryID: 2))
+        #expect(!pin.matches(original, repositoryID: nil))
+        #expect(selected.matches(original, repositoryID: nil))
+        #expect(!selected.matches(original.appending(path: "other"), repositoryID: nil))
     }
 
     @available(macOS 27, *)
@@ -1266,6 +1277,13 @@ struct HostPairingTests {
         #expect(PublicVMSlot.directoryName(1) != PublicVMSlot.directoryName(2))
         #expect(second.report == nil)
         await controls.apply(.init(id: UUID(), operation: .setVMCount(2)))
+        for slot in [first, second] {
+            slot.state = .waitingForJob
+            slot.readyRepositories.insert(7)
+        }
+        first.problems[7] = "Unavailable"
+        #expect([first, second].filter { $0.isReady(for: 7) }.map(\.number) == [2])
+        first.problems.removeAll()
         #expect(try VMStorage(initial: root, record: file).vmCount == 2)
         try controls.checkAdmission(slot: 1)
         try controls.checkAdmission(slot: 2)

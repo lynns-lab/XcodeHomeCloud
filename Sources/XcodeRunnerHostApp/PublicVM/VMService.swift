@@ -22,8 +22,9 @@ final class PublicRunnerControls {
     var repositoryIDs: Set<Int> { pinnedRepositoryID.map { [$0] } ?? Set(repositories.map(\.id)) }
 
     func updateRepositories(_ selected: [GitHubRepository]) {
-        guard pinnedRepositoryID == nil else { return }
-        let eligible = selected.filter { RepositoryScope($0) == .publicRunners }
+        let eligible = selected.filter {
+            RepositoryScope($0) == .publicRunners && (pinnedRepositoryID == nil || $0.id == pinnedRepositoryID)
+        }
         if repositories != eligible { repositories = eligible }
         receivedPlan = true
     }
@@ -137,6 +138,11 @@ final class PublicRunnerControls {
     private(set) var serving: String?
     private(set) var claimed: Int?
     private(set) var consumed = false
+    var readyRepositories = Set<Int>()
+    func isReady(for id: Int) -> Bool {
+        !draining && !listenerEnded && !consumed && claimed == nil && state == .waitingForJob &&
+            readyRepositories.contains(id) && problems[id] == nil
+    }
     var listening: Set<Int> = []
     var listenerEnded = false
     var desired: Set<Int> { number > controls.vmCount ? [] : controls.repositoryIDs }
@@ -346,7 +352,10 @@ extension VMImage {
                 let current = priority.first(where: states.contains) ?? (controls.vmCount == 0 ? RunnerServiceState(rawValue: "Off") : controls.repositoryIDs.isEmpty
                     ? RunnerServiceState(rawValue: "Waiting for repositories") : .preparingVM)
                 let repositories: [PublicRunnerStatus.Repository]? = repositoryID == nil ? controls.repositories.map { repository in
-                    .init(id: repository.id, fullName: repository.fullName, error: slots.prefix(controls.vmCount).compactMap { $0.problems[repository.id] }.first)
+                    let active = slots.filter { $0.number <= controls.vmCount }
+                    return .init(id: repository.id, fullName: repository.fullName,
+                                 error: active.compactMap { $0.problems[repository.id] }.first,
+                                 readyCount: active.filter { $0.isReady(for: repository.id) }.count)
                 } : nil
                 let details = PublicRunnerStatus.Details(
                     cpuCount: image.cpuCount, memoryBytes: image.memoryBytes, volumeFreeBytes: usage?.free,
@@ -359,7 +368,7 @@ extension VMImage {
                     if let settings {
                         let name = repositoryID.flatMap { id in controls.repositories.first { $0.id == id }?.fullName }
                         settings.publicVM = .init(repositoryID: repositoryID ?? PublicRunnerStatus.poolTarget,
-                                                  repository: name ?? PublicRunnerStatus.poolTitle(repositories ?? []),
+                                                  repository: repositoryID == nil ? PublicRunnerStatus.poolTitle(repositories ?? []) : name,
                                                   state: reported, details: details)
                         try await Task.sleep(for: PairedMacs.settingsInterval)
                         continue
@@ -500,6 +509,8 @@ extension VMImage {
                     let trace = GitHubJobTimeline.Context(timeline: timeline, repositoryID: id, workload: .macOS, listener: .init(name: name))
                     try await Self.withCleanup {
                         guard !stopped() else { return }
+                        slot.readyRepositories.insert(id)
+                        defer { slot.readyRepositories.remove(id) }
                         if slot.claimed == nil { slot.state = .waitingForJob }
                         print("Waiting for one public job in \(registration.repository).")
                         try await set.listen(
