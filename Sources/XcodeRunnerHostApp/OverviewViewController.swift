@@ -189,7 +189,9 @@ struct OverviewView: View {
                     }
                 )) {
                     Text(repository.fullName)
-                    if repository.visibility == "internal" {
+                    if github.changedVisibility?.contains(repository.id) == true {
+                        Text("Visibility changed. Deselect and save, then select again to authorize jobs.")
+                    } else if repository.visibility == "internal" {
                         Text("Internal · Native execution disabled")
                     } else if repository.isPrivate == false && repository.visibility == nil {
                         Text("Public · Older hosts can run jobs directly. Update the host before using runners.")

@@ -52,7 +52,7 @@ struct HostRunnersView: View {
     var body: some View {
         let host = model.settings
         let managed = host.managedMacs
-        let own = RunnerMacStatus(name: HostPane.macName, slots: host.runnerSlots)
+        let own = RunnerMacStatus(name: HostPane.macName, slots: host.runnerSlots, publicVM: host.publicVM)
         let peers = managed.listedMacs.map { managed.runnerStatus(of: $0).withNativeCapacity(from: samples) }
         RunnerList(inventory: [own] + peers) { model.pane = $0 }
             .task {
@@ -85,13 +85,17 @@ private struct RunnerList: View {
             Label(mac.name, systemImage: "desktopcomputer").font(.headline)
         }
         if let vm = mac.publicVM {
+            if !mac.isDedicatedVM {
+                LabeledContent("Public VMs", value: vm.state.rawValue)
+            }
             LabeledContent(vm.details?.repositories != nil ? "Repositories" : "Repository", value: vm.repositoryTitle)
             if let slots = vm.details?.slots, vm.state != .offline {
                 ForEach(slots) { slot in
                     LabeledContent("VM \(slot.number)", value: [slot.state.rawValue, slot.repository].compactMap { $0 }.joined(separator: " · "))
                 }
             }
-        } else if let workloads = mac.slots.workloads {
+        }
+        if let workloads = mac.slots.workloads {
             ForEach(workloads) { work in
                 LabeledContent(work.name) {
                     Text(work.summary).monospacedDigit()

@@ -118,6 +118,8 @@ final class HostSettingsRequestHandler: NSObject, HostSettingsBridgeProtocol {
             return try await change(.saveRunnerLabels(labels))
         case .setPaused(let isPaused):
             return try await change(.setPaused(isPaused))
+        case .configureRunner(let changes):
+            return try await change(.configureRunner(changes))
         case .getRepositories:
             return (.repositories(github.repositorySettings), nil)
         case .selectRepositoriesWithPrivateRunners(let repositoryIDs):

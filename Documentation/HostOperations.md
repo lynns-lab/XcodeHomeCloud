@@ -15,6 +15,16 @@ If a host fails to start, check `launchctl print "gui/$(id -u)/lynnpd.xcodehomer
 
 `host runners` requests current capacity. `host macs status` returns the last samples in `.runnerMacs[].slots`. A slot count may be absent if the pool could not be read.
 
+## Set job limits
+
+On hosts with combined limits, the four counts save together. Zero stops new work of that kind. Native availability excludes guest capacity. A host without a verified guest image rejects a positive VM count before changing any limits.
+
+~~~sh
+xcode-runner host configure --mac "Runner" --simulator-jobs 3 --macos-jobs 2 --check-jobs 3 --vm-count 0
+~~~
+
+Older dedicated VM services accept only a separate VM count of one or two. In the host settings MCP, use the pool scope and vmCount. VM changes require the running host.
+
 ## Move storage
 
 Choose a folder in the runner’s **Storage** settings and save. The destination must be free of `Work`, `CompilationCache` and `Build`. Drain jobs and stop other tools using the files, then choose **Restart to Apply…**. The host copies job data, preserves the originals and registers new runners. If the volume is unavailable, restore access and restart.

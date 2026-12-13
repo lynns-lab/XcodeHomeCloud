@@ -13,7 +13,7 @@ struct HostControl: AsyncParsableCommand {
         commandName: "xcode-runner host",
         abstract: "Manage the paired host and its runners, or the local service on an unpaired host Mac.",
         subcommands: [
-            Status.self, Runs.self, Runners.self, Runtimes.self, Configure.self, Pause.self, Resume.self, Restart.self, Labels.self, GitHub.self, Pairing.self, Macs.self,
+            Status.self, Runs.self, Runners.self, Runtimes.self, Configure.self, Pause.self, Resume.self, Restart.self, Labels.self, GitHub.self, Repositories.self, Pairing.self, Macs.self,
         ] + virtualMachineCommands
     )
 
@@ -37,7 +37,7 @@ struct HostControl: AsyncParsableCommand {
 
         @Option(name: [.customLong("simulator-jobs"), .customLong("maximum-jobs")], help: "Maximum concurrent Simulator jobs. Zero disables admission.")
         var maximumJobs: Int?
-        @Option(name: .customLong("vm-count"), help: "Concurrent single-use VMs on a dedicated public runner (1 or 2). Requires --mac.")
+        @Option(name: .customLong("vm-count"), help: "Concurrent public VMs (0, 1 or 2). Zero drains public jobs.")
         var vmCount: Int?
         @Option(name: .customLong("macos-jobs"), help: "Maximum concurrent native macOS builds and tests.")
         var macOSJobs: Int?
@@ -59,14 +59,8 @@ struct HostControl: AsyncParsableCommand {
         @OptionGroup var mac: MacOption
 
         func validate() throws {
-            if let vmCount {
-                guard PublicRunnerStatus.supportedVMCounts.contains(vmCount), mac.mac != nil else {
-                    throw ValidationError("Use --vm-count 1 or 2 with --mac on a public runner.")
-                }
-                guard settingsRequests.isEmpty, selection == nil else {
-                    throw ValidationError("Change the VM count in a separate command.")
-                }
-                return
+            if let vmCount, !HostExecutionPool.Configuration.supportedVMCounts.contains(vmCount) {
+                throw ValidationError("Use --vm-count 0, 1 or 2.")
             }
             guard !settingsRequests.isEmpty || selection != nil else {
                 throw ValidationError("Name a setting to change.")
@@ -93,9 +87,9 @@ struct HostControl: AsyncParsableCommand {
                 $0 == "forever" ? .forever : .idleTimeout(minutes: Int($0) ?? 0)
             }
             let update = HostExecutionPool.ConfigurationUpdate(
-                maximumConcurrentJobs: maximumJobs, simulatorRetention: retention, macOSJobs: macOSJobs, checkJobs: checkJobs
+                maximumConcurrentJobs: maximumJobs, simulatorRetention: retention, macOSJobs: macOSJobs, checkJobs: checkJobs, vmCount: vmCount
             )
-            if !update.isEmpty { requests.append(.configurePool(update)) }
+            if !update.isEmpty { requests.append(.limits(update)) }
             if let xcode { requests.append(.saveXcode(developerDirectory: xcode == "system" ? nil : xcode)) }
             if let buildService { requests.append(.saveBuildService(path: buildService == "none" ? nil : buildService)) }
             if let storage { requests.append(.saveStorage(directory: storage)) }
@@ -109,7 +103,13 @@ struct HostControl: AsyncParsableCommand {
 
         func run() async throws {
             let host = try await mac.destination()
-            if let vmCount, let name = mac.mac {
+            if let vmCount, let name = mac.mac,
+               let dedicated = try await HostControl.managedRunner(name, on: host, over: .init()).1 {
+                guard settingsRequests.count == 1, maximumJobs == nil, macOSJobs == nil, checkJobs == nil,
+                      simulatorRetention == nil, PublicRunnerStatus.supportedVMCounts.contains(vmCount),
+                      dedicated.target != nil else {
+                    throw HostSettingsError("Update the dedicated VM service to change native limits or disable public VMs.")
+                }
                 try await HostControl.setVMCount(vmCount, mac: name, on: host)
                 return
             }
@@ -405,6 +405,45 @@ struct HostControl: AsyncParsableCommand {
     }
 
     /// The GitHub pane's controls. The repository selection is a setting of `xcode-runner host settings`.
+    struct Repositories: AsyncParsableCommand {
+        static let configuration = CommandConfiguration(abstract: "List or update one repository group on the managing host.")
+        enum Action: String, ExpressibleByArgument { case list, add, remove }
+        enum Visibility: String, ExpressibleByArgument { case `private`, `public` }
+        @Argument var action: Action
+        @Argument(help: "Repository name in owner/name form.") var repository: String?
+        @Option(help: "Repository visibility: private or public.") var visibility: Visibility
+
+        func validate() throws {
+            guard (action == .list) == (repository == nil) else {
+                throw ValidationError("Specify owner/name for add or remove only.")
+            }
+        }
+
+        @MainActor func run() async throws {
+            let host = try HostControl.destination()
+            let report = try await HostControl.github(on: host)
+            guard let login = report.accountLogin else { throw GitHubError.notSignedIn }
+            let scope: RepositoryScope = visibility == .private ? .privateRunners : .publicRunners
+            let choices = report.repositories(in: scope)
+            guard let repository else {
+                struct Entry: Encodable {
+                    let id: Int
+                    let fullName: String
+                    let selected: Bool
+                }
+                try HostControl.write(choices.map { Entry(id: $0.id, fullName: $0.fullName, selected: report.savedRepositoryIDs.contains($0.id)) })
+                return
+            }
+            let matches = choices.filter { $0.fullName.caseInsensitiveCompare(repository) == .orderedSame }
+            guard matches.count == 1, let choice = matches.first else {
+                throw HostSettingsError("Reload GitHub repositories and check the name and visibility of \(repository).")
+            }
+            let edits = RepositoryEdits(scope: scope, login: login, added: action == .add ? [choice.id] : [],
+                                        removed: action == .remove ? [choice.id] : [])
+            try await HostControl.perform(.github(.editRepositories(edits)), on: host)
+        }
+    }
+
     struct GitHub: AsyncParsableCommand {
         static let configuration = CommandConfiguration(
             commandName: "github",
@@ -533,7 +572,7 @@ struct HostControl: AsyncParsableCommand {
 
             private enum CodingKeys: String, CodingKey {
                 case id, name, status, readAt, buildProvenance, publicVM
-                case runnerSlots, resourceSample, supportsActivityHistory, additionalPoolStatus, hostState, isPaused
+                case maximumVMCount, runnerSlots, resourceSample, supportsActivityHistory, additionalPoolStatus, hostState, isPaused
                 case runnerLabels, environmentLabels, runners, runnerScanError, poolStatus, hasLoadedPoolStatus
                 case poolError, simulatorPoolError, configurationCleanupError
                 case savedStorageDirectory, activeStorageDirectory, externalVolumes, storageError
@@ -547,7 +586,7 @@ struct HostControl: AsyncParsableCommand {
                 if let mac {
                     try container.encode(mac.id, forKey: .id)
                     try container.encode(mac.name, forKey: .name)
-                    if let vm = mac.publicVM {
+                    if let vm = mac.publicVM, vm.details?.hosted != true {
                         // The native listener is deliberately absent on a dedicated VM host.
                         try container.encode(vm.state == .offline ? mac.status : .online, forKey: .status)
                         try container.encode(vm, forKey: .publicVM)
@@ -562,6 +601,8 @@ struct HostControl: AsyncParsableCommand {
                 try container.encode(provenance, forKey: .buildProvenance)
                 guard let report else { return }
 
+                try container.encodeIfPresent(report.publicVM, forKey: .publicVM)
+                try container.encodeIfPresent(report.maximumVMCount, forKey: .maximumVMCount)
                 try container.encodeIfPresent(report.runnerSlots, forKey: .runnerSlots)
                 try container.encodeIfPresent(report.resourceSample, forKey: .resourceSample)
                 try container.encodeIfPresent(report.supportsActivityHistory, forKey: .supportsActivityHistory)
@@ -634,14 +675,15 @@ struct HostControl: AsyncParsableCommand {
 
         static func summary(_ mac: RunnerMacStatus) -> String {
             let slots = mac.slots
+            var rows = mac.isDedicatedVM ? [] : ["\(mac.name)  \(slots.summary)"]
             if let vm = mac.publicVM {
                 let slots = vm.state == .offline ? [] : vm.details?.slots ?? []
                 let states = slots.map { slot in
                     ["VM \(slot.number) \(slot.state.rawValue)", slot.repository].compactMap { $0 }.joined(separator: " ")
                 }
-                return (["\(mac.name)  Public VM", vm.repositoryTitle, vm.state.rawValue] + states).joined(separator: " · ")
+                let title = mac.isDedicatedVM ? "\(mac.name)  Public VM" : "  Public VM"
+                rows.append(([title, vm.repositoryTitle, vm.state.rawValue] + states).joined(separator: " · "))
             }
-            var rows = ["\(mac.name)  \(slots.summary)"]
             if let workloads = slots.workloads {
                 for work in workloads { rows.append("  \(work.name)  \(work.summary)") }
             } else if let limit = slots.limit, let active = slots.active, let waiting = slots.waiting {
@@ -766,7 +808,7 @@ struct HostControl: AsyncParsableCommand {
             switch request {
             case .saveJobOptions: throw HostSettingsError("Job defaults belong to the managing host.")
             case .read: .read(refreshing: id)
-            case .configurePool(let changes): .configurePool(changes, mac: id)
+            case .configurePool(let changes), .configureRunner(let changes): .limits(changes, mac: id)
             case .saveStorage(let directory): .saveStorage(directory: directory, mac: id)
             case .saveXcode(let developerDirectory): .saveXcode(developerDirectory: developerDirectory, mac: id)
             case .saveBuildService(let path): .saveBuildService(path: path, mac: id)
@@ -942,7 +984,7 @@ struct HostControl: AsyncParsableCommand {
         guard named.count == 1 else {
             throw HostSettingsError("The host manages \(named.count) Macs named \(mac). Pass the ID of one.")
         }
-        return (match.id, list.runnerMacs?.first { $0.id == match.id }?.publicVM)
+        return (match.id, list.runnerMacs?.first { $0.id == match.id && $0.isDedicatedVM }?.publicVM)
     }
 
     /// Signs the host out or reloads its repositories, and prints its answer. The host reports what went wrong with

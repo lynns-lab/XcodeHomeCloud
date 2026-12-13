@@ -365,7 +365,7 @@ final class DashboardWindowModel: PaneWindowModel {
         }
         // Earlier hosts numbered the report before polling. A settings read can overtake the slot reply.
         pairing.macsManaged(by: host).show(report)
-        runnerInventory = (host, macs.filter { $0.publicVM == nil })
+        runnerInventory = (host, macs.filter { !$0.isDedicatedVM })
     }
 
     func inventory(for host: UUID) -> [RunnerMacStatus]? {

@@ -181,10 +181,9 @@ private struct OverviewSection: View {
     let model: MacPaneModel
 
     var body: some View {
-        Section(model.report == nil ? "Overview" : "Private Runner") {
+        Section("Overview") {
             if let connection = model.connection { MacConnectionRows(connection: connection) }
-            if let report = model.report, let draft = model.draft {
-                @Bindable var draft = draft
+            if let report = model.report {
                 HostStatusRows(settings: report)
                 Toggle("Take new jobs", isOn: Binding(get: { !report.isPaused }, set: { model.setPaused(!$0) }))
                     .disabled(model.isChangingPause)
@@ -194,6 +193,11 @@ private struct OverviewSection: View {
                         .font(.callout).foregroundStyle(.secondary)
                 }
                 if let error = model.pauseError { ErrorText(error) }
+            }
+        }
+        if let report = model.report, let draft = model.draft {
+            @Bindable var draft = draft
+            Section("Concurrency") {
                 TextField(report.additionalPoolStatus == nil ? "Maximum concurrent jobs" : "Simulator jobs", text: $draft.pool.capacityInput)
                     .disabled(model.isSaving(.pool))
                     .accessibilityIdentifier("execution-limit")
@@ -202,6 +206,18 @@ private struct OverviewSection: View {
                         .disabled(model.isSaving(.pool))
                     TextField("Short checks", text: $draft.pool.checksInput)
                         .disabled(model.isSaving(.pool))
+                }
+                if let maximum = report.maximumVMCount {
+                    Picker("Public VMs", selection: $draft.pool.vmCount) {
+                        ForEach(0...max(maximum, draft.pool.vmCount), id: \.self) { count in
+                            Text(count == 0 ? "Off" : String(count)).tag(count)
+                        }
+                    }
+                    .disabled(model.isSaving(.pool) || (maximum == 0 && draft.pool.vmCount == 0))
+                    .accessibilityIdentifier("public-vm-count")
+                    if maximum == 0 {
+                        Text("Prepare a verified VM image on this Mac to run public jobs.").foregroundStyle(.secondary)
+                    }
                 }
                 if let error = draft.errors[.pool] { ErrorText(error) }
                 if let error = report.configurationCleanupError { ErrorText(error) }

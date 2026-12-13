@@ -1069,7 +1069,7 @@ final class PairedMacs: MacList {
     func applyPoolConfiguration(of id: HostPairing.ID) async -> Bool {
         guard let mac = mac(id), let settings = settings[id] else { return false }
         return await settings.applyPoolConfiguration(on: mac.name) { changes in
-            try await self.requestSettings(.configurePool(changes), from: mac)
+            try await self.requestSettings(.limits(changes), from: mac)
         }
     }
 
@@ -1451,7 +1451,7 @@ extension HostLinkRequest {
             switch request {
             case .read(refreshing: nil), .discover, .pair, .confirmCode, .cancelPairing: HostLink.requestTimeout
             case .read, .listRunners: HostLink.requestTimeout * 3
-            case .changePublic, .configurePool, .saveStorage, .saveXcode, .saveBuildService, .saveRunnerLabels, .setPaused, .restart,
+            case .changePublic, .configurePool, .configureRunner, .saveStorage, .saveXcode, .saveBuildService, .saveRunnerLabels, .setPaused, .restart,
                  .remove:
                 PairedMacs.changeTimeout
             }

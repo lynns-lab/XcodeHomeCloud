@@ -107,6 +107,19 @@ Set **Simulator jobs**, **macOS builds and tests**, and **Short checks** in each
 
 For example, use `runs-on: [self-hosted, macOS, ARM64, xcode-runnerkit-simulator, ios-simulator-27.3]`. Use `xcode-27.3` to require the selected Xcode, or `xcode-installed-27.3` for a job that selects its own developer directory. Labels update when the managing host synchronizes. In workflow steps, invoke `exec "$XCODE_RUNNER_HOST_ROOT/bin/xcode-runner" …` to use the reserved slot and forward cancellation.
 
+### Select repositories from the CLI
+
+Use the same account and selection as the dashboard. List the repositories in one group, then add or remove a single repository by name. Replace PUBLIC_OWNER/PROJECT with an installed repository.
+
+~~~sh
+xcode-runner host repositories list --visibility private
+xcode-runner host repositories list --visibility public
+xcode-runner host repositories add PUBLIC_OWNER/PROJECT --visibility public
+xcode-runner host repositories remove PUBLIC_OWNER/PROJECT --visibility public
+~~~
+
+If a repository changes visibility, deselect it and save, then select it again in its new group. A change in another group does not authorize it.
+
 ### Private SwiftPM dependencies
 
 Grant the GitHub App **Contents: read** on the dependency repositories, sign in on the managing host with an account that can read them, and use HTTPS package URLs. Jobs can fetch any repository both grants cover. Select **Only select repositories** in the GitHub App installation to limit access.

@@ -34,6 +34,41 @@ struct HostSettingsTests {
         try FileManager.default.removeItem(at: root)
     }
 
+    @Test func vmLimitsShareOneSaveButNeverCountAsNativeSlots() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let settings = model(at: root)
+        let pool = settings.pool
+        // A pre-VM pool record, with an explicit zero for one workload.
+        try FileManager.default.createDirectory(at: pool.directory, withIntermediateDirectories: true)
+        try Data(#"{"maximumConcurrentJobs":3,"macOSJobs":2,"checkJobs":0,"simulatorRetention":{"mode":"forever"}}"#.utf8)
+            .write(to: pool.directory.appending(path: "configuration.json"))
+        let legacy = try #require(try pool.configuration())
+        #expect(legacy.vmCount == nil)
+        await settings.refreshPoolStatus()
+        let change = HostExecutionPool.ConfigurationUpdate(maximumConcurrentJobs: 1, vmCount: 2, expected: legacy)
+        guard case .refused = await settings.answer(.configureRunner(change)) else {
+            Issue.record("A Mac without a VM image accepted a combined edit.")
+            return
+        }
+        #expect(try pool.configuration() == legacy)
+        settings.maximumVMCount = 2
+        guard case .settings(let saved) = await settings.answer(.configureRunner(change)) else {
+            Issue.record("The host rejected the verified capacity.")
+            return
+        }
+        #expect(saved.poolStatus?.configuration.vmCount == 2)
+        #expect(saved.poolStatus?.configuration.maximumConcurrentJobs == 1)
+        let statuses = try await pool.workloadStatuses()
+        #expect(statuses.values.reduce(0) { $0 + $1.configuration.maximumConcurrentJobs } == 3)
+        await #expect(throws: HostExecutionPool.ConfigurationError.self) { try await pool.configureHosted(change) }
+        try await pool.configure(maximumConcurrentJobs: 4)
+        #expect(try pool.configuration()?.vmCount == 2)
+        try await pool.configureHosted(.init(vmCount: 0))
+        #expect(try pool.configuration()?.vmCount == 0)
+        #expect(try pool.configuration()?.simulatorRetention == .forever)
+    }
+
     @Test func defaultPoolIsSavedOnlyOnANewHost() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

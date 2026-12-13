@@ -103,6 +103,7 @@ struct GitHubReport: Codable, Equatable, Sendable {
     let managesMacs: Bool
 
     var supportsRepositoryEdits: Bool?
+    var changedVisibility: Set<Int>?
 
     func repositories(in scope: RepositoryScope) -> [GitHubRepository] {
         selectableRepositories.filter { RepositoryScope($0) == scope }

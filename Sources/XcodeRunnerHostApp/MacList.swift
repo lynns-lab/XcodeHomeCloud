@@ -108,6 +108,8 @@ extension MacList {
         } else {
             slots = RunnerSlots(state: "unavailable", reason: connection.title)
         }
-        return RunnerMacStatus(id: mac.id, name: mac.name, slots: slots)
+        var vm = settings(of: mac.id)?.report?.publicVM
+        if connection != .online { vm?.state = .offline }
+        return RunnerMacStatus(id: mac.id, name: mac.name, slots: slots, publicVM: vm)
     }
 }

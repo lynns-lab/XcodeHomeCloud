@@ -100,6 +100,7 @@ struct PoolSettingsDraft: Equatable {
     var capacityInput = String(HostInstallation.defaultMaximumConcurrentJobs)
     var macOSInput = "0"
     var checksInput = "0"
+    var vmCount = 0
     var keepsSimulatorsForever = false
     var simulatorIdleRetentionInput = "20"
 
@@ -111,6 +112,7 @@ struct PoolSettingsDraft: Equatable {
         }
         if macOSInput == String(base.macOSJobs ?? 0) { macOSInput = String(next.macOSJobs ?? 0) }
         if checksInput == String(base.checkJobs ?? 0) { checksInput = String(next.checkJobs ?? 0) }
+        if vmCount == (base.vmCount ?? 0) { vmCount = next.vmCount ?? 0 }
         if shows(base.simulatorRetention) { show(next.simulatorRetention) }
         base = next
     }
@@ -118,7 +120,7 @@ struct PoolSettingsDraft: Equatable {
     /// Whether an input differs from the saved settings.
     var isEdited: Bool {
         capacityInput != String(base.maximumConcurrentJobs) || macOSInput != String(base.macOSJobs ?? 0)
-            || checksInput != String(base.checkJobs ?? 0) || !shows(base.simulatorRetention)
+            || checksInput != String(base.checkJobs ?? 0) || vmCount != (base.vmCount ?? 0) || !shows(base.simulatorRetention)
     }
 
     /// Shows the saved settings in every input again, which drops the edits.
@@ -129,6 +131,7 @@ struct PoolSettingsDraft: Equatable {
         capacityInput = String(saved.maximumConcurrentJobs)
         macOSInput = String(saved.macOSJobs ?? 0)
         checksInput = String(saved.checkJobs ?? 0)
+        vmCount = saved.vmCount ?? 0
         show(saved.simulatorRetention)
         base = saved
     }
@@ -154,7 +157,9 @@ struct PoolSettingsDraft: Equatable {
             maximumConcurrentJobs: isNewPool || capacity != base.maximumConcurrentJobs ? capacity : nil,
             simulatorRetention: isNewPool || retention != base.simulatorRetention ? retention : nil,
             macOSJobs: macOS != (base.macOSJobs ?? 0) ? macOS : nil,
-            checkJobs: checks != (base.checkJobs ?? 0) ? checks : nil
+            checkJobs: checks != (base.checkJobs ?? 0) ? checks : nil,
+            vmCount: vmCount != (base.vmCount ?? 0) ? vmCount : nil,
+            expected: isNewPool ? nil : base
         )
     }
 
@@ -256,6 +261,8 @@ struct HostSettingsReport: Codable, Equatable, Sendable {
     let runnerSlots: RunnerSlots?
     let resourceSample: RunnerMetricSample?
     /// Older runners and relays only pass the latest sample in their settings reports.
+    let publicVM: PublicRunnerStatus?
+    let maximumVMCount: Int?
     let supportsActivityHistory: Bool?
     let supportsSimulatorRuntimes: Bool?
     let additionalPoolStatus: [String: HostExecutionPool.Status]?
@@ -296,6 +303,8 @@ struct HostSettingsReport: Codable, Equatable, Sendable {
         runnerSlots = settings.runnerSlots
         resourceSample = settings.resourceHistory.samples.last
         additionalPoolStatus = settings.additionalPoolStatus
+        publicVM = settings.publicVM
+        maximumVMCount = settings.maximumVMCount
         supportsActivityHistory = true
         supportsSimulatorRuntimes = true
         hostState = settings.hostState
@@ -451,6 +460,8 @@ final class HostSettingsModel {
         didSet { runnerDraft.updateLabels(from: oldValue, to: runnerLabels) }
     }
     let runnerDraft = RunnerSettingsDraft()
+    var publicVM: PublicRunnerStatus?
+    var maximumVMCount = 0
     /// Writes in progress include requests from other Macs, independent of what this window queued.
     private(set) var writes: Set<RunnerSetting> = []
     var isApplyingPoolConfiguration: Bool { writes.contains(.pool) }
@@ -974,7 +985,7 @@ final class HostSettingsModel {
         do {
             switch request {
             case .read: break
-            case .configurePool(let changes): try await applyPairedMacChanges(changes)
+            case .configurePool(let changes), .configureRunner(let changes): try await applyPairedMacChanges(changes)
             case .saveStorage(let directory): try await savePairedMacStorage(directory)
             case .saveXcode(let developerDirectory): try saveDeveloperDirectory(developerDirectory)
             case .saveBuildService(let path): try saveBuildService(path)
@@ -1029,7 +1040,7 @@ final class HostSettingsModel {
     func finish(_ request: HostSettingsRequest, answeredWith answer: HostLinkReply, registersRunners: Bool) async {
         guard case .settings = answer else { return }
         let registrationsChanged = switch request {
-        case .configurePool(let changes): changes.changesLimits
+        case .configurePool(let changes), .configureRunner(let changes): changes.changesLimits
         case .saveRunnerLabels, .saveXcode, .saveJobOptions: true
         default: false
         }
@@ -1046,6 +1057,9 @@ final class HostSettingsModel {
     }
 
     private func savePoolConfiguration(_ changes: HostExecutionPool.ConfigurationUpdate) async throws -> HostExecutionPool.Configuration {
+        if let count = changes.vmCount, count > maximumVMCount {
+            throw HostSettingsError("Prepare and verify a public VM image on this Mac before enabling public jobs.")
+        }
         do {
             let saved = try await pool.configureHosted(changes)
             configurationCleanupError = nil

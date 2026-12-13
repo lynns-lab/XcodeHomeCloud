@@ -137,7 +137,7 @@ package enum HostSettingsUpdate: Decodable, Sendable {
         case .pool:
             let update = try HostExecutionPool.ConfigurationUpdate(from: decoder)
             let pool = try decoder.container(keyedBy: HostExecutionPool.ConfigurationUpdate.CodingKeys.self)
-            fields = Set(HostExecutionPool.ConfigurationUpdate.CodingKeys.allCases.map(\.rawValue) + ["scope"])
+            fields = Set(HostExecutionPool.ConfigurationUpdate.CodingKeys.allCases.filter { $0 != .expected }.map(\.rawValue) + ["scope"])
             for key in pool.allKeys {
                 if try pool.decodeNil(forKey: key) { throw HostSettingsError("\(key.rawValue) cannot be null.") }
             }
@@ -189,6 +189,9 @@ package enum HostSettingsUpdate: Decodable, Sendable {
     func validate() throws {
         switch self {
         case .pool(let update):
+            if let count = update.vmCount, !HostExecutionPool.Configuration.supportedVMCounts.contains(count) {
+                throw HostSettingsError("Choose zero, one or two public VMs.")
+            }
             guard !update.isEmpty else { throw HostSettingsError("Specify a pool setting to update.") }
             if [update.maximumConcurrentJobs, update.macOSJobs, update.checkJobs].compactMap({ $0 }).contains(where: { $0 < 0 }) {
                 throw HostSettingsError("Job limits must be zero or greater.")
@@ -255,6 +258,8 @@ package struct HostSettingsService: Sendable {
         try update.validate()
         var errors: [String] = []
         switch update {
+        case .pool(let changes) where changes.vmCount != nil:
+            _ = try await hostRequest(.configureRunner(changes))
         case .pool(let changes):
             do { try await pool.configureHosted(changes) }
             catch let failure as HostExecutionPool.ConfigurationCleanupFailure { errors.append(failure.localizedDescription) }
@@ -295,6 +300,8 @@ package struct HostSettingsService: Sendable {
         var maximum = count("maximumConcurrentJobs", defaultValue: HostInstallation.defaultMaximumConcurrentJobs)
         var macOS = count("macOSJobs")
         var checks = count("checkJobs")
+        var vms = HostSetting(key: "vmCount", scope: .pool, type: "integer", defaultValue: .integer(0),
+                              constraints: ["minimum": .integer(0), "maximum": .integer(2)], choices: [], appliesAt: "nextSlotAcquisition")
         let defaultTimeout = HostSettingValue.retention(.idleTimeout(minutes: 20))
         var retention = HostSetting(
             key: "simulatorRetention", scope: .pool, type: "object", defaultValue: defaultTimeout,
@@ -304,6 +311,7 @@ package struct HostSettingsService: Sendable {
         do {
             let configuration = try pool.configuration()
             macOS.value = configuration.map { .integer($0.macOSJobs ?? 0) } ?? .null
+            vms.value = configuration.map { .integer($0.vmCount ?? 0) } ?? .null
             checks.value = configuration.map { .integer($0.checkJobs ?? 0) } ?? .null
             maximum.value = configuration.map { .integer($0.maximumConcurrentJobs) } ?? .null
             retention.value = configuration.map { .retention($0.simulatorRetention) } ?? .null
@@ -313,6 +321,7 @@ package struct HostSettingsService: Sendable {
         } catch {
             maximum.readError = error.localizedDescription
             macOS.readError = error.localizedDescription
+            vms.readError = error.localizedDescription
             checks.readError = error.localizedDescription
             retention.readError = error.localizedDescription
         }
@@ -320,7 +329,7 @@ package struct HostSettingsService: Sendable {
             .init(value: .retention(.forever), label: "Keep idle Simulators indefinitely"),
             .init(value: timeout, label: "Delete after idle minutes"),
         ]
-        return [maximum, macOS, checks, retention]
+        return [maximum, macOS, checks, vms, retention]
     }
 
     private func buildServiceSetting() -> HostSetting {

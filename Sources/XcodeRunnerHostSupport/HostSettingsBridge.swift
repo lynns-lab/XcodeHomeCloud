@@ -1,5 +1,6 @@
 import Foundation
 import Synchronization
+import XcodeRunnerKit
 
 package typealias HostServiceReply = @Sendable (Data?, String?) -> Void
 
@@ -101,6 +102,7 @@ package struct HostGitHubRepositorySettings: Codable, Sendable, Equatable {
 }
 
 package enum HostSettingsBridgeRequest: Codable, Sendable {
+    case configureRunner(HostExecutionPool.ConfigurationUpdate)
     case getRepositories
     case selectRepositoriesWithPrivateRunners([Int])
     case updateRunnerLabels([String])

@@ -61,6 +61,11 @@ enum HostLinkRequest: Codable, Sendable {
 enum HostSettingsRequest: Codable, Sendable {
     case read
     case configurePool(HostExecutionPool.ConfigurationUpdate)
+    // Older peers must reject the entire write instead of dropping just the VM count.
+    case configureRunner(HostExecutionPool.ConfigurationUpdate)
+    static func limits(_ update: HostExecutionPool.ConfigurationUpdate) -> Self {
+        update.vmCount == nil ? .configurePool(update) : .configureRunner(update)
+    }
     case saveStorage(directory: String)
     /// Saves the Xcode that the Mac's jobs use when they name none, as its `Contents/Developer` directory, or `nil`
     /// for the Xcode that `xcode-select` names.
@@ -492,7 +497,7 @@ enum HostLink {
     /// - A new value in a reply or a report is optional.
     /// - A state that a report names is a type that keeps a raw value it does not know, as `HostState` does. Enums
     ///   that reports carry gain no cases.
-    static let version = 41
+    static let version = 42
     /// The oldest version whose messages this version reads. A Mac that runs an earlier one is shown as running
     /// another version, and the Macs do not pair. Versions before 7 answered only their own version.
     ///
