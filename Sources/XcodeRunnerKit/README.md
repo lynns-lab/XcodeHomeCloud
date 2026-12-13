@@ -11,17 +11,17 @@ Use a Swift 6.4 or later toolchain and a macOS 26 or later deployment target.
 Add the repository to your package's `dependencies`.
 
 ```swift
-.package(url: "https://github.com/lynnswap/XcodeHomeRunner.git", branch: "main")
+.package(url: "https://github.com/lynnswap/XcodeHomeCloud.git", branch: "main")
 ```
 
 In the target that will run Xcode, add the library product.
 
 ```swift
-.product(name: "XcodeRunnerKit", package: "XcodeHomeRunner")
+.product(name: "XcodeRunnerKit", package: "XcodeHomeCloud")
 ```
 
 When you update an existing manifest to this URL, also change the product's
-`package:` argument to `"XcodeHomeRunner"`. Swift files still use
+`package:` argument to `"XcodeHomeCloud"`. Swift files still use
 `import XcodeRunnerKit`.
 
 In an Xcode project, add the same repository URL under **Package Dependencies**,

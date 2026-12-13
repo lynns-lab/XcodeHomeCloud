@@ -21,7 +21,8 @@ defaults:
 jobs:
   checks:
     name: Tests, CLI and host
-    if: github.repository == 'lynnswap/XcodeHomeRunner' && github.event.action != 'closed'
+    # Keep the self-hosted job scoped to this repository and owner across renames.
+    if: github.repository_id == '1413330724' && github.repository_owner_id == '65545348' && github.event.action != 'closed'
     runs-on: [self-hosted, macOS, ARM64, xcode-runnerkit-public]
     timeout-minutes: 30
     steps:

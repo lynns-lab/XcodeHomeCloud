@@ -1,6 +1,6 @@
-# XcodeHomeRunner
+# XcodeHomeCloud
 
-Run Xcode builds and tests on another Mac, including changes you haven’t committed. You can also use your Macs as self-hosted GitHub Actions runners.
+XcodeHomeCloud turns your Macs into a shared pool for Xcode builds, tests and TestFlight releases. Use the XcodeHomeRunner app or its bundled `xcode-runner` CLI to submit a checkout, including uncommitted edits. Run private GitHub Actions jobs on the Macs and public jobs in disposable macOS VMs.
 
 [Set up a host and pair your Mac](Documentation/NativeHost.md#install), then use the CLI bundled with XcodeHomeRunner.app to [run your first build or test](Documentation/CLI.md#run-a-build-or-test).
 
