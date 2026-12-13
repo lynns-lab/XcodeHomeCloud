@@ -57,10 +57,13 @@ extension HostSettingsReport {
 
     /// Sidebar activity uses running jobs even when the queue has reserved the remaining capacity.
     var runnerActivityTitle: String {
-        if !isPaused, let vm = publicVM, (vm.details?.vmCount ?? 0) > 0 {
-            if jobCounts?.limit == 0 { return vm.state.rawValue }
-            return "\(jobCounts?.active ?? 0) native · \(vm.readyCount) VMs ready"
-        }
+        guard !isPaused, let vm = publicVM, (vm.details?.vmCount ?? 0) > 0 else { return nativeActivityTitle }
+        if jobCounts?.limit == 0, hostState == .running, poolError == nil { return vm.state.rawValue }
+        let available = vm.readyCount == 1 ? "1 VM ready" : "\(vm.readyCount) VMs ready"
+        return "\(nativeActivityTitle) · \(available)"
+    }
+
+    private var nativeActivityTitle: String {
         if let slots = runnerSlots, slots.state == "unknown" || slots.state == "unavailable" {
             return slots.reason ?? slots.state.capitalized
         }

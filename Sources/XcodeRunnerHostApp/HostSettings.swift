@@ -1111,7 +1111,10 @@ final class HostSettingsModel {
         if let count = changes.vmCount, count > maximumVMCount {
             throw HostSettingsError("Prepare and verify a public VM image on this Mac before enabling public jobs.")
         }
-        if let count = changes.vmCount, count > 0 { try vmControls?.storage?.checkActive() }
+        if let count = changes.vmCount, count > 0, let storage = vmControls?.storage {
+            try storage.checkActive()
+            _ = try VMFiles.guestSources(in: storage.directory)
+        }
         do {
             let saved = try await pool.configureHosted(changes)
             vmControls?.hostedCount = saved.vmCount ?? 0

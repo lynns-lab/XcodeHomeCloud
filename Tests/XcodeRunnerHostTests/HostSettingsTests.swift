@@ -67,6 +67,18 @@ struct HostSettingsTests {
         }
         #expect(try pool.configuration() == legacy)
         settings.maximumVMCount = 2
+        let image = root.appending(path: "Image")
+        try FileManager.default.createDirectory(at: image, withIntermediateDirectories: false)
+        let storage = try VMStorage(initial: image, record: root.appending(path: "selection.json"))
+        settings.vmControls = PublicRunnerControls(installation: settings.installation, storage: storage)
+        for name in ["HardwareModel", "AuxiliaryStorage", "System.asif"] { try Data().write(to: image.appending(path: name)) }
+        guard case .refused(let reason) = await settings.answer(.configureRunner(change)) else {
+            Issue.record("Accepted a template missing its cache.")
+            return
+        }
+        #expect(reason.contains("Cache.asif"))
+        #expect(try pool.configuration() == legacy)
+        try Data().write(to: image.appending(path: "Cache.asif"))
         guard case .settings(let saved) = await settings.answer(.configureRunner(change)) else {
             Issue.record("The host rejected the verified capacity.")
             return

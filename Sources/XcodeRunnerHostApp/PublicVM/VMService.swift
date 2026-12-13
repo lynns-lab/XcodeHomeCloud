@@ -423,6 +423,7 @@ extension VMImage {
                 do {
                     guard settings.management.manager == manager else {
                         controls.managerChanged = true
+                        settings.maximumVMCount = 0
                         settings.vmError = "The managing Mac changed. Reattach the VM image to confirm the new pairing."
                         return
                     }

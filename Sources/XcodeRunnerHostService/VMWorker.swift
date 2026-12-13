@@ -105,12 +105,8 @@ import XcodeRunnerVM
         try image.discardInterruptedGuest(slot: slot)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         try await VMImage.withCleanup {
-            for name in ["HardwareModel", "AuxiliaryStorage", "Cache.asif", "System.asif"] {
-                let source = image.root.appending(path: name)
-                var attrs = stat()
-                guard lstat(source.path, &attrs) == 0, attrs.st_mode & S_IFMT == S_IFREG else {
-                    throw HostSettingsError("Missing trusted VM file: \(name)")
-                }
+            for source in try VMFiles.guestSources(in: image.root) {
+                let name = source.lastPathComponent
                 guard clonefile(source.path, folder.appending(path: name).path, UInt32(CLONE_NOFOLLOW)) == 0 else {
                     throw POSIXError(.init(rawValue: errno) ?? .EIO)
                 }
