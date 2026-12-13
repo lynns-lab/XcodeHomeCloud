@@ -1,6 +1,7 @@
 import AppKit
 import SwiftUI
 import XcodeRunnerHostSupport
+import XcodeRunnerHostProtocol
 
 /// The Settings pane: a Mac's roles, GitHub sign-in, repositories, and pairings with other Macs.
 @MainActor
@@ -22,7 +23,7 @@ struct OverviewView: View {
     let model: OverviewModel
     @State private var loginToDisconnect: String?
     @State private var query = ""
-    @State private var selectedOnly = false
+    @State private var owner = ""
 
     var body: some View {
         Form {
@@ -48,11 +49,6 @@ struct OverviewView: View {
                     }
                 }
                 if model.scope == .other, github.managerName == nil {
-                    if model.jobOptions != nil {
-                        JobOptionsSection(model: model, kind: .buildSettings)
-                        JobOptionsSection(model: model, kind: .environment)
-                    }
-                    if let error = model.jobOptionsError { ErrorText(error) }
                     Section("Pairing") {
                         Button("Add Mac…") { model.addManagedMac() }
                             .disabled(!model.canAddManagedMac)
@@ -70,7 +66,7 @@ struct OverviewView: View {
         .formStyle(.grouped)
         .onChange(of: model.github?.accountLogin) {
             query = ""
-            selectedOnly = false
+            owner = ""
         }
         .task { await model.watch() }
     }
@@ -141,15 +137,17 @@ struct OverviewView: View {
         return github.runnerStatuses.filter { !listed.contains($0.id) }
     }
 
-    private func repositories(_ github: GitHubReport) -> some View {
+    @ViewBuilder private func repositories(_ github: GitHubReport) -> some View {
         let isSignedIn = github.accountLogin != nil
         let statuses = Dictionary(github.runnerStatuses.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         let choices = github.repositories(in: model.scope)
         let selection = model.selection
+        let owners = Set(choices.map(\.ownerName)).sorted()
+        let currentOwner = owners.contains(owner) ? owner : ""
         let filtered = !isSignedIn ? choices.filter { statuses[$0.id] != nil } : choices.filter {
-            (!selectedOnly || selection.contains($0.id)) && (query.isEmpty || $0.fullName.localizedStandardContains(query))
+            (currentOwner.isEmpty || $0.ownerName == currentOwner) && (query.isEmpty || $0.fullName.localizedStandardContains(query))
         }
-        return Section {
+        Section {
             if isSignedIn {
                 HStack {
                     Button("Add Repositories on GitHub…") { model.addRepositories() }
@@ -163,7 +161,16 @@ struct OverviewView: View {
                 if !choices.isEmpty {
                     TextField("Search repositories", text: $query, prompt: Text("Owner or repository name"))
                         .accessibilityIdentifier("repository-search")
-                    Toggle("Selected only", isOn: $selectedOnly)
+                    Picker("Owner", selection: Binding(get: { currentOwner }, set: { owner = $0 })) {
+                        Text("All Owners").tag("")
+                        ForEach(owners, id: \.self) { name in
+                            Text(name == github.accountLogin ? "\(name) · Personal" : name).tag(name)
+                        }
+                    }
+                    if let url = github.addOrganizationURL { Link("Add Organization…", destination: url) }
+                    if let url = github.ownerSettings?[currentOwner] {
+                        Link("Manage \(currentOwner) on GitHub…", destination: url)
+                    }
                 }
                 if github.supportsRepositoryEdits != true {
                     ErrorText("Update XcodeHomeRunner on the managing host to edit each group separately.")
@@ -187,36 +194,6 @@ struct OverviewView: View {
                         .foregroundStyle(.secondary)
                 }
             }
-            ForEach(filtered) { repository in
-                Toggle(isOn: Binding(
-                    get: { selection.contains(repository.id) },
-                    set: { selected in
-                        if selected { model.selection.insert(repository.id) } else { model.selection.remove(repository.id) }
-                    }
-                )) {
-                    Text(repository.fullName)
-                    if github.changedVisibility?.contains(repository.id) == true {
-                        Text("Visibility changed. Deselect and save, then select again to authorize jobs.")
-                    } else if github.savedRepositoryIDs.contains(repository.id), let state = model.publicAvailability(for: repository.id) {
-                        Text(state)
-                    } else if repository.visibility == "internal" {
-                        Text("Internal · Native execution disabled")
-                    } else if repository.isPrivate == false && repository.visibility == nil {
-                        Text("Public · Older hosts can run jobs directly. Update the host before using runners.")
-                    } else if model.scope == .other {
-                        Text("Visibility unverified · Runner registration unavailable")
-                    }
-                    if let status = statuses[repository.id] { registrationStatus(status) }
-                }
-                .disabled(model.isSavingRepositories || github.isBusy || !isSignedIn || github.supportsRepositoryEdits != true)
-            }
-            // A repository that the app can no longer reach has no switch, and its runners are listed all the same.
-            ForEach(unlisted(github)) { status in
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(status.fullName)
-                    registrationStatus(status)
-                }
-            }
         } header: {
             HStack {
                 Text(model.scope == .other ? model.scope.title : "GitHub Actions")
@@ -238,6 +215,45 @@ struct OverviewView: View {
                 }
             }
             .animation(.default, value: github.isLoadingRepositories)
+        }
+        ForEach([true, false], id: \.self) { enabled in
+            let group = filtered.filter { selection.contains($0.id) == enabled }
+            if !group.isEmpty {
+                Section("\(enabled ? "Enabled" : "Disabled") (\(group.count))") {
+                    ForEach(group) { repository in
+                        Toggle(isOn: Binding(
+                            get: { selection.contains(repository.id) },
+                            set: { selected in
+                                if selected { model.selection.insert(repository.id) } else { model.selection.remove(repository.id) }
+                            }
+                        )) {
+                            Text(repository.fullName)
+                            if github.changedVisibility?.contains(repository.id) == true {
+                                Text("Visibility changed. Deselect and save, then select again to authorize jobs.")
+                            } else if github.savedRepositoryIDs.contains(repository.id), let state = model.publicAvailability(for: repository.id) {
+                                Text(state)
+                            } else if repository.visibility == "internal" {
+                                Text("Internal · Native execution disabled")
+                            } else if repository.isPrivate == false && repository.visibility == nil {
+                                Text("Public · Older hosts can run jobs directly. Update the host before using runners.")
+                            } else if model.scope == .other {
+                                Text("Visibility unverified · Runner registration unavailable")
+                            }
+                            if let status = statuses[repository.id] { registrationStatus(status) }
+                        }
+                        .disabled(model.isSavingRepositories || github.isBusy || !isSignedIn || github.supportsRepositoryEdits != true)
+                    }
+                }
+            }
+        }
+        Section {
+            // A repository that the app can no longer reach has no switch, and its runners are listed all the same.
+            ForEach(unlisted(github)) { status in
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(status.fullName)
+                    registrationStatus(status)
+                }
+            }
         } footer: {
             switch model.scope {
             case .privateRunners: Text("Selected private repositories use native runners on your Macs.")
@@ -257,6 +273,55 @@ struct OverviewView: View {
 
 }
 
+extension GitHubRepository {
+    var ownerName: String { String(fullName.prefix { $0 != "/" }) }
+}
+
+@MainActor
+final class EnvironmentsController: NSHostingController<EnvironmentsView>, SavingPaneViewController {
+    let saving: any PaneSaving
+
+    init(model: OverviewModel) {
+        model.editsEnvironment = true
+        saving = model
+        super.init(rootView: EnvironmentsView(model: model))
+        sizingOptions = []
+    }
+
+    required init?(coder: NSCoder) { nil }
+}
+
+struct EnvironmentsView: View {
+    let model: OverviewModel
+    @State private var selected: HostJobOptions.Kind? = .buildSettings
+
+    var body: some View {
+        HSplitView {
+            List(selection: $selected) {
+                Section("Shared · xcodebuild") {
+                    Label("Build Settings", systemImage: "hammer").tag(HostJobOptions.Kind.buildSettings)
+                    Label("Environment Variables", systemImage: "terminal").tag(HostJobOptions.Kind.environment)
+                }
+            }
+            .listStyle(.inset)
+            .frame(minWidth: 180, idealWidth: 210, maxWidth: 300)
+            VStack(alignment: .leading) {
+                if let connection = model.connection {
+                    Form { MacConnectionRows(connection: connection) }.formStyle(.grouped)
+                } else if let kind = selected, model.jobOptions != nil {
+                    JobOptionsSection(model: model, kind: kind).id(kind)
+                } else if model.jobOptionsError == nil {
+                    ContentUnavailableView("No shared settings", systemImage: "key",
+                        description: Text("Choose a category on the managing host."))
+                }
+                if let error = model.jobOptionsError { ErrorText(error) }
+            }
+            .padding().frame(minWidth: 300, maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .task { await model.watch() }
+    }
+}
+
 private struct JobOptionsSection: View {
     let model: OverviewModel
     let kind: HostJobOptions.Kind
@@ -264,7 +329,9 @@ private struct JobOptionsSection: View {
 
     var body: some View {
         let rows = Binding(get: { model[jobOptions: kind] }, set: { model[jobOptions: kind] = $0 })
-        Section {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(kind == .buildSettings ? "Build Settings" : "Environment Variables").font(.title2.bold())
+            Text("Shared with this host and its runners. Use only nonsecret values.").foregroundStyle(.secondary)
             VStack(alignment: .leading, spacing: 4) {
                 Table(rows, selection: $selection) {
                     TableColumn("Enabled") { entry in
@@ -279,7 +346,6 @@ private struct JobOptionsSection: View {
                         TextField("Value", text: entry.value).textFieldStyle(.plain)
                     }
                 }
-                .frame(height: CGFloat(min(max(rows.wrappedValue.count, 1), 6)) * 26 + 32)
                 HStack {
                     Button("Add", systemImage: "plus") {
                         let entry = HostJobOptions.Entry()
@@ -295,16 +361,6 @@ private struct JobOptionsSection: View {
                 .labelStyle(.iconOnly)
             }
             .disabled(model.isSavingJobOptions)
-        } header: {
-            switch kind {
-            case .buildSettings: Text("Build Settings")
-            case .environment: Text("Environment Variables")
-            }
-        } footer: {
-            switch kind {
-            case .buildSettings: Text("Default xcodebuild settings for jobs on this host and its runners.")
-            case .environment: Text("Default xcodebuild environment for jobs on this host and its runners.")
-            }
         }
     }
 }

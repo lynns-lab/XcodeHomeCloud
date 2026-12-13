@@ -15,6 +15,7 @@ final class OverviewModel: PaneSaving {
 
     private let source: Source
     let scope: RepositoryScope
+    var editsEnvironment = false
     var showRunners: (@MainActor () -> Void)?
 
     var publicRunners: [PublicRunnerStatus]? {
@@ -208,12 +209,13 @@ final class OverviewModel: PaneSaving {
     }
 
     private var canSaveSelection: Bool {
+        if editsEnvironment { return false }
         guard let github, github.accountLogin != nil, github.managerName == nil else { return false }
         return !github.isBusy && !github.isLoadingRepositories && !isWaitingForGitHub
             && selection != savedSelection && github.supportsRepositoryEdits == true
     }
 
-    private var canSaveOptions: Bool { scope == .other && jobOptions != nil && draft?.jobOptions.isEmpty == false }
+    private var canSaveOptions: Bool { editsEnvironment && jobOptions != nil && draft?.jobOptions.isEmpty == false }
     var canSave: Bool { !isSaving && (canSaveOptions || canSaveSelection) }
 
     var isSavingJobOptions: Bool { draft?.save.pending.contains(.jobOptions) == true }
@@ -221,14 +223,14 @@ final class OverviewModel: PaneSaving {
     var saveProgress: (completed: Int, total: Int)? { draft?.save.progress }
 
     var hasEdits: Bool {
-        if canSaveOptions { return true }
+        if editsEnvironment { return canSaveOptions }
         guard let github, github.accountLogin != nil, github.managerName == nil else { return false }
         return selection != savedSelection
     }
 
     func revert() {
-        if github != nil { selection = savedSelection }
-        if scope == .other {
+        if !editsEnvironment, github != nil { selection = savedSelection }
+        if editsEnvironment {
             draft?.jobOptions = [:]
             draft?.jobOptionsError = nil
         }

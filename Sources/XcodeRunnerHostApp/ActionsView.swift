@@ -38,11 +38,11 @@ struct ActionAttempt: Codable, Hashable, Sendable {
     let number: Int?
 }
 
-private struct ActionStatus: View {
+struct ActionStatus: View {
     let status: String
     let conclusion: String?
 
-    private var state: HostRun.State? {
+    var state: HostRun.State? {
         switch conclusion ?? status {
         case "success": .succeeded
         case "failure", "timed_out", "action_required", "startup_failure": .failed
@@ -65,177 +65,62 @@ struct ActionsView: View {
         let login: String
         let repository: GitHubRepository
 
-        func matches(_ other: Source?) -> Bool {
-            login == other?.login && repository.id == other?.repository.id
+        static func selected(in report: GitHubReport?) -> [Self] {
+            guard let report, report.managerName == nil, let login = report.accountLogin else { return [] }
+            return report.selectableRepositories.compactMap {
+                report.savedRepositoryIDs.contains($0.id) ? Source(login: login, repository: $0) : nil
+            }
         }
     }
 
     struct Selection {
         let source: Source
         let run: ActionRun
+        var title: String { "\(run.name ?? "Workflow") #\(run.runNumber)" }
+        var status: ActionStatus { ActionStatus(status: run.status ?? "unknown", conclusion: run.conclusion) }
     }
 
     let model: DashboardWindowModel
     let host: PairedMac
-    let selection: Selection?
-    let showRun: (Selection) -> Void
-    let sourceChanged: (Source?) -> Void
-    let setRefreshEnabled: (Bool) -> Void
-    private var pairing: PairedMacs { model.pairing }
-    @State private var selected: Source?
-    @State private var response: (query: Query, content: Content)?
-
-    private enum Content {
-        case runs([ActionRun])
-        case jobs(ActionRun, [ActionJob])
-        case failure(any Error)
-    }
-
-    private var report: GitHubReport? { pairing.answer(of: host.id)?.github }
-    private var sources: [Source] {
-        guard let report, report.managerName == nil, let login = report.accountLogin else { return [] }
-        return report.selectableRepositories.compactMap {
-            report.savedRepositoryIDs.contains($0.id) ? Source(login: login, repository: $0) : nil
-        }
-    }
-
-    private struct Query: Equatable {
-        var repository: Int?
-        var login: String?
-        var attempt: ActionAttempt?
-        var refresh: Int
-    }
-
-    var detailSource: Source? {
-        guard let selection else { return nil }
-        return sources.first { $0.matches(selection.source) }
-    }
-
-    private var source: Source? {
-        if selection != nil { return detailSource }
-        return sources.first { $0.matches(selected) } ?? sources.first
-    }
-
-    private var query: Query {
-        let source = source
-        return Query(repository: source?.repository.id, login: source?.login,
-                     attempt: selection.map { ActionAttempt(run: $0.run.id, number: $0.run.runAttempt) }, refresh: model.refresh)
-    }
-
-    private func select(_ source: Source?) {
-        if source?.matches(selected) == true { return }
-        selected = source
-        sourceChanged(source)
-    }
+    let selection: Selection
+    var watchesHost = true
+    @State private var jobs: [ActionJob]?
+    @State private var failure: String?
 
     var body: some View {
-        let request = model.isNavigating ? nil : query
-        VStack(spacing: 0) {
-            if selection == nil, let source {
-                Picker("Repository", selection: Binding(get: { source.repository.id }, set: { id in
-                    select(sources.first { $0.repository.id == id })
-                })) {
-                    ForEach(sources, id: \.repository.id) { Text($0.repository.fullName).tag($0.repository.id) }
-                }
-                .lineLimit(1)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal).padding(.vertical, 8)
-                Divider()
-            }
-            if report == nil {
-                ContentUnavailableView("Host unavailable", systemImage: "network.slash",
-                                       description: Text("Waiting for \(host.name) to share its GitHub settings."))
-            } else if let manager = report?.managerName {
-                ContentUnavailableView("GitHub is managed by \(manager)", systemImage: "desktopcomputer",
-                                       description: Text("Pair your dashboard with \(manager) to view GitHub Actions."))
-            } else if sources.isEmpty {
-                ContentUnavailableView {
-                    Label("Connect a repository", systemImage: "arrow.triangle.branch")
-                } description: {
-                    Text(report?.accountLogin == nil ? "Connect GitHub in Settings." : "Choose the repositories you want to follow, then save your selection.")
-                } actions: {
-                    if report?.accountLogin == nil {
-                        Button("Open Settings") { model.pane = .settings(.overview) }
-                    } else {
-                        Button("Private Repositories") { model.pane = .settings(.repositories(.privateRunners)) }
-                        Button("Public Repositories") { model.pane = .settings(.repositories(.publicRunners)) }
-                        if report?.repositories(in: .other).isEmpty == false {
-                            Button("Other Repositories") { model.pane = .settings(.overview) }
-                        }
-                    }
-                }
-            } else if source == nil {
+        let available = Source.selected(in: model.pairing.answer(of: host.id)?.github).contains(selection.source)
+        let refresh = available && !model.isNavigating ? model.refresh : nil
+        VStack {
+            if !available {
                 ContentUnavailableView("Repository unavailable", systemImage: "arrow.triangle.branch")
-            } else if let response, response.query == query {
-                switch response.content {
-                case .failure(let error):
-                    ContentUnavailableView {
-                        Label("Couldn’t load GitHub Actions", systemImage: "exclamationmark.triangle")
-                    } description: {
-                        if case HostLinkError.incompatible = error { Text("Update XcodeHomeRunner on both Macs to see GitHub Actions.") }
-                        else { Text(error.localizedDescription) }
-                    } actions: { Button("Try Again") { model.refresh += 1 } }
-                case .jobs(let run, let jobs):
-                    detail(run, jobs: jobs)
-                case .runs(let runs):
-                    if runs.isEmpty { ContentUnavailableView("No workflow runs", systemImage: "play.rectangle") }
-                    else { runList(runs) }
-                }
+            } else if let failure {
+                ContentUnavailableView {
+                    Label("Couldn’t load jobs", systemImage: "exclamationmark.triangle")
+                } description: { Text(failure) } actions: { Button("Try Again") { model.refresh += 1 } }
+            } else if let jobs {
+                detail(selection.run, jobs: jobs)
             } else {
-                ProgressView("Reading GitHub Actions…").frame(maxWidth: .infinity, maxHeight: .infinity)
+                ProgressView("Reading GitHub Actions…")
             }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-        .task(id: request?.refresh) {
-            if request != nil { await pairing.watchSettings(of: host.id) }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .task(id: model.isNavigating) {
+            if watchesHost && !model.isNavigating { await model.pairing.watchSettings(of: host.id) }
         }
-        .onChange(of: sources, initial: true) {
-            if selection == nil { select(source) }
-            else { sourceChanged(detailSource) }
-        }
-        .task(id: request) {
-            if let request { await load(request) }
-        }
-    }
-
-    private func runList(_ runs: [ActionRun]) -> some View {
-        List(runs) { run in
-            Button {
-                if let source { showRun(Selection(source: source, run: run)) }
-            } label: {
-                HStack(spacing: 12) {
-                    ActionStatus(status: run.status ?? "unknown", conclusion: run.conclusion).labelStyle(.iconOnly).font(.title2)
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(run.displayTitle ?? run.name ?? "Workflow").font(.headline)
-                        Text("\(run.name ?? "Workflow") #\(run.runNumber) · \(run.event)")
-                        Text("\(run.headBranch ?? "Detached") · \(run.headSha.prefix(7))").foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    Text(run.createdAt, format: .relative(presentation: .numeric)).foregroundStyle(.secondary)
-                    Image(systemName: "chevron.right").foregroundStyle(.tertiary)
-                }.lineLimit(1).padding(.vertical, 6).contentShape(Rectangle())
-            }.buttonStyle(.plain)
-        }.listStyle(.inset)
-    }
-
-    private func load(_ request: Query) async {
-        guard !Task.isCancelled else { return }
-        setRefreshEnabled(false)
-        guard let repository = request.repository, request.login != nil else { response = nil; return }
-        defer { if !Task.isCancelled { setRefreshEnabled(true) } }
-        do {
-            let answer = try await pairing.dashboardReply(.actions(repository: repository, attempt: request.attempt), from: host)
-            guard !Task.isCancelled, query == request else { return }
-            switch (answer, selection) {
-            case (.actionRuns(let list), nil):
-                response = (request, .runs(list))
-            case (.actionJobs(let list), let selection?):
-                response = (request, .jobs(selection.run, list))
-            default: throw HostLinkError.unexpectedReply
+        .task(id: refresh) {
+            guard refresh != nil else { return }
+            failure = nil
+            let attempt = ActionAttempt(run: selection.run.id, number: selection.run.runAttempt)
+            do {
+                let request = HostLinkRequest.actions(repository: selection.source.repository.id, attempt: attempt)
+                guard case .actionJobs(let list) = try await model.pairing.dashboardReply(request, from: host) else {
+                    throw HostLinkError.unexpectedReply
+                }
+                try Task.checkCancellation()
+                jobs = list
+            } catch {
+                if !Task.isCancelled { failure = error.localizedDescription }
             }
-        } catch {
-            guard !Task.isCancelled, query == request else { return }
-            response = (request, .failure(error))
         }
     }
 

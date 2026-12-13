@@ -10,6 +10,7 @@ import XcodeRunnerHostSupport
 struct GitHubInstallation: Decodable, Equatable, Sendable {
     struct Account: Decodable, Equatable, Sendable {
         let id: Int
+        var login: String? = nil
     }
 
     let id: Int

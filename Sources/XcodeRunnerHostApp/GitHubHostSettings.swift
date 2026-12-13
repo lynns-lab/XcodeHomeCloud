@@ -294,7 +294,13 @@ final class GitHubHostSettings {
             runnerStatuses: runnerStatuses.map(RepositoryRunnerReport.init),
             errorMessage: errorMessage, queueAccessWarning: queueWarning,
             installationURL: installationURL, addOrganizationURL: app.installationURL,
-            managerName: management?.manager?.name, managesMacs: pairedMacs?.macs.isEmpty == false, supportsRepositoryEdits: true,
+            managerName: management?.manager?.name, managesMacs: pairedMacs?.macs.isEmpty == false,
+            ownerSettings: Dictionary(installations.compactMap { installation -> (String, URL)? in
+                guard let login = installation.account?.login, let url = installation.settingsPage,
+                      url.scheme == "https", url.host == "github.com" else { return nil }
+                return (login, url)
+            }, uniquingKeysWith: { first, _ in first }),
+            supportsRepositoryEdits: true,
             changedVisibility: changedVisibility
         )
     }

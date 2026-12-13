@@ -1729,6 +1729,7 @@ struct HostPairingTests {
         #expect(runner.management.dashboards.isEmpty)
 
         let overview = OverviewModel(hosts: dashboard, host: shown, addMac: {})
+        overview.editsEnvironment = true
         let batchMode = HostJobOptions.Entry(name: "SWIFT_ENABLE_BATCH_MODE", value: "NO")
         let enabled = HostJobOptions.Entry(name: "TEST_RUNNER_LANGUAGE", value: "ja")
         let disabled = HostJobOptions.Entry(name: "EXTRA", value: "off", isEnabled: false)

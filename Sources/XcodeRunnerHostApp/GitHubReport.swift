@@ -96,6 +96,7 @@ struct GitHubReport: Codable, Equatable, Sendable {
     let managerName: String?
     let managesMacs: Bool
 
+    var ownerSettings: [String: URL]?
     var supportsRepositoryEdits: Bool?
     var changedVisibility: Set<Int>?
 
