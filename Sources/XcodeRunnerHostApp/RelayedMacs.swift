@@ -135,7 +135,8 @@ final class RelayedMacs: MacList {
 
     func restart(_ id: HostPairing.ID) async {
         guard let settings = settings[id], let mac = listedMacs.first(where: { $0.id == id }) else { return }
-        await settings.restart(on: mac.name) { try await self.change(.restart(mac: id), of: id) }
+        let request: ManagedMacsRequest = (settings.report?.activeVMJobs ?? 0) > 0 ? .restartStoppingVMs(mac: id) : .restart(mac: id)
+        await settings.restart(on: mac.name) { try await self.change(request, of: id) }
     }
 
     func remove(_ id: HostPairing.ID) async { await send(.remove(mac: id)) }

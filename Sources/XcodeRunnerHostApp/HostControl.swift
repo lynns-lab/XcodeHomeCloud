@@ -591,7 +591,7 @@ struct HostControl: AsyncParsableCommand {
 
             private enum CodingKeys: String, CodingKey {
                 case id, name, status, readAt, buildProvenance, publicVM
-                case maximumVMCount, vmError, runnerSlots, resourceSample, supportsActivityHistory, additionalPoolStatus, hostState, isPaused
+                case maximumVMCount, activeVMJobs, vmError, runnerSlots, resourceSample, supportsActivityHistory, additionalPoolStatus, hostState, isPaused
                 case runnerLabels, environmentLabels, runners, runnerScanError, poolStatus, hasLoadedPoolStatus
                 case poolError, simulatorPoolError, configurationCleanupError
                 case savedStorageDirectory, activeStorageDirectory, externalVolumes, storageError
@@ -623,6 +623,7 @@ struct HostControl: AsyncParsableCommand {
                 var vm = mac?.publicVM ?? report.publicVM
                 if let mac, mac.status != .online { vm?.state = .offline }
                 try container.encodeIfPresent(vm, forKey: .publicVM)
+                try container.encodeIfPresent(report.activeVMJobs, forKey: .activeVMJobs)
                 try container.encodeIfPresent(report.vmError, forKey: .vmError)
                 try container.encodeIfPresent(report.maximumVMCount, forKey: .maximumVMCount)
                 try container.encodeIfPresent(report.runnerSlots, forKey: .runnerSlots)
@@ -803,8 +804,9 @@ struct HostControl: AsyncParsableCommand {
             let host = try await mac.destination()
             // The window names the running jobs before a person confirms, and a command is refused in their place.
             // The count is the host's last, as it is in the window: a job can start after it.
+            let report = try await HostControl.settings(host: host, mac: mac.mac)
             if !stopJobs {
-                let running = try await HostControl.settings(host: host, mac: mac.mac)?.jobCounts?.active
+                let running = report?.activeJobsForRestart
                 guard running == 0 else {
                     let jobs = switch running {
                     case nil: "The host has not counted the Xcode jobs"
@@ -816,7 +818,8 @@ struct HostControl: AsyncParsableCommand {
                     )
                 }
             }
-            try await HostControl.perform(.restart, host: host, mac: mac.mac)
+            let restart: HostSettingsRequest = stopJobs && report?.activeVMJobs != nil ? .restartStoppingVMs : .restart
+            try await HostControl.perform(restart, host: host, mac: mac.mac)
         }
     }
 
@@ -869,6 +872,7 @@ struct HostControl: AsyncParsableCommand {
             case .saveRunnerLabels(let labels): .saveRunnerLabels(labels, mac: id)
             case .setPaused(let isPaused): .setPaused(isPaused, mac: id)
             case .restart: .restart(mac: id)
+            case .restartStoppingVMs: .restartStoppingVMs(mac: id)
             }
         })
     }

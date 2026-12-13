@@ -437,7 +437,7 @@ private struct StorageSection: View {
     /// execution pool, which a restart leaves running, and a job can have started since.
     private var runningJobs: String {
         let mac = model.mac.object
-        return switch report.jobCounts?.active {
+        return switch report.activeJobsForRestart {
         case nil: "The Xcode jobs running on \(mac) are unknown."
         case 0?: "No Xcode jobs were running on \(mac) at the last read."
         case 1?: "1 Xcode job was running on \(mac) at the last read."

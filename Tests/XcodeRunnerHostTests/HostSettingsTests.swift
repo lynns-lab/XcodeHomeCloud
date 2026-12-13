@@ -115,6 +115,22 @@ struct HostSettingsTests {
         #expect(controls.vmCount == 1)
         try controls.checkAdmission()
         #expect(throws: PublicRunnerControls.Paused.self) { try controls.checkAdmission(slot: 2) }
+        #if arch(arm64)
+        if #available(macOS 27, *) {
+            controls.updateRepositories([.init(id: 7, fullName: "owner/App", isPrivate: false, visibility: "public")])
+            let slot = PublicVMSlot(1, controls: controls)
+            settings.restartHost = {}
+            try slot.claim(7, name: "owner/App")
+            #expect(HostSettingsReport(settings).jobCounts?.active == 0)
+            #expect(HostSettingsReport(settings).activeJobsForRestart == 1)
+            guard case .refused = await settings.answer(.restart) else {
+                Issue.record("Restarting without confirmation would interrupt a VM job.")
+                return
+            }
+            slot.release()
+            #expect(HostSettingsReport(settings).activeJobsForRestart == 0)
+        }
+        #endif
         try await settings.pool.configureHosted(.init(vmCount: 0))
         #expect(controls.vmCount == 1)
         #expect(throws: PublicRunnerControls.Paused.self) { try controls.checkAdmission() }

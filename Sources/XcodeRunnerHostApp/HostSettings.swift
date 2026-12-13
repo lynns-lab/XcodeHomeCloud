@@ -213,6 +213,12 @@ extension HostSettingsReport {
         poolStatus?.jobCounts(including: workloadStatuses)
     }
 
+    /// VM reservations and native execution leases are separate, but restarting ends both.
+    var activeJobsForRestart: Int? {
+        guard let native = jobCounts?.active else { return nil }
+        return native + (activeVMJobs ?? 0)
+    }
+
     var jobSummary: String {
         guard let counts = jobCounts else {
             if !hasLoadedPoolStatus { return "Checking…" }
@@ -276,6 +282,7 @@ struct HostSettingsReport: Codable, Equatable, Sendable {
     let resourceSample: RunnerMetricSample?
     /// Older runners and relays only pass the latest sample in their settings reports.
     let publicVM: PublicRunnerStatus?
+    let activeVMJobs: Int?
     let maximumVMCount: Int?
     let vmError: String?
     let supportsActivityHistory: Bool?
@@ -319,6 +326,7 @@ struct HostSettingsReport: Codable, Equatable, Sendable {
         resourceSample = settings.resourceHistory.samples.last
         additionalPoolStatus = settings.additionalPoolStatus
         publicVM = settings.publicVM
+        activeVMJobs = settings.vmControls?.activeSlots.count
         maximumVMCount = settings.maximumVMCount
         vmError = settings.vmError
         supportsActivityHistory = true
@@ -580,7 +588,7 @@ final class HostSettingsModel {
     var restartHost: (@MainActor () -> Void)?
     /// Whether this Mac accepted a paired Mac's request to restart. It then takes no other change, whatever state the
     /// host reaches before it stops.
-    private var hasAcceptedRestart = false
+    private(set) var hasAcceptedRestart = false
 
     /// - Parameters:
     ///   - installedXcodes: Lists the Xcode apps on this Mac. Tests pass a list in place of Launch Services.
@@ -1029,7 +1037,12 @@ final class HostSettingsModel {
                 await managedMacs.distributeJobOptions()
             case .setPaused(let isPaused): try savePaused(isPaused)
             case .saveRunnerLabels(let labels): try saveRunnerLabels(labels)
-            case .restart: try acceptRestart()
+            case .restart:
+                guard vmControls?.activeSlots.isEmpty != false else {
+                    throw HostSettingsError("Public jobs are running. Wait for them to finish or confirm a restart that stops jobs.")
+                }
+                try acceptRestart()
+            case .restartStoppingVMs: try acceptRestart()
             }
             return .settings(HostSettingsReport(self))
         } catch {
@@ -1080,7 +1093,10 @@ final class HostSettingsModel {
         default: false
         }
         if registersRunners, registrationsChanged { await github.synchronize() }
-        if case .restart = request { restartHost?() }
+        switch request {
+        case .restart, .restartStoppingVMs: restartHost?()
+        default: break
+        }
     }
 
     // With this guard's `throw` inline in `answer(_:)`, the Xcode 27.1 optimizer crashes while compiling it for Release.

@@ -20,6 +20,7 @@ enum ManagedMacsRequest: Codable, Sendable {
     case saveRunnerLabels([String], mac: HostPairing.ID)
     case setPaused(Bool, mac: HostPairing.ID)
     case restart(mac: HostPairing.ID)
+    case restartStoppingVMs(mac: HostPairing.ID)
     /// Ends the pairing between the host and a Mac.
     case remove(mac: HostPairing.ID)
     /// Lists the Macs that wait to pair with the host. The host keeps looking while dashboards keep asking.
@@ -404,6 +405,8 @@ final class ManagedMacsRelay {
                 try await macs.changePublic(operation, target: target, of: mac)
             case .setPaused(let isPaused, let mac):
                 try await relay(.setPaused(isPaused), to: mac)
+            case .restartStoppingVMs(let mac):
+                try await relay(.restartStoppingVMs, to: mac)
             case .restart(let mac):
                 try await relay(.restart, to: mac)
             case .remove(let mac):

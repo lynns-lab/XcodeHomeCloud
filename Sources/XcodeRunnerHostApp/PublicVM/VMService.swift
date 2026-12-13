@@ -34,6 +34,7 @@ final class PublicRunnerControls {
     }
 
     let storage: VMStorage?
+    var activeSlots: Set<Int> = []
     var memoryPressure: Int32?
     var hostedCount: Int?
     weak var host: HostSettingsModel?
@@ -44,7 +45,9 @@ final class PublicRunnerControls {
         hostedCount = count
         isPaused = FileManager.default.fileExists(atPath: vmPauseFile.path)
     }
-    var shouldDrain: Bool { host?.isPaused == true || isPaused || storage?.pending != nil || incompatibleManager }
+    var shouldDrain: Bool {
+        host?.hasAcceptedRestart == true || host?.isPaused == true || isPaused || storage?.pending != nil || incompatibleManager
+    }
 
     init(installation: HostInstallation, storage: VMStorage? = nil, pinnedRepositoryID: Int? = nil) {
         self.pinnedRepositoryID = pinnedRepositoryID
@@ -184,6 +187,7 @@ final class PublicRunnerControls {
         try controls.checkAdmission(slot: number)
         guard !listenerEnded, !consumed, claimed == nil, controls.repositoryIDs.contains(id) else { throw PublicRunnerControls.Paused() }
         claimed = id
+        controls.activeSlots.insert(number)
         serving = name
         state = .startingJob
     }
@@ -195,6 +199,7 @@ final class PublicRunnerControls {
 
     func release() {
         claimed = nil
+        controls.activeSlots.remove(number)
         serving = nil
         state = consumed ? .preparingVM : .waitingForJob
     }

@@ -1130,7 +1130,8 @@ final class PairedMacs: MacList {
 
     func restart(_ id: HostPairing.ID) async {
         guard let mac = mac(id), let settings = settings[id] else { return }
-        await settings.restart(on: mac.name) { try await self.requestSettings(.restart, from: mac) }
+        let request: HostSettingsRequest = (settings.report?.activeVMJobs ?? 0) > 0 ? .restartStoppingVMs : .restart
+        await settings.restart(on: mac.name) { try await self.requestSettings(request, from: mac) }
     }
 
     /// Changes a Mac's settings for a dashboard, and shows the result in this host's pane for the Mac as well.
@@ -1458,7 +1459,7 @@ extension HostLinkRequest {
             switch request {
             case .read(refreshing: nil), .discover, .pair, .confirmCode, .cancelPairing: HostLink.requestTimeout
             case .read, .listRunners: HostLink.requestTimeout * 3
-            case .changePublic, .configurePool, .configureRunner, .saveStorage, .saveXcode, .saveBuildService, .saveRunnerLabels, .setPaused, .restart,
+            case .changePublic, .configurePool, .configureRunner, .saveStorage, .saveXcode, .saveBuildService, .saveRunnerLabels, .setPaused, .restart, .restartStoppingVMs,
                  .remove:
                 PairedMacs.changeTimeout
             }

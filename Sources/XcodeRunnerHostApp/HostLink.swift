@@ -86,6 +86,7 @@ enum HostSettingsRequest: Codable, Sendable {
     /// Restarts the Mac's host after it answered, which applies a saved storage folder and stops its runner services
     /// meanwhile.
     case restart
+    case restartStoppingVMs
 }
 
 /// Reads or changes a host's GitHub sign-in and repository selection. The host answers with its GitHub state
