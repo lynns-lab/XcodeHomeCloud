@@ -42,6 +42,9 @@ struct OverviewView: View {
                         repositories(github).disabled(model.isWaitingForGitHub)
                     } else if let error = github.errorMessage, github.accountLogin != nil {
                         ErrorText(error)
+                        if model.canRetryRegistration {
+                            Button("Retry Registration") { model.retryRegistration() }
+                        }
                     }
                 }
                 if model.scope == .other, github.managerName == nil {
