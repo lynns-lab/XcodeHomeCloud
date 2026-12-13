@@ -1,0 +1,122 @@
+import Foundation
+import Subprocess
+import XcodeRunnerHostProtocol
+
+/// The runner creates the archive without a distribution identity. Only the manager exports and uploads it.
+struct ArchiveTools {
+    let root: URL
+    let developer: URL?
+    var archiveURL: URL { root.appending(path: "App.xcarchive") }
+    var options: URL { root.appending(path: "ExportOptions.plist") }
+
+    private func command(_ executable: String, _ arguments: [String], step: String, capture: Bool = false, slot: Int32? = nil) async throws -> String {
+        let log = root.appending(path: "build.log")
+        let fd = open(log.path, O_WRONLY | O_TRUNC | O_CREAT | O_NOFOLLOW, 0o600)
+        guard fd >= 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
+        defer { close(fd) }
+        var environment = ["HOME": NSHomeDirectory(), "PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "GIT_TERMINAL_PROMPT": "0"]
+        if let developer { environment["DEVELOPER_DIR"] = developer.path }
+        var platform = PlatformOptions()
+        if let slot { platform.inheritRemoteOperation(slot) }
+        let process = try await Subprocess.run(.path(.init(executable)), arguments: .init(arguments),
+            environment: .custom(Dictionary(uniqueKeysWithValues: environment.map { (Environment.Key(stringLiteral: $0.key), $0.value) })),
+            workingDirectory: .init(root.path), platformOptions: platform,
+            output: .fileDescriptor(.init(rawValue: fd), closeAfterSpawningProcess: false),
+            error: .fileDescriptor(.init(rawValue: fd), closeAfterSpawningProcess: false))
+        guard process.terminationStatus.isSuccess else {
+            throw HostSettingsError("\(step) failed (\(process.terminationStatus)). Check the \(NSUserName()) account’s Xcode and signing settings.")
+        }
+        return capture ? try String(contentsOf: log, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines) : ""
+    }
+
+    static func buildArguments(_ job: ArchiveJob, source: URL, root: URL) throws -> [String] {
+        let project = source.appending(path: job.project).resolvingSymlinksInPath().standardizedFileURL
+        guard project.path.hasPrefix(source.resolvingSymlinksInPath().standardizedFileURL.path + "/"),
+              job.project.hasSuffix(".xcworkspace") || job.project.hasSuffix(".xcodeproj"),
+              !job.scheme.isEmpty, !job.scheme.hasPrefix("-") else {
+            throw HostSettingsError("The project and shared scheme must belong to the release checkout.")
+        }
+        return ["archive", job.project.hasSuffix(".xcworkspace") ? "-workspace" : "-project", project.path,
+                "-scheme", job.scheme, "-configuration", "Release", "-destination", "generic/platform=iOS",
+                "-archivePath", root.appending(path: "App.xcarchive").path, "-derivedDataPath", root.appending(path: "DerivedData").path,
+                "DEVELOPMENT_TEAM=\(job.team)", "CODE_SIGNING_ALLOWED=NO", "CURRENT_PROJECT_VERSION=\(job.number)"]
+    }
+
+    func archive(_ job: ArchiveJob, source: URL, zip: URL, slot: Int32) async throws {
+        let checkout = root.appending(path: "Source")
+        try FileManager.default.createDirectory(at: checkout, withIntermediateDirectories: false)
+        _ = try await command("/usr/bin/tar", ["-xzf", source.path, "-C", checkout.path, "--strip-components", "1"], step: "Open checkout")
+        let args = try Self.buildArguments(job, source: checkout, root: root)
+        _ = try await command("/usr/bin/xcodebuild", args, step: "Archive", slot: slot)
+        _ = try await command("/usr/bin/ditto", ["-c", "-k", "--keepParent", archiveURL.path, zip.path], step: "Save archive")
+    }
+
+    func verify(_ plan: ArchivePlan, applications: URL, signed: Bool) async throws {
+        let apps = try FileManager.default.contentsOfDirectory(at: applications, includingPropertiesForKeys: nil).filter { $0.pathExtension == "app" }
+        guard apps.count == 1, let app = apps.first else { throw HostSettingsError("Expected one iOS app in this archive.") }
+        if signed { _ = try await command("/usr/bin/codesign", ["--verify", "--deep", "--strict", app.path], step: "Verify code signature") }
+        let env = plan.environment
+        let fm = FileManager.default
+        var failed: (any Error)?
+        guard let contents = fm.enumerator(at: app, includingPropertiesForKeys: nil, errorHandler: { _, error in
+            failed = error
+            return false
+        }) else { throw CocoaError(.fileReadUnknown) }
+        let bundles = [app] + contents.compactMap { $0 as? URL }.filter { ["appex", "app"].contains($0.pathExtension) }
+        if let failed { throw failed }
+        for bundle in bundles {
+            let info = try Data(contentsOf: bundle.appending(path: "Info.plist"))
+            let plist = try PropertyListSerialization.propertyList(from: info, format: nil) as? [String: Any]
+            guard let identifier = plist?["CFBundleIdentifier"] as? String, env.profiles[identifier] != nil,
+                  bundle != app || (identifier == env.bundleID && plist?["DTPlatformName"] as? String == "iphoneos"),
+                  plist?["CFBundleShortVersionString"] as? String == env.version,
+                  plist?["CFBundleVersion"] as? String == String(plan.number) else {
+                throw HostSettingsError("Check the bundle IDs, platform, version and build number of the archived app and extensions.")
+            }
+            guard signed else { continue }
+            let identity = try await command("/usr/bin/codesign", ["-d", "--verbose=2", bundle.path], step: "Verify team", capture: true)
+            let lines = identity.split(separator: "\n")
+            guard lines.contains("TeamIdentifier=\(env.teamID)"), lines.contains("Identifier=\(identifier)"),
+                  lines.contains(where: { $0.hasPrefix("Authority=Apple Distribution:") }) else {
+                throw HostSettingsError("The archive was not signed by the expected distribution team.")
+            }
+        }
+    }
+
+    static func exportOptions(_ plan: ArchivePlan) throws -> Data {
+        guard plan.delivery != .archive else { throw HostSettingsError("Choose a TestFlight destination.") }
+        return try PropertyListSerialization.data(fromPropertyList: [
+            "method": "app-store-connect", "destination": "export", "teamID": plan.environment.teamID,
+            "manageAppVersionAndBuildNumber": false, "testFlightInternalTestingOnly": plan.delivery == .internalOnly,
+            "signingStyle": "manual", "signingCertificate": plan.environment.fingerprint, "provisioningProfiles": plan.environment.profiles
+        ], format: .xml, options: 0)
+    }
+
+    func prepareUpload(_ plan: ArchivePlan, zip: URL) async throws -> URL {
+        let input = root.appending(path: "Input")
+        try FileManager.default.createDirectory(at: input, withIntermediateDirectories: false)
+        _ = try await command("/usr/bin/ditto", ["-x", "-k", zip.path, input.path], step: "Open archive")
+        let archive = input.appending(path: "App.xcarchive")
+        try await verify(plan, applications: archive.appending(path: "Products/Applications"), signed: false)
+        try Self.exportOptions(plan).write(to: options, options: .withoutOverwriting)
+        let output = root.appending(path: "Export")
+        _ = try await command("/usr/bin/xcodebuild", ["-exportArchive", "-archivePath", archive.path,
+            "-exportOptionsPlist", options.path, "-exportPath", output.path], step: "Sign and export")
+        let packages = try FileManager.default.contentsOfDirectory(at: output, includingPropertiesForKeys: nil).filter { $0.pathExtension == "ipa" }
+        guard packages.count == 1, let ipa = packages.first else { throw HostSettingsError("Expected a single signed iOS package.") }
+        let check = root.appending(path: "Check")
+        _ = try await command("/usr/bin/ditto", ["-x", "-k", ipa.path, check.path], step: "Read signed app")
+        try await verify(plan, applications: check.appending(path: "Payload"), signed: true)
+        return ipa
+    }
+
+    func upload(_ ipa: URL, credentials: StoreCredentials) async throws {
+        let keys = root.appending(path: "private_keys")
+        try FileManager.default.createDirectory(at: keys, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        let file = keys.appending(path: "AuthKey_\(credentials.key).p8")
+        try credentials.pem.write(to: file, options: .withoutOverwriting)
+        defer { try? FileManager.default.removeItem(at: file) }
+        _ = try await command("/usr/bin/xcrun", ["altool", "--upload-package", ipa.path,
+            "--api-key", credentials.key, "--api-issuer", credentials.issuer.uuidString.lowercased()], step: "Upload")
+    }
+}

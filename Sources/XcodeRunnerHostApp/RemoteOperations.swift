@@ -86,6 +86,8 @@ final class RemoteOperations {
     private var pending: [HostRun.ID: Pending] = [:]
     private var nextRunnerIndex = 0
 
+    func archiveOrder(peers: [PairedMac]) -> [PairedMac?] { runnerOrder(for: nil, peers: peers) }
+
     /// nil represents this Mac. Retries keep their turn while a submission waits for capacity.
     fileprivate func runnerOrder(for request: Pending?, peers: [PairedMac]) -> [PairedMac?] {
         guard !peers.isEmpty else { return [nil] }
@@ -888,7 +890,7 @@ private actor OperationProcesses {
     }
 }
 
-private extension PlatformOptions {
+extension PlatformOptions {
     mutating func inheritRemoteOperation(_ lease: Int32, slot: Int32? = nil) {
         preSpawnProcessConfigurator = { _, actions in
             for descriptor in [lease, slot].compactMap({ $0 }) {

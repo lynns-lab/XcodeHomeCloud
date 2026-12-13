@@ -1,0 +1,168 @@
+import AppKit
+import SwiftUI
+import XcodeRunnerHostProtocol
+
+/// Both host and dashboard use the same editor. Only uploaded replacements enter a write request.
+struct SigningView: View {
+    let repository: GitHubRepository
+    let settings: HostSettingsModel?
+    let remote: SigningEnvironment?
+    let send: (DistributionRequest) async throws -> Void
+    @State private var editing: SigningEnvironment?
+    @State private var issue: String?
+    @State private var confirmRemove = false
+    @State private var removing = false
+
+    private var existing: SigningEnvironment? {
+        settings?.distribution.ledger.environments.first { $0.id == repository.id } ?? remote
+    }
+
+    var body: some View {
+        Form {
+            Section("iOS Release") {
+                LabeledContent("Repository", value: repository.fullName)
+                if let env = existing {
+                    LabeledContent("Branch", value: env.branch)
+                    LabeledContent("Project", value: env.project)
+                    LabeledContent("Scheme", value: env.scheme)
+                    LabeledContent("Version", value: env.version)
+                    LabeledContent("Build number", value: env.buildNumber.map(String.init) ?? "Automatic")
+                    LabeledContent("Keep archives", value: "\(env.retentionDays) days")
+                } else {
+                    Text("Set up a trusted release branch and the app’s signing identity.").foregroundStyle(.secondary)
+                }
+                Button(existing == nil ? "Set Up Signing…" : "Edit Signing…") {
+                    editing = existing ?? SigningEnvironment(id: repository.id, repository: repository.fullName)
+                }
+            }
+            if let env = existing {
+                Section("Signing · Managing Mac") {
+                    LabeledContent("Team ID", value: env.teamID)
+                    LabeledContent("Bundle ID", value: env.bundleID)
+                    LabeledContent("App Store Connect ID", value: env.appID)
+                    LabeledContent("Apple Distribution", value: String(env.fingerprint.suffix(12)))
+                    LabeledContent("API Key ID", value: env.keyID)
+                    ForEach(env.profiles.keys.sorted(), id: \.self) { key in
+                        LabeledContent(key, value: env.profiles[key] ?? "")
+                    }
+                    Button("Remove Environment…", role: .destructive) { confirmRemove = true }
+                        .confirmationDialog("Remove this environment and its API key? Installed certificates and profiles remain on the managing Mac.", isPresented: $confirmRemove) {
+                            Button("Remove", role: .destructive) {
+                                removing = true
+                                Task {
+                                    defer { removing = false }
+                                    do {
+                                        if let settings { try settings.distribution.remove(env) }
+                                        else { try await send(.remove(env.id, env.revision)) }
+                                        issue = nil
+                                    } catch { issue = error.localizedDescription }
+                                }
+                            }
+                        }
+                }
+            }
+            if let error = settings?.distribution.issue ?? issue { ErrorText(error) }
+        }
+        .formStyle(.grouped).textSelection(.enabled).disabled(removing)
+        .sheet(item: $editing) { entry in
+            SigningEditor(repository: repository, entry: entry) { proposed, update in
+                if let settings { try await settings.distribution.apply(proposed, update: update, settings: settings) }
+                else { try await send(.save(proposed, update)) }
+            }
+        }
+    }
+}
+
+private struct SigningEditor: View {
+    let repository: GitHubRepository
+    @State var entry: SigningEnvironment
+    let apply: (SigningEnvironment, SigningUpdate) async throws -> Void
+    @State private var error: String?
+    @State private var number = ""
+    @State private var changes = SigningUpdate()
+    @State private var saving = false
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        VStack(alignment: .leading) {
+            Text(repository.fullName).font(.title2.bold())
+            Form {
+                Section("iOS Release") {
+                    TextField("Trusted branch", text: $entry.branch)
+                    TextField("Project or workspace", text: $entry.project, prompt: Text("App.xcworkspace"))
+                    TextField("Shared scheme", text: $entry.scheme)
+                    TextField("App version", text: $entry.version)
+                    TextField("Build number", text: $number, prompt: Text("Automatic"))
+                    Stepper("Keep archives for \(entry.retentionDays) days", value: $entry.retentionDays, in: 1...365)
+                }
+                Section("Manual Signing") {
+                    TextField("Team ID", text: $entry.teamID)
+                    TextField("Bundle ID", text: $entry.bundleID)
+                    LabeledContent("Apple Distribution (.p12)") {
+                        Button(changes.certificate == nil ? (entry.fingerprint.isEmpty ? "Choose…" : "Replace…") : "Selected") {
+                            choose("p12") { changes.certificate = $0.first }
+                        }
+                    }
+                    if changes.certificate != nil { SecureField("Certificate password", text: $changes.password) }
+                    LabeledContent("Provisioning profiles") {
+                        Button(changes.profiles.isEmpty ? (entry.profiles.isEmpty ? "Choose…" : "Replace All…") : "\(changes.profiles.count) selected") {
+                            choose("mobileprovision", multiple: true) { changes.profiles = $0 }
+                        }
+                    }
+                    Text("Select a profile for every bundle, including app extensions.").foregroundStyle(.secondary)
+                }
+                Section("App Store Connect") {
+                    TextField("App ID", text: $entry.appID, prompt: Text("Numeric Apple ID"))
+                    TextField("Issuer ID", text: $entry.issuerID)
+                    TextField("Key ID", text: $entry.keyID)
+                    LabeledContent("Team API key (.p8)") {
+                        Button(changes.apiKey == nil ? (entry.fingerprint.isEmpty ? "Choose…" : "Replace…") : "Selected") {
+                            choose("p8") { changes.apiKey = $0.first }
+                        }
+                    }
+                }
+                Section {
+                    Text("Save installs the identity and profiles on the managing Mac and stores the API key in its Keychain. Every paired dashboard can update these settings and submit releases. Use only trusted Macs.")
+                }
+            }.formStyle(.grouped)
+            if let error { ErrorText(error).lineLimit(4).help(error) }
+            HStack {
+                if saving { ProgressView().controlSize(.small) }
+                Spacer()
+                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("Save") { save() }.keyboardShortcut(.defaultAction)
+            }
+        }.padding().frame(width: 510, height: 560).disabled(saving).interactiveDismissDisabled(saving)
+        .onAppear { number = entry.buildNumber.map(String.init) ?? "" }
+    }
+
+    private func choose(_ ext: String, multiple: Bool = false, use: ([Data]) -> Void) {
+        let panel = NSOpenPanel()
+        panel.message = "Choose \(multiple ? "the" : "a") .\(ext) file\(multiple ? "s" : "")."
+        panel.allowsMultipleSelection = multiple
+        guard panel.runModal() == .OK else { return }
+        do {
+            let data = try panel.urls.map { file in
+                guard file.pathExtension.lowercased() == ext else { throw HostSettingsError("Select .\(ext) files.") }
+                return try Data(contentsOf: file)
+            }
+            use(data)
+            error = nil
+        } catch { self.error = error.localizedDescription }
+    }
+
+    private func save() {
+        entry.repository = repository.fullName
+        entry.buildNumber = Int(number)
+        guard number.isEmpty || entry.buildNumber != nil else { error = "Use an integer build number."; return }
+        saving = true
+        Task {
+            defer { saving = false }
+            do {
+                try await apply(entry, changes)
+                changes = SigningUpdate()
+                dismiss()
+            } catch { self.error = error.localizedDescription }
+        }
+    }
+}

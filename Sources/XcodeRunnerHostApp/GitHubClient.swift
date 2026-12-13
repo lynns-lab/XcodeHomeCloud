@@ -501,6 +501,25 @@ struct GitHubClient: Sendable {
         return try JSONDecoder().decode(Result.self, from: await self.request(request).0)
     }
 
+    func releaseCommit(_ env: SigningEnvironment, accessToken: String) async throws -> String {
+        struct Branch: Decodable {
+            struct Commit: Decodable { let sha: String }
+            let name: String
+            let commit: Commit
+        }
+        let path = "repositories/\(env.id)"
+        let current: GitHubRepository = try await api(path: path, accessToken: accessToken, cachePolicy: .reloadIgnoringLocalCacheData)
+        guard current.allowsNativeRunner, current.id == env.id, current.fullName == env.repository else {
+            throw HostSettingsError("The selected repository is no longer private or its identity changed.")
+        }
+        let branch: Branch = try await api(path: path + "/branches/" + env.branch, accessToken: accessToken,
+                                           cachePolicy: .reloadIgnoringLocalCacheData)
+        guard branch.name == env.branch, branch.commit.sha.count == 40, branch.commit.sha.allSatisfy(\.isHexDigit) else {
+            throw HostSettingsError("GitHub returned a different release branch or commit.")
+        }
+        return branch.commit.sha
+    }
+
     func actionRuns(in repository: Int, accessToken: String) async throws -> [ActionRun] {
         struct Listing: Decodable { let workflowRuns: [ActionRun] }
         let url = URL(string: "https://api.github.com/")!.appending(path: "repositories/\(repository)/actions/runs")

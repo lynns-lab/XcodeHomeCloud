@@ -43,6 +43,29 @@ A workflow in which every job was skipped appears as **Skipped** when the runner
 The dashboard saves files under `XcodeRunnerOutput` at the checkout root. The CLI uses the output folder you specify. Both index returned files in the submitting Mac’s caches. If the cache is cleared, use Finder to open the original output.
 
 
+## Archive a private iOS app for TestFlight
+
+Update XcodeHomeRunner on the dashboard, managing Mac and private runners. The GitHub App needs **Contents: Read** on the selected private repository. Give at least one private runner an iOS slot under **Simulator jobs**. Public VM slots never take archive requests. Use compatible Xcode versions on the runner and the managing Mac.
+
+### Set up signing
+
+1. Save the repository under **Repositories → Private**. In **Environments**, select the repository and choose **Set Up Signing**. You can do this from a paired dashboard or on the managing Mac.
+2. Enter a trusted branch, the path to the project or workspace from the repository root, the shared scheme and the marketing version. The scheme must archive an iOS app in Release. Leave the build number blank to allocate the next integer. The app and its extensions must use the supplied `CURRENT_PROJECT_VERSION`.
+3. Enter the team ID and bundle ID. Choose the Apple Distribution identity and private key in a password-protected .p12 and select the App Store provisioning profiles for all bundles together. Replacing a certificate requires matching profiles.
+4. Enter the numeric Apple ID from App Store Connect, the team API key ID and issuer ID. Select the .p8 and save. The key needs permission to read build status and upload the app.
+
+The paired connection carries replacements to the managing Mac. That Mac installs the signing identity in the login Keychain and the profiles in Xcode’s provisioning profile directory. It stores the API key in a separate Keychain item per repository. The first signing operation can prompt for Keychain access on that Mac. Removing an environment deletes its API key from the Keychain. It leaves the installed signing identities and profiles in place because other apps may use them.
+
+Every paired dashboard can change the configuration and submit releases. Pair only trusted dashboards. Treat all native jobs on the managing Mac as trusted. A process running as the same macOS user can access that user’s files and may be able to use installed signing identities. Repository settings select a key for a build and do not isolate processes running under the same user.
+
+### Archive and upload
+
+Choose **Runs → + → Archive**, select the repository and review the branch, commit, team and build number. The host downloads the pinned GitHub source archive. Local edits, Git history and submodule contents are absent. The selected private runner must be able to resolve the app’s dependencies.
+
+**Archive Only** keeps an unsigned archive on the managing Mac for the configured retention period. Open the run and choose **Upload to TestFlight** to sign and send it later. **TestFlight** starts both steps after confirmation. **Internal testing only** permanently limits that build to internal testing. With [automatic distribution](https://developer.apple.com/help/app-store-connect/test-a-beta-version/add-internal-testers/), an internal group may receive the upload. The dashboard does not add testers or submit the app for review.
+
+The manager verifies the archive digest, exports a signed IPA and checks the signing team, bundle IDs, versions and build numbers before submitting it to Apple. Closing the dashboard does not stop an accepted release. A failure before transfer allows **Retry Upload**. If delivery is uncertain, use **Check Status** to look for the original build. Apple may still be [processing the upload](https://developer.apple.com/help/app-store-connect/manage-builds/upload-builds/). Resolve export compliance requests in App Store Connect.
+
 ## Pair other Macs
 
 Install the app and its host service on each additional runner. In the runner’s **Settings → Roles**, turn off **Host**. Within five minutes, choose **Add Mac…** in the managing host’s settings, select the runner and click **Continue**. If the codes match, choose **Pair** on the managing host and **Allow** on the runner.

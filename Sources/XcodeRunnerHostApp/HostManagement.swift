@@ -238,12 +238,35 @@ final class HostManagement {
                             return
                         }
                         try await reply(settings.github.actions(in: repository, attempt: attempt))
+                    case .archiveChunk:
+                        try await reply(.refused("Start an archive first."))
+                    case .buildArchive(let job):
+                        guard role == .manager, let settings = await self.settings, await settings.management.manager?.id == pairing.id else {
+                            try await reply(.refused("Only the managing Mac can schedule an archive."))
+                            return
+                        }
+                        try await settings.acceptArchive(job, next: next, reply: reply)
+                    case .distribution(let request):
+                        guard role == .dashboard, let settings = await self.settings, await settings.management.manager == nil else {
+                            try await reply(.refused("Only a dashboard paired to the managing host can request distribution."))
+                            return
+                        }
+                        let answer: HostLinkReply
+                        do { answer = .distribution(try await settings.distribution.answer(request, from: pairing.id, settings: settings)) }
+                        catch { answer = .refused(error.localizedDescription) }
+                        try await reply(answer)
                     case .runs:
                         guard role == .dashboard, let settings = await self.settings else {
                             try await reply(.refused("Only paired dashboards can read run history."))
                             return
                         }
-                        try await reply(.runs(await settings.operations.history.report()))
+                        var report = await settings.operations.history.report()
+                        let deliveries = await settings.distribution.history(settings: settings)
+                        if !deliveries.isEmpty { report.distributions = deliveries }
+                        if let warning = await settings.distribution.issue {
+                            report.warning = [report.warning, warning].compactMap { $0 }.joined(separator: " ")
+                        }
+                        try await reply(.runs(report))
                     case .runners(let request):
                         guard role == .manager, let github = await self.settings?.github else {
                             try await reply(.refused(role == .manager

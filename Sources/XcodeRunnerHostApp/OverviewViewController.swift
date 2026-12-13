@@ -293,14 +293,30 @@ final class EnvironmentsController: NSHostingController<EnvironmentsView>, Savin
 
 struct EnvironmentsView: View {
     let model: OverviewModel
-    @State private var selected: HostJobOptions.Kind? = .buildSettings
+    enum Selection: Hashable {
+        case shared(HostJobOptions.Kind)
+        case signing(Int)
+    }
+    @State private var selected: Selection? = .shared(.buildSettings)
+    @State private var remote: DistributionReport?
+    @State private var error: String?
+
+    private var repositories: [GitHubRepository] {
+        guard let github = model.github, github.managerName == nil else { return [] }
+        return github.repositories(in: .privateRunners).filter { github.savedRepositoryIDs.contains($0.id) }
+    }
 
     var body: some View {
         HSplitView {
             List(selection: $selected) {
                 Section("Shared · xcodebuild") {
-                    Label("Build Settings", systemImage: "hammer").tag(HostJobOptions.Kind.buildSettings)
-                    Label("Environment Variables", systemImage: "terminal").tag(HostJobOptions.Kind.environment)
+                    Label("Build Settings", systemImage: "hammer").tag(Selection.shared(.buildSettings))
+                    Label("Environment Variables", systemImage: "terminal").tag(Selection.shared(.environment))
+                }
+                Section("Private Repositories") {
+                    ForEach(repositories) { repo in
+                        Label(repo.fullName, systemImage: "lock").tag(Selection.signing(repo.id))
+                    }
                 }
             }
             .listStyle(.inset)
@@ -311,7 +327,13 @@ struct EnvironmentsView: View {
                 } else if let manager = model.github?.managerName {
                     ContentUnavailableView("Managed by \(manager)", systemImage: "desktopcomputer",
                         description: Text("Edit shared settings on \(manager)."))
-                } else if let kind = selected, model.jobOptions != nil {
+                } else if case .signing(let id) = selected, let repo = repositories.first(where: { $0.id == id }) {
+                    SigningView(repository: repo, settings: model.localManager,
+                                remote: remote?.environments.first { $0.id == id }) { request in
+                        remote = try await model.distributionReport(request)
+                    }.id(id)
+                    if let error { ErrorText(error) }
+                } else if case .shared(let kind) = selected, model.jobOptions != nil {
                     JobOptionsSection(model: model, kind: kind).id(kind)
                 } else if model.jobOptionsError == nil {
                     ContentUnavailableView("No shared settings", systemImage: "key",
@@ -322,6 +344,15 @@ struct EnvironmentsView: View {
             .padding().frame(minWidth: 300, maxWidth: .infinity, maxHeight: .infinity)
         }
         .task { await model.watch() }
+        .task(id: selected) {
+            guard case .signing = selected else { return }
+            error = nil
+            remote = nil
+            do {
+                let report = try await model.distributionReport()
+                if !Task.isCancelled { remote = report }
+            } catch { if !Task.isCancelled { self.error = error.localizedDescription } }
+        }
     }
 }
 

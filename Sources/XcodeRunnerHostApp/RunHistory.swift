@@ -51,6 +51,7 @@ struct HostRun: Codable, Identifiable, Sendable {
 
 struct RunReport: Codable, Sendable {
     var runs: [HostRun]
+    var distributions: [DistributionRun]?
     var warning: String?
 }
 

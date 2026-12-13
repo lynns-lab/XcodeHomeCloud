@@ -703,6 +703,40 @@ final class GitHubHostSettings {
         }
     }
 
+    func canDistribute(_ env: SigningEnvironment) -> Bool {
+        guard management?.manager == nil, !isShuttingDown, account != nil,
+              let approved = configuration.repositories.first(where: { $0.id == env.id }),
+              approvedScope(approved) == .privateRunners, !changedVisibility.contains(env.id) else { return false }
+        return selectableRepositories.contains { $0.id == env.id && $0.fullName == env.repository && $0.allowsNativeRunner }
+    }
+
+    func downloadRelease(_ plan: ArchivePlan, to file: URL) async throws {
+        guard canDistribute(plan.environment) else { throw HostSettingsError("Select a verified private repository on this host.") }
+        let generation = accountGeneration
+        try await authenticated { token in
+            var request = URLRequest(url: URL(string: "https://api.github.com/repositories/\(plan.environment.id)/tarball/\(plan.commit)")!)
+            request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
+            request.cachePolicy = .reloadIgnoringLocalCacheData
+            let (download, response) = try await URLSession(configuration: .ephemeral).download(for: request)
+            defer { try? FileManager.default.removeItem(at: download) }
+            guard let response = response as? HTTPURLResponse, response.statusCode == 200 else {
+                throw HostSettingsError("GitHub could not provide the release source. Check Contents read access.")
+            }
+            guard generation == accountGeneration, canDistribute(plan.environment) else { throw GitHubError.authenticationChanged }
+            try FileManager.default.moveItem(at: download, to: file)
+        }
+    }
+
+    func releaseCommit(_ env: SigningEnvironment) async throws -> String {
+        guard canDistribute(env) else { throw HostSettingsError("Select a verified private repository on this host.") }
+        let generation = accountGeneration
+        let sha = try await authenticated { token in
+            try await client.releaseCommit(env, accessToken: token)
+        }
+        guard generation == accountGeneration, canDistribute(env) else { throw GitHubError.authenticationChanged }
+        return sha
+    }
+
     func actions(in repository: Int, attempt: ActionAttempt?) async -> HostLinkReply {
         guard management?.manager == nil, !isShuttingDown, account != nil else {
             return .refused("Connect GitHub in Settings on the managing host.")

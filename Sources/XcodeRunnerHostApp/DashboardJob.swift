@@ -6,8 +6,9 @@ import Synchronization
 import XcodeRunnerHostSupport
 
 struct RunPlan: Codable, Sendable {
-    enum Action: String, CaseIterable, Codable { case build, test, workflow }
+    enum Action: String, CaseIterable, Codable { case build, test, workflow, archive }
     var action: Action = .build
+    var archiveRepository: Int?
     var source: URL?
     var scheme = ""
     var destination = "platform=macOS"
@@ -18,6 +19,7 @@ struct RunPlan: Codable, Sendable {
     var base = ""
 
     func invocation() throws -> (directory: URL, command: [String]) {
+        guard action != .archive else { throw RemoteOperationFailure("Use a signed archive plan.") }
         guard let source else { throw RemoteOperationFailure("Select a file in a Git checkout.") }
         let directory = source.deletingLastPathComponent()
         if action == .workflow {
@@ -225,7 +227,10 @@ final class DashboardJob: Identifiable {
 struct NewRunView: View {
     let host: PairedMac
     @State var plan: RunPlan
+    let pairing: PairedMacs
+    let archived: (UUID) -> Void
     let finish: (RunPlan?) -> Void
+    @State private var busy = false
     @State private var error: String?
 
     var body: some View {
@@ -234,48 +239,54 @@ struct NewRunView: View {
             Picker("Action", selection: $plan.action) {
                 ForEach(RunPlan.Action.allCases, id: \.self) { Text($0.rawValue.capitalized) }
             }
-            .pickerStyle(.segmented).labelsHidden()
+            .pickerStyle(.segmented).labelsHidden().disabled(busy)
             .onChange(of: plan.action) { previous, current in
                 error = nil
                 if previous == .workflow || current == .workflow { plan.source = nil }
             }
-            Form {
-                LabeledContent(plan.action == .workflow ? "Workflow" : "Project") {
-                    Text(plan.source.map { ($0.path(percentEncoded: false) as NSString).abbreviatingWithTildeInPath } ?? (plan.action == .workflow ? "Choose a YAML file" : "Workspace, project or Package.swift"))
-                        .truncationMode(.middle).lineLimit(1).help(plan.source?.path ?? "")
-                    Button("Choose…") { chooseSource() }.padding(.leading, 8)
+            if plan.action == .archive {
+                ArchiveComposer(host: host, pairing: pairing, finish: { id in
+                    if let id { archived(id) } else { finish(nil) }
+                }, busy: $busy, initial: plan.archiveRepository)
+            } else {
+                Form {
+                    LabeledContent(plan.action == .workflow ? "Workflow" : "Project") {
+                        Text(plan.source.map { ($0.path(percentEncoded: false) as NSString).abbreviatingWithTildeInPath } ?? (plan.action == .workflow ? "Choose a YAML file" : "Workspace, project or Package.swift"))
+                            .truncationMode(.middle).lineLimit(1).help(plan.source?.path ?? "")
+                        Button("Choose…") { chooseSource() }.padding(.leading, 8)
+                    }
+                    if plan.action == .workflow {
+                        Picker("Event", selection: $plan.event) {
+                            Text("workflow_dispatch").tag("workflow_dispatch")
+                            Text("push").tag("push")
+                            Text("pull_request").tag("pull_request")
+                        }
+                        if plan.event == "pull_request" {
+                            TextField("Base branch", text: $plan.base, prompt: Text("Default branch"))
+                        }
+                    } else {
+                        TextField("Scheme", text: $plan.scheme, prompt: Text("Shared scheme"))
+                        TextField("Destination", text: $plan.destination, prompt: Text("platform=macOS"))
+                        TextField("Configuration", text: $plan.configuration, prompt: Text("Scheme default"))
+                        if plan.action == .test {
+                            TextField("Test plan", text: $plan.testPlan, prompt: Text("Scheme default"))
+                            TextField("Only testing", text: $plan.onlyTesting, prompt: Text("TestTarget/TestClass/testName"))
+                        }
+                    }
                 }
-                if plan.action == .workflow {
-                    Picker("Event", selection: $plan.event) {
-                        Text("workflow_dispatch").tag("workflow_dispatch")
-                        Text("push").tag("push")
-                        Text("pull_request").tag("pull_request")
-                    }
-                    if plan.event == "pull_request" {
-                        TextField("Base branch", text: $plan.base, prompt: Text("Default branch"))
-                    }
-                } else {
-                    TextField("Scheme", text: $plan.scheme, prompt: Text("Shared scheme"))
-                    TextField("Destination", text: $plan.destination, prompt: Text("platform=macOS"))
-                    TextField("Configuration", text: $plan.configuration, prompt: Text("Scheme default"))
-                    if plan.action == .test {
-                        TextField("Test plan", text: $plan.testPlan, prompt: Text("Scheme default"))
-                        TextField("Only testing", text: $plan.onlyTesting, prompt: Text("TestTarget/TestClass/testName"))
-                    }
+                Text("This sends the current Git checkout, including uncommitted changes and unignored new files, to a runner managed by \(host.name).")
+                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                if let error { Label(error, systemImage: "exclamationmark.triangle").foregroundStyle(.red) }
+                HStack {
+                    Spacer()
+                    Button("Cancel", role: .cancel) { finish(nil) }.keyboardShortcut(.cancelAction)
+                    Button("Start \(plan.action.rawValue.capitalized)") {
+                        do {
+                            _ = try plan.invocation()
+                            finish(plan)
+                        } catch { self.error = error.localizedDescription }
+                    }.keyboardShortcut(.defaultAction).disabled(plan.source == nil)
                 }
-            }
-            Text("This sends the current Git checkout, including uncommitted changes and unignored new files, to a runner managed by \(host.name).")
-                .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-            if let error { Label(error, systemImage: "exclamationmark.triangle").foregroundStyle(.red) }
-            HStack {
-                Spacer()
-                Button("Cancel", role: .cancel) { finish(nil) }.keyboardShortcut(.cancelAction)
-                Button("Start \(plan.action.rawValue.capitalized)") {
-                    do {
-                        _ = try plan.invocation()
-                        finish(plan)
-                    } catch { self.error = error.localizedDescription }
-                }.keyboardShortcut(.defaultAction).disabled(plan.source == nil)
             }
         }.padding(24).frame(width: 510)
     }

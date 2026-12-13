@@ -476,6 +476,7 @@ final class HostSettingsModel {
     private let listInstalledXcodes: @Sendable () -> [InstalledXcode]
     /// Runs the builds and tests that dashboards send to this Mac.
     let operations: RemoteOperations
+    @ObservationIgnored lazy var distribution = DistributionManager(root: installation.hostRoot.appending(path: "Distribution"), service: LocalDistributionService(settings: self))
     private(set) var resourceHistory = RunnerMetricHistory()
     @ObservationIgnored private var resourceSampler = RunnerMetricSampler()
 

@@ -1167,6 +1167,13 @@ final class PairedMacs: MacList {
         )
     }
 
+    func distribution(_ request: DistributionRequest, on host: PairedMac) async throws -> DistributionReport {
+        guard case .distribution(let report) = try await dashboardReply(.distribution(request), from: host) else {
+            throw HostLinkError.unexpectedReply
+        }
+        return report
+    }
+
     func dashboardReply(_ request: HostLinkRequest, from host: PairedMac) async throws -> HostLinkReply {
         guard dashboardHost?.id == host.id, let endpoint = endpoints[host.id] else {
             throw HostLinkError.unreachable("\(host.name) was not found on the local network.")
@@ -1456,7 +1463,7 @@ extension HostLinkRequest {
         switch self {
         case .runs, .settings(.read), .github(.read):
             HostLink.requestTimeout
-        case .actions, .settings, .syncJobOptions, .github, .runnerAdmission, .retirePublicRunner, .publicRepositories, .publicRunner, .publicRunnerReport, .fetchPackage, .packageData, .packageEnd:
+        case .distribution, .buildArchive, .archiveChunk, .actions, .settings, .syncJobOptions, .github, .runnerAdmission, .retirePublicRunner, .publicRepositories, .publicRunner, .publicRunnerReport, .fetchPackage, .packageData, .packageEnd:
             PairedMacs.changeTimeout
         case .macs(let request):
             // The host reads or changes one of its Macs before it answers, within its own time limits.

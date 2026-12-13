@@ -60,6 +60,16 @@ final class OverviewModel: PaneSaving {
         pairManagedMac = addMac
     }
 
+    var localManager: HostSettingsModel? {
+        if case .thisMac(let settings) = source, settings.management.manager == nil { return settings }
+        return nil
+    }
+
+    func distributionReport(_ request: DistributionRequest = .list) async throws -> DistributionReport? {
+        guard case .host(let hosts, let host) = source else { return nil }
+        return try await hosts.distribution(request, on: host)
+    }
+
     var mac: MacReference {
         switch source {
         case .thisMac: .thisMac
