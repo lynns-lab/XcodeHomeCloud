@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import XcodeRunnerHostProtocol
 import XcodeRunnerHostSupport
 
 /// Connects commands on this Mac to the running host's settings.
@@ -122,6 +123,7 @@ final class HostSettingsRequestHandler: NSObject, HostSettingsBridgeProtocol {
             return try await change(.saveRunnerLabels(labels))
         case .setPaused(let isPaused):
             return try await change(.setPaused(isPaused))
+        case .getVMCapacity: return (.vmCapacity(settings.maximumVMCount), nil)
         case .configureRunner(let changes):
             return try await change(.configureRunner(changes))
         case .getRepositories:

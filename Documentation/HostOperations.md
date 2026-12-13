@@ -25,7 +25,16 @@ xcode-runner host configure --mac "Runner" --simulator-jobs 3 --macos-jobs 2 --c
 
 Older dedicated VM services accept only a separate VM count of one or two. In the host settings MCP, use the pool scope and vmCount. VM changes require the running host.
 
+To pause only public jobs, use the switch in **Public VMs** or the commands below. Resuming the whole Mac preserves a separate public pause.
+
+```sh
+xcode-runner host pause --mac "Runner" --scope public
+xcode-runner host resume --mac "Runner" --scope public
+```
+
 ## Move storage
+
+On Macs with an attached VM image, use `--native-storage` for native jobs and `--vm-storage` for the VM template. Request each move separately. See [VM setup and migration](NativeHost.md#accept-public-jobs).
 
 Choose a folder in the runner’s **Storage** settings and save. The destination must be free of `Work`, `CompilationCache` and `Build`. Drain jobs and stop other tools using the files, then choose **Restart to Apply…**. The host copies job data, preserves the originals and registers new runners. If the volume is unavailable, restore access and restart.
 

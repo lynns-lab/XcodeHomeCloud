@@ -1,4 +1,5 @@
 import Foundation
+import XcodeRunnerHostProtocol
 import XcodeRunnerHostSupport
 
 /// What a command asks of this Mac's pairings, as the Management and Dashboards sections of its window do.

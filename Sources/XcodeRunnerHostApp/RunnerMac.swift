@@ -1,7 +1,9 @@
 import Foundation
 import Subprocess
-import XcodeRunnerKit
+import XcodeRunnerGitHub
+import XcodeRunnerHostProtocol
 import XcodeRunnerHostSupport
+import XcodeRunnerKit
 
 /// Version labels describe the software on the executing Mac. The selected Xcode supplies simctl.
 enum RunnerEnvironment {
@@ -279,7 +281,7 @@ struct LocalRunnerMac: RunnerMac {
                 .init(registrationFile: $0.directory.registrationFile.path(percentEncoded: false), reason: $0.error.localizedDescription)
             },
             entryNames: Set(scan.directories.map(\.name) + scan.unreadable.map(\.directory.name) + scan.otherEntries.map(\.lastPathComponent)),
-            labels: try installation.runnerLabels(), appliedLabels: try installation.appliedRunnerLabels(),
+            labels: try installation.runnerLabels().filter { $0.lowercased() != PublicRunnerStatus.label }, appliedLabels: try installation.appliedRunnerLabels(),
             additionalCapacity: try Dictionary(uniqueKeysWithValues: RunnerWorkload.allCases.compactMap { kind -> (String, Int)? in
                 guard kind != .simulator,
                       let configuration = try kind.pool(in: HostExecutionPool(directory: installation.poolDirectory)).configuration() else { return nil }
@@ -311,6 +313,9 @@ struct LocalRunnerMac: RunnerMac {
     }
 
     func configureJobRunner(_ runner: String, repositoryID: Int, labels: [String], developerDirectory: String?) throws {
+        guard !labels.contains(where: { $0.lowercased() == PublicRunnerStatus.label }) else {
+            throw HostSettingsError("The public runner label is reserved for isolated VMs.")
+        }
         try directory(named: runner).configureJobRunner(repositoryID: repositoryID, labels: labels,
             workloadLabel: RunnerWorkload(labels: labels).rawValue, developerDirectory: developerDirectory)
     }

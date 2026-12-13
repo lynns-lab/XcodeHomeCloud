@@ -3,6 +3,7 @@ import NavigationStackController
 import Observation
 import ServiceManagement
 import SwiftUI
+import XcodeRunnerHostProtocol
 import XcodeRunnerHostSupport
 
 /// The app opened without a host: a menu bar item and a window that show the host paired with this Mac.
@@ -486,7 +487,9 @@ final class DashboardSplitViewController: PaneSplitViewController, NavigationSta
         case .settings(.overview):
             return OverviewViewController(model: OverviewModel(hosts: pairing, host: host) { [weak self] in self?.addRunner() })
         case .settings(.repositories(let scope)):
-            return OverviewViewController(model: OverviewModel(hosts: pairing, host: host, scope: scope, addMac: {}))
+            let overview = OverviewModel(hosts: pairing, host: host, scope: scope, addMac: {})
+            overview.showRunners = { [model] in model.pane = .settings(.runners) }
+            return OverviewViewController(model: overview)
         case .settings(.mac):
             return MacViewController(model: MacPaneModel(macs: pairing, id: host.id, removed: { [model] in model.pane = .runs }))
         case .settings(.managedMac(let id)):

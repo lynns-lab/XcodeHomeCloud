@@ -2,30 +2,39 @@
 import Darwin
 import Foundation
 import Virtualization
-import XcodeRunnerHostSupport
+import XcodeRunnerHostProtocol
 
-enum VMTask: Codable {
+package enum VMTask: Codable, Sendable {
     case sealCache, writeMarkers, checkIsolation
     case run(jit: String)
 }
 
-struct VMReport: Codable {
-    var usage: CompilationCacheUsage?
-    var macOS: String?
-    var xcode: String?
-    var error: String?
-    var exitStatus: Int32?
-    var supportsClockResync: Bool?
+package struct VMReport: Codable, Sendable {
+    package init(usage: CompilationCacheUsage? = nil, macOS: String? = nil, xcode: String? = nil,
+                 error: String? = nil, exitStatus: Int32? = nil, supportsClockResync: Bool? = nil) {
+        self.usage = usage
+        self.macOS = macOS
+        self.xcode = xcode
+        self.supportsClockResync = supportsClockResync
+        self.error = error
+        self.exitStatus = exitStatus
+    }
+    package var usage: CompilationCacheUsage?
+    package var macOS: String?
+    package var xcode: String?
+    package var error: String?
+    package var exitStatus: Int32?
+    package var supportsClockResync: Bool?
 }
 
 /// The guest gets one job after preflight. No path, executable or host operation is selected by the guest.
-struct VMWire: Sendable {
-    static let clock: UInt32 = 7402
-    static let control: UInt32 = 7403
-    static let worker: UInt32 = 7405
-    let fd: Int32
+package struct VMWire: Sendable {
+    package static let clock: UInt32 = 7402
+    package static let control: UInt32 = 7403
+    package static let worker: UInt32 = 7405
+    package let fd: Int32
 
-    init(_ fd: Int32) throws {
+    package init(_ fd: Int32) throws {
         self.fd = fd
         var enabled: Int32 = 1
         guard setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &enabled, socklen_t(MemoryLayout<Int32>.size)) == 0 else {
@@ -33,12 +42,12 @@ struct VMWire: Sendable {
         }
     }
 
-    var isWaiting: Bool {
+    package var isWaiting: Bool {
         var event = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
         return poll(&event, 1, 0) == 0
     }
 
-    func send(_ message: some Encodable) async throws {
+    package func send(_ message: some Encodable) async throws {
         var bytes = try JSONEncoder().encode(message)
         bytes.append(10)
         let deadline = ContinuousClock.now + .seconds(10)
@@ -51,7 +60,7 @@ struct VMWire: Sendable {
         }
     }
 
-    func receive<T: Decodable>(_ type: T.Type, timeout: Duration?) async throws -> T {
+    package func receive<T: Decodable>(_ type: T.Type, timeout: Duration?) async throws -> T {
         var bytes = Data()
         var buffer = [UInt8](repeating: 0, count: 4096)
         let deadline = timeout.map { ContinuousClock.now + $0 }
@@ -70,16 +79,17 @@ struct VMWire: Sendable {
     }
 }
 
-@MainActor final class VMListener: NSObject, @MainActor VZVirtioSocketListenerDelegate {
+@MainActor package final class VMListener: NSObject, @MainActor VZVirtioSocketListenerDelegate {
     private let listener = VZVirtioSocketListener()
-    private(set) var guest: PublicRunnerStatus.Guest?
+    package private(set) var guest: VMGuestInfo?
     private var clock: VZVirtioSocketConnection?
     private var control: VZVirtioSocketConnection?
 
-    private(set) var workerStarted = false
+    var onStart: (() -> Void)?
+    package private(set) var workerStarted = false
     private var tunnels: [UUID: VZVirtioSocketConnection] = [:]
 
-    func attach(to device: VZVirtioSocketDevice, allowsHTTPS: Bool) {
+    package func attach(to device: VZVirtioSocketDevice, allowsHTTPS: Bool) {
         if allowsHTTPS {
             device.setSocketListener(listener, forPort: VMEgress.port)
             device.setSocketListener(listener, forPort: VMWire.worker)
@@ -89,7 +99,7 @@ struct VMWire: Sendable {
         device.setSocketListener(listener, forPort: VMWire.control)
     }
 
-    func listener(
+    package func listener(
         _ listener: VZVirtioSocketListener, shouldAcceptNewConnection connection: VZVirtioSocketConnection,
         from device: VZVirtioSocketDevice
     ) -> Bool {
@@ -107,6 +117,7 @@ struct VMWire: Sendable {
             control = connection
         case VMWire.worker where !workerStarted:
             workerStarted = true
+            onStart?()
             Task { @MainActor in connection.close() }
         case VMEgress.port where tunnels.count < 32:
             let id = UUID()
@@ -132,14 +143,14 @@ struct VMWire: Sendable {
 
     private var resumeClock: VMWire?
 
-    func pauseWhileWaiting() async throws {
+    package func pauseWhileWaiting() async throws {
         // Images with a one-shot clock daemon must keep running between preflight and dispatch.
         guard resumeClock != nil else { return }
         guard let machine else { throw HostSettingsError("The VM is no longer available.") }
         try await machine.pause()
     }
 
-    func resumeForJob() async throws {
+    package func resumeForJob() async throws {
         guard let resumeClock else { return }
         guard let machine else { throw HostSettingsError("The VM is no longer available.") }
         try await machine.resume()
@@ -148,14 +159,14 @@ struct VMWire: Sendable {
         guard try await resumeClock.receive(Int.self, timeout: .seconds(10)) == now else {
             throw HostSettingsError("The guest did not confirm the updated clock.")
         }
-        print("Resumed the VM and synchronized its clock.")
+
     }
 
-    func retire() async throws {
+    package func retire() async throws {
         if let machine, machine.canStop { try await machine.stop() }
     }
 
-    func ready(on machine: VZVirtualMachine) async throws -> VMWire {
+    package func ready(on machine: VZVirtualMachine) async throws -> VMWire {
         self.machine = machine
         let deadline = ContinuousClock.now + .seconds(240)
         while control == nil, machine.state == .running, ContinuousClock.now < deadline {
@@ -171,7 +182,7 @@ struct VMWire: Sendable {
             resumeClock = try VMWire(clock.fileDescriptor)
         }
         guest = .init(macOS: report.macOS, xcode: report.xcode, preflight: usage)
-        print("VM ready. Preflight cache hits \(usage.summary)")
+
         return wire
     }
 }

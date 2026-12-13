@@ -1,11 +1,6 @@
 import Foundation
+import XcodeRunnerHostProtocol
 import XcodeRunnerKit
-
-package struct HostSettingsError: Error, LocalizedError, Sendable {
-    package let message: String
-    package init(_ message: String) { self.message = message }
-    package var errorDescription: String? { message }
-}
 
 extension HostJobOptions {
     package func values(for kind: Kind) throws -> [String: String] {
@@ -234,7 +229,7 @@ package struct HostSettingsService: Sendable {
 
     package func getSettings(scope: HostSettingsScope? = nil) async -> HostSettingsSnapshot {
         var settings: [HostSetting] = []
-        if scope == nil || scope == .pool { settings += poolSettings() }
+        if scope == nil || scope == .pool { settings += await poolSettings() }
         if scope == nil || scope == .buildService { settings.append(buildServiceSetting()) }
         if scope == nil || scope == .xcode { settings.append(xcodeSetting()) }
         if scope == nil || scope == .storage { settings.append(storageSetting()) }
@@ -278,7 +273,7 @@ package struct HostSettingsService: Sendable {
                     settings: [Self.repositorySetting(saved, editable: true)], errors: errors
                 )
             case .rejectedSelection(_, let reason): throw HostSettingsError(reason)
-            case .saved, .cleanupFailed: throw HostSettingsError("The host did not return the saved repository selection.")
+            case .saved, .cleanupFailed, .vmCapacity: throw HostSettingsError("The host did not return the saved repository selection.")
             }
         case .runnerLabels(let labels):
             _ = try await hostRequest(.updateRunnerLabels(labels))
@@ -290,7 +285,7 @@ package struct HostSettingsService: Sendable {
         return HostSettingsUpdateResult(scope: update.scope, state: errors.isEmpty ? "saved" : "savedWithErrors", settings: snapshot.settings, errors: errors)
     }
 
-    private func poolSettings() -> [HostSetting] {
+    private func poolSettings() async -> [HostSetting] {
         func count(_ key: String, defaultValue: Int = 0) -> HostSetting {
             HostSetting(
                 key: key, scope: .pool, type: "integer", defaultValue: .integer(defaultValue),
@@ -300,8 +295,17 @@ package struct HostSettingsService: Sendable {
         var maximum = count("maximumConcurrentJobs", defaultValue: HostInstallation.defaultMaximumConcurrentJobs)
         var macOS = count("macOSJobs")
         var checks = count("checkJobs")
+        let capacity: Int?
+        do {
+            if case .vmCapacity(let count) = try await hostRequest(.getVMCapacity) { capacity = count }
+            else { capacity = nil }
+        } catch { capacity = nil }
         var vms = HostSetting(key: "vmCount", scope: .pool, type: "integer", defaultValue: .integer(0),
-                              constraints: ["minimum": .integer(0), "maximum": .integer(2)], choices: [], appliesAt: "nextSlotAcquisition")
+                              constraints: ["minimum": .integer(0), "maximum": .integer(capacity ?? 0)], choices: [], appliesAt: "nextSlotAcquisition")
+        if capacity == nil || capacity == 0 {
+            vms.editable = false
+            vms.unavailableReason = capacity == nil ? "Start or update XcodeHomeRunner." : "Prepare a verified VM image on this Mac."
+        }
         let defaultTimeout = HostSettingValue.retention(.idleTimeout(minutes: 20))
         var retention = HostSetting(
             key: "simulatorRetention", scope: .pool, type: "object", defaultValue: defaultTimeout,

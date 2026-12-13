@@ -1,9 +1,12 @@
-import CryptoKit
 import Darwin
 import Foundation
 import Observation
+import XcodeRunnerGitHub
+import XcodeRunnerHostProtocol
+import XcodeRunnerHostService
 import XcodeRunnerHostSupport
 import XcodeRunnerKit
+import XcodeRunnerVM
 
 @MainActor @Observable
 final class PublicRunnerControls {
@@ -26,8 +29,17 @@ final class PublicRunnerControls {
     }
 
     let storage: VMStorage?
-    var vmCount: Int { storage?.vmCount ?? 1 }
-    var shouldDrain: Bool { isPaused || storage?.pending != nil || incompatibleManager }
+    var memoryPressure: Int32?
+    var hostedCount: Int?
+    weak var host: HostSettingsModel?
+    var vmCount: Int { hostedCount ?? storage?.vmCount ?? 1 }
+    var vmPauseFile: URL { installation.hostRoot.appending(path: "public-vm-paused") }
+    func attach(to settings: HostSettingsModel, count: Int) {
+        host = settings
+        hostedCount = count
+        isPaused = FileManager.default.fileExists(atPath: vmPauseFile.path)
+    }
+    var shouldDrain: Bool { host?.isPaused == true || isPaused || storage?.pending != nil || incompatibleManager }
 
     init(installation: HostInstallation, storage: VMStorage? = nil, pinnedRepositoryID: Int? = nil) {
         self.pinnedRepositoryID = pinnedRepositoryID
@@ -53,7 +65,13 @@ final class PublicRunnerControls {
                     }
                 }
             case .setPaused(let paused):
-                try installation.savePaused(paused)
+                if hostedCount != nil {
+                    if paused { try Data().write(to: vmPauseFile, options: .atomic) }
+                    else {
+                        do { try FileManager.default.removeItem(at: vmPauseFile) }
+                        catch CocoaError.fileNoSuchFile {}
+                    }
+                } else { try installation.savePaused(paused) }
                 isPaused = paused
             case .setVMCount(let count):
                 guard let storage else { throw HostSettingsError("VM settings are unavailable.") }
@@ -104,11 +122,12 @@ final class PublicRunnerControls {
 }
 
 #if arch(arm64)
+@available(macOS 27, *)
 @MainActor @Observable final class PublicVMSlot {
     let number: Int
     let controls: PublicRunnerControls
     var state: RunnerServiceState = .preparingVM
-    weak var worker: VMListener?
+    weak var worker: VMWorker?
     var failure: String?
     var activeSets: [Int: GitHubRunnerScaleSet] = [:]
     private(set) var registered: Set<Int> = []
@@ -182,7 +201,7 @@ final class PublicRunnerControls {
     }
 
     var suffix: String { number == 1 ? "" : "-\(number)" }
-    static func directoryName(_ slot: Int) -> String { slot == 1 ? ".xhr-transient-vm" : ".xhr-transient-vm-\(slot)" }
+    static func directoryName(_ slot: Int) -> String { VMGuestInfo.directoryName(slot) }
     var draining: Bool { controls.shouldDrain || number > controls.vmCount }
 
     // A GitHub session is short-lived. The scale set survives between sessions and across crashes.
@@ -268,26 +287,43 @@ extension VMImage {
               let manager = try JSONDecoder().decode(HostManagement.Record.self, from: data).manager else {
             throw HostSettingsError("Pair this Mac with a managing host first.")
         }
-        let key = SHA256.hash(data: Data(initial.path.utf8)).map { String(format: "%02x", $0) }.joined()
-        let mode = repositoryID.map(String.init) ?? "pool"
-        let record = installation.hostRoot.appending(path: "vm-\(manager.id)-\(mode)-\(key).json")
-        let storage = try VMStorage(initial: initial, record: record)
+        let storage = try VMDeployment.storage(initial, repositoryID: repositoryID, pairing: manager.id, installation: installation)
+        try await serve(storage: storage, repositoryID: repositoryID, manager: manager, pairing: manager.id, settings: nil)
+    }
+
+    static func serve(storage: VMStorage, repositoryID: Int?, manager: HostPairing?, pairing: UUID, settings: HostSettingsModel?) async throws {
+        let installation = settings?.installation ?? HostInstallation()
         let controls = PublicRunnerControls(installation: installation, storage: storage, pinnedRepositoryID: repositoryID)
         try storage.checkActive()
         var image = try VMImage(root: storage.directory)
         for number in PublicRunnerStatus.supportedVMCounts { try image.discardInterruptedGuest(slot: number) }
         let timeline = GitHubJobTimeline(logsDirectory: installation.logsDirectory)
-        let baseName = PublicRunnerStatus.listenerName(pairing: manager.id, slot: 1)
+        let baseName = PublicRunnerStatus.listenerName(pairing: pairing, slot: 1)
         // Status is independent of admission. Losing a dashboard update must not abort a running job.
         let slots = PublicRunnerStatus.supportedVMCounts.map { PublicVMSlot($0, controls: controls) }
-        for slot in slots { try slot.restoreRegistrations(in: installation.hostRoot, pairing: manager.id, image: image.root) }
+        for slot in slots { try slot.restoreRegistrations(in: installation.hostRoot, pairing: pairing, image: image.root) }
+        if let settings {
+            let count = try settings.pool.configuration()?.vmCount ?? 0
+            controls.attach(to: settings, count: count)
+            settings.vmControls = controls
+            settings.maximumVMCount = VMDeployment.capacity(memory: image.memoryBytes)
+            settings.vmError = nil
+        }
+        defer {
+            settings?.maximumVMCount = 0
+            settings?.vmControls = nil
+            settings?.publicVM = nil
+        }
+
         var sampler = RunnerMetricSampler()
         var history = RunnerMetricHistory()
         history.append(sampler.sample())
+        controls.memoryPressure = history.samples.last?.memory?.pressure
         let sampling = Task {
             while !Task.isCancelled {
                 do { try await Task.sleep(for: RunnerMetricSampler.interval) } catch { return }
                 history.append(sampler.sample())
+                controls.memoryPressure = history.samples.last?.memory?.pressure
             }
         }
         var volumeSample: (folder: URL, volumes: [RunnerVolume]?, free: Int64?)?
@@ -307,7 +343,7 @@ extension VMImage {
                 let reports = slots.compactMap(\.report)
                 let states = reports.map(\.state)
                 let priority: [RunnerServiceState] = [.running, .startingJob, .finishing, .init(rawValue: "Needs attention"), .waitingForJob]
-                let current = priority.first(where: states.contains) ?? (controls.repositoryIDs.isEmpty
+                let current = priority.first(where: states.contains) ?? (controls.vmCount == 0 ? RunnerServiceState(rawValue: "Off") : controls.repositoryIDs.isEmpty
                     ? RunnerServiceState(rawValue: "Waiting for repositories") : .preparingVM)
                 let repositories: [PublicRunnerStatus.Repository]? = repositoryID == nil ? controls.repositories.map { repository in
                     .init(id: repository.id, fullName: repository.fullName, error: slots.prefix(controls.vmCount).compactMap { $0.problems[repository.id] }.first)
@@ -316,10 +352,19 @@ extension VMImage {
                     cpuCount: image.cpuCount, memoryBytes: image.memoryBytes, volumeFreeBytes: usage?.free,
                     guest: reports.compactMap(\.guest).first, hostSample: sample,
                     isPaused: controls.isPaused, receipt: controls.receipt, storage: storage.status(volumes: usage?.volumes),
-                    vmCount: controls.vmCount, slots: reports, repositories: repositories, supportsNativeCheck: true
+                    vmCount: controls.vmCount, slots: reports, repositories: repositories, supportsNativeCheck: true, hosted: settings == nil ? nil : true
                 )
                 let reported = controls.reportedState(current)
                 do {
+                    if let settings {
+                        let name = repositoryID.flatMap { id in controls.repositories.first { $0.id == id }?.fullName }
+                        settings.publicVM = .init(repositoryID: repositoryID ?? PublicRunnerStatus.poolTarget,
+                                                  repository: name ?? PublicRunnerStatus.poolTitle(repositories ?? []),
+                                                  state: reported, details: details)
+                        try await Task.sleep(for: PairedMacs.settingsInterval)
+                        continue
+                    }
+                    guard let manager else { return }
                     let reply = try await manager.sendToManager(.publicRunnerReport(
                         repositoryID: repositoryID, state: reported, details: details, activity: history.samples(after: delivered)
                     ))
@@ -338,7 +383,7 @@ extension VMImage {
                     }
                     if case .completed = reply { delivered = sample.clock }
                 } catch HostLinkError.incompatible(.older) {
-                    if let repositoryID {
+                    if let repositoryID, let manager {
                         _ = try? await manager.sendToManager(.publicRunner(repositoryID: repositoryID, state: reported))
                     } else {
                         controls.incompatibleManager = true
@@ -350,7 +395,30 @@ extension VMImage {
                 do { try await Task.sleep(for: PairedMacs.settingsInterval) } catch { return }
             }
         }
+        let plans = Task {
+            guard let settings else { return }
+            while !Task.isCancelled {
+                do {
+                    guard settings.management.manager == manager else {
+                        throw HostSettingsError("The managing Mac changed. Reattach the VM image to confirm the new pairing.")
+                    }
+                    let selected: [GitHubRepository]
+                    if let manager {
+                        let response = try await manager.sendToManager(.publicRepositories)
+                        guard case .publicRunnerPlan(let repositories, _) = response else { throw HostLinkError.unexpectedReply }
+                        selected = repositories
+                    } else { selected = settings.github.selectedPublicRepositories }
+                    controls.updateRepositories(selected)
+                    settings.vmError = nil
+                } catch {
+                    if Task.isCancelled { return }
+                    settings.vmError = error.localizedDescription
+                }
+                do { try await Task.sleep(for: PairedMacs.settingsInterval) } catch { return }
+            }
+        }
         defer {
+            plans.cancel()
             disks.cancel()
             updates.cancel()
             sampling.cancel()
@@ -360,16 +428,29 @@ extension VMImage {
             installation.hostRoot.appending(path: "\(baseName)\(slot.suffix)-\(id).json")
         }
 
+        @MainActor @Sendable func admission(_ id: Int, _ access: GitHubRunnerAccess) async throws -> HostLinkReply {
+            if let settings {
+                guard settings.management.manager == manager else { throw HostLinkError.unexpectedReply }
+                return try await settings.github.runnerAdmission(repositoryID: id, access: access)
+            }
+            guard let manager else { throw HostLinkError.unexpectedReply }
+            return try await GitHubHostSettings.requestAdmission(from: manager, repositoryID: id, access: access)
+        }
+
         @MainActor @Sendable func grant(for id: Int) async throws -> GitHubRunnerScaleSet.Grant {
             try Task.checkCancellation()
-            let reply = try await GitHubHostSettings.requestAdmission(from: manager, repositoryID: id, access: .connectPublicVM)
+            let reply = try await admission(id, .connectPublicVM)
             guard case .runnerGrant(let grant) = reply else { throw HostLinkError.unexpectedReply }
             return grant
         }
 
         @MainActor @Sendable func retire(_ slot: PublicVMSlot, id: Int) async throws {
             try await slot.retire(repositoryID: id, file: sessionFile(slot, id: id)) {
-                if repositoryID == nil {
+                if let settings, manager == nil {
+                    try await settings.github.retirePublicRunner(repositoryID: id, pairing: pairing, slot: slot.number)
+                    return
+                }
+                if repositoryID == nil, let manager {
                     let reply = try await manager.sendToManager(
                         .retirePublicRunner(repositoryID: id, slot: slot.number), timeout: PairedMacs.changeTimeout
                     )
@@ -384,7 +465,7 @@ extension VMImage {
         }
 
         @MainActor @Sendable func listen(
-            to id: Int, selection: Set<Int>, slot: PublicVMSlot, pool: HostExecutionPool, wire: VMWire, listener: VMListener
+            to id: Int, selection: Set<Int>, slot: PublicVMSlot, pool: HostExecutionPool, wire: VMWire, listener: VMWorker
         ) async {
             let name = baseName + slot.suffix
             let file = sessionFile(slot, id: id)
@@ -398,7 +479,7 @@ extension VMImage {
                 slot.listenerEnded || slot.draining || slot.consumed || selection != controls.repositoryIDs || !wire.isWaiting
             }
             let check: @MainActor @Sendable (GitHubRunnerAccess) async throws -> Void = { access in
-                let reply = try await GitHubHostSettings.requestAdmission(from: manager, repositoryID: id, access: access)
+                let reply = try await admission(id, access)
                 guard case .completed = reply else { throw HostLinkError.unexpectedReply }
             }
 
@@ -434,12 +515,14 @@ extension VMImage {
                             },
                             finish: { slot.release() },
                             run: { _, registered, launched in
+                                try controls.checkAdmission(slot: slot.number)
                                 try slot.consume(id)
                                 handedOff = true
                                 try await listener.resumeForJob()
                                 try await Self.dispatchJob(on: wire, set: set, name: name, registered: registered, launched: launched,
                                                            retire: { try await listener.retire() }) {
                                     try await check(.acceptPublicVMJob)
+                                    try controls.checkAdmission(slot: slot.number)
                                 }
                             }
                         )
@@ -492,9 +575,15 @@ extension VMImage {
                         continue
                     }
                     try storage.checkActive()
+                    if let pressure = controls.memoryPressure, pressure == 2 || pressure == 4 {
+                        slot.state = .init(rawValue: "Waiting for memory")
+                        try await Task.sleep(for: .seconds(5))
+                        continue
+                    }
                     let pool = HostExecutionPool(directory: image.root.appending(path: "Pool" + slot.suffix))
                     _ = try await pool.configure(maximumConcurrentJobs: 1)
-                    try await image.withGuest(slot: slot.number) { wire, listener in
+                    slot.state = .preparingVM
+                    try await VMWorker.withGuest(image: image, slot: slot.number) { wire, listener in
                         slot.freshGuest()
                         slot.worker = listener
                         slot.failure = nil
@@ -502,7 +591,6 @@ extension VMImage {
                             slot.state = .preparingVM
                             slot.worker = nil
                         }
-                        try await listener.pauseWhileWaiting()
                         // One slot, one admission pool and one disposable guest, regardless of repository count.
                         let selection = controls.repositoryIDs
                         await withTaskGroup(of: Void.self) { group in
@@ -535,7 +623,7 @@ extension VMImage {
                         for slot in slots { try image.discardInterruptedGuest(slot: slot.number) }
                     }) { url, lock in
                         let copy = try VMImage(root: url, holding: lock)
-                        try await copy.verify()
+                        try await VMWorker.verify(copy)
                         return copy
                     }
                     if let verified { image = verified }
@@ -592,20 +680,6 @@ extension VMImage {
                 try await set.removeRunner(configuration.runner.id)
             }
         }
-    }
-
-    static func withCleanup(
-        _ body: () async throws -> Void, cleanup: @escaping @MainActor () async throws -> Void
-    ) async throws {
-        let failure: (any Error)?
-        do { try await body(); failure = nil }
-        catch { failure = error }
-        do { try await Task { try await cleanup() }.value }
-        catch {
-            guard let failure else { throw error }
-            throw HostSettingsError("\(failure.localizedDescription) Cleanup failed: \(error.localizedDescription)")
-        }
-        if let failure { throw failure }
     }
 }
 #endif

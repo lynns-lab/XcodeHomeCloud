@@ -1,5 +1,6 @@
 import Foundation
 import SwiftUI
+import XcodeRunnerHostProtocol
 import XcodeRunnerHostSupport
 
 struct ActionRun: Codable, Identifiable, Sendable {

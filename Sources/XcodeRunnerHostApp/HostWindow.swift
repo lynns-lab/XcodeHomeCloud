@@ -1,6 +1,7 @@
 import AppKit
-import SwiftUI
 import Observation
+import SwiftUI
+import XcodeRunnerGitHub
 
 /// A pane in the host window's sidebar.
 enum HostPane: Hashable {
@@ -93,7 +94,9 @@ final class HostSplitViewController: PaneSplitViewController {
         case .overview:
             return OverviewViewController(model: OverviewModel(settings: settings) { [weak self] in self?.addMac() })
         case .repositories(let scope):
-            return OverviewViewController(model: OverviewModel(settings: settings, scope: scope, addMac: {}))
+            let overview = OverviewModel(settings: settings, scope: scope, addMac: {})
+            overview.showRunners = { [model] in model.pane = .runners }
+            return OverviewViewController(model: overview)
         case .mac: return MacViewController(model: MacPaneModel(settings: settings))
         case .managedMac(let id):
             return MacViewController(model: MacPaneModel(

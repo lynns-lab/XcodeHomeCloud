@@ -1,9 +1,10 @@
 import AppKit
 import Foundation
-import XcodeRunnerHostSupport
-import XcodeRunnerKit
 import Network
 import Observation
+import XcodeRunnerHostProtocol
+import XcodeRunnerHostSupport
+import XcodeRunnerKit
 
 /// A Mac that this Mac paired with: one that this host manages, or a host that this dashboard shows.
 struct PairedMac: Codable, Equatable, Identifiable, Sendable {
@@ -604,6 +605,8 @@ final class PairedMacs: MacList {
             )
         }
         switch request {
+        case .publicRepositories:
+            return try await reply(.publicRunnerPlan(owner.github.selectedPublicRepositories, change: nil))
         case .retirePublicRunner(let id, let slot):
             do {
                 try await owner.github.retirePublicRunner(repositoryID: id, pairing: pairing.id, slot: slot)
@@ -1118,7 +1121,11 @@ final class PairedMacs: MacList {
 
     func changePublic(_ operation: PublicRunnerChange.Operation, target: PublicRunnerChange.Target, of id: HostPairing.ID) async throws {
         guard let settings = settings[id] else { throw HostLinkError.unreachable("The Mac is no longer paired.") }
-        try await settings.requestPublicChange(operation, target: target)
+        if settings.report?.publicVM?.target == target, settings.publicVM == nil {
+            _ = try await relay(.changeVM(operation, target: target), to: id)
+        } else {
+            try await settings.requestPublicChange(operation, target: target)
+        }
     }
 
     func restart(_ id: HostPairing.ID) async {
@@ -1444,7 +1451,7 @@ extension HostLinkRequest {
         switch self {
         case .runs, .settings(.read), .github(.read):
             HostLink.requestTimeout
-        case .actions, .settings, .syncJobOptions, .github, .runnerAdmission, .retirePublicRunner, .publicRunner, .publicRunnerReport, .fetchPackage, .packageData, .packageEnd:
+        case .actions, .settings, .syncJobOptions, .github, .runnerAdmission, .retirePublicRunner, .publicRepositories, .publicRunner, .publicRunnerReport, .fetchPackage, .packageData, .packageEnd:
             PairedMacs.changeTimeout
         case .macs(let request):
             // The host reads or changes one of its Macs before it answers, within its own time limits.

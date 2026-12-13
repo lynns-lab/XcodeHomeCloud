@@ -1,14 +1,14 @@
 #if arch(arm64)
 import Darwin
 import Foundation
-import XcodeRunnerHostSupport
+import XcodeRunnerHostProtocol
 
 /// No network adapter is present in a job VM. Parse CONNECT on the host, even if a guest bypasses its proxy.
-enum VMEgress {
-    static let port: UInt32 = 7404
-    static let proxy = "http://127.0.0.1:8744"
+package enum VMEgress {
+    package static let port: UInt32 = 7404
+    package static let proxy = "http://127.0.0.1:8744"
 
-    static func destination(_ request: String) -> String? {
+    package static func destination(_ request: String) -> String? {
         let fields = request.split(separator: " ", omittingEmptySubsequences: false)
         guard fields.count == 3, fields[0] == "CONNECT", ["HTTP/1.1", "HTTP/1.0"].contains(fields[2]),
               fields[1].hasSuffix(":443"), fields[1].utf8.allSatisfy({ $0 < 128 }) else { return nil }
@@ -27,7 +27,7 @@ enum VMEgress {
     }
 
     /// Only dial the same public IPv4 address that was checked. Never delegate a second resolution to a client.
-    static func isPublic(_ address: in_addr) -> Bool {
+    package static func isPublic(_ address: in_addr) -> Bool {
         let ip = UInt32(bigEndian: address.s_addr)
         switch ip >> 24 {
         case 0, 10, 127, 224...255: return false
@@ -71,7 +71,7 @@ enum VMEgress {
         throw HostSettingsError("No permitted HTTPS destination was reachable.")
     }
 
-    static func serve(_ fd: Int32) throws {
+    package static func serve(_ fd: Int32) throws {
         try prepare(fd)
         var data = Data()
         let deadline = ContinuousClock.now + .seconds(10)
@@ -134,7 +134,7 @@ enum VMEgress {
     }
 
     /// Bind inside the guest only. The OS tears this listener down with the agent.
-    static func startProxy() throws {
+    package static func startProxy() throws {
         let fd = socket(AF_INET, SOCK_STREAM, 0)
         guard fd >= 0 else { throw POSIXError(.EIO) }
         let server = FileHandle(fileDescriptor: fd, closeOnDealloc: true)

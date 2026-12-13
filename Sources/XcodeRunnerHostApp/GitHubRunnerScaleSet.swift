@@ -1,7 +1,8 @@
 import Foundation
 import Observation
-import XcodeRunnerKit
+import XcodeRunnerHostProtocol
 import XcodeRunnerHostSupport
+import XcodeRunnerKit
 
 package enum GitHubRunnerAccess: String, Codable, Sendable {
     // A peer predating the private-only check must not acknowledge a native job.

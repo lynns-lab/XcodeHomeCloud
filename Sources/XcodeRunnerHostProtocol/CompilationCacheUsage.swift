@@ -1,23 +1,23 @@
 import Foundation
 
 /// Xcode's compilation cache totals. Only tasks that Xcode counts as cacheable contribute to the denominator.
-struct CompilationCacheUsage: Codable, Equatable, Sendable {
-    let hits: Int
-    let cacheableTasks: Int
+package struct CompilationCacheUsage: Codable, Equatable, Sendable {
+    package let hits: Int
+    package let cacheableTasks: Int
 
-    var percent: String {
+    package var percent: String {
         (Double(hits) / Double(cacheableTasks)).formatted(.percent.precision(.fractionLength(0)))
     }
 
-    var summary: String { "\(percent) (\(hits)/\(cacheableTasks))" }
+    package var summary: String { "\(percent) (\(hits)/\(cacheableTasks))" }
 
-    init?(hits: Int, cacheableTasks: Int) {
+    package init?(hits: Int, cacheableTasks: Int) {
         guard cacheableTasks > 0, hits >= 0, hits <= cacheableTasks else { return nil }
         self.hits = hits
         self.cacheableTasks = cacheableTasks
     }
 
-    static func total(_ values: [Self]) -> Self? {
+    package static func total(_ values: [Self]) -> Self? {
         var hits = 0
         var tasks = 0
         for value in values {
@@ -31,11 +31,12 @@ struct CompilationCacheUsage: Codable, Equatable, Sendable {
 
 /// Reads complete Xcode summaries even when the subprocess splits one across buffers.
 /// Individual compiler remarks and "Cache hit" lines describe the same tasks and must not be counted again.
-struct CompilationCacheNotes {
+package struct CompilationCacheNotes {
+    package init() {}
     private var partial = Data()
     private var observations: [CompilationCacheUsage] = []
 
-    mutating func append(_ data: Data) {
+    package mutating func append(_ data: Data) {
         var remaining = data[...]
         while !remaining.isEmpty {
             let end = remaining.firstIndex(of: 10) ?? remaining.endIndex
@@ -47,7 +48,7 @@ struct CompilationCacheNotes {
         }
     }
 
-    mutating func finish() -> CompilationCacheUsage? {
+    package mutating func finish() -> CompilationCacheUsage? {
         finishLine()
         return CompilationCacheUsage.total(observations)
     }

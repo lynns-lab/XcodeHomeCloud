@@ -175,6 +175,12 @@ struct OverviewView: View {
                     Text("This host retries registration periodically. Update the host to retry immediately.")
                         .font(.callout).foregroundStyle(.secondary)
                 }
+                if model.scope == .publicRunners, let runners = model.publicRunners,
+                   !runners.contains(where: { ($0.details?.vmCount ?? 1) > 0 }) {
+                    LabeledContent("No public VMs configured") {
+                        if let show = model.showRunners { Button("All Runners", action: show) }
+                    }
+                }
                 if let warning = github.queueAccessWarning, model.scope != .publicRunners { ErrorText(warning) }
                 if filtered.isEmpty && !github.isLoadingRepositories {
                     Text(choices.isEmpty ? "Add repositories on GitHub, then reload this list." : "No matching repositories.")
@@ -191,6 +197,8 @@ struct OverviewView: View {
                     Text(repository.fullName)
                     if github.changedVisibility?.contains(repository.id) == true {
                         Text("Visibility changed. Deselect and save, then select again to authorize jobs.")
+                    } else if github.savedRepositoryIDs.contains(repository.id), let state = model.publicAvailability(for: repository.id) {
+                        Text(state)
                     } else if repository.visibility == "internal" {
                         Text("Internal · Native execution disabled")
                     } else if repository.isPrivate == false && repository.visibility == nil {

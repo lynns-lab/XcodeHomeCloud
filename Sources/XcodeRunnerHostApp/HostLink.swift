@@ -1,10 +1,11 @@
 import CryptoKit
 import Foundation
-import XcodeRunnerHostSupport
-import XcodeRunnerKit
 import Network
 import Security
 import Synchronization
+import XcodeRunnerHostProtocol
+import XcodeRunnerHostSupport
+import XcodeRunnerKit
 
 /// What the Mac that asks to pair does with the other Mac.
 enum PairingRole: String, Codable, Sendable {
@@ -38,6 +39,7 @@ enum HostLinkRequest: Codable, Sendable {
     case runnerAdmission(repositoryID: Int, access: GitHubRunnerAccess)
     case retirePublicRunner(repositoryID: Int, slot: Int)
     case publicRunner(repositoryID: Int, state: RunnerServiceState)
+    case publicRepositories
     case publicRunnerReport(repositoryID: Int?, state: RunnerServiceState, details: PublicRunnerStatus.Details, activity: [RunnerMetricSample])
     case packageData(Data)
     case packageEnd
@@ -63,6 +65,7 @@ enum HostSettingsRequest: Codable, Sendable {
     case configurePool(HostExecutionPool.ConfigurationUpdate)
     // Older peers must reject the entire write instead of dropping just the VM count.
     case configureRunner(HostExecutionPool.ConfigurationUpdate)
+    case changeVM(PublicRunnerChange.Operation, target: PublicRunnerChange.Target)
     static func limits(_ update: HostExecutionPool.ConfigurationUpdate) -> Self {
         update.vmCount == nil ? .configurePool(update) : .configureRunner(update)
     }

@@ -1,8 +1,11 @@
 import Foundation
 import Synchronization
 import Testing
+import XcodeRunnerGitHub
+import XcodeRunnerHostProtocol
 import XcodeRunnerHostSupport
 import XcodeRunnerKit
+import XcodeRunnerVM
 @testable import XcodeRunnerHostApp
 
 actor GitHubTestTransport {

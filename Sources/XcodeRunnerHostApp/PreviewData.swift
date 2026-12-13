@@ -3,6 +3,7 @@ import AppKit
 import Foundation
 import Network
 import Synchronization
+import XcodeRunnerHostProtocol
 import XcodeRunnerHostSupport
 import XcodeRunnerKit
 

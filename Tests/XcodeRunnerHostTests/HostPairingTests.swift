@@ -7,6 +7,7 @@ import Observation
 import Security
 import Synchronization
 import Testing
+import XcodeRunnerHostProtocol
 import XcodeRunnerHostSupport
 import XcodeRunnerKit
 @testable import XcodeRunnerHostApp
@@ -1186,6 +1187,7 @@ struct HostPairingTests {
     }
 
     #if arch(arm64)
+    @available(macOS 27, *)
     @Test func publicRepositoriesCompeteForOneGuestAndKeepSeparateSessions() async throws {
         let installation = HostInstallation(homeDirectory: .temporaryDirectory.appending(path: UUID().uuidString))
         let controls = PublicRunnerControls(installation: installation)
@@ -1248,6 +1250,7 @@ struct HostPairingTests {
         #expect(fixed.repositoryIDs == [second.id])
     }
 
+    @available(macOS 27, *)
     @Test func concurrentPublicVMsDrainOnlyTheRetiringSlot() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -1343,12 +1346,12 @@ struct HostPairingTests {
         #expect(try Data(contentsOf: source.appending(path: "System.asif")) == Data("System.asif".utf8))
         let locked = root.appending(path: "locked.json")
         try files.copyItem(at: interrupted, to: locked)
-        let maintenance = try VMStorage.lock(destination)
+        let maintenance = try VMFiles.lock(destination)
         let blocked = try VMStorage(initial: source, record: locked)
         await blocked.moveIfNeeded { _, _ in Issue.record("A locked template was replaced.") }
         #expect(blocked.directory.path == source.path)
         #expect(try Data(contentsOf: destination.appending(path: "System.asif")) == Data("System.asif".utf8))
-        #expect(throws: HostSettingsError.self) { _ = try VMStorage.lock(destination) }
+        #expect(throws: HostSettingsError.self) { _ = try VMFiles.lock(destination) }
         try maintenance.close()
         let disposable = destination.appending(path: ".xhr-transient-vm")
         try files.createDirectory(at: disposable, withIntermediateDirectories: false)

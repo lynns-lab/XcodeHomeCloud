@@ -1,15 +1,9 @@
 import Foundation
+import XcodeRunnerGitHub
+import XcodeRunnerHostProtocol
 import XcodeRunnerHostSupport
 
-enum RepositoryScope: String, Codable, Sendable {
-    case privateRunners, publicRunners, other
-
-    init(_ repository: GitHubRepository) {
-        if repository.allowsNativeRunner { self = .privateRunners }
-        else if repository.isPrivate == false && repository.visibility == "public" { self = .publicRunners }
-        else { self = .other }
-    }
-
+extension RepositoryScope {
     var title: String {
         switch self {
         case .privateRunners: "Private Repositories"

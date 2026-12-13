@@ -1,6 +1,7 @@
 import ArgumentParser
 import Foundation
 import MCP
+import XcodeRunnerHostProtocol
 import XcodeRunnerHostSupport
 
 struct SettingsMCP: AsyncParsableCommand {

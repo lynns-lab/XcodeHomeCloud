@@ -172,7 +172,29 @@ final class MacPaneModel: PaneSaving {
         }
     }
 
+    private(set) var vmChangeError: String?
+    private(set) var changingVM = false
+
+    func changeVM(_ operation: PublicRunnerChange.Operation, target: PublicRunnerChange.Target) {
+        guard !changingVM else { return }
+        changingVM = true
+        vmChangeError = nil
+        Task {
+            defer { changingVM = false }
+            do {
+                switch source {
+                case .thisMac(let settings): try await settings.changeVM(operation, target: target)
+                case .listed(let macs, let id): try await macs.changePublic(operation, target: target, of: id)
+                }
+            } catch { vmChangeError = error.localizedDescription }
+        }
+    }
+
     func setPublicPaused(_ paused: Bool, target: PublicRunnerChange.Target) {
+        if report?.publicVM?.target == target {
+            changeVM(.setPaused(paused), target: target)
+            return
+        }
         guard case .listed(let macs, let id) = source else { return }
         Task { await macs.setPublicPaused(paused, target: target, of: id) }
     }

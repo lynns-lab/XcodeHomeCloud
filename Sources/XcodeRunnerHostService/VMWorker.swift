@@ -1,0 +1,139 @@
+#if arch(arm64)
+import Darwin
+import Foundation
+import Security
+import XcodeRunnerHostProtocol
+import XcodeRunnerVM
+
+@available(macOS 27, *)
+@MainActor package final class VMWorker {
+    private let process = Process()
+    private let started = Pipe()
+    private let socket: FileHandle
+    private let wire: VMWire
+    package private(set) var guest: VMGuestInfo?
+    private var waiting = false
+
+    package var workerStarted: Bool {
+        var event = pollfd(fd: started.fileHandleForReading.fileDescriptor, events: Int16(POLLIN), revents: 0)
+        return poll(&event, 1, 0) > 0 && event.revents & Int16(POLLIN) != 0
+    }
+
+    private static func executable() throws -> URL {
+        let executable = Bundle.main.bundleURL.appending(path: "Contents/Helpers/XcodeRunnerVMWorker")
+        let flags = SecCSFlags()
+        var caller: SecStaticCode?
+        var info: CFDictionary?
+        var requirement: SecRequirement?
+        var worker: SecStaticCode?
+        guard SecStaticCodeCreateWithPath(Bundle.main.bundleURL as CFURL, flags, &caller) == errSecSuccess, let caller,
+              SecCodeCopySigningInformation(caller, SecCSFlags(rawValue: kSecCSSigningInformation), &info) == errSecSuccess,
+              let team = (info as? [String: Any])?[kSecCodeInfoTeamIdentifier as String] as? String else {
+            throw HostSettingsError("Use a signed XcodeHomeRunner app for public VMs.")
+        }
+        let rule = """
+        anchor apple generic and identifier "lynnpd.xcodehomerunner.vm-worker" and certificate leaf[subject.OU] = "\(team)" \
+        and entitlement["com.apple.security.app-sandbox"] exists and entitlement["com.apple.security.virtualization"] exists
+        """
+        guard SecRequirementCreateWithString(rule as CFString, flags, &requirement) == errSecSuccess, let requirement,
+              SecStaticCodeCreateWithPath(executable as CFURL, flags, &worker) == errSecSuccess, let worker,
+              SecStaticCodeCheckValidity(worker, flags, requirement) == errSecSuccess,
+              SecCodeCopySigningInformation(worker, SecCSFlags(rawValue: kSecCSSigningInformation), &info) == errSecSuccess,
+              let rights = (info as? [String: Any])?[kSecCodeInfoEntitlementsDict as String] as? [String: Any],
+              rights["com.apple.security.app-sandbox"] as? Bool == true,
+              rights["com.apple.security.virtualization"] as? Bool == true else {
+            throw HostSettingsError("Install the signed, sandboxed VM helper with XcodeHomeRunner.")
+        }
+        return executable
+    }
+
+    private init() throws {
+        let executable = try Self.executable()
+        var fds = [Int32](repeating: -1, count: 2)
+        guard socketpair(AF_UNIX, SOCK_STREAM, 0, &fds) == 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
+        socket = FileHandle(fileDescriptor: fds[0], closeOnDealloc: true)
+        let other = FileHandle(fileDescriptor: fds[1], closeOnDealloc: true)
+        wire = try VMWire(fds[0])
+        process.executableURL = executable
+        process.environment = ["PATH": "/usr/bin:/bin"]
+        process.currentDirectoryURL = URL(filePath: "/")
+        process.standardInput = other
+        process.standardOutput = started
+        process.standardError = FileHandle.nullDevice
+        try process.run()
+        try other.close()
+    }
+
+    private func preflight(in directory: URL) async throws {
+        try await wire.send(directory.bookmarkData(options: []))
+        let report = try await wire.receive(VMReport.self, timeout: .seconds(900))
+        if let error = report.error { throw HostSettingsError(error) }
+        guard let usage = report.usage, usage.cacheableTasks > 0, (0...usage.cacheableTasks).contains(usage.hits) else {
+            throw HostSettingsError("Missing VM cache diagnostics.")
+        }
+        guest = VMGuestInfo(macOS: report.macOS, xcode: report.xcode, preflight: usage)
+        waiting = true
+    }
+
+    package func resumeForJob() async throws {
+        waiting = false
+        try await wire.send(true)
+        let ready = try await wire.receive(VMReport.self, timeout: .seconds(60))
+        guard ready.exitStatus == 0 else { throw HostSettingsError(ready.error ?? "Failed to resume the VM.") }
+    }
+
+    package func retire() async throws {
+        if !process.isRunning { return }
+        if waiting {
+            waiting = false
+            try? await wire.send(false)
+        }
+        shutdown(socket.fileDescriptor, SHUT_RDWR)
+        let deadline = ContinuousClock.now + .seconds(5)
+        while process.isRunning && .now < deadline { try await Task.sleep(for: .milliseconds(50)) }
+        if process.isRunning {
+            if kill(process.processIdentifier, SIGKILL) != 0 && errno != ESRCH { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
+            while process.isRunning { try await Task.sleep(for: .milliseconds(50)) }
+        }
+    }
+
+    /// The bookmark grants access only to disposable APFS clones. No credential or template directory is shared.
+    package static func withGuest(
+        image: VMImage, slot: Int, perform: @MainActor (VMWire, VMWorker) async throws -> Void
+    ) async throws {
+        let folder = image.root.appending(path: VMGuestInfo.directoryName(slot), directoryHint: .isDirectory)
+        try image.discardInterruptedGuest(slot: slot)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        try await VMImage.withCleanup {
+            for name in ["HardwareModel", "AuxiliaryStorage", "Cache.asif", "System.asif"] {
+                let source = image.root.appending(path: name)
+                var attrs = stat()
+                guard lstat(source.path, &attrs) == 0, attrs.st_mode & S_IFMT == S_IFREG else {
+                    throw HostSettingsError("Missing trusted VM file: \(name)")
+                }
+                guard clonefile(source.path, folder.appending(path: name).path, UInt32(CLONE_NOFOLLOW)) == 0 else {
+                    throw POSIXError(.init(rawValue: errno) ?? .EIO)
+                }
+            }
+            let worker = try VMWorker()
+            try await VMImage.withCleanup {
+                try await worker.preflight(in: folder)
+                try await perform(worker.wire, worker)
+            } cleanup: { try await worker.retire() }
+        } cleanup: { try VMFiles.discardGuest(at: folder) }
+    }
+
+    package static func verify(_ image: VMImage) async throws {
+        for task in [VMTask.writeMarkers, .checkIsolation] {
+            try await withGuest(image: image, slot: 1) { wire, worker in
+                guard let ready = worker.guest?.preflight, ready.hits > 0 else { throw HostSettingsError("Xcode did not reuse the trusted cache.") }
+                try await worker.resumeForJob()
+                try await wire.send(task)
+                let usage = try await wire.result()
+                print("\(task) passed with \(usage.summary) cache hits.")
+            }
+        }
+        print("Verified two sandboxed workers with no shared directories, default routes or inherited markers.")
+    }
+}
+#endif

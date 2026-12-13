@@ -1,6 +1,8 @@
 import CryptoKit
 import Foundation
 import Subprocess
+import XcodeRunnerGitHub
+import XcodeRunnerHostProtocol
 import XcodeRunnerHostSupport
 import XcodeRunnerKit
 
@@ -788,10 +790,4 @@ actor RunnerProvisioner {
             throw ProvisioningError("Could not install \(request.runnerName): \(details)")
         }
     }
-}
-
-struct ProvisioningError: LocalizedError {
-    let message: String
-    init(_ message: String) { self.message = message }
-    var errorDescription: String? { message }
 }

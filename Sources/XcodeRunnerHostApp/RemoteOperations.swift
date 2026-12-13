@@ -5,6 +5,7 @@ import Network
 import OSLog
 import Subprocess
 import Synchronization
+import XcodeRunnerHostProtocol
 import XcodeRunnerHostSupport
 import XcodeRunnerKit
 
@@ -629,7 +630,7 @@ final class RemoteOperations {
         guard FileManager.default.isExecutableFile(atPath: workflowEngine.path) else {
             throw HostAvailability.unavailable("Install the workflow engine on this Mac with Scripts/install-workflow-engine.sh.")
         }
-        var labels = try installation.runnerLabels() + RunnerWorkload.allCases.map(\.rawValue) + ["macOS", "macos-latest", "self-hosted", "xcode-runnerkit"]
+        var labels = try installation.runnerLabels().filter { $0.lowercased() != PublicRunnerStatus.label } + RunnerWorkload.allCases.map(\.rawValue) + ["macOS", "macos-latest", "self-hosted", "xcode-runnerkit"]
         #if arch(arm64)
         labels.append("arm64")
         #else

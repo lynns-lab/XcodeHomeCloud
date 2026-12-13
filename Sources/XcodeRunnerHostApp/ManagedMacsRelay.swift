@@ -1,4 +1,5 @@
 import Foundation
+import XcodeRunnerHostProtocol
 import XcodeRunnerKit
 
 /// Reads or changes the Macs that a host manages, for a dashboard. The host answers with those Macs afterwards. The
@@ -213,10 +214,16 @@ struct PublicRunnerStatus: Codable, Equatable, Sendable {
     }
 
     /// Captured by the trusted guest during preflight, before a workflow enters the VM.
-    struct Guest: Codable, Equatable, Sendable {
-        let macOS: String?
-        let xcode: String?
-        let preflight: CompilationCacheUsage
+    typealias Guest = VMGuestInfo
+
+    var readyCount: Int {
+        guard state != .offline, details?.isPaused != true else { return 0 }
+        return details?.slots?.filter { $0.state == .waitingForJob }.count ?? 0
+    }
+
+    var availability: String {
+        guard let count = details?.vmCount, state != .offline, count > 0 else { return state.rawValue }
+        return "\(readyCount) of \(count) ready · \(state.rawValue)"
     }
 
     var target: PublicRunnerChange.Target? {

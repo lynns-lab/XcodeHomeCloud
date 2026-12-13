@@ -4,6 +4,7 @@ import Darwin
 import Foundation
 import Observation
 import Subprocess
+import XcodeRunnerHostProtocol
 import XcodeRunnerHostSupport
 import XcodeRunnerKit
 
@@ -528,6 +529,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate {
     private var dashboardWindow: NSWindowController?
     private var dashboardItem: NSMenuItem?
     private var monitoring: Task<Void, Never>?
+    private var virtualMachines: Task<Void, Never>?
     private var queueReads: [Int: Task<Void, Never>] = [:]
     private var nextQueueRead: [Int: ContinuousClock.Instant] = [:]
     private var poolMonitoring: Task<Void, Never>?
@@ -604,6 +606,11 @@ private final class RunnerHost: NSObject, NSApplicationDelegate {
         settingsServer?.start()
         settings.management.start()
         settings.managedMacs.start()
+        #if arch(arm64)
+        if #available(macOS 27, *) {
+            virtualMachines = Task { await VMDeployment.monitor(settings) }
+        }
+        #endif
         DistributedNotificationCenter.default().addObserver(
             self, selector: #selector(dashboardHostChanged(_:)), name: HostControl.dashboardHostChangedNotification,
             object: nil
@@ -920,6 +927,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate {
         stopping = true
         settings.hostState = .stopping
         settingsServer?.stop()
+        virtualMachines?.cancel()
         monitoring?.cancel()
         poolMonitoring?.cancel()
         for task in queueReads.values { task.cancel() }
@@ -935,6 +943,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate {
             for runner in runners.values { runner.task.cancel() }
             // Registration and management requests can both be waiting for a read from a managed Mac.
             async let stopManagedMacs: Void = settings.managedMacs.shutDown()
+            await virtualMachines?.value
             await settings.github.shutDown()
             await settings.management.shutDown()
             await settings.managedMacsRelay.shutDown()

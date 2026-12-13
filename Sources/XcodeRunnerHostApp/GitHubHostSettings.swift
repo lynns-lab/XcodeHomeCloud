@@ -1,12 +1,15 @@
 import AppKit
 import Foundation
-import Observation
 import Network
+import Observation
+import XcodeRunnerGitHub
+import XcodeRunnerHostProtocol
 import XcodeRunnerHostSupport
 import XcodeRunnerKit
 
 struct GitHubHostConfiguration: Codable, Equatable {
     var repositories: [GitHubRepository] = []
+    var viewOnly: Set<Int> = []
     /// Repositories that left the selection while this Mac still had their runners.
     var unlinkedRepositories: [GitHubRepository] = []
 
@@ -25,6 +28,7 @@ extension GitHubHostConfiguration {
     init(from decoder: any Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         repositories = try container.decode([GitHubRepository].self, forKey: .repositories)
+        viewOnly = try container.decodeIfPresent(Set<Int>.self, forKey: .viewOnly) ?? []
         // Settings saved before unlinking removed runners have no unlinked repositories.
         unlinkedRepositories = try container.decodeIfPresent([GitHubRepository].self, forKey: .unlinkedRepositories) ?? []
     }
@@ -342,6 +346,7 @@ final class GitHubHostSettings {
 
     // Selections predating the visibility field could only authorize native execution.
     private func approvedScope(_ saved: GitHubRepository) -> RepositoryScope {
+        if configuration.viewOnly.contains(saved.id) { return .other }
         if saved.visibility == nil, saved.isPrivate != false { return .privateRunners }
         return RepositoryScope(saved)
     }
@@ -383,6 +388,10 @@ final class GitHubHostSettings {
                 throw CocoaError(.fileReadUnknown, userInfo: [NSLocalizedDescriptionKey: "Reload repositories before applying their selection."])
             }
             return repository
+        }
+        next.viewOnly = configuration.viewOnly.intersection(selectedIDs)
+        for repo in next.repositories where !savedRepositoryIDs.contains(repo.id) && RepositoryScope(repo) == .other {
+            next.viewOnly.insert(repo.id)
         }
         // The next synchronization removes this Mac's runners of the repositories that leave the selection.
         var unlinked: [Int: GitHubRepository] = [:]

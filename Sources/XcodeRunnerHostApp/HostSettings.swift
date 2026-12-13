@@ -1,6 +1,7 @@
 import AppKit
 import Foundation
 import Observation
+import XcodeRunnerHostProtocol
 import XcodeRunnerHostSupport
 import XcodeRunnerKit
 
@@ -80,6 +81,7 @@ enum RunnerLabels {
             guard !label.isEmpty, !label.contains(","), !label.contains(where: \.isNewline) else {
                 throw HostSettingsError("A runner label cannot be empty or contain a comma.")
             }
+            guard label != PublicRunnerStatus.label else { throw HostSettingsError("The public runner label is reserved for isolated VMs.") }
             guard !["self-hosted", "macos", "arm64", "xcode-runnerkit"].contains(label),
                   RunnerWorkload(rawValue: label) == nil else {
                 throw HostSettingsError("Every runner already has the label \(label).")
@@ -235,7 +237,10 @@ extension HostSettingsReport {
             return "Existing jobs will finish. New jobs for an over-limit workload wait until it has a free slot."
         }
         if !workloadStatuses.isEmpty {
-            if jobCounts?.limit == 0 { return "Set a limit above zero to accept jobs." }
+            if jobCounts?.limit == 0 {
+                if (poolStatus.configuration.vmCount ?? 0) > 0 { return "Only public VM jobs are enabled." }
+                return "Set a limit above zero to accept jobs."
+            }
             return "Each job uses a slot for its workload. A limit of zero disables new jobs for that workload."
         }
         if poolStatus.activeJobCount == poolStatus.configuration.maximumConcurrentJobs {
@@ -272,6 +277,7 @@ struct HostSettingsReport: Codable, Equatable, Sendable {
     /// Older runners and relays only pass the latest sample in their settings reports.
     let publicVM: PublicRunnerStatus?
     let maximumVMCount: Int?
+    let vmError: String?
     let supportsActivityHistory: Bool?
     let supportsSimulatorRuntimes: Bool?
     let additionalPoolStatus: [String: HostExecutionPool.Status]?
@@ -314,6 +320,7 @@ struct HostSettingsReport: Codable, Equatable, Sendable {
         additionalPoolStatus = settings.additionalPoolStatus
         publicVM = settings.publicVM
         maximumVMCount = settings.maximumVMCount
+        vmError = settings.vmError
         supportsActivityHistory = true
         supportsSimulatorRuntimes = true
         hostState = settings.hostState
@@ -471,6 +478,24 @@ final class HostSettingsModel {
     let runnerDraft = RunnerSettingsDraft()
     var publicVM: PublicRunnerStatus?
     var maximumVMCount = 0
+    var vmError: String?
+    var vmControls: PublicRunnerControls?
+
+    func changeVM(_ operation: PublicRunnerChange.Operation, target: PublicRunnerChange.Target) async throws {
+        guard publicVM?.target == target, let controls = vmControls else {
+            throw HostSettingsError("The VM service changed. Refresh this Mac and try again.")
+        }
+        switch operation {
+        case .setPaused, .saveStorage: break
+        default: throw HostSettingsError("Change VM capacity with the other runner limits.")
+        }
+        let edit = PublicRunnerChange(id: UUID(), operation: operation)
+        await controls.apply(edit)
+        if let message = controls.receipt?.error { throw HostSettingsError(message) }
+        publicVM?.details?.isPaused = controls.isPaused
+        let volumes = publicVM?.details?.storage?.volumes
+        publicVM?.details?.storage = controls.storage?.status(volumes: volumes)
+    }
     /// Writes in progress include requests from other Macs, independent of what this window queued.
     private(set) var writes: Set<RunnerSetting> = []
     var isApplyingPoolConfiguration: Bool { writes.contains(.pool) }
@@ -994,6 +1019,7 @@ final class HostSettingsModel {
         do {
             switch request {
             case .read: break
+            case .changeVM(let operation, let target): try await changeVM(operation, target: target)
             case .configurePool(let changes), .configureRunner(let changes): try await applyPairedMacChanges(changes)
             case .saveStorage(let directory): try await savePairedMacStorage(directory)
             case .saveXcode(let developerDirectory): try saveDeveloperDirectory(developerDirectory)
@@ -1069,11 +1095,14 @@ final class HostSettingsModel {
         if let count = changes.vmCount, count > maximumVMCount {
             throw HostSettingsError("Prepare and verify a public VM image on this Mac before enabling public jobs.")
         }
+        if let count = changes.vmCount, count > 0 { try vmControls?.storage?.checkActive() }
         do {
             let saved = try await pool.configureHosted(changes)
+            vmControls?.hostedCount = saved.vmCount ?? 0
             configurationCleanupError = nil
             return saved
         } catch let failure as HostExecutionPool.ConfigurationCleanupFailure {
+            vmControls?.hostedCount = failure.savedConfiguration.vmCount ?? 0
             configurationCleanupError = failure.localizedDescription
             return failure.savedConfiguration
         }

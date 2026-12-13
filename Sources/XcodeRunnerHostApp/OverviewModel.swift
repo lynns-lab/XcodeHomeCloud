@@ -1,5 +1,7 @@
 import Foundation
 import Observation
+import XcodeRunnerGitHub
+import XcodeRunnerHostProtocol
 import XcodeRunnerHostSupport
 
 /// What the Settings pane shows and does for a Mac: this Mac in its own window, or a host on a dashboard. It has the
@@ -13,6 +15,31 @@ final class OverviewModel: PaneSaving {
 
     private let source: Source
     let scope: RepositoryScope
+    var showRunners: (@MainActor () -> Void)?
+
+    var publicRunners: [PublicRunnerStatus]? {
+        switch source {
+        case .thisMac(let settings):
+            let macs = settings.managedMacs
+            return [settings.publicVM].compactMap { $0 } + macs.listedMacs.compactMap { macs.runnerStatus(of: $0).publicVM }
+        case .host(let hosts, let host): return hosts.macsManaged(by: host.id).runnerMacs?.compactMap(\.publicVM)
+        }
+    }
+
+    func publicAvailability(for id: Int) -> String? {
+        guard scope == .publicRunners, let publicRunners else { return nil }
+        let matches = publicRunners.filter {
+            ($0.details?.vmCount ?? 1) > 0 && ($0.repositoryID == id || $0.details?.repositories?.contains(where: { $0.id == id }) == true)
+        }
+        guard !matches.isEmpty else { return "Waiting for a VM runner" }
+        let ready = matches.reduce(0) { total, vm in
+            let error = vm.details?.repositories?.first { $0.id == id }?.error
+            return total + (error == nil ? vm.readyCount : 0)
+        }
+        if ready > 0 { return ready == 1 ? "1 VM ready" : "\(ready) VMs ready" }
+        let errors = matches.compactMap { vm in vm.details?.repositories?.first { $0.id == id }?.error }
+        return errors.first ?? matches.map { $0.state.rawValue }.sorted().first
+    }
     private let pairManagedMac: @MainActor () -> Void
     init(settings: HostSettingsModel, scope: RepositoryScope = .other, addMac: @escaping @MainActor () -> Void) {
         source = .thisMac(settings)

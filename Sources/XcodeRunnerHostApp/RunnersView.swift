@@ -86,7 +86,7 @@ private struct RunnerList: View {
         }
         if let vm = mac.publicVM {
             if !mac.isDedicatedVM {
-                LabeledContent("Public VMs", value: vm.state.rawValue)
+                LabeledContent("Public VMs", value: vm.availability)
             }
             LabeledContent(vm.details?.repositories != nil ? "Repositories" : "Repository", value: vm.repositoryTitle)
             if let slots = vm.details?.slots, vm.state != .offline {
