@@ -4,20 +4,12 @@ import Foundation
 import Network
 import OSLog
 import ParameterStoreKit
+import RunnerBuildKit
 import Subprocess
 import Synchronization
 import XcodeRunnerHostProtocol
 import XcodeRunnerHostSupport
 import XcodeRunnerKit
-
-/// Why this Mac could not run a dashboard's build or test, as the dashboard shows it.
-struct RemoteOperationFailure: LocalizedError {
-    let message: String
-
-    init(_ message: String) { self.message = message }
-
-    var errorDescription: String? { message }
-}
 
 /// Runs the builds and tests that dashboards send, as this Mac's runners run their jobs: with its storage, its saved
 /// Xcode, and its job limit.

@@ -18,6 +18,8 @@ The host waits for a free slot on a Mac with a matching Xcode and destination. T
 
 The dashboard receives `xcodebuild.log` and any `Results.xcresult` in `XcodeRunnerOutput`. Set `--output-directory` to choose another location. A submitted job stays attached to the CLI connection. Closing the dashboard window leaves the CLI running.
 
+From a paired dashboard, use `"$runner" host secrets --repository owner/App` to list secret names for a selected private repository. The JSON array contains names from the managing Mac’s Keychain. GitHub Actions keeps its own secrets.
+
 To use [XcodeHomeRunner secrets and variables](NativeHost.md#repository-secrets-and-variables) in a trusted private checkout, add `--repository-environment OWNER/REPO` before `--`. For example, run `"$runner" test --package . --scheme App --repository-environment owner/App`. When a run uses secrets, it returns masked logs and omits result bundles and workflow artifacts.
 
 ### Send generated inputs

@@ -1,10 +1,12 @@
 import AppKit
+import ComputeKit
 import CryptoKit
 import Dispatch
 import Foundation
 import Network
 import Observation
 import ParameterStoreKit
+import RunnerBuildKit
 import SecretsManagerKit
 import Security
 import Synchronization
@@ -2195,6 +2197,13 @@ struct HostPairingTests {
         #expect(initial.first?.value == nil)
         let updated = try await edit(.secret, .set("API_KEY", "test-marker-451", replacing: true))
         #expect(updated.first?.value == nil)
+        let request = try HostControl.Secrets.request(for: "owner/project", in: host.github.report)
+        let listed = try host.repositoryEntries(request)
+        #expect(listed.map(\.name) == ["API_KEY"])
+        #expect(listed.first?.value == nil)
+        #expect(throws: HostSettingsError.self) {
+            _ = try HostControl.Secrets.request(for: "other/Project", in: host.github.report)
+        }
         let variables = try await edit(.variable, .set("REGION", "test-region", replacing: false))
         #expect(variables.first?.value == "test-region")
         await #expect(throws: HostSettingsError.self) { try await edit(.variable, .set("API_KEY", "shadow", replacing: false)) }

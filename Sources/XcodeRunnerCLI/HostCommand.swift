@@ -7,7 +7,7 @@ struct Host: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         abstract: "Manage the paired host, its runners, and this Mac’s local service.",
         subcommands: [
-            Status.self, Runs.self, Runners.self, Runtimes.self, Configure.self, Pause.self, Resume.self, Restart.self, Labels.self, GitHub.self, Repositories.self, Pairing.self,
+            Status.self, Runs.self, Runners.self, Runtimes.self, Configure.self, Pause.self, Resume.self, Restart.self, Labels.self, GitHub.self, Repositories.self, Secrets.self, Pairing.self,
             Macs.self, VM.self, Storage.self, BuildService.self, Settings.self, InstallXcode.self,
         ]
     )
@@ -41,6 +41,12 @@ struct Host: AsyncParsableCommand {
         static let configuration = CommandConfiguration(abstract: "List or install Simulator runtimes on a runner Mac.")
         @Argument(parsing: .captureForPassthrough) var arguments: [String] = []
         func run() throws { try HostApp.run(["runtimes"] + arguments) }
+    }
+
+    struct Secrets: ParsableCommand {
+        static let configuration = CommandConfiguration(abstract: "List repository secret names on the managing Mac.")
+        @Argument(parsing: .captureForPassthrough) var arguments: [String] = []
+        func run() throws { try HostApp.run(["secrets"] + arguments) }
     }
 
     struct Repositories: ParsableCommand {

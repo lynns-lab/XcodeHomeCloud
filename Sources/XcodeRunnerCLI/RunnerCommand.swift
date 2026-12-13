@@ -1,5 +1,6 @@
 import ArgumentParser
 import Foundation
+import RunnerBuildKit
 import XcodeRunnerHostSupport
 import XcodeRunnerSkill
 
@@ -56,12 +57,10 @@ struct Workflow: AsyncParsableCommand {
             guard let app = HostApp.executable() else {
                 throw ValidationError("Workflow runs need the CLI inside the paired XcodeHomeRunner.app.")
             }
-            let repositoryOptions = repositoryEnvironment.map { ["--repository-environment=" + $0] } ?? []
-            try HostApp.replaceProcess(with: [
-                app.path(percentEncoded: false), "--run-on-host", "--output-directory",
-                URL(filePath: outputDirectory).standardizedFileURL.path(percentEncoded: false),
-            ] + repositoryOptions + ["--", "workflow", file, event, base ?? "", json ? "json" : (verbose ? "verbose" : "concise"),
-            ])
+            let command = ["workflow", file, event, base ?? "", json ? "json" : (verbose ? "verbose" : "concise")]
+            let arguments = DashboardCommand.run(command, outputDirectory: URL(filePath: outputDirectory).standardizedFileURL,
+                                                 repositoryEnvironment: repositoryEnvironment)
+            try HostApp.replaceProcess(with: [app.path(percentEncoded: false)] + arguments)
         }
     }
 }

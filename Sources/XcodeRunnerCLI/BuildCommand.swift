@@ -4,6 +4,7 @@ import Dispatch
 import Foundation
 import OSLog
 import ParameterStoreKit
+import RunnerBuildKit
 import Subprocess
 import XcodeRunnerHostProtocol
 import XcodeRunnerHostSupport
@@ -458,11 +459,9 @@ struct BuildOptions: ParsableArguments {
         guard let app = HostApp.executable() else {
             throw ValidationError("Remote builds need the xcode-runner inside XcodeHomeRunner.app, at Contents/Helpers/xcode-runner.")
         }
-        let repositoryOptions = repositoryEnvironment.map { ["--repository-environment=" + $0] } ?? []
-        try HostApp.replaceProcess(with: [
-            app.path(percentEncoded: false), "--run-on-host",
-            "--output-directory", Self.url(outputDirectory ?? "XcodeRunnerOutput").path(percentEncoded: false),
-        ] + repositoryOptions + includePath.map { "--include-path=\($0)" } + ["--", action.rawValue] + hostArguments)
+        let arguments = DashboardCommand.run([action.rawValue] + hostArguments, outputDirectory: Self.url(outputDirectory ?? "XcodeRunnerOutput"),
+                                             repositoryEnvironment: repositoryEnvironment, includePaths: includePath)
+        try HostApp.replaceProcess(with: [app.path(percentEncoded: false)] + arguments)
     }
 
     /// The options that a host takes: the options excluding those that name this Mac's folders.
