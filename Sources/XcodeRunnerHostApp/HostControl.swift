@@ -449,13 +449,20 @@ struct HostControl: AsyncParsableCommand {
                     let id: Int
                     let fullName: String
                     let selected: Bool
+                    let requiresReauthorization: Bool?
                 }
-                try HostControl.write(choices.map { Entry(id: $0.id, fullName: $0.fullName, selected: report.savedRepositoryIDs.contains($0.id)) })
+                try HostControl.write(choices.map {
+                    Entry(id: $0.id, fullName: $0.fullName, selected: report.savedRepositoryIDs.contains($0.id),
+                          requiresReauthorization: report.changedVisibility?.contains($0.id))
+                })
                 return
             }
             let matches = choices.filter { $0.fullName.caseInsensitiveCompare(repository) == .orderedSame }
             guard matches.count == 1, let choice = matches.first else {
                 throw HostSettingsError("Reload GitHub repositories and check the name and visibility of \(repository).")
+            }
+            if action == .add, report.changedVisibility?.contains(choice.id) == true {
+                throw HostSettingsError("Repository visibility changed. Remove \(choice.fullName) and add it again with --visibility \(visibility.rawValue) to authorize jobs.")
             }
             let edits = RepositoryEdits(scope: scope, login: login, added: action == .add ? [choice.id] : [],
                                         removed: action == .remove ? [choice.id] : [])

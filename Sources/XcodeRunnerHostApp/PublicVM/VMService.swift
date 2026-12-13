@@ -19,6 +19,7 @@ final class PublicRunnerControls {
     private(set) var repositories: [GitHubRepository] = []
     private(set) var receivedPlan = false
     var incompatibleManager = false
+    var managerChanged = false
     var usesLegacyPin: Bool { hostedCount == nil && pinnedRepositoryID != nil }
     var repositoryIDs: Set<Int> {
         if usesLegacyPin, let pinnedRepositoryID { return [pinnedRepositoryID] }
@@ -46,7 +47,7 @@ final class PublicRunnerControls {
         isPaused = FileManager.default.fileExists(atPath: vmPauseFile.path)
     }
     var shouldDrain: Bool {
-        host?.hasAcceptedRestart == true || host?.isPaused == true || isPaused || storage?.pending != nil || incompatibleManager
+        host?.hasAcceptedRestart == true || host?.isPaused == true || isPaused || storage?.pending != nil || incompatibleManager || managerChanged
     }
 
     init(installation: HostInstallation, storage: VMStorage? = nil, pinnedRepositoryID: Int? = nil) {
@@ -421,7 +422,9 @@ extension VMImage {
             while !Task.isCancelled {
                 do {
                     guard settings.management.manager == manager else {
-                        throw HostSettingsError("The managing Mac changed. Reattach the VM image to confirm the new pairing.")
+                        controls.managerChanged = true
+                        settings.vmError = "The managing Mac changed. Reattach the VM image to confirm the new pairing."
+                        return
                     }
                     let selected: [GitHubRepository]
                     if let manager {
@@ -538,14 +541,13 @@ extension VMImage {
                             },
                             finish: { slot.release() },
                             run: { _, registered, launched in
-                                try controls.checkAdmission(slot: slot.number)
+                                // GitHub has assigned the job. Draining stops the next claim, never this handoff.
                                 try slot.consume(id)
                                 handedOff = true
                                 try await listener.resumeForJob()
                                 try await Self.dispatchJob(on: wire, set: set, name: name, registered: registered, launched: launched,
                                                            retire: { try await listener.retire() }) {
                                     try await check(.acceptPublicVMJob)
-                                    try controls.checkAdmission(slot: slot.number)
                                 }
                             }
                         )

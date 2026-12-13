@@ -1250,6 +1250,9 @@ struct HostPairingTests {
         #expect(fixed.repositoryIDs == [second.id])
         fixed.updateRepositories([first, second])
         #expect(fixed.repositories == [second])
+        fixed.managerChanged = true
+        #expect(fixed.shouldDrain)
+        #expect(throws: PublicRunnerControls.Paused.self) { try fixed.checkAdmission() }
         fixed.hostedCount = 1
         fixed.updateRepositories([first])
         #expect(fixed.repositoryIDs.isEmpty)
@@ -1299,10 +1302,12 @@ struct HostPairingTests {
         try controls.checkAdmission(slot: 1)
         try controls.checkAdmission(slot: 2)
         first.state = .running
-        second.state = .startingJob
+        try second.claim(7, name: "owner/Project")
         await controls.apply(.init(id: UUID(), operation: .setVMCount(1)))
         #expect(first.report?.state == .running)
         #expect(second.report?.state == .finishing)
+        try second.consume(7)
+        second.release()
         #expect(throws: PublicRunnerControls.Paused.self) { try controls.checkAdmission(slot: 2) }
         try controls.checkAdmission(slot: 1)
         second.state = .preparingVM
