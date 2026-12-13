@@ -2,6 +2,7 @@
 import AppKit
 import Foundation
 import Network
+import SecretsManagerKit
 import Synchronization
 import XcodeRunnerHostProtocol
 import XcodeRunnerHostSupport

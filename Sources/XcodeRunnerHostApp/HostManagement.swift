@@ -1,6 +1,7 @@
 import Foundation
 import Network
 import Observation
+import SecretsManagerKit
 import XcodeRunnerHostProtocol
 import XcodeRunnerHostSupport
 

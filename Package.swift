@@ -29,6 +29,10 @@ let package = Package(
             swiftSettings: [.swiftLanguageMode(.v6), .defaultIsolation(nil)]
         ),
         .target(name: "XcodeRunnerHostProtocol", dependencies: ["XcodeRunnerKit"]),
+        .target(name: "ParameterStoreKit", dependencies: ["XcodeRunnerKit", "XcodeRunnerHostProtocol"]),
+        .target(name: "SecretsManagerKit", dependencies: [
+            "XcodeRunnerHostProtocol", .product(name: "Subprocess", package: "swift-subprocess"),
+        ]),
         .target(name: "XcodeRunnerGitHub", dependencies: ["XcodeRunnerHostProtocol"]),
         .target(name: "XcodeRunnerVM", dependencies: [
             "XcodeRunnerHostProtocol", .product(name: "Subprocess", package: "swift-subprocess"),
@@ -39,7 +43,7 @@ let package = Package(
         // Host installation layout and storage, shared by the CLI and the host app but not the library product.
         .target(
             name: "XcodeRunnerHostSupport",
-            dependencies: ["XcodeRunnerKit", "XcodeRunnerHostProtocol"],
+            dependencies: ["ParameterStoreKit", "XcodeRunnerKit", "XcodeRunnerHostProtocol"],
             swiftSettings: [.swiftLanguageMode(.v6), .defaultIsolation(nil)]
         ),
         .target(
@@ -50,6 +54,7 @@ let package = Package(
         .target(
             name: "XcodeRunnerCLI",
             dependencies: [
+                "ParameterStoreKit",
                 .product(name: "Subprocess", package: "swift-subprocess"),
                 "XcodeRunnerSkill",
                 "XcodeRunnerKit", "XcodeRunnerHostSupport", "XcodeRunnerHostProtocol",
@@ -72,6 +77,7 @@ let package = Package(
         .target(
             name: "XcodeRunnerHostApp",
             dependencies: [
+                "ParameterStoreKit", "SecretsManagerKit",
                 "NeoSimulatorDeviceIO",
                 .product(name: "X509", package: "swift-certificates"),
                 "XcodeRunnerGitHub", "XcodeRunnerVM", "XcodeRunnerHostService",
@@ -97,7 +103,7 @@ let package = Package(
         ),
         .testTarget(
             name: "XcodeRunnerHostTests",
-            dependencies: ["XcodeRunnerHostApp", "XcodeRunnerHostSupport", "XcodeRunnerHostProtocol", "XcodeRunnerGitHub", "XcodeRunnerVM", "XcodeRunnerHostService"],
+            dependencies: ["ParameterStoreKit", "SecretsManagerKit", "XcodeRunnerHostApp", "XcodeRunnerHostSupport", "XcodeRunnerHostProtocol", "XcodeRunnerGitHub", "XcodeRunnerVM", "XcodeRunnerHostService"],
             swiftSettings: [.swiftLanguageMode(.v6), .defaultIsolation(nil)]
         ),
     ]

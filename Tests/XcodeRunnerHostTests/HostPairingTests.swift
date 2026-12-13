@@ -4,6 +4,8 @@ import Dispatch
 import Foundation
 import Network
 import Observation
+import ParameterStoreKit
+import SecretsManagerKit
 import Security
 import Synchronization
 import Testing
@@ -1886,7 +1888,7 @@ struct HostPairingTests {
         #expect(overview.jobOptionsError == nil)
         #expect(host.jobOptions?.environment == [enabled, disabled])
         #expect(runner.jobOptions?.environment == [enabled])
-        #expect(try runner.installation.jobOptionsRecord().options(managedBy: runner.management.manager?.id).buildSettings == [batchMode])
+        #expect(try runner.installation.parameters.read().options(managedBy: runner.management.manager?.id).buildSettings == [batchMode])
         overview[jobOptions: .environment] = []
         overview.revert()
         #expect(overview[jobOptions: .environment] == [enabled, disabled])
@@ -2005,13 +2007,13 @@ struct HostPairingTests {
         try await waitUntil { !overview.isSaving }
         #expect(!overview.hasEdits)
         #expect(host.jobOptions == changed)
-        #expect(try runner.installation.jobOptionsRecord().options(managedBy: runner.management.manager?.id).environment == [enabled])
+        #expect(try runner.installation.parameters.read().options(managedBy: runner.management.manager?.id).environment == [enabled])
         runner.management.start()
         try await waitUntil { runner.management.managementPort != nil }
         await host.managedMacs.checkStatus(of: managed.id, at: try local(runner.management.managementPort))
-        #expect(try runner.installation.jobOptionsRecord().options(managedBy: runner.management.manager?.id) == changed.enabledEntries)
+        #expect(try runner.installation.parameters.read().options(managedBy: runner.management.manager?.id) == changed.enabledEntries)
         runner.management.stopManagement()
-        #expect(try runner.installation.jobOptionsRecord().options(managedBy: runner.management.manager?.id) == ownDefaults)
+        #expect(try runner.installation.parameters.read().options(managedBy: runner.management.manager?.id) == ownDefaults)
         await runner.management.shutDown()
 
         await host.management.shutDown()

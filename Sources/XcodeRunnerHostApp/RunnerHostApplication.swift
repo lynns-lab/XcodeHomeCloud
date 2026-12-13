@@ -3,6 +3,8 @@ import ArgumentParser
 import Darwin
 import Foundation
 import Observation
+import ParameterStoreKit
+import SecretsManagerKit
 import Subprocess
 import XcodeRunnerHostProtocol
 import XcodeRunnerHostSupport

@@ -2,6 +2,7 @@ import CryptoKit
 import Darwin
 import Foundation
 import Network
+import SecretsManagerKit
 import Subprocess
 import Synchronization
 import XcodeRunnerHostProtocol

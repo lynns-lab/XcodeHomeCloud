@@ -1,6 +1,7 @@
 import Darwin
 import Foundation
 import Observation
+import SecretsManagerKit
 import XcodeRunnerGitHub
 import XcodeRunnerHostProtocol
 import XcodeRunnerHostService

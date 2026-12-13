@@ -1,4 +1,5 @@
 import Foundation
+import SecretsManagerKit
 import Synchronization
 import Testing
 @testable import XcodeRunnerHostApp

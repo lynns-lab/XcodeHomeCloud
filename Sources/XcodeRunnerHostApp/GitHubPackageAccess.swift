@@ -1,6 +1,7 @@
 import Darwin
 import Foundation
 import Network
+import SecretsManagerKit
 import XcodeRunnerHostProtocol
 import XcodeRunnerHostSupport
 
