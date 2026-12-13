@@ -1,11 +1,6 @@
 import Foundation
+import XcodeRunnerHostProtocol
 import XcodeRunnerKit
-
-package struct HostSettingsError: Error, LocalizedError, Sendable {
-    package let message: String
-    package init(_ message: String) { self.message = message }
-    package var errorDescription: String? { message }
-}
 
 extension HostJobOptions {
     package func values(for kind: Kind) throws -> [String: String] {
@@ -137,7 +132,7 @@ package enum HostSettingsUpdate: Decodable, Sendable {
         case .pool:
             let update = try HostExecutionPool.ConfigurationUpdate(from: decoder)
             let pool = try decoder.container(keyedBy: HostExecutionPool.ConfigurationUpdate.CodingKeys.self)
-            fields = Set(HostExecutionPool.ConfigurationUpdate.CodingKeys.allCases.map(\.rawValue) + ["scope"])
+            fields = Set(HostExecutionPool.ConfigurationUpdate.CodingKeys.allCases.filter { $0 != .expected }.map(\.rawValue) + ["scope"])
             for key in pool.allKeys {
                 if try pool.decodeNil(forKey: key) { throw HostSettingsError("\(key.rawValue) cannot be null.") }
             }
@@ -189,6 +184,9 @@ package enum HostSettingsUpdate: Decodable, Sendable {
     func validate() throws {
         switch self {
         case .pool(let update):
+            if let count = update.vmCount, !HostExecutionPool.Configuration.supportedVMCounts.contains(count) {
+                throw HostSettingsError("Choose zero, one or two public VMs.")
+            }
             guard !update.isEmpty else { throw HostSettingsError("Specify a pool setting to update.") }
             if [update.maximumConcurrentJobs, update.macOSJobs, update.checkJobs].compactMap({ $0 }).contains(where: { $0 < 0 }) {
                 throw HostSettingsError("Job limits must be zero or greater.")
@@ -231,7 +229,7 @@ package struct HostSettingsService: Sendable {
 
     package func getSettings(scope: HostSettingsScope? = nil) async -> HostSettingsSnapshot {
         var settings: [HostSetting] = []
-        if scope == nil || scope == .pool { settings += poolSettings() }
+        if scope == nil || scope == .pool { settings += await poolSettings() }
         if scope == nil || scope == .buildService { settings.append(buildServiceSetting()) }
         if scope == nil || scope == .xcode { settings.append(xcodeSetting()) }
         if scope == nil || scope == .storage { settings.append(storageSetting()) }
@@ -255,6 +253,8 @@ package struct HostSettingsService: Sendable {
         try update.validate()
         var errors: [String] = []
         switch update {
+        case .pool(let changes) where changes.vmCount != nil:
+            if case .cleanupFailed(let error) = try await hostRequest(.updateRunnerLimits(changes, root: installation.hostRoot)) { errors.append(error) }
         case .pool(let changes):
             do { try await pool.configureHosted(changes) }
             catch let failure as HostExecutionPool.ConfigurationCleanupFailure { errors.append(failure.localizedDescription) }
@@ -273,7 +273,7 @@ package struct HostSettingsService: Sendable {
                     settings: [Self.repositorySetting(saved, editable: true)], errors: errors
                 )
             case .rejectedSelection(_, let reason): throw HostSettingsError(reason)
-            case .saved: throw HostSettingsError("The host did not return the saved repository selection.")
+            case .saved, .cleanupFailed, .vmCapacity: throw HostSettingsError("The host did not return the saved repository selection.")
             }
         case .runnerLabels(let labels):
             _ = try await hostRequest(.updateRunnerLabels(labels))
@@ -285,7 +285,7 @@ package struct HostSettingsService: Sendable {
         return HostSettingsUpdateResult(scope: update.scope, state: errors.isEmpty ? "saved" : "savedWithErrors", settings: snapshot.settings, errors: errors)
     }
 
-    private func poolSettings() -> [HostSetting] {
+    private func poolSettings() async -> [HostSetting] {
         func count(_ key: String, defaultValue: Int = 0) -> HostSetting {
             HostSetting(
                 key: key, scope: .pool, type: "integer", defaultValue: .integer(defaultValue),
@@ -295,6 +295,17 @@ package struct HostSettingsService: Sendable {
         var maximum = count("maximumConcurrentJobs", defaultValue: HostInstallation.defaultMaximumConcurrentJobs)
         var macOS = count("macOSJobs")
         var checks = count("checkJobs")
+        let capacity: Int?
+        do {
+            if case .vmCapacity(let count) = try await hostRequest(.getVMCapacity(root: installation.hostRoot)) { capacity = count }
+            else { capacity = nil }
+        } catch { capacity = nil }
+        var vms = HostSetting(key: "vmCount", scope: .pool, type: "integer", defaultValue: .integer(0),
+                              constraints: ["minimum": .integer(0), "maximum": .integer(capacity ?? 0)], choices: [], appliesAt: "nextSlotAcquisition")
+        if capacity == nil || capacity == 0 {
+            vms.editable = false
+            vms.unavailableReason = capacity == nil ? "Start or update XcodeHomeRunner." : "Prepare a verified VM image on this Mac."
+        }
         let defaultTimeout = HostSettingValue.retention(.idleTimeout(minutes: 20))
         var retention = HostSetting(
             key: "simulatorRetention", scope: .pool, type: "object", defaultValue: defaultTimeout,
@@ -304,6 +315,11 @@ package struct HostSettingsService: Sendable {
         do {
             let configuration = try pool.configuration()
             macOS.value = configuration.map { .integer($0.macOSJobs ?? 0) } ?? .null
+            vms.value = configuration.map { .integer($0.vmCount ?? 0) } ?? .null
+            if capacity == 0, (configuration?.vmCount ?? 0) > 0 {
+                vms.editable = true
+                vms.unavailableReason = nil
+            }
             checks.value = configuration.map { .integer($0.checkJobs ?? 0) } ?? .null
             maximum.value = configuration.map { .integer($0.maximumConcurrentJobs) } ?? .null
             retention.value = configuration.map { .retention($0.simulatorRetention) } ?? .null
@@ -313,6 +329,7 @@ package struct HostSettingsService: Sendable {
         } catch {
             maximum.readError = error.localizedDescription
             macOS.readError = error.localizedDescription
+            vms.readError = error.localizedDescription
             checks.readError = error.localizedDescription
             retention.readError = error.localizedDescription
         }
@@ -320,7 +337,7 @@ package struct HostSettingsService: Sendable {
             .init(value: .retention(.forever), label: "Keep idle Simulators indefinitely"),
             .init(value: timeout, label: "Delete after idle minutes"),
         ]
-        return [maximum, macOS, checks, retention]
+        return [maximum, macOS, checks, vms, retention]
     }
 
     private func buildServiceSetting() -> HostSetting {

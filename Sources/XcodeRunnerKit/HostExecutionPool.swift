@@ -94,26 +94,42 @@ public struct HostExecutionPool: Sendable {
     /// A partial update. A missing limit keeps the saved value, including when another client just changed it.
     package struct ConfigurationUpdate: Codable, Equatable, Sendable {
         package enum CodingKeys: String, CodingKey, CaseIterable {
-            case maximumConcurrentJobs, simulatorRetention, macOSJobs, checkJobs
+            case maximumConcurrentJobs, simulatorRetention, macOSJobs, checkJobs, vmCount, expected
         }
 
         package let maximumConcurrentJobs: Int?
         package let simulatorRetention: SimulatorRetention?
         package let macOSJobs: Int?
         package let checkJobs: Int?
+        package let vmCount: Int?
+        package let expected: Configuration?
 
         package init(
             maximumConcurrentJobs: Int? = nil, simulatorRetention: SimulatorRetention? = nil,
-            macOSJobs: Int? = nil, checkJobs: Int? = nil
+            macOSJobs: Int? = nil, checkJobs: Int? = nil, vmCount: Int? = nil, expected: Configuration? = nil
         ) {
             self.maximumConcurrentJobs = maximumConcurrentJobs
             self.simulatorRetention = simulatorRetention
             self.macOSJobs = macOSJobs
             self.checkJobs = checkJobs
+            self.vmCount = vmCount
+            self.expected = expected
         }
 
         package var changesLimits: Bool { maximumConcurrentJobs != nil || macOSJobs != nil || checkJobs != nil }
-        package var isEmpty: Bool { !changesLimits && simulatorRetention == nil }
+        package var isEmpty: Bool { !changesLimits && simulatorRetention == nil && vmCount == nil }
+
+        func checkForConflicts(with current: Configuration?) throws {
+            guard let expected else { return }
+            guard let current,
+                  maximumConcurrentJobs == nil || expected.maximumConcurrentJobs == current.maximumConcurrentJobs,
+                  macOSJobs == nil || expected.macOSJobs == current.macOSJobs,
+                  checkJobs == nil || expected.checkJobs == current.checkJobs,
+                  simulatorRetention == nil || expected.simulatorRetention == current.simulatorRetention,
+                  vmCount == nil || (expected.vmCount ?? 0) == (current.vmCount ?? 0) else {
+                throw ConfigurationError.changed
+            }
+        }
     }
 
     /// Settings shared by every client of this execution pool.
@@ -123,6 +139,9 @@ public struct HostExecutionPool: Sendable {
         // Absent in older pool files and in standalone execution pools.
         package var macOSJobs: Int?
         package var checkJobs: Int?
+        // VM capacity shares an atomic save with the native limits, never their leases.
+        package var vmCount: Int?
+        package static let supportedVMCounts = 0...2
 
         package func limit(for workload: RunnerWorkload) -> Int {
             switch workload {
@@ -138,6 +157,7 @@ public struct HostExecutionPool: Sendable {
         }
 
         fileprivate func validate() throws {
+            if let vmCount, !Self.supportedVMCounts.contains(vmCount) { throw ConfigurationError.invalidVMCount }
             if macOSJobs != nil || checkJobs != nil {
                 let (builds, overflow) = maximumConcurrentJobs.addingReportingOverflow(macOSJobs ?? 0)
                 guard maximumConcurrentJobs >= 0, (macOSJobs ?? 0) >= 0, (checkJobs ?? 0) >= 0,
@@ -291,6 +311,7 @@ public struct HostExecutionPool: Sendable {
         do {
             try await Self.lock(coordinator)
             let current = try configuration()
+            try update.checkForConflicts(with: current)
             guard let capacity = update.maximumConcurrentJobs ?? current?.maximumConcurrentJobs ?? defaultMaximum else {
                 throw ConfigurationError.notConfigured(directory: directory)
             }
@@ -301,6 +322,7 @@ public struct HostExecutionPool: Sendable {
             )
             saved.macOSJobs = update.macOSJobs ?? current?.macOSJobs ?? (hosted ? 0 : nil)
             saved.checkJobs = update.checkJobs ?? current?.checkJobs ?? (hosted ? 0 : nil)
+            saved.vmCount = update.vmCount ?? current?.vmCount
             try saved.validate()
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.sortedKeys]
@@ -751,6 +773,7 @@ public struct HostExecutionPool: Sendable {
     public enum ConfigurationError: Error, LocalizedError {
         case invalidMaximumConcurrentJobs
         case invalidWorkloadLimits
+        case invalidVMCount, changed
         case invalidSimulatorRetention
         case disabled(URL)
         case notConfigured(directory: URL)
@@ -760,6 +783,8 @@ public struct HostExecutionPool: Sendable {
         public var errorDescription: String? {
             switch self {
             case .disabled(let directory): return "Jobs are disabled in the pool at \(directory.path)."
+            case .invalidVMCount: return "Choose zero, one or two public VMs."
+            case .changed: return "Another client changed this limit. Review the current limits and try again."
             case .invalidWorkloadLimits: return "Job limits must be nonnegative and their total must fit in an integer."
             case .invalidMaximumConcurrentJobs:
                 return "The maximum concurrent job count must be positive."

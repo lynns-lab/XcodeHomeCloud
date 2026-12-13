@@ -1,6 +1,7 @@
 import AppKit
 import Foundation
 import Observation
+import XcodeRunnerHostProtocol
 import XcodeRunnerHostSupport
 import XcodeRunnerKit
 
@@ -80,6 +81,7 @@ enum RunnerLabels {
             guard !label.isEmpty, !label.contains(","), !label.contains(where: \.isNewline) else {
                 throw HostSettingsError("A runner label cannot be empty or contain a comma.")
             }
+            guard label != PublicRunnerStatus.label else { throw HostSettingsError("The public runner label is reserved for isolated VMs.") }
             guard !["self-hosted", "macos", "arm64", "xcode-runnerkit"].contains(label),
                   RunnerWorkload(rawValue: label) == nil else {
                 throw HostSettingsError("Every runner already has the label \(label).")
@@ -97,20 +99,31 @@ enum RunnerLabels {
 struct PoolSettingsDraft: Equatable {
     /// The saved settings that the inputs were last updated from.
     private(set) var base = HostExecutionPool.Configuration(maximumConcurrentJobs: HostInstallation.defaultMaximumConcurrentJobs)
+    private var expected: HostExecutionPool.Configuration?
     var capacityInput = String(HostInstallation.defaultMaximumConcurrentJobs)
     var macOSInput = "0"
     var checksInput = "0"
+    var vmCount = 0
     var keepsSimulatorsForever = false
     var simulatorIdleRetentionInput = "20"
 
     /// Shows newly read settings in the inputs that were not edited.
     mutating func update(from saved: HostExecutionPool.Configuration?) {
         let next = saved ?? HostExecutionPool.Configuration(maximumConcurrentJobs: HostInstallation.defaultMaximumConcurrentJobs)
+        // Text entered during the first read has no previous persisted value to compare.
+        var origin = expected ?? next
+        if capacityInput == String(base.maximumConcurrentJobs) { origin.maximumConcurrentJobs = next.maximumConcurrentJobs }
+        if macOSInput == String(base.macOSJobs ?? 0) { origin.macOSJobs = next.macOSJobs }
+        if checksInput == String(base.checkJobs ?? 0) { origin.checkJobs = next.checkJobs }
+        if vmCount == (base.vmCount ?? 0) { origin.vmCount = next.vmCount }
+        if shows(base.simulatorRetention) { origin.simulatorRetention = next.simulatorRetention }
+        expected = origin
         if saved != nil, capacityInput == String(base.maximumConcurrentJobs) {
             capacityInput = String(next.maximumConcurrentJobs)
         }
         if macOSInput == String(base.macOSJobs ?? 0) { macOSInput = String(next.macOSJobs ?? 0) }
         if checksInput == String(base.checkJobs ?? 0) { checksInput = String(next.checkJobs ?? 0) }
+        if vmCount == (base.vmCount ?? 0) { vmCount = next.vmCount ?? 0 }
         if shows(base.simulatorRetention) { show(next.simulatorRetention) }
         base = next
     }
@@ -118,7 +131,7 @@ struct PoolSettingsDraft: Equatable {
     /// Whether an input differs from the saved settings.
     var isEdited: Bool {
         capacityInput != String(base.maximumConcurrentJobs) || macOSInput != String(base.macOSJobs ?? 0)
-            || checksInput != String(base.checkJobs ?? 0) || !shows(base.simulatorRetention)
+            || checksInput != String(base.checkJobs ?? 0) || vmCount != (base.vmCount ?? 0) || !shows(base.simulatorRetention)
     }
 
     /// Shows the saved settings in every input again, which drops the edits.
@@ -129,8 +142,10 @@ struct PoolSettingsDraft: Equatable {
         capacityInput = String(saved.maximumConcurrentJobs)
         macOSInput = String(saved.macOSJobs ?? 0)
         checksInput = String(saved.checkJobs ?? 0)
+        vmCount = saved.vmCount ?? 0
         show(saved.simulatorRetention)
         base = saved
+        expected = saved
     }
 
     /// The edited settings, or the error that the settings window shows for an invalid input.
@@ -154,7 +169,9 @@ struct PoolSettingsDraft: Equatable {
             maximumConcurrentJobs: isNewPool || capacity != base.maximumConcurrentJobs ? capacity : nil,
             simulatorRetention: isNewPool || retention != base.simulatorRetention ? retention : nil,
             macOSJobs: macOS != (base.macOSJobs ?? 0) ? macOS : nil,
-            checkJobs: checks != (base.checkJobs ?? 0) ? checks : nil
+            checkJobs: checks != (base.checkJobs ?? 0) ? checks : nil,
+            vmCount: vmCount != (base.vmCount ?? 0) ? vmCount : nil,
+            expected: isNewPool ? nil : (expected ?? base)
         )
     }
 
@@ -197,6 +214,12 @@ extension HostSettingsReport {
         poolStatus?.jobCounts(including: workloadStatuses)
     }
 
+    /// VM reservations and native execution leases are separate, but restarting ends both.
+    var activeJobsForRestart: Int? {
+        guard let native = jobCounts?.active else { return nil }
+        return native + (activeVMJobs ?? 0)
+    }
+
     var jobSummary: String {
         guard let counts = jobCounts else {
             if !hasLoadedPoolStatus { return "Checking…" }
@@ -221,7 +244,10 @@ extension HostSettingsReport {
             return "Existing jobs will finish. New jobs for an over-limit workload wait until it has a free slot."
         }
         if !workloadStatuses.isEmpty {
-            if jobCounts?.limit == 0 { return "Set a limit above zero to accept jobs." }
+            if jobCounts?.limit == 0 {
+                if (poolStatus.configuration.vmCount ?? 0) > 0 { return "Only public VM jobs are enabled." }
+                return "Set a limit above zero to accept jobs."
+            }
             return "Each job uses a slot for its workload. A limit of zero disables new jobs for that workload."
         }
         if poolStatus.activeJobCount == poolStatus.configuration.maximumConcurrentJobs {
@@ -256,6 +282,10 @@ struct HostSettingsReport: Codable, Equatable, Sendable {
     let runnerSlots: RunnerSlots?
     let resourceSample: RunnerMetricSample?
     /// Older runners and relays only pass the latest sample in their settings reports.
+    let publicVM: PublicRunnerStatus?
+    let activeVMJobs: Int?
+    let maximumVMCount: Int?
+    let vmError: String?
     let supportsActivityHistory: Bool?
     let supportsSimulatorRuntimes: Bool?
     let additionalPoolStatus: [String: HostExecutionPool.Status]?
@@ -296,6 +326,12 @@ struct HostSettingsReport: Codable, Equatable, Sendable {
         runnerSlots = settings.runnerSlots
         resourceSample = settings.resourceHistory.samples.last
         additionalPoolStatus = settings.additionalPoolStatus
+        publicVM = settings.publicVM
+        activeVMJobs = settings.vmControls?.activeSlots.count
+        maximumVMCount = settings.maximumVMCount
+        if let count = settings.vmControls?.hostedCount, count > settings.maximumVMCount, settings.vmError == nil {
+            vmError = "The saved limit is \(count) VMs. This Mac can prepare \(settings.maximumVMCount)."
+        } else { vmError = settings.vmError }
         supportsActivityHistory = true
         supportsSimulatorRuntimes = true
         hostState = settings.hostState
@@ -451,6 +487,26 @@ final class HostSettingsModel {
         didSet { runnerDraft.updateLabels(from: oldValue, to: runnerLabels) }
     }
     let runnerDraft = RunnerSettingsDraft()
+    var publicVM: PublicRunnerStatus?
+    var maximumVMCount = 0
+    var vmError: String?
+    var vmControls: PublicRunnerControls?
+
+    func changeVM(_ operation: PublicRunnerChange.Operation, target: PublicRunnerChange.Target) async throws {
+        guard publicVM?.target == target, let controls = vmControls else {
+            throw HostSettingsError("The VM service changed. Refresh this Mac and try again.")
+        }
+        switch operation {
+        case .setPaused, .saveStorage: break
+        default: throw HostSettingsError("Change VM capacity with the other runner limits.")
+        }
+        let edit = PublicRunnerChange(id: UUID(), operation: operation)
+        await controls.apply(edit)
+        if let message = controls.receipt?.error { throw HostSettingsError(message) }
+        publicVM?.details?.isPaused = controls.isPaused
+        let volumes = publicVM?.details?.storage?.volumes
+        publicVM?.details?.storage = controls.storage?.status(volumes: volumes)
+    }
     /// Writes in progress include requests from other Macs, independent of what this window queued.
     private(set) var writes: Set<RunnerSetting> = []
     var isApplyingPoolConfiguration: Bool { writes.contains(.pool) }
@@ -535,7 +591,7 @@ final class HostSettingsModel {
     var restartHost: (@MainActor () -> Void)?
     /// Whether this Mac accepted a paired Mac's request to restart. It then takes no other change, whatever state the
     /// host reaches before it stops.
-    private var hasAcceptedRestart = false
+    private(set) var hasAcceptedRestart = false
 
     /// - Parameters:
     ///   - installedXcodes: Lists the Xcode apps on this Mac. Tests pass a list in place of Launch Services.
@@ -974,7 +1030,8 @@ final class HostSettingsModel {
         do {
             switch request {
             case .read: break
-            case .configurePool(let changes): try await applyPairedMacChanges(changes)
+            case .changeVM(let operation, let target): try await changeVM(operation, target: target)
+            case .configurePool(let changes), .configureRunner(let changes): try await applyPairedMacChanges(changes)
             case .saveStorage(let directory): try await savePairedMacStorage(directory)
             case .saveXcode(let developerDirectory): try saveDeveloperDirectory(developerDirectory)
             case .saveBuildService(let path): try saveBuildService(path)
@@ -983,7 +1040,12 @@ final class HostSettingsModel {
                 await managedMacs.distributeJobOptions()
             case .setPaused(let isPaused): try savePaused(isPaused)
             case .saveRunnerLabels(let labels): try saveRunnerLabels(labels)
-            case .restart: try acceptRestart()
+            case .restart:
+                guard vmControls?.activeSlots.isEmpty != false else {
+                    throw HostSettingsError("Public jobs are running. Wait for them to finish or confirm a restart that stops jobs.")
+                }
+                try acceptRestart()
+            case .restartStoppingVMs: try acceptRestart()
             }
             return .settings(HostSettingsReport(self))
         } catch {
@@ -1029,12 +1091,15 @@ final class HostSettingsModel {
     func finish(_ request: HostSettingsRequest, answeredWith answer: HostLinkReply, registersRunners: Bool) async {
         guard case .settings = answer else { return }
         let registrationsChanged = switch request {
-        case .configurePool(let changes): changes.changesLimits
+        case .configurePool(let changes), .configureRunner(let changes): changes.changesLimits
         case .saveRunnerLabels, .saveXcode, .saveJobOptions: true
         default: false
         }
         if registersRunners, registrationsChanged { await github.synchronize() }
-        if case .restart = request { restartHost?() }
+        switch request {
+        case .restart, .restartStoppingVMs: restartHost?()
+        default: break
+        }
     }
 
     // With this guard's `throw` inline in `answer(_:)`, the Xcode 27.1 optimizer crashes while compiling it for Release.
@@ -1046,11 +1111,20 @@ final class HostSettingsModel {
     }
 
     private func savePoolConfiguration(_ changes: HostExecutionPool.ConfigurationUpdate) async throws -> HostExecutionPool.Configuration {
+        if let count = changes.vmCount, count > maximumVMCount {
+            throw HostSettingsError("Prepare and verify a public VM image on this Mac before enabling public jobs.")
+        }
+        if let count = changes.vmCount, count > 0, let storage = vmControls?.storage {
+            try storage.checkActive()
+            _ = try VMFiles.guestSources(in: storage.directory)
+        }
         do {
             let saved = try await pool.configureHosted(changes)
+            vmControls?.hostedCount = saved.vmCount ?? 0
             configurationCleanupError = nil
             return saved
         } catch let failure as HostExecutionPool.ConfigurationCleanupFailure {
+            vmControls?.hostedCount = failure.savedConfiguration.vmCount ?? 0
             configurationCleanupError = failure.localizedDescription
             return failure.savedConfiguration
         }

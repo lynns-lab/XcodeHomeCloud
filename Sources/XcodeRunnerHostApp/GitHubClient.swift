@@ -1,4 +1,6 @@
 import Foundation
+import XcodeRunnerGitHub
+import XcodeRunnerHostProtocol
 import XcodeRunnerHostSupport
 
 /// An installation of the GitHub App that the signed-in person can reach.
@@ -318,20 +320,8 @@ struct GitHubClient: Sendable {
         let path = "repositories/\(repositoryID)"
         let repository: GitHubRepository = try await api(path: path, accessToken: accessToken, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData)
         guard repository.id == repositoryID else { throw ProvisioningError("The selected GitHub repository changed.") }
-        if publicVM {
-            guard repository.isPrivate == false, repository.visibility == "public" else {
-                throw ProvisioningError("A public VM requires a verified public repository.")
-            }
-            struct Policy: Decodable { let approval_policy: String }
-            let policy: Policy = try await api(
-                path: path + "/actions/permissions/fork-pr-contributor-approval", accessToken: accessToken,
-                cachePolicy: .reloadIgnoringLocalAndRemoteCacheData
-            )
-            guard policy.approval_policy == "all_external_contributors" else {
-                throw ProvisioningError("Require approval for all external contributors on GitHub before serving public jobs.")
-            }
-        } else {
-            try await requireNativeRunner(for: repository, path: path, accessToken: accessToken)
+        try await RunnerAdmission.authorize(repository, publicVM: publicVM) { policy in
+            try await forkPolicy(path: path, policy: policy, accessToken: accessToken)
         }
         guard issueToken else { return nil }
         return .init(repository: repository.fullName, registrationToken: try await registrationToken(path: path, accessToken: accessToken))
@@ -343,20 +333,15 @@ struct GitHubClient: Sendable {
     }
 
     private func requireNativeRunner(for repository: GitHubRepository, path: String, accessToken: String) async throws {
-        guard repository.allowsNativeRunner else {
-            throw ProvisioningError("Native runners require a verified private repository. Use an isolated VM for public repositories.")
+        try await RunnerAdmission.requireNativeRunner(for: repository) { policy in
+            try await forkPolicy(path: path, policy: policy, accessToken: accessToken)
         }
-        struct Policy: Decodable {
-            let run_workflows_from_fork_pull_requests: Bool
-            let require_approval_for_fork_pr_workflows: Bool?
-        }
-        let policy: Policy = try await api(
-            path: path + "/actions/permissions/fork-pr-workflows-private-repos", accessToken: accessToken,
-            cachePolicy: .reloadIgnoringLocalAndRemoteCacheData
-        )
-        guard !policy.run_workflows_from_fork_pull_requests || policy.require_approval_for_fork_pr_workflows == true else {
-            throw ProvisioningError("In GitHub Settings > Actions > General, disable workflows from fork pull requests or require approval for them.")
-        }
+    }
+
+    private func forkPolicy(path: String, policy: String, accessToken: String) async throws -> Data {
+        var request = apiRequest(url: URL(string: "https://api.github.com/")!.appending(path: path + "/actions/permissions/" + policy), accessToken: accessToken)
+        request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        return try await self.request(request).0
     }
 
     func registrationToken(repository: GitHubRepository, accessToken: String) async throws -> String {

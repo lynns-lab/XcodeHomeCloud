@@ -1,12 +1,14 @@
 #if arch(arm64)
 import ArgumentParser
 import Foundation
+import XcodeRunnerHostService
+import XcodeRunnerVM
 
 @available(macOS 27, *)
 struct VMCommand: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "vm", abstract: "Prepare and verify isolated public runners on this Mac.",
-        subcommands: [Install.self, Provision.self, Seed.self, Verify.self, Serve.self, Agent.self]
+        subcommands: [Install.self, Provision.self, Seed.self, Verify.self, Attach.self, Serve.self, Agent.self]
     )
 
     struct Options: ParsableArguments {
@@ -49,7 +51,18 @@ struct VMCommand: AsyncParsableCommand {
         static let configuration = CommandConfiguration(abstract: "Test two guests without registering a GitHub runner.")
         @OptionGroup var options: Options
         @MainActor func run() async throws {
-            try await options.perform { image in try await image.verify() }
+            try await options.perform { image in try await VMWorker.verify(image) }
+        }
+    }
+
+    struct Attach: AsyncParsableCommand {
+        static let configuration = CommandConfiguration(abstract: "Verify and attach a VM template to this Mac. New hosts start with public jobs off.")
+        @OptionGroup var options: Options
+        @Option(help: "Keep a dedicated installation restricted to this repository ID.") var repositoryID: Int?
+        @Flag(help: "Import a stopped VM-only service, keeping its VM count and disabling all native slots.") var adopt = false
+
+        @MainActor func run() async throws {
+            try await VMDeployment.attach(URL(filePath: options.image, directoryHint: .isDirectory), repositoryID: repositoryID, adopt: adopt)
         }
     }
 

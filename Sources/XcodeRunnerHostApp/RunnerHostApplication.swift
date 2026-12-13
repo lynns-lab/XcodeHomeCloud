@@ -4,6 +4,7 @@ import Darwin
 import Foundation
 import Observation
 import Subprocess
+import XcodeRunnerHostProtocol
 import XcodeRunnerHostSupport
 import XcodeRunnerKit
 
@@ -528,6 +529,8 @@ private final class RunnerHost: NSObject, NSApplicationDelegate {
     private var dashboardWindow: NSWindowController?
     private var dashboardItem: NSMenuItem?
     private var monitoring: Task<Void, Never>?
+    private var virtualMachines: Task<Void, Never>?
+    private var vmShutdown: AsyncStream<Void>?
     private var queueReads: [Int: Task<Void, Never>] = [:]
     private var nextQueueRead: [Int: ContinuousClock.Instant] = [:]
     private var poolMonitoring: Task<Void, Never>?
@@ -604,6 +607,16 @@ private final class RunnerHost: NSObject, NSApplicationDelegate {
         settingsServer?.start()
         settings.management.start()
         settings.managedMacs.start()
+        #if arch(arm64)
+        if #available(macOS 27, *) {
+            let (completion, finished) = AsyncStream<Void>.makeStream()
+            vmShutdown = completion
+            virtualMachines = Task {
+                defer { finished.finish() }
+                await VMDeployment.monitor(settings)
+            }
+        }
+        #endif
         DistributedNotificationCenter.default().addObserver(
             self, selector: #selector(dashboardHostChanged(_:)), name: HostControl.dashboardHostChangedNotification,
             object: nil
@@ -920,6 +933,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate {
         stopping = true
         settings.hostState = .stopping
         settingsServer?.stop()
+        virtualMachines?.cancel()
         monitoring?.cancel()
         poolMonitoring?.cancel()
         for task in queueReads.values { task.cancel() }
@@ -935,6 +949,16 @@ private final class RunnerHost: NSObject, NSApplicationDelegate {
             for runner in runners.values { runner.task.cancel() }
             // Registration and management requests can both be waiting for a read from a managed Mac.
             async let stopManagedMacs: Void = settings.managedMacs.shutDown()
+            if let completion = vmShutdown {
+                do {
+                    try await HostLink.within(.seconds(10)) {
+                        for await _ in completion {}
+                    }
+                } catch {
+                    // Leave the registration records intact for the next launch if the manager is unreachable.
+                    print("VM cleanup did not finish before host shutdown.")
+                }
+            }
             await settings.github.shutDown()
             await settings.management.shutDown()
             await settings.managedMacsRelay.shutDown()
@@ -1176,7 +1200,9 @@ private final class RunnerHost: NSObject, NSApplicationDelegate {
                 let name = registration.name
                 let xcode = try await githubXcode(for: registration)
                 let supported = xcode?.routingLabels ?? []
-                let labels = registration.labels.filter { !RunnerEnvironment.requiresSelectedXcode($0) || supported.contains($0) }
+                let labels = registration.labels.filter {
+                    $0.lowercased() != PublicRunnerStatus.label && (!RunnerEnvironment.requiresSelectedXcode($0) || supported.contains($0))
+                }
                 let advertisedXcodeLabels = Set(labels.filter(RunnerEnvironment.requiresSelectedXcode))
                 let registeredXcodeLabels = Set(registration.labels.filter(RunnerEnvironment.requiresSelectedXcode))
                 let pinnedDeveloperDirectory = advertisedXcodeLabels.isEmpty ? nil : xcode?.developerDirectory

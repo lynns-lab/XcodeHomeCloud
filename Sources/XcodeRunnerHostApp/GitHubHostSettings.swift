@@ -1,12 +1,15 @@
 import AppKit
 import Foundation
-import Observation
 import Network
+import Observation
+import XcodeRunnerGitHub
+import XcodeRunnerHostProtocol
 import XcodeRunnerHostSupport
 import XcodeRunnerKit
 
 struct GitHubHostConfiguration: Codable, Equatable {
     var repositories: [GitHubRepository] = []
+    var viewOnly: Set<Int> = []
     /// Repositories that left the selection while this Mac still had their runners.
     var unlinkedRepositories: [GitHubRepository] = []
 
@@ -25,6 +28,7 @@ extension GitHubHostConfiguration {
     init(from decoder: any Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         repositories = try container.decode([GitHubRepository].self, forKey: .repositories)
+        viewOnly = try container.decodeIfPresent(Set<Int>.self, forKey: .viewOnly) ?? []
         // Settings saved before unlinking removed runners have no unlinked repositories.
         unlinkedRepositories = try container.decodeIfPresent([GitHubRepository].self, forKey: .unlinkedRepositories) ?? []
     }
@@ -290,7 +294,8 @@ final class GitHubHostSettings {
             runnerStatuses: runnerStatuses.map(RepositoryRunnerReport.init),
             errorMessage: errorMessage, queueAccessWarning: queueWarning,
             installationURL: installationURL, addOrganizationURL: app.installationURL,
-            managerName: management?.manager?.name, managesMacs: pairedMacs?.macs.isEmpty == false, supportsRepositoryEdits: true
+            managerName: management?.manager?.name, managesMacs: pairedMacs?.macs.isEmpty == false, supportsRepositoryEdits: true,
+            changedVisibility: changedVisibility
         )
     }
 
@@ -339,9 +344,24 @@ final class GitHubHostSettings {
 
     var savedRepositoryIDs: Set<Int> { Set(configuration.repositories.map(\.id)) }
 
+    // Selections predating the visibility field could only authorize native execution.
+    private func approvedScope(_ saved: GitHubRepository) -> RepositoryScope {
+        if configuration.viewOnly.contains(saved.id) { return .other }
+        if saved.visibility == nil, saved.isPrivate != false { return .privateRunners }
+        return RepositoryScope(saved)
+    }
+
+    private var changedVisibility: Set<Int> {
+        let allowed = Dictionary(configuration.repositories.map { ($0.id, approvedScope($0)) }, uniquingKeysWith: { first, _ in first })
+        return Set(repositories.compactMap { repo in
+            guard let scope = allowed[repo.id], scope != RepositoryScope(repo) else { return nil }
+            return repo.id
+        })
+    }
+
     var selectedPublicRepositories: [GitHubRepository] {
         guard account != nil else { return [] }
-        let selected = savedRepositoryIDs
+        let selected = savedRepositoryIDs.subtracting(changedVisibility)
         return repositories.filter { selected.contains($0.id) && RepositoryScope($0) == .publicRunners }
     }
 
@@ -356,12 +376,22 @@ final class GitHubHostSettings {
         let previous = report
         var available: [Int: GitHubRepository] = [:]
         for repository in configuration.repositories + repositories { available[repository.id] = repository }
+        // Saving another pane must not approve a change from isolated to native execution.
+        for saved in configuration.repositories {
+            if let current = available[saved.id], approvedScope(saved) != RepositoryScope(current) {
+                available[saved.id] = saved
+            }
+        }
         var next = configuration
         next.repositories = try selectedIDs.sorted().map { id in
             guard let repository = available[id] else {
                 throw CocoaError(.fileReadUnknown, userInfo: [NSLocalizedDescriptionKey: "Reload repositories before applying their selection."])
             }
             return repository
+        }
+        next.viewOnly = configuration.viewOnly.intersection(selectedIDs)
+        for repo in next.repositories where !savedRepositoryIDs.contains(repo.id) && RepositoryScope(repo) == .other {
+            next.viewOnly.insert(repo.id)
         }
         // The next synchronization removes this Mac's runners of the repositories that leave the selection.
         var unlinked: [Int: GitHubRepository] = [:]
@@ -522,7 +552,8 @@ final class GitHubHostSettings {
                 }
                 // Public repositories remain available for Actions history, never for native provisioning.
                 let visible = selected.compactMap { current[$0.id] }
-                let accessible = visible.filter(\.allowsNativeRunner)
+                let requiresApproval = changedVisibility
+                let accessible = visible.filter { $0.allowsNativeRunner && !requiresApproval.contains($0.id) }
                 let unknown = visible.filter { !$0.allowsNativeRunner && !$0.requiresNativeRemoval }.map { repository in
                     RepositoryRunnerStatus(
                         repository: repository, desiredCount: 0, registeredCount: 0, onlineCount: 0, busyCount: 0,
@@ -784,18 +815,25 @@ extension GitHubHostSettings {
 
     func authorizeRunner(repositoryID: Int, access: GitHubRunnerAccess) async throws -> HostLinkReply {
         guard management?.manager == nil, !isShuttingDown, let accountID = account?.id else { throw GitHubError.notSignedIn }
-        guard configuration.repositories.contains(where: { $0.id == repositoryID }) else {
+        guard let saved = configuration.repositories.first(where: { $0.id == repositoryID }) else {
             throw HostSettingsError("The repository is no longer selected on the managing host.")
+        }
+        let scope = approvedScope(saved)
+        let publicVM = access == .connectPublicVM || access == .acceptPublicVMJob
+        guard !changedVisibility.contains(repositoryID),
+              access == .checkConnection || scope == (publicVM ? .publicRunners : .privateRunners) else {
+            throw HostSettingsError("Select this repository again to authorize its current execution environment.")
         }
         if access == .checkConnection { return .completed }
         if access == .queuedJobs { return try await queueSnapshot(repositoryID: repositoryID, accountID: accountID) }
         let grant = try await authenticated { token in
             try await client.authorizeJob(
                 in: repositoryID, issueToken: access == .connect || access == .connectPublicVM,
-                publicVM: access == .connectPublicVM || access == .acceptPublicVMJob, accessToken: token
+                publicVM: publicVM, accessToken: token
             )
         }
-        guard account?.id == accountID, configuration.repositories.contains(where: { $0.id == repositoryID }) else {
+        guard account?.id == accountID, !changedVisibility.contains(repositoryID),
+              configuration.repositories.contains(where: { $0.id == repositoryID && approvedScope($0) == scope }) else {
             throw GitHubError.authenticationChanged
         }
         return grant.map(HostLinkReply.runnerGrant) ?? .completed

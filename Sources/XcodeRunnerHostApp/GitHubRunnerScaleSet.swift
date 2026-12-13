@@ -1,7 +1,8 @@
 import Foundation
 import Observation
-import XcodeRunnerKit
+import XcodeRunnerHostProtocol
 import XcodeRunnerHostSupport
+import XcodeRunnerKit
 
 package enum GitHubRunnerAccess: String, Codable, Sendable {
     // A peer predating the private-only check must not acknowledge a native job.
@@ -150,7 +151,7 @@ package struct GitHubRunnerScaleSet: Sendable {
     private let id: Int
     let labels: [String]
     let needsLabelRefresh: Bool
-    private let hasStaleXcodeLabels: Bool
+    private let hasStaleRoutingLabels: Bool
     private let sessionFile: URL
     private struct SavedSession: Codable { let set: Int; let session: UUID }
     let session: Session
@@ -206,14 +207,16 @@ package struct GitHubRunnerScaleSet: Sendable {
         let definition = Definition(name: name, labels: labels.map { Label(name: $0) })
         let desiredLabels = Set(labels.map { $0.lowercased() })
         var needsLabelRefresh = false
-        var hasStaleXcodeLabels = false
+        var hasStaleRoutingLabels = false
         var existing = try await find(name, at: sets, authorization: auth, transport: transport)
         var updatedLabels: [Label]?
         if let found = existing, found.routingLabels != desiredLabels {
             let url = versioned(sets.appending(path: String(found.id)))
-            let removesXcodeLabels = found.routingLabels.subtracting(desiredLabels).contains(where: RunnerEnvironment.requiresSelectedXcode)
+            let requiresNewQueue = found.routingLabels.subtracting(desiredLabels).contains {
+                $0 == PublicRunnerStatus.label || RunnerEnvironment.requiresSelectedXcode($0)
+            }
             let needsReplacement: Bool
-            if removesXcodeLabels {
+            if requiresNewQueue {
                 // Even a successful PATCH would leave this set's earlier assignments in its queue.
                 needsReplacement = true
             } else {
@@ -225,20 +228,20 @@ package struct GitHubRunnerScaleSet: Sendable {
             if needsReplacement {
                 let statisticsURL = url.appending(queryItems: [.init(name: "includeStatistics", value: "true")])
                 var activity: ScaleSetActivity = try await json(statisticsURL, authorization: auth, transport: transport)
-                if removesXcodeLabels, activity.statistics.totalRegisteredRunners > 0, activity.statistics.totalRunningJobs == 0,
+                if requiresNewQueue, activity.statistics.totalRegisteredRunners > 0, activity.statistics.totalRunningJobs == 0,
                    let orphan = try await findRunner(name, scaleSet: found.id, at: runners, credentials: credentials, transport: transport) {
                     // The local ownership lock outlives the worker. Its previous unused JIT registration
                     // can survive a host crash, and stale labels prevent creating another worker to reclaim it.
                     try await removeRunner(orphan.id, at: runners, token: credentials.token, transport: transport)
                     activity = try await json(statisticsURL, authorization: auth, transport: transport)
                 }
-                // Available offers are unclaimed. Stale Xcode offers cannot be drained by running them.
-                if !activity.statistics.hasClaimsOrRunners && (activity.statistics.totalAvailableJobs == 0 || removesXcodeLabels) {
+                // Available offers are unclaimed. Stale routing offers cannot be drained by running them.
+                if !activity.statistics.hasClaimsOrRunners && (activity.statistics.totalAvailableJobs == 0 || requiresNewQueue) {
                     try await delete(url, token: credentials.token, transport: transport)
                     existing = nil
                 } else {
                     needsLabelRefresh = true
-                    hasStaleXcodeLabels = removesXcodeLabels
+                    hasStaleRoutingLabels = requiresNewQueue
                 }
             }
         }
@@ -301,7 +304,7 @@ package struct GitHubRunnerScaleSet: Sendable {
         }
         let observedLabels = existing == nil ? scaleSet.labels : updatedLabels ?? scaleSet.labels
         return Self(id: id, labels: observedLabels.map(\.name).sorted(),
-                    needsLabelRefresh: needsLabelRefresh, hasStaleXcodeLabels: hasStaleXcodeLabels,
+                    needsLabelRefresh: needsLabelRefresh, hasStaleRoutingLabels: hasStaleRoutingLabels,
                     sessionFile: sessionFile, session: session, endpoint: endpoint,
                     runnersURL: runners,
                     admin: admin, queue: queue, transport: transport)
@@ -357,7 +360,7 @@ package struct GitHubRunnerScaleSet: Sendable {
         jobs.stopWhenIdle = stopWhenIdle
         try await withTaskCancellationHandler {
             do {
-                if !hasStaleXcodeLabels { try await jobs.receive([], statistics: session.statistics, recovering: true) }
+                if !hasStaleRoutingLabels { try await jobs.receive([], statistics: session.statistics, recovering: true) }
                 var last: Int?
                 var retryUntil: ContinuousClock.Instant?
                 let done = { @MainActor @Sendable in jobs.ended || (jobs.current == nil && stopWhenIdle()) }
@@ -391,7 +394,7 @@ package struct GitHubRunnerScaleSet: Sendable {
                         if let assigned = message.statistics?.totalAssignedJobs { jobs.observeDemand(assigned) }
                         // A recovered assignment may be described only by an aggregate count. Launching any
                         // worker here could pick up a job that matched an unavailable Xcode or runtime.
-                        if !hasStaleXcodeLabels {
+                        if !hasStaleRoutingLabels {
                             try await jobs.receive(events, statistics: message.statistics, pollID: result.pollID)
                         }
                         try await acknowledge(message.messageId)

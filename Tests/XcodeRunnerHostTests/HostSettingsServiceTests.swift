@@ -1,13 +1,15 @@
 import Foundation
 import Testing
+import XcodeRunnerHostProtocol
 import XcodeRunnerHostSupport
 import XcodeRunnerKit
 
 @Suite(.timeLimit(.minutes(1)))
 struct HostSettingsServiceTests {
     private func service(at root: URL) -> HostSettingsService {
-        HostSettingsService(installation: HostInstallation(homeDirectory: root), hostRequest: { _ in
-            .repositories(.init(selectedRepositoryIDs: [], choices: []))
+        HostSettingsService(installation: HostInstallation(homeDirectory: root), hostRequest: { request in
+            if case .getVMCapacity = request { return .vmCapacity(2) }
+            return .repositories(.init(selectedRepositoryIDs: [], choices: []))
         })
     }
 
@@ -16,7 +18,7 @@ struct HostSettingsServiceTests {
         defer { try? FileManager.default.removeItem(at: root) }
         let service = service(at: root)
         let empty = await service.getSettings(scope: .pool)
-        #expect(empty.settings.count == 4)
+        #expect(empty.settings.count == 5)
         #expect(empty.settings.allSatisfy { $0.value == .null && $0.readError == nil })
         #expect(!FileManager.default.fileExists(atPath: service.pool.directory.path()))
         try FileManager.default.createDirectory(at: service.pool.directory, withIntermediateDirectories: true)
@@ -51,6 +53,7 @@ struct HostSettingsServiceTests {
         // The host saves what it takes, and refuses what it cannot apply now.
         let service = HostSettingsService(installation: installation, hostRequest: { request in
             switch request {
+            case .getVMCapacity: return .vmCapacity(0)
             case .updateRunnerLabels(let labels):
                 try installation.saveRunnerLabels(labels)
                 return .saved
@@ -68,7 +71,13 @@ struct HostSettingsServiceTests {
         let catalog = await service.getSettings()
         #expect(catalog.settings.first { $0.scope == .paused }?.value == .bool(false))
         #expect(catalog.settings.first { $0.scope == .runnerLabels }?.value == .array([.string("fast")]))
-        #expect(catalog.settings.allSatisfy { $0.editable })
+        let vm = try #require(catalog.settings.first { $0.key == "vmCount" })
+        #expect(!vm.editable && vm.constraints["maximum"] == .integer(0))
+        #expect(catalog.settings.filter { $0.key != "vmCount" }.allSatisfy { $0.editable })
+        try await service.pool.configureHosted(.init(maximumConcurrentJobs: 1, vmCount: 1))
+        let unavailable = await service.getSettings(scope: .pool)
+        let disable = try #require(unavailable.settings.first { $0.key == "vmCount" })
+        #expect(disable.editable && disable.constraints["maximum"] == .integer(0))
 
         // Without the running host the saved values are still read, and the catalog says that they cannot be changed.
         let stopped = await HostSettingsService(installation: installation, hostRequest: { _ in

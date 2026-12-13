@@ -1,4 +1,5 @@
 import Foundation
+import XcodeRunnerHostProtocol
 
 /// Metadata that every paired dashboard can read. Command arguments, output and local paths stay on the submitting Mac.
 struct HostRun: Codable, Identifiable, Sendable {

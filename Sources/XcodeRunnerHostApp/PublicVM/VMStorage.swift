@@ -1,6 +1,7 @@
 import Darwin
 import Foundation
 import Observation
+import XcodeRunnerHostProtocol
 import XcodeRunnerHostSupport
 
 /// The service command identifies the installation. The selected disks can move independently of it.
@@ -9,14 +10,6 @@ final class VMStorage {
     @concurrent static func availableBytes(in folder: URL) async -> Int64? {
         let free = try? folder.resourceValues(forKeys: [.volumeAvailableCapacityKey]).volumeAvailableCapacity
         return free.map(Int64.init)
-    }
-
-    static func lock(_ root: URL) throws -> FileHandle {
-        let fd = open(root.appending(path: "VM.lock").path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0o600)
-        guard fd >= 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
-        let lock = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
-        guard flock(fd, LOCK_EX | LOCK_NB) == 0 else { throw HostSettingsError("This VM image is already in use.") }
-        return lock
     }
 
     private struct Location: Codable, Equatable, Sendable {
@@ -89,11 +82,12 @@ final class VMStorage {
     private(set) var isCopying = false
     private(set) var saveFailure: String?
 
-    init(initial: URL, record: URL) throws {
+    init(initial: URL? = nil, record: URL) throws {
         file = record
         do {
             selection = try JSONDecoder().decode(Selection.self, from: Data(contentsOf: record))
-        } catch CocoaError.fileReadNoSuchFile {
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+            guard let initial else { throw error }
             selection = try Selection(active: Location(initial))
             // Only a saved setting pins the initial image across service launches.
         }
@@ -102,6 +96,8 @@ final class VMStorage {
     func status(volumes: [RunnerVolume]?) -> PublicRunnerStatus.Storage {
         .init(directory: directory, pending: pending, volumes: volumes, copying: isCopying, error: saveFailure ?? selection.failure)
     }
+
+    func pin() throws { try selection.active.check(); try save(selection) }
 
     func checkActive() throws { try selection.active.check() }
 
@@ -173,13 +169,13 @@ final class VMStorage {
             if let inode = selection.copyInode {
                 guard inode == attributes.st_ino else { throw HostSettingsError("The incomplete copy was replaced.") }
             }
-            let lock = try Self.lock(destination)
+            let lock = try VMFiles.lock(destination)
             imageLock = lock
             created = handle
             try checkCopy()
             if selection.copyInode != nil {
                 // Verification can leave its own disposable disks behind after an interrupted boot.
-                try Self.discardGuest(at: destination.appending(path: ".xhr-transient-vm"))
+                try VMFiles.discardGuest(at: destination.appending(path: ".xhr-transient-vm"))
                 // Only this volume and APFS file ID belong to the interrupted request.
                 for name in Self.template {
                     if unlinkat(fd, name, 0) != 0, errno != ENOENT { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
@@ -221,11 +217,6 @@ final class VMStorage {
             }
             return nil
         }
-    }
-
-    static func discardGuest(at directory: URL) throws {
-        do { try FileManager.default.removeItem(at: directory) }
-        catch CocoaError.fileNoSuchFile {}
     }
 
     private nonisolated static let template = ["HardwareModel", "MachineID", "BootstrapMAC", "AuxiliaryStorage", "Cache.asif", "System.asif"]

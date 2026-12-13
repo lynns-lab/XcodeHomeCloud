@@ -39,6 +39,10 @@ struct MacPaneView: View {
                     }
                     OverviewSection(model: model)
                     if let report = model.report, let draft = model.draft {
+                        if let vm = report.publicVM {
+                            PublicRunnerSections(model: model, vm: vm)
+                                .id(vm.target?.session)
+                        }
                         SimulatorsSection(model: model, report: report, draft: draft)
                         XcodeSection(model: model, report: report, draft: draft)
                         StorageSection(model: model, report: report, draft: draft)
@@ -55,13 +59,15 @@ struct MacPaneView: View {
 private struct PublicRunnerSections: View {
     let model: MacPaneModel
     let vm: PublicRunnerStatus
+    private var hosted: Bool { vm.details?.hosted == true }
+    @State private var destination = ""
 
     var body: some View {
-        if let details = vm.details, vm.state != .offline {
+        if !hosted, let details = vm.details, vm.state != .offline {
             RunnerResourceGraphs(history: model.resourceHistory, title: "Host Activity")
                 .task(id: details.hostSample.clock?.session) { await model.watchActivity() }
         }
-        Section("Public Runner") {
+        Section(hosted ? "Public VMs" : "Public Runner") {
             LabeledContent("Status", value: vm.state.rawValue)
             if let connection = model.connection {
                 if vm.state == .offline, connection.status != .notFound {
@@ -71,13 +77,14 @@ private struct PublicRunnerSections: View {
                 }
             }
             if let paused = vm.details?.isPaused, let target = vm.target {
-                Toggle("Take new jobs", isOn: Binding(get: { !paused }, set: { model.setPublicPaused(!$0, target: target) }))
+                Toggle(hosted ? "Take new public jobs" : "Take new jobs", isOn: Binding(get: { !paused }, set: { model.setPublicPaused(!$0, target: target) }))
                     .disabled(model.isChangingPause || model.savingPublicStorage || model.changingVMCount || vm.state == .offline)
-                    .accessibilityIdentifier("take-new-jobs")
+                    .disabled(model.changingVM)
+                    .accessibilityIdentifier(hosted ? "take-public-jobs" : "take-new-jobs")
                 if paused {
                     Text("Active jobs finish before the runner pauses.").font(.callout).foregroundStyle(.secondary)
                 }
-                if let error = model.pauseError { ErrorText(error) }
+                if let error = hosted ? model.vmChangeError : model.pauseError { ErrorText(error) }
             }
             if let repositories = vm.details?.repositories {
                 LabeledContent("Public repositories", value: repositories.count.formatted())
@@ -91,7 +98,14 @@ private struct PublicRunnerSections: View {
                 LabeledContent("Repository") { Text(vm.repositoryTitle).textSelection(.enabled) }
             }
             LabeledContent("Runner label") { Text(PublicRunnerStatus.label).textSelection(.enabled) }
-            if let count = vm.details?.vmCount, let target = vm.target {
+            if hosted, let details = vm.details, let count = details.vmCount {
+                if (1...2).contains(count), details.memoryBytes <= UInt64(Int64.max / Int64(count)) {
+                    LabeledContent("Total guest memory") {
+                        Text(Int64(details.memoryBytes) * Int64(count), format: .byteCount(style: .binary))
+                    }
+                }
+                if model.report?.isPaused == true { Text("All jobs on this Mac are paused.").foregroundStyle(.secondary) }
+            } else if let count = vm.details?.vmCount, let target = vm.target {
                 Picker("Concurrent VMs", selection: Binding(
                     get: { count },
                     set: { model.setVMCount($0, target: target) }
@@ -128,20 +142,32 @@ private struct PublicRunnerSections: View {
                 }
             }
             if let storage = details.storage, let target = vm.target {
-                Section("Storage") {
+                Section(hosted ? "VM Storage" : "Storage") {
                     ForEach(storage.volumes ?? []) { VolumeUsageRow(volume: $0) }
-                    TextField("Storage folder", text: Binding(
-                        get: { model.publicStoragePath },
-                        set: { model.editPublicStorage($0, target: target) }
-                    ))
-                    .accessibilityIdentifier("storage-folder")
-                    .disabled(!model.canEditPublicStorage)
+                    if hosted {
+                        LabeledContent("Active folder", value: storage.directory.path)
+                        if storage.pending == nil {
+                            TextField("New folder", text: $destination, prompt: Text("/Volumes/…"))
+                                .disabled(model.changingVM)
+                            Button("Move VM Storage") {
+                                model.changeVM(.saveStorage(directory: destination), target: target)
+                            }
+                            .disabled(destination.isEmpty || destination == storage.directory.path || model.changingVM)
+                        }
+                    } else {
+                        TextField("Storage folder", text: Binding(
+                            get: { model.publicStoragePath },
+                            set: { model.editPublicStorage($0, target: target) }
+                        ))
+                        .accessibilityIdentifier("storage-folder")
+                        .disabled(!model.canEditPublicStorage)
+                    }
                     if let pending = storage.pending {
                         LabeledContent("New folder") { Text(pending.path).textSelection(.enabled) }
                         Text(storage.copying ? "Copying and verifying the template…" : "Waiting for active jobs to finish…")
                             .foregroundStyle(.secondary)
                     } else {
-                        if model.hasEdits { LabeledContent("Active folder", value: storage.directory.path) }
+                        if !hosted && model.hasEdits { LabeledContent("Active folder", value: storage.directory.path) }
                         Text("Enter a new folder on a local APFS volume with ownership enabled. After active jobs finish, the runner copies and verifies the template. The original stays in place.")
                             .font(.callout).foregroundStyle(.secondary)
                     }
@@ -181,10 +207,9 @@ private struct OverviewSection: View {
     let model: MacPaneModel
 
     var body: some View {
-        Section(model.report == nil ? "Overview" : "Private Runner") {
+        Section("Overview") {
             if let connection = model.connection { MacConnectionRows(connection: connection) }
-            if let report = model.report, let draft = model.draft {
-                @Bindable var draft = draft
+            if let report = model.report {
                 HostStatusRows(settings: report)
                 Toggle("Take new jobs", isOn: Binding(get: { !report.isPaused }, set: { model.setPaused(!$0) }))
                     .disabled(model.isChangingPause)
@@ -194,6 +219,11 @@ private struct OverviewSection: View {
                         .font(.callout).foregroundStyle(.secondary)
                 }
                 if let error = model.pauseError { ErrorText(error) }
+            }
+        }
+        if let report = model.report, let draft = model.draft {
+            @Bindable var draft = draft
+            Section("Concurrency") {
                 TextField(report.additionalPoolStatus == nil ? "Maximum concurrent jobs" : "Simulator jobs", text: $draft.pool.capacityInput)
                     .disabled(model.isSaving(.pool))
                     .accessibilityIdentifier("execution-limit")
@@ -202,6 +232,19 @@ private struct OverviewSection: View {
                         .disabled(model.isSaving(.pool))
                     TextField("Short checks", text: $draft.pool.checksInput)
                         .disabled(model.isSaving(.pool))
+                }
+                if let maximum = report.maximumVMCount {
+                    Picker("Public VMs", selection: $draft.pool.vmCount) {
+                        ForEach(0...max(maximum, draft.pool.vmCount), id: \.self) { count in
+                            Text(count == 0 ? "Off" : String(count)).tag(count)
+                        }
+                    }
+                    .disabled(model.isSaving(.pool) || (maximum == 0 && draft.pool.vmCount == 0))
+                    .accessibilityIdentifier("public-vm-count")
+                    if let error = report.vmError { ErrorText(error) }
+                    else if maximum == 0 {
+                        Text("To enable public jobs, stop this host and run xcode-runner host vm attach --image <folder> on this Mac.").textSelection(.enabled).foregroundStyle(.secondary)
+                    }
                 }
                 if let error = draft.errors[.pool] { ErrorText(error) }
                 if let error = report.configurationCleanupError { ErrorText(error) }
@@ -394,7 +437,7 @@ private struct StorageSection: View {
     /// execution pool, which a restart leaves running, and a job can have started since.
     private var runningJobs: String {
         let mac = model.mac.object
-        return switch report.jobCounts?.active {
+        return switch report.activeJobsForRestart {
         case nil: "The Xcode jobs running on \(mac) are unknown."
         case 0?: "No Xcode jobs were running on \(mac) at the last read."
         case 1?: "1 Xcode job was running on \(mac) at the last read."

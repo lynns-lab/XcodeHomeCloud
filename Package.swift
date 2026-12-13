@@ -10,6 +10,7 @@ let package = Package(
         // The CLI's implementation, linked by the xcode-runner tool that the host app embeds. Not a supported library API.
         .library(name: "XcodeRunnerCLI", targets: ["XcodeRunnerCLI"]),
         // The host app's implementation, linked by App/XcodeHomeRunner.xcodeproj. Not a supported library API.
+        .library(name: "XcodeRunnerVM", targets: ["XcodeRunnerVM"]),
         .library(name: "XcodeRunnerHostApp", targets: ["XcodeRunnerHostApp"]),
     ],
     dependencies: [
@@ -25,10 +26,18 @@ let package = Package(
             exclude: ["README.md"],
             swiftSettings: [.swiftLanguageMode(.v6), .defaultIsolation(nil)]
         ),
+        .target(name: "XcodeRunnerHostProtocol", dependencies: ["XcodeRunnerKit"]),
+        .target(name: "XcodeRunnerGitHub", dependencies: ["XcodeRunnerHostProtocol"]),
+        .target(name: "XcodeRunnerVM", dependencies: [
+            "XcodeRunnerHostProtocol", .product(name: "Subprocess", package: "swift-subprocess"),
+        ]),
+        .target(name: "XcodeRunnerHostService", dependencies: [
+            "XcodeRunnerHostProtocol", "XcodeRunnerGitHub", "XcodeRunnerVM", "XcodeRunnerHostSupport",
+        ]),
         // Host installation layout and storage, shared by the CLI and the host app but not the library product.
         .target(
             name: "XcodeRunnerHostSupport",
-            dependencies: ["XcodeRunnerKit"],
+            dependencies: ["XcodeRunnerKit", "XcodeRunnerHostProtocol"],
             swiftSettings: [.swiftLanguageMode(.v6), .defaultIsolation(nil)]
         ),
         .target(
@@ -41,7 +50,7 @@ let package = Package(
             dependencies: [
                 .product(name: "Subprocess", package: "swift-subprocess"),
                 "XcodeRunnerSkill",
-                "XcodeRunnerKit", "XcodeRunnerHostSupport",
+                "XcodeRunnerKit", "XcodeRunnerHostSupport", "XcodeRunnerHostProtocol",
                 .product(name: "ArgumentParser", package: "swift-argument-parser"),
                 .product(name: "MCP", package: "swift-sdk"),
             ],
@@ -56,7 +65,8 @@ let package = Package(
         .target(
             name: "XcodeRunnerHostApp",
             dependencies: [
-                "XcodeRunnerKit", "XcodeRunnerHostSupport",
+                "XcodeRunnerGitHub", "XcodeRunnerVM", "XcodeRunnerHostService",
+                "XcodeRunnerKit", "XcodeRunnerHostSupport", "XcodeRunnerHostProtocol",
                 .product(name: "NavigationStackController", package: "NavigationStackController"),
                 .product(name: "Subprocess", package: "swift-subprocess"),
                 .product(name: "ArgumentParser", package: "swift-argument-parser"),
@@ -73,12 +83,12 @@ let package = Package(
         ),
         .testTarget(
             name: "XcodeRunnerKitTests",
-            dependencies: ["XcodeRunnerKit"],
+            dependencies: ["XcodeRunnerKit", "XcodeRunnerHostProtocol"],
             swiftSettings: [.swiftLanguageMode(.v6), .defaultIsolation(nil)]
         ),
         .testTarget(
             name: "XcodeRunnerHostTests",
-            dependencies: ["XcodeRunnerHostApp", "XcodeRunnerHostSupport"],
+            dependencies: ["XcodeRunnerHostApp", "XcodeRunnerHostSupport", "XcodeRunnerHostProtocol", "XcodeRunnerGitHub", "XcodeRunnerVM", "XcodeRunnerHostService"],
             swiftSettings: [.swiftLanguageMode(.v6), .defaultIsolation(nil)]
         ),
     ]

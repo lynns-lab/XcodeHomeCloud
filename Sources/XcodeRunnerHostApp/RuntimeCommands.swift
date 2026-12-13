@@ -1,5 +1,6 @@
 import ArgumentParser
 import Foundation
+import XcodeRunnerHostProtocol
 import XcodeRunnerHostSupport
 import XcodeRunnerKit
 

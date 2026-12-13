@@ -1,6 +1,7 @@
 import Foundation
 import Network
 import Observation
+import XcodeRunnerHostProtocol
 import XcodeRunnerHostSupport
 
 /// This Mac's pairings with the host that manages it and with the dashboards that show it, and the connections they
@@ -168,14 +169,15 @@ final class HostManagement {
                         } else {
                             try await reply(.activity(await settings.resourceHistory.samples(after: clock)))
                         }
-                    case .runnerAdmission, .retirePublicRunner, .publicRunner, .publicRunnerReport, .fetchPackage, .packageData, .packageEnd:
+                    case .runnerAdmission, .retirePublicRunner, .publicRepositories, .publicRunner, .publicRunnerReport, .fetchPackage, .packageData, .packageEnd:
                         try await reply(.refused("Use the managing host’s package service."))
                     case .runnerSlots:
                         guard let settings = await self.settings else {
                             try await reply(.refused("\(self.name) cannot report runner slots."))
                             return
                         }
-                        try await reply(.runnerSlots(await settings.readRunnerSlots()))
+                        let slots = await settings.readRunnerSlots()
+                        try await reply(.runnerSlots(slots, publicVM: await settings.publicVM))
                     case .syncJobOptions(let options):
                         guard role == .manager, let settings = await self.settings else {
                             try await reply(.refused("Only the managing host can supply job defaults."))

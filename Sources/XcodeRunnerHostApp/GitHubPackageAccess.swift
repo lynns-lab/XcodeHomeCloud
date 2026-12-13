@@ -1,6 +1,7 @@
 import Darwin
 import Foundation
 import Network
+import XcodeRunnerHostProtocol
 import XcodeRunnerHostSupport
 
 /// Keeps the GitHub user token inside the host and its bundled read-only Git relay.

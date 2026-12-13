@@ -1,6 +1,7 @@
 import Foundation
 import Observation
 import Subprocess
+import XcodeRunnerHostProtocol
 import XcodeRunnerHostSupport
 
 /// Makes this Mac, which only shows a dashboard, a runner of a host that the dashboard shows: it installs the host

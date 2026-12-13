@@ -1,5 +1,6 @@
 import Foundation
 import Testing
+import XcodeRunnerHostProtocol
 import XcodeRunnerHostSupport
 import XcodeRunnerKit
 @testable import XcodeRunnerHostApp
@@ -32,6 +33,127 @@ struct HostSettingsTests {
         #expect(settings.poolStatus?.waitingJobCount == 0)
         #expect(settings.pool.directory == settings.installation.poolDirectory)
         try FileManager.default.removeItem(at: root)
+    }
+
+    @Test func vmLimitsShareOneSaveButNeverCountAsNativeSlots() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let settings = model(at: root)
+        let pool = settings.pool
+        // A pre-VM pool record, with an explicit zero for one workload.
+        try FileManager.default.createDirectory(at: pool.directory, withIntermediateDirectories: true)
+        try Data(#"{"maximumConcurrentJobs":3,"macOSJobs":2,"checkJobs":0,"simulatorRetention":{"mode":"forever"}}"#.utf8)
+            .write(to: pool.directory.appending(path: "configuration.json"))
+        let legacy = try #require(try pool.configuration())
+        #expect(legacy.vmCount == nil)
+        var draft = PoolSettingsDraft()
+        draft.reset(to: legacy)
+        draft.vmCount = 2
+        var external = legacy
+        external.vmCount = 1
+        external.macOSJobs = 5
+        draft.update(from: external)
+        draft.update(from: external)
+        let pending = try draft.changes(isNewPool: false)
+        #expect(pending.expected?.vmCount == nil)
+        #expect(pending.expected?.macOSJobs == 5)
+        draft.revert()
+        #expect(draft.vmCount == 1)
+        await settings.refreshPoolStatus()
+        let change = HostExecutionPool.ConfigurationUpdate(maximumConcurrentJobs: 1, vmCount: 2, expected: legacy)
+        guard case .refused = await settings.answer(.configureRunner(change)) else {
+            Issue.record("A Mac without a VM image accepted a combined edit.")
+            return
+        }
+        #expect(try pool.configuration() == legacy)
+        settings.maximumVMCount = 2
+        let image = root.appending(path: "Image")
+        try FileManager.default.createDirectory(at: image, withIntermediateDirectories: false)
+        let storage = try VMStorage(initial: image, record: root.appending(path: "selection.json"))
+        settings.vmControls = PublicRunnerControls(installation: settings.installation, storage: storage)
+        for name in ["HardwareModel", "AuxiliaryStorage", "System.asif"] { try Data().write(to: image.appending(path: name)) }
+        guard case .refused(let reason) = await settings.answer(.configureRunner(change)) else {
+            Issue.record("Accepted a template missing its cache.")
+            return
+        }
+        #expect(reason.contains("Cache.asif"))
+        #expect(try pool.configuration() == legacy)
+        try Data().write(to: image.appending(path: "Cache.asif"))
+        guard case .settings(let saved) = await settings.answer(.configureRunner(change)) else {
+            Issue.record("The host rejected the verified capacity.")
+            return
+        }
+        #expect(saved.poolStatus?.configuration.vmCount == 2)
+        #expect(saved.poolStatus?.configuration.maximumConcurrentJobs == 1)
+        let statuses = try await pool.workloadStatuses()
+        #expect(statuses.values.reduce(0) { $0 + $1.configuration.maximumConcurrentJobs } == 3)
+        await #expect(throws: HostExecutionPool.ConfigurationError.self) { try await pool.configureHosted(change) }
+        try await pool.configure(maximumConcurrentJobs: 4)
+        #expect(try pool.configuration()?.vmCount == 2)
+        try await pool.configureHosted(.init(vmCount: 0))
+        #expect(try pool.configuration()?.vmCount == 0)
+        #expect(try pool.configuration()?.simulatorRetention == .forever)
+    }
+
+    @Test func publicPauseAndCapacityAreIndependentOfNativeAdmission() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let settings = model(at: root)
+        try await settings.pool.configureHosted(.init(maximumConcurrentJobs: 1, vmCount: 2))
+        await settings.refreshPoolStatus()
+        let controls = PublicRunnerControls(installation: settings.installation)
+        controls.attach(to: settings, count: 2)
+        settings.vmControls = controls
+        settings.maximumVMCount = 1
+        #expect(controls.vmCount == 1)
+        #expect(throws: PublicRunnerControls.Paused.self) { try controls.checkAdmission(slot: 2) }
+        #expect(HostSettingsReport(settings).vmError != nil)
+        settings.maximumVMCount = 2
+        var sampler = RunnerMetricSampler()
+        settings.publicVM = .init(repositoryID: 0, repository: nil, state: .waitingForJob,
+            details: .init(cpuCount: 6, memoryBytes: 1024, volumeFreeBytes: nil, guest: nil,
+                           hostSample: sampler.sample(), isPaused: false, vmCount: 2, hosted: true))
+        let target = try #require(settings.publicVM?.target)
+        try await settings.changeVM(.setPaused(true), target: target)
+        #expect(!settings.isPaused && controls.shouldDrain)
+        settings.setPaused(true)
+        settings.setPaused(false)
+        #expect(controls.shouldDrain)
+        let restarted = PublicRunnerControls(installation: settings.installation)
+        restarted.attach(to: settings, count: 2)
+        #expect(restarted.isPaused)
+        try await settings.changeVM(.setPaused(false), target: target)
+        #expect(!controls.shouldDrain)
+        settings.setPaused(true)
+        #expect(controls.shouldDrain && !controls.isPaused)
+        settings.setPaused(false)
+        _ = await settings.answer(.configureRunner(.init(macOSJobs: 3, vmCount: 1)))
+        #expect(controls.vmCount == 1)
+        try controls.checkAdmission()
+        #expect(throws: PublicRunnerControls.Paused.self) { try controls.checkAdmission(slot: 2) }
+        #if arch(arm64)
+        if #available(macOS 27, *) {
+            controls.updateRepositories([.init(id: 7, fullName: "owner/App", isPrivate: false, visibility: "public")])
+            let slot = PublicVMSlot(1, controls: controls)
+            settings.restartHost = {}
+            try slot.claim(7, name: "owner/App")
+            #expect(HostSettingsReport(settings).jobCounts?.active == 0)
+            #expect(HostSettingsReport(settings).activeJobsForRestart == 1)
+            guard case .refused = await settings.answer(.restart) else {
+                Issue.record("Restarting without confirmation would interrupt a VM job.")
+                return
+            }
+            slot.release()
+            #expect(HostSettingsReport(settings).activeJobsForRestart == 0)
+        }
+        #endif
+        try await settings.pool.configureHosted(.init(vmCount: 0))
+        #expect(controls.vmCount == 1)
+        #expect(throws: PublicRunnerControls.Paused.self) { try controls.checkAdmission() }
+        _ = await settings.answer(.configureRunner(.init(vmCount: 0)))
+        #expect(throws: PublicRunnerControls.Paused.self) { try controls.checkAdmission() }
+        #expect(try settings.pool.configuration()?.macOSJobs == 3)
+        #expect(throws: HostSettingsError.self) { try RunnerLabels.validated([PublicRunnerStatus.label.uppercased()]) }
     }
 
     @Test func defaultPoolIsSavedOnlyOnANewHost() async throws {
@@ -143,6 +265,12 @@ struct HostSettingsTests {
         #expect(!settings.runnerDraft.pool.keepsSimulatorsForever)
         #expect(settings.runnerDraft.pool.simulatorIdleRetentionInput == "5")
         await settings.applyPoolConfiguration()
+        #expect(settings.runnerDraft.errors[.pool] != nil)
+        #expect(try settings.pool.configuration()?.simulatorRetention == .forever)
+        settings.runnerDraft.pool.revert()
+        settings.runnerDraft.pool.keepsSimulatorsForever = false
+        settings.runnerDraft.pool.simulatorIdleRetentionInput = "5"
+        await settings.applyPoolConfiguration()
         #expect(settings.poolStatus?.configuration.simulatorRetention == .idleTimeout(minutes: 5))
         try await settings.pool.configure(simulatorRetention: .forever)
         await settings.refreshPoolStatus()
@@ -196,6 +324,11 @@ struct HostSettingsTests {
         await settings.refreshPoolStatus()
         #expect(settings.poolStatus?.configuration.maximumConcurrentJobs == 4)
         #expect(settings.runnerDraft.pool.capacityInput == "3")
+        await settings.applyPoolConfiguration()
+        #expect(settings.runnerDraft.errors[.pool] != nil)
+        #expect(try settings.pool.configuration()?.maximumConcurrentJobs == 4)
+        settings.runnerDraft.pool.revert()
+        settings.runnerDraft.pool.capacityInput = "3"
         await settings.applyPoolConfiguration()
         #expect(settings.poolStatus?.configuration.maximumConcurrentJobs == 3)
         try await settings.pool.configure(maximumConcurrentJobs: 2)

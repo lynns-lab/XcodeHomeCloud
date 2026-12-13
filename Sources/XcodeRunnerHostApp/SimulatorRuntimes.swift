@@ -1,5 +1,6 @@
 import Foundation
 import Synchronization
+import XcodeRunnerHostProtocol
 import XcodeRunnerHostSupport
 import XcodeRunnerKit
 

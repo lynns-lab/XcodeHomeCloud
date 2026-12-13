@@ -1,14 +1,14 @@
 #if arch(arm64)
 import Darwin
 import Foundation
-import XcodeRunnerHostSupport
+import XcodeRunnerHostProtocol
 
-enum VMGuest {
-    static let home = URL.homeDirectory
-    static let cache = URL(filePath: "/Volumes/XHRBuildSeed")
-    static let runner = "/Applications/XcodeHomeRunner.app/Contents/Helpers/xcode-runner"
+package enum VMGuest {
+    package static let home = URL.homeDirectory
+    package static let cache = URL(filePath: "/Volumes/XHRBuildSeed")
+    package static let runner = "/Applications/XcodeHomeRunner.app/Contents/Helpers/xcode-runner"
 
-    static func connect(to port: UInt32) throws -> FileHandle {
+    package static func connect(to port: UInt32) throws -> FileHandle {
         var server = sockaddr_vm()
         server.svm_len = UInt8(MemoryLayout<sockaddr_vm>.size)
         server.svm_family = sa_family_t(AF_VSOCK)
@@ -38,7 +38,7 @@ enum VMGuest {
     }
 
     /// An offline macOS image otherwise boots with its previous wall clock.
-    static func syncTime() async throws {
+    package static func syncTime() async throws {
         guard getuid() == 0, isGuest else { throw HostSettingsError("Expected the guest launch daemon.") }
         let handle = try await openPort(VMWire.clock)
         defer { try? handle.close() }
@@ -55,13 +55,13 @@ enum VMGuest {
         try setClock(resumed)
         try await wire.send(resumed)
     }
-    static var isGuest: Bool {
+    package static var isGuest: Bool {
         var value: Int32 = 0
         var size = MemoryLayout<Int32>.size
         return sysctlbyname("kern.hv_vmm_present", &value, &size, nil, 0) == 0 && value != 0
     }
 
-    static func run() async throws {
+    package static func run() async throws {
         guard getuid() != 0, isGuest else { throw HostSettingsError("Expected the unprivileged VM agent.") }
         let handle = try await openPort(VMWire.control)
         defer { try? handle.close() }

@@ -1,10 +1,11 @@
 import CryptoKit
 import Foundation
-import XcodeRunnerHostSupport
-import XcodeRunnerKit
 import Network
 import Security
 import Synchronization
+import XcodeRunnerHostProtocol
+import XcodeRunnerHostSupport
+import XcodeRunnerKit
 
 /// What the Mac that asks to pair does with the other Mac.
 enum PairingRole: String, Codable, Sendable {
@@ -38,6 +39,7 @@ enum HostLinkRequest: Codable, Sendable {
     case runnerAdmission(repositoryID: Int, access: GitHubRunnerAccess)
     case retirePublicRunner(repositoryID: Int, slot: Int)
     case publicRunner(repositoryID: Int, state: RunnerServiceState)
+    case publicRepositories
     case publicRunnerReport(repositoryID: Int?, state: RunnerServiceState, details: PublicRunnerStatus.Details, activity: [RunnerMetricSample])
     case packageData(Data)
     case packageEnd
@@ -61,6 +63,12 @@ enum HostLinkRequest: Codable, Sendable {
 enum HostSettingsRequest: Codable, Sendable {
     case read
     case configurePool(HostExecutionPool.ConfigurationUpdate)
+    // Older peers must reject the entire write instead of dropping just the VM count.
+    case configureRunner(HostExecutionPool.ConfigurationUpdate)
+    case changeVM(PublicRunnerChange.Operation, target: PublicRunnerChange.Target)
+    static func limits(_ update: HostExecutionPool.ConfigurationUpdate) -> Self {
+        update.vmCount == nil ? .configurePool(update) : .configureRunner(update)
+    }
     case saveStorage(directory: String)
     /// Saves the Xcode that the Mac's jobs use when they name none, as its `Contents/Developer` directory, or `nil`
     /// for the Xcode that `xcode-select` names.
@@ -78,6 +86,7 @@ enum HostSettingsRequest: Codable, Sendable {
     /// Restarts the Mac's host after it answered, which applies a saved storage folder and stops its runner services
     /// meanwhile.
     case restart
+    case restartStoppingVMs
 }
 
 /// Reads or changes a host's GitHub sign-in and repository selection. The host answers with its GitHub state
@@ -288,7 +297,7 @@ enum HostLinkReply: Codable, Sendable {
     case actionRuns([ActionRun])
     case actionJobs([ActionJob])
     case runs(RunReport)
-    case runnerSlots(RunnerSlots)
+    case runnerSlots(RunnerSlots, publicVM: PublicRunnerStatus? = nil)
     case publicRunnerChange(PublicRunnerChange)
     case publicRunnerPlan([GitHubRepository], change: PublicRunnerChange?)
     case runnerGrant(GitHubRunnerScaleSet.Grant)
@@ -492,7 +501,7 @@ enum HostLink {
     /// - A new value in a reply or a report is optional.
     /// - A state that a report names is a type that keeps a raw value it does not know, as `HostState` does. Enums
     ///   that reports carry gain no cases.
-    static let version = 41
+    static let version = 42
     /// The oldest version whose messages this version reads. A Mac that runs an earlier one is shown as running
     /// another version, and the Macs do not pair. Versions before 7 answered only their own version.
     ///

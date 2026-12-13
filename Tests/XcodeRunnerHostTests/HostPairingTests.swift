@@ -7,6 +7,7 @@ import Observation
 import Security
 import Synchronization
 import Testing
+import XcodeRunnerHostProtocol
 import XcodeRunnerHostSupport
 import XcodeRunnerKit
 @testable import XcodeRunnerHostApp
@@ -1186,6 +1187,7 @@ struct HostPairingTests {
     }
 
     #if arch(arm64)
+    @available(macOS 27, *)
     @Test func publicRepositoriesCompeteForOneGuestAndKeepSeparateSessions() async throws {
         let installation = HostInstallation(homeDirectory: .temporaryDirectory.appending(path: UUID().uuidString))
         let controls = PublicRunnerControls(installation: installation)
@@ -1246,15 +1248,42 @@ struct HostPairingTests {
         let fixed = PublicRunnerControls(installation: installation, pinnedRepositoryID: second.id)
         fixed.updateRepositories([first])
         #expect(fixed.repositoryIDs == [second.id])
+        fixed.updateRepositories([first, second])
+        #expect(fixed.repositories == [second])
+        fixed.managerChanged = true
+        #expect(fixed.shouldDrain)
+        #expect(PublicVMSlot(1, controls: fixed).desired.isEmpty)
+        #expect(throws: PublicRunnerControls.Paused.self) { try fixed.checkAdmission() }
+        fixed.hostedCount = 1
+        fixed.updateRepositories([first])
+        #expect(fixed.repositoryIDs.isEmpty)
+        fixed.updateRepositories([first, second])
+        #expect(fixed.repositoryIDs == [second.id])
+
+        let args = ["/bin/xcode-runner", "host", "vm", "serve", "--image", "/Volumes/VM/Runner"]
+        let pin = VMDeployment.LegacyService(programArguments: args + ["--repository-id", "2"])
+        let selected = VMDeployment.LegacyService(programArguments: args + ["--selected-repositories"])
+        let original = URL(filePath: "/Volumes/VM/Runner", directoryHint: .isDirectory)
+        let previous = VMDeployment(initial: original, repositoryID: nil, manager: nil, pairing: UUID())
+        #expect(VMDeployment.identity(for: nil, localID: nil, previous: previous) == previous.pairing)
+        #expect(VMDeployment.identity(for: pairing, localID: nil, previous: previous) == pairing)
+        #expect(pin.matches(original, repositoryID: 2))
+        #expect(!pin.matches(original, repositoryID: nil))
+        #expect(selected.matches(original, repositoryID: nil))
+        #expect(!selected.matches(original.appending(path: "other"), repositoryID: nil))
     }
 
+    @available(macOS 27, *)
     @Test func concurrentPublicVMsDrainOnlyTheRetiringSlot() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let installation = HostInstallation(homeDirectory: root)
         try FileManager.default.createDirectory(at: installation.hostRoot, withIntermediateDirectories: true)
         let file = installation.hostRoot.appending(path: "settings.json")
+        #expect(throws: CocoaError.self) { try VMStorage(record: file) }
         let settings = try VMStorage(initial: root, record: file)
+        try settings.pin()
+        #expect(try VMStorage(record: file).directory == settings.directory)
         let controls = PublicRunnerControls(installation: installation, storage: settings, pinnedRepositoryID: 7)
         let first = PublicVMSlot(1, controls: controls)
         let second = PublicVMSlot(2, controls: controls)
@@ -1263,14 +1292,23 @@ struct HostPairingTests {
         #expect(PublicVMSlot.directoryName(1) != PublicVMSlot.directoryName(2))
         #expect(second.report == nil)
         await controls.apply(.init(id: UUID(), operation: .setVMCount(2)))
+        for slot in [first, second] {
+            slot.state = .waitingForJob
+            slot.readyRepositories.insert(7)
+        }
+        first.problems[7] = "Unavailable"
+        #expect([first, second].filter { $0.isReady(for: 7) }.map(\.number) == [2])
+        first.problems.removeAll()
         #expect(try VMStorage(initial: root, record: file).vmCount == 2)
         try controls.checkAdmission(slot: 1)
         try controls.checkAdmission(slot: 2)
         first.state = .running
-        second.state = .startingJob
+        try second.claim(7, name: "owner/Project")
         await controls.apply(.init(id: UUID(), operation: .setVMCount(1)))
         #expect(first.report?.state == .running)
         #expect(second.report?.state == .finishing)
+        try second.consume(7)
+        second.release()
         #expect(throws: PublicRunnerControls.Paused.self) { try controls.checkAdmission(slot: 2) }
         try controls.checkAdmission(slot: 1)
         second.state = .preparingVM
@@ -1343,12 +1381,12 @@ struct HostPairingTests {
         #expect(try Data(contentsOf: source.appending(path: "System.asif")) == Data("System.asif".utf8))
         let locked = root.appending(path: "locked.json")
         try files.copyItem(at: interrupted, to: locked)
-        let maintenance = try VMStorage.lock(destination)
+        let maintenance = try VMFiles.lock(destination)
         let blocked = try VMStorage(initial: source, record: locked)
         await blocked.moveIfNeeded { _, _ in Issue.record("A locked template was replaced.") }
         #expect(blocked.directory.path == source.path)
         #expect(try Data(contentsOf: destination.appending(path: "System.asif")) == Data("System.asif".utf8))
-        #expect(throws: HostSettingsError.self) { _ = try VMStorage.lock(destination) }
+        #expect(throws: HostSettingsError.self) { _ = try VMFiles.lock(destination) }
         try maintenance.close()
         let disposable = destination.appending(path: ".xhr-transient-vm")
         try files.createDirectory(at: disposable, withIntermediateDirectories: false)

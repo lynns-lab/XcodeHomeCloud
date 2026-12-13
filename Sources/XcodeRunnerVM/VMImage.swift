@@ -4,29 +4,43 @@ import DiskImageKit
 import Foundation
 import Subprocess
 import Virtualization
-import XcodeRunnerHostSupport
+import XcodeRunnerHostProtocol
 
 /// A trusted template has one writer. A VM job can write only its own overlay and auxiliary storage.
 @available(macOS 27, *)
-@MainActor final class VMImage {
-    let root: URL
-    let cpuCount = min(6, VZVirtualMachineConfiguration.maximumAllowedCPUCount)
-    let memoryBytes = min(12 * 1024 * 1024 * 1024, VZVirtualMachineConfiguration.maximumAllowedMemorySize)
-    let system: URL
-    let cache: URL
+@MainActor package final class VMImage {
+    package let root: URL
+    package let cpuCount = min(6, VZVirtualMachineConfiguration.maximumAllowedCPUCount)
+    package let memoryBytes = min(12 * 1024 * 1024 * 1024, VZVirtualMachineConfiguration.maximumAllowedMemorySize)
+    package let system: URL
+    package let cache: URL
     private let auxiliary: URL
-    private let lock: FileHandle
+    private let imageLock: FileHandle
     private let files = FileManager.default
 
-    init(root: URL, holding imageLock: FileHandle? = nil) throws {
+    package init(root: URL, holding imageLock: FileHandle? = nil) throws {
         self.root = root
         system = root.appending(path: "System.asif")
         cache = root.appending(path: "Cache.asif")
         auxiliary = root.appending(path: "AuxiliaryStorage")
-        lock = try imageLock ?? VMStorage.lock(root)
+        self.imageLock = try imageLock ?? VMFiles.lock(root)
     }
 
-    func install(from restore: URL) async throws {
+    package static func withCleanup(
+        _ body: () async throws -> Void, cleanup: @escaping @MainActor () async throws -> Void
+    ) async throws {
+        let failure: (any Error)?
+        do { try await body(); failure = nil }
+        catch { failure = error }
+        do { try await Task { try await cleanup() }.value }
+        catch {
+            guard let failure else { throw error }
+            throw HostSettingsError("\(failure.localizedDescription) Cleanup failed: \(error.localizedDescription)")
+        }
+        if let failure { throw failure }
+    }
+
+    package func install(from restore: URL) async throws {
         let image = try await VZMacOSRestoreImage.image(from: restore)
         guard let requirements = image.mostFeaturefulSupportedConfiguration else {
             throw HostSettingsError("The restore image does not support this Mac.")
@@ -47,7 +61,7 @@ import XcodeRunnerHostSupport
     }
 
     /// Only OS installation and trusted provisioning get a network adapter. Neither receives a job.
-    func provision(tools: URL, password: String) async throws {
+    package func provision(tools: URL, password: String) async throws {
         let platform = try platform()
         let machine = try makeMachine(platform: platform, disks: [
             try DiskImage(opening: .open(url: system, mode: .readWrite)),
@@ -128,7 +142,7 @@ import XcodeRunnerHostSupport
         }
     }
 
-    func publishCache() async throws {
+    package func publishCache() async throws {
         let staged = root.appending(path: "Pending-\(UUID()).asif")
         let mount = root.appending(path: "Empty-\(UUID())")
         do {
@@ -162,20 +176,6 @@ import XcodeRunnerHostSupport
         }
     }
 
-    func verify() async throws {
-        for task in [VMTask.writeMarkers, .checkIsolation] {
-            try await withGuest { wire, listener in
-                guard let ready = listener.guest?.preflight, ready.hits > 0 else { throw HostSettingsError("Xcode did not reuse the trusted cache.") }
-                try await listener.pauseWhileWaiting()
-                try await listener.resumeForJob()
-                try await wire.send(task)
-                let usage = try await wire.result()
-                print("\(task) passed with \(usage.summary) cache hits.")
-            }
-        }
-        print("Verified two fresh guests with no shared directories, default routes or inherited markers.")
-    }
-
     private func cleanup(_ directory: URL, after failure: any Error) throws -> Never {
         do { try files.removeItem(at: directory) }
         catch { throw HostSettingsError("\(failure.localizedDescription) Cleanup of \(directory.path) failed: \(error.localizedDescription)") }
@@ -186,19 +186,19 @@ import XcodeRunnerHostSupport
         case building(URL), validating(URL), published
     }
 
-    func discardInterruptedGuest(slot: Int) throws {
-        let current = root.appending(path: PublicVMSlot.directoryName(slot))
+    package func discardInterruptedGuest(slot: Int) throws {
+        let current = root.appending(path: VMGuestInfo.directoryName(slot))
         // Clean up an interrupted run only inside an initialized, locked image directory.
         guard files.fileExists(atPath: root.appending(path: "HardwareModel").path),
               files.fileExists(atPath: system.path) else { throw HostSettingsError("Missing macOS template.") }
-        try VMStorage.discardGuest(at: current)
+        try VMFiles.discardGuest(at: current)
     }
 
     func withGuest(
         slot: Int = 1, cacheSource: CacheSource = .published,
         perform: @MainActor (VMWire, VMListener) async throws -> Void
     ) async throws {
-        let current = root.appending(path: PublicVMSlot.directoryName(slot))
+        let current = root.appending(path: VMGuestInfo.directoryName(slot))
         try discardInterruptedGuest(slot: slot)
         try files.createDirectory(at: current, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         do {
@@ -248,7 +248,7 @@ import XcodeRunnerHostSupport
 }
 
 extension VMWire {
-    func result() async throws -> CompilationCacheUsage {
+    package func result() async throws -> CompilationCacheUsage {
         let report = try await receive(VMReport.self, timeout: .seconds(600))
         if let error = report.error { throw HostSettingsError(error) }
         guard let usage = report.usage else { throw HostSettingsError("Missing guest test results.") }

@@ -4,6 +4,7 @@ import Foundation
 import Network
 import Subprocess
 import Synchronization
+import XcodeRunnerHostProtocol
 import XcodeRunnerHostSupport
 import XcodeRunnerKit
 
@@ -396,6 +397,9 @@ struct Checkout: Equatable, Sendable {
         }
         let workflows = try JSONDecoder().decode(Workflows.self, from: Data(references.standardOutput.utf8))
         // The host planner selects the smallest eligible pool above this minimum.
+        guard !workflows.labels.joined().contains(where: { $0.lowercased() == PublicRunnerStatus.label }) else {
+            throw RemoteOperationFailure("Use GitHub Actions to dispatch jobs with the public VM label.")
+        }
         let kinds = workflows.labels.map { RunnerWorkload(labels: $0) }
         let workload = RunnerWorkload.allCases.first(where: kinds.contains) ?? .checks
         let localWorkflows = workflows.definitions

@@ -1,4 +1,5 @@
 import Foundation
+import XcodeRunnerHostProtocol
 import XcodeRunnerKit
 
 /// Reads or changes the Macs that a host manages, for a dashboard. The host answers with those Macs afterwards. The
@@ -8,13 +9,19 @@ enum ManagedMacsRequest: Codable, Sendable {
     case read(refreshing: HostPairing.ID?)
     case listRunners
     case changePublic(PublicRunnerChange.Operation, target: PublicRunnerChange.Target, mac: HostPairing.ID)
+    case changeHostedVM(PublicRunnerChange.Operation, target: PublicRunnerChange.Target, mac: HostPairing.ID)
     case configurePool(HostExecutionPool.ConfigurationUpdate, mac: HostPairing.ID)
+    case configureRunner(HostExecutionPool.ConfigurationUpdate, mac: HostPairing.ID)
+    static func limits(_ update: HostExecutionPool.ConfigurationUpdate, mac: HostPairing.ID) -> Self {
+        update.vmCount == nil ? .configurePool(update, mac: mac) : .configureRunner(update, mac: mac)
+    }
     case saveStorage(directory: String, mac: HostPairing.ID)
     case saveXcode(developerDirectory: String?, mac: HostPairing.ID)
     case saveBuildService(path: String?, mac: HostPairing.ID)
     case saveRunnerLabels([String], mac: HostPairing.ID)
     case setPaused(Bool, mac: HostPairing.ID)
     case restart(mac: HostPairing.ID)
+    case restartStoppingVMs(mac: HostPairing.ID)
     /// Ends the pairing between the host and a Mac.
     case remove(mac: HostPairing.ID)
     /// Lists the Macs that wait to pair with the host. The host keeps looking while dashboards keep asking.
@@ -173,7 +180,7 @@ struct PublicRunnerStatus: Codable, Equatable, Sendable {
         let memoryBytes: UInt64
         let volumeFreeBytes: Int64?
         let guest: Guest?
-        let hostSample: RunnerMetricSample
+        var hostSample: RunnerMetricSample
         var isPaused: Bool?
         var receipt: PublicRunnerChange.Receipt?
         var storage: Storage?
@@ -181,12 +188,15 @@ struct PublicRunnerStatus: Codable, Equatable, Sendable {
         var slots: [Slot]?
         var repositories: [Repository]?
         var supportsNativeCheck: Bool?
+        /// Older VM-only agents never shared a Mac with a native service.
+        var hosted: Bool?
     }
 
     struct Repository: Codable, Equatable, Sendable, Identifiable {
         let id: Int
         let fullName: String
         let error: String?
+        var readyCount: Int?
     }
 
     struct Slot: Codable, Equatable, Sendable, Identifiable {
@@ -207,10 +217,16 @@ struct PublicRunnerStatus: Codable, Equatable, Sendable {
     }
 
     /// Captured by the trusted guest during preflight, before a workflow enters the VM.
-    struct Guest: Codable, Equatable, Sendable {
-        let macOS: String?
-        let xcode: String?
-        let preflight: CompilationCacheUsage
+    typealias Guest = VMGuestInfo
+
+    var readyCount: Int {
+        guard state != .offline, details?.isPaused != true else { return 0 }
+        return details?.slots?.filter { $0.state == .waitingForJob }.count ?? 0
+    }
+
+    var availability: String {
+        guard let count = details?.vmCount, state != .offline, count > 0 else { return state.rawValue }
+        return "\(readyCount) of \(count) ready · \(state.rawValue)"
     }
 
     var target: PublicRunnerChange.Target? {
@@ -232,6 +248,7 @@ struct PublicRunnerStatus: Codable, Equatable, Sendable {
 
 extension RunnerServiceState {
     static let preparingVM = Self(rawValue: "Preparing VM")
+    static let waitingForMemory = Self(rawValue: "Waiting for memory")
     static let waitingForJob = Self(rawValue: "Waiting for a job")
     static let startingJob = Self(rawValue: "Starting job")
     static let offline = Self(rawValue: "Offline")
@@ -243,10 +260,21 @@ struct RunnerMacStatus: Codable, Equatable, Identifiable, Sendable {
     let slots: RunnerSlots
     var publicVM: PublicRunnerStatus?
 
-    /// Polling supplies only native capacity. Pairings and VM state can change while the poll is in flight.
+    var isDedicatedVM: Bool { publicVM != nil && publicVM?.details?.hosted != true }
+
+    /// An older poll cannot replace a new session or a newer update from the same worker.
     func withNativeCapacity(from poll: [RunnerMacStatus]) -> Self {
-        guard publicVM == nil else { return self }
-        return poll.first { $0.id == id && $0.publicVM == nil } ?? self
+        guard !isDedicatedVM, let sample = poll.first(where: { $0.id == id && !$0.isDedicatedVM }) else { return self }
+        var latest = publicVM
+        if id != nil && sample.slots.state == "unknown" && sample.publicVM == nil {
+            latest?.state = .offline
+        }
+        if let current = publicVM?.details?.hostSample.clock, publicVM?.state != .offline,
+           let fresh = sample.publicVM, let next = fresh.details?.hostSample.clock,
+           current.session == next.session, current.elapsed < next.elapsed {
+            latest = fresh
+        }
+        return Self(id: id, name: name, slots: sample.slots, publicVM: latest)
     }
 }
 
@@ -324,7 +352,7 @@ final class ManagedMacsRelay {
                     id: mac.id, name: mac.name, status: macs.nativeStatus(of: mac.id), settings: settings?.report, readAt: settings?.readAt
                 )
             },
-            runnerMacs: [RunnerMacStatus(name: host.management.name, slots: host.runnerSlots)] + macs.listedMacs.map { macs.runnerStatus(of: $0) },
+            runnerMacs: [RunnerMacStatus(name: host.management.name, slots: host.runnerSlots, publicVM: host.publicVM)] + macs.listedMacs.map { macs.runnerStatus(of: $0) },
             message: notices.isEmpty ? nil : notices.joined(separator: "\n"),
             canAddMacs: host.canAddMacs, waitingMacs: macs.waitingMacs,
             discoveryMessage: macs.discoveryMessage, pairingAttempt: attempt,
@@ -369,11 +397,11 @@ final class ManagedMacsRelay {
                 return (.macs(inventory), false)
             case .read(let refreshing):
                 if let refreshing { await macs.refresh(refreshing) }
-            case .configurePool(let changes, let mac):
-                try await relay(.configurePool(changes), to: mac)
+            case .configurePool(let changes, let mac), .configureRunner(let changes, let mac):
+                try await relay(.limits(changes), to: mac)
                 // The dashboard sends a limit only when it was edited. This host's last read of the Mac may be older
                 // than the limit that the edit replaced, so it does not decide whether the limit changed.
-                registrationsChanged = changes.maximumConcurrentJobs != nil
+                registrationsChanged = changes.changesLimits
             case .saveStorage(let directory, let mac):
                 try await relay(.saveStorage(directory: directory), to: mac)
             case .saveXcode(let developerDirectory, let mac):
@@ -384,10 +412,18 @@ final class ManagedMacsRelay {
             case .saveRunnerLabels(let labels, let mac):
                 try await relay(.saveRunnerLabels(labels), to: mac)
                 registrationsChanged = true
+            case .changeHostedVM(let operation, let target, let mac):
+                try await relay(.changeVM(operation, target: target), to: mac)
             case .changePublic(let operation, let target, let mac):
-                try await macs.changePublic(operation, target: target, of: mac)
+                // Older dashboards send dedicated-agent commands for whole-Mac pauses and storage moves.
+                guard let dedicated = macs.settings(of: mac), dedicated.publicVM?.target == target else {
+                    throw HostSettingsError("Update XcodeHomeRunner before changing a Mac with hosted VMs.")
+                }
+                try await dedicated.requestPublicChange(operation, target: target)
             case .setPaused(let isPaused, let mac):
                 try await relay(.setPaused(isPaused), to: mac)
+            case .restartStoppingVMs(let mac):
+                try await relay(.restartStoppingVMs, to: mac)
             case .restart(let mac):
                 try await relay(.restart, to: mac)
             case .remove(let mac):

@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import XcodeRunnerHostProtocol
 import XcodeRunnerHostSupport
 
 /// Connects commands on this Mac to the running host's settings.
@@ -77,6 +78,10 @@ final class HostSettingsRequestHandler: NSObject, HostSettingsBridgeProtocol {
     private func change(_ request: HostSettingsRequest) async throws -> (HostSettingsBridgeResponse, FollowUp?) {
         let answer = await answer(.settings(request))
         if case .refused(let reason) = answer.reply { throw HostSettingsError(reason) }
+        if case .configureRunner = request, case .settings(let report) = answer.reply,
+           let error = report.configurationCleanupError {
+            return (.cleanupFailed(error), answer.followUp)
+        }
         return (.saved, answer.followUp)
     }
 
@@ -118,6 +123,12 @@ final class HostSettingsRequestHandler: NSObject, HostSettingsBridgeProtocol {
             return try await change(.saveRunnerLabels(labels))
         case .setPaused(let isPaused):
             return try await change(.setPaused(isPaused))
+        case .getVMCapacity(let root):
+            guard root == settings.installation.hostRoot else { throw HostSettingsError("The running host uses a different installation.") }
+            return (.vmCapacity(settings.maximumVMCount), nil)
+        case .updateRunnerLimits(let changes, let root):
+            guard root == settings.installation.hostRoot else { throw HostSettingsError("The running host uses a different installation.") }
+            return try await change(.configureRunner(changes))
         case .getRepositories:
             return (.repositories(github.repositorySettings), nil)
         case .selectRepositoriesWithPrivateRunners(let repositoryIDs):

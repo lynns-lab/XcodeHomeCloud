@@ -1,5 +1,6 @@
 import Foundation
 import Testing
+import XcodeRunnerHostProtocol
 import XcodeRunnerHostSupport
 import XcodeRunnerKit
 @testable import XcodeRunnerHostApp
@@ -82,6 +83,15 @@ struct HostSettingsBridgeTests {
             return report
         }
 
+        let differentRoot = root.appending(path: "Different")
+        await #expect(throws: HostSettingsError.self) {
+            try await bridge.request(.updateRunnerLimits(.init(macOSJobs: 1, vmCount: 0), root: differentRoot))
+        }
+        let capacity = try await bridge.request(.getVMCapacity(root: installation.hostRoot))
+        guard case .vmCapacity(0) = capacity else {
+            Issue.record("A host without a template must allow disabling VMs.")
+            return
+        }
         #expect(try await perform(.settings(.setPaused(true))).isPaused)
         #expect(installation.isPaused())
         #expect(try await perform(.settings(.saveRunnerLabels(["fast", "gpu"]))).runnerLabels == ["fast", "gpu"])
@@ -108,6 +118,21 @@ struct HostSettingsBridgeTests {
         let savedPool = try #require(try settings.pool.configuration())
         #expect(savedPool.maximumConcurrentJobs == 2 && savedPool.simulatorRetention == .forever)
         #expect(savedPool.macOSJobs == 1 && savedPool.checkJobs == 3)
+        let combined = try HostControl.Configure.parse(["--macos-jobs", "0", "--vm-count", "1"])
+        #expect(combined.settingsRequests.count == 1)
+        let request = try #require(combined.settingsRequests.first)
+        guard case .configureRunner = request else {
+            Issue.record("A legacy peer could ignore the requested VM limit.")
+            return
+        }
+        settings.maximumVMCount = 2
+        let combinedReport = try await perform(.settings(request))
+        #expect(combinedReport.poolStatus?.configuration.vmCount == 1)
+        #expect(combinedReport.poolStatus?.configuration.macOSJobs == 0)
+        #expect(throws: (any Error).self) { try HostControl.Configure.parse(["--vm-count", "3"]) }
+        _ = try HostControl.Repositories.parse(["list", "--visibility", "public"])
+        _ = try HostControl.Repositories.parse(["add", "owner/Project", "--visibility", "private"])
+        #expect(throws: (any Error).self) { try HostControl.Repositories.parse(["remove", "--visibility", "public"]) }
         #expect(throws: (any Error).self) { try HostControl.Configure.parse(["--repositories", "1", "--mac", "Second Mac"]) }
         #expect(throws: (any Error).self) { try HostControl.Configure.parse(["--repositories", "1", "--maximum-jobs", "2"]) }
 
@@ -182,6 +207,21 @@ struct HostSettingsBridgeTests {
             details: .init(cpuCount: 6, memoryBytes: 12 << 30, volumeFreeBytes: nil, guest: nil,
                            hostSample: sampler.sample(), isPaused: false, vmCount: 2)
         )
+        var shared = try #require(dedicated.publicVM)
+        shared.details?.hosted = true
+        let capacity = RunnerMacStatus(id: id, name: "Runner", slots: .init(state: "available", available: 3))
+        let runner = RunnerMacStatus(id: id, name: "Runner", slots: .init(state: "unknown"), publicVM: shared)
+        let merged = runner.withNativeCapacity(from: [capacity])
+        #expect(merged.slots == capacity.slots && merged.publicVM == shared)
+        var polledVM = merged
+        polledVM.publicVM?.details?.hostSample = sampler.sample()
+        polledVM.publicVM?.state = .waitingForMemory
+        #expect(merged.withNativeCapacity(from: [polledVM]).publicVM?.state == .waitingForMemory)
+        #expect(polledVM.withNativeCapacity(from: [merged]).publicVM?.state == .waitingForMemory)
+        #expect(capacity.withNativeCapacity(from: [polledVM]).publicVM == nil)
+        let failed = RunnerMacStatus(id: id, name: "Runner", slots: .init(state: "unknown", reason: "Timeout"))
+        #expect(merged.withNativeCapacity(from: [failed]).publicVM?.state == .offline)
+        #expect(HostControl.Runners.summary(merged).contains("owner/Project"))
         let live = try fields(HostControl.Status.Output(dedicated))
         #expect(live["status"] as? [String: [String: String]] == ["online": [:]])
         let vm = try #require(live["publicVM"] as? [String: Any])

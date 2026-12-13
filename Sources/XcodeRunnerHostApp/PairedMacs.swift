@@ -1,9 +1,10 @@
 import AppKit
 import Foundation
-import XcodeRunnerHostSupport
-import XcodeRunnerKit
 import Network
 import Observation
+import XcodeRunnerHostProtocol
+import XcodeRunnerHostSupport
+import XcodeRunnerKit
 
 /// A Mac that this Mac paired with: one that this host manages, or a host that this dashboard shows.
 struct PairedMac: Codable, Equatable, Identifiable, Sendable {
@@ -604,6 +605,8 @@ final class PairedMacs: MacList {
             )
         }
         switch request {
+        case .publicRepositories:
+            return try await reply(.publicRunnerPlan(owner.github.selectedPublicRepositories, change: nil))
         case .retirePublicRunner(let id, let slot):
             do {
                 try await owner.github.retirePublicRunner(repositoryID: id, pairing: pairing.id, slot: slot)
@@ -1069,7 +1072,7 @@ final class PairedMacs: MacList {
     func applyPoolConfiguration(of id: HostPairing.ID) async -> Bool {
         guard let mac = mac(id), let settings = settings[id] else { return false }
         return await settings.applyPoolConfiguration(on: mac.name) { changes in
-            try await self.requestSettings(.configurePool(changes), from: mac)
+            try await self.requestSettings(.limits(changes), from: mac)
         }
     }
 
@@ -1118,12 +1121,17 @@ final class PairedMacs: MacList {
 
     func changePublic(_ operation: PublicRunnerChange.Operation, target: PublicRunnerChange.Target, of id: HostPairing.ID) async throws {
         guard let settings = settings[id] else { throw HostLinkError.unreachable("The Mac is no longer paired.") }
-        try await settings.requestPublicChange(operation, target: target)
+        if settings.report?.publicVM?.target == target, settings.publicVM == nil {
+            _ = try await relay(.changeVM(operation, target: target), to: id)
+        } else {
+            try await settings.requestPublicChange(operation, target: target)
+        }
     }
 
     func restart(_ id: HostPairing.ID) async {
         guard let mac = mac(id), let settings = settings[id] else { return }
-        await settings.restart(on: mac.name) { try await self.requestSettings(.restart, from: mac) }
+        let request: HostSettingsRequest = (settings.report?.activeVMJobs ?? 0) > 0 ? .restartStoppingVMs : .restart
+        await settings.restart(on: mac.name) { try await self.requestSettings(request, from: mac) }
     }
 
     /// Changes a Mac's settings for a dashboard, and shows the result in this host's pane for the Mac as well.
@@ -1391,10 +1399,10 @@ final class PairedMacs: MacList {
                     let slots: RunnerSlots
                     do {
                         guard let endpoint else { throw HostLinkError.unreachable(mac.name) }
-                        guard case .runnerSlots(let report) = try await self.send(.runnerSlots, to: mac, at: endpoint, timeout: HostLinkRequest.runnerSlots.replyTimeout) else {
+                        guard case .runnerSlots(let report, let vm) = try await self.send(.runnerSlots, to: mac, at: endpoint, timeout: HostLinkRequest.runnerSlots.replyTimeout) else {
                             throw HostLinkError.unexpectedReply
                         }
-                        slots = report
+                        return RunnerMacStatus(id: mac.id, name: mac.name, slots: report, publicVM: vm)
                     } catch {
                         slots = RunnerSlots(state: "unknown", available: nil, reason: error.localizedDescription)
                     }
@@ -1444,14 +1452,14 @@ extension HostLinkRequest {
         switch self {
         case .runs, .settings(.read), .github(.read):
             HostLink.requestTimeout
-        case .actions, .settings, .syncJobOptions, .github, .runnerAdmission, .retirePublicRunner, .publicRunner, .publicRunnerReport, .fetchPackage, .packageData, .packageEnd:
+        case .actions, .settings, .syncJobOptions, .github, .runnerAdmission, .retirePublicRunner, .publicRepositories, .publicRunner, .publicRunnerReport, .fetchPackage, .packageData, .packageEnd:
             PairedMacs.changeTimeout
         case .macs(let request):
             // The host reads or changes one of its Macs before it answers, within its own time limits.
             switch request {
             case .read(refreshing: nil), .discover, .pair, .confirmCode, .cancelPairing: HostLink.requestTimeout
             case .read, .listRunners: HostLink.requestTimeout * 3
-            case .changePublic, .configurePool, .saveStorage, .saveXcode, .saveBuildService, .saveRunnerLabels, .setPaused, .restart,
+            case .changePublic, .changeHostedVM, .configurePool, .configureRunner, .saveStorage, .saveXcode, .saveBuildService, .saveRunnerLabels, .setPaused, .restart, .restartStoppingVMs,
                  .remove:
                 PairedMacs.changeTimeout
             }

@@ -89,7 +89,7 @@ final class RelayedMacs: MacList {
     func applyPoolConfiguration(of id: HostPairing.ID) async -> Bool {
         guard let settings = settings[id], let mac = listedMacs.first(where: { $0.id == id }) else { return false }
         return await settings.applyPoolConfiguration(on: mac.name) { changes in
-            try await self.change(.configurePool(changes, mac: id), of: id)
+            try await self.change(.limits(changes, mac: id), of: id)
         }
     }
 
@@ -130,12 +130,17 @@ final class RelayedMacs: MacList {
     }
 
     func changePublic(_ operation: PublicRunnerChange.Operation, target: PublicRunnerChange.Target, of id: HostPairing.ID) async throws {
-        try await request(.changePublic(operation, target: target, mac: id))
+        if settings[id]?.report?.publicVM?.target == target {
+            try await request(.changeHostedVM(operation, target: target, mac: id))
+        } else {
+            try await request(.changePublic(operation, target: target, mac: id))
+        }
     }
 
     func restart(_ id: HostPairing.ID) async {
         guard let settings = settings[id], let mac = listedMacs.first(where: { $0.id == id }) else { return }
-        await settings.restart(on: mac.name) { try await self.change(.restart(mac: id), of: id) }
+        let request: ManagedMacsRequest = (settings.report?.activeVMJobs ?? 0) > 0 ? .restartStoppingVMs(mac: id) : .restart(mac: id)
+        await settings.restart(on: mac.name) { try await self.change(request, of: id) }
     }
 
     func remove(_ id: HostPairing.ID) async { await send(.remove(mac: id)) }
