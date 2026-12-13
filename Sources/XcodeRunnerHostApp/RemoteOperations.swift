@@ -324,6 +324,7 @@ final class RemoteOperations {
         _ operation: RemoteOperation, for dashboard: HostPairing.ID, workload: RunnerWorkload,
         slot: (descriptor: Int32, workload: RunnerWorkload, index: Int)? = nil,
         labels: [String] = [], workflowXcode: String? = nil, cacheRepositoryID: Int? = nil,
+        localValues: RepositoryValues? = nil,
         next: @escaping @Sendable () async throws -> HostLinkRequest,
         reply: @escaping @Sendable (HostLinkReply) async throws -> Void
     ) async throws {
@@ -395,7 +396,16 @@ final class RemoteOperations {
             throw error
         }
         let archive = folders.checkout.url.appending(path: "files.tar")
+        let values: RepositoryValues?
         do {
+            if operation.repositoryEnvironment != nil, localValues == nil {
+                guard case .operation(.repositoryValues(let supplied)) = try await receive() else {
+                    throw HostLinkError.unexpectedReply
+                }
+                values = supplied
+            } else {
+                values = localValues
+            }
             try await Self.receiveCheckout(into: checkout, archive: archive, next: receive)
         } catch let left as DashboardLeft {
             recordStop(operation, workload: workload, output: output, reason: Self.stopReason(for: left.reason))
@@ -429,7 +439,7 @@ final class RemoteOperations {
                     try Task.checkCancellation()
                     try await Self.execute(
                         operation, in: checkout, output: output, tool: executable, arguments: arguments, environment: environment,
-                        slot: slot?.descriptor, lease: descriptor, runner: runner, processes: processes, reply: reply
+                        values: values, slot: slot?.descriptor, lease: descriptor, runner: runner, processes: processes, reply: reply
                     )
                     return .ran(.success(()))
                 } catch {
@@ -645,7 +655,7 @@ final class RemoteOperations {
             throw RemoteOperationFailure("The workflow helper is missing.")
         }
         let encoded = try JSONEncoder().encode(workflow)
-        let minimum = workflow.workloadLabel.flatMap(RunnerWorkload.init(rawValue:)) ?? .simulator
+        let minimum = workflow.minimumWorkload
         let groups = RunnerWorkload.allCases
         for kind in groups.reversed() {
             guard let index = groups.firstIndex(of: kind), groups[index...].contains(minimum) else { continue }
@@ -677,7 +687,8 @@ final class RemoteOperations {
     }
 
     @concurrent private nonisolated static func execute(
-        _ operation: RemoteOperation, in checkout: URL, output: URL, tool: URL, arguments: [String], environment: [String: String], slot: Int32?,
+        _ operation: RemoteOperation, in checkout: URL, output: URL, tool: URL, arguments: [String], environment: [String: String],
+        values: RepositoryValues?, slot: Int32?,
         lease: Int32, runner: String, processes: OperationProcesses, reply: @escaping @Sendable (HostLinkReply) async throws -> Void
     ) async throws {
         var options = PlatformOptions()
@@ -695,13 +706,16 @@ final class RemoteOperations {
             catch { throw DashboardLeft(reason: error) }
         }
         do {
+            var environment = environment
+            if values != nil { environment["XCODE_RUNNER_REPOSITORY_INPUT"] = "1" }
+            let input = try values.map { Array(try JSONEncoder().encode($0)) } ?? []
             command = try await Subprocess.run(
                 .path(.init(tool.path(percentEncoded: false))), arguments: .init(arguments),
                 environment: .inherit.updating(Dictionary(uniqueKeysWithValues: environment.map {
                     (Environment.Key(stringLiteral: $0.key), Optional($0.value))
                 })),
                 workingDirectory: .init(directory.path(percentEncoded: false)),
-                platformOptions: options, input: .none, output: .sequence, error: .combinedWithOutput
+                platformOptions: options, input: .array(input), output: .sequence, error: .combinedWithOutput
             ) { execution in
                 await processes.watch(execution.processIdentifier.value)
                 try Task.checkCancellation()
@@ -709,11 +723,15 @@ final class RemoteOperations {
                 let silent = slot == nil || operation.workflow?.output == .json
                 try await send(.output(silent ? Data() : Data("Running on \(runner)\n".utf8), startedOn: runner))
                 var notes = CompilationCacheNotes()
+                var mask = SecretMask(values.map { Array($0.secrets.values) } ?? [])
                 for try await buffer in execution.standardOutput {
                     let data = buffer.withUnsafeBytes { Data($0) }
                     if operation.workflow == nil { notes.append(data) }
-                    try await send(.output(data))
+                    let safe = mask.consume(data)
+                    if !safe.isEmpty { try await send(.output(safe)) }
                 }
+                let last = mask.consume(Data(), finishing: true)
+                if !last.isEmpty { try await send(.output(last)) }
                 return notes.finish()
             }
             try Task.checkCancellation()
@@ -736,7 +754,11 @@ final class RemoteOperations {
             for name in try FileManager.default.contentsOfDirectory(atPath: directory.path(percentEncoded: false)) {
                 let type: FileAttributeType
                 if name == "xcodebuild.log" || (operation.workflow != nil && ["workflow.log", "summary.json"].contains(name)) { type = .typeRegular }
-                else if name.hasSuffix(".xcresult") || (operation.workflow != nil && name == "artifacts") { type = .typeDirectory }
+                else if name.hasSuffix(".xcresult") || (operation.workflow != nil && name == "artifacts") {
+                    // These can embed process environments, attachments and other unredacted binary data.
+                    if values?.secrets.isEmpty == false { continue }
+                    type = .typeDirectory
+                }
                 else { continue }
                 try RemoteOperation.requireResultType(type, at: directory.appending(component: name, directoryHint: .notDirectory))
                 results.append("./" + job + "/" + name)
@@ -1341,6 +1363,8 @@ extension HostSettingsModel {
                 if let run { operations.history.interrupt(run.id, holding: request?.hold != nil) }
                 throw error
             }
+        } catch let error as HostSettingsError {
+            try await reply(.refused(error.localizedDescription))
         } catch let error as RemoteOperations.SubmissionHoldEnded {
             try await reply(.refused(error.localizedDescription))
         }
@@ -1364,6 +1388,17 @@ extension HostSettingsModel {
         } else {
             cacheRepositoryID = await github.compilationCacheRepositoryID(for: operation.githubRepository)
         }
+        let operation = includingManagedMacs ? try preparingEnvironment(operation) : operation
+        @MainActor @Sendable func loadValues() async throws -> RepositoryValues? {
+            guard includingManagedMacs, operation.repositoryEnvironment != nil else { return nil }
+            do {
+                let values = try await self.repositoryValues(for: operation)
+                guard self.management.dashboards.contains(where: { $0.id == dashboard }) else {
+                    throw HostSettingsError("The dashboard pairing changed.")
+                }
+                return values
+            } catch { throw HostSettingsError(error.localizedDescription) }
+        }
         let peers = includingManagedMacs ? managedMacs.nativeMacs : []
         operations.forgetRemovedPeers(request, keeping: peers)
         for runner in operations.runnerOrder(for: request, peers: peers) {
@@ -1373,7 +1408,8 @@ extension HostSettingsModel {
                 var routed = RemoteOperation(
                     repository: "\(dashboard.uuidString)/\(operation.repository)", name: operation.name,
                     directory: operation.directory, command: operation.command, submission: operation.submission,
-                    githubRepository: operation.githubRepository, cacheRepositoryID: cacheRepositoryID
+                    githubRepository: operation.githubRepository, repositoryEnvironment: operation.repositoryEnvironment,
+                    cacheRepositoryID: cacheRepositoryID
                 )
                 guard let endpoint = managedMacs.endpoint(for: mac) else {
                     if operations.canRetryDispatch(request, on: mac.id) { busy = true }
@@ -1396,7 +1432,12 @@ extension HostSettingsModel {
                         routed, to: mac, at: endpoint, allowRuntimeDownload: allowRuntimeDownload,
                         hold: request?.peers[mac.id], accept: { answer in
                             do {
+                                let values = try await loadValues()
+                                guard values == nil || self.managedMacs.nativeMacs.contains(where: { $0.id == mac.id }) else {
+                                    throw HostSettingsError("The selected runner is no longer paired.")
+                                }
                                 try await self.operations.sendAcceptance(answer, for: request, reply: reply)
+                                return values
                             }
                             catch {
                                 // This worker has already accepted. Retain the other waiters for the next attempt.
@@ -1478,12 +1519,13 @@ extension HostSettingsModel {
                 expectsRetry = true
                 do {
                     try await reservation.withDescriptor { descriptor in
+                        let values = try await loadValues()
                         try await request?.checkWaiting()
                         guard await !self.isPaused else { throw HostAvailability.unavailable("Paused.") }
                         try await self.operations.run(operation, for: dashboard, workload: selected.workload,
                                                        slot: (descriptor, reservation.workload, reservation.index),
                                                        labels: selected.labels, workflowXcode: selected.xcode,
-                                                       cacheRepositoryID: cacheRepositoryID, next: next, reply: { answer in
+                                                       cacheRepositoryID: cacheRepositoryID, localValues: values, next: next, reply: { answer in
                             if case .operation(.accepted) = answer {
                                 try await self.operations.sendAcceptance(answer, for: request, reply: reply)
                             } else {
@@ -1515,13 +1557,21 @@ extension RemoteOperations {
     nonisolated static func forward(
         _ operation: RemoteOperation, to mac: PairedMac, at endpoint: NWEndpoint, allowRuntimeDownload: Bool,
         hold: RemoteOperationClient.SubmissionHold?,
-        accept: @escaping @MainActor @Sendable (HostLinkReply) async throws -> Void, next: @escaping @Sendable () async throws -> HostLinkRequest,
+        accept: @escaping @MainActor @Sendable (HostLinkReply) async throws -> RepositoryValues?, next: @escaping @Sendable () async throws -> HostLinkRequest,
         reply: @escaping @Sendable (HostLinkReply) async throws -> Void
     ) async throws {
         let request: RemoteOperationRequest = operation.workflow != nil ? .workflow(operation, dispatch: false)
             : .startIfAvailable(operation, allowRuntimeDownload: allowRuntimeDownload)
         try await RemoteOperationClient.exchange(request, with: mac, at: endpoint, hold: hold) { accepted, worker in
-            try await accept(accepted)
+            if operation.repositoryEnvironment != nil {
+                let values = try await RemoteOperationClient.withKeepalive(to: worker) {
+                    try await accept(accepted)
+                }
+                guard let values else { throw HostLinkError.unexpectedReply }
+                try await worker.send(.operation(.repositoryValues(values)))
+            } else {
+                _ = try await accept(accepted)
+            }
             try await withThrowingTaskGroup(of: Void.self) { group in
                 group.addTask {
                     files: while true {

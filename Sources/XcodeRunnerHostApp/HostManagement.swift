@@ -250,6 +250,15 @@ final class HostManagement {
                             return
                         }
                         try await settings.acceptArchive(job, next: next, reply: reply)
+                    case .repositoryEntries(let request):
+                        guard role == .dashboard, let settings = await self.settings else {
+                            try await reply(.refused("Only a paired dashboard can edit repository settings."))
+                            return
+                        }
+                        let answer: HostLinkReply
+                        do { answer = .repositoryEntries(try await settings.repositoryEntries(request)) }
+                        catch { answer = .refused(error.localizedDescription) }
+                        try await reply(answer)
                     case .distribution(let request):
                         guard role == .dashboard, let settings = await self.settings, await settings.management.manager == nil else {
                             try await reply(.refused("Only a dashboard paired to the managing host can request distribution."))
@@ -286,7 +295,7 @@ final class HostManagement {
                         }
                         try await settings.operations.holdSubmission(id, from: pairing.id, token: token, next: next, reply: reply)
                     case .operation(.start(let operation)):
-                        guard case .xcode(let build) = operation.command, role == .dashboard, let settings = await self.settings else {
+                        guard operation.repositoryEnvironment == nil, case .xcode(let build) = operation.command, role == .dashboard, let settings = await self.settings else {
                             try await reply(.refused("\(self.name) runs builds only for a dashboard."))
                             return
                         }

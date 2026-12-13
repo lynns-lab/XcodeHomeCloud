@@ -226,7 +226,7 @@ struct GitHubHostSettingsTests {
         let status = try #require(model.runnerStatuses.first)
         #expect(status.repository.id == saved.id)
         #expect(status.repository.fullName == (isStillAccessible ? "owner/Renamed" : saved.fullName))
-        #expect(model.distributionRepository(saved.id)?.fullName == (isStillAccessible ? "owner/Renamed" : nil))
+        #expect(model.selectedPrivateRepository(saved.id)?.fullName == (isStillAccessible ? "owner/Renamed" : nil))
         #expect(!model.canDistribute(SigningEnvironment(id: saved.id, repository: saved.fullName)))
         #expect(status.onlineCount == (isStillAccessible ? 1 : 0))
         #expect((status.errorMessage == nil) == isStillAccessible)

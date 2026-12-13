@@ -6,6 +6,7 @@ import Subprocess
 struct XcodeComponentTool: Sendable {
     var executableURL = URL(filePath: "/usr/bin/xcodebuild")
     var environment: [String: String] = [:]
+    var maskedValues: [String] = []
     var lockURL = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
         .appending(path: "XcodeRunnerKit/ComponentDownloads.lock")
 
@@ -38,12 +39,17 @@ struct XcodeComponentTool: Sendable {
                 platformOptions: options, input: .none, output: .sequence, error: .combinedWithOutput
             ) { execution in
                 var tail = Data()
-                for try await buffer in execution.standardOutput {
-                    let data = buffer.withUnsafeBytes { Data($0) }
+                var mask = SecretMask(maskedValues)
+                func emit(_ data: Data) throws {
+                    guard !data.isEmpty else { return }
                     try onOutput?(data)
                     tail.append(data)
                     if tail.count > 65_536 { tail.removeFirst(tail.count - 65_536) }
                 }
+                for try await buffer in execution.standardOutput {
+                    try emit(mask.consume(buffer.withUnsafeBytes { Data($0) }))
+                }
+                try emit(mask.consume(Data(), finishing: true))
                 return tail
             }
             try Task.checkCancellation()

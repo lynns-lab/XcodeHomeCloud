@@ -97,7 +97,7 @@ public struct XcodeRunner: Sendable {
             componentEnvironment["DEVELOPER_DIR"] = selectedXcode.path(percentEncoded: false)
             tool = SimulatorTool(
                 executableURL: simulatorExecutableURL, developerDirectory: selectedXcode,
-                componentTool: XcodeComponentTool(executableURL: executableURL, environment: componentEnvironment),
+                componentTool: XcodeComponentTool(executableURL: executableURL, environment: componentEnvironment, maskedValues: Array(request.secretEnvironment.values)),
                 componentOutput: onOutput
             )
             try await tool.prepareRuntime(configuration.runtimeIdentifier)
@@ -262,15 +262,17 @@ public struct XcodeRunner: Sendable {
                     }
                 }
             }
+            let masks = Array(request.secretEnvironment.values)
             var retriedWithoutCaching = false
             var downloadedMetalToolchain = false
             while true {
                 await prepareHostedCompilationCache?()
                 try Task.checkCancellation()
+                let buildEnvironment = environment.merging(request.secretEnvironment) { _, secret in secret }
                 let execution = try await Subprocess.run(
                     .path(.init(executableURL.path(percentEncoded: false))),
                     arguments: .init(arguments),
-                    environment: .inherit.updating(Dictionary(uniqueKeysWithValues: environment.map { (Environment.Key(stringLiteral: $0.key), Optional($0.value)) })),
+                    environment: .inherit.updating(Dictionary(uniqueKeysWithValues: buildEnvironment.map { (Environment.Key(stringLiteral: $0.key), Optional($0.value)) })),
                     workingDirectory: .init(commandSource.workingDirectory.path(percentEncoded: false)),
                     platformOptions: options,
                     input: .none,
@@ -278,11 +280,15 @@ public struct XcodeRunner: Sendable {
                     error: .combinedWithOutput
                 ) { execution in
                     var diagnostics = BuildDiagnostics()
+                    var mask = SecretMask(masks)
                     for try await buffer in execution.standardOutput {
                         let data = buffer.withUnsafeBytes { Data($0) }
-                        try writeOutput(data)
+                        let safe = mask.consume(data)
+                        if !safe.isEmpty { try writeOutput(safe) }
                         diagnostics.consume(data)
                     }
+                    let last = mask.consume(Data(), finishing: true)
+                    if !last.isEmpty { try writeOutput(last) }
                     return diagnostics
                 }
                 switch execution.terminationStatus {
@@ -327,7 +333,7 @@ public struct XcodeRunner: Sendable {
                     arguments += uncachedSettings
                     retriedWithoutCaching = true
                 } else if diagnostics.needsMetalToolchain && !downloadedMetalToolchain {
-                    let components = XcodeComponentTool(executableURL: executableURL, environment: environment)
+                    let components = XcodeComponentTool(executableURL: executableURL, environment: environment, maskedValues: masks)
                     try await components.download(arguments: ["-downloadComponent", "MetalToolchain"], onOutput: writeOutput)
                     try preserveResultBundle(as: "Results-before-component-download.xcresult")
                     downloadedMetalToolchain = true

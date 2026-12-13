@@ -98,4 +98,4 @@ on the dependency.
 
 ## Limits
 
-Workflows run directly on the runner Mac. Repository secrets and GitHub-generated pull request payloads are unavailable. The runner's Mac is persistent, so trust a pull request's source before sending it.
+Workflows run directly on the runner Mac. GitHub-stored secrets and GitHub-generated pull request payloads are unavailable. When the user requests XcodeHomeRunner repository values for a trusted private checkout, pass `--repository-environment OWNER/REPO` to a remote build, test or workflow run. Runs with secrets return masked logs and omit result bundles and workflow artifacts. The runner's Mac is persistent, so trust a pull request's source before sending it.

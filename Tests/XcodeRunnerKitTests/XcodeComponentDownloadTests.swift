@@ -17,11 +17,14 @@ struct XcodeComponentDownloadTests {
         let executable = try script("""
         if [ "$1" = '-downloadComponent' ]; then
             printf '%s\\n' "$*" "$DEVELOPER_DIR" "$TEST_VALUE" >> "$COMPONENT_TEST_ROOT/calls"
-            echo 'download output'
+            test -z "$REPOSITORY_TEST_KEY" || exit 8
+            echo 'download output with mock-credential'
             if [ "$OUTCOME" = downloadFailure ]; then echo 'download failed' >&2; exit 9; fi
             touch "$COMPONENT_TEST_ROOT/installed"
             exit 0
         fi
+        test "$REPOSITORY_TEST_KEY" = "mock-credential" || exit 7
+        echo "$REPOSITORY_TEST_KEY"
         echo build >> "$COMPONENT_TEST_ROOT/calls"
         while [ "$#" -gt 0 ]; do
             if [ "$1" = '-resultBundlePath' ]; then shift; bundle="$1"; fi
@@ -38,6 +41,7 @@ struct XcodeComponentDownloadTests {
         echo 'build succeeded'
         """, named: "xcodebuild", at: root)
         var request = XcodeBuildRequest(source: .package(root), scheme: "Probe", outputDirectory: root.appending(path: "output"))
+        request.secretEnvironment = ["REPOSITORY_TEST_KEY": "mock-credential"]
         request.environment = ["COMPONENT_TEST_ROOT": root.path, "OUTCOME": outcome.rawValue, "TEST_VALUE": "kept"]
         let runner = XcodeRunner(executableURL: executable, developerDirectory: URL(filePath: "/Selected Xcode/Contents/Developer"))
         let streamed = root.appending(path: "streamed")
@@ -64,6 +68,7 @@ struct XcodeComponentDownloadTests {
         #expect(calls == expectedCalls)
         let log = try String(contentsOf: result.logURL, encoding: .utf8)
         #expect(log == (try String(contentsOf: streamed, encoding: .utf8)))
+        #expect(!log.contains("mock-credential"))
         let firstBundle = result.jobDirectory.appending(path: "Results-before-component-download.xcresult")
         #expect(FileManager.default.fileExists(atPath: firstBundle.path) == retry)
         if outcome == .success {

@@ -101,6 +101,11 @@ struct GitHubReport: Codable, Equatable, Sendable {
         selectableRepositories.filter { RepositoryScope($0) == scope }
     }
 
+    func environmentRepositories(in scope: RepositoryScope) -> [GitHubRepository] {
+        guard managerName == nil, accountLogin != nil else { return [] }
+        return repositories(in: scope).filter { savedRepositoryIDs.contains($0.id) && !changedVisibility.contains($0.id) }
+    }
+
     // Drop confirmed edits and never carry an unsaved choice across an account or visibility change.
     func updating(_ draft: Set<Int>, from previous: GitHubReport?) -> Set<Int> {
         guard let previous, accountLogin == previous.accountLogin else { return savedRepositoryIDs }

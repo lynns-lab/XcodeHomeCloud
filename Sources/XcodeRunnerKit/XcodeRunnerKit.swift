@@ -80,6 +80,7 @@ public struct XcodeBuildRequest: Sendable {
     public var derivedDataDirectory: URL?
     public var compilationCache: CompilationCache?
     public var environment: [String: String] = [:]
+    package var secretEnvironment: [String: String] = [:]
     public var buildSettings: [String: String] = [:]
     /// Additional xcodebuild arguments, including test filters and plugin options.
     public var arguments: [String] = []

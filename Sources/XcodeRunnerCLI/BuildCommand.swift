@@ -138,6 +138,8 @@ struct BuildOptions: ParsableArguments {
     @Option(help: "Parent folder for logs and result bundles.") var outputDirectory: String?
     @Option(help: "Include a path relative to the current directory in the remote checkout, even if Git ignores it. May be repeated.")
     var includePath: [String] = []
+    @Option(help: "Use the managing Mac’s secrets and variables for this trusted private checkout (OWNER/REPO).")
+    var repositoryEnvironment: String?
     @Option(help: "Reuse a local DerivedData folder (-derivedDataPath).") var derivedData: String?
     @Option(help: "Xcode Contents/Developer directory on the executing Mac.") var developerDirectory: String?
     @Option(help: "Custom build service executable. Overrides the host's saved selection.")
@@ -180,6 +182,9 @@ struct BuildOptions: ParsableArguments {
            ProcessInfo.processInfo.environment["GITHUB_ACTIONS"] != "true" {
             try runRemotely(action)
         }
+        guard repositoryEnvironment == nil else {
+            throw ValidationError("--repository-environment requires a remote build or test from a paired dashboard.")
+        }
         guard includePath.isEmpty else {
             throw ValidationError("--include-path requires a remote build or test from the dashboard.")
         }
@@ -191,9 +196,16 @@ struct BuildOptions: ParsableArguments {
         guard sources.count == 1, let source = sources.first else {
             throw ValidationError("Specify exactly one of --workspace, --project, or --package.")
         }
+        let defaultOutput: URL?
+        if host?.isWorkflow == true, processEnvironment["XCODE_RUNNER_PRIVATE_WORKFLOW"] == "1",
+           let scratch = processEnvironment["XCODE_RUNNER_WORKFLOW_DIRECTORY"] {
+            defaultOutput = Self.url(scratch)
+        } else {
+            defaultOutput = host?.storage.buildDirectory
+        }
         var request = XcodeBuildRequest(
             source: source, scheme: scheme, destination: try requestedDestination(),
-            outputDirectory: outputDirectory.map(Self.url) ?? host?.storage.buildDirectory ?? Self.url("XcodeRunnerOutput")
+            outputDirectory: outputDirectory.map(Self.url) ?? defaultOutput ?? Self.url("XcodeRunnerOutput")
         )
         request.derivedDataDirectory = derivedData.map(Self.url)
         let dashboardCheckout = host == nil ? nil : processEnvironment["XCODE_RUNNER_DASHBOARD_CHECKOUT"]
@@ -274,6 +286,12 @@ struct BuildOptions: ParsableArguments {
             try host.jobOptions.options(managedBy: manager).apply(to: &request)
             if pinsXcode { request.environment["DEVELOPER_DIR"] = explicitXcode }
         }
+        if dashboardCheckout != nil, processEnvironment["XCODE_RUNNER_REPOSITORY_INPUT"] == "1" {
+            unsetenv("XCODE_RUNNER_REPOSITORY_INPUT")
+            let input = try FileHandle.standardInput.readToEnd() ?? Data()
+            let values = try JSONDecoder().decode(RepositoryValues.self, from: input)
+            values.apply(to: &request)
+        }
         if let testSourceRootVariable {
             guard !testSourceRootVariable.isEmpty, !testSourceRootVariable.contains("=") else {
                 throw ValidationError("--test-source-root-variable requires an environment variable name.")
@@ -353,7 +371,11 @@ struct BuildOptions: ParsableArguments {
                     try FileHandle.standardOutput.write(contentsOf: data)
                 }
                 print("Log: \(result.logURL.path(percentEncoded: false))")
-                print("Result bundle: \(result.resultBundleURL.path(percentEncoded: false))")
+                if request.secretEnvironment.isEmpty {
+                    print("Result bundle: \(result.resultBundleURL.path(percentEncoded: false))")
+                } else {
+                    print("Result bundles stay on the runner until cleanup because this run used secrets.")
+                }
             } catch let failure as XcodeBuildFailure {
                 if let result = failure.result {
                     Self.writeError("Log: " + result.logURL.path(percentEncoded: false))
@@ -434,10 +456,11 @@ struct BuildOptions: ParsableArguments {
         guard let app = HostApp.executable() else {
             throw ValidationError("Remote builds need the xcode-runner inside XcodeHomeRunner.app, at Contents/Helpers/xcode-runner.")
         }
+        let repositoryOptions = repositoryEnvironment.map { ["--repository-environment=" + $0] } ?? []
         try HostApp.replaceProcess(with: [
             app.path(percentEncoded: false), "--run-on-host",
             "--output-directory", Self.url(outputDirectory ?? "XcodeRunnerOutput").path(percentEncoded: false),
-        ] + includePath.map { "--include-path=\($0)" } + ["--", action.rawValue] + hostArguments)
+        ] + repositoryOptions + includePath.map { "--include-path=\($0)" } + ["--", action.rawValue] + hostArguments)
     }
 
     /// The options that a host takes: the options excluding those that name this Mac's folders.

@@ -13,7 +13,7 @@ import uuid
 
 
 def run(engine, checkout, output, file, event, repository, sha, ref, base, presentation, runner,
-        slot_name, *custom_labels, plan=False):
+        slot_name, *custom_labels, plan=False, planning_variables=None):
     checkout = Path(checkout).resolve()
     workflow = (checkout / file).resolve()
     if not workflow.is_relative_to(checkout) or not workflow.is_file():
@@ -84,9 +84,45 @@ def run(engine, checkout, output, file, event, repository, sha, ref, base, prese
         descriptors = (tuple(int(os.environ[key]) for key in
                              ('XCODE_RUNNER_REMOTE_OPERATION_FD', 'XCODE_RUNNER_WORKFLOW_SLOT_FD') if key in os.environ)
                        if not plan else ())
-        child = subprocess.Popen(args, cwd=scratch, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                 stderr=subprocess.STDOUT, text=True, errors='replace', start_new_session=True,
-                                 pass_fds=descriptors)
+        values = {'variables': planning_variables or {}, 'secrets': {}}
+        if not plan and os.environ.pop('XCODE_RUNNER_REPOSITORY_INPUT', None) == '1':
+            values = json.load(sys.stdin)
+        if values['variables']:
+            variables = scratch / 'variables.yml'
+            variables.write_text(json.dumps(values['variables'], ensure_ascii=False))
+            args[args.index('--var-file') + 1] = str(variables)
+        masks = {line for value in values['secrets'].values() for line in value.splitlines() if line}
+
+        def masked(text):
+            ranges = []
+            for value in masks:
+                start = text.find(value)
+                while start != -1:
+                    ranges.append((start, start + len(value)))
+                    start = text.find(value, start + 1)
+            if not ranges:
+                return text
+            parts, cursor = [], 0
+            for start, end in sorted(ranges):
+                if start >= cursor:
+                    parts.extend((text[cursor:start], '***'))
+                cursor = max(cursor, end)
+            return ''.join(parts) + text[cursor:]
+
+        # act chooses its YAML parser by extension. Point the secret file at an anonymous
+        # descriptor so native steps inherit neither values nor a named file on disk.
+        with tempfile.TemporaryFile() as source:
+            if values['secrets']:
+                # Nested builds must share this run's cleanup lifetime, not the persistent build directory.
+                args.extend(['--env', 'XCODE_RUNNER_PRIVATE_WORKFLOW=1'])
+                secrets = scratch / 'secrets.yml'
+                secrets.symlink_to('/dev/stdin')
+                source.write(json.dumps(values['secrets'], ensure_ascii=False).encode())
+                source.seek(0)
+                args[args.index('--secret-file') + 1] = str(secrets)
+            child = subprocess.Popen(args, cwd=scratch, env=env, stdin=source, stdout=subprocess.PIPE,
+                                     stderr=subprocess.STDOUT, text=True, errors='replace', start_new_session=True,
+                                     pass_fds=descriptors)
         try:
             jobs = {}
             recent = {}
@@ -94,21 +130,22 @@ def run(engine, checkout, output, file, event, repository, sha, ref, base, prese
             teardown_failed = False
             log_line = 1
             for line in child.stdout:
-                message = line.rstrip()
+                message = line
                 try:
                     record = json.loads(line)
                 except ValueError:
                     pass
                 else:
-                    name = record.get('job', '').strip()
-                    body = str(record.get('msg', '')).rstrip()
+                    raw_name = record.get('job', '')
+                    name = raw_name.strip()
+                    body = str(record.get('msg', ''))
                     if not record.get('raw_output') and body.startswith('Error while stop job container:'):
                         teardown_failed = True
-                    message = ('[' + name + '] ' if name else '') + body
+                    message = ('[' + raw_name + '] ' if name else '') + body
                     if name:
-                        job_id = record.get('jobID') or name
-                        identity = (job_id, name, json.dumps(record.get('matrix', {}), sort_keys=True))
-                        job_result = jobs.setdefault(identity, {'id': job_id, 'name': name, 'status': 'incomplete'})
+                        job_id = record.get('jobID') or raw_name
+                        identity = (job_id, raw_name, json.dumps(record.get('matrix', {}), sort_keys=True))
+                        job_result = jobs.setdefault(identity, {'id': masked(job_id), 'name': masked(raw_name).strip(), 'status': 'incomplete'})
                         if record.get('raw_output') and body:
                             # Only raw step output contains Xcode's per-build cache summary.
                             for note in re.finditer(r'^note: ([0-9]{1,18}) hits? / ([0-9]{1,18}) cacheable tasks? \([0-9]+%\)\r?$', body, re.MULTILINE):
@@ -123,10 +160,10 @@ def run(engine, checkout, output, file, event, repository, sha, ref, base, prese
                             if previous != step:
                                 lines = deque(maxlen=3)
                                 recent[identity] = (step, lines)
-                            lines.append(body[:240])
+                            lines.append(masked(body).rstrip()[:240])
                         if record.get('stepConclusion', record.get('stepResult')) == 'failure' and 'step' not in job_result:
                             job_result['logLine'] = log_line
-                            job_result['step'] = str(record.get('step') or body)[:240]
+                            job_result['step'] = masked(str(record.get('step') or body))[:240]
                             if identity in recent and recent[identity][0] == record.get('step'):
                                 job_result['message'] = '\n'.join(recent[identity][1])
                         if 'jobResult' in record:
@@ -137,9 +174,11 @@ def run(engine, checkout, output, file, event, repository, sha, ref, base, prese
                                 job_result.pop('step', None)
                                 job_result.pop('message', None)
                                 job_result.pop('logLine', None)
-                if message.startswith(('Error:', 'panic:')):
+                is_error = message.startswith(('Error:', 'panic:'))
+                message = masked(message).rstrip()
+                if is_error:
                     failure = message[:480]
-                if presentation == 'verbose' or (plan and message.startswith(('Error:', 'panic:'))):
+                if presentation == 'verbose' or (plan and is_error):
                     print(message, flush=True)
                 print(message, file=log, flush=True)
                 log_line += message.count("\n") + 1
@@ -192,7 +231,7 @@ def check_plan(engine, *labels):
         file = checkout / 'workflow.yml'
         file.write_text(spec['definition'])
         return run(engine, checkout, Path(temp) / 'output', file.name, spec['event'], spec['repository'],
-                   spec['sha'], spec['ref'], spec['base'], 'concise', '', '', *labels, plan=True)
+                   spec['sha'], spec['ref'], spec['base'], 'concise', '', '', *labels, plan=True, planning_variables=spec.get('planningVariables'))
 
 
 def snapshot_git(source, destination, sha, ref, repository):

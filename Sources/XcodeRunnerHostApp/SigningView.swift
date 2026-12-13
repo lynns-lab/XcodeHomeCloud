@@ -32,7 +32,7 @@ struct SigningView: View {
                     LabeledContent("Build number", value: env.buildNumber.map(String.init) ?? "Automatic")
                     LabeledContent("Keep archives", value: "\(env.retentionDays) days")
                 } else {
-                    Text("Set up a trusted release branch and the app’s signing identity.").foregroundStyle(.secondary)
+                    Text("Optional. Configure signing only to archive an iOS app or upload it to TestFlight. Builds and tests work without it.").foregroundStyle(.secondary)
                 }
                 Button(existing == nil ? "Set Up Signing…" : "Edit Signing…") {
                     editing = existing ?? SigningEnvironment(id: repository.id, repository: repository.fullName)
@@ -48,8 +48,8 @@ struct SigningView: View {
                     ForEach(env.profiles.keys.sorted(), id: \.self) { key in
                         LabeledContent(key, value: env.profiles[key] ?? "")
                     }
-                    Button("Remove Environment…", role: .destructive) { confirmRemove = true }
-                        .confirmationDialog("Remove this environment and its API key? Installed certificates and profiles remain on the managing Mac.", isPresented: $confirmRemove) {
+                    Button("Remove Signing…", role: .destructive) { confirmRemove = true }
+                        .confirmationDialog("Remove signing settings and the API key? Secrets, variables, installed certificates and profiles stay in place.", isPresented: $confirmRemove) {
                             Button("Remove", role: .destructive) {
                                 removing = true
                                 Task {
@@ -88,7 +88,8 @@ private struct SigningEditor: View {
 
     var body: some View {
         VStack(alignment: .leading) {
-            Text(repository.fullName).font(.title2.bold())
+            Text("Signing & TestFlight").font(.title2.bold())
+            Text(repository.fullName).foregroundStyle(.secondary)
             Form {
                 Section("iOS Release") {
                     TextField("Trusted branch", text: $entry.branch)

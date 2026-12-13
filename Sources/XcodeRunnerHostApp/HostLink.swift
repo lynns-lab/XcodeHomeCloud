@@ -66,6 +66,7 @@ enum HostLinkRequest: Codable, Sendable {
     case packageEnd
     case actions(repository: Int, attempt: ActionAttempt?)
     case runs
+    case repositoryEntries(RepositoryEnvironmentRequest)
     case distribution(DistributionRequest)
     case buildArchive(ArchiveJob)
     case archiveChunk(Data)
@@ -174,6 +175,8 @@ enum RemoteOperationRequest: Codable, Sendable {
         }
     }
 
+    /// Only the manager sends this, after a worker accepts the job.
+    case repositoryValues(RepositoryValues)
     /// A piece of a tar archive of the checkout's files.
     case files(Data)
     case filesEnd
@@ -181,6 +184,22 @@ enum RemoteOperationRequest: Codable, Sendable {
     case keepalive
     /// The dashboard has every event up to `finished`.
     case received
+}
+
+/// Saved dashboard runs pin the repository ID. The CLI names a repository at invocation time.
+struct RepositoryEnvironmentSelection: Codable, Hashable, Sendable {
+    let name: String
+    let id: Int?
+
+    init(_ repository: GitHubRepository) {
+        name = repository.fullName
+        id = repository.id
+    }
+
+    init(commandLine name: String) {
+        self.name = name
+        id = nil
+    }
 }
 
 /// An operation that a dashboard asks a host to run with a snapshot of its checkout.
@@ -198,7 +217,7 @@ struct RemoteOperation: Codable, Equatable, Sendable {
         case xcode(XcodeInvocation)
         case workflow(WorkflowInvocation)
     }
-    let command: Command
+    var command: Command
 
     var workflow: WorkflowInvocation? {
         if case .workflow(let invocation) = command { invocation } else { nil }
@@ -212,6 +231,7 @@ struct RemoteOperation: Codable, Equatable, Sendable {
     /// Set after this hop acknowledges a monitored submission. An attempt may only use that live hold.
     var submissionHold: UUID? = nil
     var githubRepository: String? = nil
+    var repositoryEnvironment: RepositoryEnvironmentSelection? = nil
     /// Set only by the managing host when forwarding to a worker.
     var cacheRepositoryID: Int? = nil
 }
@@ -237,7 +257,19 @@ struct WorkflowInvocation: Codable, Equatable, Sendable {
     let definition: String
     let localWorkflows: [String: String]
     var output: WorkflowOutput = .concise
-    var workloadLabel: String? = nil
+    let routingLabels: [[String]]
+    var planningVariables: [String: String] = [:]
+
+    var minimumWorkload: RunnerWorkload {
+        let kinds = routingLabels.map { labels in
+            RunnerWorkload(labels: labels.map { label in
+                let expression = /\$\{\{\s*vars\s*(?:\.(\w+)|\[\s*'(\w+)'\s*\])\s*\}\}/.ignoresCase()
+                guard let match = label.wholeMatch(of: expression), let key = match.1 ?? match.2 else { return label }
+                return planningVariables[key.uppercased()] ?? label
+            })
+        }
+        return RunnerWorkload.allCases.first(where: kinds.contains) ?? .checks
+    }
 }
 
 enum WorkflowOutput: String, Codable, Sendable {
@@ -269,6 +301,7 @@ enum HostLinkReply: Codable, Sendable {
     case actionRuns([ActionRun])
     case actionJobs([ActionJob])
     case runs(RunReport)
+    case repositoryEntries([RepositoryEntry])
     case distribution(DistributionReport)
     case archiveEvent(ArchiveEvent)
     case runnerSlots(RunnerSlots, publicVM: PublicRunnerStatus? = nil)
@@ -437,7 +470,7 @@ enum HostLink {
     /// The TXT record key of both services holding `version`, so a Mac can tell before it connects.
     static let versionKeyName = "version"
     /// Increment whenever the protocol changes. Each connection requires an exact match.
-    static let version = 47
+    static let version = 48
 
     private struct Greeting: Codable, Sendable {
         let version: Int

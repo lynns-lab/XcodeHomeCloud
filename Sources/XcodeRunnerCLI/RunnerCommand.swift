@@ -46,6 +46,8 @@ struct Workflow: AsyncParsableCommand {
         @Option(help: "Target branch for a pull request event (defaults to origin’s default branch).") var base: String?
         @Option(help: "Where this Mac receives the workflow log and artifacts.") var outputDirectory = "XcodeRunnerOutput"
 
+        @Option(help: "Use the managing Mac’s secrets and variables for this trusted private checkout (OWNER/REPO).")
+        var repositoryEnvironment: String?
         @Flag(help: "Print a compact JSON result with the job outcomes and local artifact paths.") var json = false
         @Flag(help: "Stream every workflow step to the terminal.") var verbose = false
 
@@ -54,9 +56,11 @@ struct Workflow: AsyncParsableCommand {
             guard let app = HostApp.executable() else {
                 throw ValidationError("Workflow runs need the CLI inside the paired XcodeHomeRunner.app.")
             }
+            let repositoryOptions = repositoryEnvironment.map { ["--repository-environment=" + $0] } ?? []
             try HostApp.replaceProcess(with: [
                 app.path(percentEncoded: false), "--run-on-host", "--output-directory",
-                URL(filePath: outputDirectory).standardizedFileURL.path(percentEncoded: false), "--", "workflow", file, event, base ?? "", json ? "json" : (verbose ? "verbose" : "concise"),
+                URL(filePath: outputDirectory).standardizedFileURL.path(percentEncoded: false),
+            ] + repositoryOptions + ["--", "workflow", file, event, base ?? "", json ? "json" : (verbose ? "verbose" : "concise"),
             ])
         }
     }

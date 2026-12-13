@@ -466,6 +466,7 @@ final class HostSettingsModel {
     private let listInstalledXcodes: @Sendable () -> [InstalledXcode]
     /// Runs the builds and tests that dashboards send to this Mac.
     let operations: RemoteOperations
+    let repositoryStore: (Int) -> any SecretStore
     @ObservationIgnored lazy var distribution = DistributionManager(root: installation.hostRoot.appending(path: "Distribution"), service: LocalDistributionService(settings: self))
     private(set) var runnerEnvironment: RunnerEnvironment.Detection?
     private(set) var resourceHistory = RunnerMetricHistory()
@@ -610,8 +611,12 @@ final class HostSettingsModel {
         management: HostManagement? = nil, managedMacs: PairedMacs? = nil,
         installedXcodes: @escaping @Sendable () -> [InstalledXcode] = InstalledXcode.installed,
         operationTool: URL = Bundle.main.bundleURL.appending(path: "Contents/Helpers/xcode-runner"),
-        operationKeepaliveTimeout: Duration = RemoteOperation.keepaliveTimeout
+        operationKeepaliveTimeout: Duration = RemoteOperation.keepaliveTimeout,
+        repositoryStore: ((Int) -> any SecretStore)? = nil
     ) {
+        self.repositoryStore = repositoryStore ?? { id in
+            KeychainSecretStore(service: "lynnpd.xcodehomerunner.repository", hostRoot: installation.hostRoot, name: String(id))
+        }
         self.installation = installation
         self.isPaused = installation.isPaused()
         // Reading status leaves an unconfigured pool unchanged.
