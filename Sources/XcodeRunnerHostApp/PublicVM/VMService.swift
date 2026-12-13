@@ -314,6 +314,8 @@ extension VMImage {
     }
 
     static func serve(storage: VMStorage, repositoryID: Int?, manager: HostPairing?, pairing: UUID, settings: HostSettingsModel?) async throws {
+        // The heartbeat retries transient failures, but cannot acquire a new pairing key.
+        guard manager?.needsPairing != true else { throw HostLinkError.rejected }
         let installation = settings?.installation ?? HostInstallation()
         let controls = PublicRunnerControls(installation: installation, storage: storage, pinnedRepositoryID: repositoryID)
         try storage.checkActive()

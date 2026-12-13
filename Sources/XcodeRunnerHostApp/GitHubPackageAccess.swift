@@ -118,7 +118,7 @@ struct PackageFetch: Codable, Sendable {
     }
 
     func transfer(to endpoint: NWEndpoint, manager: HostPairing, input: FileHandle, output: FileHandle) async throws {
-        try await HostLink.exchange(with: endpoint, key: manager.symmetricKey, identity: manager.id.uuidString) { connection in
+        try await HostLink.exchange(with: endpoint, key: manager.managerKey, identity: manager.id.uuidString) { connection in
             let exchange = HostLink.Exchange(
                 send: { message in try await HostLink.within(.seconds(Self.idleTimeout)) { try await connection.send(message) } },
                 receive: { try await HostLink.within(.seconds(Self.idleTimeout), connection.receive) }

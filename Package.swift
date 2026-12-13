@@ -14,6 +14,7 @@ let package = Package(
         .library(name: "XcodeRunnerHostApp", targets: ["XcodeRunnerHostApp"]),
     ],
     dependencies: [
+        .package(url: "https://github.com/apple/swift-certificates.git", from: "1.22.0"),
         .package(url: "https://github.com/lynnswap/NavigationStackController.git", from: "0.2.1"),
         .package(url: "https://github.com/swiftlang/swift-subprocess.git", from: "1.0.1"),
         .package(url: "https://github.com/apple/swift-argument-parser.git", from: "1.8.2"),
@@ -65,6 +66,7 @@ let package = Package(
         .target(
             name: "XcodeRunnerHostApp",
             dependencies: [
+                .product(name: "X509", package: "swift-certificates"),
                 "XcodeRunnerGitHub", "XcodeRunnerVM", "XcodeRunnerHostService",
                 "XcodeRunnerKit", "XcodeRunnerHostSupport", "XcodeRunnerHostProtocol",
                 .product(name: "NavigationStackController", package: "NavigationStackController"),

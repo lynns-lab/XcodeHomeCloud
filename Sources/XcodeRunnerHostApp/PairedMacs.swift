@@ -482,6 +482,7 @@ final class PairedMacs: MacList {
 
     func mac(_ id: HostPairing.ID) -> PairedMac? { macs.first { $0.id == id } }
     func nativeStatus(of id: HostPairing.ID) -> Status {
+        if mac(id)?.pairing.needsPairing == true { return .rejected }
         if browsingError != nil { return .checking }
         let status = statuses[id] ?? .notFound
         // Older dashboards use this field to decide whether to expose cached native settings.
@@ -566,7 +567,7 @@ final class PairedMacs: MacList {
         for id in packageListeners.keys where mac(id) == nil {
             packageListeners.removeValue(forKey: id)?.cancel()
         }
-        for mac in macs where packageListeners[mac.id] == nil {
+        for mac in macs where packageListeners[mac.id] == nil && !mac.pairing.needsPairing {
             let pairing = mac.pairing
             let state = settings[mac.id]
             packageListeners[mac.id] = Task {
@@ -575,7 +576,7 @@ final class PairedMacs: MacList {
                 }
                 await HostLink.maintainService(onFailure: showFailure) {
                     try await HostLink.listen(
-                        key: pairing.symmetricKey, identity: pairing.id.uuidString,
+                        key: pairing.managerKey, identity: pairing.id.uuidString,
                         advertising: .bonjour(name: PackageFetch.serviceName(pairing.id), type: HostLink.managementService),
                         ready: { _ in state?.packageListenerError = nil }, waiting: showFailure, connected: { _ in }
                     ) { request, reply, next in
@@ -902,7 +903,9 @@ final class PairedMacs: MacList {
         isDisconnectingLegacyHost = hasLegacyHosts
         defer { isDisconnectingLegacyHost = false }
         var notice: String?
-        if status(of: id) != .rejected {
+        if mac.pairing.needsPairing {
+            notice = "This Mac could not notify \(mac.name). \(endingInstruction(on: mac.name)) to finish disconnecting."
+        } else if status(of: id) != .rejected {
             do {
                 let endpoint: NWEndpoint
                 if let found = endpoints[id] { endpoint = found }
