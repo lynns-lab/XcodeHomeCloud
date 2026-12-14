@@ -45,6 +45,7 @@ final class RunBrowser {
     var source = Source.all
     var selection = Selection.initial
     private var actions: [ActionsView.Source.ID: ActionList] = [:]
+    private var staleActionRead: Date?
     private(set) var nextActionCheck: Date?
     @ObservationIgnored private var manualRefreshOnly = false
     @ObservationIgnored private var actionUpdates: ActionUpdates?
@@ -59,7 +60,6 @@ final class RunBrowser {
     }
 
     private struct ActionList {
-        let completedAt: Date
         let runs: [ActionRun]
         let readAt: Date?
         let error: String?
@@ -266,15 +266,19 @@ final class RunBrowser {
         }
     }
 
-    func actionNotice(in sources: [ActionsView.Source]) -> String? {
-        // GitHubHostSettings.CachedActions uses this interval for a normal run list read.
-        let interval = TimeInterval(max(30, sources.count * 6))
-        let stale = sources.compactMap { source -> Date? in
-            guard let list = actions[source.id], let readAt = list.readAt,
-                  list.completedAt.timeIntervalSince(readAt) > interval else { return nil }
-            return readAt
+    private func updateActionNotice(at date: Date, interval: TimeInterval) -> Date? {
+        let oldest = actions.values.lazy.compactMap(\.readAt).min()
+        guard let freshThrough = oldest?.addingTimeInterval(interval), date <= freshThrough else {
+            staleActionRead = oldest
+            return nil
         }
-        guard let oldest = stale.min() else { return nil }
+        staleActionRead = nil
+        // At exactly one interval the results are still fresh. Wake just past that boundary.
+        return Date(timeIntervalSinceReferenceDate: freshThrough.timeIntervalSinceReferenceDate.nextUp)
+    }
+
+    func actionNotice(in sources: [ActionsView.Source]) -> String? {
+        guard let oldest = staleActionRead else { return nil }
         let time = oldest.formatted(date: .omitted, time: .shortened)
         var message = sources.count == 1 ? "GitHub Actions last checked at \(time)." : "The oldest GitHub Actions results are from \(time)."
         if let next = nextActionCheck {
@@ -298,16 +302,18 @@ final class RunBrowser {
     ) async {
         guard !Task.isCancelled, actionUpdates === updates else { return }
         let list: ActionList
+        let completedAt: Date
         do {
             guard case .actionRuns(let runs, let refreshAfter, let readAt) = try await fetch(id.repository) else {
                 throw HostLinkError.unexpectedReply
             }
             guard !Task.isCancelled, actionUpdates === updates else { return }
-            list = ActionList(completedAt: now(), runs: runs, readAt: readAt, error: nil)
+            completedAt = now()
+            list = ActionList(runs: runs, readAt: readAt, error: nil)
             manualRefreshOnly = refreshAfter == nil
             if let refreshAfter, cycle == updates.cycle {
                 // A full refresh before the last cache expires would trigger another round for each expiry.
-                let date = list.completedAt.addingTimeInterval(refreshAfter)
+                let date = completedAt.addingTimeInterval(refreshAfter)
                 if updates.hasSuccessfulRead, let nextActionCheck {
                     self.nextActionCheck = max(nextActionCheck, date)
                 } else {
@@ -320,10 +326,10 @@ final class RunBrowser {
         } catch {
             guard !Task.isCancelled, actionUpdates === updates else { return }
             let previous = actions[id]
-            list = ActionList(completedAt: now(), runs: previous?.runs ?? [], readAt: previous?.readAt,
-                              error: error.localizedDescription)
+            completedAt = now()
+            list = ActionList(runs: previous?.runs ?? [], readAt: previous?.readAt, error: error.localizedDescription)
             if cycle == updates.cycle, !manualRefreshOnly, nextActionCheck == nil {
-                nextActionCheck = list.completedAt.addingTimeInterval(30)
+                nextActionCheck = completedAt.addingTimeInterval(30)
             }
         }
 
@@ -334,7 +340,7 @@ final class RunBrowser {
         }
         updates.pending[id] = list
         if updates.waitingForBatch.isEmpty { publish(updates) }
-        else if updates.publishAt == nil { updates.publishAt = list.completedAt.addingTimeInterval(2) }
+        else if updates.publishAt == nil { updates.publishAt = completedAt.addingTimeInterval(2) }
     }
 
     func watchActions(
@@ -352,6 +358,8 @@ final class RunBrowser {
         actionUpdates = updates
         let ids = Set(sources.map(\.id))
         actions = actions.filter { ids.contains($0.key) }
+        // GitHubHostSettings.CachedActions uses this interval for a normal run list read.
+        let interval = TimeInterval(max(30, sources.count * 6))
         nextActionCheck = now()
         await withTaskGroup(of: Date?.self) { group in
             var wakeAt: Date?
@@ -380,10 +388,11 @@ final class RunBrowser {
                     publish(updates)
                 }
 
-                guard !updates.inFlight.isEmpty || nextActionCheck != nil else { return }
+                let noticeAt = updateActionNotice(at: date, interval: interval)
+                let deadline = [updates.publishAt, nextActionCheck, noticeAt].compactMap({ $0 }).min()
+                guard !updates.inFlight.isEmpty || deadline != nil else { return }
                 // An earlier timer may still wake us. Recheck the current deadline before sending requests.
-                if let deadline = [updates.publishAt, nextActionCheck].compactMap({ $0 }).min(),
-                   deadline < wakeAt ?? .distantFuture {
+                if let deadline, deadline < wakeAt ?? .distantFuture {
                     wakeAt = deadline
                     group.addTask {
                         try? await sleepUntil(deadline)

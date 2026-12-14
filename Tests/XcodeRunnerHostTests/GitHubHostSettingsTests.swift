@@ -482,6 +482,32 @@ struct GitHubHostSettingsTests {
         #expect(browser.nextActionCheck == nil)
     }
 
+    @Test func freshActionsBecomeStaleDuringAPauseWithoutAnotherRequest() async throws {
+        let sources = [actionSources[0]]
+        let browser = RunBrowser()
+        let reads = ActionReads()
+        let readAt = reads.now
+        let resume = readAt.addingTimeInterval(600)
+        let watch = reads.watch(browser, sources)
+        defer { watch.cancel() }
+        try await waitUntil { reads.requests.count == 1 }
+        try reads.reply(1, .actionRuns([action(7)], refreshAfter: 600, readAt: readAt))
+        try await waitUntil { !browser.loadingActions(in: sources) }
+
+        reads.advance(by: 29)
+        #expect(browser.actionNotice(in: sources) == nil)
+        reads.advance(by: 2)
+        try await waitUntil { browser.actionNotice(in: sources) != nil }
+        let notice = browser.actionNotice(in: sources)
+        #expect(notice?.contains(readAt.formatted(date: .omitted, time: .shortened)) == true)
+        #expect(notice?.contains(resume.formatted(date: .omitted, time: .shortened)) == true)
+        #expect(browser.nextActionCheck == resume)
+        #expect(reads.requests == [1])
+
+        reads.advance(by: resume.timeIntervalSince(reads.now))
+        try await waitUntil { reads.requests.count == 2 }
+    }
+
     @Test func repeatedFailuresShowWhenPreviouslyFreshActionsWereReadUntilRecovery() async throws {
         let sources = [actionSources[0]]
         let browser = RunBrowser()
