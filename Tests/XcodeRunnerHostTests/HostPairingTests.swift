@@ -1536,14 +1536,85 @@ struct HostPairingTests {
         var run = HostRun(operation: operation, dashboard: dashboard)
         run.state = .failed
         run.finishedAt = .now
-        #expect(!RunBrowser.Filter.attention.includes(.mac(run, issue: nil)))
+        #expect(!RunBrowser.Filter.attention.includes(.mac(run, job: nil)))
         run.cleanupWarning = true
-        let failed = RunBrowser.Item.mac(run, issue: nil)
+        let failed = RunBrowser.Item.mac(run, job: nil)
         #expect(RunBrowser.Filter.failed.includes(failed))
         #expect(RunBrowser.Filter.attention.includes(failed))
         run.state = .succeeded
         run.workflowSkipped = true
-        #expect(!RunBrowser.Filter.succeeded.includes(.mac(run, issue: nil)))
+        #expect(!RunBrowser.Filter.succeeded.includes(.mac(run, job: nil)))
+    }
+
+    @Test func runMenuFollowsOnlyJobsSubmittedInThisApp() async throws {
+        let pairing = HostPairing(id: UUID(), name: "Laptop", key: Data())
+        let host = PairedMac(pairing: pairing, hostID: UUID())
+        let jobs = DashboardJobs()
+        let browser = RunBrowser()
+        var operation = RemoteOperation(repository: "App", name: "Reader", directory: "",
+                                        command: .xcode(.init(.build, arguments: ["--scheme=Reader"])))
+        let cli = HostRun(operation: operation, dashboard: pairing)
+        var other = HostRun(operation: operation, dashboard: HostPairing(id: UUID(), name: "Other", key: Data()))
+        other.state = .failed
+        other.finishedAt = .now
+        let external = RunReport(runs: [cli, other])
+        browser.show(external, selectionAtRequest: .initial)
+        jobs.trimCompleted(for: host, report: external)
+        #expect(jobs.runMenu.icon == .idle)
+        for item in browser.history(in: [], jobs: jobs.jobs).rows { #expect(!item.row.isUnopenedFailure) }
+
+        // A missing checkout fails locally without connecting to a host.
+        let job = jobs.submit(RunPlan(scheme: "Reader"), to: host)
+        job.isDetailVisible = true
+        job.isDetailVisible = false
+        #expect(jobs.runMenu.icon == .active)
+        #expect(jobs.runMenu.inProgress.map(\.id) == [job.id])
+        operation.submission = .init(id: job.id.submission, requestedAt: .now)
+        var run = HostRun(operation: operation, dashboard: pairing)
+        run.state = .interrupted
+        run.finishedAt = .now
+        let report = RunReport(runs: [cli, other, run])
+        await job.task?.value
+        jobs.trimCompleted(for: host, report: report)
+        browser.show(report, selectionAtRequest: .initial)
+        #expect(jobs.runMenu.inProgress.isEmpty)
+        #expect(jobs.runMenu.icon == .failure)
+        let failure = try #require(jobs.runMenu.failures.first)
+        #expect(failure.id == run.id && failure.title == run.title && failure.state == .interrupted)
+        browser.filter = .succeeded
+        browser.source = .github
+        browser.search = "missing"
+        browser.showSubmission(.mac(failure.id))
+        let history = browser.history(in: [], jobs: jobs.jobs)
+        #expect(history.visibleID == .mac(job.id))
+        #expect(history.current?.row.isUnopenedFailure == true)
+        #expect(history.current?.matches("Unopened") == false)
+        job.isDetailVisible = true
+        job.isDetailVisible = false
+        #expect(history.current?.row.isUnopenedFailure == false)
+        #expect(jobs.runMenu.icon == .idle && jobs.runMenu.failures.isEmpty)
+        #expect(browser.history(in: [], jobs: jobs.jobs).current?.row.status == "Interrupted")
+        jobs.trimCompleted(for: host, report: external)
+        #expect(jobs.jobs.isEmpty)
+    }
+
+    @Test func runMenuKeepsAFailureInReachWhenManyRunsAreActive() async {
+        let host = PairedMac(pairing: HostPairing(id: UUID(), name: "Host", key: Data()), hostID: UUID())
+        let jobs = DashboardJobs()
+        let failed = jobs.submit(RunPlan(scheme: "First"), to: host)
+        await failed.task?.value
+        let active = (1...RunMenu.limit).map { jobs.submit(RunPlan(scheme: "Build \($0)"), to: host) }
+        let menu = jobs.runMenu
+        #expect(menu.icon == .failure)
+        #expect(menu.inProgress.map(\.id) == active.reversed().dropLast().map(\.id))
+        #expect(menu.failures.map(\.id) == [failed.id])
+        #expect(menu.remaining == 1)
+        failed.isDetailVisible = true
+        #expect(jobs.runMenu.icon == .active && jobs.runMenu.remaining == 0)
+        for job in active { job.stop() }
+        for job in active { await job.task?.value }
+        #expect(jobs.runMenu.icon == .idle)
+        for job in active { #expect(!job.isUnopenedFailure) }
     }
 
     @Test func staleRunHistoryUsesTheLastSuccessfulReadUntilItRecovers() {
@@ -2637,6 +2708,7 @@ struct HostPairingTests {
         echo "the results" > "$output/Job/Results.xcresult/Info.plist"
         if [ -f "bundle-with-alias" ]; then
             ln -s Info.plist "$output/Job/Results.xcresult/InfoAlias"
+            exit 0
         fi
         if [ -f "$XCODE_RUNNER_HOST_ROOT/invalid-detached-result" ]; then
             ln -s Results.xcresult "$output/Job/Invalid.xcresult"
@@ -2979,8 +3051,10 @@ struct HostPairingTests {
             return endpoint
         }
         browser.selection = .submitted(.mac(rejected.id))
+        rejected.isDetailVisible = true
         await rejected.task?.value
         #expect(rejected.issue?.contains("Package.swift") == true)
+        #expect(!rejected.isUnopenedFailure && jobs.runMenu.icon == .idle)
         #expect(browser.history(in: [], jobs: jobs.jobs).submissionMessage == "Could not complete run.")
 
         try FileManager.default.removeItem(at: ignore)
@@ -2990,6 +3064,7 @@ struct HostPairingTests {
         await job.task?.value
         #expect(jobs.quitConfirmation == nil)
         #expect(job.exitCode == 3)
+        #expect(job.isUnopenedFailure && jobs.runMenu.failures.first?.state == .failed)
         #expect(job.output.contains("--package=. --scheme=App --destination=platform=macOS"))
         let pending = browser.history(in: [], jobs: jobs.jobs)
         #expect(pending.selection == .submitted(.mac(job.id)))
@@ -3000,6 +3075,9 @@ struct HostPairingTests {
         let arrived = browser.history(in: [], jobs: jobs.jobs)
         #expect(arrived.current?.id == .mac(job.id))
         #expect(arrived.submissionMessage == nil)
+        job.isDetailVisible = true
+        #expect(!job.isUnopenedFailure && jobs.runMenu.icon == .idle)
+        #expect(browser.history(in: [], jobs: jobs.jobs).current?.row.status == "Failed")
         let file = LocalRun.file(for: job.id, in: installation)
         let local = try JSONDecoder().decode(LocalRun.self, from: Data(contentsOf: file))
         #expect(!local.usedCommandLine)
@@ -3026,6 +3104,7 @@ struct HostPairingTests {
         #expect(test.task == nil)
         try await waitUntil { try await host.pool.status()?.activeJobCount == 0 }
         #expect(test.status == "Stopped")
+        #expect(!test.isUnopenedFailure)
         let stopped = try Data(contentsOf: LocalRun.file(for: test.id, in: installation))
         #expect(try JSONDecoder().decode(LocalRun.self, from: stopped).plan?.onlyTesting == "AppTests")
         await host.management.shutDown()
@@ -3403,10 +3482,12 @@ struct HostPairingTests {
         if !connectionClosesAfterResults {
             expectedMode.withLock { $0 = .concise }
             let plan = RunPlan(action: .workflow, source: directory.appending(path: "ci.yml"), event: "push")
-            let run = DashboardJob(plan: plan, host: mac)
-            run.start(installation: .init(homeDirectory: root), endpoint: { _ in endpoint })
+            let jobs = DashboardJobs()
+            let run = jobs.submit(plan, to: mac, installation: .init(homeDirectory: root), endpoint: { _ in endpoint })
+            #expect(jobs.runMenu.inProgress.first?.title == "Workflow · ci.yml")
             await run.task?.value
             #expect(run.exitCode == 0)
+            #expect(jobs.runMenu.icon == .idle && !run.isUnopenedFailure)
             #expect(run.output.contains("Workflow passed on Runner"))
         }
     }
@@ -4294,6 +4375,25 @@ struct HostPairingTests {
         #expect(message.contains("Unexpected file type in the result bundle: InfoAlias."))
         #expect(message.contains("\(saved.lastPathComponent)/results.tar"))
         #expect(try FileManager.default.contentsOfDirectory(atPath: saved.path(percentEncoded: false)) == ["results.tar"])
+
+        try await host.pool.configure(maximumConcurrentJobs: 1)
+        let source = directory.appending(path: "Package.swift")
+        try Data().write(to: source)
+        let jobs = DashboardJobs()
+        let job = jobs.submit(RunPlan(source: source, scheme: "App"), to: shown,
+                              installation: .init(homeDirectory: root), endpoint: { _ in endpoint })
+        await job.task?.value
+        let report = await host.operations.history.report()
+        #expect(report.runs.first(where: { $0.id == job.id })?.state == .succeeded)
+        jobs.trimCompleted(for: shown, report: report)
+        let issue = try #require(job.issue)
+        #expect(issue.contains("InfoAlias"))
+        #expect(job.isUnopenedFailure && jobs.runMenu.failures.first?.state == .failed)
+        let browser = RunBrowser()
+        browser.showSubmission(.mac(job.id))
+        browser.show(report, selectionAtRequest: browser.selection)
+        browser.filter = .failed
+        #expect(browser.history(in: [], jobs: jobs.jobs).visibleID == .mac(job.id))
         await host.management.shutDown()
     }
 

@@ -139,11 +139,14 @@ final class DashboardJobs: NSObject {
     }
 
     func trimCompleted(for host: PairedMac, report: RunReport) {
-        for job in jobs where job.host.id == host.id && report.runs.contains(where: { $0.id == job.id }) {
-            job.appeared = true
-        }
+        let states = Dictionary(report.runs.map { ($0.id, $0.state) }, uniquingKeysWith: { first, _ in first })
         jobs.removeAll { job in
-            job.host.id == host.id && job.task == nil && job.appeared && !report.runs.contains { $0.id == job.id }
+            guard job.host.id == host.id else { return false }
+            if let state = states[job.id] {
+                job.reportedState = state
+                return false
+            }
+            return job.task == nil && job.reportedState != nil
         }
     }
 
@@ -157,7 +160,11 @@ final class DashboardJob: Identifiable {
     let id: HostRun.ID
     let plan: RunPlan
     let host: PairedMac
-    var appeared = false
+    fileprivate var reportedState: HostRun.State?
+    private(set) var isUnopenedFailure = false
+    @ObservationIgnored var isDetailVisible = false {
+        didSet { if isDetailVisible { isUnopenedFailure = false } }
+    }
     private(set) var status = "Preparing checkout…"
     private(set) var task: Task<Void, Never>?
     private(set) var issue: String?
@@ -174,6 +181,26 @@ final class DashboardJob: Identifiable {
     }
 
     var output: String { console.withLock { String(decoding: $0, as: UTF8.self) } }
+
+    var title: String {
+        let target = plan.action == .workflow ? plan.source?.lastPathComponent : plan.scheme
+        return HostRun.title(action: plan.action.rawValue, target: target)
+    }
+
+    // The local task can finish before the next history read, or fail saving results after the host succeeded.
+    var state: HostRun.State? {
+        guard plan.action != .archive else { return nil }
+        if task != nil {
+            if collecting { return .collecting }
+            switch reportedState {
+            case .queued, .transferring, .running, .collecting: return reportedState
+            default: return .running
+            }
+        }
+        guard exitCode != nil || issue != nil else { return nil }
+        if exitCode == 0 { return .succeeded }
+        return reportedState == .interrupted ? .interrupted : .failed
+    }
 
     func stop() {
         guard !collecting, let task, !task.isCancelled else { return }
@@ -201,7 +228,10 @@ final class DashboardJob: Identifiable {
     func start(installation: HostInstallation = .init(),
                endpoint: @escaping @Sendable (PairedMac) async throws -> NWEndpoint = RemoteOperationClient.find) {
         task = Task {
-            defer { task = nil }
+            defer {
+                task = nil
+                isUnopenedFailure = !Task.isCancelled && !isDetailVisible && state?.isFailure == true
+            }
             do {
                 let input = try plan.invocation()
                 if let source = plan.source { _ = try source.checkResourceIsReachable() }

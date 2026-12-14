@@ -33,7 +33,11 @@ struct HostRun: Codable, Identifiable, Sendable {
     var skipped: Bool { state == .succeeded && workflowSkipped == true }
     var outcome: String { skipped ? "skipped" : state.rawValue }
 
-    var title: String { [action.capitalized, target].compactMap { $0 }.joined(separator: " · ") }
+    var title: String { Self.title(action: action, target: target) }
+
+    static func title(action: String, target: String?) -> String {
+        [action.capitalized, target].compactMap { $0 }.joined(separator: " · ")
+    }
 
     init(operation: RemoteOperation, dashboard: HostPairing, requestedAt: Date = .now) {
         id = ID(dashboard: dashboard.id, submission: operation.submission?.id ?? UUID())
