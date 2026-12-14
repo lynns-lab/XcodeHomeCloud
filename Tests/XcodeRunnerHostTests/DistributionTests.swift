@@ -1,4 +1,5 @@
 import ArtifactStoreKit
+import ComputeKit
 @testable import DistributionKit
 import Foundation
 import Network
@@ -11,13 +12,16 @@ import XcodeRunnerKit
 @MainActor @Suite(.timeLimit(.minutes(2)))
 struct DistributionTests {
     private final class Host: DistributionHost {
+        let activities = RunActivityCounter()
+        var beginActivity: RunActivity.Begin { activities.begin }
         var isRunning = true
         var paired: Set<UUID> = []
         var visible = true
+        var commit = "commit"
         func authorizesDashboard(_ id: UUID) -> Bool { paired.contains(id) }
         func hasPrivateRepository(_ id: Int) -> Bool { visible && id == 17 }
         func canDistribute(_ environment: SigningEnvironment) -> Bool { hasPrivateRepository(environment.id) }
-        func releaseCommit(_ environment: SigningEnvironment) async throws -> String { "commit" }
+        func releaseCommit(_ environment: SigningEnvironment) async throws -> String { commit }
     }
 
     private final class Service: DistributionService {
@@ -77,6 +81,47 @@ struct DistributionTests {
     private func run() -> DistributionRun {
         let plan = ArchivePlan(environment: environment(), commit: String(repeating: "a", count: 40), number: 3, delivery: .archive)
         return DistributionRun(plan: plan, operatorID: UUID())
+    }
+
+    @Test func allRunnersIncludesOnlyTheArchiveStageOfDistribution() {
+        let mac = RunnerMacStatus(name: "Mini", slots: .init(state: "busy"))
+        func rows(for run: DistributionRun) -> RunsByRunner {
+            RunsByRunner(RunReport(runs: [], distributions: [run]), inventory: [mac])
+        }
+        var archive = run()
+        let legacy = rows(for: archive)
+        #expect(legacy.waiting.isEmpty)
+        #expect(legacy.unidentified.map(\.id) == [.distribution(archive.id)])
+        #expect(legacy.unidentified.first?.title == "Archive · 1.0 (3) · owner/Project")
+        #expect(legacy.unidentified.first?.requestedAt == archive.created)
+
+        archive.waitingReasons = []
+        let queued = rows(for: archive)
+        #expect(queued.waiting.map(\.id) == [.distribution(archive.id)])
+        #expect(queued.unidentified.isEmpty && queued.byRunner.isEmpty)
+
+        archive.waitingReasons = nil
+        archive.runner = mac.name
+        let accepted = rows(for: archive)
+        #expect(accepted.byRunner[mac.id]?.map(\.id) == [.distribution(archive.id)])
+        #expect(accepted.waiting.isEmpty && accepted.unidentified.isEmpty)
+
+        archive.stage = .interrupted
+        archive.cancelled = true
+        let cancelled = rows(for: archive)
+        #expect(cancelled.byRunner.isEmpty && cancelled.unidentified.isEmpty && cancelled.waiting.isEmpty)
+
+        var testFlight = run()
+        testFlight.plan.delivery = .standard
+        testFlight.runner = mac.name
+        let assigned = rows(for: testFlight)
+        #expect(assigned.byRunner[mac.id]?.map(\.id) == [.distribution(testFlight.id)])
+        #expect(assigned.byRunner[mac.id]?.first?.title == "TestFlight archive · 1.0 (3) · owner/Project")
+        for stage: DistributionRun.Stage in [.archived, .buildFailed, .preparing, .sending, .processing, .ready] {
+            testFlight.stage = stage
+            let inactive = rows(for: testFlight)
+            #expect(inactive.byRunner.isEmpty && inactive.unidentified.isEmpty && inactive.waiting.isEmpty)
+        }
     }
 
     @Test func archiveShowsWaitReasonsAndRunnerBeforeCompletion() async throws {
@@ -162,11 +207,13 @@ struct DistributionTests {
         let other = UUID()
         host.paired = [dashboard, other]
         let offer = try await manager.answer(.prepare(17), from: dashboard, settings: host)
+        #expect(host.activities.started == 0)
         var plan = try #require(offer.plan)
         plan.delivery = .standard
         let started = try await manager.answer(.start(plan), from: dashboard, settings: host)
         #expect(started.runs.first?.isWaiting == true)
         try await waitUntil { service.paused }
+        #expect(host.activities.active == 1)
         let request = DistributionRequest.cancel(plan.id)
         await #expect(throws: HostSettingsError.self) { try await manager.answer(request, from: UUID(), settings: host) }
         host.visible = false
@@ -177,6 +224,7 @@ struct DistributionTests {
             service.pause = nil
             try await waitUntil { manager.ledger.runs.first?.stage == .processing }
             #expect(service.uploads == 1)
+            #expect(host.activities.started == 1 && host.activities.active == 0)
             return
         }
         let reply = try await manager.answer(request, from: other, settings: host)
@@ -187,6 +235,7 @@ struct DistributionTests {
         #expect(cancelled.canUpload == (pause == .preparing))
         #expect(cancelled.cleanupWarning == "Cleanup deferred.")
         #expect(service.uploads == 0)
+        #expect(host.activities.started == 1 && host.activities.active == 0)
         let restored = DistributionManager(root: root, service: service)
         #expect(restored.ledger.runs.first?.status == cancelled.status)
         service.pause = nil
@@ -195,6 +244,56 @@ struct DistributionTests {
         _ = try await manager.answer(.start(proposal), from: dashboard, settings: host)
         try await waitUntil { manager.ledger.runs.first?.stage == .archived }
         #expect(manager.ledger.runs.first?.id == proposal.id)
+        #expect(host.activities.started == 2 && host.activities.active == 0)
+    }
+
+    @Test func archiveKeepsTheDashboardAwakeUntilTheReplyAndTheHostUntilShutdown() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let ledger = DistributionLedger(environments: [environment()])
+        try JSONEncoder().encode(ledger).write(to: root.appending(path: "Distribution.json"))
+        let service = Service()
+        service.pause = .building
+        let manager = DistributionManager(root: root, service: service)
+        let host = Host()
+        let id = UUID()
+        host.paired = [id]
+        let activities = RunActivityCounter()
+        let (mac, endpoint, listener) = try await distributionListener { request, reply, _ in
+            guard case .distribution(let request) = request else { throw HostLinkError.unexpectedReply }
+            if case .start = request { #expect(activities.active == 1) }
+            let answer: HostLinkReply
+            do { answer = .distribution(try await manager.answer(request, from: id, settings: host)) }
+            catch { answer = .refused(error.localizedDescription) }
+            try await reply(answer)
+        }
+        defer { listener.cancel() }
+        let store = MemorySecretStore()
+        try store.write(JSONEncoder().encode([mac]))
+        let dashboard = PairedMacs(store: store, name: "Dashboard", role: .dashboard, browses: false)
+        await dashboard.checkStatus(of: mac.id, at: endpoint)
+        let offer = try await dashboard.distribution(.prepare(17), on: mac, beginActivity: activities.begin)
+        let plan = try #require(offer.plan)
+        #expect(activities.started == 0 && host.activities.started == 0)
+
+        host.commit = "changed"
+        await #expect(throws: HostSettingsError.self) {
+            try await dashboard.distribution(.start(plan), on: mac, beginActivity: activities.begin)
+        }
+        #expect(activities.started == 1 && activities.active == 0)
+        #expect(host.activities.started == 1 && host.activities.active == 0)
+        host.commit = plan.commit
+        _ = try await dashboard.distribution(.start(plan), on: mac, beginActivity: activities.begin)
+        try await waitUntil { service.paused }
+        _ = try await dashboard.distribution(.list, on: mac, beginActivity: activities.begin)
+        #expect(activities.started == 2 && activities.active == 0)
+        #expect(host.activities.started == 2 && host.activities.active == 1)
+        await manager.shutdown()
+        #expect(host.activities.active == 0)
+        let restored = DistributionManager(root: root, service: service)
+        #expect(restored.ledger.runs.first?.status == "Archive interrupted")
+        await dashboard.shutDown()
     }
 
     @Test func archiveMessagesRemainCompatibleWithEarlierPeers() async throws {
@@ -250,13 +349,13 @@ struct DistributionTests {
         }
     }
 
-    private func archiveRunner(at root: URL, script: String) async throws
+    private func archiveRunner(at root: URL, activities: RunActivityCounter = RunActivityCounter(), script: String) async throws
         -> (HostSettingsModel, URL, PairedMac, NWEndpoint, Task<Void, any Error>) {
         let installation = HostInstallation(homeDirectory: root)
         let runner = HostSettingsModel(installation: installation,
             management: HostManagement(store: MemorySecretStore(), name: "Studio", advertises: false),
             managedMacs: PairedMacs(store: MemorySecretStore(), name: "Studio", role: .manager, browses: false),
-            installedXcodes: { [] })
+            installedXcodes: { [] }, beginActivity: activities.begin)
         runner.storageDidBecomeAvailable(try installation.initializeStorage())
         runner.hostState = .running
         try await runner.pool.configure(maximumConcurrentJobs: 1)
@@ -271,15 +370,19 @@ struct DistributionTests {
         let tool = root.appending(path: "xcodebuild")
         try Data("#!/bin/sh\n\(script)\n".utf8).write(to: tool)
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: tool.path)
-        let (mac, endpoint, listener) = try await archiveListener { job, reply, next in
-            try await runner.acceptArchive(job, xcodebuild: tool.path, next: next, reply: reply)
+        let (mac, endpoint, listener) = try await distributionListener { request, reply, next in
+            guard case .buildArchive(let job) = request else { throw HostLinkError.unexpectedReply }
+            try await runner.acceptArchive(job, xcodebuild: tool.path, next: next) { response in
+                #expect(activities.active == 1)
+                try await reply(response)
+            }
         }
         return (runner, source, mac, endpoint, listener)
     }
 
-    private func archiveListener(
+    private func distributionListener(
         handle: @escaping @MainActor @Sendable (
-            ArchiveJob, _ reply: @escaping @Sendable (HostLinkReply) async throws -> Void,
+            HostLinkRequest, _ reply: @escaping @Sendable (HostLinkReply) async throws -> Void,
             _ next: @escaping @Sendable () async throws -> HostLinkRequest
         ) async throws -> Void
     ) async throws -> (PairedMac, NWEndpoint, Task<Void, any Error>) {
@@ -290,8 +393,7 @@ struct DistributionTests {
         let listener = Task {
             try await HostLink.listen(key: key, identity: mac.id.uuidString, advertising: nil,
                                       ready: { port.yield($0) }, connected: { _ in }) { request, reply, next in
-                guard case .buildArchive(let job) = request else { throw HostLinkError.unexpectedReply }
-                try await handle(job, reply, next)
+                try await handle(request, reply, next)
             }
         }
         var iterator = ports.makeAsyncIterator()
@@ -304,7 +406,8 @@ struct DistributionTests {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let pids = root.appending(path: "pids")
-        let (runner, source, mac, endpoint, listener) = try await archiveRunner(at: root, script: """
+        let activities = RunActivityCounter()
+        let (runner, source, mac, endpoint, listener) = try await archiveRunner(at: root, activities: activities, script: """
         sleep 90 &
         echo "$$ $!" > '\(pids.path)'
         wait
@@ -312,6 +415,7 @@ struct DistributionTests {
         defer { listener.cancel() }
         let key = try mac.pairing.symmetricKey
         let job = ArchiveJob(run().plan)
+        #expect(activities.started == 0)
         var ended = false
         let build = Task {
             defer { ended = true }
@@ -336,6 +440,7 @@ struct DistributionTests {
         let processes = try String(contentsOf: pids, encoding: .utf8).split(whereSeparator: \.isWhitespace).compactMap { Int32($0) }
         try #require(processes.count == 2)
         #expect(try await runner.pool.status()?.activeJobCount == 1)
+        #expect(activities.active == 1)
         build.cancel()
         if case .failure(let error) = await build.result {
             if !disconnect {
@@ -345,6 +450,8 @@ struct DistributionTests {
         } else { Issue.record("The cancelled archive succeeded") }
         try await waitUntil { processes.allSatisfy { kill($0, 0) == -1 && errno == ESRCH } }
         try await waitUntil { try await runner.pool.status()?.activeJobCount == 0 }
+        try await waitUntil { activities.active == 0 }
+        #expect(activities.started == 1)
         let next = try await runner.archiveSlot()
         try await next.withDescriptor { _ in }
     }
@@ -359,7 +466,8 @@ struct DistributionTests {
         try file.close()
         var receivedChunk = false
         var ended: ContinuousClock.Instant?
-        let (mac, endpoint, listener) = try await archiveListener { _, reply, next in
+        let (mac, endpoint, listener) = try await distributionListener { request, reply, next in
+            guard case .buildArchive = request else { throw HostLinkError.unexpectedReply }
             try await reply(.archiveEvent(.accepted(supportsCancellation: true)))
             guard case .archiveChunk(let data) = try await next(), !data.isEmpty else { throw HostLinkError.unexpectedReply }
             receivedChunk = true
@@ -394,7 +502,8 @@ struct DistributionTests {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let workspace = root.appending(path: "workspace")
-        let (_, source, mac, endpoint, listener) = try await archiveRunner(at: root, script: """
+        let runnerActivity = RunActivityCounter()
+        let (_, source, mac, endpoint, listener) = try await archiveRunner(at: root, activities: runnerActivity, script: """
         pwd > '\(workspace.path)'
         echo "First line"
         printf 'TOKEN=%070000d\\n' 0
@@ -434,22 +543,30 @@ struct DistributionTests {
         exit 65
         """)
         defer { listener.cancel() }
-        let initial = run()
-        let ledger = DistributionLedger(environments: [initial.plan.environment])
+        let ledger = DistributionLedger(environments: [environment()])
         let file = root.appending(path: "Distribution.json")
         try JSONEncoder().encode(ledger).write(to: file)
+        let host = Host()
+        let dashboard = UUID()
+        host.paired = [dashboard]
         let service = Service()
         service.archive = { plan, result in
-            try await LocalDistributionService.remote(ArchiveJob(plan), source: source, to: result, mac: mac, endpoint: endpoint) { _ in }
+            try await LocalDistributionService.remote(ArchiveJob(plan), source: source, to: result, mac: mac, endpoint: endpoint) { _ in
+                #expect(host.activities.active == 1 && runnerActivity.active == 1)
+            }
         }
         let manager = DistributionManager(root: root, service: service)
-        try await manager.execute(initial) { _ in }
+        let offer = try await manager.answer(.prepare(17), from: dashboard, settings: host)
+        let plan = try #require(offer.plan)
+        _ = try await manager.answer(.start(plan), from: dashboard, settings: host)
+        try await waitUntil { manager.ledger.runs.first?.stage == .buildFailed }
+        #expect(host.activities.started == 1 && host.activities.active == 0)
+        try await waitUntil { runnerActivity.active == 0 }
+        #expect(runnerActivity.started == 1)
         let path = try String(contentsOf: workspace, encoding: .utf8).trimmingCharacters(in: .newlines)
         #expect(!FileManager.default.fileExists(atPath: path))
-        let host = Host()
-        host.paired = [initial.operatorID]
         let restored = DistributionManager(root: root, service: service)
-        let list = try await restored.answer(.list, from: initial.operatorID, settings: host)
+        let list = try await restored.answer(.list, from: dashboard, settings: host)
         let failed = try #require(list.runs.first)
         #expect(failed.stage == .buildFailed && failed.message?.contains("Archive failed") == true)
         #expect(failed.output?.step == "Archive" && failed.output?.truncated == true)
@@ -458,7 +575,7 @@ struct DistributionTests {
         for data in try [JSONEncoder().encode(list), JSONEncoder().encode(history)] {
             #expect(!String(decoding: data, as: UTF8.self).contains("missing argument"))
         }
-        let reply = try await restored.answer(.output(failed.id), from: initial.operatorID, settings: host)
+        let reply = try await restored.answer(.output(failed.id), from: dashboard, settings: host)
         let output = try #require(reply.output)
         #expect(try restored.output(for: failed.id, settings: host) == output)
         #expect(output.contains("Building Project") && output.contains("Project.swift:12: error: missing argument"))
@@ -575,26 +692,38 @@ struct DistributionTests {
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
         let service = Service()
-        let initial = run()
-        let settings = DistributionLedger(environments: [initial.plan.environment])
+        let settings = DistributionLedger(environments: [environment()])
         try JSONEncoder().encode(settings).write(to: root.appending(path: "Distribution.json"))
         let manager = DistributionManager(root: root, service: service)
-        try await manager.execute(initial) { _ in }
-        var archive = try #require(manager.ledger.runs.first)
+        let host = Host()
+        let dashboard = UUID()
+        host.paired = [dashboard]
+        let offer = try await manager.answer(.prepare(17), from: dashboard, settings: host)
+        let plan = try #require(offer.plan)
+        _ = try await manager.answer(.start(plan), from: dashboard, settings: host)
+        try await waitUntil { manager.ledger.runs.first?.stage == .archived }
+        let archive = try #require(manager.ledger.runs.first)
         #expect(archive.canUpload && archive.stage == .archived)
+        #expect(host.activities.started == 1 && host.activities.active == 0)
         #expect(archive.runner == "Private Mac")
         #expect(service.uploads == 0)
-        #expect(try manager.ledger.nextNumber(for: initial.plan.environment, latest: 2) == 4)
+        #expect(try manager.ledger.nextNumber(for: plan.environment, latest: 2) == 4)
         service.refuse = true
-        archive.plan.delivery = .standard
-        archive.stage = .preparing
-        try await manager.execute(archive) { _ in }
-        var retry = try #require(manager.ledger.runs.first)
+        let upload = DistributionRequest.upload(archive.id, .standard)
+        _ = try await manager.answer(upload, from: dashboard, settings: host)
+        try await waitUntil { manager.ledger.runs.first?.stage == .failed }
+        let retry = try #require(manager.ledger.runs.first)
         #expect(retry.canUpload && retry.stage == .failed)
+        #expect(host.activities.started == 2 && host.activities.active == 0)
         service.refuse = false
         service.disconnect = true
-        retry.stage = .preparing
-        try await manager.execute(retry) { _ in }
+        service.pause = .sending
+        _ = try await manager.answer(upload, from: dashboard, settings: host)
+        try await waitUntil { service.paused }
+        #expect(host.activities.started == 3 && host.activities.active == 1)
+        service.pause = nil
+        try await waitUntil { manager.ledger.runs.first?.stage == .unknown }
+        #expect(host.activities.active == 0)
         let restored = DistributionManager(root: root, service: service)
         let unknown = try #require(restored.ledger.runs.first)
         #expect(!unknown.canUpload && unknown.stage == .unknown)
@@ -615,6 +744,7 @@ struct DistributionTests {
         #expect(restored.issue == nil)
         #expect(restored.ledger.runs.first?.stage == .ready)
         #expect(service.builds == 1 && service.uploads == 1)
+        #expect(host.activities.started == 3 && host.activities.active == 0)
     }
 
     @Test func retainedArchivesStayAvailableOutsideRecentHistory() throws {

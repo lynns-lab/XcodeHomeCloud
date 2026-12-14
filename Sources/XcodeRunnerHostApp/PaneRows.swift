@@ -19,13 +19,17 @@ struct HostStatusRows: View {
     let settings: HostSettingsReport
 
     var body: some View {
-        LabeledContent("Status") {
+        let reason = settings.runnerUnavailableReason
+        let status = settings.overviewStatus
+        LabeledContent("Host") {
             Label {
                 Text(settings.stateTitle)
             } icon: {
-                Image(systemName: settings.stateSymbol).foregroundStyle(Color(nsColor: settings.stateTint))
+                Image(systemName: status.symbol).foregroundStyle(Color(nsColor: status.color))
             }
         }
+        if let warning = status.warning { ErrorText(warning) }
+        if let reason { ErrorText(reason) }
         if let simulator = settings.poolStatus, !settings.workloadStatuses.isEmpty {
             count("Simulator jobs", simulator)
             if let macOS = settings.workloadStatuses[RunnerWorkload.macOS.rawValue] { count("macOS builds and tests", macOS) }
@@ -33,9 +37,11 @@ struct HostStatusRows: View {
         } else {
             LabeledContent("Xcode jobs") { Text(settings.jobSummary).monospacedDigit() }
         }
-        Text(settings.admissionMessage).font(.callout).foregroundStyle(.secondary)
-        if let error = settings.storageError { ErrorText(error) }
-        if let error = settings.poolError { ErrorText(error) }
+        if let message = settings.admissionMessage {
+            Text(message).font(.callout).foregroundStyle(.secondary)
+        }
+        if let error = settings.storageError, error != reason { ErrorText(error) }
+        if let error = settings.poolError, error != reason { ErrorText(error) }
     }
 
     private func count(_ label: LocalizedStringKey, _ status: HostExecutionPool.Status) -> some View {
@@ -56,37 +62,173 @@ extension HostSettingsReport {
     var stateSymbol: String { showsPaused ? "pause.circle.fill" : hostState.systemImage }
     var stateTint: NSColor { showsPaused ? .secondaryLabelColor : hostState.tint }
 
-    /// Sidebar activity uses running jobs even when the queue has reserved the remaining capacity.
-    var runnerActivityTitle: String {
-        if let activeVMJobs, activeVMJobs > 0, let vm = publicVM,
-           isPaused || vm.details?.isPaused == true || vm.details?.vmCount == 0 {
-            return "\(nativeActivityTitle) · \(activeVMJobs) VM jobs finishing"
+    var overviewStatus: SidebarRow.Status {
+        if poolError != nil || runnerSlots.poolNeedsSetup || (hostState == .running && runnerSlots.state == "unavailable") {
+            return .needsAttention(nil)
         }
-        guard !isPaused, let vm = publicVM, (vm.details?.vmCount ?? 0) > 0 else { return nativeActivityTitle }
-        if jobCounts?.limit == 0, hostState == .running, poolError == nil { return vm.state.rawValue }
-        let available = vm.readyCount == 1 ? "1 VM ready" : "\(vm.readyCount) VMs ready"
-        return "\(nativeActivityTitle) · \(available)"
+        if let warning = runnerSlots.capacityWarning(in: self) { return .needsAttention(warning) }
+        return .init(symbol: stateSymbol, color: stateTint)
     }
 
-    private var nativeActivityTitle: String {
-        if runnerSlots.state == "unknown" || runnerSlots.state == "unavailable" {
-            return runnerSlots.reason ?? runnerSlots.state.capitalized
+    var runnerUnavailableReason: String? {
+        guard runnerSlots.state == "unknown" || runnerSlots.state == "unavailable",
+              !runnerSlots.poolNeedsSetup, !runnerSlots.isChecking(in: self),
+              runnerSlots.reason != stateTitle else { return nil }
+        if runnerSlots.repeatsPoolError(poolError) { return nil }
+        return runnerSlots.activity
+    }
+
+    var runnerServiceWarning: String? {
+        if runnerScanError != nil { return "Could not check GitHub runners." }
+        let count = runners.count(where: \.needsAttention)
+        guard count > 0 else { return nil }
+        return count == 1 ? "1 GitHub runner needs attention." : "\(count) GitHub runners need attention."
+    }
+
+    fileprivate var jobWarnings: [String] {
+        var warnings = [runnerServiceWarning, vmError].compactMap { $0 }
+        if vmSetup != nil, (poolStatus?.configuration.vmCount ?? 0) > 0 {
+            warnings.append("Set Public VMs to Off and save before setting up a new image.")
         }
-        guard hostState == .running else { return stateTitle }
-        guard let counts = jobCounts, poolError == nil else { return isPaused ? "Paused" : jobSummary }
-        let running = counts.active
-        if isPaused { return running == 0 ? "Paused" : "Paused · \(running) running" }
-        if counts.waiting > 0 { return "\(running) running · \(counts.waiting) waiting" }
-        if running == 0 {
-            if counts.limit == 0 { return "Disabled" }
-            if workloadStatuses[RunnerWorkload.macOS.rawValue]?.configuration.maximumConcurrentJobs == 0 {
-                return "macOS disabled"
-            }
-            return "Idle"
+        if let xcodeError { warnings.append(xcodeError) }
+        else if savedXcodeIsMissing { warnings.append("The saved Xcode is no longer installed.") }
+        if let buildServiceError { warnings.append(buildServiceError) }
+        else if savedBuildServiceIsMissing { warnings.append("The saved build service is missing.") }
+        if jobOptionsReadError != nil { warnings.append("Could not read job defaults.") }
+        return warnings
+    }
+}
+
+private extension RunnerSlots {
+    // The wire format uses "unknown" for a pending read, an unconfigured pool and a failed read.
+    func isChecking(in report: HostSettingsReport?) -> Bool {
+        state == "unknown" && report?.hasLoadedPoolStatus == false && reason == "No runner slot report."
+    }
+
+    var poolNeedsSetup: Bool { state == "unknown" && reason == "No pool status." }
+
+    func repeatsPoolError(_ error: String?) -> Bool {
+        // The settings report adds context to the same underlying error returned by the slot probe.
+        guard state == "unknown", let reason, let error else { return false }
+        return error == reason || error.hasSuffix(": \(reason)")
+    }
+
+    func capacityWarning(in report: HostSettingsReport?) -> String? {
+        guard state == "unknown", !isChecking(in: report) else { return nil }
+        return poolNeedsSetup ? HostSettingsReport.poolSetupMessage : "Could not check runner capacity."
+    }
+}
+
+private extension PublicRunnerStatus {
+    var needsAttention: Bool {
+        guard state != .offline else { return false }
+        return state == .failed || details?.slots?.contains { $0.state == .failed } == true
+    }
+
+    var warnings: [String] {
+        guard state != .offline else { return [] }
+        var warnings = needsAttention ? ["A public VM needs attention."] : []
+        for repository in details?.repositories ?? [] {
+            if let error = repository.error { warnings.append("\(repository.fullName): \(error)") }
         }
-        let limit = counts.limit
-        if running > limit { return "\(running) running · Limit \(limit)" }
-        return "\(running) of \(limit) slots in use"
+        return warnings
+    }
+}
+
+private extension SidebarRow.Status {
+    static func needsAttention(_ warning: String?) -> Self {
+        .init(symbol: HostState.needsAttention.systemImage, color: HostState.needsAttention.tint, warning: warning)
+    }
+}
+
+extension RunnerSettingsRow {
+    var needsAttention: Bool {
+        configurationError != nil || [.failed, .stopped, .individualService].contains(state)
+    }
+}
+
+/// The title uses the live sample, then the online settings report, then the connection.
+/// A saved pause can mask a startup problem, so the reported host state takes precedence over "Paused".
+/// Status flags connection problems and failures that can prevent jobs from starting or finishing.
+/// Warnings exclude pending checks, errors limited to editing settings and deferred cleanup.
+@MainActor
+struct RunnerActivity {
+    let sample: RunnerMacStatus?
+    let report: HostSettingsReport?
+    var connection: PairedMacs.Status = .online
+
+    private var slots: RunnerSlots? { sample?.slots ?? report?.runnerSlots }
+    private var vm: PublicRunnerStatus? { sample?.publicVM ?? report?.publicVM }
+
+    private var nativeTitle: String {
+        guard let slots else { return connection.title }
+        if slots.state == "paused", let report, report.hostState != .running { return report.stateTitle }
+        if slots.isChecking(in: report) { return PairedMacs.Status.checking.title }
+        if slots.poolNeedsSetup { return "Execution pool not configured" }
+        if let error = report?.poolError, slots.repeatsPoolError(error) { return error }
+        return slots.activity
+    }
+
+    var title: String {
+        let dedicated = sample?.isDedicatedVM == true
+        guard let vm else { return nativeTitle }
+        if vm.state == .offline { return dedicated ? vm.state.rawValue : nativeTitle }
+        let paused = slots?.state == "paused"
+        let draining = paused || vm.details?.isPaused == true || vm.details?.vmCount == 0
+        let finishing = draining ? report?.activeVMJobs ?? 0 : 0
+        let showsCapacity = finishing == 0 && !paused && (vm.details?.vmCount ?? 0) > 0
+        let nativeDisabled = showsCapacity && slots?.state == "busy" && slots?.limit == 0
+            && slots?.active == 0 && slots?.waiting == 0
+        let showsVMState = dedicated || nativeDisabled
+
+        var parts: [String] = []
+        if !dedicated { parts.append(nativeDisabled ? "Native jobs disabled" : nativeTitle) }
+        if showsVMState { parts.append(vm.state.rawValue) }
+        let showFailure = vm.needsAttention && !(showsVMState && vm.state == .failed)
+        if showFailure { parts.append("VM needs attention") }
+        if finishing > 0 {
+            parts.append(finishing == 1 ? "1 VM job finishing" : "\(finishing) VM jobs finishing")
+        } else if showsCapacity, vm.details?.slots?.isEmpty == false {
+            let ready = vm.readyCount
+            if !showFailure || ready > 0 { parts.append(ready == 1 ? "1 VM ready" : "\(ready) VMs ready") }
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    var status: SidebarRow.Status {
+        var warnings: [String] = []
+        func add(_ message: String?) {
+            if let message, !warnings.contains(message) { warnings.append(message) }
+        }
+        let disconnected = connection != .online && connection != .checking
+        if disconnected {
+            if case .unreachable(let reason) = connection { add(reason) }
+            else { add(connection.title) }
+        } else {
+            add(report?.poolError ?? slots?.capacityWarning(in: report))
+        }
+        for message in report?.jobWarnings ?? [] { add(message) }
+        for message in vm?.warnings ?? [] { add(message) }
+        let unavailable = slots?.state == "unavailable" && sample?.isDedicatedVM != true
+            && (report?.hostState == .running || (report == nil && connection == .online))
+        let needsAttention = !warnings.isEmpty || unavailable
+        let title = nativeTitle
+        if let report, report.hostState != .running,
+           report.hostState != .waitingForStorage || title != report.stateTitle {
+            add(report.storageError ?? report.stateTitle)
+        }
+        warnings.removeAll { $0 == title }
+        let warning = warnings.isEmpty ? nil : warnings.joined(separator: " ")
+        if disconnected { return .init(symbol: connection.systemImage, color: connection.tint, warning: warning) }
+        if needsAttention { return .needsAttention(warning) }
+        if let report, report.hostState != .running {
+            return .init(symbol: report.stateSymbol, color: report.stateTint, warning: warning)
+        }
+        if slots?.state == "paused" || (sample?.isDedicatedVM == true && vm?.state == .paused) {
+            return .init(symbol: "pause.circle.fill", color: .secondaryLabelColor)
+        }
+        let state: PairedMacs.Status = slots?.isChecking(in: report) == true ? .checking : connection
+        return .init(symbol: state.systemImage, color: state.tint)
     }
 }
 

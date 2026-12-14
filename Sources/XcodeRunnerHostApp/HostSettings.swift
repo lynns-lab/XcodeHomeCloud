@@ -235,11 +235,13 @@ extension HostSettingsReport {
     /// Whether the host runs and takes no new jobs, which is not a problem to solve.
     var showsPaused: Bool { isPaused && hostState == .running }
 
-    var admissionMessage: String {
+    static let poolSetupMessage = "Set a limit to configure the shared execution pool."
+
+    var admissionMessage: String? {
         if showsPaused { return "Runner services stop after the jobs that they run, and no new jobs start." }
         if !hasLoadedPoolStatus { return "Checking the execution pool…" }
-        if poolError != nil { return "The execution pool is unavailable." }
-        guard let poolStatus else { return "Set a limit to configure the shared execution pool." }
+        if poolError != nil { return nil }
+        guard let poolStatus else { return Self.poolSetupMessage }
         let queues = [poolStatus] + workloadStatuses.values
         if queues.contains(where: { $0.configuration.maximumConcurrentJobs == 0 && $0.activeJobCount > 0 }) {
             return "Existing jobs will finish. Disabled workloads accept no new jobs until you raise their limits."
@@ -473,6 +475,7 @@ final class HostSettingsModel {
     private let listInstalledXcodes: @Sendable () -> [InstalledXcode]
     /// Runs the builds and tests that dashboards send to this Mac.
     let operations: RemoteOperations
+    let beginActivity: RunActivity.Begin
     let repositoryStore: (Int) -> any SecretStore
     @ObservationIgnored lazy var distribution = DistributionManager(root: installation.hostRoot.appending(path: "Distribution"), service: LocalDistributionService(settings: self))
     private(set) var runnerEnvironment: RunnerEnvironment.Detection?
@@ -623,6 +626,7 @@ final class HostSettingsModel {
             store: KeychainSecretStore.managingHost(hostRoot: installation.hostRoot), name: HostPane.macName
         )
         self.management = hostManagement
+        self.beginActivity = beginActivity
         self.operations = RemoteOperations(installation: installation, tool: operationTool, runnerName: hostManagement.name,
                                            keepaliveTimeout: operationKeepaliveTimeout, beginActivity: beginActivity)
         self.github = github ?? GitHubHostSettings(detectEnvironment: { installation in
