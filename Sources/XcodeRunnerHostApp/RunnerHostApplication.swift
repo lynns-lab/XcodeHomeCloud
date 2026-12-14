@@ -561,6 +561,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate {
     private var poolMonitoring: Task<Void, Never>?
     private var simulatorMaintenance: Task<Void, Never>?
     private var resourceMonitoring: Task<Void, Never>?
+    private var jobStorageMonitoring: Task<Void, Never>?
     private var volumeMonitoring: Task<Void, Never>?
     private var githubMonitoring: Task<Void, Never>?
     private var remoteOperationMaintenance: Task<Void, Never>?
@@ -667,6 +668,12 @@ private final class RunnerHost: NSObject, NSApplicationDelegate {
                 settings.storageDidBecomeAvailable(storage)
                 settings.hostState = .running
                 startRunnerMonitoring()
+                jobStorageMonitoring = Task {
+                    while !Task.isCancelled {
+                        settings.jobStorage = await RunnerStorageSample.read(in: storage.directory)
+                        do { try await Task.sleep(for: RunnerStorageSample.interval) } catch { return }
+                    }
+                }
                 let cache = storage.compilationCacheDirectory
                 let maintenance = CompilationCacheMaintenance(directory: cache)
                 compilationCacheMaintenance = Task {
@@ -965,6 +972,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate {
         for task in queueReads.values { task.cancel() }
         simulatorMaintenance?.cancel()
         resourceMonitoring?.cancel()
+        jobStorageMonitoring?.cancel()
         volumeMonitoring?.cancel()
         githubMonitoring?.cancel()
         remoteOperationMaintenance?.cancel()

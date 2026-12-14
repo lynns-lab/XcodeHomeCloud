@@ -86,6 +86,7 @@ struct PublicRunnerStatus: Codable, Equatable, Sendable {
         let cpuCount: Int
         let memoryBytes: UInt64
         let volumeFreeBytes: Int64?
+        var volumeUUID: String?
         let guest: Guest?
         var hostSample: RunnerMetricSample
         var isPaused: Bool?

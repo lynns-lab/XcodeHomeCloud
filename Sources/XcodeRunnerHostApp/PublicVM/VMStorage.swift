@@ -7,11 +7,6 @@ import XcodeRunnerHostSupport
 /// The service command identifies the installation. The selected disks can move independently of it.
 @MainActor @Observable
 final class VMStorage {
-    @concurrent static func availableBytes(in folder: URL) async -> Int64? {
-        let free = try? folder.resourceValues(forKeys: [.volumeAvailableCapacityKey]).volumeAvailableCapacity
-        return free.map(Int64.init)
-    }
-
     private struct Location: Codable, Equatable, Sendable {
         let directory: URL
         let volume: String

@@ -2437,6 +2437,7 @@ struct HostPairingTests {
         try runner.saveJobOptions([.environment: ownDefaults.environment])
         let managed = try await pair(host.managedMacs, with: runner.management)
         try await waitUntil { runner.management.managementPort != nil }
+        runner.jobStorage = .init(startedAt: .now, freeBytes: 0, volumeUUID: nil)
         await host.managedMacs.checkStatus(of: managed.id, at: try local(runner.management.managementPort))
 
         // The dashboard pairs with the host only, and lists the Mac that the host manages.
@@ -2450,6 +2451,7 @@ struct HostPairingTests {
         let row = try #require(window.sidebarGroups.last?.rows.last)
         #expect(row.subtitle == runner.runnerSlots.activity)
         #expect(row.status?.symbol == HostSettingsReport(runner).stateSymbol)
+        #expect(row.status?.warning?.contains("Job storage") != true)
         window.runnerInventory = nil
         #expect(window.sidebarGroups.last?.rows.last?.subtitle == dashboard.status(of: shown.id).title)
 
@@ -2457,6 +2459,8 @@ struct HostPairingTests {
         let macs = dashboard.macsManaged(by: shown.id)
         #expect(macs.listedMacs == [managed.listed])
         #expect(macs.status(of: managed.id) == .online)
+        #expect(window.sidebarGroups.last?.rows.last?.status?.warning?.contains("Job storage is low on space") == true)
+        runner.jobStorage = nil
         #expect(runner.management.dashboards.isEmpty)
 
         let overview = OverviewModel(hosts: dashboard, host: shown, addMac: {})

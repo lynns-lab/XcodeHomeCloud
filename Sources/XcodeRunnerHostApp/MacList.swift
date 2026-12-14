@@ -38,6 +38,7 @@ protocol MacList: AnyObject, Observable {
     var role: PairingRole { get }
     /// The Mac that is paired with these Macs: this Mac, or the host that a dashboard reaches them through.
     var pairedWith: MacReference { get }
+    var relayIsOnline: Bool { get }
     var listedMacs: [ListedMac] { get }
     var message: String? { get }
     func nativeStatus(of id: HostPairing.ID) -> PairedMacs.Status
@@ -79,6 +80,8 @@ protocol MacList: AnyObject, Observable {
 }
 
 extension MacList {
+    var relayIsOnline: Bool { true }
+
     func status(of id: HostPairing.ID) -> PairedMacs.Status {
         if let vm = settings(of: id)?.publicVM, vm.state != .offline { return .online }
         return nativeStatus(of: id)
@@ -94,7 +97,7 @@ extension MacList {
     func runnerActivity(of id: HostPairing.ID, sample: RunnerMacStatus?) -> RunnerActivity {
         let connection = status(of: id)
         let report = connection == .online ? settings(of: id)?.report : nil
-        return RunnerActivity(sample: sample, report: report, connection: connection)
+        return RunnerActivity(sample: sample, report: report, connection: connection, relayIsOnline: relayIsOnline)
     }
 
     func runnerStatus(of mac: ListedMac) -> RunnerMacStatus {
