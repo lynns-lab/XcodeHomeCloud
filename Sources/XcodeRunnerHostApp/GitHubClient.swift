@@ -577,7 +577,7 @@ struct GitHubClient: Sendable {
     }
 
     func workflowJobs(in repository: GitHubRepository, file: WorkflowFile, accessToken: String,
-                      quota: QueueQuota) async -> Result<[WorkflowJobDefinition], WorkflowFailure> {
+                      quota: QueueQuota) async throws -> [WorkflowJobDefinition] {
         struct Contents: Decodable {
             let type: String
             let encoding: String?
@@ -592,24 +592,20 @@ struct GitHubClient: Sendable {
                 try JSONDecoder().decode(Contents.self, from: $0)
             }
             let contents = page.contents
-            guard contents.type == "file" else { return .failure(.missing) }
-            guard contents.encoding != "none", (contents.size ?? 0) <= 1024 * 1024 else { return .failure(.tooLarge) }
+            guard contents.type == "file" else { throw WorkflowFailure.missing }
+            guard contents.encoding != "none", (contents.size ?? 0) <= 1024 * 1024 else { throw WorkflowFailure.tooLarge }
             guard contents.encoding == "base64", let content = contents.content,
                   let bytes = Data(base64Encoded: content.filter { !$0.isNewline }), !bytes.isEmpty,
-                  let workflow = String(data: bytes, encoding: .utf8) else { return .failure(.decoding) }
-            return .success(try WorkflowJobDefinitions.read(workflow))
-        } catch GitHubError.response(401, _), GitHubError.response(403, _) {
-            return .failure(.accessDenied)
+                  let workflow = String(data: bytes, encoding: .utf8) else { throw WorkflowFailure.decoding }
+            return try WorkflowJobDefinitions.read(workflow)
+        } catch GitHubError.response(403, _) {
+            throw WorkflowFailure.accessDenied
         } catch GitHubError.response(404, _) {
-            return .failure(.missing)
-        } catch is QueueQuota.Pause {
-            return .failure(.paused)
+            throw WorkflowFailure.missing
         } catch is DecodingError {
-            return .failure(.decoding)
+            throw WorkflowFailure.decoding
         } catch is WorkflowJobDefinitions.Unsupported {
-            return .failure(.unsupported)
-        } catch {
-            return .failure(.unavailable)
+            throw WorkflowFailure.unsupported
         }
     }
 

@@ -187,15 +187,16 @@ struct GitHubClientTests {
         ])
         let client = await transport.client
         let quota = GitHubClient.QueueQuota()
-        let jobs = try await client.workflowJobs(in: repository, file: file, accessToken: "token", quota: quota).get()
+        let jobs = try await client.workflowJobs(in: repository, file: file, accessToken: "token", quota: quota)
         #expect(jobs.map(\.id) == ["build"])
         let first = try #require(await transport.requests.first)
         #expect(first.url?.query == "ref=\(sha)")
         #expect(first.httpMethod == "GET")
         #expect(first.value(forHTTPHeaderField: "Accept") == "application/vnd.github+json")
         #expect(first.value(forHTTPHeaderField: "Authorization") == "Bearer token")
-        guard case .failure(.paused) = await client.workflowJobs(in: repository, file: file, accessToken: "token", quota: quota)
-        else { throw HostLinkError.unexpectedReply }
+        await #expect(throws: GitHubClient.QueueQuota.Pause.self) {
+            try await client.workflowJobs(in: repository, file: file, accessToken: "token", quota: quota)
+        }
         await #expect(throws: GitHubClient.QueueQuota.Pause.self) { try await quota.check() }
         #expect(await transport.requests.count == 2)
     }
@@ -213,10 +214,10 @@ struct GitHubClientTests {
         let attempt = GitHubClient.AttemptState(runAttempt: 1, status: nil, conclusion: nil, path: ".github/workflows/ci.yml",
                                                 headSha: String(repeating: "1", count: 40))
         let file = try #require(GitHubClient.WorkflowFile(attempt: attempt))
-        let result = await transport.client.workflowJobs(in: .init(id: 7, fullName: "owner/Project"), file: file,
-                                                          accessToken: "token", quota: .init())
-        guard case .failure(let failure) = result else { throw HostLinkError.unexpectedReply }
-        #expect(failure == reason)
+        await #expect(throws: reason) {
+            try await transport.client.workflowJobs(in: .init(id: 7, fullName: "owner/Project"), file: file,
+                                                     accessToken: "token", quota: .init())
+        }
     }
 
     @Test func actionJobsReadEachTimestampIndependently() async throws {

@@ -31,7 +31,8 @@ struct ActionJobGraph: Codable, Equatable, Sendable {
         for definition in definitions {
             let id = definition.id
             let name = definition.name ?? id
-            let skipped = name.contains("${{") && byName[name]?.first?.conclusion == "skipped" && definition.canMatch
+            // GitHub can skip a job before expanding its name or adding the default matrix suffix.
+            let skipped = definition.canMatch && byName[name]?.first?.conclusion == "skipped"
             var names: Set<String>
             if let exact = definition.names(matching: observed, upTo: longest) {
                 names = exact

@@ -180,6 +180,30 @@ struct ActionJobGraphTests {
         }
     }
 
+    @Test func matchesAnUnnamedMatrixByIDOnlyWhenSkippedAndUnambiguous() throws {
+        let yaml = """
+            jobs:
+              build:
+                strategy:
+                  matrix:
+                    os: [macOS, iOS]
+              test:
+                needs: build
+            """
+        let definitions = try WorkflowJobDefinitions.read(yaml)
+        let jobs = [job(1, "build", skipped: true), job(2, "test")]
+        let graph = ActionJobGraph.resolve(definitions: definitions, jobs: jobs)
+        #expect(graph.jobs.map(\.jobIDs) == [[1], [2]])
+        #expect(graph.reason == nil)
+        #expect(ActionJobDependencies(selected: 2, graph: graph, jobs: jobs)?.needs.first?.job?.id == 1)
+
+        let queued = ActionJobGraph.resolve(definitions: definitions, jobs: [job(1, "build")])
+        #expect(queued.jobs.first?.jobIDs == [])
+        let overlapping = try WorkflowJobDefinitions.read(yaml + "\n  other:\n    name: build")
+        let ambiguous = ActionJobGraph.resolve(definitions: overlapping, jobs: jobs)
+        #expect(ambiguous.jobs.map(\.jobIDs) == [nil, [2], nil])
+    }
+
     @Test(arguments: [
         "matrix: ${{ fromJSON(inputs.matrix) }}",
         "matrix:\n        os: [macOS]\n        include:\n          - os: iOS",
