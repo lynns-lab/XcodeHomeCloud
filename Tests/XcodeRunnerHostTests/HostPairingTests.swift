@@ -694,6 +694,34 @@ struct HostPairingTests {
         #expect(!pane.canSave)
     }
 
+    @Test func aPairedRefreshPreservesTheSeparatorForTheNextRunnerLabel() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let runner = managedMac(at: root)
+        let macs = PairedMacs(store: MemorySecretStore(), name: "Manager", role: .manager, browses: false)
+        defer {
+            await runner.management.shutDown()
+            await macs.shutDown()
+        }
+        let (pane, refresh) = try await runnerPane(for: runner, paired: true, macs: macs)
+        let draft = try #require(pane.draft)
+        draft.runnerLabels = "fast"
+        pane.save()
+        try await waitUntil { !pane.isSaving }
+        #expect(try runner.installation.runnerLabels() == ["fast"])
+
+        draft.runnerLabels += ", "
+        try await refresh()
+        #expect(draft.runnerLabels == "fast, ")
+        #expect(!pane.hasEdits && !pane.canSave)
+
+        draft.runnerLabels += "slow"
+        #expect(pane.hasEdits && pane.canSave)
+        pane.save()
+        try await waitUntil { !pane.isSaving }
+        #expect(try runner.installation.runnerLabels() == ["fast", "slow"])
+    }
+
     @Test func labelSeparatorsDoNotReplaceUnreadLabelsAfterRestart() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

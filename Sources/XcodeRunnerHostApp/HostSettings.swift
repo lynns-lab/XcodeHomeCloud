@@ -482,9 +482,11 @@ final class RunnerSettingsDraft {
     }
 
     func updateLabels(from previous: [String], to saved: [String], wasUnreadable: Bool) {
-        let matches = RunnerLabels.parse(labelsText) == previous
-        if keepsEdit(.runnerLabels, wasUnreadable: wasUnreadable, matchesPrevious: matches) { return }
-        resetLabels(to: saved)
+        let labels = RunnerLabels.parse(labelsText)
+        if keepsEdit(.runnerLabels, wasUnreadable: wasUnreadable, matchesPrevious: labels == previous) { return }
+        touched.remove(.runnerLabels)
+        // A trailing comma starts the next label even though it doesn't change the parsed list yet.
+        if labels != saved { labelsText = RunnerLabels.text(saved) }
     }
 
     func updateXcode(from previous: URL?, to saved: URL?, wasUnreadable: Bool, needsPlaceholder: Bool) {
