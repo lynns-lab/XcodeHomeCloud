@@ -449,7 +449,7 @@ struct RunsView: View {
             while !Task.isCancelled {
                 await browser.loadActions(query.sources) { repository in
                     let request = HostLinkRequest.actions(repository: repository, attempt: nil)
-                    guard case .actionRuns(let list) = try await pairing.dashboardReply(request, from: host) else {
+                    guard case .actionRuns(let list, _, _) = try await pairing.dashboardReply(request, from: host) else {
                         throw HostLinkError.unexpectedReply
                     }
                     return list
