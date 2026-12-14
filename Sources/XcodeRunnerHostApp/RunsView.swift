@@ -1,19 +1,7 @@
 import DistributionKit
 import SwiftUI
 
-private extension HostRun {
-    // The host can finish successfully before the dashboard discovers it can't save the results.
-    @MainActor func includingLocalResult(of job: DashboardJob?) -> Self {
-        guard state == .succeeded, job?.issue != nil else { return self }
-        var run = self
-        run.state = .failed
-        return run
-    }
-}
-
 extension HostRun.State {
-    var isFailure: Bool { self == .failed || self == .interrupted }
-
     var symbol: String {
         switch self {
         case .queued: "clock"
@@ -85,7 +73,7 @@ final class RunBrowser {
             case (.all, _): true
             case (.active, .mac(let run, _)): run.finishedAt == nil
             case (.succeeded, .mac(let run, _)): run.state == .succeeded && !run.skipped
-            case (.failed, .mac(let run, _)): run.state.isFailure
+            case (.failed, .mac(let run, _)): run.state == .failed || run.state == .interrupted
             case (.attention, .mac(let run, _)): run.cleanupWarning == true
             case (.active, .distribution(let run)): run.stage.inProgress
             case (.succeeded, .distribution(let run)): run.stage.succeeded
@@ -239,8 +227,7 @@ final class RunBrowser {
         let local = Dictionary(uniqueKeysWithValues: jobs.map { ($0.id, $0) })
         var items = (report?.distributions ?? []).map(Item.distribution)
         for run in report?.runs ?? [] {
-            let job = local[run.id]
-            items.append(.mac(run.includingLocalResult(of: job), job: job))
+            items.append(.mac(run, job: local[run.id]))
         }
         for source in sources {
             items += (actions[source.id]?.runs ?? []).map { .github(.init(source: source, run: $0)) }
@@ -520,7 +507,7 @@ struct RunsView: View {
             }
             if let selection {
                 if let run = report?.runs.first(where: { $0.id == selection }) {
-                    detail(run.includingLocalResult(of: selectedJob))
+                    detail(run)
                 } else {
                     ContentUnavailableView("Run no longer in history", systemImage: "clock")
                 }
@@ -727,7 +714,9 @@ struct RunsView: View {
                     if let workflow = row.workflow {
                         Text(workflow).truncationMode(.middle)
                     }
-                    if let issue = row.issue { Label(issue, systemImage: "exclamationmark.triangle") }
+                    if let issue = row.issue {
+                        Label(issue, systemImage: "exclamationmark.triangle").foregroundStyle(.red)
+                    }
                     if let duration = row.duration {
                         Spacer(minLength: 0)
                         Text(duration).font(.caption).monospacedDigit().foregroundStyle(.secondary).layoutPriority(1)

@@ -1580,7 +1580,8 @@ struct HostPairingTests {
         #expect(jobs.runMenu.inProgress.isEmpty)
         #expect(jobs.runMenu.icon == .failure)
         let failure = try #require(jobs.runMenu.failures.first)
-        #expect(failure.id == run.id && failure.title == run.title && failure.state == .interrupted)
+        #expect(failure.id == run.id && failure.title == run.title)
+        #expect(failure.status == "Could not complete run")
         browser.filter = .succeeded
         browser.source = .github
         browser.search = "missing"
@@ -3058,13 +3059,22 @@ struct HostPairingTests {
         #expect(browser.history(in: [], jobs: jobs.jobs).submissionMessage == "Could not complete run.")
 
         try FileManager.default.removeItem(at: ignore)
-        let job = jobs.submit(plan, to: shown, installation: installation, endpoint: { _ in endpoint })
+        let connect = AsyncStream<Void>.makeStream()
+        let job = jobs.submit(plan, to: shown, installation: installation) { _ in
+            for await _ in connect.stream {}
+            return endpoint
+        }
         browser.selection = .submitted(.mac(job.id))
         #expect(jobs.quitConfirmation?.message.hasPrefix("1 run you started will stop.") == true)
+        #expect(jobs.runMenu.inProgress.first?.status == "Preparing checkout…")
+        try await waitUntil { job.status.hasPrefix("Connecting to ") }
+        #expect(jobs.runMenu.inProgress.first?.status == job.status)
+        connect.continuation.finish()
         await job.task?.value
         #expect(jobs.quitConfirmation == nil)
         #expect(job.exitCode == 3)
-        #expect(job.isUnopenedFailure && jobs.runMenu.failures.first?.state == .failed)
+        #expect(job.isUnopenedFailure && jobs.runMenu.icon == .failure)
+        #expect(jobs.runMenu.failures.first?.status == "Failed (exit 3)")
         #expect(job.output.contains("--package=. --scheme=App --destination=platform=macOS"))
         let pending = browser.history(in: [], jobs: jobs.jobs)
         #expect(pending.selection == .submitted(.mac(job.id)))
@@ -4388,12 +4398,23 @@ struct HostPairingTests {
         jobs.trimCompleted(for: shown, report: report)
         let issue = try #require(job.issue)
         #expect(issue.contains("InfoAlias"))
-        #expect(job.isUnopenedFailure && jobs.runMenu.failures.first?.state == .failed)
+        #expect(job.isUnopenedFailure && jobs.runMenu.icon == .failure)
+        #expect(jobs.runMenu.failures.first?.status == "Could not complete run")
         let browser = RunBrowser()
         browser.showSubmission(.mac(job.id))
         browser.show(report, selectionAtRequest: browser.selection)
         browser.filter = .failed
-        #expect(browser.history(in: [], jobs: jobs.jobs).visibleID == .mac(job.id))
+        #expect(browser.history(in: [], jobs: jobs.jobs).visibleID == nil)
+        browser.filter = .succeeded
+        let history = browser.history(in: [], jobs: jobs.jobs)
+        #expect(history.visibleID == .mac(job.id))
+        let item = try #require(history.current)
+        #expect(item.row.status == "Succeeded")
+        #expect(item.row.issue == issue && item.row.isUnopenedFailure)
+        job.isDetailVisible = true
+        #expect(jobs.runMenu.icon == .idle)
+        #expect(item.row.status == "Succeeded")
+        #expect(item.row.issue == issue && !item.row.isUnopenedFailure)
         await host.management.shutDown()
     }
 

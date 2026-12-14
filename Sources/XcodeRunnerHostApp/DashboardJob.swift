@@ -139,14 +139,14 @@ final class DashboardJobs: NSObject {
     }
 
     func trimCompleted(for host: PairedMac, report: RunReport) {
-        let states = Dictionary(report.runs.map { ($0.id, $0.state) }, uniquingKeysWith: { first, _ in first })
+        let ids = Set(report.runs.map(\.id))
         jobs.removeAll { job in
             guard job.host.id == host.id else { return false }
-            if let state = states[job.id] {
-                job.reportedState = state
+            if ids.contains(job.id) {
+                job.appeared = true
                 return false
             }
-            return job.task == nil && job.reportedState != nil
+            return job.task == nil && job.appeared
         }
     }
 
@@ -160,7 +160,7 @@ final class DashboardJob: Identifiable {
     let id: HostRun.ID
     let plan: RunPlan
     let host: PairedMac
-    fileprivate var reportedState: HostRun.State?
+    fileprivate var appeared = false
     private(set) var isUnopenedFailure = false
     @ObservationIgnored var isDetailVisible = false {
         didSet { if isDetailVisible { isUnopenedFailure = false } }
@@ -185,21 +185,6 @@ final class DashboardJob: Identifiable {
     var title: String {
         let target = plan.action == .workflow ? plan.source?.lastPathComponent : plan.scheme
         return HostRun.title(action: plan.action.rawValue, target: target)
-    }
-
-    // The local task can finish before the next history read, or fail saving results after the host succeeded.
-    var state: HostRun.State? {
-        guard plan.action != .archive else { return nil }
-        if task != nil {
-            if collecting { return .collecting }
-            switch reportedState {
-            case .queued, .transferring, .running, .collecting: return reportedState
-            default: return .running
-            }
-        }
-        guard exitCode != nil || issue != nil else { return nil }
-        if exitCode == 0 { return .succeeded }
-        return reportedState == .interrupted ? .interrupted : .failed
     }
 
     func stop() {
@@ -230,7 +215,8 @@ final class DashboardJob: Identifiable {
         task = Task {
             defer {
                 task = nil
-                isUnopenedFailure = !Task.isCancelled && !isDetailVisible && state?.isFailure == true
+                let failed = issue != nil || (exitCode != nil && exitCode != 0)
+                isUnopenedFailure = failed && !Task.isCancelled && !isDetailVisible && plan.action != .archive
             }
             do {
                 let input = try plan.invocation()

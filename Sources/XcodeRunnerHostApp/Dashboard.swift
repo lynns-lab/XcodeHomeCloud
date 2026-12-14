@@ -24,7 +24,7 @@ struct RunMenu {
     struct Item {
         let id: HostRun.ID
         let title: String
-        let state: HostRun.State
+        let status: String
     }
 
     static let limit = 5
@@ -40,9 +40,9 @@ struct RunMenu {
     @MainActor init(jobs: [DashboardJob]) {
         var active: [Item] = []
         var unopened: [Item] = []
-        for job in jobs {
-            guard job.task != nil || job.isUnopenedFailure, let state = job.state else { continue }
-            let item = Item(id: job.id, title: job.title, state: state)
+        for job in jobs where job.plan.action != .archive {
+            guard job.task != nil || job.isUnopenedFailure else { continue }
+            let item = Item(id: job.id, title: job.title, status: job.status)
             if job.isUnopenedFailure { unopened.append(item) }
             else { active.append(item) }
         }
@@ -53,7 +53,7 @@ struct RunMenu {
     }
 
     @MainActor func addItems(to menu: NSMenu, target: AnyObject, action: Selector) {
-        func add(_ items: [Item], title: String) {
+        func add(_ items: [Item], title: String, symbol: String) {
             guard !items.isEmpty else { return }
             menu.addItem(.separator())
             menu.addItem(.sectionHeader(title: title))
@@ -61,12 +61,12 @@ struct RunMenu {
                 let item = menu.addItem(withTitle: run.title, action: action, keyEquivalent: "")
                 item.target = target
                 item.representedObject = run.id
-                item.subtitle = run.state.rawValue.capitalized
-                item.image = NSImage(systemSymbolName: run.state.symbol, accessibilityDescription: item.subtitle)
+                item.subtitle = run.status
+                item.image = NSImage(systemSymbolName: symbol, accessibilityDescription: run.status)
             }
         }
-        add(inProgress, title: "In Progress")
-        add(failures, title: "Unopened Failures")
+        add(inProgress, title: "In Progress", symbol: HostRun.State.running.symbol)
+        add(failures, title: "Unopened Failures", symbol: HostRun.State.failed.symbol)
         if remaining > 0 {
             let title = remaining == 1 ? "Show 1 More Run" : "Show \(remaining) More Runs"
             menu.addItem(withTitle: title, action: action, keyEquivalent: "").target = target
