@@ -106,7 +106,10 @@ extension RunnerSettingsRow {
     }
 }
 
-/// The sidebar and All Runners use the same description, with a live capacity sample when available.
+/// The title uses the live sample, then the online settings report, then the connection.
+/// A saved pause can mask a startup problem, so the reported host state takes precedence over "Paused".
+/// The icon prioritizes connection problems, then capacity, runner and VM warnings, host state,
+/// pause and normal operation. The warning explains what the title leaves out.
 @MainActor
 struct RunnerActivity {
     let sample: RunnerMacStatus?
@@ -118,21 +121,19 @@ struct RunnerActivity {
 
     private var nativeTitle: String {
         guard let slots else { return connection.title }
-        if slots.state == "unknown" || slots.state == "unavailable" { return slots.activity }
-        if let report, report.hostState != .running { return report.stateTitle }
+        if slots.state == "paused", let report, report.hostState != .running { return report.stateTitle }
         return slots.activity
     }
 
     var title: String {
         let dedicated = sample?.isDedicatedVM == true
-        if connection != .online, !dedicated { return connection.title }
         guard let vm else { return nativeTitle }
         let paused = slots?.state == "paused"
         let draining = paused || vm.details?.isPaused == true || vm.details?.vmCount == 0
         let finishing = draining ? report?.activeVMJobs ?? 0 : 0
         let showsCapacity = finishing == 0 && !paused && vm.state != .offline && (vm.details?.vmCount ?? 0) > 0
-        let nativeDisabled = showsCapacity && (report == nil || report?.hostState == .running)
-            && slots?.state == "busy" && slots?.limit == 0 && slots?.active == 0 && slots?.waiting == 0
+        let nativeDisabled = showsCapacity && slots?.state == "busy" && slots?.limit == 0
+            && slots?.active == 0 && slots?.waiting == 0
         let showsVMState = dedicated || nativeDisabled
 
         var parts: [String] = []
@@ -150,20 +151,24 @@ struct RunnerActivity {
     }
 
     var status: SidebarRow.Status {
-        let connectionStatus = SidebarRow.Status(symbol: connection.systemImage, color: connection.tint)
-        guard connection == .online else { return connectionStatus }
+        func warning(_ message: String) -> String? { message == nativeTitle ? nil : message }
+
+        if connection != .online {
+            let reason = if case .unreachable(let message) = connection { message } else { connection.title }
+            return .init(symbol: connection.systemImage, color: connection.tint, warning: warning(reason))
+        }
         let vmWarning = vm?.needsAttention == true ? "A public VM needs attention." : nil
         let warnings = [slots?.capacityWarning, report?.runnerServiceWarning, vmWarning].compactMap { $0 }
         if !warnings.isEmpty || (report?.hostState == .running && slots?.state == "unavailable") {
             return .needsAttention(warnings.isEmpty ? nil : warnings.joined(separator: " "))
         }
         if let report, report.hostState != .running {
-            return .init(symbol: report.stateSymbol, color: report.stateTint)
+            return .init(symbol: report.stateSymbol, color: report.stateTint, warning: warning(report.stateTitle))
         }
         if slots?.state == "paused" || (sample?.isDedicatedVM == true && vm?.state == .paused) {
             return .init(symbol: "pause.circle.fill", color: .secondaryLabelColor)
         }
-        return connectionStatus
+        return .init(symbol: connection.systemImage, color: connection.tint)
     }
 }
 

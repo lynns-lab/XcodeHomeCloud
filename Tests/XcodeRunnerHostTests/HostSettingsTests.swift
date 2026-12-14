@@ -284,10 +284,40 @@ struct HostSettingsTests {
         let failed = RunnerActivity(sample: sample, report: report)
         #expect(failed.title == "Needs attention")
         #expect(failed.status.symbol == "exclamationmark.triangle.fill")
+        #expect(failed.status.warning == nil)
         #expect(RunnerActivity(sample: sample, report: nil).title == "Paused")
+
+        let running = RunnerMacStatus(name: "Host", slots: RunnerSlots(state: "busy", limit: 1, active: 1, waiting: 0))
+        let resumed = RunnerActivity(sample: running, report: report)
+        #expect(resumed.title == "1 running")
+        #expect(resumed.status.warning == "Needs attention")
 
         host.setPaused(false)
         #expect(window.sidebarGroups.last?.rows.last?.subtitle == host.storageError)
+    }
+
+    @Test func aFailedSettingsReadLeavesLiveRunnerActivityVisible() {
+        let macs = PairedMacs(store: MemorySecretStore(), name: "Host", role: .manager, browses: false)
+        let mac = ListedMac(id: UUID(), name: "Runner")
+        let slots = RunnerSlots(state: "busy", limit: 2, active: 2, waiting: 1)
+        let sample = RunnerMacStatus(id: mac.id, name: mac.name, slots: slots)
+        let timeout = RunnerActivity(sample: sample, report: nil, connection: .unreachable("The request timed out."))
+        #expect(timeout.title == "2 running · 1 waiting")
+        #expect(timeout.status.symbol == "exclamationmark.triangle.fill")
+        #expect(timeout.status.warning == "The request timed out.")
+
+        let unknown = RunnerSlots(state: "unknown", available: nil, reason: "The request timed out.")
+        let failed = RunnerActivity(sample: RunnerMacStatus(name: mac.name, slots: unknown), report: nil,
+                                    connection: timeout.connection)
+        #expect(failed.title == "The request timed out.")
+        #expect(failed.status.warning == nil)
+
+        for fallback in [nil, macs.runnerStatus(of: mac)] {
+            let activity = macs.runnerActivity(of: mac.id, sample: fallback)
+            #expect(activity.title == "Not found on the local network")
+            #expect(activity.status.symbol == "questionmark.circle")
+            #expect(activity.status.warning == nil)
+        }
     }
 
     @Test func unknownRunnerCapacityNeedsAttentionEvenWhileConnected() {
@@ -400,8 +430,9 @@ struct HostSettingsTests {
         #expect(HostSettingsReport(host).runnerServiceWarning == "Could not check GitHub runners.")
         #expect(window.sidebarGroups.last?.rows.last?.status?.symbol == "exclamationmark.triangle.fill")
         let offline = RunnerActivity(sample: sample, report: nil, connection: .notFound)
-        #expect(offline.title == "Not found on the local network")
+        #expect(offline.title == "Idle")
         #expect(offline.status.symbol == "questionmark.circle")
+        #expect(offline.status.warning == "Not found on the local network")
     }
 
     @Test func reportedSpareSlotsCanBeReservedAlongsideAnOlderWaiter() async throws {

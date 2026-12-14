@@ -1923,6 +1923,15 @@ struct HostPairingTests {
         let shown = try await pair(dashboard, with: host.management)
         try await waitUntil { host.management.ports[shown.id] != nil }
         let endpoint = try local(host.management.ports[shown.id])
+        // The runner list can arrive before the dashboard has read the host's settings.
+        let window = DashboardWindowModel(pairing: dashboard, pane: .runners)
+        window.showRunners(host.managedMacsRelay.report(for: shown.id, on: host), on: shown.id)
+        let row = try #require(window.sidebarGroups.last?.rows.last)
+        #expect(row.subtitle == runner.runnerSlots.activity)
+        #expect(row.status?.symbol == HostSettingsReport(runner).stateSymbol)
+        window.runnerInventory = nil
+        #expect(window.sidebarGroups.last?.rows.last?.subtitle == dashboard.status(of: shown.id).title)
+
         await dashboard.checkStatus(of: shown.id, at: endpoint)
         let macs = dashboard.macsManaged(by: shown.id)
         #expect(macs.listedMacs == [managed.listed])

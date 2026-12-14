@@ -410,12 +410,11 @@ final class DashboardWindowModel: PaneWindowModel {
             managed: managed,
             pane: { DashboardPane(host: host.id, pane: .settings($0)) }
         ) { mac in
-            let sample = live?.first { $0.id == mac.id } ?? managed.runnerStatus(of: mac)
-            let activity = managed.runnerActivity(of: mac.id, sample: sample)
+            let sample = live?.first { $0.id == mac.id } ?? answer.map { _ in managed.runnerStatus(of: mac) }
+            let activity = sample.map { managed.runnerActivity(of: mac.id, sample: $0) }
             return SidebarRow(
                 pane: DashboardPane(host: host.id, pane: .settings(.managedMac(mac.id))), title: mac.name,
-                subtitle: answer == nil ? connection.title : activity.title, icon: HostPane.mac.icon,
-                status: answer == nil ? nil : activity.status
+                subtitle: activity?.title ?? connection.title, icon: HostPane.mac.icon, status: activity?.status
             )
         }
     }

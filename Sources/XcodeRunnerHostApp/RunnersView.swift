@@ -31,7 +31,6 @@ struct RunnersView: View {
         .onChange(of: pairing.endpoint(for: host)) { model.refresh += 1 }
         .task(id: model.refresh) {
             while !Task.isCancelled {
-                async let refreshRuns: Void = readRuns()
                 do {
                     let answer = try await pairing.dashboardReply(.macs(.listRunners), from: host)
                     try Task.checkCancellation()
@@ -43,7 +42,12 @@ struct RunnersView: View {
                     model.runnerInventory = nil
                     notice = error.localizedDescription
                 }
-                await refreshRuns
+                do { try await Task.sleep(for: PairedMacs.settingsInterval) } catch { return }
+            }
+        }
+        .task(id: model.refresh) {
+            while !Task.isCancelled {
+                await readRuns()
                 do { try await Task.sleep(for: PairedMacs.settingsInterval) } catch { return }
             }
         }
@@ -78,7 +82,15 @@ struct HostRunnersView: View {
             .task {
                 while !Task.isCancelled {
                     async let refresh = host.readRunnerSlots()
-                    async let refreshPeers = managed.readRunnerSlots()
+                    let samples = await managed.readRunnerSlots()
+                    guard !Task.isCancelled else { return }
+                    model.runnerSamples = samples
+                    _ = await refresh
+                    do { try await Task.sleep(for: PairedMacs.settingsInterval) } catch { return }
+                }
+            }
+            .task {
+                while !Task.isCancelled {
                     var report = await host.operations.history.report()
                     guard !Task.isCancelled else { return }
                     report.distributions = host.distribution.history(settings: host)
@@ -86,10 +98,6 @@ struct HostRunnersView: View {
                         report.warning = [report.warning, warning].compactMap { $0 }.joined(separator: " ")
                     }
                     history = report
-                    let samples = await refreshPeers
-                    guard !Task.isCancelled else { return }
-                    model.runnerSamples = samples
-                    _ = await refresh
                     do { try await Task.sleep(for: PairedMacs.settingsInterval) } catch { return }
                 }
             }
@@ -177,9 +185,6 @@ private struct RunnerList: View {
             Text(activity.title).foregroundStyle(.secondary)
         } label: {
             Label(mac.name, systemImage: "desktopcomputer").font(.headline)
-        }
-        if activity.connection != .online, let reason = mac.slots.reason, reason != activity.title {
-            ErrorText(reason)
         }
         if let warning = status.warning {
             Label(warning, systemImage: status.symbol).foregroundStyle(Color(nsColor: status.color))
