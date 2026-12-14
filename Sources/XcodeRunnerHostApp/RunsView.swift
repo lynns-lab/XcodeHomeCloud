@@ -195,10 +195,13 @@ final class RunBrowser {
     }
 
     struct History {
-        let rows: [Item]
+        let inProgress: [Item]
+        let remaining: [Item]
         let current: Item?
         let selection: Selection
         let submissionMessage: String?
+
+        var rows: some Collection<Item> { [inProgress, remaining].joined() }
 
         var visibleID: ID? {
             guard let id = current?.id, rows.contains(where: { $0.id == id }) else { return nil }
@@ -216,13 +219,22 @@ final class RunBrowser {
         for source in sources {
             items += (actions[source.id]?.runs ?? []).map { .github(.init(source: source, run: $0)) }
         }
-        let rows = items.filter {
+        let matches = items.filter {
             (source == .all || $0.source == source) && filter.includes($0) && $0.matches(search)
         }.sorted { $0.date > $1.date }
+        var inProgress: [Item] = []
+        var remaining: [Item] = []
+        for item in matches {
+            if filter == .all, Filter.active.includes(item), staleSince(for: item) == nil {
+                inProgress.append(item)
+            } else {
+                remaining.append(item)
+            }
+        }
 
         let current: Item?
         switch selection {
-        case .initial: current = rows.first
+        case .initial: current = inProgress.first ?? remaining.first
         case .submitted(let id), .run(let id): current = items.first { $0.id == id }
         case .none: current = nil
         }
@@ -241,7 +253,8 @@ final class RunBrowser {
         } else {
             submissionMessage = nil
         }
-        return History(rows: rows, current: current, selection: resolved, submissionMessage: submissionMessage)
+        return History(inProgress: inProgress, remaining: remaining, current: current,
+                       selection: resolved, submissionMessage: submissionMessage)
     }
 
     func show(_ report: RunReport, selectionAtRequest: Selection, at date: Date = .now) {
@@ -255,6 +268,10 @@ final class RunBrowser {
     }
 
     var staleSince: Date? { failure == nil ? nil : lastUpdated }
+
+    func staleSince(for item: Item) -> Date? {
+        item.source == .mac ? staleSince : nil
+    }
 
     func loadingActions(in sources: [ActionsView.Source]) -> Bool {
         sources.contains { actions[$0.id] == nil }
@@ -543,8 +560,17 @@ struct RunsView: View {
                 List(selection: Binding(get: { visibleID }, set: { id in
                     if let id { browser.selection = .run(id) }
                 })) {
-                    ForEach(rows) { item in
-                        row(item).tag(item.id)
+                    if history.inProgress.isEmpty {
+                        ForEach(history.remaining, content: row)
+                    } else {
+                        Section("In Progress") {
+                            ForEach(history.inProgress, content: row)
+                        }
+                        if !history.remaining.isEmpty {
+                            Section("Other Runs") {
+                                ForEach(history.remaining, content: row)
+                            }
+                        }
                     }
                     if browser.source == .github && sources.isEmpty && history.current != nil {
                         noWorkflows.selectionDisabled()
@@ -602,7 +628,7 @@ struct RunsView: View {
         }
     }
 
-    private func open(_ ids: Set<RunBrowser.ID>, in rows: [RunBrowser.Item]) {
+    private func open(_ ids: Set<RunBrowser.ID>, in rows: some Collection<RunBrowser.Item>) {
         guard let item = rows.first(where: { ids.contains($0.id) }) else { return }
         browser.selection = .run(item.id)
         switch item {
@@ -614,7 +640,7 @@ struct RunsView: View {
 
     @ViewBuilder private func row(_ item: RunBrowser.Item) -> some View {
         let row = item.row
-        let checked = item.source == .mac && RunBrowser.Filter.active.includes(item) ? browser.staleSince : nil
+        let checked = RunBrowser.Filter.active.includes(item) ? browser.staleSince(for: item) : nil
         let description = row.fields(source: item.source, date: item.date, lastChecked: checked)
         HStack(alignment: .top, spacing: 8) {
             Group {
@@ -672,6 +698,7 @@ struct RunsView: View {
         .help(description.joined(separator: "\n"))
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(description.joined(separator: ", "))
+        .tag(item.id)
     }
 
     private func detail(_ run: HostRun) -> some View {
