@@ -46,9 +46,9 @@ struct DistributionTests {
     }
 
     @Test func allRunnersIncludesOnlyTheArchiveStageOfDistribution() {
-        let inventory = [RunnerMacStatus(name: "Mini", slots: .init(state: "busy"))]
+        let mac = RunnerMacStatus(name: "Mini", slots: .init(state: "busy"))
         func rows(for run: DistributionRun) -> RunsByRunner {
-            RunsByRunner(RunReport(runs: [], distributions: [run]), inventory: inventory)
+            RunsByRunner(RunReport(runs: [], distributions: [run]), inventory: [mac])
         }
         let archive = run()
         let active = rows(for: archive)
@@ -61,8 +61,8 @@ struct DistributionTests {
         testFlight.plan.delivery = .standard
         testFlight.runner = "Mini"
         let assigned = rows(for: testFlight)
-        #expect(assigned.byRunner["Mini"]?.map(\.id) == [.distribution(testFlight.id)])
-        #expect(assigned.byRunner["Mini"]?.first?.title == "TestFlight archive · 1.0 (3) · owner/Project")
+        #expect(assigned.byRunner[mac.id]?.map(\.id) == [.distribution(testFlight.id)])
+        #expect(assigned.byRunner[mac.id]?.first?.title == "TestFlight archive · 1.0 (3) · owner/Project")
         for stage: DistributionRun.Stage in [.archived, .buildFailed, .preparing, .sending, .processing, .ready] {
             testFlight.stage = stage
             let inactive = rows(for: testFlight)

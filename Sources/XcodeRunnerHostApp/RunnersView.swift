@@ -113,14 +113,16 @@ struct RunsByRunner {
 
     private(set) var waiting: [Row] = []
     private(set) var unidentified: [Row] = []
-    private(set) var byRunner: [String: [Row]] = [:]
+    private(set) var byRunner: [RunnerMacStatus.ID: [Row]] = [:]
 
     init(_ history: RunReport, inventory: [RunnerMacStatus]) {
-        let macs = Dictionary(grouping: inventory, by: \.name)
-        func add(_ row: Row, on runner: String?, queued: Bool = false) {
-            if let name = runner, macs[name]?.count == 1 {
-                byRunner[name, default: []].append(row)
-            } else if runner == nil && queued {
+        let byID = Dictionary(grouping: inventory, by: \.id)
+        let byName = Dictionary(grouping: inventory, by: \.name)
+        func add(_ row: Row, on runner: String?, runnerID: HostPairing.ID? = nil, queued: Bool = false) {
+            let matches = if let runnerID { byID[runnerID] } else { runner.flatMap { byName[$0] } }
+            if let matches, matches.count == 1 {
+                byRunner[matches[0].id, default: []].append(row)
+            } else if runnerID == nil && runner == nil && queued {
                 waiting.append(row)
             } else {
                 var row = row
@@ -130,7 +132,8 @@ struct RunsByRunner {
         }
         for run in history.runs where run.finishedAt == nil {
             let title = "\(run.state.rawValue.capitalized) · \(run.title) · \(run.project) · from \(run.dashboard)"
-            add(Row(id: .mac(run.id), title: title, requestedAt: run.requestedAt), on: run.runner, queued: run.state == .queued)
+            add(Row(id: .mac(run.id), title: title, requestedAt: run.requestedAt),
+                on: run.runner, runnerID: run.runnerID, queued: run.state == .queued)
         }
         // Building includes the wait for capacity. The host records the runner only after the archive finishes.
         for run in history.distributions ?? [] where run.stage == .building {
@@ -165,7 +168,7 @@ private struct RunnerList: View {
                 }
             }
             ForEach(inventory) { mac in
-                Section { runnerRows(mac, runs: active.byRunner[mac.name] ?? []) }
+                Section { runnerRows(mac, runs: active.byRunner[mac.id] ?? []) }
             }
         }.formStyle(.grouped)
     }

@@ -989,34 +989,43 @@ struct HostPairingTests {
     @Test func allRunnersShowsEachUnfinishedRunOnce() {
         let dashboard = HostPairing(id: UUID(), name: "Laptop", key: Data())
         let operation = RemoteOperation(repository: "App", name: "App", directory: "", command: .xcode(.init(.test)))
-        func run(_ state: HostRun.State, on name: String? = nil) -> HostRun {
+        func run(_ state: HostRun.State, on name: String? = nil, runnerID: HostPairing.ID? = nil) -> HostRun {
             var run = HostRun(operation: operation, dashboard: dashboard)
             run.runner = name
+            run.runnerID = runnerID
             run.state = state
             return run
         }
         let slots = RunnerSlots(state: "busy", limit: 2, active: 2, waiting: 0)
+        let firstMini = UUID(), secondMini = UUID(), studio = UUID()
         let inventory = [
             RunnerMacStatus(name: "Host", slots: slots),
-            RunnerMacStatus(id: UUID(), name: "Mini", slots: slots),
-            RunnerMacStatus(id: UUID(), name: "Mini", slots: slots),
-            RunnerMacStatus(id: UUID(), name: "Studio", slots: .init(state: "unknown", available: nil, reason: "No report.")),
+            RunnerMacStatus(id: firstMini, name: "Mini", slots: slots),
+            RunnerMacStatus(id: secondMini, name: "Mini", slots: slots),
+            RunnerMacStatus(id: studio, name: "Studio", slots: .init(state: "unknown", available: nil, reason: "No report.")),
         ]
         let waiting = run(.queued)
         let transferring = run(.transferring, on: "Host")
-        let running = run(.running, on: "Studio")
+        let legacy = run(.running, on: "Studio")
         let collecting = run(.collecting, on: "Host")
+        let renamed = run(.running, on: "Builder", runnerID: firstMini)
+        let collision = run(.running, on: "Studio", runnerID: secondMini)
         let ambiguous = run(.running, on: "Mini")
         let missing = run(.collecting, on: "Other")
+        let unpaired = run(.running, on: "Studio", runnerID: UUID())
         var finished = run(.succeeded, on: "Studio")
         finished.finishedAt = .now
-        let history = RunReport(runs: [waiting, transferring, running, collecting, ambiguous, missing, finished])
+        let history = RunReport(runs: [
+            waiting, transferring, legacy, collecting, renamed, collision, ambiguous, missing, unpaired, finished,
+        ])
         let active = RunsByRunner(history, inventory: inventory)
         #expect(active.waiting.map(\.id) == [.mac(waiting.id)])
-        #expect(active.unidentified.map(\.id) == [.mac(ambiguous.id), .mac(missing.id)])
+        #expect(active.unidentified.map(\.id) == [.mac(ambiguous.id), .mac(missing.id), .mac(unpaired.id)])
         #expect(active.unidentified.first?.title == "Running · Test · App · from Laptop · on Mini")
+        #expect(active.unidentified.last?.title == "Running · Test · App · from Laptop · on Studio")
         #expect(active.byRunner.mapValues { $0.map(\.id) } == [
-            "Host": [.mac(transferring.id), .mac(collecting.id)], "Studio": [.mac(running.id)],
+            nil: [.mac(transferring.id), .mac(collecting.id)], studio: [.mac(legacy.id)],
+            firstMini: [.mac(renamed.id)], secondMini: [.mac(collision.id)],
         ])
     }
 
@@ -3205,7 +3214,9 @@ struct HostPairingTests {
             records[index].finishedAt = records[index].requestedAt
             records[index].state = .succeeded
         }
-        try JSONEncoder().encode(records).write(to: root.appending(path: "RunHistory.json"))
+        let data = try JSONEncoder().encode(records)
+        #expect(!String(decoding: data, as: UTF8.self).contains("\"runnerID\""))
+        try data.write(to: root.appending(path: "RunHistory.json"))
         let report = await RunHistory(root: root).report()
         #expect(report.runs.count == 200)
         #expect(report.runs.last?.id == records.last?.id)
@@ -3237,13 +3248,15 @@ struct HostPairingTests {
                                         submission: .init(id: UUID(), requestedAt: submitted))
         let run = HostRun(operation: operation, dashboard: dashboard)
         let history = RunHistory(root: root)
-        let probe = history.tracking(run, tracksQueue: false) { _ in }
-        try await probe(.operation(.busy))
+        let probe = history.trackingDispatch(run, tracksQueue: false) { _ in }
+        try await probe(.operation(.busy), nil)
         #expect(await history.report().runs.isEmpty)
         history.begin(run)
         history.record(.operation(.unavailable("Unavailable")), for: run.id)
-        history.begin(run)
-        history.record(.operation(.accepted(checkoutDirectory: "", outputDirectory: "", runner: "A")), for: run.id)
+        let runnerID = UUID()
+        let send = history.trackingDispatch(run, tracksQueue: true) { _ in }
+        try await send(.operation(.accepted(checkoutDirectory: "", outputDirectory: "", runner: "A")), runnerID)
+        #expect(await history.report().runs.first?.runnerID == runnerID)
         history.interrupt(run.id)
         history.begin(HostRun(operation: operation, dashboard: dashboard))
         history.record(.operation(.accepted(checkoutDirectory: "", outputDirectory: "", runner: "B")), for: run.id)
@@ -3256,6 +3269,7 @@ struct HostPairingTests {
         let report = await RunHistory(root: root).report()
         #expect(report.runs.map(\.state) == [.succeeded, .interrupted])
         #expect(report.runs.first?.runner == "B")
+        #expect(report.runs.first?.runnerID == nil)
         #expect(report.runs.first?.requestedAt == submitted)
     }
 
@@ -3308,7 +3322,9 @@ struct HostPairingTests {
                     }
                     let remaining = try FileManager.default.contentsOfDirectory(atPath: directory.path).filter { $0.hasPrefix("waiter-") }
                     #expect(remaining == waiters)
-                    #expect(await host.operations.history.report().runs.map(\.state) == [.queued])
+                    let queued = await host.operations.history.report().runs
+                    #expect(queued.map(\.state) == [.queued])
+                    #expect(queued.first?.runnerID == nil)
                 }
             }
         }
@@ -3483,6 +3499,7 @@ struct HostPairingTests {
             throw HostLinkError.unexpectedReply
         }
         #expect(report.runs.map(\.runner) == ["Runner", "Managed", "Runner", "Managed"])
+        #expect(report.runs.map(\.runnerID) == [paired.id, nil, paired.id, nil])
         #expect(report.runs.allSatisfy {
             $0.dashboard == "Dashboard" && $0.state == .failed && $0.exitCode == 3 && $0.startedAt != nil && $0.finishedAt != nil
         })
@@ -3491,6 +3508,7 @@ struct HostPairingTests {
         #expect(await worker.operations.history.report().runs.isEmpty)
         let restored = await RunHistory(root: host.installation.hostRoot).report()
         #expect(restored.runs.map(\.id) == report.runs.map(\.id))
+        #expect(restored.runs.map(\.runnerID) == report.runs.map(\.runnerID))
         #expect(restored.runs.first?.compilationCache?.hits == 243)
         #expect(!String(decoding: try JSONEncoder().encode(report), as: UTF8.self).contains("host storage:"))
         await host.operations.timeline.flush()
@@ -3527,7 +3545,16 @@ struct HostPairingTests {
                 ["test"], in: checkout, host: shown, outputDirectory: output, endpoint: { _ in endpoint }
             ) { testing.append($0) }
         }
+        defer { test.cancel() }
         try await waitUntil { testing.text.contains("started\n") }
+        guard case .runs(let live) = try await viewer.dashboardReply(.runs, from: shared),
+              case .macs(let inventory) = try await viewer.dashboardReply(.macs(.listRunners), from: shared) else {
+            throw HostLinkError.unexpectedReply
+        }
+        let running = try #require(live.runs.first { $0.state == .running })
+        #expect(running.runnerID == paired.id)
+        let active = RunsByRunner(live, inventory: inventory.runnerMacs)
+        #expect(active.byRunner[paired.id]?.map(\.id) == [.mac(running.id)])
         // The CLI keeps a quiet job alive beyond the connection's silence deadline.
         try await Task.sleep(for: .seconds(11))
         #expect(try await worker.pool.status()?.activeJobCount == 1)
