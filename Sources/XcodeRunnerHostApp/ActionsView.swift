@@ -177,6 +177,11 @@ struct ActionJobDependencies {
 
 @MainActor @Observable
 final class ActionDetails {
+    struct GraphSelection: Equatable {
+        let jobID: ActionJob.ID
+        let matrixID: String?
+    }
+
     private(set) var jobs: [ActionJob]?
     private(set) var expandedMatrices: Set<String> = []
     var selectedJobID: ActionJob.ID? {
@@ -190,6 +195,9 @@ final class ActionDetails {
             guard let ids = $0.jobIDs else { return false }
             return ids.count > 1 && ids.contains(selectedJobID)
         }?.id
+    }
+    var graphSelection: GraphSelection? {
+        selectedJobID.map { GraphSelection(jobID: $0, matrixID: selectedMatrixID) }
     }
     var selectedJob: ActionJob? { jobs?.first { $0.id == selectedJobID } }
     private(set) var dependencies: ActionJobGraph?

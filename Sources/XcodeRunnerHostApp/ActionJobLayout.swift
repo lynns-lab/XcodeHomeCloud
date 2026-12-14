@@ -16,8 +16,18 @@ struct ActionJobLayout {
         }
 
         var statusJob: ActionJob? {
-            jobs.first { $0.state == .failed } ?? jobs.first { $0.state == .running }
-                ?? jobs.first { $0.state == .queued } ?? jobs.first
+            func priority(_ job: ActionJob) -> Int {
+                switch job.state {
+                case .failed: 0
+                case .interrupted where job.conclusion == "cancelled" || job.conclusion == "stale": 1
+                case .running: 2
+                case .queued: 3
+                case .interrupted: 4
+                case .succeeded: 6
+                default: 5
+                }
+            }
+            return jobs.min { priority($0) < priority($1) }
         }
 
         var summary: String {

@@ -124,6 +124,30 @@ struct ActionJobLayoutTests {
         }
     }
 
+    @Test func matrixStatusShowsSuccessOnlyWhenAllJobsSucceedRegardlessOfOrder() {
+        let success = job(1, "iOS", conclusion: "success")
+        let cancelled = job(2, "macOS", conclusion: "cancelled")
+        let running = ActionJob(id: 3, name: "tvOS", status: "in_progress", conclusion: nil, htmlUrl: nil, steps: nil)
+        let queued = job(4, "watchOS")
+        let skipped = job(5, "visionOS", conclusion: "skipped")
+
+        func check(_ first: ActionJob, _ second: ActionJob, expecting state: HostRun.State) {
+            for jobs in [[first, second], [second, first]] {
+                let box = ActionJobLayout.Box(id: .matrix("test"), jobs: jobs, needs: [])
+                #expect(box.statusJob?.state == state, "\(jobs.map { $0.conclusion ?? $0.status })")
+            }
+        }
+        check(success, cancelled, expecting: .interrupted)
+        check(success, skipped, expecting: .interrupted)
+        check(cancelled, running, expecting: .interrupted)
+        check(job(1, "iOS", conclusion: "stale"), running, expecting: .interrupted)
+        check(job(1, "iOS", conclusion: "failure"), cancelled, expecting: .failed)
+        check(running, queued, expecting: .running)
+        check(queued, skipped, expecting: .queued)
+        check(skipped, job(1, "iOS", conclusion: "unknown"), expecting: .interrupted)
+        check(success, job(2, "macOS", conclusion: "success"), expecting: .succeeded)
+    }
+
     @MainActor @Test func selectingAJobExpandsItsMatrixAndKeepsOpenGroupsUntilTheNextAttempt() async throws {
         let details = ActionDetails()
         let jobs = [job(1, "Build"), job(2, "iOS"), job(3, "macOS"), job(4, "Debug"), job(5, "Release")]
@@ -146,10 +170,13 @@ struct ActionJobLayoutTests {
         details.selectDependency(entry)
         #expect(details.selectedJobID == 5)
         #expect(details.expandedMatrices == ["test", "package"])
+        let selection = details.graphSelection
         await details.watch(attempt: 1) { _ in .actionJobs(jobs.reversed(), dependencies: graph) }
         #expect(details.selectedJobID == 5)
         #expect(details.expandedMatrices == ["test", "package"])
+        #expect(details.graphSelection == selection)
         details.activate(matrix.id)
+        #expect(details.graphSelection == selection)
         await details.watch(attempt: 1) { _ in .actionJobs(jobs, dependencies: graph) }
         #expect(details.expandedMatrices == ["package"])
         await details.watch(attempt: 2) { _ in .actionJobs(jobs, dependencies: graph) }
@@ -176,13 +203,20 @@ struct ActionJobLayoutTests {
 
     @MainActor @Test func expandsWhenTheSelectedJobGainsAnotherMatrixMember() async {
         let details = ActionDetails()
-        let jobs = [job(1, "Build"), job(2, "iOS", conclusion: "failure")]
-        for list in [jobs, jobs + [job(3, "macOS")]] {
+        let jobs = [job(1, "Build"), job(3, "iOS", conclusion: "failure")]
+        func refresh(_ list: [ActionJob]) async {
             let graph = graph(.init(id: "build", jobIDs: [1], needs: []),
                               .init(id: "test", jobIDs: list.dropFirst().map(\.id), needs: ["build"]))
             await details.watch { _ in .actionJobs(list, dependencies: graph) }
-            #expect(details.selectedJobID == 2)
         }
+        await refresh(jobs)
+        let selection = details.graphSelection
+        #expect(selection?.jobID == 3)
+        await refresh(jobs + [job(2, "macOS")])
+        #expect(details.selectedJobID == 3)
+        #expect(details.graphSelection != selection)
+        #expect(details.graphSelection?.jobID == 3)
+        #expect(details.graphSelection?.matrixID == "test")
         #expect(details.expandedMatrices == ["test"])
     }
 

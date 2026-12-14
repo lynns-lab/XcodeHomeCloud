@@ -42,8 +42,8 @@ struct ActionJobGraphView<Header: View>: View {
                 .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { contentHeight = $0 }
             }
             .defaultScrollAnchor(.topLeading, for: .alignment)
-            .onChange(of: details.selectedJobID, initial: true) {
-                if let id = details.selectedJobID { proxy.scrollTo(Target.job(id)) }
+            .onChange(of: details.graphSelection, initial: true) { _, selection in
+                if let selection { proxy.scrollTo(Target.job(selection.jobID)) }
             }
             .onChange(of: focus) {
                 if let focus { proxy.scrollTo(focus) }
