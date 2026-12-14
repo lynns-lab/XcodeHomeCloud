@@ -9,6 +9,7 @@ import ParameterStoreKit
 import RunnerBuildKit
 import SecretsManagerKit
 import Security
+import class SwiftUI.NSHostingController
 import Synchronization
 import Testing
 import XcodeRunnerHostProtocol
@@ -1597,6 +1598,55 @@ struct HostPairingTests {
         #expect(browser.history(in: [], jobs: jobs.jobs).current?.row.status == "Interrupted")
         jobs.trimCompleted(for: host, report: external)
         #expect(jobs.jobs.isEmpty)
+    }
+
+    @Test(arguments: [nil, RunPlan.Action.build, .archive])
+    func failureBehindNewRunSheetStaysUnopenedUntilItsDetailReturns(submission: RunPlan.Action?) async throws {
+        // Exercise the real sheet lifecycle without ordering the dashboard on screen.
+        final class DashboardWindow: NSWindow {
+            override var isVisible: Bool { true }
+            override var occlusionState: NSWindow.OcclusionState { .visible }
+        }
+
+        _ = NSApplication.shared
+        let host = PairedMac(pairing: HostPairing(id: UUID(), name: "Host", key: Data(repeating: 1, count: 32)), hostID: UUID())
+        let store = MemorySecretStore()
+        try store.write(JSONEncoder().encode([host]))
+        let dashboard = PairedMacs(store: store, name: "Dashboard", role: .dashboard, browses: false)
+        let content = DashboardSplitViewController(model: DashboardWindowModel(pairing: dashboard))
+        let window = DashboardWindow(contentViewController: content)
+        defer {
+            content.viewDidDisappear()
+            window.contentViewController = nil
+        }
+        let jobs = dashboard.dashboardJobs
+        let job = jobs.submit(RunPlan(scheme: "First"), to: host)
+        content.openRun(job.id)
+        content.viewDidAppear()
+        try #require(job.isDetailVisible)
+
+        let command = DashboardSplitViewController.newRunCommand()
+        let action = try #require(command.action)
+        try #require(content.tryToPerform(action, with: command))
+        let sheet = try #require(content.presentedViewControllers?.first as? NSHostingController<NewRunView>)
+        try #require(window.attachedSheet != nil)
+        await job.task?.value
+        #expect(job.isUnopenedFailure)
+        NotificationCenter.default.post(name: NSWindow.didChangeOcclusionStateNotification, object: window)
+        #expect(job.isUnopenedFailure)
+
+        if submission == .archive {
+            sheet.rootView.archived(UUID())
+        } else {
+            sheet.rootView.finish(submission.map { RunPlan(action: $0, scheme: "Next") })
+        }
+        try await waitUntil { window.attachedSheet == nil }
+        if submission == .build {
+            let next = try #require(jobs.jobs.first { $0 !== job })
+            await next.task?.value
+            #expect(next.isDetailVisible)
+        }
+        #expect(job.isUnopenedFailure == (submission != nil))
     }
 
     @Test func runMenuKeepsAFailureInReachWhenManyRunsAreActive() async {

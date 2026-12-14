@@ -644,13 +644,14 @@ final class DashboardSplitViewController: PaneSplitViewController, NavigationSta
     // Both pages are on screen during a swipe, so the window owns the one draft for either page.
     private func presentRun(_ plan: RunPlan) {
         guard let host = pairing.dashboardHost, let runs, runSheet == nil else { return }
+        // Dismissal can deliver didEndSheet synchronously, so select the new run first.
         let sheet = NSHostingController(rootView: NewRunView(host: host, plan: plan, pairing: pairing, archived: { [weak self] id in
             guard let self, let sheet = runSheet, pairing.dashboardHost?.id == host.id else { return }
-            dismiss(sheet)
             showSubmission(.distribution(id), in: runs)
+            dismiss(sheet)
         }) { [weak self] plan in
             guard let self, let sheet = runSheet else { return }
-            dismiss(sheet)
+            defer { dismiss(sheet) }
             guard let plan, !pairing.isShuttingDown, pairing.dashboardHost?.id == host.id else { return }
             let job = pairing.dashboardJobs.submit(plan, to: host)
             showSubmission(.mac(job.id), in: runs)
@@ -713,24 +714,31 @@ final class DashboardSplitViewController: PaneSplitViewController, NavigationSta
         updateToolbar()
     }
 
+    private static let visibilityNotifications = [
+        NSWindow.didChangeOcclusionStateNotification, NSWindow.willBeginSheetNotification, NSWindow.didEndSheetNotification,
+    ]
+
     override func viewDidAppear() {
         super.viewDidAppear()
-        NotificationCenter.default.addObserver(
-            self, selector: #selector(updateDisplayedJob(_:)), name: NSWindow.didChangeOcclusionStateNotification,
-            object: view.window
-        )
+        for name in Self.visibilityNotifications {
+            NotificationCenter.default.addObserver(self, selector: #selector(updateDisplayedJob(_:)), name: name, object: view.window)
+        }
         updateDisplayedJob()
     }
 
     override func viewDidDisappear() {
         super.viewDidDisappear()
-        NotificationCenter.default.removeObserver(self, name: NSWindow.didChangeOcclusionStateNotification, object: nil)
+        for name in Self.visibilityNotifications {
+            NotificationCenter.default.removeObserver(self, name: name, object: nil)
+        }
         displayedJob = nil
     }
 
     @objc private func updateDisplayedJob(_ notification: Notification? = nil) {
-        guard let window = viewIfLoaded?.window, window.isVisible, !window.isMiniaturized,
-              window.occlusionState.contains(.visible), !model.isNavigating, model.shownPane == .runs,
+        guard notification?.name != NSWindow.willBeginSheetNotification,
+              let window = viewIfLoaded?.window, window.attachedSheet == nil,
+              window.isVisible, !window.isMiniaturized, window.occlusionState.contains(.visible),
+              !model.isNavigating, model.shownPane == .runs,
               let page = navigation?.topViewController as? NSHostingController<RunsView> else {
             displayedJob = nil
             return
