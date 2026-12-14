@@ -2,6 +2,7 @@ import Foundation
 
 /// The only input that may cross the manager-to-runner link in addition to source bytes.
 package struct ArchiveJob: Codable, Sendable {
+    package let runID: UUID?
     let project: String
     let scheme: String
     let number: Int
@@ -11,6 +12,7 @@ package struct ArchiveJob: Codable, Sendable {
     let version: String
 
     package init(_ plan: ArchivePlan) {
+        runID = plan.id
         project = plan.environment.project
         scheme = plan.environment.scheme
         number = plan.number
@@ -21,10 +23,38 @@ package struct ArchiveJob: Codable, Sendable {
     }
 }
 
+package enum ArchiveProgress: Sendable {
+    case waiting([String])
+    case building(String, supportsCancellation: Bool = true)
+}
+
+package struct ArchiveOutput: Codable, Sendable {
+    package let step: String
+    package let truncated: Bool
+    // Only the ledger and the failing runner's reply include the text.
+    var text: String?
+}
+
+package struct ArchiveFailure: LocalizedError, Codable, Sendable {
+    package let message: String
+    var output: ArchiveOutput?
+    package var cleanupWarning: String?
+    package var errorDescription: String? { message }
+
+    package init(_ error: any Error, warnings: [String] = []) {
+        if let failure = error as? Self { self = failure }
+        else { message = error.localizedDescription }
+        if !warnings.isEmpty {
+            cleanupWarning = ([cleanupWarning].compactMap { $0 } + warnings).joined(separator: " ")
+        }
+    }
+}
+
 @MainActor
 package protocol DistributionService {
     func latest(_ environment: SigningEnvironment) async throws -> Int
-    func build(_ plan: ArchivePlan, to file: URL) async throws -> (digest: String, runner: String)
+    func build(_ plan: ArchivePlan, to file: URL,
+               progress: @escaping @MainActor @Sendable (ArchiveProgress) throws -> Void) async throws -> String
     func upload(_ plan: ArchivePlan, file: URL, digest: String, willSend: @MainActor () async throws -> Void) async throws
     func status(_ plan: ArchivePlan) async throws -> TestFlightStatus?
 }
