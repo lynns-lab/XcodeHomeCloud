@@ -568,7 +568,11 @@ struct HostControl: AsyncParsableCommand {
 
         struct Reload: AsyncParsableCommand {
             static let configuration = CommandConfiguration(
-                abstract: "Read again which repositories the GitHub App is installed on."
+                abstract: "Reload the host's GitHub repositories.",
+                discussion: """
+                    A signed-out host rereads its repository settings and GitHub credentials. If the settings \
+                    load and the host has no saved credentials, the command succeeds without contacting GitHub.
+                    """
             )
 
             func run() async throws { try await HostControl.change(.reloadRepositories, on: HostControl.destination()) }

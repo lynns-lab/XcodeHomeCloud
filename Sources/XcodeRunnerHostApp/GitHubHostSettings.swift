@@ -98,13 +98,14 @@ final class GitHubHostSettings {
     private(set) var isSynchronizing = false
     private(set) var isLoadingRepositories = false
     private(set) var hasRestored = false
+    private var isReadingCredentials = false
     private(set) var isSavingSelection = false
     let reservations = GitHubJobReservations()
     private var isShuttingDown = false
     var storageIsReady = false
 
     /// Connection, selection, and registration updates serialize changes to the saved GitHub settings.
-    var isBusy: Bool { isConnecting || isSynchronizing || isSavingSelection }
+    var isBusy: Bool { isReadingCredentials || isConnecting || isSynchronizing || isSavingSelection }
     var canReloadRepositories: Bool { !isBusy && !isLoadingRepositories }
     var canDisconnect: Bool { !isBusy && !isLoadingRepositories }
 
@@ -133,16 +134,16 @@ final class GitHubHostSettings {
     }
 
     private func readConfiguration() {
+        configurationReadError = nil
         do {
             savedConfiguration = try GitHubHostConfiguration.load(from: record)
         } catch CocoaError.fileReadNoSuchFile {
             savedConfiguration = nil
         } catch {
+            savedConfiguration = nil
             configurationReadError = "The host could not read github-host.json. \(error.localizedDescription) "
                 + "Fix the file’s permissions or contents on the host, then choose Reload."
-            return
         }
-        configurationReadError = nil
         selectedRepositoryIDs = savedRepositoryIDs
     }
 
@@ -242,13 +243,20 @@ final class GitHubHostSettings {
 
     func restore() async {
         guard !hasRestored else { return }
+        await restoreAccount()
+    }
+
+    private func restoreAccount() async {
         hasRestored = true
+        isReadingCredentials = true
         do {
+            defer { isReadingCredentials = false }
             account = try await authentication.account()
-            if account != nil { await loadRepositories() }
         } catch {
             errorMessage = "Could not access GitHub credentials: \(error.localizedDescription)"
+            return
         }
+        if account != nil { await loadRepositories() }
     }
 
     /// The page where the person chooses the app's repositories.
@@ -341,13 +349,13 @@ final class GitHubHostSettings {
 
     func reloadRepositories() async {
         guard canReloadRepositories else { return }
-        if configurationReadError != nil {
+        if account == nil {
             readConfiguration()
-            guard account != nil else {
-                if configurationReadError == nil { errorMessage = packageAccessError }
-                return
-            }
+            errorMessage = nil
+            await restoreAccount()
+            return
         }
+        if configurationReadError != nil { readConfiguration() }
         await loadRepositories()
     }
 
@@ -534,7 +542,7 @@ final class GitHubHostSettings {
     /// Registers the selected repositories' runners on this Mac and the Macs it manages, and removes the runners of
     /// repositories that left the selection.
     func synchronize() async {
-        guard !isShuttingDown, synchronizationTask == nil, storageIsReady, !isConnecting else { return }
+        guard !isShuttingDown, synchronizationTask == nil, storageIsReady, !isReadingCredentials, !isConnecting else { return }
         guard management?.manager == nil else {
             runnerStatuses = []
             return

@@ -526,20 +526,41 @@ struct GitHubHostSettingsTests {
         #expect(try GitHubHostConfiguration.load(from: record) == expected)
     }
 
-    @Test func reloadReadsRepairedSettingsWhileSignedOut() async throws {
+    @Test(arguments: [true, false])
+    func reloadReadsSettingsWhileSignedOut(initiallyUnreadable: Bool) async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let installation = HostInstallation(homeDirectory: root)
         let record = installation.hostRoot.appending(path: "github-host.json")
         try FileManager.default.createDirectory(at: installation.hostRoot, withIntermediateDirectories: true)
-        try Data("invalid".utf8).write(to: record)
-        let model = GitHubHostSettings(installation: installation, pool: HostExecutionPool(directory: installation.poolDirectory))
         let repository = GitHubRepository(id: 1, fullName: "owner/Existing")
-        try GitHubHostConfiguration(repositories: [repository]).save(to: record)
+        let saved = GitHubHostConfiguration(repositories: [repository])
+        let unreadable = Data("invalid".utf8)
+        if initiallyUnreadable {
+            try unreadable.write(to: record)
+        } else {
+            try saved.save(to: record)
+        }
+        let client = await GitHubTestTransport([]).client
+        let model = GitHubHostSettings(installation: installation, pool: HostExecutionPool(directory: installation.poolDirectory),
+            client: client, authentication: GitHubAuthentication(clientID: "app", client: client, store: MemorySecretStore()))
+        await model.restore()
+        if !initiallyUnreadable {
+            #expect(model.savedRepositoryIDs == [repository.id])
+            try unreadable.write(to: record)
+            await model.reloadRepositories()
+        }
+        #expect(model.report.configurationReadError != nil)
+        #expect(model.savedRepositoryIDs.isEmpty)
+        #expect(throws: HostSettingsError.self) { try model.saveSelection([]) }
+        #expect(try Data(contentsOf: record) == unreadable)
+
+        try saved.save(to: record)
         #expect(throws: HostSettingsError.self) { try model.saveSelection([]) }
         await model.reloadRepositories()
         #expect(model.report.configurationReadError == nil)
         #expect(model.errorMessage == nil)
+        #expect(model.account == nil)
         #expect(model.selectableRepositories == [repository])
         #expect(model.selectedRepositoryIDs == [repository.id])
     }
