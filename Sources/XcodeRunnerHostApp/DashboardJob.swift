@@ -448,6 +448,7 @@ struct ResultFolderView: View {
     typealias Contents = (files: [URL], issues: [String], workflow: WorkflowSummary?)
     @State private var result: Result<Contents, ReadFailure>?
     @State private var openFailure: String?
+    @State private var retry = 0
 
     enum ReadFailure: Error, Equatable {
         case missing
@@ -511,8 +512,11 @@ struct ResultFolderView: View {
             } else {
                 ProgressView().controlSize(.small)
             }
+            if case .failure = result {
+                Button("Check Again") { retry += 1 }
+            }
         }
-        .task(id: [refresh, failed ? 1 : 0]) {
+        .task(id: [refresh, retry, failed ? 1 : 0]) {
             do {
                 let contents = try await Self.contents(of: folder, failed: failed)
                 try Task.checkCancellation()

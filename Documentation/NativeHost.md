@@ -30,9 +30,9 @@ While the list is open, the dashboard refreshes the selected repositories togeth
 
 If results are older than the usual refresh interval, **Runs** shows when the host last checked GitHub and when the dashboard expects to check again. If a request fails, the dashboard keeps the previous runs and retries that repository on the next refresh. If all requests fail, it retries after 30 seconds. Older hosts that send no refresh interval require a manual refresh. Press **⌘R** to refresh right away, or expand **GitHub errors** for details and click **Try Again**.
 
-While the details are open, the dashboard checks for job and step updates every 10 seconds. If the run is still in progress when all listed jobs finish, the dashboard checks again for jobs that depend on them. It shows **Completed** and stops refreshing when the next check finds the same jobs with the same results.
+When you open a run, the dashboard shows the status from the list until the host reports the status of that attempt. While the details are open, the dashboard checks for job and step updates on the host’s schedule, even if all visible jobs have finished. If the host omits the next check time, automatic updates stop. Press **⌘R** to check right away.
 
-If a refresh fails, the previous list stays visible. Choose **Try Again** or **Open run on GitHub**.
+If the jobs are older than the usual refresh interval, **Jobs** shows when the host last checked GitHub and when the dashboard expects to check again. If a refresh fails, the previous jobs stay visible. Choose **Try Again** or **Open run on GitHub**.
 
 The host needs access to the repository with **Actions: Read**. Its GitHub token stays on the host. Jobs submitted through **New Run** use the current checkout and appear in **Runs**.
 
@@ -62,7 +62,7 @@ For a local workflow, **Results** lists every job, including skipped jobs and al
 
 The dashboard saves files under `XcodeRunnerOutput` at the checkout root. The CLI uses the output folder you specify. Use the CLI to stop or repeat a run you started there.
 
-The dashboard and CLI index returned files in the submitting Mac’s caches. If the cache is cleared, use Finder to open the original output. If the results folder is missing, **Results** shows its original path. Restore the folder there and press **⌘R** to see the files again.
+The dashboard and CLI index returned files in the submitting Mac’s caches. If the cache is cleared, use Finder to open the original output. If the results folder is missing, **Results** shows its original path. After you restore the folder or fix its permissions, click **Check Again**.
 
 
 ## Repository secrets and variables

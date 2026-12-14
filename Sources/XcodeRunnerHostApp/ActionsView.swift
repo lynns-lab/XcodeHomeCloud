@@ -31,16 +31,6 @@ struct ActionJob: Codable, Identifiable, Sendable {
     let conclusion: String?
     let htmlUrl: URL?
     let steps: [Step]?
-
-    struct Result: Hashable {
-        let id: Int64
-        let conclusion: String?
-    }
-
-    static func completedResults(for jobs: [Self]) -> Set<Result>? {
-        guard !jobs.isEmpty, jobs.allSatisfy({ $0.status == "completed" }) else { return nil }
-        return Set(jobs.map { Result(id: $0.id, conclusion: $0.conclusion) })
-    }
 }
 
 struct ActionAttempt: Codable, Hashable, Sendable {
@@ -63,26 +53,99 @@ struct ActionStatus: View {
         }
     }
 
-    func progress(for jobs: [ActionJob]?, after previous: Set<ActionJob.Result>? = nil) -> (summary: Self, shouldRefresh: Bool) {
-        if status == "completed" { return (self, false) }
-        guard let jobs, !jobs.isEmpty else {
-            return (self, state == .queued || state == .running)
-        }
-        // GitHub may not have listed the next dependent job yet.
-        if let previous, ActionJob.completedResults(for: jobs) == previous {
-            // A job can fail without failing the workflow.
-            return (Self(status: "completed", conclusion: conclusion), false)
-        }
-        if jobs.contains(where: { $0.status == "in_progress" || $0.status == "completed" }) {
-            return (Self(status: "in_progress", conclusion: nil), true)
-        }
-        return (self, true)
-    }
-
     var body: some View {
         Label((conclusion ?? status).replacingOccurrences(of: "_", with: " ").capitalized, systemImage: state?.symbol ?? "questionmark.circle")
             .foregroundStyle(state?.tint ?? .secondary)
             .help(conclusion ?? status)
+    }
+}
+
+struct ActionNotice {
+    private var staleRead: Date?
+
+    mutating func update(readAt: Date?, interval: TimeInterval, at date: Date) -> Date? {
+        guard let freshThrough = readAt?.addingTimeInterval(interval), date <= freshThrough else {
+            staleRead = readAt
+            return nil
+        }
+        staleRead = nil
+        // At exactly one interval the results are still fresh. Wake just past that boundary.
+        return Date(timeIntervalSinceReferenceDate: freshThrough.timeIntervalSinceReferenceDate.nextUp)
+    }
+
+    func message(nextCheck: Date?, multiple: Bool = false) -> String? {
+        guard let staleRead else { return nil }
+        let time = staleRead.formatted(date: .omitted, time: .shortened)
+        var message = multiple ? "The oldest GitHub Actions results are from \(time)." : "GitHub Actions last checked at \(time)."
+        if let nextCheck {
+            message += " Next check at \(nextCheck.formatted(date: .omitted, time: .shortened))."
+        }
+        return message
+    }
+}
+
+@MainActor @Observable
+final class ActionDetails {
+    private(set) var jobs: [ActionJob]?
+    private(set) var failure: String?
+    private(set) var actionNotice: String?
+    private var attemptStatus: ActionStatus?
+    private var readAt: Date?
+    private var nextCheck: Date?
+
+    func status(fallback: ActionStatus) -> ActionStatus {
+        if let attemptStatus { return attemptStatus }
+        // Older hosts report only jobs. A running job can confirm that a queued attempt started.
+        if fallback.status != "completed", jobs?.contains(where: { $0.status == "in_progress" }) == true {
+            return ActionStatus(status: "in_progress", conclusion: nil)
+        }
+        return fallback
+    }
+
+    func watch(
+        now: @MainActor () -> Date = { .now },
+        sleepUntil: @MainActor (Date) async throws -> Void = {
+            try await Task.sleep(for: .seconds(max(0, $0.timeIntervalSinceNow)))
+        },
+        fetch: @MainActor () async throws -> HostLinkReply
+    ) async {
+        guard !Task.isCancelled else { return }
+        failure = nil
+        var notice = ActionNotice()
+        while !Task.isCancelled {
+            do {
+                guard case .actionJobs(let list, let status, let conclusion, let refreshAfter, let checked) = try await fetch() else {
+                    throw HostLinkError.unexpectedReply
+                }
+                try Task.checkCancellation()
+                jobs = list
+                attemptStatus = status.map { ActionStatus(status: $0, conclusion: conclusion) }
+                readAt = checked
+                nextCheck = refreshAfter.map { now().addingTimeInterval($0) }
+                failure = nil
+            } catch {
+                guard !Task.isCancelled else { return }
+                failure = error.localizedDescription
+                // A failed manual refresh must not discard a pending check or shorten a pause.
+                let date = now()
+                if let nextCheck, nextCheck <= date {
+                    self.nextCheck = date.addingTimeInterval(30)
+                }
+            }
+            guard let nextCheck else {
+                actionNotice = nil
+                return
+            }
+            // Match GitHubHostSettings.CachedActions even when the host defers the next check.
+            let interval: TimeInterval = attemptStatus?.status == "in_progress" ? 10 : 30
+            while !Task.isCancelled {
+                let date = now()
+                let noticeAt = notice.update(readAt: readAt, interval: interval, at: date)
+                actionNotice = notice.message(nextCheck: date < nextCheck ? nextCheck : nil)
+                guard date < nextCheck else { break }
+                do { try await sleepUntil(min(noticeAt ?? nextCheck, nextCheck)) } catch { return }
+            }
+        }
     }
 }
 
@@ -120,17 +183,11 @@ struct ActionsView: View {
     let selection: Selection
     var watchesHost = true
     var sourceChanged: (() -> Void)?
-    @State private var jobs: [ActionJob]?
-    @State private var previousResults: Set<ActionJob.Result>?
-    @State private var failure: String?
+    @State private var details = ActionDetails()
     @State private var retry = 0
 
     var currentSource: Source? {
         Source.selected(in: model.pairing.answer(of: host.id)?.github).first(where: selection.source.matches)
-    }
-
-    private var progress: (summary: ActionStatus, shouldRefresh: Bool) {
-        selection.status.progress(for: jobs, after: previousResults)
     }
 
     var body: some View {
@@ -149,27 +206,10 @@ struct ActionsView: View {
         }
         .task(id: refresh) {
             guard refresh != nil else { return }
-            failure = nil
             let attempt = ActionAttempt(run: selection.run.id, number: selection.run.runAttempt)
             let request = HostLinkRequest.actions(repository: selection.source.repository.id, attempt: attempt)
-            // A manual refresh can keep a confirmed result, but can't shorten the wait for confirmation.
-            var results = progress.shouldRefresh ? nil : previousResults
-            while !Task.isCancelled {
-                do {
-                    guard case .actionJobs(let list, _, _, _, _) = try await model.pairing.dashboardReply(request, from: host) else {
-                        throw HostLinkError.unexpectedReply
-                    }
-                    try Task.checkCancellation()
-                    previousResults = results
-                    jobs = list
-                    results = ActionJob.completedResults(for: list)
-                    failure = nil
-                } catch {
-                    guard !Task.isCancelled else { return }
-                    failure = error.localizedDescription
-                }
-                guard progress.shouldRefresh else { return }
-                do { try await Task.sleep(for: .seconds(10)) } catch { return }
+            await details.watch {
+                try await model.pairing.dashboardReply(request, from: host)
             }
         }
     }
@@ -187,20 +227,23 @@ struct ActionsView: View {
                 Text(run.displayTitle ?? run.name ?? "Workflow").font(.title3.bold())
                 let attempt = run.runAttempt.map { "Attempt \($0)" } ?? "Latest attempt"
                 Text("Run #\(run.runNumber) · \(attempt) · \(run.headBranch ?? String(run.headSha.prefix(7)))")
-                progress.summary
+                details.status(fallback: selection.status)
                 githubLink("Open run on GitHub", run.htmlUrl)
             }
             Section("Jobs") {
-                if let failure {
+                if let notice = details.actionNotice {
+                    Text(notice).font(.callout).foregroundStyle(.secondary)
+                }
+                if let failure = details.failure {
                     Label("Couldn’t load jobs", systemImage: "exclamationmark.triangle")
                     Text(failure).textSelection(.enabled)
                     Button("Try Again") { retry += 1 }
-                } else if jobs == nil {
+                } else if details.jobs == nil {
                     ProgressView("Reading GitHub Actions…")
-                } else if jobs?.isEmpty == true {
+                } else if details.jobs?.isEmpty == true {
                     Text("No jobs for this attempt yet.").foregroundStyle(.secondary)
                 }
-                ForEach(jobs ?? []) { job in
+                ForEach(details.jobs ?? []) { job in
                     VStack(alignment: .leading, spacing: 6) {
                         HStack {
                             Text(job.name).font(.headline)
