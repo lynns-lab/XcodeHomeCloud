@@ -11,8 +11,7 @@ struct MacConnection {
     let role: PairingRole
     /// The Mac that is paired with it: this Mac, or the host that a dashboard reaches it through.
     let pairedWith: MacReference
-    /// What the list that the Mac is in has to tell: a refused change, a Mac that was removed but could not be told,
-    /// or pairings that could not be read.
+    /// A refused change or pairings that could not be read.
     let message: String?
 
     @MainActor
@@ -22,7 +21,7 @@ struct MacConnection {
         settingsReadAt = status == .online ? nil : macs.settings(of: mac.id)?.readAt
         role = macs.role
         pairedWith = macs.pairedWith
-        message = macs.message
+        message = macs.paneMessage
     }
 }
 
@@ -427,16 +426,23 @@ final class MacPaneModel: PaneSaving {
 
     // MARK: Removal
 
-    /// Whether the pairing with the Mac can be ended here.
-    var canRemove: Bool { listedMac != nil && relayAnswers && (publicVM == nil || publicVM?.state == .offline) }
+    /// A public runner must go offline before its pairing can be removed.
+    var removalCandidate: ListedMac? {
+        if let vm = paired?.publicVM, vm.state != .offline { return nil }
+        return listedMac
+    }
+
+    var canRemove: Bool { removalCandidate != nil && relayAnswers }
 
     /// What ending the pairing changes, for the question that confirms it.
-    var removalConsequence: String {
+    func removalConsequence() async -> String {
         guard case .listed(let macs, _) = source, let mac = listedMac else { return "" }
-        return switch macs.role {
-        case .manager: "\(mac.name) stops accepting \(macs.pairedWith.object) as its managing host. To manage it again, pair the Macs again."
-        case .dashboard: "\(mac.name) stops accepting this Mac as a dashboard. To show it again, pair the Macs again."
+        let pairing = switch macs.role {
+        case .manager: "\(macs.pairedWith.subject) will stop managing \(mac.name). To manage it again, pair the Macs again."
+        case .dashboard: "This Mac will disconnect from \(mac.name). To show it again, pair the Macs again."
         }
+        let impact = await macs.removalImpact(of: mac)
+        return [impact, pairing].compactMap { $0 }.joined(separator: " ")
     }
 
     /// Ends the pairing with the Mac.

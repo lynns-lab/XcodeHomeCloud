@@ -322,6 +322,51 @@ struct HostSettingsTests {
         #expect(!pane.canSave)
     }
 
+    @Test func quittingCountsOnlyWorkThatEndsWithThisHost() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let settings = model(at: root)
+        let jobs = DashboardJobs()
+        let controls = PublicRunnerControls(installation: settings.installation)
+        settings.vmControls = controls
+        let history = settings.operations.history
+        let operation = RemoteOperation(repository: "App", name: "App", directory: "", command: .xcode(.init(.test)))
+        let dashboard = HostPairing(id: UUID(), name: "Laptop", key: Data())
+        let services = " Quitting stops runner services and public VMs on this Mac."
+        let relay = " This includes work on managed Macs."
+        #expect(settings.quitConsequence(githubJobs: 0, dashboardJobs: jobs) == nil)
+        let queued = history.begin(HostRun(operation: operation, dashboard: dashboard))
+        #expect(settings.quitConsequence(githubJobs: 0, dashboardJobs: jobs) == "1 queued run will be cancelled." + services)
+        var forwarded = HostRun(operation: operation, dashboard: dashboard)
+        forwarded.state = .running
+        forwarded.runnerID = UUID()
+        history.begin(forwarded)
+        history.interrupt(queued)
+        #expect(settings.quitConsequence(githubJobs: 0, dashboardJobs: jobs) == "1 run will stop." + relay + services)
+        var local = HostRun(operation: operation, dashboard: dashboard)
+        local.state = .transferring
+        history.begin(local)
+        #expect(settings.quitConsequence(githubJobs: 0, dashboardJobs: jobs) == "2 runs will stop." + relay + services)
+        history.record(.operation(.exited(0)), for: forwarded.id)
+        #expect(settings.quitConsequence(githubJobs: 0, dashboardJobs: jobs) == "1 run will stop. 1 result transfer will stop." + relay + services)
+        history.interrupt(forwarded.id)
+        history.interrupt(local.id)
+        controls.activeSlots = [1, 2]
+        #expect(settings.quitConsequence(githubJobs: 1, dashboardJobs: jobs) ==
+            "1 GitHub Actions job on this Mac will stop. 2 GitHub Actions jobs on public VMs will stop." + services)
+        controls.activeSlots = []
+        #expect(settings.quitConsequence(githubJobs: 0, dashboardJobs: jobs) == nil)
+        await history.flush()
+    }
+
+    @Test func quittingAHostConfirmsSavingResultsEvenWhenNothingWillStop() {
+        #expect(HostSettingsModel.quitMessage(hosted: nil, dashboard: .init(stages: [.unpacking])) == """
+            XcodeHomeRunner will finish saving results for 1 run before quitting.
+
+            Quitting stops runner services and public VMs on this Mac.
+            """)
+    }
+
     @Test func runnerActivityDescribesJobsWhileTheCLIReportsFreeSlots() {
         let idle = RunnerSlots(state: "available", available: 3, limit: 3, active: 0, waiting: 0)
         #expect(idle.activity == "Idle")
@@ -421,6 +466,130 @@ struct HostSettingsTests {
         #expect(missingStorage.status.warning == nil)
     }
 
+    @Test func onlyCriticalMemoryPressureFlagsAnIdleMac() throws {
+        let host = model(at: URL.temporaryDirectory.appending(path: UUID().uuidString))
+        host.hostState = .running
+        let critical = RunnerMetricSample(time: .now, clock: nil, cpu: nil, memory: .init(load: 0.95, pressure: 4))
+        host.publicVM = .init(repositoryID: 0, repository: nil, state: .waitingForJob,
+            details: .init(cpuCount: 6, memoryBytes: 1024, volumeFreeBytes: 16_000_000_000, guest: nil,
+                           hostSample: critical, hosted: true))
+        let mac = RunnerMacStatus(name: "Mini", slots: .init(state: "available", available: 1))
+        let encoder = JSONEncoder()
+        let data = try encoder.encode(HostSettingsReport(host))
+        var wire = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        #expect(RunnerActivity(sample: mac, report: HostSettingsReport(host)).status.warning == nil)
+        // A previous build sends CPU and memory without either storage field.
+        for pressure: Int32? in [4, 2, nil] {
+            let metrics = RunnerMetricSample(time: .now, clock: nil, cpu: .init(user: 1, system: 0),
+                                             memory: pressure.map { .init(load: 0.95, pressure: $0) })
+            wire["resourceSample"] = try JSONSerialization.jsonObject(with: encoder.encode(metrics))
+            let report = try JSONDecoder().decode(HostSettingsReport.self, from: JSONSerialization.data(withJSONObject: wire))
+            let activity = RunnerActivity(sample: mac, report: report)
+            #expect(activity.title == "Idle")
+            if pressure == 4 {
+                #expect(activity.status.symbol == "exclamationmark.triangle.fill")
+                #expect(activity.status.warning == "Memory pressure is critical. Close unused apps on the runner.")
+            } else {
+                #expect(activity.status.warning == nil)
+                #expect(activity.status.symbol == "checkmark.circle.fill")
+            }
+        }
+    }
+
+    @Test func jobStorageWarningsUseTheActiveVolumesFreeSpace() {
+        let host = model(at: URL.temporaryDirectory.appending(path: UUID().uuidString))
+        host.hostState = .running
+        let mac = RunnerMacStatus(name: "Mini", slots: .init(state: "available", available: 1))
+        func activity(free: Int64) -> RunnerActivity {
+            host.jobStorage = .init(startedAt: .now, freeBytes: free, volumeUUID: nil)
+            return RunnerActivity(sample: mac, report: HostSettingsReport(host))
+        }
+        let low = activity(free: 4_000_000_000)
+        let free = Int64(4_000_000_000).formatted(.byteCount(style: .decimal))
+        #expect(low.status.warning == "Job storage is low on space (\(free) free). Remove unused files.")
+        #expect(activity(free: 15_999_999_999).status.warning != nil)
+        #expect(activity(free: 16_000_000_000).status.warning == nil)
+        #expect(activity(free: 20_000_000_000).status.warning == nil)
+    }
+
+    @Test func sharedStorageUsesOnlyTheJobVolumeReading() {
+        let host = model(at: URL.temporaryDirectory.appending(path: UUID().uuidString))
+        host.hostState = .running
+        let volume = UUID().uuidString
+        host.jobStorage = .init(startedAt: .now, freeBytes: 4_000_000_000, volumeUUID: volume)
+        host.publicVM = .init(repositoryID: 0, repository: nil, state: .running,
+            details: .init(cpuCount: 6, memoryBytes: 1024, volumeFreeBytes: 2_000_000_000, volumeUUID: volume,
+                           guest: nil, hostSample: .init(time: .now, clock: nil, cpu: nil, memory: nil), hosted: true))
+        let window = HostWindowModel(settings: host)
+        func warning() -> String? { window.sidebarGroups.last?.rows.last?.status?.warning }
+        let jobs = Int64(4_000_000_000).formatted(.byteCount(style: .decimal))
+        let vm = Int64(2_000_000_000).formatted(.byteCount(style: .decimal))
+        let jobWarning = "Job storage is low on space (\(jobs) free). Remove unused files."
+        let both = jobWarning + " Public VM storage is low on space (\(vm) free). Remove unused files."
+        #expect(warning() == jobWarning)
+        host.publicVM?.details?.volumeUUID = UUID().uuidString
+        #expect(warning() == both)
+        host.publicVM?.details?.volumeUUID = nil
+        host.jobStorage = .init(startedAt: .now, freeBytes: 4_000_000_000, volumeUUID: nil)
+        #expect(warning() == both)
+        host.publicVM?.state = .offline
+        #expect(warning() == jobWarning)
+    }
+
+    @Test func theRunnerOmitsMissingAndStaleStorageReadings() async throws {
+        let host = model(at: URL.temporaryDirectory.appending(path: UUID().uuidString))
+        let folder = URL.temporaryDirectory
+        host.storageDidBecomeAvailable(.init(directory: folder))
+        #expect(HostSettingsReport(host).jobStorageFreeBytes == nil)
+        let disk = try #require(await RunnerStorageSample.read(in: folder))
+        host.jobStorage = disk
+        let report = HostSettingsReport(host)
+        #expect(report.jobStorageFreeBytes == disk.freeBytes)
+        #expect(report.jobStorageVolumeUUID == (try folder.resourceValues(forKeys: [.volumeUUIDStringKey]).volumeUUIDString))
+        host.jobStorage = .init(startedAt: .now - .seconds(30), freeBytes: 0, volumeUUID: UUID().uuidString)
+        let stale = HostSettingsReport(host)
+        #expect(stale.jobStorageFreeBytes == nil && stale.jobStorageVolumeUUID == nil)
+    }
+
+    @Test func aDedicatedVMReportsResourcesOnlyWhileReachable() {
+        let metrics = RunnerMetricSample(time: .now, clock: nil, cpu: nil, memory: .init(load: 0.95, pressure: 4))
+        let vm = PublicRunnerStatus(repositoryID: 0, repository: nil, state: .running,
+            details: .init(cpuCount: 6, memoryBytes: 1024, volumeFreeBytes: 0, guest: nil, hostSample: metrics,
+                           slots: [.init(number: 1, state: .waitingForMemory, guest: nil, error: nil)]))
+        var mac = RunnerMacStatus(name: "Mini", slots: .init(state: "unavailable"), publicVM: vm)
+        let activity = RunnerActivity(sample: mac, report: nil)
+        #expect(activity.status.warning?.contains("Memory pressure is critical.") == true)
+        #expect(activity.status.warning?.contains("Public VM storage is low on space") == true)
+        #expect(activity.status.warning?.contains("A public VM is waiting for memory.") == true)
+        let unreachable = RunnerActivity(sample: mac, report: nil, connection: .unreachable("Timed out."))
+        #expect(unreachable.status.warning == "Timed out.")
+        #expect(RunnerActivity(sample: mac, report: nil, connection: .checking).status.warning == nil)
+        mac.publicVM?.state = .offline
+        #expect(RunnerActivity(sample: mac, report: nil).status.warning == nil)
+    }
+
+    @Test func aPublicVMCanWaitForMemoryWithoutDetailsOrWhileAnotherVMRuns() {
+        let message = "A public VM is waiting for memory. It will retry automatically."
+        var vm = PublicRunnerStatus(repositoryID: 0, repository: nil, state: .waitingForMemory)
+        func activity() -> RunnerActivity {
+            let mac = RunnerMacStatus(name: "Mini", slots: .init(state: "unavailable", reason: vm.state.rawValue), publicVM: vm)
+            return RunnerActivity(sample: mac, report: nil)
+        }
+        #expect(activity().title == "Waiting for memory")
+        #expect(activity().status.warning == message)
+        vm.details = .init(cpuCount: 6, memoryBytes: 1024, volumeFreeBytes: nil, guest: nil,
+                           hostSample: .init(time: .now, clock: nil, cpu: nil, memory: nil))
+        #expect(activity().status.warning == message)
+        vm.state = .running
+        vm.details?.slots = [
+            .init(number: 1, state: .running, guest: nil, error: nil),
+            .init(number: 2, state: .waitingForMemory, guest: nil, error: nil),
+        ]
+        #expect(activity().status.warning == message)
+        vm.details?.slots = nil
+        #expect(activity().status.warning == nil)
+    }
+
     @Test func aFailedPublicVMExplainsTheWarningAlongsideNativeActivity() {
         let host = model(at: URL.temporaryDirectory.appending(path: UUID().uuidString))
         host.hostState = .running
@@ -472,12 +641,12 @@ struct HostSettingsTests {
     }
 
     @Test func aRunningPublicVMDoesNotHideAnotherVMsFailure() {
-        var sampler = RunnerMetricSampler()
         let running = PublicRunnerStatus.Slot(number: 1, state: .running, guest: nil, error: nil)
         let failed = PublicRunnerStatus.Slot(number: 2, state: .failed, guest: nil, error: "Could not start the VM.")
         var vm = PublicRunnerStatus(repositoryID: 0, repository: nil, state: .running,
             details: .init(cpuCount: 6, memoryBytes: 1024, volumeFreeBytes: nil, guest: nil,
-                           hostSample: sampler.sample(), vmCount: 2, slots: [running, failed], hosted: true))
+                           hostSample: .init(time: .now, clock: nil, cpu: nil, memory: nil),
+                           vmCount: 2, slots: [running, failed], hosted: true))
         let idle = RunnerSlots(state: "available", available: 1, limit: 1, active: 0, waiting: 0)
         let activity = RunnerActivity(sample: RunnerMacStatus(name: "Host", slots: idle, publicVM: vm), report: nil)
         #expect(activity.title == "Idle · VM needs attention")

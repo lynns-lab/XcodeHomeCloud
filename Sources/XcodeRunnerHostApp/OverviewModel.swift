@@ -104,14 +104,13 @@ final class OverviewModel: PaneSaving {
         return MacConnection(of: host.listed, in: hosts)
     }
 
-    /// What a dashboard's last requests to the host left to tell: a refusal, or a Mac that was removed but could not
-    /// be told. Removing one of the host's Macs returns to this pane, where its notice stays visible.
+    /// Problems reading or changing the host and its runners.
     var notices: [String] {
         if case .thisMac(let settings) = source {
             return settings.managedMacs.settingsSyncErrors()
         }
         guard case .host(let hosts, let host) = source else { return [] }
-        return [hosts.message, hosts.answer(of: host.id)?.settings.githubError, hosts.macsManaged(by: host.id).message].compactMap { $0 }
+        return [hosts.paneMessage, hosts.answer(of: host.id)?.settings.githubError, hosts.macsManaged(by: host.id).paneMessage].compactMap { $0 }
     }
 
     // MARK: GitHub
@@ -369,7 +368,7 @@ final class OverviewModel: PaneSaving {
 
     /// What this Mac's last changes to the Macs that it manages left to tell.
     var managedMacsMessage: String? {
-        if case .thisMac(let settings) = source { settings.managedMacs.message } else { nil }
+        if case .thisMac(let settings) = source { settings.managedMacs.paneMessage } else { nil }
     }
 
     func watch() async {

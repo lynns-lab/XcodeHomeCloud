@@ -24,6 +24,8 @@ struct PairedMac: Codable, Equatable, Identifiable, Sendable {
 /// The settings that this Mac last read from a Mac paired with it, and the changes being edited for that Mac.
 @MainActor @Observable
 final class PairedMacSettings {
+    /// Active work from the last report, in case the host cannot answer before removal.
+    var lastRuns = RunReport(runs: [])
     private(set) var resourceHistory = RunnerMetricHistory()
     // Keep the draft's comparison baseline while the public service hides native settings.
     private var nativeReport: HostSettingsReport?
@@ -424,10 +426,48 @@ final class PairedMacs: MacList {
     var isDiscovering: Bool { discoveryUsers > 0 }
     /// The dashboard reaches the runner Macs through its paired host.
     private var relayed: [HostPairing.ID: RelayedMacs] = [:]
-    private var pairingMessage: String?
+    private var pairingMessage: String? {
+        didSet { removalReport = nil }
+    }
+    // Commands and relayed replies include the latest outcome even after the window dismisses it.
+    private var removalReport: String?
+
+    enum RemovedMac {
+        case host(hostID: UUID)
+        case runner(hostID: UUID?)
+
+        var hostID: UUID? {
+            switch self {
+            case .host(let id): id
+            case .runner(let id): id
+            }
+        }
+    }
+
+    private var removalNotices: [(mac: RemovedMac, text: String)] = []
+    var removalNotice: String? { removalNotices.last?.text }
+
+    func showRemovalNotice(for mac: RemovedMac, named macName: String) {
+        let instruction = switch mac {
+        case .host: "In Settings on \(macName), remove \(name) under Dashboards."
+        case .runner: "In Settings on \(macName), turn on Host and choose Stop Management."
+        }
+        removalNotices.append((mac, "Couldn’t confirm disconnection from \(macName). \(instruction)"))
+    }
+
+    func clearRemovalNotices(for hostID: UUID) {
+        guard removalNotices.contains(where: { $0.mac.hostID == hostID }) else { return }
+        removalNotices.removeAll { $0.mac.hostID == hostID }
+    }
+
+    func dismissRemovalNotice() { _ = removalNotices.popLast() }
+
     private var browsingError: (any Error)?
-    var message: String? {
-        let messages = [pairingMessage, browsingError.map(Self.browsingProblem)].compactMap { $0 }
+    var message: String? { message(including: pairingMessage ?? removalReport) }
+    var paneMessage: String? { message(including: pairingMessage) }
+
+    private func message(including pairing: String?) -> String? {
+        let messages = [pairing, browsingError.map(Self.browsingProblem)].compactMap { $0 }
         return messages.isEmpty ? nil : messages.joined(separator: "\n")
     }
     private(set) var discoveryMessage: String?
@@ -766,11 +806,11 @@ final class PairedMacs: MacList {
                     try await unpair(mac, at: RemoteOperationClient.find(mac))
                     detail += " The host removed the new dashboard registration."
                 } catch {
-                    detail += " The host could not remove the registration: \(error.localizedDescription) \(endingInstruction(on: macName))."
+                    detail += " The host could not remove the registration: \(error.localizedDescription) \(Self.endingInstruction(on: macName, role: role))."
                 }
                 reload()
             } else {
-                detail += " \(endingInstruction(on: macName)), then pair again."
+                detail += " \(Self.endingInstruction(on: macName, role: role)), then pair again."
             }
             throw CocoaError(.fileWriteUnknown, userInfo: [NSLocalizedDescriptionKey: detail])
         }
@@ -853,7 +893,10 @@ final class PairedMacs: MacList {
             setEndpoint(nil, for: mac.id)
             forgetSettings(of: mac.id)
         }
-        for mac in saved where settings[mac.id] == nil { settings[mac.id] = PairedMacSettings() }
+        for mac in saved where settings[mac.id] == nil {
+            settings[mac.id] = PairedMacSettings()
+            clearRemovalNotices(for: mac.hostID)
+        }
         macs = saved
         if role == .dashboard { dashboardJobs.keepJobs(for: dashboardHost) }
         if macs.isEmpty || hasLegacyHosts {
@@ -904,6 +947,66 @@ final class PairedMacs: MacList {
         guard case .unpaired = reply else { throw HostLinkError.unexpectedReply }
     }
 
+    private func removalEndpoint(for mac: PairedMac) async throws -> NWEndpoint {
+        if let endpoint = endpoints[mac.id] { return endpoint }
+        if browses, hasLegacyHosts { return try await RemoteOperationClient.find(mac) }
+        throw HostLinkError.unreachable("\(mac.name) was not found on the local network.")
+    }
+
+    /// Refreshes the report used by both removal dialogs. If no count is available, show why.
+    func checkRuns(on id: HostPairing.ID, beforeRemoving mac: ListedMac) async -> String? {
+        do {
+            guard let host = self.mac(id) else { throw CancellationError() }
+            let reply: HostLinkReply
+            if hasLegacyHosts {
+                // There is no selected host. Include finding this pairing in the same deadline as the read.
+                reply = try await HostLink.within(HostLink.requestTimeout) {
+                    let endpoint = try await self.removalEndpoint(for: host)
+                    return try await self.dashboardReply(.runs, from: host, at: endpoint)
+                }
+            } else {
+                reply = try await dashboardReply(.runs, from: host)
+            }
+            guard case .runs = reply else { throw HostLinkError.unexpectedReply }
+            return nil
+        } catch {
+            return "Couldn’t check for runs in progress on \(mac.name)."
+        }
+    }
+
+    func removalImpact(of mac: ListedMac) async -> String? {
+        switch role {
+        case .manager:
+            guard let managingHost else { return nil }
+            return managingHost.activeRuns.work(on: mac).message(on: mac.name, uncertain: true)
+        case .dashboard:
+            let warning = await checkRuns(on: mac.id, beforeRemoving: mac)
+            let jobs = dashboardJobs.jobs.filter { $0.host.id == mac.id }
+            let count = jobs.count(where: \.canStop)
+            var sentences: [String] = []
+            if count > 0 {
+                sentences.append("\(count) \(count == 1 ? "run" : "runs") you started on \(mac.name) will stop.")
+            }
+            // Disconnecting can interrupt the download. Once unpacking starts, the results are already here.
+            let transfers = jobs.count { $0.stage == .receiving && $0.task?.isCancelled == false }
+            if let message = InterruptedWork(transfers: transfers).message(uncertain: true) { sentences.append(message) }
+            // A command has its own process. Its connection ends only if the host gets the request.
+            var other = InterruptedWork()
+            if let report = settings[mac.id]?.lastRuns, status(of: mac.id) != .rejected {
+                let local = Set(jobs.map(\.id))
+                for run in report.runs where run.id.dashboard == mac.id && !local.contains(run.id) {
+                    other.include(run)
+                }
+                // The report names the archive's creator. Any dashboard can request a later upload.
+                other.uploads = report.distributions?.count {
+                    $0.needsUploadAuthorization && ($0.stage == .preparing || $0.operatorID == mac.id)
+                } ?? 0
+            }
+            if let message = other.message(on: mac.name, uncertain: true) ?? warning { sentences.append(message) }
+            return sentences.isEmpty ? nil : sentences.joined(separator: " ")
+        }
+    }
+
     /// Ends the pairing on both Macs. A Mac that cannot be told keeps accepting this Mac until the person ends the
     /// pairing there.
     func remove(_ id: HostPairing.ID) async {
@@ -912,16 +1015,13 @@ final class PairedMacs: MacList {
         defer { isDisconnectingLegacyHost = false }
         var notice: String?
         if mac.pairing.needsPairing {
-            notice = "This Mac could not notify \(mac.name). \(endingInstruction(on: mac.name)) to finish disconnecting."
+            notice = Self.missingKeyNotice(on: mac.name, role: role)
         } else if status(of: id) != .rejected {
             do {
-                let endpoint: NWEndpoint
-                if let found = endpoints[id] { endpoint = found }
-                else if browses, hasLegacyHosts { endpoint = try await RemoteOperationClient.find(mac) }
-                else { throw HostLinkError.unreachable("\(mac.name) was not found on the local network.") }
+                let endpoint = try await removalEndpoint(for: mac)
                 try await unpair(mac, at: endpoint)
             } catch {
-                notice = "\(mac.name) could not be told: \(error.localizedDescription) \(remainingAccess(on: mac.name))"
+                notice = "\(mac.name) could not be told: \(error.localizedDescription) \(Self.remainingAccess(for: role))"
             }
         }
         // Telling the Mac took a moment, in which another process may have changed the list.
@@ -930,7 +1030,12 @@ final class PairedMacs: MacList {
             let next = saved.filter { $0.id != id }
             if saved != next { try save(next) }
             updatePairings(next)
-            pairingMessage = notice
+            pairingMessage = nil
+            removalReport = notice
+            if notice != nil {
+                let removed: RemovedMac = role == .manager ? .runner(hostID: mac.hostID) : .host(hostID: mac.hostID)
+                showRemovalNotice(for: removed, named: mac.name)
+            }
         } catch {
             pairingMessage = ["Could not remove \(mac.name): \(error.localizedDescription)", notice].compactMap { $0 }.joined(separator: " ")
         }
@@ -1199,6 +1304,9 @@ final class PairedMacs: MacList {
             guard case .distribution(let report) = try await dashboardReply(.distribution(request), from: host) else {
                 throw HostLinkError.unexpectedReply
             }
+            // A log reply carries no history.
+            if case .output = request { return report }
+            settings[host.id]?.lastRuns.distributions = report.runs.filter { $0.stage.inProgress }
             return report
         } catch let error as HostLinkError {
             // A host that predates cancellation closes the connection when decoding the request.
@@ -1215,8 +1323,18 @@ final class PairedMacs: MacList {
         guard dashboardHost?.id == host.id, let endpoint = endpoints[host.id] else {
             throw HostLinkError.unreachable("\(host.name) was not found on the local network.")
         }
+        return try await dashboardReply(request, from: host, at: endpoint)
+    }
+
+    private func dashboardReply(_ request: HostLinkRequest, from host: PairedMac, at endpoint: NWEndpoint) async throws -> HostLinkReply {
         let answer = try await send(request, to: host, at: endpoint, timeout: request.replyTimeout)
         if case .refused(let reason) = answer { throw HostSettingsError(reason) }
+        if case .runs(let report) = answer, !Task.isCancelled {
+            settings[host.id]?.lastRuns = RunReport(
+                runs: report.runs.filter { $0.finishedAt == nil },
+                distributions: report.distributions?.filter { $0.stage.inProgress }
+            )
+        }
         return answer
     }
 
@@ -1359,18 +1477,31 @@ final class PairedMacs: MacList {
     }
 
     /// How the person ends this pairing on the other Mac.
-    private func endingInstruction(on macName: String) -> String {
+    private static func endingInstruction(on macName: String, role: PairingRole) -> String {
         switch role {
         case .manager: "Choose Stop Management on \(macName)"
         case .dashboard: "Remove this Mac under Dashboards on \(macName)"
         }
     }
 
-    private func remainingAccess(on macName: String) -> String {
+    private static func missingKeyNotice(on mac: String, role: PairingRole) -> String {
+        "This Mac could not notify \(mac). \(endingInstruction(on: mac, role: role)) to finish disconnecting."
+    }
+
+    private static func remainingAccess(for role: PairingRole) -> String {
         switch role {
         case .manager: "It accepts this Mac as its managing host until you choose Stop Management on it."
         case .dashboard: "It accepts this Mac as a dashboard until you remove this Mac under Dashboards on it."
         }
+    }
+
+    /// The host sends the pairing outcome and any unrelated settings errors in a single message, in that order.
+    static func removalNotice(for runner: String, in message: String) -> String? {
+        let missingKey = missingKeyNotice(on: runner, role: .manager)
+        if message.hasPrefix(missingKey) { return missingKey }
+        guard message.hasPrefix("\(runner) could not be told: "),
+              let end = message.range(of: remainingAccess(for: .manager)) else { return nil }
+        return String(message[..<end.upperBound])
     }
 
     private func save(_ macs: [PairedMac]) throws {

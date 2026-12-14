@@ -5,6 +5,7 @@ import SwiftUI
 /// What a window of panes shows: the panes that its sidebar lists, the one that is selected, and the window's title.
 @MainActor
 protocol PaneWindowModel: AnyObject, Observable {
+    var pairing: PairedMacs { get }
     /// The panes that the sidebar lists, under their headings.
     var sidebarGroups: [SidebarGroup] { get }
     /// The pane that the window shows.
@@ -36,15 +37,27 @@ extension PaneSaving {
     var isSaving: Bool { saveProgress != nil }
 }
 
-private struct SaveProgressBar: View {
+private struct PaneStatus: View {
     let saving: (any PaneSaving)?
+    let pairing: PairedMacs?
 
     var body: some View {
-        if let progress = saving?.saveProgress {
-            ProgressView(value: progress.total > 1 ? Double(progress.completed) : nil, total: Double(progress.total))
-                .progressViewStyle(.linear)
-                .controlSize(.mini)
-                .accessibilityLabel("Saving")
+        VStack(spacing: 0) {
+            if let progress = saving?.saveProgress {
+                ProgressView(value: progress.total > 1 ? Double(progress.completed) : nil, total: Double(progress.total))
+                    .progressViewStyle(.linear)
+                    .controlSize(.mini)
+                    .accessibilityLabel("Saving")
+            }
+            if let pairing, let notice = pairing.removalNotice {
+                HStack {
+                    ErrorText(notice)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    Button("Dismiss") { pairing.dismissRemovalNotice() }
+                }
+                .padding()
+            }
         }
     }
 }
@@ -58,36 +71,42 @@ protocol SavingPaneViewController: NSViewController {
 /// The detail side of a window: the view controller of the pane that is selected in the sidebar.
 @MainActor
 final class PaneContainerViewController: NSViewController {
-    private let progressBar = NSHostingView(rootView: SaveProgressBar(saving: nil))
+    private let status = NSHostingView(rootView: PaneStatus(saving: nil, pairing: nil))
+    private var paneTop: NSLayoutConstraint?
 
     override func loadView() {
         view = NSView()
-        progressBar.sizingOptions = [.intrinsicContentSize]
-        progressBar.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(progressBar)
+        status.sizingOptions = [.intrinsicContentSize]
+        status.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(status)
         NSLayoutConstraint.activate([
-            progressBar.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            progressBar.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            progressBar.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
+            status.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            status.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            status.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
         ])
     }
 
     /// Shows a pane in place of the one shown before, with the progress of its saves under the toolbar.
-    func show(_ pane: NSViewController) {
-        progressBar.rootView = SaveProgressBar(saving: (pane as? any SavingPaneViewController)?.saving)
+    func show(_ pane: NSViewController, pairing: PairedMacs) {
+        status.rootView = PaneStatus(saving: (pane as? any SavingPaneViewController)?.saving, pairing: pairing)
         for child in children {
             child.view.removeFromSuperview()
             child.removeFromParent()
         }
         addChild(pane)
         pane.view.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(pane.view, positioned: .below, relativeTo: progressBar)
+        view.addSubview(pane.view, positioned: .below, relativeTo: status)
         NSLayoutConstraint.activate([
             pane.view.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             pane.view.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            pane.view.topAnchor.constraint(equalTo: view.topAnchor),
             pane.view.bottomAnchor.constraint(equalTo: view.bottomAnchor),
         ])
+    }
+
+    func makeRoomForNotice(_ visible: Bool) {
+        paneTop?.isActive = false
+        paneTop = children.first?.view.topAnchor.constraint(equalTo: visible ? status.bottomAnchor : view.topAnchor)
+        paneTop?.isActive = true
     }
 }
 
@@ -133,18 +152,19 @@ class PaneSplitViewController: NSSplitViewController, NSToolbarDelegate, NSMenuI
 
     /// Shows the selected pane and observes changes to its name and selection.
     private func update() {
-        let (pane, title) = withObservationTracking {
-            (windowModel.selectedPane, windowModel.title)
+        let (pane, title, hasNotice) = withObservationTracking {
+            (windowModel.selectedPane, windowModel.title, windowModel.pairing.removalNotice != nil)
         } onChange: { [weak self] in
             Task { @MainActor in self?.update() }
         }
         if pane != shownPane {
             shownPane = pane
             let controller = makePaneViewController()
-            detail.show(controller)
+            detail.show(controller, pairing: windowModel.pairing)
             saving = (controller as? any SavingPaneViewController)?.saving
             updateSaveItemStyle()
         }
+        detail.makeRoomForNotice(hasNotice)
         self.title = detailTitle ?? title
     }
 
@@ -187,6 +207,7 @@ class PaneSplitViewController: NSSplitViewController, NSToolbarDelegate, NSMenuI
             command.target = self
             menu.addItem(command)
         }
+        menu.addItem(hostQuitCommand())
         return menu
     }()
 

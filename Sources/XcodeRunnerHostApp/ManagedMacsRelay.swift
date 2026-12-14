@@ -86,6 +86,7 @@ struct PublicRunnerStatus: Codable, Equatable, Sendable {
         let cpuCount: Int
         let memoryBytes: UInt64
         let volumeFreeBytes: Int64?
+        var volumeUUID: String?
         let guest: Guest?
         var hostSample: RunnerMetricSample
         var isPaused: Bool?
@@ -187,6 +188,8 @@ struct RunnerMacStatus: Codable, Equatable, Identifiable, Sendable {
 struct ManagedMacsReport: Codable, Equatable, Sendable {
     struct Mac: Codable, Equatable, Identifiable, Sendable {
         let id: HostPairing.ID
+        /// The Mac's identity across pairings. Earlier hosts sent only the pairing ID.
+        var hostID: UUID?
         let name: String
         let status: PairedMacs.Status
         /// The settings that the host last read from the Mac.
@@ -201,7 +204,7 @@ struct ManagedMacsReport: Codable, Equatable, Sendable {
     /// Orders one session's reports by when the host made them. Answers can arrive in another order, and an answer to
     /// a read can be older than the answer to a change that was sent before it.
     let revision: Int
-    let macs: [Mac]
+    var macs: [Mac]
     /// Native capacity and public VM status, starting with the host.
     var runnerMacs: [RunnerMacStatus]
     let message: String?
@@ -254,7 +257,8 @@ final class ManagedMacsRelay {
             macs: macs.macs.map { mac in
                 let settings = macs.settings(of: mac.id)
                 return .init(
-                    id: mac.id, name: mac.name, status: macs.nativeStatus(of: mac.id), settings: settings?.report, readAt: settings?.readAt
+                    id: mac.id, hostID: mac.hostID, name: mac.name, status: macs.nativeStatus(of: mac.id),
+                    settings: settings?.report, readAt: settings?.readAt
                 )
             },
             runnerMacs: [RunnerMacStatus(name: host.management.name, slots: host.runnerSlots, publicVM: host.publicVM)] + macs.listedMacs.map { macs.runnerStatus(of: $0) },

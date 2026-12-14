@@ -36,7 +36,7 @@ struct RunnersView: View {
                     try Task.checkCancellation()
                     guard case .macs(let report) = answer else { throw HostLinkError.unexpectedReply }
                     model.showRunners(report, on: host.id)
-                    notice = report.message
+                    notice = pairing.macsManaged(by: host.id).reportMessage
                 } catch {
                     guard !Task.isCancelled else { return }
                     model.runnerInventory = nil

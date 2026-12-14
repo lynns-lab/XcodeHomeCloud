@@ -356,13 +356,13 @@ extension VMImage {
                 controls.memoryPressure = history.samples.last?.memory?.pressure
             }
         }
-        var volumeSample: (folder: URL, volumes: [RunnerVolume]?, free: Int64?)?
+        var volumeSample: (folder: URL, volumes: [RunnerVolume]?, disk: RunnerStorageSample?)?
         let disks = Task {
             while !Task.isCancelled {
                 let folder = storage.directory
                 let volumes = await RunnerVolume.mountedExternalVolumes(storageDirectory: folder)
-                let free = await VMStorage.availableBytes(in: folder)
-                volumeSample = (folder, volumes, free)
+                let disk = await RunnerStorageSample.read(in: folder)
+                volumeSample = (folder, volumes, disk)
                 do { try await Task.sleep(for: PairedMacs.settingsInterval) } catch { return }
             }
         }
@@ -370,6 +370,7 @@ extension VMImage {
             var delivered: RunnerMetricSample.SampleClock?
             while !Task.isCancelled, let sample = history.samples.last {
                 let usage = volumeSample?.folder == storage.directory ? volumeSample : nil
+                let disk = usage?.disk?.recent
                 let reports = slots.compactMap(\.report)
                 let states = reports.map(\.state)
                 let priority: [RunnerServiceState] = [.running, .startingJob, .finishing, .init(rawValue: "Needs attention"), .waitingForJob, .waitingForMemory]
@@ -382,7 +383,8 @@ extension VMImage {
                                  readyCount: active.filter { $0.isReady(for: repository.id) }.count)
                 } : nil
                 let details = PublicRunnerStatus.Details(
-                    cpuCount: image.cpuCount, memoryBytes: image.memoryBytes, volumeFreeBytes: usage?.free,
+                    cpuCount: image.cpuCount, memoryBytes: image.memoryBytes, volumeFreeBytes: disk?.freeBytes,
+                    volumeUUID: disk?.volumeUUID,
                     guest: reports.compactMap(\.guest).first, hostSample: sample,
                     isPaused: controls.isPaused, receipt: controls.receipt, storage: storage.status(volumes: usage?.volumes),
                     vmCount: controls.vmCount, slots: reports, repositories: repositories, hosted: settings == nil ? nil : true

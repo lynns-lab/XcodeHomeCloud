@@ -104,7 +104,11 @@ final class DashboardJobs: NSObject {
     }
 
     struct QuitConfirmation {
-        let message: String
+        let runMessage: String
+
+        var message: String {
+            runMessage + "\n\nRuns started from the command line, GitHub Actions jobs and archives the host has accepted keep going."
+        }
 
         init?(stages: [RemoteOperationProgress.ResultStage?]) {
             guard !stages.isEmpty else { return nil }
@@ -123,13 +127,14 @@ final class DashboardJobs: NSObject {
             if saving > 0 {
                 lines.append("XcodeHomeRunner will finish saving results for \(runs(saving)) before quitting.")
             }
-            lines.append("Runs started from the command line, GitHub Actions jobs and archives the host has accepted keep going.")
-            message = lines.joined(separator: "\n\n")
+            runMessage = lines.joined(separator: "\n\n")
         }
     }
 
+    var activeJobs: [DashboardJob] { jobs.filter { $0.task != nil } }
+
     var quitConfirmation: QuitConfirmation? {
-        QuitConfirmation(stages: jobs.filter { $0.task != nil }.map(\.stage))
+        QuitConfirmation(stages: activeJobs.map(\.stage))
     }
 
     func shutDown() async {
@@ -172,6 +177,7 @@ final class DashboardJob: Identifiable {
     private(set) var warning: String?
     private(set) var stage: RemoteOperationProgress.ResultStage?
     var collecting: Bool { stage != nil }
+    var canStop: Bool { !collecting && task?.isCancelled == false }
     private let console = Mutex(Data())
 
     init(plan: RunPlan, host: PairedMac) {
@@ -192,9 +198,9 @@ final class DashboardJob: Identifiable {
     }
 
     func stop() {
-        guard !collecting, let task, !task.isCancelled else { return }
+        guard canStop else { return }
         status = "Stopping…"
-        task.cancel()
+        task?.cancel()
     }
 
     // After disconnection or quit there is no longer a window in which to cancel a stalled transfer.

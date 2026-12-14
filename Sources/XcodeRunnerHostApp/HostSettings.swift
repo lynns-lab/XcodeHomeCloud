@@ -291,6 +291,8 @@ struct HostSettingsReport: Codable, Equatable, Sendable {
     let buildProvenance: BuildProvenance?
     let runnerSlots: RunnerSlots
     let resourceSample: RunnerMetricSample?
+    let jobStorageFreeBytes: Int64?
+    let jobStorageVolumeUUID: String?
     let publicVM: PublicRunnerStatus?
     let activeVMJobs: Int?
     let vmSetup: VMSetupStatus?
@@ -332,6 +334,9 @@ struct HostSettingsReport: Codable, Equatable, Sendable {
         buildProvenance = BuildProvenance.current
         runnerSlots = settings.runnerSlots
         resourceSample = settings.resourceHistory.samples.last
+        let storage = settings.jobStorage?.recent
+        jobStorageFreeBytes = storage?.freeBytes
+        jobStorageVolumeUUID = storage?.volumeUUID
         additionalPoolStatus = settings.additionalPoolStatus
         publicVM = settings.publicVM
         activeVMJobs = settings.vmControls?.activeSlots.count
@@ -580,8 +585,40 @@ final class HostSettingsModel {
     /// Runs the builds and tests that dashboards send to this Mac.
     let operations: RemoteOperations
     let beginActivity: RunActivity.Begin
+    // Only the manager records the run in history. The submission ID survives forwarding back to this Mac.
+    var runsFromManager: Set<UUID> = []
+    var archivesFromManager = 0
     let repositoryStore: (Int) -> any SecretStore
     @ObservationIgnored lazy var distribution = DistributionManager(root: installation.hostRoot.appending(path: "Distribution"), service: LocalDistributionService(settings: self))
+
+    var activeRuns: RunReport {
+        RunReport(runs: operations.history.unfinishedRuns, distributions: distribution.ledger.runs.filter { $0.stage.inProgress })
+    }
+
+    func workFromManager(excluding submissions: [UUID] = []) -> InterruptedWork {
+        InterruptedWork(runs: runsFromManager.subtracting(submissions).count, archives: archivesFromManager)
+    }
+
+    func quitConsequence(githubJobs: Int, dashboardJobs: DashboardJobs) -> String? {
+        var work = workFromManager(excluding: dashboardJobs.activeJobs.map(\.id.submission))
+        let report = activeRuns
+        for run in report.runs { work.include(run) }
+        for run in report.distributions ?? [] { work.include(run) }
+        work.archives += distribution.preparingArchiveCount()
+        work.githubJobs = githubJobs
+        work.vmJobs = vmControls?.activeSlots.count ?? 0
+        let relay = report.runs.contains { $0.runnerID != nil } ? " This includes work on managed Macs." : ""
+        return Self.quitMessage(hosted: work.message().map { $0 + relay }, dashboard: dashboardJobs.quitConfirmation)
+    }
+
+    static func quitMessage(hosted: String?, dashboard: DashboardJobs.QuitConfirmation?) -> String? {
+        let services = "Quitting stops runner services and public VMs on this Mac."
+        if let dashboard {
+            return [hosted, dashboard.runMessage, services].compactMap { $0 }.joined(separator: "\n\n")
+        }
+        return hosted.map { $0 + " " + services }
+    }
+
     private(set) var runnerEnvironment: RunnerEnvironment.Detection?
     private(set) var resourceHistory = RunnerMetricHistory()
     @ObservationIgnored private var resourceSampler = RunnerMetricSampler()
@@ -645,6 +682,7 @@ final class HostSettingsModel {
     private(set) var hasLoadedPoolStatus = false
     let hostDraft = HostSettingsDraft()
     private(set) var activeStorageDirectory: URL?
+    var jobStorage: RunnerStorageSample?
     private(set) var externalVolumes: [RunnerVolume]?
 
     func refreshExternalVolumes() async {

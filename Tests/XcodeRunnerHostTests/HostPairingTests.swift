@@ -123,8 +123,10 @@ struct HostPairingTests {
         #expect(macs.status(of: id) == .rejected)
         await macs.remove(id)
         #expect(macs.message?.contains("Choose Stop Management on Other Mac") == true)
+        #expect(macs.removalNotice?.contains("turn on Host and choose Stop Management") == true)
         management.stopManagement()
         let replacement = try await pair(macs, with: management)
+        #expect(macs.removalNotice == nil)
         #expect(macs.macs == [replacement])
         #expect(replacement.id != id)
         #expect(!replacement.pairing.needsPairing)
@@ -1742,9 +1744,42 @@ struct HostPairingTests {
         try store.write(JSONEncoder().encode([keep, disconnect]))
         dashboard.reload()
         #expect(dashboard.dashboardHost == nil)
+        let host = try await listener(key: keep.pairing.symmetricKey, identity: keep.id.uuidString) { request, reply, _ in
+            guard case .runs = request else { return try await reply(.refused("No settings.")) }
+            try await reply(.runs(RunReport(runs: [])))
+        }
+        defer { host.task.cancel() }
+        await dashboard.checkStatus(of: keep.id, at: host.endpoint)
+        #expect(await dashboard.removalImpact(of: keep.listed) == nil)
+        #expect(await dashboard.removalImpact(of: disconnect.listed) == "Couldn’t check for runs in progress on Former Host.")
         await dashboard.remove(disconnect.id)
         #expect(dashboard.dashboardHost == keep)
+        let window = DashboardWindowModel(pairing: dashboard)
+        #expect(window.title == "Runs")
+        #expect(window.pairing.removalNotice?.contains("In Settings on Former Host, remove Dashboard under Dashboards.") == true)
+        window.pairing.dismissRemovalNotice()
+        #expect(dashboard.removalNotice == nil)
         #expect(try JSONDecoder().decode([PairedMac].self, from: #require(store.read())) == [keep])
+    }
+
+    @Test(arguments: [true, false])
+    func pairingWithAHostAgainClearsOnlyItsRemovalNotice(sameHost: Bool) async throws {
+        let store = MemorySecretStore()
+        let host = HostManagement(store: store, name: "Studio", advertises: false)
+        let dashboard = PairedMacs(store: MemorySecretStore(), name: "Laptop", role: .dashboard, browses: false)
+        let original = try await pair(dashboard, with: host)
+        await host.shutDown()
+        await dashboard.remove(original.id)
+        let notice = try #require(dashboard.removalNotice)
+        #expect(notice == "Couldn’t confirm disconnection from Studio. In Settings on Studio, remove Laptop under Dashboards.")
+
+        let next = HostManagement(store: sameHost ? store : MemorySecretStore(), name: "Studio", advertises: false)
+        let replacement = try await pair(dashboard, with: next)
+        #expect(replacement.id != original.id)
+        #expect((replacement.hostID == original.hostID) == sameHost)
+        #expect(dashboard.removalNotice == (sameHost ? nil : notice))
+        await next.shutDown()
+        await dashboard.shutDown()
     }
 
     @Test func dashboardsPairWithAHostThatKeepsManagingItsMacs() async throws {
@@ -1790,6 +1825,7 @@ struct HostPairingTests {
         await first.remove(shown.id)
         #expect(first.macs.isEmpty)
         #expect(first.message == nil)
+        #expect(first.removalNotice == nil)
         try await waitUntil { host.management.dashboards.map(\.id) == [alsoShown.id] }
         let readAt = second.settings[alsoShown.id]?.readAt
         host.management.removeDashboard(alsoShown.id)
@@ -1808,6 +1844,219 @@ struct HostPairingTests {
         await host.managedMacs.shutDown()
         await first.shutDown()
         await second.shutDown()
+    }
+
+    @Test func removalChecksRunsOnTheHostAndKeepsTheLastCountIfItStopsAnswering() async throws {
+        let host = PairedMac(pairing: HostPairing(id: UUID(), name: "Studio", key: Data(count: 32)), hostID: UUID())
+        let store = MemorySecretStore()
+        try store.write(JSONEncoder().encode([host]))
+        let dashboard = PairedMacs(store: store, name: "Laptop", role: .dashboard, browses: false)
+        let pane = MacPaneModel(macs: dashboard, id: host.id, removed: {})
+        let pairing = "This Mac will disconnect from Studio. To show it again, pair the Macs again."
+        let unknown = "Couldn’t check for runs in progress on Studio. " + pairing
+        #expect(await pane.removalConsequence() == unknown)
+
+        let operation = RemoteOperation(repository: "App", name: "App", directory: "", command: .xcode(.init(.test)))
+        var active = HostRun(operation: operation, dashboard: host.pairing)
+        active.state = .running
+        let reads = Mutex(0)
+        let resume = AsyncStream<Void>.makeStream()
+        let server = try await listener(key: host.pairing.symmetricKey, identity: host.id.uuidString) { [active] request, reply, _ in
+            guard case .runs = request else { return try await reply(.refused("No settings.")) }
+            let read = reads.withLock { count in count += 1; return count }
+            switch read {
+            case 1: try await reply(.runs(RunReport(runs: [])))
+            case 2:
+                for await _ in resume.stream {}
+                try await reply(.runs(RunReport(runs: [active])))
+            default: try await reply(.refused("Run history unavailable."))
+            }
+        }
+        defer { server.task.cancel() }
+        await dashboard.checkStatus(of: host.id, at: server.endpoint)
+        _ = try await dashboard.dashboardReply(.runs, from: host)
+        var shown = false
+        let checking = Task {
+            defer { shown = true }
+            return await pane.removalConsequence()
+        }
+        try await waitUntil { shown || reads.withLock { $0 } == 2 }
+        #expect(!shown)
+        resume.continuation.finish()
+        let warning = "1 run on Studio may stop. " + pairing
+        #expect(await checking.value == warning)
+        #expect(await pane.removalConsequence() == warning)
+        #expect(reads.withLock { $0 } == 3)
+
+        let manager = PairedMacs(store: store, name: "Manager", role: .manager, browses: false)
+        await manager.checkStatus(of: host.id, at: server.endpoint)
+        let runner = MacPaneModel(macs: manager, id: host.id, removed: {})
+        #expect(await runner.removalConsequence() == "This Mac will stop managing Studio. To manage it again, pair the Macs again.")
+        #expect(reads.withLock { $0 } == 3)
+        await manager.shutDown()
+        await dashboard.shutDown()
+    }
+
+    @Test func removalCountsOnlyRunsUsingTheSelectedPairing() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let host = managedMac(named: "Studio", at: root)
+        let runner = HostManagement(store: MemorySecretStore(), name: "Mini", advertises: false)
+        let managed = try await pair(host.managedMacs, with: runner)
+        let dashboard = PairedMacs(store: MemorySecretStore(), name: "Laptop", role: .dashboard, browses: false)
+        let shown = try await pair(dashboard, with: host.management)
+        try await waitUntil { host.management.ports[shown.id] != nil }
+        let endpoint = try local(host.management.ports[shown.id])
+        await dashboard.checkStatus(of: shown.id, at: endpoint)
+        let laptop = try #require(host.management.dashboards.first)
+        let other = HostPairing(id: UUID(), name: "Laptop", key: Data())
+        let operation = RemoteOperation(repository: "App", name: "App", directory: "", command: .xcode(.init(.test)))
+        let history = host.operations.history
+        let pane = MacPaneModel(macs: host.managedMacs, id: managed.id, removed: {})
+        let pairing = "This Mac will stop managing Mini. To manage it again, pair the Macs again."
+        #expect(await pane.removalConsequence() == pairing)
+        _ = try await dashboard.dashboardReply(.runs, from: shown)
+        let queued = history.begin(HostRun(operation: operation, dashboard: laptop))
+        var local = HostRun(operation: operation, dashboard: other)
+        local.state = .running
+        history.begin(local)
+        var forwarded = HostRun(operation: operation, dashboard: laptop)
+        forwarded.state = .running
+        forwarded.runnerID = managed.id
+        forwarded.runner = "Before renaming"
+        history.begin(forwarded)
+        #expect(await pane.removalConsequence() == "1 run on Mini may stop. " + pairing)
+        #expect(host.management.removalConsequence(of: laptop) ==
+            "1 run will stop. 1 queued run will be cancelled. Laptop can no longer connect to this Mac. To show this Mac there again, pair the Macs again.")
+        let relay = dashboard.macsManaged(by: shown.id)
+        let throughHost = MacPaneModel(macs: relay, id: managed.id, relay: (dashboard, shown.id), removed: {})
+        let relayedPairing = "Studio will stop managing Mini. To manage it again, pair the Macs again."
+        #expect(await throughHost.removalConsequence() == "1 run on Mini may stop. " + relayedPairing)
+        #expect(await dashboard.removalImpact(of: shown.listed) == "1 run on Studio may stop. 1 queued run may be cancelled.")
+        history.interrupt(queued)
+        history.interrupt(forwarded.id)
+        #expect(await throughHost.removalConsequence() == relayedPairing)
+        dashboard.browsingStateChanged(.waiting(.posix(.ENETDOWN)))
+        #expect(!throughHost.canRemove)
+        #expect(throughHost.removalCandidate == managed.listed)
+        #expect(await throughHost.removalConsequence() == "Couldn’t check for runs in progress on Mini. " + relayedPairing)
+        dashboard.browsingStateChanged(.ready)
+        await dashboard.checkStatus(of: shown.id, at: endpoint)
+        #expect(await pane.removalConsequence() == pairing)
+        #expect(host.management.removalConsequence(of: laptop) ==
+            "Laptop can no longer connect to this Mac. To show this Mac there again, pair the Macs again.")
+        let second = HostManagement(store: MemorySecretStore(), name: "Worker", advertises: false)
+        let peer = try await pair(host.managedMacs, with: second)
+        host.managedMacs.settings(of: peer.id)?.packageListenerError = "Package service unavailable."
+        await relay.remove(managed.id)
+        #expect(relay.listedMacs == [peer.listed])
+        #expect(runner.manager?.id == managed.id)
+        await dashboard.refresh(shown.id)
+        #expect(dashboard.removalNotice == "Couldn’t confirm disconnection from Mini. In Settings on Mini, turn on Host and choose Stop Management.")
+        #expect(relay.paneMessage == "Worker: Package service unavailable.")
+        dashboard.dismissRemovalNotice()
+        await dashboard.refresh(shown.id)
+        #expect(dashboard.removalNotice == nil)
+        #expect(relay.paneMessage == "Worker: Package service unavailable.")
+        await history.flush()
+        await second.shutDown()
+        await runner.shutDown()
+        await host.managedMacs.shutDown()
+        await host.management.shutDown()
+        await dashboard.shutDown()
+    }
+
+    @Test func managedMacListsRemainCompatibleWithEarlierPeers() throws {
+        struct PreviousMac: Codable {
+            let id: HostPairing.ID
+            let name: String
+            let status: PairedMacs.Status
+            let settings: HostSettingsReport?
+            let readAt: Date?
+            let publicVM: PublicRunnerStatus?
+        }
+        let encoder = PropertyListEncoder()
+        let decoder = PropertyListDecoder()
+        var mac = ManagedMacsReport.Mac(id: UUID(), hostID: UUID(), name: "Mini", status: .notFound, settings: nil, readAt: nil)
+        let previous = try decoder.decode([PreviousMac].self, from: encoder.encode([mac]))
+        #expect(previous.map(\.id) == [mac.id])
+        let restored = try decoder.decode([ManagedMacsReport.Mac].self, from: encoder.encode(previous))
+        mac.hostID = nil
+        #expect(restored == [mac])
+    }
+
+    @Test(arguments: [true, false])
+    func pairingARunnerAgainThroughItsHostClearsOnlyItsRemovalNotice(hadHostID: Bool) async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let host = managedMac(named: "Studio", at: root.appending(path: "Host"))
+        let store = MemorySecretStore()
+        let runnerRoot = root.appending(path: "Runner")
+        let runner = managedMac(named: "Mini", store: store, at: runnerRoot)
+        let other = managedMac(named: "Mini", at: root.appending(path: "Other"))
+        let original = try await pair(host.managedMacs, with: runner.management)
+        // The host has the runner's last report but no longer has an endpoint for it.
+        runner.sampleResources()
+        let session = try #require(runner.resourceHistory.samples.last?.clock?.session)
+        host.managedMacs.settings(of: original.id)?.show(HostSettingsReport(runner))
+        await runner.management.shutDown()
+        let dashboard = PairedMacs(store: MemorySecretStore(), name: "Laptop", role: .dashboard, browses: false)
+        let shown = try await pair(dashboard, with: host.management)
+        try await waitUntil { host.management.ports[shown.id] != nil }
+        await dashboard.checkStatus(of: shown.id, at: try local(host.management.ports[shown.id]))
+        let relay = dashboard.macsManaged(by: shown.id)
+        if !hadHostID {
+            // An older host omitted the Mac ID at removal, even if it updates before pairing again.
+            var previous = host.managedMacsRelay.report(for: shown.id, on: host)
+            previous.macs[0].hostID = nil
+            relay.show(previous)
+        }
+        await relay.remove(original.id)
+        #expect(runner.management.manager?.id == original.id)
+        let notice = try #require(dashboard.removalNotice)
+        #expect(notice == host.managedMacs.removalNotice)
+
+        relay.discoverPairableMacs()
+        try await waitUntil { host.managedMacs.isDiscovering }
+        func add(_ mac: HostSettingsModel, id: String) async throws {
+            let endpoint = try await waitToPair(mac.management)
+            host.managedMacs.pairableMacsChanged([.init(id: id, name: "Mini", endpoint: endpoint)])
+            try await waitUntil { relay.waitingMacs.first?.id == id }
+            let pairing = Task { try await relay.pair(with: id) }
+            try await waitUntil { relay.codeConfirmation != nil && mac.management.pairingWindow?.request?.code != nil }
+            relay.confirmCode()
+            mac.management.allowPairing()
+            let added = try await pairing.value
+            #expect(added.id != original.id)
+            try await waitUntil { mac.management.managementPort != nil }
+            mac.sampleResources()
+            await host.managedMacs.checkStatus(of: added.id, at: try local(mac.management.managementPort))
+            await dashboard.refresh(shown.id)
+        }
+
+        #expect(other.management.hostID != original.hostID)
+        try await add(other, id: "other")
+        #expect(dashboard.removalNotice == notice)
+        #expect(host.managedMacs.removalNotice != nil)
+        let restarted = managedMac(named: "Mini", store: store, at: runnerRoot)
+        #expect(restarted.management.hostID == original.hostID)
+        restarted.management.stopManagement()
+        try await add(restarted, id: "original")
+        #expect(try #require(restarted.resourceHistory.samples.last?.clock?.session) != session)
+        if !hadHostID {
+            #expect(dashboard.removalNotice == notice)
+            dashboard.dismissRemovalNotice()
+        }
+        #expect(dashboard.removalNotice == nil)
+        #expect(host.managedMacs.removalNotice == nil)
+        #expect(relay.paneMessage == nil)
+        relay.stopDiscoveringPairableMacs()
+        await host.managedMacsRelay.shutDown()
+        await host.managedMacs.shutDown()
+        await host.management.shutDown()
+        await restarted.management.shutDown()
+        await other.management.shutDown()
+        await dashboard.shutDown()
     }
 
     @Test func aHostRegistersItsRunnersAfterADashboardChangesItsJobLimit() async throws {
@@ -2379,6 +2628,7 @@ struct HostPairingTests {
             #expect(pane.publicVM?.repository == repository.fullName)
             #expect(pane.publicVM?.state == state)
             #expect(pane.report == nil && !pane.showsSave && !pane.canRemove)
+            #expect(pane.removalCandidate == nil)
         }
         #expect(pane.publicVM?.details == nil)
         let first = sampler.sample()
@@ -2609,6 +2859,7 @@ struct HostPairingTests {
         try runner.saveJobOptions([.environment: ownDefaults.environment])
         let managed = try await pair(host.managedMacs, with: runner.management)
         try await waitUntil { runner.management.managementPort != nil }
+        runner.jobStorage = .init(startedAt: .now, freeBytes: 0, volumeUUID: nil)
         await host.managedMacs.checkStatus(of: managed.id, at: try local(runner.management.managementPort))
 
         // The dashboard pairs with the host only, and lists the Mac that the host manages.
@@ -2622,6 +2873,7 @@ struct HostPairingTests {
         let row = try #require(window.sidebarGroups.last?.rows.last)
         #expect(row.subtitle == runner.runnerSlots.activity)
         #expect(row.status?.symbol == HostSettingsReport(runner).stateSymbol)
+        #expect(row.status?.warning?.contains("Job storage") != true)
         window.runnerInventory = nil
         #expect(window.sidebarGroups.last?.rows.last?.subtitle == dashboard.status(of: shown.id).title)
 
@@ -2629,6 +2881,8 @@ struct HostPairingTests {
         let macs = dashboard.macsManaged(by: shown.id)
         #expect(macs.listedMacs == [managed.listed])
         #expect(macs.status(of: managed.id) == .online)
+        #expect(window.sidebarGroups.last?.rows.last?.status?.warning?.contains("Job storage is low on space") == true)
+        runner.jobStorage = nil
         #expect(runner.management.dashboards.isEmpty)
 
         let overview = OverviewModel(hosts: dashboard, host: shown, addMac: {})
@@ -2698,6 +2952,7 @@ struct HostPairingTests {
             return
         }
         #expect(inventory.runnerMacs.map(\.name) == [shown.name, managed.name])
+        #expect(inventory.macs.first?.hostID == managed.hostID)
         let pausedSlots = try #require(inventory.runnerMacs.last?.slots)
         #expect(pausedSlots.state == "paused" && pausedSlots.available == 0 && pausedSlots.limit == 2)
         #expect(pausedSlots.active == 0 && pausedSlots.waiting == 0)
@@ -2735,7 +2990,7 @@ struct HostPairingTests {
         try await waitUntil { other.managementPort != nil }
         await host.managedMacs.checkStatus(of: added.id, at: try local(other.managementPort))
         await macs.remove(added.id)
-        #expect(macs.message == nil)
+        #expect(macs.paneMessage == nil)
         #expect(macs.listedMacs == [managed.listed])
         #expect(host.managedMacs.macs.map(\.id) == [managed.id])
         try await waitUntil { other.manager == nil }
@@ -3184,10 +3439,19 @@ struct HostPairingTests {
         #expect(again.source == source)
         again.action = .test
         again.onlyTesting = "AppTests"
+        let pane = MacPaneModel(macs: dashboard, id: shown.id, removed: {})
+        let disconnect = "This Mac will disconnect from \(shown.name). To show it again, pair the Macs again."
+        await dashboard.checkStatus(of: shown.id, at: endpoint)
+        #expect(await pane.removalConsequence() == disconnect)
         let test = jobs.submit(again, to: shown, installation: installation, endpoint: { _ in endpoint })
         defer { test.stop() }
         try await waitUntil { test.output.contains("started") }
         #expect(test.output.contains("-only-testing:AppTests"))
+        #expect(await pane.removalConsequence() == "1 run you started on \(shown.name) will stop. " + disconnect)
+        let second = jobs.submit(again, to: shown, installation: installation, endpoint: { _ in endpoint })
+        #expect(await pane.removalConsequence() == "2 runs you started on \(shown.name) will stop. " + disconnect)
+        second.stop()
+        #expect(await pane.removalConsequence() == "1 run you started on \(shown.name) will stop. " + disconnect)
         store.remove()
         dashboard.reload()
         await dashboard.shutDown()
@@ -3199,6 +3463,107 @@ struct HostPairingTests {
         let stopped = try Data(contentsOf: LocalRun.file(for: test.id, in: installation))
         #expect(try JSONDecoder().decode(LocalRun.self, from: stopped).plan?.onlyTesting == "AppTests")
         await host.management.shutDown()
+    }
+
+    @Test func quittingAManagedMacCountsItsOwnForwardedRunOnce() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (host, _, shown, endpoint, directory) = try await hostAndCheckout(at: root)
+        host.setPaused(true)
+        let worker = managedMac(named: "Mini", at: root.appending(path: "Runner"), operationTool: try operationTool(at: root))
+        worker.storageDidBecomeAvailable(try worker.installation.initializeStorage())
+        try await worker.pool.configure(maximumConcurrentJobs: 1)
+        let runner = try await pair(host.managedMacs, with: worker.management)
+        try await waitUntil { worker.management.managementPort != nil }
+        await host.managedMacs.checkStatus(of: runner.id, at: try local(worker.management.managementPort))
+
+        let source = directory.appending(path: "App/Package.swift")
+        try Data().write(to: source)
+        let jobs = DashboardJobs()
+        let job = jobs.submit(RunPlan(action: .test, source: source, scheme: "App"), to: shown,
+                              installation: worker.installation, endpoint: { _ in endpoint })
+        defer { job.stop() }
+        try await waitUntil { job.output.contains("started") || job.task == nil }
+        try #require(job.output.contains("started"))
+        #expect(worker.management.stopManagementConsequence.hasPrefix("1 run will stop."))
+        #expect(worker.quitConsequence(githubJobs: 0, dashboardJobs: DashboardJobs()) ==
+            "1 run will stop. Quitting stops runner services and public VMs on this Mac.")
+        #expect(worker.quitConsequence(githubJobs: 0, dashboardJobs: jobs) == """
+            1 run you started will stop.
+
+            Quitting stops runner services and public VMs on this Mac.
+            """)
+        #expect(worker.quitConsequence(githubJobs: 1, dashboardJobs: jobs) == """
+            1 GitHub Actions job on this Mac will stop.
+
+            1 run you started will stop.
+
+            Quitting stops runner services and public VMs on this Mac.
+            """)
+        await jobs.shutDown()
+        await host.management.shutDown()
+        await host.managedMacs.shutDown()
+        await worker.management.shutDown()
+        #expect(worker.quitConsequence(githubJobs: 0, dashboardJobs: jobs) == nil)
+    }
+
+    @Test func removingAHostWhileReceivingResultsCountsTheTransferOnce() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (host, _, shown, endpoint, directory) = try await hostAndCheckout(at: root)
+        host.setPaused(true)
+        let worker = managedMac(named: "Mini", at: root.appending(path: "Runner"))
+        let runner = try await pair(host.managedMacs, with: worker.management)
+        // Hold back the final message so the dashboard is still receiving results when it disconnects.
+        let (server, address) = try await listener(key: runner.pairing.symmetricKey, identity: runner.id.uuidString) { request, reply, next in
+            switch request {
+            case .settings(.read): try await reply(await worker.answer(.read))
+            case .operation(.monitorSubmission):
+                try await reply(.completed)
+                while case .operation(.keepalive) = try await next() {}
+            case .operation(.startIfAvailable):
+                try await reply(.operation(.accepted(checkoutDirectory: "/Checkout", outputDirectory: "/Output", runner: "Mini")))
+                upload: while true {
+                    switch try await next() {
+                    case .operation(.files), .operation(.keepalive): continue
+                    case .operation(.filesEnd): break upload
+                    default: throw HostLinkError.unexpectedReply
+                    }
+                }
+                try await reply(.operation(.exited(0)))
+                try await reply(.operation(.results(Data([1]))))
+                while case .operation(.keepalive) = try await next() {}
+            default: throw HostLinkError.unexpectedReply
+            }
+        }
+        defer { server.cancel() }
+        await host.managedMacs.checkStatus(of: runner.id, at: address)
+        let store = MemorySecretStore()
+        try store.write(JSONEncoder().encode([shown]))
+        let dashboard = PairedMacs(store: store, name: "Dashboard", role: .dashboard, browses: false)
+        await dashboard.checkStatus(of: shown.id, at: endpoint)
+        let source = directory.appending(path: "App/Package.swift")
+        try Data().write(to: source)
+        let installation = HostInstallation(homeDirectory: root.appending(path: "Dashboard"))
+        let job = dashboard.dashboardJobs.submit(RunPlan(source: source, scheme: "App"), to: shown,
+                                                 installation: installation, endpoint: { _ in endpoint })
+        defer { job.task?.cancel() }
+        try await waitUntil { job.stage == .receiving || job.task == nil }
+        try #require(job.stage == .receiving)
+        #expect(worker.quitConsequence(githubJobs: 0, dashboardJobs: dashboard.dashboardJobs) == """
+            Results for 1 run are still downloading. Incomplete downloads are discarded after \(RemoteOperation.keepaliveTimeout.components.seconds) seconds.
+
+            Quitting stops runner services and public VMs on this Mac.
+            """)
+        #expect(await dashboard.removalImpact(of: shown.listed) == "1 result transfer may stop.")
+        await dashboard.remove(shown.id)
+        #expect(host.management.dashboards.isEmpty)
+        try await waitUntil { job.task == nil }
+        #expect(job.issue != nil)
+        await dashboard.shutDown()
+        await host.management.shutDown()
+        await host.managedMacs.shutDown()
+        await worker.management.shutDown()
     }
 
     @Test func quittingDistinguishesActiveRunsFromResultsBeingDownloadedOrSaved() throws {
@@ -4661,6 +5026,8 @@ struct HostPairingTests {
                 started.append(data)
             }
             try await waitUntil { FileManager.default.fileExists(atPath: detachedPID.path) }
+            let consequence = await worker.management.stopManagementConsequence
+            #expect(consequence.hasPrefix("1 run will stop."))
             let pid = try #require(Int32(String(contentsOf: detachedPID, encoding: .utf8)))
             #expect(getpgid(pid) == pid)
             try await Task.sleep(for: .seconds(4))
@@ -4681,6 +5048,7 @@ struct HostPairingTests {
         }
         try await waitUntil { managerActivity.active == 0 && workerActivity.active == 0 }
         #expect(remoteFolders(in: storage).isEmpty)
+        #expect(!worker.management.stopManagementConsequence.contains("will stop"))
         await worker.operations.timeline.flush()
         let timeline = try String(contentsOf: logs.appending(path: "github-job-timeline.jsonl"), encoding: .utf8)
         #expect(timeline.contains("\"reason\":\"keepaliveExpired\""))
@@ -4850,8 +5218,21 @@ struct HostPairingTests {
         await macs.checkStatus(of: mac.id, at: try local(management.managementPort))
         managedStore.failWrites(with: CocoaError(.fileWriteNoPermission))
 
-        await macs.remove(mac.id)
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let settings = HostSettingsModel(installation: HostInstallation(homeDirectory: root), managedMacs: macs, installedXcodes: { [] })
+        let window = HostWindowModel(settings: settings, pane: .managedMac(mac.id))
+        let pane = MacPaneModel(macs: macs, id: mac.id, removed: { window.pane = .mac })
+        pane.remove()
+        try await waitUntil { !pane.isRemoving }
+        #expect(window.pane == .mac)
         #expect(macs.macs.isEmpty)
+        #expect(macs.message?.contains("Managed could not remove the pairing") == true)
+        window.pane = .overview
+        macs.reload()
+        #expect(window.pairing.removalNotice?.contains("In Settings on Managed, turn on Host and choose Stop Management.") == true)
+        window.pairing.dismissRemovalNotice()
+        #expect(window.pairing.removalNotice == nil)
         #expect(macs.message?.contains("Managed could not remove the pairing") == true)
         #expect(management.manager?.id == mac.id)
 
