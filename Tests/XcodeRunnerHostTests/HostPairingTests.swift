@@ -1001,6 +1001,49 @@ struct HostPairingTests {
         await open.shutDown()
     }
 
+    @Test func allRunnersShowsEachUnfinishedRunOnce() {
+        let dashboard = HostPairing(id: UUID(), name: "Laptop", key: Data())
+        let operation = RemoteOperation(repository: "App", name: "App", directory: "", command: .xcode(.init(.test)))
+        func run(_ state: HostRun.State, on name: String? = nil, runnerID: HostPairing.ID? = nil) -> HostRun {
+            var run = HostRun(operation: operation, dashboard: dashboard)
+            run.runner = name
+            run.runnerID = runnerID
+            run.state = state
+            return run
+        }
+        let slots = RunnerSlots(state: "busy", limit: 2, active: 2, waiting: 0)
+        let firstMini = UUID(), secondMini = UUID(), studio = UUID()
+        let inventory = [
+            RunnerMacStatus(name: "Host", slots: slots),
+            RunnerMacStatus(id: firstMini, name: "Mini", slots: slots),
+            RunnerMacStatus(id: secondMini, name: "Mini", slots: slots),
+            RunnerMacStatus(id: studio, name: "Studio", slots: .init(state: "unknown", available: nil, reason: "No report.")),
+        ]
+        let waiting = run(.queued)
+        let transferring = run(.transferring, on: "Host")
+        let legacy = run(.running, on: "Studio")
+        let collecting = run(.collecting, on: "Host")
+        let renamed = run(.running, on: "Builder", runnerID: firstMini)
+        let collision = run(.running, on: "Studio", runnerID: secondMini)
+        let ambiguous = run(.running, on: "Mini")
+        let missing = run(.collecting, on: "Other")
+        let unpaired = run(.running, on: "Studio", runnerID: UUID())
+        var finished = run(.succeeded, on: "Studio")
+        finished.finishedAt = .now
+        let history = RunReport(runs: [
+            waiting, transferring, legacy, collecting, renamed, collision, ambiguous, missing, unpaired, finished,
+        ])
+        let active = RunsByRunner(history, inventory: inventory)
+        #expect(active.waiting.map(\.id) == [.mac(waiting.id)])
+        #expect(active.unidentified.map(\.id) == [.mac(ambiguous.id), .mac(missing.id), .mac(unpaired.id)])
+        #expect(active.unidentified.first?.title == "Running · Test · App · from Laptop · on Mini")
+        #expect(active.unidentified.last?.title == "Running · Test · App · from Laptop · on Studio")
+        #expect(active.byRunner.mapValues { $0.map(\.id) } == [
+            nil: [.mac(transferring.id), .mac(collecting.id)], studio: [.mac(legacy.id)],
+            firstMini: [.mac(renamed.id)], secondMini: [.mac(collision.id)],
+        ])
+    }
+
     @Test func runHistoryFollowsThePairedHostAndKeepsTheListSearch() async throws {
         _ = NSApplication.shared
         let pairing = HostPairing(id: UUID(), name: "Host", key: Data(repeating: 1, count: 32))
@@ -1706,8 +1749,23 @@ struct HostPairingTests {
         let managed = dashboard.macsManaged(by: shown.id)
         let model = DashboardWindowModel(pairing: dashboard, pane: .managedMac(mac.id))
         let pane = MacPaneModel(macs: managed, id: mac.id, relay: (dashboard, shown.id), removed: {})
+        host.storageDidBecomeAvailable(try installation.initializeStorage())
+        host.hostState = .running
+        try await host.pool.configure(maximumConcurrentJobs: 3)
+        _ = await host.readRunnerSlots()
+        var sampler = RunnerMetricSampler()
+        host.publicVM = .init(repositoryID: 0, repository: nil, state: .waitingForJob,
+            details: .init(cpuCount: 6, memoryBytes: 1024, volumeFreeBytes: nil, guest: nil,
+                           hostSample: sampler.sample(), vmCount: 1,
+                           slots: [.init(number: 1, state: .waitingForJob, guest: nil, error: nil)], hosted: true))
+        host.runnerScanError = "Could not read runner services."
         await dashboard.checkStatus(of: shown.id, at: hostEndpoint)
         #expect(model.sidebarGroups.last?.rows.last?.title == mac.name)
+        let hostRow = try #require(model.sidebarGroups.last?.rows.first { $0.title == shown.name })
+        #expect(hostRow.subtitle == "Idle · 1 VM ready")
+        #expect(hostRow.status?.symbol == "exclamationmark.triangle.fill")
+        #expect(hostRow.status?.warning == "Could not check GitHub runners.")
+        host.runnerScanError = nil
         let restarted = ManagedMacsRelay().report(for: shown.id, on: host)
         _ = await runner.answer(.saveRunnerLabels(["old"]))
         await host.managedMacs.checkStatus(of: mac.id, at: nativeEndpoint)
@@ -1720,6 +1778,9 @@ struct HostPairingTests {
         await dashboard.checkStatus(of: shown.id, at: hostEndpoint)
         model.pane = .settings(.runners)
         model.showRunners(slowPoll, on: shown.id)
+        let live = try #require(model.sidebarGroups.last?.rows.first { $0.title == shown.name })
+        #expect(live.subtitle == hostRow.subtitle)
+        #expect(live.status?.symbol == "checkmark.circle.fill")
         #expect(model.inventory(for: shown.id)?.last == priorCapacity.last)
         model.pane = .settings(.managedMac(mac.id))
 
@@ -1744,7 +1805,6 @@ struct HostPairingTests {
             #expect(pane.report == nil && !pane.showsSave && !pane.canRemove)
         }
         #expect(pane.publicVM?.details == nil)
-        var sampler = RunnerMetricSampler()
         let first = sampler.sample()
         let latest = sampler.sample()
         let usage = try #require(CompilationCacheUsage(hits: 19, cacheableTasks: 21))
@@ -1980,6 +2040,15 @@ struct HostPairingTests {
         let shown = try await pair(dashboard, with: host.management)
         try await waitUntil { host.management.ports[shown.id] != nil }
         let endpoint = try local(host.management.ports[shown.id])
+        // The runner list can arrive before the dashboard has read the host's settings.
+        let window = DashboardWindowModel(pairing: dashboard, pane: .runners)
+        window.showRunners(host.managedMacsRelay.report(for: shown.id, on: host), on: shown.id)
+        let row = try #require(window.sidebarGroups.last?.rows.last)
+        #expect(row.subtitle == runner.runnerSlots.activity)
+        #expect(row.status?.symbol == HostSettingsReport(runner).stateSymbol)
+        window.runnerInventory = nil
+        #expect(window.sidebarGroups.last?.rows.last?.subtitle == dashboard.status(of: shown.id).title)
+
         await dashboard.checkStatus(of: shown.id, at: endpoint)
         let macs = dashboard.macsManaged(by: shown.id)
         #expect(macs.listedMacs == [managed.listed])
@@ -3315,7 +3384,9 @@ struct HostPairingTests {
             records[index].finishedAt = records[index].requestedAt
             records[index].state = .succeeded
         }
-        try JSONEncoder().encode(records).write(to: root.appending(path: "RunHistory.json"))
+        let data = try JSONEncoder().encode(records)
+        #expect(!String(decoding: data, as: UTF8.self).contains("\"runnerID\""))
+        try data.write(to: root.appending(path: "RunHistory.json"))
         let report = await RunHistory(root: root).report()
         #expect(report.runs.count == 200)
         #expect(report.runs.last?.id == records.last?.id)
@@ -3347,13 +3418,15 @@ struct HostPairingTests {
                                         submission: .init(id: UUID(), requestedAt: submitted))
         let run = HostRun(operation: operation, dashboard: dashboard)
         let history = RunHistory(root: root)
-        let probe = history.tracking(run, tracksQueue: false) { _ in }
-        try await probe(.operation(.busy))
+        let probe = history.trackingDispatch(run, tracksQueue: false) { _ in }
+        try await probe(.operation(.busy), nil)
         #expect(await history.report().runs.isEmpty)
         history.begin(run)
         history.record(.operation(.unavailable("Unavailable")), for: run.id)
-        history.begin(run)
-        history.record(.operation(.accepted(checkoutDirectory: "", outputDirectory: "", runner: "A")), for: run.id)
+        let runnerID = UUID()
+        let send = history.trackingDispatch(run, tracksQueue: true) { _ in }
+        try await send(.operation(.accepted(checkoutDirectory: "", outputDirectory: "", runner: "A")), runnerID)
+        #expect(await history.report().runs.first?.runnerID == runnerID)
         history.interrupt(run.id)
         history.begin(HostRun(operation: operation, dashboard: dashboard))
         history.record(.operation(.accepted(checkoutDirectory: "", outputDirectory: "", runner: "B")), for: run.id)
@@ -3366,6 +3439,7 @@ struct HostPairingTests {
         let report = await RunHistory(root: root).report()
         #expect(report.runs.map(\.state) == [.succeeded, .interrupted])
         #expect(report.runs.first?.runner == "B")
+        #expect(report.runs.first?.runnerID == nil)
         #expect(report.runs.first?.requestedAt == submitted)
     }
 
@@ -3418,7 +3492,9 @@ struct HostPairingTests {
                     }
                     let remaining = try FileManager.default.contentsOfDirectory(atPath: directory.path).filter { $0.hasPrefix("waiter-") }
                     #expect(remaining == waiters)
-                    #expect(await host.operations.history.report().runs.map(\.state) == [.queued])
+                    let queued = await host.operations.history.report().runs
+                    #expect(queued.map(\.state) == [.queued])
+                    #expect(queued.first?.runnerID == nil)
                 }
             }
         }
@@ -3612,6 +3688,7 @@ struct HostPairingTests {
         }
         #expect(managerActivity.started == submissions)
         #expect(report.runs.map(\.runner) == ["Runner", "Managed", "Runner", "Managed"])
+        #expect(report.runs.map(\.runnerID) == [paired.id, nil, paired.id, nil])
         #expect(report.runs.allSatisfy {
             $0.dashboard == "Dashboard" && $0.state == .failed && $0.exitCode == 3 && $0.startedAt != nil && $0.finishedAt != nil
         })
@@ -3620,6 +3697,7 @@ struct HostPairingTests {
         #expect(await worker.operations.history.report().runs.isEmpty)
         let restored = await RunHistory(root: host.installation.hostRoot).report()
         #expect(restored.runs.map(\.id) == report.runs.map(\.id))
+        #expect(restored.runs.map(\.runnerID) == report.runs.map(\.runnerID))
         #expect(restored.runs.first?.compilationCache?.hits == 243)
         #expect(!String(decoding: try JSONEncoder().encode(report), as: UTF8.self).contains("host storage:"))
         await host.operations.timeline.flush()
@@ -3659,6 +3737,14 @@ struct HostPairingTests {
         }
         defer { test.cancel() }
         try await waitUntil { testing.text.contains("started\n") }
+        guard case .runs(let live) = try await viewer.dashboardReply(.runs, from: shared),
+              case .macs(let inventory) = try await viewer.dashboardReply(.macs(.listRunners), from: shared) else {
+            throw HostLinkError.unexpectedReply
+        }
+        let running = try #require(live.runs.first { $0.state == .running })
+        #expect(running.runnerID == paired.id)
+        let active = RunsByRunner(live, inventory: inventory.runnerMacs)
+        #expect(active.byRunner[paired.id]?.map(\.id) == [.mac(running.id)])
         // The CLI keeps a quiet job alive beyond the connection's silence deadline.
         try await Task.sleep(for: .seconds(11))
         #expect(try await worker.pool.status()?.activeJobCount == 1)
@@ -3734,6 +3820,8 @@ struct HostPairingTests {
         #expect(slots.state == "unavailable")
         #expect(slots.reason?.contains(storage.directory.path(percentEncoded: false)) == true)
         #expect(HostSettingsReport(host).runnerSlots == slots)
+        #expect(HostSettingsReport(host).runnerUnavailableReason == slots.reason)
+        #expect(HostWindowModel(settings: host).sidebarGroups.last?.rows.last?.status?.symbol == "exclamationmark.triangle.fill")
         try await host.pool.configure(maximumConcurrentJobs: 1)
         try await host.pool.withSlot {
             let failure = await #expect(throws: HostAvailability.self) {

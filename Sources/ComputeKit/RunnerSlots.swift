@@ -28,12 +28,18 @@ public struct RunnerSlots: Codable, Equatable, Sendable {
     public private(set) var workloads: [Workload]?
 
     public var activity: String {
-        guard state == "available" || state == "busy" else { return summary }
-        if let waiting, waiting > 0 { return "\(active ?? 0) running · \(waiting) waiting" }
-        if let active, active > 0 { return "\(active) running" }
+        guard state == "available" || state == "busy" || state == "paused" else { return summary }
+        var parts: [String] = []
+        if state == "paused" { parts.append("Paused") }
+        if let active, active > 0 || (waiting ?? 0) > 0 {
+            parts.append("\(active) running")
+            if let limit, active > limit { parts.append("Limit \(limit)") }
+        }
+        if let waiting, waiting > 0 { parts.append("\(waiting) waiting") }
+        if !parts.isEmpty { return parts.joined(separator: " · ") }
         if limit == 0 { return "Disabled" }
         if workloads?.first(where: { $0.id == RunnerWorkload.macOS.rawValue })?.limit == 0 { return "macOS disabled" }
-        return summary
+        return "Idle"
     }
 
     public var summary: String {
