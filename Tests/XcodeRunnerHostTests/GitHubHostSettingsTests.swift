@@ -128,7 +128,10 @@ struct GitHubHostSettingsTests {
         #expect(source.matches(.init(login: source.login, repository: .init(id: 1, fullName: "owner/Renamed"))))
         #expect(!source.matches(.init(login: "other", repository: source.repository)))
         let browser = RunBrowser()
-        await browser.loadActions([source], refresh: 0) { _ in listing }
+        let watch = Task { await browser.watchActions([source]) { _ in listing } }
+        try await waitUntil { !browser.loadingActions(in: [source]) }
+        watch.cancel()
+        await watch.value
         let pairing = HostPairing(id: UUID(), name: "Dashboard", key: Data())
         let operation = RemoteOperation(repository: "App", name: "Reader", directory: "", command: .xcode(.init(.build)))
         let local = HostRun(operation: operation, dashboard: pairing, requestedAt: run.createdAt.addingTimeInterval(-10))
@@ -194,44 +197,97 @@ struct GitHubHostSettingsTests {
         #expect(fallback.row.context == "abcdef1 · pull_request")
     }
 
-    @Test func actionRefreshKeepsFailuresAndFollowsTheSelectedRunAcrossAttempts() async throws {
-        let app = ActionsView.Source(login: "owner", repository: .init(id: 1, fullName: "owner/App"))
-        let library = ActionsView.Source(login: "owner", repository: .init(id: 2, fullName: "owner/Library"))
-        let sources = [app, library]
-        let browser = RunBrowser()
+    @MainActor private final class ActionReads {
         var now = Date.now
-        #expect(browser.loadingActions(in: sources))
-        let next = await browser.loadActions(sources, refresh: 0, now: { now }) { id in
-            now.addTimeInterval(1)
-            return .actionRuns([action(id == 1 ? 7 : 6)], refreshAfter: 30)
+        var requests: [Int] = []
+        private var replies: [Int: AsyncStream<HostLinkReply>.Continuation] = [:]
+        private var timers: [(Date, AsyncStream<Void>.Continuation)] = []
+
+        func watch(_ browser: RunBrowser, _ sources: [ActionsView.Source]) -> Task<Void, Never> {
+            Task {
+                await browser.watchActions(sources, now: { self.now }, sleepUntil: { date in
+                    guard date > self.now else { return }
+                    let (stream, timer) = AsyncStream<Void>.makeStream()
+                    self.timers.append((date, timer))
+                    for await _ in stream { break }
+                }) { id in
+                    let (stream, reply) = AsyncStream<HostLinkReply>.makeStream()
+                    #expect(self.replies[id] == nil)
+                    self.replies[id] = reply
+                    self.requests.append(id)
+                    for await result in stream {
+                        if case .refused(let message) = result { throw HostSettingsError(message) }
+                        return result
+                    }
+                    throw CancellationError()
+                }
+            }
         }
-        #expect(next == now.addingTimeInterval(30))
+
+        func reply(_ id: Int, _ result: HostLinkReply) throws {
+            let pending = replies.removeValue(forKey: id)
+            let reply = try #require(pending)
+            reply.yield(result)
+            reply.finish()
+        }
+
+        func advance(by seconds: TimeInterval) {
+            now.addTimeInterval(seconds)
+            timers.removeAll { date, timer in
+                guard date <= now else { return false }
+                timer.finish()
+                return true
+            }
+        }
+    }
+
+    private var actionSources: [ActionsView.Source] {
+        [.init(login: "owner", repository: .init(id: 1, fullName: "owner/App")),
+         .init(login: "owner", repository: .init(id: 2, fullName: "owner/Library"))]
+    }
+
+    @Test func actionRefreshKeepsFailuresAndFollowsTheSelectedRunAcrossAttempts() async throws {
+        let sources = actionSources
+        let app = sources[0], library = sources[1]
+        let browser = RunBrowser()
+        let reads = ActionReads()
+        #expect(browser.loadingActions(in: sources))
+        let watch = reads.watch(browser, sources)
+        defer { watch.cancel() }
+        try await waitUntil { reads.requests.count == 2 }
+        try reads.reply(1, .actionRuns([action(7)], refreshAfter: 30))
+        try reads.reply(2, .actionRuns([action(6)], refreshAfter: 60))
+        try await waitUntil { !browser.loadingActions(in: sources) }
         let first = browser.history(in: sources)
         #expect(first.visibleID == .github(app.id, 7))
         browser.selection = first.selection
-        now = try #require(next)
-        let following = await browser.loadActions(sources, refresh: 0, now: { now }) { id in
-            if id == 1 { return .actionRuns([action(8), action(7, attempt: 2, conclusion: "cancelled")], refreshAfter: 30) }
-            #expect(browser.history(in: sources).rows.map(\.id) == first.rows.map(\.id))
-            #expect(!browser.loadingActions(in: sources))
-            throw HostSettingsError("Unavailable")
-        }
+
+        reads.advance(by: 30)
+        try await waitUntil { reads.requests.count == 4 }
+        try reads.reply(1, .actionRuns([action(8), action(7, attempt: 2, conclusion: "cancelled")], refreshAfter: 90))
+        try await waitUntil { browser.nextActionCheck == reads.now.addingTimeInterval(90) }
+        #expect(browser.history(in: sources).rows.map(\.id) == first.rows.map(\.id))
+        #expect(!browser.loadingActions(in: sources))
+        try reads.reply(2, .refused("Unavailable"))
+        try await waitUntil { !browser.actionErrors(in: sources).isEmpty }
         let updated = browser.history(in: sources)
         #expect(updated.rows.map(\.id) == [.github(app.id, 8), .github(app.id, 7), .github(library.id, 6)])
         guard case .github(let current) = updated.current else { throw HostLinkError.unexpectedReply }
         #expect(current.run.id == 7 && current.run.runAttempt == 2)
         #expect(browser.actionErrors(in: sources) == ["owner/Library: Unavailable"])
-        #expect(following == now.addingTimeInterval(30))
+        #expect(browser.nextActionCheck == reads.now.addingTimeInterval(30))
         browser.filter = .active
         let filtered = browser.history(in: sources)
         #expect(filtered.rows.map(\.id) == [.github(app.id, 8), .github(library.id, 6)])
         #expect(filtered.visibleID == nil && filtered.current?.id == first.visibleID)
         browser.filter = .failed
         #expect(browser.history(in: sources).visibleID == first.visibleID)
-        await browser.loadActions(sources, refresh: 1, now: { now }) { id in
-            .actionRuns(id == 1 ? [action(8, conclusion: "action_required"), action(5, conclusion: "stale")] : [])
-        }
-        #expect(browser.actionErrors(in: sources).isEmpty)
+
+        reads.advance(by: 30)
+        try await waitUntil { reads.requests.count == 6 }
+        try reads.reply(1, .actionRuns([action(8, conclusion: "action_required"), action(5, conclusion: "stale")], refreshAfter: 60))
+        try reads.reply(2, .actionRuns([], refreshAfter: 30))
+        try await waitUntil { browser.actionErrors(in: sources).isEmpty }
         let expired = browser.history(in: sources)
         #expect(expired.rows.map(\.id) == [.github(app.id, 8), .github(app.id, 5)])
         #expect(expired.selection == .none && expired.current == nil)
@@ -240,73 +296,128 @@ struct GitHubHostSettingsTests {
     }
 
     @Test func actionListsWithoutARefreshIntervalWaitForManualRefresh() async {
-        let app = ActionsView.Source(login: "owner", repository: .init(id: 1, fullName: "owner/App"))
+        let sources = actionSources
         let browser = RunBrowser()
-        let start = Date.now
-        let next = await browser.loadActions([app], refresh: 0, now: { start }) { _ in .actionRuns([action(7)]) }
-        #expect(next == nil)
-        #expect(browser.actionNotice(in: [app]) == nil)
-        await browser.loadActions([app], refresh: 0, now: { start.addingTimeInterval(600) }) { _ in
-            Issue.record("The host did not schedule a refresh.")
-            return .actionRuns([])
+        await browser.watchActions(sources) { id in
+            if id == 2 { throw HostSettingsError("Unavailable") }
+            return .actionRuns([action(7)])
         }
-        await browser.loadActions([app], refresh: 1, now: { start.addingTimeInterval(600) }) { _ in .actionRuns([action(8)]) }
-        #expect(browser.history(in: [app]).visibleID == .github(app.id, 8))
+        #expect(browser.nextActionCheck == nil)
+        #expect(browser.actionNotice(in: sources) == nil)
+        await browser.watchActions(sources) { _ in throw HostSettingsError("Unavailable") }
+        #expect(browser.nextActionCheck == nil)
+        #expect(browser.history(in: sources).visibleID == .github(sources[0].id, 7))
+        #expect(browser.actionErrors(in: sources).count == 2)
+        await browser.watchActions(sources) { id in .actionRuns(id == 1 ? [action(8)] : []) }
+        #expect(browser.history(in: sources).visibleID == .github(sources[0].id, 8))
+        #expect(browser.actionErrors(in: sources).isEmpty)
+        #expect(browser.nextActionCheck == nil)
     }
 
-    @Test func actionListsRespectSeparateDeadlinesMeasuredFromEachReply() async {
-        let app = ActionsView.Source(login: "owner", repository: .init(id: 1, fullName: "owner/App"))
-        let library = ActionsView.Source(login: "owner", repository: .init(id: 2, fullName: "owner/Library"))
-        let sources = [app, library]
+    @Test func slowActionReadsDoNotDelayOtherResultsOrTheirNextCheck() async throws {
+        let sources = actionSources
         let browser = RunBrowser()
-        let start = Date.now
-        var now = start
-        let next = await browser.loadActions(sources, refresh: 0, now: { now }) { id in
-            now.addTimeInterval(1)
-            return .actionRuns([action(Int64(id))], refreshAfter: id == 1 ? 60 : 12.5)
-        }
-        #expect(next == start.addingTimeInterval(14.5))
-        now = start.addingTimeInterval(14)
-        await browser.loadActions(sources, refresh: 0, now: { now }) { _ in
-            Issue.record("Neither repository is due yet.")
-            return .actionRuns([])
-        }
-        now.addTimeInterval(0.5)
-        let following = await browser.loadActions(sources, refresh: 0, now: { now }) { id in
-            #expect(id == library.repository.id)
-            return .actionRuns([action(3)], refreshAfter: 90)
-        }
-        #expect(browser.history(in: sources).rows.map(\.id) == [.github(library.id, 3), .github(app.id, 1)])
-        #expect(following == start.addingTimeInterval(61))
-        let manual = await browser.loadActions(sources, refresh: 1, now: { now }) { _ in .actionRuns([]) }
+        let reads = ActionReads()
+        let watch = reads.watch(browser, sources)
+        defer { watch.cancel() }
+        try await waitUntil { reads.requests.count == 2 }
+        #expect(reads.requests.sorted() == [1, 2])
+        reads.advance(by: 5)
+        try reads.reply(1, .actionRuns([action(7)], refreshAfter: 30))
+        let firstCheck = reads.now.addingTimeInterval(30)
+        try await waitUntil { browser.nextActionCheck == firstCheck }
         #expect(browser.history(in: sources).rows.isEmpty)
-        #expect(manual == nil)
+        reads.advance(by: 2)
+        try await waitUntil { !browser.history(in: sources).rows.isEmpty }
+        #expect(browser.history(in: sources).visibleID == .github(sources[0].id, 7))
+        #expect(browser.nextActionCheck == firstCheck)
+        reads.advance(by: 28)
+        try await waitUntil { reads.requests.count >= 3 }
+        #expect(reads.requests.dropFirst(2) == [1])
+        try reads.reply(1, .actionRuns([action(8)], refreshAfter: 60))
+        try await waitUntil { browser.history(in: sources).visibleID == .github(sources[0].id, 8) }
+        reads.advance(by: 10)
+        try reads.reply(2, .actionRuns([action(9)], refreshAfter: 12.5))
+        try await waitUntil { browser.history(in: sources).rows.count == 2 }
+        #expect(browser.nextActionCheck == reads.now.addingTimeInterval(12.5))
+        reads.advance(by: 12.5)
+        try await waitUntil { reads.requests.count >= 5 }
+        #expect(reads.requests.suffix(2).sorted() == [1, 2])
+    }
+
+    @Test func leavingRunsPublishesRepliesReceivedDuringTheGracePeriod() async throws {
+        let sources = actionSources
+        let browser = RunBrowser()
+        let reads = ActionReads()
+        let watch = reads.watch(browser, sources)
+        defer { watch.cancel() }
+        try await waitUntil { reads.requests.count == 2 }
+        try reads.reply(1, .actionRuns([action(7)], refreshAfter: 30))
+        try await waitUntil { browser.nextActionCheck == reads.now.addingTimeInterval(30) }
+        watch.cancel()
+        await watch.value
+        #expect(browser.history(in: sources).visibleID == .github(sources[0].id, 7))
+        #expect(browser.actionErrors(in: sources).isEmpty)
+    }
+
+    @Test func actionReadsRetryAnInitialFailureAndCheckAgainWhenAlreadyDue() async throws {
+        let sources = [actionSources[0]]
+        let browser = RunBrowser()
+        let reads = ActionReads()
+        let watch = reads.watch(browser, sources)
+        defer { watch.cancel() }
+        try await waitUntil { reads.requests.count == 1 }
+        try reads.reply(1, .refused("Unavailable"))
+        try await waitUntil { !browser.actionErrors(in: sources).isEmpty }
+        #expect(browser.nextActionCheck == reads.now.addingTimeInterval(30))
+        reads.advance(by: 30)
+        try await waitUntil { reads.requests.count == 2 }
+        try reads.reply(1, .actionRuns([action(7)], refreshAfter: 0))
+        try await waitUntil { reads.requests.count == 3 }
+        #expect(browser.actionErrors(in: sources).isEmpty)
+        #expect(browser.history(in: sources).visibleID == .github(sources[0].id, 7))
+        #expect(browser.nextActionCheck == nil)
     }
 
     @Test(arguments: [1, 10])
-    func actionNoticeShowsTheLastReadAndNextCheckUntilFreshResultsArrive(repositories: Int) async {
+    func actionNoticeShowsTheLastReadAndNextCheckUntilFreshResultsArrive(repositories: Int) async throws {
         let sources = (1...repositories).map {
             ActionsView.Source(login: "owner", repository: .init(id: $0, fullName: "owner/App\($0)"))
         }
         let browser = RunBrowser()
-        let received = Date.now
-        let readAt = received.addingTimeInterval(-600)
-        let resume = received.addingTimeInterval(900)
+        let reads = ActionReads()
+        let readAt = reads.now.addingTimeInterval(-600)
+        let resume = reads.now.addingTimeInterval(repositories == 1 ? 900 : 120)
         let interval: TimeInterval = repositories == 1 ? 30 : 60
-        await browser.loadActions(sources, refresh: 0, now: { received }) { id in
-            .actionRuns([action(7)], refreshAfter: 900, readAt: id == 1 ? readAt : received)
+        let watch = reads.watch(browser, sources)
+        defer { watch.cancel() }
+        try await waitUntil { reads.requests.count == repositories }
+        for id in 1...repositories {
+            try reads.reply(id, .actionRuns([action(7)], refreshAfter: id == 1 ? 900 : 120, readAt: id == 1 ? readAt : reads.now))
         }
+        try await waitUntil { !browser.loadingActions(in: sources) }
         let notice = browser.actionNotice(in: sources)
         #expect(notice?.contains(readAt.formatted(date: .omitted, time: .shortened)) == true)
         #expect(notice?.contains(resume.formatted(date: .omitted, time: .shortened)) == true)
-        let retry = await browser.loadActions(sources, refresh: 1, now: { received.addingTimeInterval(60) }) { _ in
-            throw HostSettingsError("Unavailable")
+        #expect(browser.nextActionCheck == resume)
+        watch.cancel()
+        await watch.value
+
+        reads.advance(by: 60)
+        let manual = reads.watch(browser, sources)
+        defer { manual.cancel() }
+        try await waitUntil { reads.requests.count == 2 * repositories }
+        for id in 1...repositories { try reads.reply(id, .refused("Unavailable")) }
+        try await waitUntil { browser.actionErrors(in: sources).count == repositories }
+        let retry = reads.now.addingTimeInterval(30)
+        #expect(browser.nextActionCheck == retry)
+        #expect(browser.actionNotice(in: sources)?.contains(retry.formatted(date: .omitted, time: .shortened)) == true)
+        reads.advance(by: 30)
+        try await waitUntil { reads.requests.count == 3 * repositories }
+        for id in 1...repositories {
+            try reads.reply(id, .actionRuns([action(8)], refreshAfter: 1, readAt: reads.now.addingTimeInterval(1 - interval)))
         }
-        #expect(retry == resume)
-        #expect(browser.actionNotice(in: sources) == notice)
-        await browser.loadActions(sources, refresh: 1, now: { resume }) { _ in
-            .actionRuns([action(8)], refreshAfter: 1, readAt: resume.addingTimeInterval(1 - interval))
-        }
+        try await waitUntil { browser.actionErrors(in: sources).isEmpty }
         #expect(browser.actionNotice(in: sources) == nil)
     }
 

@@ -35,13 +35,21 @@ final class RunBrowser {
     var source = Source.all
     var selection = Selection.initial
     private var actions: [ActionsView.Source.ID: ActionList] = [:]
-    private var actionRefresh: Int?
+    private(set) var nextActionCheck: Date?
+    @ObservationIgnored private var manualRefreshOnly = false
+    @ObservationIgnored private var actionUpdates: ActionUpdates?
+
+    @MainActor private final class ActionUpdates {
+        var inFlight = Set<ActionsView.Source.ID>()
+        var waitingForBatch = Set<ActionsView.Source.ID>()
+        var pending: [ActionsView.Source.ID: ActionList] = [:]
+        var publishAt: Date?
+    }
 
     private struct ActionList {
         let receivedAt: Date
         var runs: [ActionRun] = []
         var readAt: Date?
-        var refreshAt: Date?
         var error: String?
     }
 
@@ -236,57 +244,126 @@ final class RunBrowser {
     func actionNotice(in sources: [ActionsView.Source]) -> String? {
         // GitHubHostSettings.CachedActions uses this interval for a normal run list read.
         let interval = TimeInterval(max(30, sources.count * 6))
-        let stale = sources.compactMap { source -> (readAt: Date, refreshAt: Date?)? in
+        let stale = sources.compactMap { source -> Date? in
             guard let list = actions[source.id], let readAt = list.readAt,
                   list.receivedAt.timeIntervalSince(readAt) > interval else { return nil }
-            return (readAt, list.refreshAt)
+            return readAt
         }
-        guard let oldest = stale.min(by: { $0.readAt < $1.readAt }) else { return nil }
-        let time = oldest.readAt.formatted(date: .omitted, time: .shortened)
+        guard let oldest = stale.min() else { return nil }
+        let time = oldest.formatted(date: .omitted, time: .shortened)
         var message = sources.count == 1 ? "GitHub Actions last checked at \(time)." : "The oldest GitHub Actions results are from \(time)."
-        if let next = oldest.refreshAt {
+        if let next = nextActionCheck {
             message += " Next check at \(next.formatted(date: .omitted, time: .shortened))."
         }
         return message
     }
 
-    @discardableResult
-    func loadActions(_ sources: [ActionsView.Source], refresh: Int, now: () -> Date = { .now },
-                     fetch: (Int) async throws -> HostLinkReply) async -> Date? {
-        var next: [ActionsView.Source.ID: ActionList] = [:]
-        var pending: [Date] = []
-        var delays: [TimeInterval] = []
-        for source in sources {
-            guard !Task.isCancelled else { return nil }
-            let previous = actions[source.id]
-            if let previous, actionRefresh == refresh, previous.refreshAt.map({ $0 > now() }) ?? true {
-                next[source.id] = previous
-                if let deadline = previous.refreshAt { pending.append(deadline) }
-                continue
+    private func publish(_ updates: ActionUpdates) {
+        if !updates.pending.isEmpty {
+            actions.merge(updates.pending) { _, new in new }
+            updates.pending.removeAll()
+        }
+        updates.waitingForBatch.removeAll()
+        updates.publishAt = nil
+    }
+
+    private func readActions(
+        _ id: ActionsView.Source.ID, updates: ActionUpdates, now: @MainActor () -> Date,
+        fetch: @MainActor (Int) async throws -> HostLinkReply
+    ) async {
+        guard !Task.isCancelled, actionUpdates === updates else { return }
+        var list: ActionList
+        let received: Date
+        let delay: TimeInterval?
+        do {
+            guard case .actionRuns(let runs, let refreshAfter, let readAt) = try await fetch(id.repository) else {
+                throw HostLinkError.unexpectedReply
             }
-            do {
-                guard case .actionRuns(let runs, let refreshAfter, let readAt) = try await fetch(source.repository.id) else {
-                    throw HostLinkError.unexpectedReply
+            guard !Task.isCancelled, actionUpdates === updates else { return }
+            received = now()
+            list = ActionList(receivedAt: received, runs: runs, readAt: readAt)
+            manualRefreshOnly = refreshAfter == nil
+            delay = refreshAfter
+        } catch {
+            guard !Task.isCancelled, actionUpdates === updates else { return }
+            received = now()
+            list = actions[id] ?? ActionList(receivedAt: received)
+            list.error = error.localizedDescription
+            delay = manualRefreshOnly ? nil : 30
+        }
+
+        if let delay {
+            let date = received.addingTimeInterval(delay)
+            nextActionCheck = min(nextActionCheck ?? date, date)
+        } else {
+            nextActionCheck = nil
+        }
+
+        updates.inFlight.remove(id)
+        guard updates.waitingForBatch.remove(id) != nil else {
+            actions[id] = list
+            return
+        }
+        updates.pending[id] = list
+        if updates.waitingForBatch.isEmpty { publish(updates) }
+        else if updates.publishAt == nil { updates.publishAt = received.addingTimeInterval(2) }
+    }
+
+    func watchActions(
+        _ sources: [ActionsView.Source],
+        now: @escaping @MainActor () -> Date = { .now },
+        sleepUntil: @escaping @MainActor (Date) async throws -> Void = {
+            try await Task.sleep(for: .seconds(max(0, $0.timeIntervalSinceNow)))
+        },
+        fetch: @escaping @MainActor (Int) async throws -> HostLinkReply
+    ) async {
+        guard !Task.isCancelled else { return }
+        // A replacement view task can start before its predecessor finishes cancelling.
+        if let actionUpdates { publish(actionUpdates) }
+        let updates = ActionUpdates()
+        actionUpdates = updates
+        let ids = Set(sources.map(\.id))
+        actions = actions.filter { ids.contains($0.key) }
+        nextActionCheck = now()
+        await withTaskGroup(of: Date?.self) { group in
+            var wakeAt: Date?
+            defer {
+                group.cancelAll()
+                publish(updates)
+                if actionUpdates === updates { actionUpdates = nil }
+            }
+            while !Task.isCancelled, actionUpdates === updates {
+                let date = now()
+                if let nextActionCheck, nextActionCheck <= date {
+                    publish(updates)
+                    self.nextActionCheck = nil
+                    // Requests still waiting on the host will publish their own results when they arrive.
+                    updates.waitingForBatch = ids.subtracting(updates.inFlight)
+                    updates.inFlight = ids
+                    for id in updates.waitingForBatch {
+                        group.addTask {
+                            await self.readActions(id, updates: updates, now: now, fetch: fetch)
+                            return nil
+                        }
+                    }
+                } else if let deadline = updates.publishAt, deadline <= date {
+                    publish(updates)
                 }
-                let receivedAt = now()
-                next[source.id] = ActionList(receivedAt: receivedAt, runs: runs, readAt: readAt,
-                                             refreshAt: refreshAfter.map { receivedAt.addingTimeInterval($0) })
-                if let refreshAfter { delays.append(refreshAfter) }
-            } catch {
-                let receivedAt = now()
-                var list = previous ?? ActionList(receivedAt: receivedAt)
-                if let deadline = list.refreshAt, deadline > receivedAt { pending.append(deadline) }
-                else { list.refreshAt = nil }
-                list.error = error.localizedDescription
-                next[source.id] = list
+
+                guard !updates.inFlight.isEmpty || nextActionCheck != nil else { return }
+                // A late reply can move the next check earlier while the previous timer is still asleep.
+                if let deadline = [updates.publishAt, nextActionCheck].compactMap({ $0 }).min(),
+                   deadline < wakeAt ?? .distantFuture {
+                    wakeAt = deadline
+                    group.addTask {
+                        try? await sleepUntil(deadline)
+                        return deadline
+                    }
+                }
+                guard let completed = await group.next() else { return }
+                if completed == wakeAt { wakeAt = nil }
             }
         }
-        guard !Task.isCancelled else { return nil }
-        actions = next
-        actionRefresh = refresh
-        // Start the shortest new wait after the batch so staggered replies with the same delay refresh together.
-        if let delay = delays.min() { pending.append(now().addingTimeInterval(delay)) }
-        return pending.min()
     }
 }
 
@@ -502,13 +579,9 @@ struct RunsView: View {
         }
         .task(id: query) {
             guard let query else { return }
-            while !Task.isCancelled {
-                let next = await browser.loadActions(query.sources, refresh: query.refresh) { repository in
-                    let request = HostLinkRequest.actions(repository: repository, attempt: nil)
-                    return try await pairing.dashboardReply(request, from: host)
-                }
-                guard let next else { return }
-                do { try await Task.sleep(for: .seconds(max(0, next.timeIntervalSinceNow))) } catch { return }
+            await browser.watchActions(query.sources) { repository in
+                let request = HostLinkRequest.actions(repository: repository, attempt: nil)
+                return try await pairing.dashboardReply(request, from: host)
             }
         }
     }
