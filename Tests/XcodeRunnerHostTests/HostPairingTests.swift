@@ -1456,12 +1456,20 @@ struct HostPairingTests {
         let store = MemorySecretStore()
         try store.write(JSONEncoder().encode([PairedMac(pairing: pairing, hostID: UUID())]))
         let dashboard = PairedMacs(store: store, name: "Dashboard", role: .dashboard, browses: false)
-        let content = DashboardSplitViewController(model: DashboardWindowModel(pairing: dashboard))
+        let model = DashboardWindowModel(pairing: dashboard)
+        let content = DashboardSplitViewController(model: model)
         let window = NSWindow(contentViewController: content)
         defer { window.contentViewController = nil }
         let search = try #require(content.actionItems.compactMap { $0 as? NSSearchToolbarItem }.first)
         search.searchField.stringValue = "Reader"
         content.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: search.searchField))
+        model.pane = .settings(.runners)
+        try await waitUntil { content.title == "All Runners" }
+        #expect(search.isHidden)
+        #expect(!content.validateMenuItem(DashboardSplitViewController.newRunCommand()))
+        content.showRuns()
+        try await waitUntil { content.title == "Runs" }
+        #expect(!search.isHidden && search.searchField.stringValue == "Reader")
         let operation = RemoteOperation(repository: "App", name: "Reader", directory: "", command: .xcode(.init(.build)))
         let run = HostRun(operation: operation, dashboard: pairing)
         content.showRun(run)
@@ -1480,6 +1488,76 @@ struct HostPairingTests {
         #expect(search.searchField.stringValue.isEmpty)
         #expect(!content.validateMenuItem(DashboardSplitViewController.backCommand()))
         #expect(!content.validateMenuItem(DashboardSplitViewController.forwardCommand()))
+    }
+
+    @Test func submittedRunStaysSelectedWhenItFinishesOutsideTheFilter() throws {
+        let dashboard = HostPairing(id: UUID(), name: "Laptop", key: Data())
+        let operation = RemoteOperation(repository: "App", name: "Reader", directory: "", command: .xcode(.init(.test)))
+        var submitted = HostRun(operation: operation, dashboard: dashboard)
+        let other = HostRun(operation: operation, dashboard: dashboard, requestedAt: submitted.requestedAt.addingTimeInterval(1))
+        let browser = RunBrowser()
+        browser.selection = .submitted(.mac(submitted.id))
+        browser.show(RunReport(runs: [other]), selectionAtRequest: browser.selection)
+        let pending = browser.history(in: [])
+        #expect(pending.current == nil && pending.selection == .submitted(.mac(submitted.id)))
+        browser.show(RunReport(runs: [other, submitted]), selectionAtRequest: browser.selection)
+        let arrived = browser.history(in: [])
+        #expect(arrived.visibleID == .mac(submitted.id))
+        #expect(arrived.current?.row.context == "Laptop")
+        browser.selection = arrived.selection
+        browser.filter = .active
+        submitted.runner = "Mini"
+        submitted.state = .interrupted
+        submitted.finishedAt = submitted.requestedAt.addingTimeInterval(125)
+        let cache = try #require(CompilationCacheUsage(hits: 3, cacheableTasks: 4))
+        submitted.compilationCache = cache
+        browser.show(RunReport(runs: [other, submitted]), selectionAtRequest: browser.selection)
+        let hidden = browser.history(in: [])
+        #expect(hidden.rows.map(\.id) == [.mac(other.id)])
+        #expect(hidden.visibleID == nil && hidden.current?.id == .mac(submitted.id))
+        #expect(hidden.current?.row.context == "Laptop → Mini")
+        #expect(hidden.current?.row.duration == "2:05")
+        #expect(hidden.current?.row.cache == "Cache hits \(cache.percent)")
+        browser.filter = .failed
+        browser.search = "Mini"
+        #expect(browser.history(in: []).visibleID == .mac(submitted.id))
+        browser.search = "missing"
+        #expect(browser.history(in: []).current?.id == .mac(submitted.id))
+        browser.source = .github
+        browser.search = ""
+        #expect(browser.history(in: []).current?.id == .mac(submitted.id))
+        browser.show(RunReport(runs: [other]), selectionAtRequest: browser.selection)
+        #expect(browser.history(in: []).selection == .none)
+    }
+
+    @Test func macRunFiltersKeepCleanupWarningsSeparateFromTheOutcome() {
+        let dashboard = HostPairing(id: UUID(), name: "Laptop", key: Data())
+        let workflow = WorkflowInvocation(file: "ci.yml", event: "push", repository: "owner/App", sha: "abc123",
+                                          ref: "refs/heads/main", base: "", definition: "", localWorkflows: [:], routingLabels: [])
+        let operation = RemoteOperation(repository: "App", name: "App", directory: "", command: .workflow(workflow))
+        var run = HostRun(operation: operation, dashboard: dashboard)
+        run.state = .failed
+        run.finishedAt = .now
+        #expect(!RunBrowser.Filter.attention.includes(.mac(run, issue: nil)))
+        run.cleanupWarning = true
+        let failed = RunBrowser.Item.mac(run, issue: nil)
+        #expect(RunBrowser.Filter.failed.includes(failed))
+        #expect(RunBrowser.Filter.attention.includes(failed))
+        run.state = .succeeded
+        run.workflowSkipped = true
+        #expect(!RunBrowser.Filter.succeeded.includes(.mac(run, issue: nil)))
+    }
+
+    @Test func staleRunHistoryUsesTheLastSuccessfulReadUntilItRecovers() {
+        let browser = RunBrowser()
+        browser.failure = "Offline"
+        #expect(browser.staleSince == nil)
+        let checked = Date.now
+        browser.show(RunReport(runs: []), selectionAtRequest: browser.selection, at: checked)
+        browser.failure = "Offline"
+        #expect(browser.staleSince == checked)
+        browser.show(RunReport(runs: []), selectionAtRequest: browser.selection, at: checked.addingTimeInterval(30))
+        #expect(browser.staleSince == nil && browser.failure == nil)
     }
 
     @Test func aDashboardKeepsItsExistingHostAfterLegacyPairingsAreDisconnected() async throws {
@@ -3037,15 +3115,37 @@ struct HostPairingTests {
         try Data("Package.swift\n".utf8).write(to: ignore)
         let checkout = try await Checkout.containing(source.deletingLastPathComponent())
         await #expect(throws: RemoteOperationFailure.self) { try await checkout.requireBuildSource(source) }
+        let jobs = DashboardJobs()
+        let browser = RunBrowser()
+        let rejected = jobs.submit(plan, to: shown, installation: installation) { _ in
+            Issue.record("Checkout validation should fail before connecting to the host.")
+            return endpoint
+        }
+        browser.selection = .submitted(.mac(rejected.id))
+        await rejected.task?.value
+        #expect(rejected.issue?.contains("Package.swift") == true)
+        #expect(browser.history(in: [], jobs: jobs.jobs).submissionMessage == "Could not complete run.")
+
         try FileManager.default.removeItem(at: ignore)
-        let job = DashboardJob(plan: plan, host: shown)
-        job.start(installation: installation, endpoint: { _ in endpoint })
+        let job = jobs.submit(plan, to: shown, installation: installation, endpoint: { _ in endpoint })
+        browser.selection = .submitted(.mac(job.id))
+        #expect(jobs.quitConfirmation?.message.hasPrefix("1 run you started will stop.") == true)
         await job.task?.value
+        #expect(jobs.quitConfirmation == nil)
         #expect(job.exitCode == 3)
         #expect(job.output.contains("--package=. --scheme=App --destination=platform=macOS"))
-        #expect(await host.operations.history.report().runs.first?.id == job.id)
+        let pending = browser.history(in: [], jobs: jobs.jobs)
+        #expect(pending.selection == .submitted(.mac(job.id)))
+        #expect(pending.submissionMessage == "Run details will appear when the host reports this run.")
+        let report = await host.operations.history.report()
+        #expect(report.runs.first?.id == job.id)
+        browser.show(report, selectionAtRequest: pending.selection)
+        let arrived = browser.history(in: [], jobs: jobs.jobs)
+        #expect(arrived.current?.id == .mac(job.id))
+        #expect(arrived.submissionMessage == nil)
         let file = LocalRun.file(for: job.id, in: installation)
         let local = try JSONDecoder().decode(LocalRun.self, from: Data(contentsOf: file))
+        #expect(!local.usedCommandLine)
         let folder = try #require(local.folders?.first)
         try Data("error: Missing package dependency\n".utf8).write(to: folder.appending(path: "xcodebuild.log"))
         let result = try await ResultFolderView.contents(of: folder, failed: true)
@@ -3138,6 +3238,87 @@ struct HostPairingTests {
         await host.management.shutDown()
         await host.managedMacs.shutDown()
         await worker.management.shutDown()
+    }
+
+    @Test func quittingDistinguishesActiveRunsFromResultsBeingDownloadedOrSaved() throws {
+        let confirmation = try #require(DashboardJobs.QuitConfirmation(stages: [nil, .receiving, nil, .unpacking]))
+        #expect(confirmation.message == """
+            2 runs you started will stop.
+
+            Results for 1 run are still downloading. Incomplete downloads are discarded after \(RemoteOperation.keepaliveTimeout.components.seconds) seconds.
+
+            XcodeHomeRunner will finish saving results for 1 run before quitting.
+
+            Runs started from the command line, GitHub Actions jobs and archives the host has accepted keep going.
+            """)
+
+        let transfer = try #require(DashboardJobs.QuitConfirmation(stages: [.receiving, .receiving, .unpacking, .unpacking]))
+        #expect(transfer.message.contains("Results for 2 runs are still downloading."))
+        #expect(transfer.message.contains("finish saving results for 2 runs"))
+        #expect(!transfer.message.contains("will stop"))
+        #expect(DashboardJobs.QuitConfirmation(stages: []) == nil)
+    }
+
+    @Test func onlyCommandLineResultsHaveFoldersWithoutARunPlan() {
+        #expect(LocalRun(folders: [], plan: nil).usedCommandLine)
+        #expect(!LocalRun(folders: nil, plan: nil).usedCommandLine)
+        #expect(!LocalRun(folders: nil, plan: RunPlan()).usedCommandLine)
+    }
+
+    @Test func stopInstructionsIdentifyWhereTheRunStarted() {
+        let dashboard = HostPairing(id: UUID(), name: "Laptop", key: Data())
+        let operation = RemoteOperation(repository: "App", name: "App", directory: "", command: .xcode(.init(.test)))
+        var run = HostRun(operation: operation, dashboard: dashboard)
+        run.runner = "Mini"
+        run.state = .running
+        let other = UUID()
+        #expect(run.stopInstructions(for: dashboard.id, hasDashboardJob: true, local: nil) == nil)
+        #expect(run.stopInstructions(for: dashboard.id, hasDashboardJob: false, local: nil) ==
+            "This run started outside the app on this Mac. To stop it, cancel the original command or task.")
+        #expect(run.stopInstructions(for: other, hasDashboardJob: false, local: nil) ==
+            "This run started from Laptop. To stop it, use that Mac.")
+
+        for local in [LocalRun(folders: nil, plan: RunPlan()), LocalRun(folders: [], plan: nil), LocalRun(folders: nil, plan: nil)] {
+            #expect(run.stopInstructions(for: dashboard.id, hasDashboardJob: false, local: local) == nil)
+        }
+        run.state = .collecting
+        #expect(run.stopInstructions(for: other, hasDashboardJob: false, local: nil) == nil)
+        run.state = .succeeded
+        run.finishedAt = .now
+        #expect(run.stopInstructions(for: dashboard.id, hasDashboardJob: false, local: nil) == nil)
+        #expect(run.stopInstructions(for: other, hasDashboardJob: false, local: nil) == nil)
+    }
+
+    @Test(arguments: ["", "This Mac"])
+    func stopInstructionsDoNotMistakeAnUnnamedDashboardForThisMac(_ name: String) {
+        let dashboard = HostPairing(id: UUID(), name: name, key: Data())
+        let operation = RemoteOperation(repository: "App", name: "App", directory: "", command: .xcode(.init(.build)))
+        let run = HostRun(operation: operation, dashboard: dashboard)
+        #expect(run.stopInstructions(for: UUID(), hasDashboardJob: false, local: nil) ==
+            "This run started from another Mac. To stop it, use that Mac.")
+    }
+
+    @Test func missingResultFoldersCanBeReadAgainAfterRestoringThem() async throws {
+        let folder = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        do {
+            _ = try await ResultFolderView.contents(of: folder, failed: true)
+            Issue.record("The results folder does not exist.")
+        } catch {
+            #expect(ResultFolderView.ReadFailure(error) == .missing)
+        }
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let log = folder.appending(path: "xcodebuild.log")
+        try Data(String(repeating: "error: Build failed\n", count: 6).utf8).write(to: log)
+        let restored = try await ResultFolderView.contents(of: folder, failed: true)
+        #expect(restored.files.map(\.lastPathComponent) == ["xcodebuild.log"])
+        #expect(restored.issues == Array(repeating: "error: Build failed", count: 5))
+    }
+
+    @Test func unreadableResultFoldersKeepTheReason() {
+        #expect(ResultFolderView.ReadFailure(CocoaError(.fileReadNoPermission)) ==
+            .unreadable("You don’t have permission to view its contents."))
+        #expect(ResultFolderView.ReadFailure(RemoteOperationFailure("Read failed.")) == .unreadable("Read failed."))
     }
 
     @Test func aRepeatedRunSendsSourceButLeavesDownloadedResultsOnTheDashboard() async throws {
@@ -3308,7 +3489,7 @@ struct HostPairingTests {
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: folder) }
         let successes = (1...20).map { WorkflowSummary.Job(name: "Build \($0)", status: "success") }
-        let failure = WorkflowSummary.Job(name: "Test", status: "failure", step: "Run tests", logLine: 50)
+        let failure = WorkflowSummary.Job(name: "Test", status: "failure", step: "Run tests", logLine: 50, message: "Test failed")
         let allowed = WorkflowSummary.Job(name: "Experiment", status: "failure", allowedFailure: true)
         var jobs = successes + [failure, allowed]
         jobs[0].compilationCache = .init(hits: 1, cacheableTasks: 1)
@@ -3318,10 +3499,19 @@ struct HostPairingTests {
         let json = try WorkflowSummary.report(in: folder, format: .json, exitCode: 1)
         let report = try JSONDecoder().decode(WorkflowSummary.self, from: json)
         let result = try await ResultFolderView.contents(of: folder, failed: true)
-        #expect(result.issues == ["Test · Run tests"])
+        #expect(result.issues.isEmpty)
+        let displayed = try #require(result.workflow?.jobs)
+        try #require(displayed.count == 22)
+        #expect(displayed[20].step == "Run tests")
+        #expect(displayed[20].message == "Test failed")
+        #expect(displayed.suffix(2).map { ResultFolderView.jobStatus($0).title } == ["Failed", "Allowed failure"])
+        #expect(ResultFolderView.jobStatus(displayed[0]).title == "Succeeded")
+        #expect(ResultFolderView.jobStatus(.init(name: "Lint", status: "incomplete")).title == "Incomplete")
         let skipped = WorkflowSummary(status: "skipped", runner: "Runner", jobs: [.init(name: "Test", status: "skipped")])
         try JSONEncoder().encode(skipped).write(to: folder.appending(path: "summary.json"))
-        #expect(try await ResultFolderView.contents(of: folder, failed: false).workflow?.status == "skipped")
+        let workflow = try #require(try await ResultFolderView.contents(of: folder, failed: false).workflow)
+        #expect(workflow.status == "skipped")
+        #expect(workflow.jobs.map { ResultFolderView.jobStatus($0).title } == ["Skipped"])
         #expect(report.compilationCache == .init(hits: 1, cacheableTasks: 10))
         #expect(report.jobCount == 22)
         #expect(report.jobs.count == 12)

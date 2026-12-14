@@ -67,7 +67,7 @@ For a specific wait, inspect `logs/github-job-timeline.jsonl` on the executing M
 | How long did it wait locally? | Compare `admissionQueued` with `slotAcquired`. The workload pool’s `slot-admissions.jsonl` also covers local CLI jobs. |
 | Which job ran? | Follow the listener session from offer or assignment through `runnerLaunched` and `jobStarted`. GitHub may send a different job to the runner than the candidate the host offered capacity for. |
 
-Use `repositoryID`, `listener.scaleSetID` and a nonzero `runnerRequestID` to follow a request across sessions. A workflow run can have several jobs. Use `jobID` when the request ID is missing, or `pollID` for an aggregate assignment. Dashboard submissions use `submissionID`. For a stopped dashboard job, `dashboardOperationStopped` records the reason. Check the `GitHub job timeline` category in Console for write failures.
+Use `repositoryID`, `listener.scaleSetID` and a nonzero `runnerRequestID` to follow a request across sessions. A workflow run can have several jobs. Use `jobID` when the request ID is missing, or `pollID` for an aggregate assignment. Dashboard submissions use `submissionID`. For a stopped dashboard run, `dashboardOperationStopped` records the reason. Check the `GitHub job timeline` category in Console for write failures.
 
 ## Local settings and MCP
 

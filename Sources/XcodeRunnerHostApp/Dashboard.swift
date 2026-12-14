@@ -58,6 +58,15 @@ final class Dashboard: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenuIt
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         if stopped { return .terminateNow }
+        if let confirmation = pairing.dashboardJobs.quitConfirmation {
+            let alert = NSAlert()
+            alert.messageText = "Quit XcodeHomeRunner?"
+            alert.informativeText = confirmation.message
+            alert.addButton(withTitle: "Cancel")
+            alert.addButton(withTitle: "Quit").hasDestructiveAction = true
+            sender.activate()
+            guard alert.runModal() == .alertSecondButtonReturn else { return .terminateCancel }
+        }
         hostReading?.cancel()
         Task {
             await pairing.shutDown()
@@ -454,7 +463,8 @@ final class DashboardSplitViewController: PaneSplitViewController, NavigationSta
     required init?(coder: NSCoder) { nil }
 
     private var navigation: NavigationStackController?
-    private var runs: RunBrowser?
+    private var runBrowser: (host: HostPairing.ID, browser: RunBrowser)?
+    private var runs: RunBrowser? { navigation == nil ? nil : runBrowser?.browser }
     private var resetOnArrival = false
     private var animate: Bool { !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
 
@@ -463,7 +473,7 @@ final class DashboardSplitViewController: PaneSplitViewController, NavigationSta
         navigation = nil
         model.isNavigating = false
         resetOnArrival = false
-        runs = nil
+        if runBrowser?.host != pairing.dashboardHost?.id { runBrowser = nil }
         refresh.isEnabled = true
         defer { updateToolbar() }
         guard let host = pairing.dashboardHost else {
@@ -475,8 +485,8 @@ final class DashboardSplitViewController: PaneSplitViewController, NavigationSta
         case .settings(.environments):
             return EnvironmentsController(model: OverviewModel(hosts: pairing, host: host, addMac: {}))
         case .runs:
-            let browser = RunBrowser()
-            runs = browser
+            let browser = runBrowser?.browser ?? RunBrowser()
+            runBrowser = (host.id, browser)
             return stack(root: runsPage(host: host, browser: browser, selection: nil))
         case .settings(.overview):
             return OverviewViewController(model: OverviewModel(hosts: pairing, host: host) { [weak self] in self?.addRunner() })
@@ -529,27 +539,25 @@ final class DashboardSplitViewController: PaneSplitViewController, NavigationSta
         let sheet = NSHostingController(rootView: NewRunView(host: host, plan: plan, pairing: pairing, archived: { [weak self] id in
             guard let self, let sheet = runSheet, pairing.dashboardHost?.id == host.id else { return }
             dismiss(sheet)
-            runs.search = ""
-            runs.filter = .all
-            runs.source = .all
-            runs.selected = .distribution(id)
-            resetHistory()
-            updateToolbar()
-            model.refresh += 1
+            showSubmission(.distribution(id), in: runs)
         }) { [weak self] plan in
             guard let self, let sheet = runSheet else { return }
             dismiss(sheet)
             guard let plan, !pairing.isShuttingDown, pairing.dashboardHost?.id == host.id else { return }
-            pairing.dashboardJobs.submit(plan, to: host)
-            runs.search = ""
-            runs.filter = .all
-            runs.source = .all
-            runs.selected = nil
-            resetHistory()
-            updateToolbar()
-            model.refresh += 1
+            let job = pairing.dashboardJobs.submit(plan, to: host)
+            showSubmission(.mac(job.id), in: runs)
         })
         presentAsSheet(sheet)
+    }
+
+    private func showSubmission(_ id: RunBrowser.ID, in runs: RunBrowser) {
+        runs.search = ""
+        runs.filter = .all
+        runs.source = .all
+        runs.selection = .submitted(id)
+        resetHistory()
+        updateToolbar()
+        model.refresh += 1
     }
 
     func showRun(_ run: HostRun) {
