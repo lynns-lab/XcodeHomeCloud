@@ -1600,13 +1600,13 @@ struct HostPairingTests {
             (0, false, "Succeeded."),
             (65, false, "Failed (exit 65)."),
             (nil, true, "Could not complete run."),
-            (0, true, "Succeeded, but the results could not be saved."),
+            (0, true, "Succeeded, but there was a problem with its results."),
             (65, true, "Failed (exit 65)."),
         ]
         for (code, issue, body) in outcomes {
             func notification(_ action: RunPlan.Action = .test, cancelled: Bool = false, visible: Bool = false) -> RunNotification? {
-                RunNotification(preference: preference, id: id, title: title, action: action, exitCode: code,
-                                hasIssue: issue, isCancelled: cancelled, isDetailVisible: visible)
+                RunNotification(preference: preference, id: id, acceptedByHost: true, title: title, action: action,
+                                exitCode: code, hasIssue: issue, isCancelled: cancelled, isDetailVisible: visible)
             }
             #expect(notification(.archive) == nil)
             #expect(notification(cancelled: true) == nil)
@@ -1617,7 +1617,8 @@ struct HostPairingTests {
                 let notice = try #require(notification())
                 #expect(notice.title == title && notice.body == body)
                 #expect(notice.id == id)
-                #expect(notice.id.notificationInfo == ["dashboard": id.dashboard.uuidString, "submission": id.submission.uuidString])
+                #expect(Set(notice.userInfo.keys) == ["dashboard", "submission", "acceptedByHost"])
+                #expect(HostRun.ID(notificationInfo: notice.userInfo) == id)
                 #expect(notice.id.notificationIdentifier == "\(id.dashboard.uuidString).\(id.submission.uuidString)")
             }
         }
@@ -1667,8 +1668,9 @@ struct HostPairingTests {
         let job = jobs.submit(plan, to: host)
         await job.task?.value
         #expect(center.posted.map(\.id) == [job.id])
-        #expect(center.posted.first?.title == "Build · Reader")
-        #expect(center.posted.first?.body == "Could not complete run.")
+        let notice = try #require(center.posted.first)
+        #expect(notice.title == "Build · Reader")
+        #expect(notice.body == "Could not complete run.")
         #expect(notifications.presentationOptions(for: job.id) == [.banner, .list])
         _ = NSApplication.shared
         let content = DashboardSplitViewController(model: DashboardWindowModel(pairing: dashboard))
@@ -1678,7 +1680,7 @@ struct HostPairingTests {
             window.contentViewController = nil
         }
         notifications.didFinishLaunching { [weak content] in content?.openRun($0) }
-        await notifications.respond(to: UNNotificationDefaultActionIdentifier, userInfo: job.id.notificationInfo)
+        await notifications.respond(to: UNNotificationDefaultActionIdentifier, userInfo: notice.userInfo)
         content.viewDidAppear()
         #expect(job.isDetailVisible)
         #expect(notifications.presentationOptions(for: job.id).isEmpty)
@@ -1694,6 +1696,71 @@ struct HostPairingTests {
         #expect(center.posted.map(\.id) == [job.id])
     }
 
+    @Test func dismissingALocalFailureRemovesItsNotificationAndALateClickOnlyOpensRuns() async throws {
+        let host = PairedMac(pairing: HostPairing(id: UUID(), name: "Host", key: Data()), hostID: UUID())
+        let dashboard = try pairedDashboard(host: host)
+        let jobs = dashboard.dashboardJobs
+        let center = NotificationRecorder()
+        let notifications = try center.install(on: dashboard)
+        await notifications.select(.failures)
+        let job = jobs.submit(RunPlan(scheme: "Reader"), to: host)
+        await job.task?.value
+        let notice = try #require(center.posted.first)
+        #expect(notice.userInfo["acceptedByHost"] as? Bool == false)
+
+        jobs.dismiss(job)
+        #expect(jobs.jobs.isEmpty)
+        #expect(center.removed == [job.id.notificationIdentifier])
+        var opened: [HostRun.ID?] = []
+        await notifications.respond(to: UNNotificationDefaultActionIdentifier, userInfo: notice.userInfo)
+        notifications.didFinishLaunching { opened.append($0) }
+        #expect(opened == [nil])
+    }
+
+    @Test func aRunInterruptedAfterAcceptanceStillOpensFromItsNotificationAfterQuit() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let directory = root.appending(path: "Checkout")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        try git("init", "--quiet", in: directory)
+        let source = directory.appending(path: "Package.swift")
+        try Data().write(to: source)
+        let pairing = HostPairing(id: UUID(), name: "Host", key: Data(repeating: 1, count: 32))
+        let host = PairedMac(pairing: pairing, hostID: UUID())
+        let (server, endpoint) = try await listener(key: pairing.symmetricKey, identity: pairing.id.uuidString) { request, reply, next in
+            switch request {
+            case .operation(.monitorSubmission):
+                try await reply(.completed)
+                while case .operation(.keepalive) = try await next() {}
+            case .operation(.dispatch):
+                try await reply(.operation(.dispatching))
+                try await reply(.operation(.accepted(checkoutDirectory: "/Checkout", outputDirectory: "/Output", runner: "Mini")))
+                while case .operation(.files) = try await next() {}
+                throw CancellationError()
+            default: throw HostLinkError.unexpectedReply
+            }
+        }
+        defer { server.cancel() }
+        let dashboard = try pairedDashboard(host: host)
+        let center = NotificationRecorder()
+        let notifications = try center.install(on: dashboard)
+        await notifications.select(.failures)
+        let job = dashboard.dashboardJobs.submit(RunPlan(source: source, scheme: "App"), to: host,
+                                                 installation: .init(homeDirectory: root), endpoint: { _ in endpoint })
+        await job.task?.value
+        let notice = try #require(center.posted.first)
+        #expect(notice.body == "Could not complete run.")
+        #expect(notice.userInfo["acceptedByHost"] as? Bool == true)
+        await dashboard.shutDown()
+        #expect(center.removed.isEmpty)
+        let relaunched = try pairedDashboard(host: host)
+        let restored = try center.install(on: relaunched)
+        var opened: [HostRun.ID?] = []
+        restored.didFinishLaunching { opened.append($0) }
+        await restored.respond(to: UNNotificationDefaultActionIdentifier, userInfo: notice.userInfo)
+        #expect(opened == [job.id])
+    }
+
     @Test func notificationClickSelectsTheRunWhenItsHistoryArrivesAfterLaunch() async throws {
         let pairing = HostPairing(id: UUID(), name: "Laptop", key: Data())
         let operation = RemoteOperation(repository: "App", name: "Reader", directory: "", command: .xcode(.init(.test)))
@@ -1702,20 +1769,25 @@ struct HostPairingTests {
         let dashboard = try pairedDashboard(host: PairedMac(pairing: pairing, hostID: UUID()))
         let notifications = try NotificationRecorder().install(on: dashboard)
         let browser = RunBrowser()
-        var opened: [HostRun.ID] = []
-        await notifications.respond(to: UNNotificationDefaultActionIdentifier, userInfo: run.id.notificationInfo)
+        func notification(for run: HostRun) throws -> RunNotification {
+            try #require(RunNotification(preference: .all, id: run.id, acceptedByHost: true, title: run.title, action: .test,
+                                         exitCode: 0, hasIssue: false, isCancelled: false, isDetailVisible: false))
+        }
+        let notice = try notification(for: run)
+        var opened: [HostRun.ID?] = []
+        await notifications.respond(to: UNNotificationDefaultActionIdentifier, userInfo: notice.userInfo)
         notifications.didFinishLaunching { id in
             opened.append(id)
-            browser.showSubmission(.mac(id))
+            browser.showSubmission(id.map(RunBrowser.ID.mac))
         }
         #expect(opened == [run.id])
         browser.show(RunReport(runs: [another]), selectionAtRequest: browser.selection)
         #expect(browser.history(in: []).selection == .submitted(.mac(run.id)))
         browser.show(RunReport(runs: [another, run]), selectionAtRequest: browser.selection)
         #expect(browser.history(in: []).visibleID == .mac(run.id))
-        await notifications.respond(to: UNNotificationDismissActionIdentifier, userInfo: run.id.notificationInfo)
+        await notifications.respond(to: UNNotificationDismissActionIdentifier, userInfo: notice.userInfo)
         await notifications.respond(to: UNNotificationDefaultActionIdentifier, userInfo: ["submission": "invalid"])
-        await notifications.respond(to: UNNotificationDefaultActionIdentifier, userInfo: another.id.notificationInfo)
+        await notifications.respond(to: UNNotificationDefaultActionIdentifier, userInfo: try notification(for: another).userInfo)
         #expect(opened == [run.id, another.id])
         #expect(browser.selection == .run(.mac(another.id)))
     }
@@ -5021,7 +5093,7 @@ struct HostPairingTests {
         let issue = try #require(job.issue)
         #expect(issue.contains("InfoAlias"))
         #expect(center.posted.map(\.id) == [job.id])
-        #expect(center.posted.first?.body == "Succeeded, but the results could not be saved.")
+        #expect(center.posted.first?.body == "Succeeded, but there was a problem with its results.")
         #expect(job.isUnopenedFailure && dashboard.runMenu.icon == .failure)
         #expect(dashboard.runMenu.failures.first?.status == "Could not complete run")
         let browser = RunBrowser()

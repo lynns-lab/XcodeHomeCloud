@@ -4,10 +4,6 @@ import UserNotifications
 extension HostRun.ID {
     var notificationIdentifier: String { "\(dashboard.uuidString).\(submission.uuidString)" }
 
-    var notificationInfo: [String: String] {
-        ["dashboard": dashboard.uuidString, "submission": submission.uuidString]
-    }
-
     init?(notificationInfo info: [AnyHashable: Any]) {
         guard let dashboard = info["dashboard"] as? String, let submission = info["submission"] as? String,
               let dashboardID = UUID(uuidString: dashboard), let submissionID = UUID(uuidString: submission) else { return nil }
@@ -29,17 +25,23 @@ struct RunNotification: Equatable, Sendable {
     }
 
     let id: HostRun.ID
+    let acceptedByHost: Bool
     let title: String
     let body: String
 
-    init?(preference: Preference, id: HostRun.ID, title: String, action: RunPlan.Action, exitCode: Int32?,
-          hasIssue: Bool, isCancelled: Bool, isDetailVisible: Bool) {
+    var userInfo: [String: Any] {
+        ["dashboard": id.dashboard.uuidString, "submission": id.submission.uuidString, "acceptedByHost": acceptedByHost]
+    }
+
+    init?(preference: Preference, id: HostRun.ID, acceptedByHost: Bool, title: String, action: RunPlan.Action,
+          exitCode: Int32?, hasIssue: Bool, isCancelled: Bool, isDetailVisible: Bool) {
         guard preference != .off, action != .archive, !isCancelled, !isDetailVisible else { return nil }
         self.id = id
+        self.acceptedByHost = acceptedByHost
         self.title = title
         switch exitCode {
         case nil: body = "Could not complete run."
-        case 0 where hasIssue: body = "Succeeded, but the results could not be saved."
+        case 0 where hasIssue: body = "Succeeded, but there was a problem with its results."
         case 0:
             guard preference == .all else { return nil }
             body = "Succeeded."
@@ -70,7 +72,7 @@ extension UNUserNotificationCenter: RunNotificationCenter {
         content.title = notification.title
         content.body = notification.body
         content.sound = .default
-        content.userInfo = notification.id.notificationInfo
+        content.userInfo = notification.userInfo
         add(UNNotificationRequest(identifier: notification.id.notificationIdentifier, content: content, trigger: nil),
             withCompletionHandler: nil)
     }
@@ -86,8 +88,8 @@ final class RunNotifications: NSObject, UNUserNotificationCenterDelegate {
     private let defaults: UserDefaults
     private let center: any RunNotificationCenter
     private weak var pairing: PairedMacs?
-    private var openRun: ((HostRun.ID) -> Void)?
-    private var pendingRun: HostRun.ID?
+    private var openRun: ((HostRun.ID?) -> Void)?
+    private var pendingRun: (id: HostRun.ID, acceptedByHost: Bool)?
     private var denied = false
 
     init(center: any RunNotificationCenter, defaults: UserDefaults, pairing: PairedMacs) {
@@ -104,11 +106,11 @@ final class RunNotifications: NSObject, UNUserNotificationCenterDelegate {
         center.delegate = notifications
     }
 
-    func didFinishLaunching(openRun: @escaping (HostRun.ID) -> Void) {
+    func didFinishLaunching(openRun: @escaping (HostRun.ID?) -> Void) {
         self.openRun = openRun
         if let pendingRun {
             self.pendingRun = nil
-            openRun(pendingRun)
+            open(pendingRun.id, acceptedByHost: pendingRun.acceptedByHost)
         }
     }
 
@@ -194,11 +196,15 @@ final class RunNotifications: NSObject, UNUserNotificationCenterDelegate {
 
     nonisolated func respond(to action: String, userInfo: [AnyHashable: Any]) async {
         guard action == UNNotificationDefaultActionIdentifier, let id = HostRun.ID(notificationInfo: userInfo) else { return }
-        await open(id)
+        await open(id, acceptedByHost: userInfo["acceptedByHost"] as? Bool == true)
     }
 
-    private func open(_ id: HostRun.ID) {
-        if let openRun { openRun(id) }
-        else { pendingRun = id }
+    private func open(_ id: HostRun.ID, acceptedByHost: Bool) {
+        guard let openRun else {
+            pendingRun = (id, acceptedByHost)
+            return
+        }
+        let hasJob = pairing?.dashboardJobs.jobs.contains { $0.id == id } == true
+        openRun(acceptedByHost || hasJob ? id : nil)
     }
 }

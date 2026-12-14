@@ -94,7 +94,7 @@ final class DashboardJobs: NSObject {
     }
 
     func keepJobs(for host: PairedMac?) {
-        jobs.removeAll { $0.host.id != host?.id && $0.task == nil }
+        removeJobs { $0.host.id != host?.id && $0.task == nil }
         for job in jobs where job.host.id != host?.id {
             job.stop()
             Task { [weak self] in
@@ -141,12 +141,14 @@ final class DashboardJobs: NSObject {
     func shutDown() async {
         let pending = jobs.map { job in Task { await job.finish() } }
         for task in pending { await task.value }
+        // Accepted runs can still be opened from the host's history after relaunch.
+        for job in jobs where !job.acceptedByHost { notifications?.remove(for: job.id) }
         jobs.removeAll()
     }
 
     func trimCompleted(for host: PairedMac, report: RunReport) {
         let ids = Set(report.runs.map(\.id))
-        jobs.removeAll { job in
+        removeJobs { job in
             guard job.host.id == host.id else { return false }
             if ids.contains(job.id) {
                 job.appeared = true
@@ -157,7 +159,15 @@ final class DashboardJobs: NSObject {
     }
 
     func dismiss(_ job: DashboardJob) {
-        jobs.removeAll { $0.id == job.id && $0.task == nil }
+        removeJobs { $0.id == job.id && $0.task == nil }
+    }
+
+    private func removeJobs(where shouldRemove: (DashboardJob) -> Bool) {
+        jobs.removeAll { job in
+            guard shouldRemove(job) else { return false }
+            notifications?.remove(for: job.id)
+            return true
+        }
     }
 }
 
@@ -168,6 +178,7 @@ final class DashboardJob: Identifiable {
     let host: PairedMac
     private let notifications: RunNotifications?
     fileprivate var appeared = false
+    @ObservationIgnored fileprivate var acceptedByHost = false
     private(set) var isUnopenedFailure = false
     @ObservationIgnored var isDetailVisible = false {
         didSet {
@@ -246,6 +257,7 @@ final class DashboardJob: Identifiable {
                     outputDirectory: checkout.root.appending(path: "XcodeRunnerOutput"),
                     repositoryEnvironment: plan.repositoryEnvironment, endpoint: endpoint,
                     submissionID: id.submission,
+                    accepted: { self.acceptedByHost = true },
                     resultStage: { stage, code in
                         commandExitCode = code
                         self.stage = stage
@@ -273,7 +285,7 @@ final class DashboardJob: Identifiable {
             let failed = issue != nil || (exitCode != nil && exitCode != 0)
             isUnopenedFailure = failed && !Task.isCancelled && !isDetailVisible && plan.action != .archive
             if let notifications, let notification = RunNotification(
-                preference: notifications.preference, id: id, title: title, action: plan.action,
+                preference: notifications.preference, id: id, acceptedByHost: acceptedByHost, title: title, action: plan.action,
                 exitCode: exitCode ?? commandExitCode, hasIssue: issue != nil,
                 isCancelled: Task.isCancelled, isDetailVisible: isDetailVisible
             ) {
