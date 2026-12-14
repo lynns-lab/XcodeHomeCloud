@@ -2967,7 +2967,7 @@ struct HostPairingTests {
         try FileManager.default.removeItem(at: ignore)
         let job = jobs.submit(plan, to: shown, installation: installation, endpoint: { _ in endpoint })
         browser.selection = .submitted(.mac(job.id))
-        #expect(jobs.quitConfirmation?.buttonTitle == "Quit and Stop Job")
+        #expect(jobs.quitConfirmation?.message.hasPrefix("1 run you started will stop.") == true)
         await job.task?.value
         #expect(jobs.quitConfirmation == nil)
         #expect(job.exitCode == 3)
@@ -3012,16 +3012,21 @@ struct HostPairingTests {
         await host.management.shutDown()
     }
 
-    @Test func quittingDistinguishesActiveJobsFromResultsBeingDownloadedOrSaved() throws {
+    @Test func quittingDistinguishesActiveRunsFromResultsBeingDownloadedOrSaved() throws {
         let confirmation = try #require(DashboardJobs.QuitConfirmation(stages: [nil, .receiving, nil, .unpacking]))
-        #expect(confirmation.buttonTitle == "Quit and Stop Jobs")
-        #expect(confirmation.message.contains("stop 2 dashboard jobs"))
-        #expect(confirmation.message.contains("Results for 1 job are still downloading"))
-        #expect(confirmation.message.contains("discarded after 60 seconds"))
-        #expect(confirmation.message.contains("finish saving results for 1 job"))
+        #expect(confirmation.message == """
+            2 runs you started will stop.
 
-        let transfer = try #require(DashboardJobs.QuitConfirmation(stages: [.receiving]))
-        #expect(transfer.buttonTitle == "Quit")
+            Results for 1 run are still downloading. Incomplete downloads are discarded after \(RemoteOperation.keepaliveTimeout.components.seconds) seconds.
+
+            XcodeHomeRunner will finish saving results for 1 run before quitting.
+
+            Runs started from the command line, GitHub Actions jobs and archives the host has accepted keep going.
+            """)
+
+        let transfer = try #require(DashboardJobs.QuitConfirmation(stages: [.receiving, .receiving, .unpacking, .unpacking]))
+        #expect(transfer.message.contains("Results for 2 runs are still downloading."))
+        #expect(transfer.message.contains("finish saving results for 2 runs"))
         #expect(!transfer.message.contains("will stop"))
         #expect(DashboardJobs.QuitConfirmation(stages: []) == nil)
     }

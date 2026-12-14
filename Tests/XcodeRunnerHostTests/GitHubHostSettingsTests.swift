@@ -182,7 +182,7 @@ struct GitHubHostSettingsTests {
         var now = start
         var requests: [Date] = []
         #expect(details.status(fallback: listed).state == .succeeded)
-        await details.watch(now: { now }, sleepUntil: { now = $0 }) {
+        await details.watch(now: { now }, sleepUntil: { now = $0 }) { _ in
             requests.append(now)
             if requests.count == 1 {
                 now.addTimeInterval(2)
@@ -207,7 +207,7 @@ struct GitHubHostSettingsTests {
         let start = Date.now
         var now = start
         var requests: [TimeInterval] = []
-        await details.watch(now: { now }, sleepUntil: { now = $0 }) {
+        await details.watch(now: { now }, sleepUntil: { now = $0 }) { _ in
             requests.append(now.timeIntervalSince(start))
             #expect(details.status(fallback: listed).state == .running)
             switch requests.count {
@@ -230,13 +230,92 @@ struct GitHubHostSettingsTests {
         #expect(details.jobs?.last?.conclusion == "failure")
     }
 
+    @Test func actionDetailsRetryAfterAnInitialFailure() async {
+        let details = ActionDetails()
+        let start = Date.now
+        var now = start
+        var requests: [Date] = []
+        await details.watch(now: { now }, sleepUntil: { now = $0 }) { _ in
+            requests.append(now)
+            if requests.count == 1 { throw HostSettingsError("Unavailable") }
+            #expect(details.failure == "Unavailable")
+            return .actionJobs([], status: "completed", conclusion: "success")
+        }
+        #expect(requests == [start, start.addingTimeInterval(30)])
+        #expect(details.failure == nil)
+        #expect(details.jobs?.isEmpty == true)
+    }
+
+    @Test func aRunFinishingInTheListRetriesFailedDetailsImmediately() async {
+        let details = ActionDetails()
+        let running = action(7)
+        let finished = action(7, conclusion: "success")
+        let start = Date.now
+        var now = start
+        var requests: [Date] = []
+        await details.watch(attempt: running.runAttempt, now: { now }, sleepUntil: { date in
+            #expect(date == start.addingTimeInterval(30))
+            now.addTimeInterval(5)
+            throw CancellationError()
+        }) { _ in
+            requests.append(now)
+            throw HostSettingsError("Unavailable")
+        }
+        #expect(details.failure == "Unavailable")
+        if details.listChanged(from: running, to: finished) {
+            await details.watch(attempt: finished.runAttempt, now: { now }, sleepUntil: { now = $0 }) { _ in
+                requests.append(now)
+                return .actionJobs([], status: "completed", conclusion: "success")
+            }
+        }
+        #expect(requests == [start, start.addingTimeInterval(5)])
+        #expect(details.failure == nil)
+        #expect(details.status(fallback: .init(status: "in_progress", conclusion: nil)).state == .succeeded)
+    }
+
+    @Test func actionDetailsFollowARerunWithoutAnAttemptNumber() async {
+        let details = ActionDetails()
+        let finished = action(7, attempt: nil, conclusion: "success")
+        let rerun = action(7, attempt: nil)
+        await details.watch { _ in .actionJobs([], status: "completed", conclusion: "success") }
+        #expect(!details.listChanged(from: finished, to: action(7, attempt: nil, conclusion: "success", title: "CI")))
+        if details.listChanged(from: finished, to: rerun) {
+            await details.watch { number in
+                #expect(number == nil)
+                return .actionJobs([], status: "in_progress")
+            }
+        }
+        #expect(details.status(fallback: .init(status: "completed", conclusion: "success")).state == .running)
+    }
+
+    @Test(arguments: [1, 2])
+    func aListChangeKeepsTheScheduledActionDetailsCheck(attempt: Int) async {
+        let details = ActionDetails()
+        let running = action(7)
+        let updated = action(7, attempt: attempt, conclusion: attempt == 1 ? "success" : nil)
+        let start = Date.now
+        var now = start
+        var requests: [Date] = []
+        await details.watch(attempt: running.runAttempt, now: { now }, sleepUntil: { deadline in
+            now.addTimeInterval(3)
+            #expect(!details.listChanged(from: running, to: updated))
+            now = deadline
+        }) { number in
+            requests.append(now)
+            #expect(number == (requests.count == 1 ? 1 : attempt))
+            if requests.count == 1 { return .actionJobs([], status: "in_progress", refreshAfter: 10) }
+            return .actionJobs([], status: "completed", conclusion: "success")
+        }
+        #expect(requests == [start, start.addingTimeInterval(10)])
+    }
+
     @Test func aManualRefreshDuringAnAutomaticReadKeepsCheckingAfterAFailure() async {
         let details = ActionDetails()
         let reads = ActionReads()
         let start = reads.now
         let (pending, started) = AsyncStream<Void>.makeStream()
         let automatic = Task {
-            await details.watch(now: { reads.now }, sleepUntil: { reads.now = $0 }) {
+            await details.watch(now: { reads.now }, sleepUntil: { reads.now = $0 }) { _ in
                 if reads.now == start { return .actionJobs([], status: "in_progress", refreshAfter: 10) }
                 started.finish()
                 await reads.sleep(until: .distantFuture)
@@ -246,7 +325,7 @@ struct GitHubHostSettingsTests {
         for await _ in pending { break }
         automatic.cancel()
         var requests: [Date] = []
-        await details.watch(now: { reads.now }, sleepUntil: { reads.now = $0 }) {
+        await details.watch(now: { reads.now }, sleepUntil: { reads.now = $0 }) { _ in
             requests.append(reads.now)
             if requests.count == 1 { throw HostSettingsError("Unavailable") }
             return .actionJobs([], status: "completed", conclusion: "success")
@@ -266,7 +345,7 @@ struct GitHubHostSettingsTests {
             await details.watch(sleepUntil: { _ in
                 Issue.record("The host did not schedule another check.")
                 throw CancellationError()
-            }) {
+            }) { _ in
                 requests += 1
                 return reply
             }
@@ -296,7 +375,7 @@ struct GitHubHostSettingsTests {
                 #expect(details.actionNotice == "GitHub Actions last checked at \(last). Next check at \(next).")
             }
             now = date
-        }) {
+        }) { _ in
             requests.append(now)
             switch requests.count {
             case 1: return .actionJobs([job], status: status, refreshAfter: 120, readAt: readAt)
@@ -335,7 +414,7 @@ struct GitHubHostSettingsTests {
         #expect(browser.history(in: []).selection == .none)
     }
 
-    private func action(_ id: Int64, attempt: Int = 1, conclusion: String? = nil,
+    private func action(_ id: Int64, attempt: Int? = 1, conclusion: String? = nil,
                         title: String? = nil, branch: String? = nil) -> ActionRun {
         ActionRun(id: id, name: "CI", displayTitle: title, runNumber: Int(id), runAttempt: attempt,
                   event: "pull_request", headBranch: branch, headSha: "abcdef123456",

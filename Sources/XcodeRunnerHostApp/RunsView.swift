@@ -515,11 +515,6 @@ struct RunsView: View {
         }
     }
 
-    private struct ActionDetailID: Hashable {
-        let id: RunBrowser.ID
-        let attempt: Int?
-    }
-
     @ViewBuilder private var history: some View {
         // The last settings read still identifies the repositories while the host is unreachable.
         let sources = ActionsView.Source.selected(in: pairing.settings(of: host.id)?.github)
@@ -574,7 +569,7 @@ struct RunsView: View {
                     case .mac(let run, _): detail(run).id(run.id)
                     case .github(let item):
                         ActionsView(model: model, host: host, selection: item, watchesHost: false)
-                            .id(ActionDetailID(id: current.id, attempt: item.run.runAttempt))
+                            .id(current.id)
                     }
                 } else if let message = history.submissionMessage {
                     Text(message).foregroundStyle(.secondary)

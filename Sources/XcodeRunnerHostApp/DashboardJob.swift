@@ -105,30 +105,25 @@ final class DashboardJobs: NSObject {
 
     struct QuitConfirmation {
         let message: String
-        let buttonTitle: String
 
         init?(stages: [RemoteOperationProgress.ResultStage?]) {
             guard !stages.isEmpty else { return nil }
+            func runs(_ count: Int) -> String { count == 1 ? "1 run" : "\(count) runs" }
             let stopping = stages.count { $0 == nil }
             let receiving = stages.count { $0 == .receiving }
             let saving = stages.count { $0 == .unpacking }
             var lines: [String] = []
             if stopping > 0 {
-                lines.append(stopping == 1 ? "Quitting will stop 1 dashboard job." : "Quitting will stop \(stopping) dashboard jobs.")
-                buttonTitle = stopping == 1 ? "Quit and Stop Job" : "Quit and Stop Jobs"
-            } else {
-                buttonTitle = "Quit"
+                lines.append("\(runs(stopping)) you started will stop.")
             }
             if receiving > 0 {
-                let jobs = receiving == 1 ? "1 job" : "\(receiving) jobs"
                 let seconds = RemoteOperation.keepaliveTimeout.components.seconds
-                lines.append("Results for \(jobs) are still downloading. Incomplete downloads will be discarded after \(seconds) seconds.")
+                lines.append("Results for \(runs(receiving)) are still downloading. Incomplete downloads are discarded after \(seconds) seconds.")
             }
             if saving > 0 {
-                let jobs = saving == 1 ? "1 job" : "\(saving) jobs"
-                lines.append("XcodeHomeRunner will finish saving results for \(jobs) before quitting.")
+                lines.append("XcodeHomeRunner will finish saving results for \(runs(saving)) before quitting.")
             }
-            lines.append("Quitting won’t stop command-line jobs, GitHub Actions jobs, or archives the host has already accepted.")
+            lines.append("Runs started from the command line, GitHub Actions jobs and archives the host has accepted keep going.")
             message = lines.joined(separator: "\n\n")
         }
     }

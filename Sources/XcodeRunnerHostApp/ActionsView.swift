@@ -3,7 +3,7 @@ import SwiftUI
 import XcodeRunnerHostProtocol
 import XcodeRunnerHostSupport
 
-struct ActionRun: Codable, Identifiable, Sendable {
+struct ActionRun: Codable, Identifiable, Equatable, Sendable {
     let id: Int64
     let name: String?
     let displayTitle: String?
@@ -91,7 +91,23 @@ final class ActionDetails {
     private(set) var actionNotice: String?
     private var attemptStatus: ActionStatus?
     private var readAt: Date?
-    private var nextCheck: Date?
+    private var hostCheck: Date?
+    private var attempt: Int?
+
+    /// Return true to restart the view task now. A scheduled read will use the new attempt.
+    func listChanged(from previous: ActionRun, to run: ActionRun) -> Bool {
+        if previous.runAttempt != run.runAttempt {
+            attempt = run.runAttempt
+            jobs = nil
+            failure = nil
+            attemptStatus = nil
+            readAt = nil
+            actionNotice = nil
+        } else if previous.status == run.status, previous.conclusion == run.conclusion {
+            return false
+        }
+        return hostCheck == nil
+    }
 
     func status(fallback: ActionStatus) -> ActionStatus {
         if let attemptStatus { return attemptStatus }
@@ -103,36 +119,41 @@ final class ActionDetails {
     }
 
     func watch(
+        attempt: Int? = nil,
         now: @MainActor () -> Date = { .now },
         sleepUntil: @MainActor (Date) async throws -> Void = {
             try await Task.sleep(for: .seconds(max(0, $0.timeIntervalSinceNow)))
         },
-        fetch: @MainActor () async throws -> HostLinkReply
+        fetch: @MainActor (Int?) async throws -> HostLinkReply
     ) async {
         guard !Task.isCancelled else { return }
+        self.attempt = attempt
         failure = nil
         var notice = ActionNotice()
         while !Task.isCancelled {
+            let requested = self.attempt
+            var retryAt: Date?
             do {
-                guard case .actionJobs(let list, let status, let conclusion, let refreshAfter, let checked) = try await fetch() else {
+                guard case .actionJobs(let list, let status, let conclusion, let refreshAfter, let checked) = try await fetch(requested) else {
                     throw HostLinkError.unexpectedReply
                 }
                 try Task.checkCancellation()
+                guard requested == self.attempt else { continue }
                 jobs = list
                 attemptStatus = status.map { ActionStatus(status: $0, conclusion: conclusion) }
                 readAt = checked
-                nextCheck = refreshAfter.map { now().addingTimeInterval($0) }
+                hostCheck = refreshAfter.map { now().addingTimeInterval($0) }
                 failure = nil
             } catch {
                 guard !Task.isCancelled else { return }
+                guard requested == self.attempt else { continue }
                 failure = error.localizedDescription
                 // A failed manual refresh must not discard a pending check or shorten a pause.
                 let date = now()
-                if let nextCheck, nextCheck <= date {
-                    self.nextCheck = date.addingTimeInterval(30)
-                }
+                if let hostCheck, hostCheck <= date { self.hostCheck = nil }
+                retryAt = date.addingTimeInterval(30)
             }
-            guard let nextCheck else {
+            guard let nextCheck = hostCheck ?? retryAt else {
                 actionNotice = nil
                 return
             }
@@ -187,7 +208,7 @@ struct ActionsView: View {
     @State private var retry = 0
 
     var currentSource: Source? {
-        Source.selected(in: model.pairing.answer(of: host.id)?.github).first(where: selection.source.matches)
+        Source.selected(in: model.pairing.settings(of: host.id)?.github).first(where: selection.source.matches)
     }
 
     var body: some View {
@@ -201,15 +222,18 @@ struct ActionsView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .onChange(of: currentSource) { sourceChanged?() }
+        .onChange(of: selection.run) { previous, run in
+            if details.listChanged(from: previous, to: run) { retry += 1 }
+        }
         .task(id: model.isNavigating) {
             if watchesHost && !model.isNavigating { await model.pairing.watchSettings(of: host.id) }
         }
         .task(id: refresh) {
             guard refresh != nil else { return }
-            let attempt = ActionAttempt(run: selection.run.id, number: selection.run.runAttempt)
-            let request = HostLinkRequest.actions(repository: selection.source.repository.id, attempt: attempt)
-            await details.watch {
-                try await model.pairing.dashboardReply(request, from: host)
+            await details.watch(attempt: selection.run.runAttempt) { number in
+                let attempt = ActionAttempt(run: selection.run.id, number: number)
+                let request = HostLinkRequest.actions(repository: selection.source.repository.id, attempt: attempt)
+                return try await model.pairing.dashboardReply(request, from: host)
             }
         }
     }

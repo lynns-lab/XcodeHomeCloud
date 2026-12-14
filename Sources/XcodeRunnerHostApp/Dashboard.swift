@@ -63,7 +63,7 @@ final class Dashboard: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenuIt
             alert.messageText = "Quit XcodeHomeRunner?"
             alert.informativeText = confirmation.message
             alert.addButton(withTitle: "Cancel")
-            alert.addButton(withTitle: confirmation.buttonTitle).hasDestructiveAction = true
+            alert.addButton(withTitle: "Quit").hasDestructiveAction = true
             sender.activate()
             guard alert.runModal() == .alertSecondButtonReturn else { return .terminateCancel }
         }
