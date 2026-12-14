@@ -31,6 +31,16 @@ struct ActionJob: Codable, Identifiable, Sendable {
     let conclusion: String?
     let htmlUrl: URL?
     let steps: [Step]?
+
+    struct Result: Hashable {
+        let id: Int64
+        let conclusion: String?
+    }
+
+    static func completedResults(for jobs: [Self]) -> Set<Result>? {
+        guard !jobs.isEmpty, jobs.allSatisfy({ $0.status == "completed" }) else { return nil }
+        return Set(jobs.map { Result(id: $0.id, conclusion: $0.conclusion) })
+    }
 }
 
 struct ActionAttempt: Codable, Hashable, Sendable {
@@ -53,11 +63,13 @@ struct ActionStatus: View {
         }
     }
 
-    func progress(for jobs: [ActionJob]?) -> (summary: Self, shouldRefresh: Bool) {
+    func progress(for jobs: [ActionJob]?, after previous: Set<ActionJob.Result>? = nil) -> (summary: Self, shouldRefresh: Bool) {
+        if status == "completed" { return (self, false) }
         guard let jobs, !jobs.isEmpty else {
             return (self, state == .queued || state == .running)
         }
-        if jobs.allSatisfy({ $0.status == "completed" }) {
+        // GitHub may not have listed the next dependent job yet.
+        if let previous, ActionJob.completedResults(for: jobs) == previous {
             // A job can fail without failing the workflow.
             return (Self(status: "completed", conclusion: conclusion), false)
         }
@@ -109,11 +121,16 @@ struct ActionsView: View {
     var watchesHost = true
     var sourceChanged: (() -> Void)?
     @State private var jobs: [ActionJob]?
+    @State private var previousResults: Set<ActionJob.Result>?
     @State private var failure: String?
     @State private var retry = 0
 
     var currentSource: Source? {
         Source.selected(in: model.pairing.answer(of: host.id)?.github).first(where: selection.source.matches)
+    }
+
+    private var progress: (summary: ActionStatus, shouldRefresh: Bool) {
+        selection.status.progress(for: jobs, after: previousResults)
     }
 
     var body: some View {
@@ -135,19 +152,23 @@ struct ActionsView: View {
             failure = nil
             let attempt = ActionAttempt(run: selection.run.id, number: selection.run.runAttempt)
             let request = HostLinkRequest.actions(repository: selection.source.repository.id, attempt: attempt)
+            // A manual refresh can keep a confirmed result, but can't shorten the wait for confirmation.
+            var results = progress.shouldRefresh ? nil : previousResults
             while !Task.isCancelled {
                 do {
                     guard case .actionJobs(let list) = try await model.pairing.dashboardReply(request, from: host) else {
                         throw HostLinkError.unexpectedReply
                     }
                     try Task.checkCancellation()
+                    previousResults = results
                     jobs = list
+                    results = ActionJob.completedResults(for: list)
                     failure = nil
                 } catch {
                     guard !Task.isCancelled else { return }
                     failure = error.localizedDescription
                 }
-                guard selection.status.progress(for: jobs).shouldRefresh else { return }
+                guard progress.shouldRefresh else { return }
                 do { try await Task.sleep(for: .seconds(10)) } catch { return }
             }
         }
@@ -166,7 +187,7 @@ struct ActionsView: View {
                 Text(run.displayTitle ?? run.name ?? "Workflow").font(.title3.bold())
                 let attempt = run.runAttempt.map { "Attempt \($0)" } ?? "Latest attempt"
                 Text("Run #\(run.runNumber) · \(attempt) · \(run.headBranch ?? String(run.headSha.prefix(7)))")
-                selection.status.progress(for: jobs).summary
+                progress.summary
                 githubLink("Open run on GitHub", run.htmlUrl)
             }
             Section("Jobs") {

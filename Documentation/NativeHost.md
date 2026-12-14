@@ -26,7 +26,9 @@ A dashboard pairs with one host. To change hosts, disconnect the current one fir
 
 Open **Runs** to see dashboard and CLI submissions alongside the 30 most recent GitHub Actions runs for each selected repository. Filter by source or status, or search for a repository, branch or commit. Select a workflow run to inspect its attempt, jobs and steps. **View job log** opens the job on GitHub.
 
-While the details are open, the dashboard checks for job and step updates every 10 seconds until all jobs finish. If a refresh fails, the previous list stays visible. Choose **Try Again** or **Open run on GitHub**.
+While the details are open, the dashboard checks for job and step updates every 10 seconds. If the run is still in progress when all listed jobs finish, the dashboard checks again for jobs that depend on them. It shows **Completed** and stops refreshing when the next check finds the same jobs with the same results.
+
+If a refresh fails, the previous list stays visible. Choose **Try Again** or **Open run on GitHub**.
 
 The host needs access to the repository with **Actions: Read**. Its GitHub token stays on the host. Jobs submitted through **New Run** use the current checkout and appear in **Runs**.
 

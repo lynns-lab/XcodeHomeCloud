@@ -150,16 +150,33 @@ struct GitHubHostSettingsTests {
 
     @Test func actionDetailsRefreshUntilTheAttemptFinishes() {
         let queued = ActionStatus(status: "queued", conclusion: nil)
-        let build = ActionJob(id: 1, name: "Build", status: "completed", conclusion: "failure", htmlUrl: nil, steps: nil)
+        let build = ActionJob(id: 1, name: "Build", status: "completed", conclusion: "success", htmlUrl: nil, steps: nil)
         let test = ActionJob(id: 2, name: "Test", status: "in_progress", conclusion: nil, htmlUrl: nil, steps: nil)
-        let finished = ActionJob(id: 2, name: "Test", status: "completed", conclusion: "success", htmlUrl: nil, steps: nil)
+        let passed = ActionJob(id: 2, name: "Test", status: "completed", conclusion: "success", htmlUrl: nil, steps: nil)
+        let failed = ActionJob(id: 2, name: "Test", status: "completed", conclusion: "failure", htmlUrl: nil, steps: nil)
 
         #expect(queued.progress(for: []).shouldRefresh)
         #expect(queued.progress(for: []).summary.state == .queued)
-        let active = queued.progress(for: [build, test])
+
+        let betweenJobs = queued.progress(for: [build])
+        #expect(betweenJobs.shouldRefresh)
+        #expect(betweenJobs.summary.state == .running)
+        let first = ActionJob.completedResults(for: [build])
+        let active = queued.progress(for: [build, test], after: first)
         #expect(active.shouldRefresh)
         #expect(active.summary.state == .running)
-        let complete = queued.progress(for: [build, finished])
+        let added = queued.progress(for: [build, passed], after: first)
+        #expect(added.shouldRefresh)
+        #expect(added.summary.state == .running)
+        #expect(queued.progress(for: [passed], after: first).shouldRefresh)
+
+        let running = ActionJob.completedResults(for: [build, test])
+        #expect(queued.progress(for: [build, failed], after: running).shouldRefresh)
+        let success = ActionJob.completedResults(for: [build, passed])
+        #expect(queued.progress(for: [build, failed], after: success).shouldRefresh)
+
+        let results = ActionJob.completedResults(for: [build, failed])
+        let complete = queued.progress(for: [failed, build], after: results)
         #expect(!complete.shouldRefresh)
         #expect(complete.summary.status == "completed")
         #expect(complete.summary.conclusion == nil)

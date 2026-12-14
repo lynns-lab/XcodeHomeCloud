@@ -414,7 +414,7 @@ struct RunResultsView: View {
                 if let job {
                     JobStatusView(job: job)
                 } else if error == nil, local?.usedCommandLine == true {
-                    Text("This run started from the command line. Use the same tool to stop it or run it again.")
+                    Text("This run started from the command line. To run it again, repeat the command.")
                         .foregroundStyle(.secondary)
                 }
                 if let error { Text(error).foregroundStyle(.secondary) }
