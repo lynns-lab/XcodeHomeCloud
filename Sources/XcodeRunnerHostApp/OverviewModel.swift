@@ -153,7 +153,7 @@ final class OverviewModel: PaneSaving {
     }
 
     var canRetryRegistration: Bool {
-        guard let github, github.accountLogin != nil, github.managerName == nil, !github.isBusy,
+        guard let github, github.accountLogin != nil, github.managerName == nil, github.configurationReadError == nil, !github.isBusy,
               !isSaving, !github.isLoadingRepositories, !isWaitingForGitHub, selection == savedSelection else { return false }
         if github.errorMessage != nil { return true }
         let visible = visibleIDs
@@ -231,10 +231,8 @@ final class OverviewModel: PaneSaving {
     }
 
     private var canSaveSelection: Bool {
-        if editsEnvironment { return false }
-        guard let github, github.accountLogin != nil, github.managerName == nil else { return false }
+        guard !editsEnvironment, hasEdits, let github else { return false }
         return !github.isBusy && !github.isLoadingRepositories && !isWaitingForGitHub
-            && selection != savedSelection
     }
 
     private var canSaveOptions: Bool { editsEnvironment && jobOptions != nil && draft?.jobOptions.isEmpty == false }
@@ -246,7 +244,7 @@ final class OverviewModel: PaneSaving {
 
     var hasEdits: Bool {
         if editsEnvironment { return canSaveOptions }
-        guard let github, github.accountLogin != nil, github.managerName == nil else { return false }
+        guard let github, github.accountLogin != nil, github.managerName == nil, github.configurationReadError == nil else { return false }
         return selection != savedSelection
     }
 

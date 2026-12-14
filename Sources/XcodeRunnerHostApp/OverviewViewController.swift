@@ -38,8 +38,16 @@ struct OverviewView: View {
                 if model.scope == .other || github.managerName != nil || github.accountLogin == nil {
                     account(github).disabled(model.isWaitingForGitHub)
                 }
+                if let error = github.configurationReadError {
+                    Section {
+                        ErrorText("Cannot save your repository selection. \(error)")
+                        Button("Reload", systemImage: "arrow.clockwise") { model.reloadRepositories() }
+                            .disabled(!github.canReloadRepositories || model.isWaitingForGitHub)
+                            .accessibilityIdentifier("reload-repositories")
+                    }
+                }
                 if github.managerName == nil {
-                    if github.accountLogin != nil || !github.runnerStatuses.isEmpty,
+                    if github.configurationReadError == nil, github.accountLogin != nil || !github.runnerStatuses.isEmpty,
                        model.scope != .other || !model.repositories.isEmpty || !unlisted(github).isEmpty {
                         repositories(github).disabled(model.isWaitingForGitHub)
                     } else if let error = github.errorMessage, github.accountLogin != nil {
