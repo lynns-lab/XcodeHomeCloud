@@ -149,6 +149,87 @@ struct GitHubClientTests {
         #expect(oldRuns.isEmpty && oldJobs.isEmpty)
     }
 
+    @Test func actionJobsReadEachTimestampIndependently() async throws {
+        let path = "/repositories/7/actions/runs/8/attempts/2"
+        let transport = GitHubTestTransport([
+            .init(path: path, body: #"{"status":"in_progress"}"#),
+            .init(path: path + "/jobs", body: """
+                {"jobs":[
+                  {"id":1,"name":"Build","status":"completed","conclusion":"success","runner_name":"Mac Studio",
+                   "started_at":"2026-01-01T01:00:00Z","completed_at":"2026-01-01T01:00:12.500Z","steps":[
+                     {"number":1,"name":"Compile","status":"completed","started_at":"2026-01-01T10:00:01.250+09:00",
+                      "completed_at":"2026-01-01T01:00:12Z"}]},
+                  {"id":2,"name":"Test","status":"in_progress","runner_name":null,"started_at":"invalid","completed_at":null,
+                   "steps":[{"number":1,"name":"Checkout","status":"completed","started_at":"2026-01-01T01:00:15Z","completed_at":"bad"},
+                            {"number":2,"name":"Tests","status":"queued"}]},
+                  {"id":3,"name":"Archive","status":"queued","labels":["macOS"]},
+                  {"id":4,"name":"Deploy","status":"queued","runner_name":"  "}
+                ]}
+                """)
+        ])
+        let result = try await transport.client.actions(in: 7, attempt: .init(run: 8, number: 2), accessToken: "fixture",
+                                                        quota: .init(), previous: nil)
+        guard case .jobs(let jobs, _, _) = result else { throw HostLinkError.unexpectedReply }
+        #expect(await transport.requests.count == 2)
+        #expect(jobs.map(\.name) == ["Build", "Test", "Archive", "Deploy"])
+        #expect(jobs.compactMap(\.runnerName) == ["Mac Studio"])
+        let start = try Date("2026-01-01T01:00:00Z", strategy: .iso8601)
+        #expect(jobs.compactMap(\.startedAt) == [start])
+        #expect(jobs.compactMap(\.completedAt) == [start.addingTimeInterval(12.5)])
+        let steps = jobs.flatMap { $0.steps ?? [] }
+        #expect(steps.map(\.name) == ["Compile", "Checkout", "Tests"])
+        #expect(steps.compactMap(\.startedAt) == [start.addingTimeInterval(1.25), start.addingTimeInterval(15)])
+        #expect(steps.compactMap(\.completedAt) == [start.addingTimeInterval(12)])
+    }
+
+    @Test func actionJobsRemainCompatibleWithPeersWithoutTimingsOrRunners() throws {
+        struct PreviousJob: Codable, Equatable {
+            struct Step: Codable, Equatable {
+                let name: String
+                let number: Int
+                let status: String
+                let conclusion: String?
+            }
+            let id: Int64
+            let name: String
+            let status: String
+            let conclusion: String?
+            let htmlUrl: URL?
+            let steps: [Step]?
+        }
+        enum PreviousReply: Codable {
+            case actionJobs([PreviousJob], status: String?, conclusion: String?, refreshAfter: TimeInterval?, readAt: Date?)
+        }
+        let encoder = JSONEncoder()
+        let decoder = JSONDecoder()
+        let checked = Date(timeIntervalSinceReferenceDate: 100)
+        let job = PreviousJob(id: 1, name: "Build", status: "completed", conclusion: "success",
+                              htmlUrl: URL(string: "https://github.com/owner/Project/actions/runs/8/job/1"),
+                              steps: [.init(name: "Compile", number: 1, status: "completed", conclusion: "success")])
+        let old = PreviousReply.actionJobs([job], status: "in_progress", conclusion: nil, refreshAfter: 10, readAt: checked)
+        guard case .actionJobs(let jobs, "in_progress", nil, 10, checked) =
+            try decoder.decode(HostLinkReply.self, from: encoder.encode(old)) else { throw HostLinkError.unexpectedReply }
+        let build = try #require(jobs.first)
+        var step = try #require(build.steps?.first)
+        #expect(build.startedAt == nil && build.completedAt == nil && build.runnerName == nil)
+        #expect(step.startedAt == nil && step.completedAt == nil)
+
+        step.startedAt = checked.addingTimeInterval(-15.5)
+        step.completedAt = checked.addingTimeInterval(-1)
+        let current = ActionJob(id: build.id, name: build.name, status: build.status, conclusion: build.conclusion,
+                                htmlUrl: build.htmlUrl, steps: [step], startedAt: checked.addingTimeInterval(-20),
+                                completedAt: checked, runnerName: "Mac Studio")
+        let data = try encoder.encode(HostLinkReply.actionJobs([current], status: "in_progress", refreshAfter: 10, readAt: checked))
+        guard case .actionJobs(let previous, "in_progress", nil, 10, checked) = try decoder.decode(PreviousReply.self, from: data),
+              case .actionJobs(let updated, _, _, _, _) = try decoder.decode(HostLinkReply.self, from: data) else {
+            throw HostLinkError.unexpectedReply
+        }
+        #expect(previous == [job])
+        #expect(updated.first?.runnerName == current.runnerName)
+        #expect(updated.first?.startedAt == current.startedAt && updated.first?.completedAt == current.completedAt)
+        #expect(updated.first?.steps?.first?.startedAt == step.startedAt && updated.first?.steps?.first?.completedAt == step.completedAt)
+    }
+
     @Test func backgroundQueueReadsLeaveQuotaForRunnerRegistration() async throws {
         let reset = String(Int(Date().timeIntervalSince1970) + 3600)
         let path = "/repositories/7/actions/runs"

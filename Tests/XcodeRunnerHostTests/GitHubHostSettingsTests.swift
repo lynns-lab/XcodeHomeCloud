@@ -173,6 +173,69 @@ struct GitHubHostSettingsTests {
         await model.shutDown()
     }
 
+    @Test func actionDurationsUseGitHubTimesAndAdvanceOnlyWhileRunning() {
+        let start = Date(timeIntervalSinceReferenceDate: 100)
+        let end = start.addingTimeInterval(72.5)
+        let job = ActionJob(id: 1, name: "Build", status: "completed", conclusion: "failure", htmlUrl: nil, steps: nil,
+                            startedAt: start, completedAt: end)
+        #expect(job.duration(at: .distantPast) == .seconds(72.5))
+        #expect(job.duration(at: .distantFuture) == .seconds(72.5))
+        let step = ActionJob.Step(name: "Compile", number: 1, status: "in_progress", conclusion: nil, startedAt: start)
+        #expect(step.duration(at: start) == .zero)
+        #expect(step.duration(at: end) == .seconds(72.5))
+        #expect(step.duration(at: start.addingTimeInterval(-1)) == nil)
+        #expect(step.duration(at: start.addingTimeInterval(5 * 24 * 60 * 60 + 1)) == nil)
+    }
+
+    @Test func actionDurationsOmitUnstartedSkippedAndIncompleteTimes() {
+        let start = Date(timeIntervalSinceReferenceDate: 100)
+        let end = start.addingTimeInterval(10)
+        func duration(_ status: String, _ conclusion: String?, from: Date?, to: Date?) -> Duration? {
+            ActionJob.Step(name: "Compile", number: 1, status: status, conclusion: conclusion,
+                           startedAt: from, completedAt: to).duration(at: end)
+        }
+        #expect(duration("queued", nil, from: start, to: nil) == nil)
+        #expect(duration("in_progress", nil, from: nil, to: nil) == nil)
+        #expect(duration("completed", "skipped", from: start, to: end) == nil)
+        #expect(duration("completed", "success", from: end, to: start) == nil)
+        #expect(duration("completed", "success", from: start, to: nil) == nil)
+        #expect(duration("completed", "success", from: nil, to: end) == nil)
+        #expect(duration("completed", "success", from: end, to: end) == .zero)
+    }
+
+    @Test func actionDetailsSelectTheFirstFailureThenARunningJobThenTheFirstJob() {
+        let queued = ActionJob(id: 1, name: "Deploy", status: "queued", conclusion: nil, htmlUrl: nil, steps: nil)
+        let running = ActionJob(id: 2, name: "Test", status: "in_progress", conclusion: nil, htmlUrl: nil, steps: nil)
+        let timeout = ActionJob(id: 3, name: "Build", status: "completed", conclusion: "timed_out", htmlUrl: nil, steps: nil)
+        let failed = ActionJob(id: 4, name: "Test", status: "completed", conclusion: "failure", htmlUrl: nil, steps: nil)
+        #expect(ActionDetails.selection(in: [queued, running, timeout, failed], keeping: nil) == timeout.id)
+        #expect(ActionDetails.selection(in: [queued, running], keeping: nil) == running.id)
+        #expect(ActionDetails.selection(in: [queued], keeping: nil) == queued.id)
+        #expect(ActionDetails.selection(in: [], keeping: running.id) == nil)
+    }
+
+    @Test func actionDetailsKeepTheSelectedJobUntilItDisappearsOrTheAttemptChanges() async {
+        let details = ActionDetails()
+        let build = ActionJob(id: 1, name: "Build", status: "in_progress", conclusion: nil, htmlUrl: nil, steps: nil)
+        let test = ActionJob(id: 2, name: "Test", status: "queued", conclusion: nil, htmlUrl: nil, steps: nil)
+        let running = ActionJob(id: 2, name: "Test", status: "in_progress", conclusion: nil, htmlUrl: nil,
+                                steps: [.init(name: "Checkout", number: 1, status: "in_progress", conclusion: nil)])
+        let failed = ActionJob(id: 3, name: "Test", status: "completed", conclusion: "failure", htmlUrl: nil, steps: nil)
+        await details.watch(attempt: 1) { _ in .actionJobs([build, test]) }
+        #expect(details.selectedJobID == build.id)
+        details.selectedJobID = test.id
+        await details.watch(attempt: 1) { _ in .actionJobs([running, failed, build]) }
+        #expect(details.selectedJob?.id == test.id)
+        #expect(details.selectedJob?.steps?.first?.name == "Checkout")
+        await details.watch(attempt: 1) { _ in .actionJobs([build, failed]) }
+        #expect(details.selectedJobID == failed.id)
+        details.selectedJobID = build.id
+        #expect(details.listChanged(from: action(7), to: action(7, attempt: 2)))
+        #expect(details.selectedJobID == nil && details.jobs == nil)
+        await details.watch(attempt: 2) { _ in .actionJobs([build, failed]) }
+        #expect(details.selectedJobID == failed.id)
+    }
+
     @Test func actionDetailsRefreshUntilTheAttemptFinishes() async {
         let details = ActionDetails()
         let listed = ActionStatus(status: "completed", conclusion: "success")
@@ -228,6 +291,7 @@ struct GitHubHostSettingsTests {
         #expect(requests == [0, 10, 20, 30, 37])
         #expect(details.status(fallback: listed).state == .failed)
         #expect(details.jobs?.last?.conclusion == "failure")
+        #expect(details.selectedJobID == build.id)
     }
 
     @Test func actionDetailsRetryAfterAnInitialFailure() async {
@@ -383,10 +447,12 @@ struct GitHubHostSettingsTests {
             default:
                 #expect(details.failure == "Unavailable")
                 #expect(details.jobs?.map(\.id) == [1])
+                #expect(details.selectedJobID == job.id)
                 return .actionJobs([], status: "completed", conclusion: "cancelled", readAt: now)
             }
         }
         #expect(requests == [readAt, resume, resume.addingTimeInterval(30)])
+        #expect(details.selectedJobID == nil)
         #expect(details.failure == nil)
         #expect(details.actionNotice == nil)
     }
