@@ -882,7 +882,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
 
     private func installStatusItem() {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-        if let button = item.button { dashboardPairing.dashboardJobs.observeStatusButton(button) }
+        if let button = item.button { dashboardPairing.observeStatusButton(button) }
         let menu = NSMenu()
         menu.delegate = self
         item.menu = menu
@@ -892,7 +892,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
         menu.addItem(poolMenuItem)
-        dashboardPairing.dashboardJobs.runMenu.addItems(to: menu, target: self, action: #selector(showMenuRun(_:)))
+        dashboardPairing.runMenu.addItems(to: menu, target: self, action: #selector(showMenuRun(_:)))
         menu.addItem(.separator())
         let settingsItem = NSMenuItem(title: "Settings…", action: #selector(showSettings(_:)), keyEquivalent: ",")
         settingsItem.target = self

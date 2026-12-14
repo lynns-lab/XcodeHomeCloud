@@ -187,6 +187,10 @@ final class DashboardJob: Identifiable {
         return HostRun.title(action: plan.action.rawValue, target: target)
     }
 
+    var projectName: String? {
+        plan.action == .workflow ? nil : plan.source?.lastPathComponent
+    }
+
     func stop() {
         guard !collecting, let task, !task.isCancelled else { return }
         status = "Stopping…"

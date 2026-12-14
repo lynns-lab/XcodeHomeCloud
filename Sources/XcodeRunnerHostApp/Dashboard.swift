@@ -37,10 +37,10 @@ struct RunMenu {
         return inProgress.isEmpty ? .idle : .active
     }
 
-    @MainActor init(jobs: [DashboardJob]) {
+    @MainActor init(jobs: [DashboardJob], pairingID: HostPairing.ID?) {
         var active: [Item] = []
         var unopened: [Item] = []
-        for job in jobs where job.plan.action != .archive {
+        for job in jobs where job.id.dashboard == pairingID && job.plan.action != .archive {
             guard job.task != nil || job.isUnopenedFailure else { continue }
             let item = Item(id: job.id, title: job.title, status: job.status)
             if job.isUnopenedFailure { unopened.append(item) }
@@ -74,8 +74,8 @@ struct RunMenu {
     }
 }
 
-extension DashboardJobs {
-    var runMenu: RunMenu { RunMenu(jobs: jobs) }
+extension PairedMacs {
+    var runMenu: RunMenu { RunMenu(jobs: dashboardJobs.jobs, pairingID: dashboardHost?.id) }
 
     func observeStatusButton(_ button: NSButton) {
         let icon = withObservationTracking {
@@ -272,7 +272,7 @@ final class Dashboard: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenuIt
 
     private func installStatusItem() {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-        if let button = item.button { pairing.dashboardJobs.observeStatusButton(button) }
+        if let button = item.button { pairing.observeStatusButton(button) }
         statusMenu.delegate = self
         item.menu = statusMenu
         statusItem = item
@@ -296,7 +296,7 @@ final class Dashboard: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenuIt
         } else {
             statusMenu.addItem(withTitle: "Open Dashboard…", action: #selector(showHost(_:)), keyEquivalent: "").target = self
         }
-        pairing.dashboardJobs.runMenu.addItems(to: statusMenu, target: self, action: #selector(showMenuRun(_:)))
+        pairing.runMenu.addItems(to: statusMenu, target: self, action: #selector(showMenuRun(_:)))
         statusMenu.addItem(.separator())
         statusMenu.addItem(withTitle: "Settings…", action: #selector(showSettings(_:)), keyEquivalent: ",").target = self
         statusMenu.addItem(.separator())

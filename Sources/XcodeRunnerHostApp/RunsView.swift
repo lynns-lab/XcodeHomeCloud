@@ -442,23 +442,29 @@ struct RunsView: View {
     }
 
     private func pendingJob(_ job: DashboardJob) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
+        let heading = VStack(alignment: .leading, spacing: 3) {
+            Text(job.title).font(.headline)
+            if let project = job.projectName {
+                Text(project).foregroundStyle(.secondary)
+            }
+        }
+        return VStack(alignment: .leading, spacing: 6) {
             HStack {
                 if job.isUnopenedFailure, selection == nil, browser.selection != .submitted(.mac(job.id)) {
                     Button {
                         browser.selection = .submitted(.mac(job.id))
                     } label: {
                         Label {
-                            Text(job.title).font(.headline)
+                            heading
                         } icon: {
                             Image(systemName: "circle.fill").font(.caption2).foregroundStyle(.tint)
                         }
                     }
                     .buttonStyle(.plain)
-                    .accessibilityLabel("Unopened, \(job.title)")
+                    .accessibilityLabel(["Unopened", job.title, job.projectName].compactMap { $0 }.joined(separator: ", "))
                     .help("Open Run")
                 } else {
-                    Text(job.title).font(.headline)
+                    heading.accessibilityElement(children: .combine)
                 }
                 Spacer()
                 if job.task == nil {
