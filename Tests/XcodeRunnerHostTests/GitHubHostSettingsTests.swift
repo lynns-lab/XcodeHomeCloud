@@ -326,6 +326,50 @@ struct GitHubHostSettingsTests {
         #expect(await transport.requests.filter { $0.url?.path.contains("/actions/") == true }.count == 4)
     }
 
+    @Test func reloadingRepositoriesDiscardsActionsOnlyForRepositoriesGitHubNoLongerLists() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let path = "/repositories/1/actions/runs"
+        let attempt = ActionAttempt(run: 42, number: 1)
+        let reset = Int(Date().timeIntervalSince1970) + 600
+        let (model, transport) = try await actionsHost(at: root, repositories: 2, replies: [
+            .init(path: path, body: #"{"workflow_runs":[]}"#),
+            .init(path: path + "/42/attempts/1", body: #"{"status":"in_progress"}"#),
+            .init(path: path + "/42/attempts/1/jobs", body: #"{"jobs":[{"id":1,"name":"Build","status":"in_progress"}]}"#),
+            .init(path: "/repositories/2/actions/runs", body: #"{"workflow_runs":[]}"#,
+                  headers: ["X-RateLimit-Limit": "5000", "X-RateLimit-Remaining": "500", "X-RateLimit-Reset": String(reset)]),
+            .init(path: "/user/installations", body: "{}", status: 503),
+            .init(path: "/user/installations", body: #"{"installations":[{"id":10}]}"#),
+            .init(path: "/user/installations/10/repositories", body: #"{"repositories":[{"id":2,"full_name":"owner/Project2","private":true,"visibility":"private"}]}"#)
+        ])
+        guard case .actionRuns(_, _, let runsAt?) = await model.actions(in: 1, attempt: nil),
+              case .actionJobs(_, _, _, _, let jobsAt?) = await model.actions(in: 1, attempt: attempt),
+              case .actionRuns(_, _, let otherAt?) = await model.actions(in: 2, attempt: nil) else {
+            throw HostLinkError.unexpectedReply
+        }
+
+        await model.reloadRepositories()
+        #expect(model.errorMessage?.contains("503") == true)
+        guard case .actionRuns(_, _, runsAt) = await model.actions(in: 1, attempt: nil),
+              case .actionJobs(_, _, _, _, jobsAt) = await model.actions(in: 1, attempt: attempt) else {
+            throw HostLinkError.unexpectedReply
+        }
+
+        await model.reloadRepositories()
+        #expect(model.repositories.map(\.id) == [2])
+        #expect(model.savedRepositoryIDs == [1, 2])
+        for requestedAttempt in [nil, attempt] {
+            let reply = await model.actions(in: 1, attempt: requestedAttempt)
+            guard case .refused(let message) = reply else {
+                Issue.record("Expected a rate limit refusal, got \(reply).")
+                continue
+            }
+            #expect(message.contains("rate limit"))
+        }
+        guard case .actionRuns(_, _, otherAt) = await model.actions(in: 2, attempt: nil) else { throw HostLinkError.unexpectedReply }
+        #expect(await transport.requests.filter { $0.url?.path.contains("/actions/") == true }.count == 4)
+    }
+
     @Test func missingAttemptDiscardsTheRunListAndItsValidator() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

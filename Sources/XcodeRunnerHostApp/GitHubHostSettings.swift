@@ -390,6 +390,8 @@ final class GitHubHostSettings {
         let previous = report
         installations = access.installations
         repositories = access.repositories
+        let listed = Set(access.repositories.map(\.id))
+        clearActionReads { !listed.contains($0.repository) }
         selectedRepositoryIDs = report.updating(selectedRepositoryIDs, from: previous)
     }
 
