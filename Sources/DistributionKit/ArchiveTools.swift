@@ -18,24 +18,69 @@ package struct ArchiveTools {
         self.lease = lease
     }
 
-    private func command(_ executable: String, _ arguments: [String], step: String, capture: Bool = false, inheriting descriptor: Int32? = nil) async throws -> String {
+    private func command(_ executable: String, _ arguments: [String], step: String, archiveStep: Bool = false,
+                         capture: Bool = false, inheriting descriptor: Int32? = nil) async throws -> String {
+        if archiveStep { try Task.checkCancellation() }
         let log = root.appending(path: "build.log")
-        let fd = open(log.path, O_WRONLY | O_TRUNC | O_CREAT | O_NOFOLLOW, 0o600)
+        let fd = open(log.path, (archiveStep ? O_RDWR : O_WRONLY) | O_TRUNC | O_CREAT | O_NOFOLLOW, 0o600)
         guard fd >= 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
         defer { close(fd) }
         var environment = ["HOME": NSHomeDirectory(), "PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "GIT_TERMINAL_PROMPT": "0"]
         if let developer { environment["DEVELOPER_DIR"] = developer }
         var platform = PlatformOptions()
         platform.inheritRemoteOperation(lease, slot: descriptor)
+        if archiveStep {
+            platform.createSession = true
+            platform.teardownSequence = [.send(signal: .kill, toProcessGroup: true, allowedDurationToNextStep: .zero)]
+        }
         let process = try await Subprocess.run(.path(.init(executable)), arguments: .init(arguments),
             environment: .custom(Dictionary(uniqueKeysWithValues: environment.map { (Environment.Key(stringLiteral: $0.key), $0.value) })),
             workingDirectory: .init(root.path), platformOptions: platform,
             output: .fileDescriptor(.init(rawValue: fd), closeAfterSpawningProcess: false),
             error: .fileDescriptor(.init(rawValue: fd), closeAfterSpawningProcess: false))
         guard process.terminationStatus.isSuccess else {
-            throw HostSettingsError("\(step) failed (\(process.terminationStatus)). Check the \(NSUserName()) account’s Xcode and signing settings.")
+            let message = "\(step) failed (\(process.terminationStatus)). Check the \(NSUserName()) account’s Xcode and signing settings."
+            guard archiveStep, !Task.isCancelled else { throw HostSettingsError(message) }
+            var failure = ArchiveFailure(HostSettingsError(message))
+            do {
+                failure.output = try Self.output(of: step, from: FileHandle(fileDescriptor: fd, closeOnDealloc: false))
+            } catch {
+                throw HostSettingsError("\(message) Could not read the output. \(error.localizedDescription)")
+            }
+            throw failure
         }
         return capture ? try String(contentsOf: log, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines) : ""
+    }
+
+    // Snapshot the failed command's own descriptor before the workspace is cleaned up.
+    private static func output(of step: String, from log: FileHandle) throws -> ArchiveOutput? {
+        let limit: UInt64 = 64 * 1024
+        let length = try log.seekToEnd()
+        let truncated = length > limit
+        try log.seek(toOffset: truncated ? length - limit : 0)
+        guard var bytes = try log.read(upToCount: Int(limit)) else { return nil }
+        if truncated {
+            // The missing prefix could contain the credential name used for masking.
+            guard let newline = bytes.firstIndex(of: UInt8(ascii: "\n")) else { return nil }
+            bytes.removeSubrange(...newline)
+        }
+        guard !bytes.isEmpty else { return nil }
+        var text = String(decoding: bytes, as: UTF8.self)
+        // Build scripts can print credentials even with the shell environment hidden.
+        text = text.replacingOccurrences(
+            of: #"(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|\z)"#,
+            with: "***", options: .regularExpression)
+        if truncated, let end = text.range(of: #"-----END [A-Z ]*PRIVATE KEY-----"#, options: .regularExpression) {
+            text.replaceSubrange(..<end.upperBound, with: "***")
+        }
+        // Mask credentials in assignments and command options while keeping diagnostics like "unexpected token".
+        let credentialName = #"[\w-]*(?:token|password|secret|authorization|(?:api|access)[_-]?key)[\w-]*["']?"#
+        let assignment = #"(?<![\w-])\#(credentialName)\h*\\?[=:]\h*\S"#
+        let argument = #"(?:^|\h)["']?-\#(credentialName)\h+\S"#
+        text = text.replacingOccurrences(
+            of: #"(?im)^.*(?:bearer\s+|\#(assignment)|\#(argument)|https?://[^\s/]+@|gh[pousr]_|github_pat_).*$"#,
+            with: "***", options: .regularExpression)
+        return ArchiveOutput(step: step, truncated: truncated, text: text)
     }
 
     static func buildArguments(_ job: ArchiveJob, source: URL, root: URL) throws -> [String] {
@@ -46,19 +91,19 @@ package struct ArchiveTools {
             throw HostSettingsError("The project and shared scheme must belong to the release checkout.")
         }
         return ["archive", job.project.hasSuffix(".xcworkspace") ? "-workspace" : "-project", project.path,
-                "-scheme", job.scheme, "-configuration", "Release", "-destination", "generic/platform=iOS",
+                "-scheme", job.scheme, "-configuration", "Release", "-destination", "generic/platform=iOS", "-hideShellScriptEnvironment",
                 "-archivePath", root.appending(path: "App.xcarchive").path, "-derivedDataPath", root.appending(path: "DerivedData").path,
                 "DEVELOPMENT_TEAM=\(job.team)", "CODE_SIGNING_ALLOWED=NO", "CURRENT_PROJECT_VERSION=\(job.number)"]
     }
 
-    package func archive(_ job: ArchiveJob, source: URL, zip: URL, slot: Int32) async throws {
+    package func archive(_ job: ArchiveJob, source: URL, zip: URL, slot: Int32, xcodebuild: String = "/usr/bin/xcodebuild") async throws {
         let checkout = root.appending(path: "Source")
         try FileManager.default.createDirectory(at: checkout, withIntermediateDirectories: false)
-        _ = try await command("/usr/bin/tar", ["-xzf", source.path, "-C", checkout.path, "--strip-components", "1"], step: "Open checkout")
+        _ = try await command("/usr/bin/tar", ["-xzf", source.path, "-C", checkout.path, "--strip-components", "1"], step: "Open checkout", archiveStep: true)
         let args = try Self.buildArguments(job, source: checkout, root: root)
-        _ = try await command("/usr/bin/xcodebuild", args, step: "Archive", inheriting: slot)
+        _ = try await command(xcodebuild, args, step: "Archive", archiveStep: true, inheriting: slot)
         try await verify(job, applications: archiveURL.appending(path: "Products/Applications"), signed: false)
-        _ = try await command("/usr/bin/ditto", ["-c", "-k", "--keepParent", archiveURL.path, zip.path], step: "Save archive")
+        _ = try await command("/usr/bin/ditto", ["-c", "-k", "--keepParent", archiveURL.path, zip.path], step: "Save archive", archiveStep: true)
     }
 
     func verify(_ job: ArchiveJob, applications: URL, signed: Bool) async throws {
@@ -153,6 +198,7 @@ extension ArchiveTools {
         let copy = root.appending(path: "Archive.zip")
         try await Self.copyArchive(archive, to: copy, expected: digest)
         let package = try await prepareUpload(plan, zip: copy)
+        try Task.checkCancellation()
         guard try await store.status(plan) == nil else { throw HostSettingsError("The build is already on App Store Connect.") }
         try await upload(package, credentials: store.credentials, willSend: willSend)
     }
