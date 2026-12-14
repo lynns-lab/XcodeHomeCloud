@@ -67,19 +67,21 @@ final class GitHubHostSettings {
         let checked: ContinuousClock.Instant
         let readAt = Date()
 
-        func remaining(at now: ContinuousClock.Instant, repositories: Int) -> TimeInterval {
+        func remaining(at now: ContinuousClock.Instant, repositories: Int, attemptNumber: Int?) -> TimeInterval? {
             let interval: Int
             switch snapshot {
             case .runs:
                 // One page per repository, at most 600 scheduled checks per hour across the selection.
                 interval = max(30, repositories * 6)
             case .jobs(_, let attempt, _):
+                // A rerun can change the latest attempt, even after the previous one finished.
+                if attemptNumber != nil, attempt.contents.status == "completed" { return nil }
                 interval = attempt.contents.status == "in_progress" ? 10 : 30
             }
             return now.duration(to: checked.advanced(by: .seconds(interval))) / .seconds(1)
         }
 
-        func reply(refreshAfter: TimeInterval) -> HostLinkReply {
+        func reply(refreshAfter: TimeInterval?) -> HostLinkReply {
             switch snapshot {
             case .runs(let page):
                 return .actionRuns(page.contents, refreshAfter: refreshAfter, readAt: readAt)
@@ -210,7 +212,8 @@ final class GitHubHostSettings {
         return nil
     }
 
-    func packageManagerChanged() {
+    func managementChanged() {
+        if management?.manager != nil { clearActionReads() }
         Task { await preparePackageAccess() }
     }
 
@@ -838,28 +841,26 @@ final class GitHubHostSettings {
         func current() -> Bool {
             management?.manager == nil && !isShuttingDown && accountGeneration == generation && actionReads[key] === read
         }
-        func remaining(_ cached: CachedActions) -> TimeInterval {
-            cached.remaining(at: queueNow(), repositories: configuration.repositories.count)
+        func remaining(_ cached: CachedActions) -> TimeInterval? {
+            cached.remaining(at: queueNow(), repositories: configuration.repositories.count, attemptNumber: key.attempt?.number)
         }
         let result: CachedActions
-        let resumeAfter: Date
         do {
-            // Check before authentication as well as before each page. A paused read needs no token refresh.
-            try await quota.check()
-            guard current() else { throw GitHubError.authenticationChanged }
-            if let cached = read.cached {
-                let delay = remaining(cached)
-                if delay > 0 { return cached.reply(refreshAfter: delay) }
-            }
-            let snapshot = try await authenticated { token in
+            if let cached = read.cached, remaining(cached).map({ $0 > 0 }) ?? true {
+                result = cached
+            } else {
+                // Check before authentication as well as before each page. A paused read needs no token refresh.
+                try await quota.check()
                 guard current() else { throw GitHubError.authenticationChanged }
-                return try await client.actions(in: key.repository, attempt: key.attempt, accessToken: token,
-                                                quota: quota, previous: read.cached?.snapshot)
+                let snapshot = try await authenticated { token in
+                    guard current() else { throw GitHubError.authenticationChanged }
+                    return try await client.actions(in: key.repository, attempt: key.attempt, accessToken: token,
+                                                    quota: quota, previous: read.cached?.snapshot)
+                }
+                guard current() else { throw GitHubError.authenticationChanged }
+                result = CachedActions(snapshot: snapshot, checked: queueNow())
+                read.cached = result
             }
-            guard current() else { throw GitHubError.authenticationChanged }
-            result = CachedActions(snapshot: snapshot, checked: queueNow())
-            read.cached = result
-            resumeAfter = await quota.resumeAfter
         } catch where !current() {
             return .refused(GitHubError.authenticationChanged.localizedDescription)
         } catch let pause as GitHubClient.QueueQuota.Pause {
@@ -867,7 +868,6 @@ final class GitHubHostSettings {
                 return .refused("GitHub Actions updates are paused to stay within the rate limit. Try again after \(pause.until.ISO8601Format()).")
             }
             result = cached
-            resumeAfter = pause.until
         } catch GitHubError.response(let status, let reason) where status == 403 || status == 404 {
             // A 404 for one attempt can also mean the token lost access to the entire repository.
             clearActionReads { $0.repository == key.repository }
@@ -876,7 +876,9 @@ final class GitHubHostSettings {
             await clearInvalidAccount(after: error)
             return .refused(error.localizedDescription)
         }
-        return result.reply(refreshAfter: max(0, remaining(result), resumeAfter.timeIntervalSinceNow))
+        guard let delay = remaining(result) else { return result.reply(refreshAfter: nil) }
+        let resumeAfter = await quota.resumeAfter
+        return result.reply(refreshAfter: max(0, delay, resumeAfter.timeIntervalSinceNow))
     }
 
     private func clearActionReads(where matches: (ActionKey) -> Bool = { _ in true }) {

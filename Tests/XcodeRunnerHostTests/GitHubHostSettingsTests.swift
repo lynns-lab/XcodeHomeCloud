@@ -148,11 +148,17 @@ struct GitHubHostSettingsTests {
         browser.search = "Reader"
         #expect(browser.items(in: [source]).map(\.id) == [.mac(local.id)])
         now = now.advanced(by: .seconds(30))
-        let detail = await model.actions(in: 1, attempt: .init(run: run.id, number: run.runAttempt))
-        guard case .actionJobs(let result, "completed", "failure", nil, .some) = detail,
-              case .refused(let denied) = await model.actions(in: 1, attempt: nil) else { throw HostLinkError.unexpectedReply }
+        let selected = ActionAttempt(run: run.id, number: run.runAttempt)
+        let detail = await model.actions(in: 1, attempt: selected)
+        guard case .actionJobs(let result, "completed", "failure", nil, let readAt?) = detail else { throw HostLinkError.unexpectedReply }
         #expect(result.map(\.name) == ["Build", "Test"])
         #expect(result.last?.steps?.first?.name == "Unit tests")
+        now = now.advanced(by: .seconds(31))
+        let reopened = await model.actions(in: 1, attempt: selected)
+        guard case .actionJobs(let cached, "completed", "failure", nil, readAt) = reopened else { throw HostLinkError.unexpectedReply }
+        #expect(cached.map(\.id) == result.map(\.id))
+        #expect(await transport.requests.filter { $0.url?.path.hasPrefix(attempt) == true }.count == 3)
+        guard case .refused(let denied) = await model.actions(in: 1, attempt: nil) else { throw HostLinkError.unexpectedReply }
         #expect(denied.contains("403"))
         #expect(model.account != nil)
         guard case .refused(let signIn) = await model.actions(in: 1, attempt: nil) else { throw HostLinkError.unexpectedReply }
@@ -226,6 +232,66 @@ struct GitHubHostSettingsTests {
         #expect(updated.map(\.id) == [1, 2])
         let requests = await transport.requests.filter { $0.url?.path.hasPrefix(run) == true }
         #expect(requests.map { $0.value(forHTTPHeaderField: "If-None-Match") } == [nil, nil, nil, "\"attempt\"", "\"build\"", "\"empty\""])
+    }
+
+    @Test func reopeningTheLatestCompletedAttemptChecksForARerunAfterThirtySeconds() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let run = "/repositories/1/actions/runs/42"
+        let latest = ActionAttempt(run: 42, number: nil)
+        var now = ContinuousClock.now
+        let (model, transport) = try await actionsHost(at: root, replies: [
+            .init(path: run, body: #"{"run_attempt":1,"status":"completed","conclusion":"success"}"#),
+            .init(path: run + "/attempts/1/jobs", body: #"{"jobs":[{"id":1,"name":"Build","status":"completed"}]}"#),
+            .init(path: run, body: #"{"run_attempt":2,"status":"in_progress"}"#),
+            .init(path: run + "/attempts/2/jobs", body: #"{"jobs":[{"id":2,"name":"Build","status":"in_progress"}]}"#)
+        ], now: { now })
+        guard case .actionJobs(_, "completed", "success", nil, let readAt?) = await model.actions(in: 1, attempt: latest) else {
+            throw HostLinkError.unexpectedReply
+        }
+        now = now.advanced(by: .seconds(29))
+        guard case .actionJobs(_, "completed", "success", nil, readAt) = await model.actions(in: 1, attempt: latest) else {
+            throw HostLinkError.unexpectedReply
+        }
+        now = now.advanced(by: .seconds(1))
+        guard case .actionJobs(let jobs, "in_progress", nil, 10, _) = await model.actions(in: 1, attempt: latest) else {
+            throw HostLinkError.unexpectedReply
+        }
+        #expect(jobs.map(\.id) == [2])
+        #expect(await transport.requests.filter { $0.url?.path == run }.count == 2)
+    }
+
+    @Test func aCompletedAttemptSurvivesAQuotaPauseUntilTheMacBecomesManaged() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let path = "/repositories/1/actions/runs/42/attempts/1"
+        let attempt = ActionAttempt(run: 42, number: 1)
+        let reset = Int(Date().timeIntervalSince1970) + 600
+        var now = ContinuousClock.now
+        let (model, transport) = try await actionsHost(at: root, replies: [
+            .init(path: path, body: #"{"status":"completed","conclusion":"success"}"#),
+            .init(path: path + "/jobs", body: #"{"jobs":[{"id":1,"name":"Build","status":"completed"}]}"#,
+                  headers: ["X-RateLimit-Limit": "5000", "X-RateLimit-Remaining": "500", "X-RateLimit-Reset": String(reset)])
+        ], now: { now })
+        guard case .actionJobs(_, "completed", "success", nil, let readAt?) = await model.actions(in: 1, attempt: attempt) else {
+            throw HostLinkError.unexpectedReply
+        }
+        now = now.advanced(by: .seconds(31))
+        guard case .actionJobs(let jobs, "completed", "success", nil, readAt) = await model.actions(in: 1, attempt: attempt) else {
+            throw HostLinkError.unexpectedReply
+        }
+        #expect(jobs.map(\.id) == [1])
+
+        let store = MemorySecretStore()
+        let manager = HostPairing(id: UUID(), name: "Manager", key: nil)
+        try store.write(JSONEncoder().encode(HostManagement.Record(hostID: UUID(), manager: manager)))
+        let management = HostManagement(store: store, name: "Runner", advertises: false)
+        model.management = management
+        model.managementChanged()
+        management.stopManagement()
+        guard case .refused(let reason) = await model.actions(in: 1, attempt: attempt) else { throw HostLinkError.unexpectedReply }
+        #expect(reason.contains("rate limit"))
+        #expect(await transport.requests.filter { $0.url?.path.hasPrefix(path) == true }.count == 2)
     }
 
     @Test func queueQuotaPausesActionsAcrossRepositoriesWithoutChangingTheLastReadTime() async throws {
@@ -462,7 +528,8 @@ struct GitHubHostSettingsTests {
         }
         var now = ContinuousClock.now
         let (model, transport) = try await actionsHost(at: root, replies: replies, now: { now })
-        for number in Array(1...31) + [31, 1] {
+        // Reopening the oldest attempt doesn't make it the most recently checked.
+        for number in Array(1...30) + [1, 31, 1] {
             let reply = await model.actions(in: 1, attempt: .init(run: 42, number: number))
             guard case .actionJobs(_, "completed", "success", nil, _) = reply else { throw HostLinkError.unexpectedReply }
             now = now.advanced(by: .milliseconds(1))
