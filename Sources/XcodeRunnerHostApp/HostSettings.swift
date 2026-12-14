@@ -274,11 +274,14 @@ extension HostSettingsReport {
         if hostState == .waitingForStorage {
             return "Runner services start when storage becomes available. Folder changes apply on the next host launch. Finish work using runner storage before restarting."
         }
+        let requirement = "For moves, the destination must not contain or be inside Work, CompilationCache, or Build."
         if storageChangeIsPending {
-            return "Saved for the next host launch. Finish work using runner storage before restarting to apply the saved folder."
+            return "Saved for the next host launch. \(requirement) Finish work using runner storage before restarting."
         }
-        if activeStorageDirectory != nil { return "Runner checkouts, build results, and the shared compiler cache use this folder." }
-        return "Choose one folder for runner checkouts, build results, and the shared compiler cache."
+        if activeStorageDirectory != nil {
+            return "Runner checkouts, build results, and the shared compiler cache use this folder. \(requirement)"
+        }
+        return "Choose one folder for runner checkouts, build results, and the shared compiler cache. \(requirement)"
     }
 }
 
@@ -576,6 +579,7 @@ final class HostSettingsModel {
     private let listInstalledXcodes: @Sendable () -> [InstalledXcode]
     /// Runs the builds and tests that dashboards send to this Mac.
     let operations: RemoteOperations
+    let beginActivity: RunActivity.Begin
     // Forwarded work has a history entry only on the managing host.
     var workFromManager = InterruptedWork()
     let repositoryStore: (Int) -> any SecretStore
@@ -590,6 +594,7 @@ final class HostSettingsModel {
         let report = activeRuns
         for run in report.runs { work.include(run) }
         for run in report.distributions ?? [] { work.include(run) }
+        work.archives += distribution.preparingArchiveCount()
         work.runs += dashboardJobs.jobs.count(where: \.canStop)
         work.githubJobs = githubJobs
         work.vmJobs = vmControls?.activeSlots.count ?? 0
@@ -738,6 +743,7 @@ final class HostSettingsModel {
         installedXcodes: @escaping @Sendable () -> [InstalledXcode] = InstalledXcode.installed,
         operationTool: URL = Bundle.main.bundleURL.appending(path: "Contents/Helpers/xcode-runner"),
         operationKeepaliveTimeout: Duration = RemoteOperation.keepaliveTimeout,
+        beginActivity: @escaping RunActivity.Begin = RunActivity.begin,
         repositoryStore: ((Int) -> any SecretStore)? = nil
     ) {
         self.repositoryStore = repositoryStore ?? { id in
@@ -752,8 +758,9 @@ final class HostSettingsModel {
             store: KeychainSecretStore.managingHost(hostRoot: installation.hostRoot), name: HostPane.macName
         )
         self.management = hostManagement
+        self.beginActivity = beginActivity
         self.operations = RemoteOperations(installation: installation, tool: operationTool, runnerName: hostManagement.name,
-                                           keepaliveTimeout: operationKeepaliveTimeout)
+                                           keepaliveTimeout: operationKeepaliveTimeout, beginActivity: beginActivity)
         self.github = github ?? GitHubHostSettings(detectEnvironment: { installation in
             let owner = await hostManagement.manager?.id
             let defaults = try installation.parameters.read().options(managedBy: owner)

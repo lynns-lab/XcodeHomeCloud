@@ -28,11 +28,19 @@ Open **Runs** to see dashboard and CLI submissions alongside the 30 most recent 
 
 The host needs access to the repository with **Actions: Read**. Its GitHub token stays on the host. Jobs submitted through **New Run** use the current checkout and appear in **Runs**.
 
+Dashboards paired with the same host share GitHub results. When you refresh **Runs**, the host reuses each repository’s list for at least 30 seconds. With more than five selected repositories, it waits six seconds per repository between checks (one minute for ten repositories). The host checks an attempt and its jobs at most once every 10 seconds while the attempt runs and once every 30 seconds while it waits. An attempt can still be running after all visible jobs finish.
+
+The host keeps jobs for up to 30 recently checked attempts across all dashboards. When a dashboard requests a completed attempt by number, the host reuses its cached jobs without contacting GitHub. If the request omits the number, the host checks for a rerun when you reopen the run 30 seconds or more after the last check.
+
+The host uses conditional requests to check for changes. If GitHub asks it to wait or the account has 10% or less of its API quota left, the host pauses these checks to reserve capacity for runner registration. It returns the last results with the time it checked them, or tells you when to try again if it has no results yet.
+
 ## Start a run from the dashboard
 
 1. Select **Runs**. Click **+** in the toolbar or press **⌘N**, then choose **Build**, **Test** or **Workflow**.
 2. Choose a workspace, project, `Package.swift` or workflow YAML file in a Git checkout on this Mac. Confirm the shared scheme and destination, or choose a workflow event.
 3. Start the run. The dashboard sends uncommitted changes and unignored new files along with tracked sources. Closing the window keeps the job running. Quitting the app stops active dashboard jobs. It gives unfinished result transfers up to a minute and waits for downloaded archives to finish unpacking.
+
+XcodeHomeRunner prevents idle sleep on each Mac while it handles a dashboard or CLI run, including the wait for a runner. It also keeps the Mac running a GitHub Actions job awake. The display can still turn off. Closing the lid can put a Mac laptop to sleep and interrupt the run.
 
 Press **⌘F** to search runs by project, scheme or Mac. Use the status filter next to the search field to narrow the list. Double-click a run to open its details across the window. Use the toolbar arrows or **⌘[** and **⌘]** to move between the list and a run. Press **⌘R** to refresh the current page.
 

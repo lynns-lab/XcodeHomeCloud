@@ -77,34 +77,48 @@ struct GitHubHostSettingsTests {
         #expect((model.errorMessage == nil) == isCancelled)
     }
 
-    @Test func actionsUsesTheSavedRepositoryAndSelectedAttempt() async throws {
-        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: root) }
+    private func actionsHost(
+        at root: URL, repositories: Int = 1, store: MemorySecretStore = MemorySecretStore(), replies: [GitHubTestTransport.Reply],
+        now: @escaping @MainActor () -> ContinuousClock.Instant = { .now }
+    ) async throws -> (GitHubHostSettings, GitHubTestTransport) {
         let installation = HostInstallation(homeDirectory: root)
-        try GitHubHostConfiguration(repositories: [GitHubRepository(id: 1, fullName: "owner/Project")])
-            .save(to: installation.hostRoot.appending(path: "github-host.json"))
-        let store = MemorySecretStore()
+        let selected = (1...repositories).map { GitHubRepository(id: $0, fullName: "owner/Project\($0)", isPrivate: true, visibility: "private") }
+        try GitHubHostConfiguration(repositories: selected).save(to: installation.hostRoot.appending(path: "github-host.json"))
         try store.write(JSONEncoder().encode(GitHubCredentials(
             clientID: "app", account: GitHubAccount(id: 1, login: "owner"), accessToken: "token",
             refreshToken: nil, expiresAt: nil, refreshExpiresAt: nil
         )))
-        let path = "/repositories/1/actions/runs"
-        let jobs = path + "/42/attempts/2/jobs"
+        let listing = String(decoding: try JSONEncoder().encode(["repositories": selected]), as: UTF8.self)
         let transport = GitHubTestTransport([
-            .init(path: "/user/installations", body: #"{"installations":[]}"#),
+            .init(path: "/user/installations", body: #"{"installations":[{"id":10}]}"#),
+            .init(path: "/user/installations/10/repositories", body: listing)
+        ] + replies)
+        let client = await transport.client
+        let model = GitHubHostSettings(installation: installation, pool: HostExecutionPool(directory: installation.poolDirectory),
+            client: client, authentication: GitHubAuthentication(clientID: "app", client: client, store: store, sleep: { _ in }),
+            queueNow: now)
+        await model.restore()
+        return (model, transport)
+    }
+
+    @Test func actionsUsesTheSavedRepositoryAndSelectedAttempt() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let path = "/repositories/1/actions/runs"
+        let attempt = path + "/42/attempts/2"
+        let jobs = attempt + "/jobs"
+        var now = ContinuousClock.now
+        let (model, transport) = try await actionsHost(at: root, replies: [
             .init(path: path, body: #"{"workflow_runs":[{"id":42,"name":"CI","run_number":7,"run_attempt":2,"head_sha":"abc123","event":"push","status":"completed","conclusion":"failure","created_at":"2026-01-01T12:00:00Z","html_url":"https://github.com/owner/Project/actions/runs/42"},{"id":41,"run_number":6,"head_sha":"abc","event":"push","status":null,"created_at":"2026-01-01T11:00:00Z","html_url":"https://github.com/owner/Project/actions/runs/41"}]}"#),
+            .init(path: attempt, body: #"{"status":"completed","conclusion":"failure"}"#),
             .init(path: jobs, body: #"{"jobs":[{"id":51,"name":"Build","status":"completed","conclusion":"success"}]}"#,
                   headers: ["Link": "<next>; rel=\"next\""]),
             .init(path: jobs, body: #"{"jobs":[{"id":52,"name":"Test","status":"completed","conclusion":"failure","steps":[{"name":"Unit tests","number":1,"status":"completed","conclusion":"failure"}]}]}"#),
             .init(path: path, body: #"{"message":"Forbidden"}"#, status: 403),
             .init(path: path, body: #"{"message":"Bad credentials"}"#, status: 401)
-        ])
-        let client = await transport.client
-        let model = GitHubHostSettings(installation: installation, pool: HostExecutionPool(directory: installation.poolDirectory),
-            client: client, authentication: GitHubAuthentication(clientID: "app", client: client, store: store))
-        await model.restore()
+        ], now: { now })
         guard case .refused = await model.actions(in: 2, attempt: nil),
-              case .actionRuns(let runs) = await model.actions(in: 1, attempt: nil) else { throw HostLinkError.unexpectedReply }
+              case .actionRuns(let runs, _, _) = await model.actions(in: 1, attempt: nil) else { throw HostLinkError.unexpectedReply }
         #expect(runs.count == 2)
         #expect(runs.last?.runAttempt == nil)
         let run = try #require(runs.first)
@@ -132,17 +146,395 @@ struct GitHubHostSettingsTests {
         browser.source = .mac
         browser.search = "Reader"
         #expect(browser.items(in: [source]).map(\.id) == [.mac(local.id)])
-        guard case .actionJobs(let result) = await model.actions(in: 1, attempt: .init(run: run.id, number: run.runAttempt)),
-              case .refused(let denied) = await model.actions(in: 1, attempt: nil) else { throw HostLinkError.unexpectedReply }
+        now = now.advanced(by: .seconds(30))
+        let selected = ActionAttempt(run: run.id, number: run.runAttempt)
+        let detail = await model.actions(in: 1, attempt: selected)
+        guard case .actionJobs(let result, "completed", "failure", nil, let readAt?) = detail else { throw HostLinkError.unexpectedReply }
         #expect(result.map(\.name) == ["Build", "Test"])
         #expect(result.last?.steps?.first?.name == "Unit tests")
+        now = now.advanced(by: .seconds(31))
+        let reopened = await model.actions(in: 1, attempt: selected)
+        guard case .actionJobs(let cached, "completed", "failure", nil, readAt) = reopened else { throw HostLinkError.unexpectedReply }
+        #expect(cached.map(\.id) == result.map(\.id))
+        #expect(await transport.requests.filter { $0.url?.path.hasPrefix(attempt) == true }.count == 3)
+        guard case .refused(let denied) = await model.actions(in: 1, attempt: nil) else { throw HostLinkError.unexpectedReply }
         #expect(denied.contains("403"))
         #expect(model.account != nil)
-        guard case .refused = await model.actions(in: 1, attempt: nil) else { throw HostLinkError.unexpectedReply }
+        guard case .refused(let signIn) = await model.actions(in: 1, attempt: nil) else { throw HostLinkError.unexpectedReply }
+        #expect(signIn == GitHubError.notSignedIn.localizedDescription)
         #expect(model.account == nil)
         #expect(await transport.requests.filter { $0.url?.path == jobs }.allSatisfy { $0.cachePolicy == .reloadIgnoringLocalCacheData })
         #expect(await transport.requests.last?.value(forHTTPHeaderField: "Authorization") == "Bearer token")
         await model.shutDown()
+    }
+
+    @Test(arguments: [1, 10])
+    func dashboardsShareRunListsAndRevalidateAfterTheSelectionInterval(repositories: Int) async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let path = "/repositories/1/actions/runs"
+        let run = #"{"id":42,"run_number":7,"head_sha":"abc","event":"push","created_at":"2026-01-01T12:00:00.123Z","html_url":"https://github.com/owner/Project/actions/runs/42"}"#
+        var now = ContinuousClock.now
+        let interval = repositories == 1 ? 30 : 60
+        let (model, transport) = try await actionsHost(at: root, repositories: repositories, replies: [
+            .init(path: path, body: #"{"workflow_runs":[\#(run)]}"#, headers: ["ETag": "\"runs\"", "Link": "<next>; rel=\"next\""]),
+            .init(path: path, body: "", status: 304)
+        ], now: { now })
+        async let first = model.actions(in: 1, attempt: nil)
+        async let second = model.actions(in: 1, attempt: nil)
+        guard case .actionRuns(let runs, let delay, let readAt?) = await first,
+              case .actionRuns(_, _, readAt) = await second else { throw HostLinkError.unexpectedReply }
+        #expect(delay == Double(interval))
+        let createdAt = try Date("2026-01-01T12:00:00.123Z", strategy: Date.ISO8601FormatStyle(includingFractionalSeconds: true))
+        #expect(runs.first?.createdAt == createdAt)
+        now = now.advanced(by: .seconds(interval - 1))
+        guard case .actionRuns(let cached, 1, readAt) = await model.actions(in: 1, attempt: nil) else { throw HostLinkError.unexpectedReply }
+        #expect(cached.map(\.id) == [42])
+        #expect(await transport.requests.filter { $0.url?.path == path }.count == 1)
+        now = now.advanced(by: .seconds(1))
+        guard case .actionRuns(let checked, let next, let checkedAt?) = await model.actions(in: 1, attempt: nil) else {
+            throw HostLinkError.unexpectedReply
+        }
+        #expect(checked.map(\.id) == [42])
+        #expect(next == Double(interval))
+        #expect(checkedAt > readAt)
+        let requests = await transport.requests.filter { $0.url?.path == path }
+        #expect(requests.map { $0.value(forHTTPHeaderField: "If-None-Match") } == [nil, "\"runs\""])
+        #expect(requests.allSatisfy { $0.url?.query == "per_page=30" && $0.cachePolicy == .reloadIgnoringLocalCacheData })
+    }
+
+    @Test func jobsFollowTheAttemptEvenWhenAllVisibleJobsHaveFinished() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let run = "/repositories/1/actions/runs/42"
+        let jobs = run + "/attempts/2/jobs"
+        let attempt = ActionAttempt(run: 42, number: nil)
+        var now = ContinuousClock.now
+        let (model, transport) = try await actionsHost(at: root, replies: [
+            .init(path: run, body: #"{"run_attempt":2,"status":"in_progress"}"#, headers: ["ETag": "\"attempt\""]),
+            .init(path: jobs, body: #"{"jobs":[{"id":1,"name":"Build","status":"completed"}]}"#,
+                  headers: ["ETag": "\"build\"", "Link": "<next>; rel=\"next\""]),
+            .init(path: jobs, body: #"{"jobs":[]}"#, headers: ["ETag": "\"empty\""]),
+            .init(path: run, body: "", status: 304),
+            .init(path: jobs, body: "", status: 304),
+            .init(path: jobs, body: #"{"jobs":[{"id":2,"name":"Test","status":"queued"}]}"#)
+        ], now: { now })
+        async let first = model.actions(in: 1, attempt: attempt)
+        async let second = model.actions(in: 1, attempt: attempt)
+        guard case .actionJobs(let initial, "in_progress", nil, 10, let readAt?) = await first,
+              case .actionJobs(_, "in_progress", nil, 10, readAt) = await second else { throw HostLinkError.unexpectedReply }
+        #expect(initial.map(\.status) == ["completed"])
+        now = now.advanced(by: .seconds(10))
+        guard case .actionJobs(let updated, "in_progress", nil, 10, _) = await model.actions(in: 1, attempt: attempt) else {
+            throw HostLinkError.unexpectedReply
+        }
+        #expect(updated.map(\.id) == [1, 2])
+        let requests = await transport.requests.filter { $0.url?.path.hasPrefix(run) == true }
+        #expect(requests.map { $0.value(forHTTPHeaderField: "If-None-Match") } == [nil, nil, nil, "\"attempt\"", "\"build\"", "\"empty\""])
+    }
+
+    @Test func reopeningTheLatestCompletedAttemptChecksForARerunAfterThirtySeconds() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let run = "/repositories/1/actions/runs/42"
+        let latest = ActionAttempt(run: 42, number: nil)
+        var now = ContinuousClock.now
+        let (model, transport) = try await actionsHost(at: root, replies: [
+            .init(path: run, body: #"{"run_attempt":1,"status":"completed","conclusion":"success"}"#),
+            .init(path: run + "/attempts/1/jobs", body: #"{"jobs":[{"id":1,"name":"Build","status":"completed"}]}"#),
+            .init(path: run, body: #"{"run_attempt":2,"status":"in_progress"}"#),
+            .init(path: run + "/attempts/2/jobs", body: #"{"jobs":[{"id":2,"name":"Build","status":"in_progress"}]}"#)
+        ], now: { now })
+        guard case .actionJobs(_, "completed", "success", nil, let readAt?) = await model.actions(in: 1, attempt: latest) else {
+            throw HostLinkError.unexpectedReply
+        }
+        now = now.advanced(by: .seconds(29))
+        guard case .actionJobs(_, "completed", "success", nil, readAt) = await model.actions(in: 1, attempt: latest) else {
+            throw HostLinkError.unexpectedReply
+        }
+        now = now.advanced(by: .seconds(1))
+        guard case .actionJobs(let jobs, "in_progress", nil, 10, _) = await model.actions(in: 1, attempt: latest) else {
+            throw HostLinkError.unexpectedReply
+        }
+        #expect(jobs.map(\.id) == [2])
+        #expect(await transport.requests.filter { $0.url?.path == run }.count == 2)
+    }
+
+    @Test func aCompletedAttemptSurvivesAQuotaPauseUntilTheMacBecomesManaged() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let path = "/repositories/1/actions/runs/42/attempts/1"
+        let attempt = ActionAttempt(run: 42, number: 1)
+        let reset = Int(Date().timeIntervalSince1970) + 600
+        var now = ContinuousClock.now
+        let (model, transport) = try await actionsHost(at: root, replies: [
+            .init(path: path, body: #"{"status":"completed","conclusion":"success"}"#),
+            .init(path: path + "/jobs", body: #"{"jobs":[{"id":1,"name":"Build","status":"completed"}]}"#,
+                  headers: ["X-RateLimit-Limit": "5000", "X-RateLimit-Remaining": "500", "X-RateLimit-Reset": String(reset)])
+        ], now: { now })
+        guard case .actionJobs(_, "completed", "success", nil, let readAt?) = await model.actions(in: 1, attempt: attempt) else {
+            throw HostLinkError.unexpectedReply
+        }
+        now = now.advanced(by: .seconds(31))
+        guard case .actionJobs(let jobs, "completed", "success", nil, readAt) = await model.actions(in: 1, attempt: attempt) else {
+            throw HostLinkError.unexpectedReply
+        }
+        #expect(jobs.map(\.id) == [1])
+
+        let store = MemorySecretStore()
+        let manager = HostPairing(id: UUID(), name: "Manager", key: nil)
+        try store.write(JSONEncoder().encode(HostManagement.Record(hostID: UUID(), manager: manager)))
+        let management = HostManagement(store: store, name: "Runner", advertises: false)
+        model.management = management
+        model.managementChanged()
+        management.stopManagement()
+        guard case .refused(let reason) = await model.actions(in: 1, attempt: attempt) else { throw HostLinkError.unexpectedReply }
+        #expect(reason.contains("rate limit"))
+        #expect(await transport.requests.filter { $0.url?.path.hasPrefix(path) == true }.count == 2)
+    }
+
+    @Test func queueQuotaPausesActionsAcrossRepositoriesWithoutChangingTheLastReadTime() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let path = "/repositories/1/actions/runs"
+        let reset = Int(Date().timeIntervalSince1970) + 600
+        var now = ContinuousClock.now
+        let (model, transport) = try await actionsHost(at: root, repositories: 2, replies: [
+            .init(path: path, body: #"{"workflow_runs":[]}"#),
+            .init(path: "/repositories/2/actions/runs", body: #"{"workflow_runs":[]}"#,
+                  headers: ["X-RateLimit-Limit": "5000", "X-RateLimit-Remaining": "500", "X-RateLimit-Reset": String(reset)])
+        ], now: { now })
+        let timeline = GitHubJobTimeline(logsDirectory: root)
+        model.queueTimeline = timeline
+        guard case .actionRuns(_, 30, let readAt?) = await model.actions(in: 1, attempt: nil) else { throw HostLinkError.unexpectedReply }
+        do {
+            _ = try await model.authorizeRunner(repositoryID: 2, access: .queuedJobs)
+            Issue.record("Queue discovery continued into the reserved quota.")
+        } catch GitHubError.queueReadPaused(let until) {
+            #expect(until == Date(timeIntervalSince1970: Double(reset)))
+        }
+        for elapsed in [0, 30] {
+            now = now.advanced(by: .seconds(elapsed))
+            guard case .actionRuns(_, let delay?, readAt) = await model.actions(in: 1, attempt: nil) else {
+                throw HostLinkError.unexpectedReply
+            }
+            #expect((590...600).contains(delay))
+        }
+        guard case .refused(let message) = await model.actions(in: 2, attempt: nil) else { throw HostLinkError.unexpectedReply }
+        #expect(message.contains("GitHub Actions") && message.contains("rate limit"))
+        #expect(await transport.requests.filter { $0.url?.path.contains("/actions/") == true }.count == 2)
+        await timeline.flush()
+        let log = try String(contentsOf: root.appending(path: "github-job-timeline.jsonl"), encoding: .utf8)
+        #expect(log.split(separator: "\n").count == 1)
+    }
+
+    @Test func aRateLimitDuringPaginationKeepsTheWholePreviousAttemptAndPausesDiscovery() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let path = "/repositories/1/actions/runs/42/attempts/1"
+        let attempt = ActionAttempt(run: 42, number: 1)
+        var now = ContinuousClock.now
+        let (model, transport) = try await actionsHost(at: root, replies: [
+            .init(path: path, body: #"{"status":"waiting"}"#),
+            .init(path: path + "/jobs", body: #"{"jobs":[{"id":1,"name":"Build","status":"waiting"}]}"#),
+            .init(path: path, body: #"{"status":"completed","conclusion":"failure"}"#),
+            .init(path: path + "/jobs", body: #"{"jobs":[]}"#, headers: ["Link": "<next>; rel=\"next\""]),
+            .init(path: path + "/jobs", body: "{}", status: 429, headers: ["Retry-After": "120"])
+        ], now: { now })
+        guard case .actionJobs(_, "waiting", nil, 30, let readAt?) = await model.actions(in: 1, attempt: attempt) else {
+            throw HostLinkError.unexpectedReply
+        }
+        now = now.advanced(by: .seconds(30))
+        guard case .actionJobs(let jobs, "waiting", nil, let delay?, readAt) = await model.actions(in: 1, attempt: attempt) else {
+            throw HostLinkError.unexpectedReply
+        }
+        #expect(jobs.map(\.id) == [1])
+        #expect((110...120).contains(delay))
+        do {
+            _ = try await model.authorizeRunner(repositoryID: 1, access: .queuedJobs)
+            Issue.record("Queue discovery ignored the account's rate limit.")
+        } catch GitHubError.queueReadPaused { }
+        #expect(await transport.requests.filter { $0.url?.path.contains("/actions/") == true }.count == 5)
+    }
+
+    @Test(arguments: [false, true])
+    func deniedRunListsDiscardCachedJobsOnlyForThatRepository(queue: Bool) async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let path = "/repositories/1/actions/runs"
+        let attempt = ActionAttempt(run: 42, number: 1)
+        let reset = Int(Date().timeIntervalSince1970) + 600
+        let (model, transport) = try await actionsHost(at: root, repositories: 2, replies: [
+            .init(path: "/repositories/2/actions/runs", body: #"{"workflow_runs":[]}"#),
+            .init(path: path + "/42/attempts/1", body: #"{"status":"in_progress"}"#),
+            .init(path: path + "/42/attempts/1/jobs", body: #"{"jobs":[{"id":1,"name":"Build","status":"in_progress"}]}"#),
+            .init(path: path, body: #"{"message":"Forbidden"}"#, status: 403,
+                  headers: ["X-RateLimit-Limit": "5000", "X-RateLimit-Remaining": "500", "X-RateLimit-Reset": String(reset)])
+        ])
+        guard case .actionRuns(_, _, let readAt?) = await model.actions(in: 2, attempt: nil),
+              case .actionJobs(let jobs, _, _, _, _) = await model.actions(in: 1, attempt: attempt) else {
+            throw HostLinkError.unexpectedReply
+        }
+        #expect(jobs.map(\.id) == [1])
+        if queue {
+            do {
+                _ = try await model.authorizeRunner(repositoryID: 1, access: .queuedJobs)
+                Issue.record("Expected GitHub to deny queue access.")
+            } catch GitHubError.queueAccessDenied(status: 403) { }
+        } else {
+            guard case .refused(let denial) = await model.actions(in: 1, attempt: nil) else { throw HostLinkError.unexpectedReply }
+            #expect(denial.contains("403"))
+        }
+        guard case .refused(let message) = await model.actions(in: 1, attempt: attempt),
+              case .actionRuns(_, _, readAt) = await model.actions(in: 2, attempt: nil) else { throw HostLinkError.unexpectedReply }
+        #expect(message.contains("rate limit"))
+        #expect(await transport.requests.filter { $0.url?.path.contains("/actions/") == true }.count == 4)
+    }
+
+    @Test func reloadingRepositoriesDiscardsActionsOnlyForRepositoriesGitHubNoLongerLists() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let path = "/repositories/1/actions/runs"
+        let attempt = ActionAttempt(run: 42, number: 1)
+        let reset = Int(Date().timeIntervalSince1970) + 600
+        let (model, transport) = try await actionsHost(at: root, repositories: 2, replies: [
+            .init(path: path, body: #"{"workflow_runs":[]}"#),
+            .init(path: path + "/42/attempts/1", body: #"{"status":"in_progress"}"#),
+            .init(path: path + "/42/attempts/1/jobs", body: #"{"jobs":[{"id":1,"name":"Build","status":"in_progress"}]}"#),
+            .init(path: "/repositories/2/actions/runs", body: #"{"workflow_runs":[]}"#,
+                  headers: ["X-RateLimit-Limit": "5000", "X-RateLimit-Remaining": "500", "X-RateLimit-Reset": String(reset)]),
+            .init(path: "/user/installations", body: "{}", status: 503),
+            .init(path: "/user/installations", body: #"{"installations":[{"id":10}]}"#),
+            .init(path: "/user/installations/10/repositories", body: #"{"repositories":[{"id":2,"full_name":"owner/Project2","private":true,"visibility":"private"}]}"#)
+        ])
+        guard case .actionRuns(_, _, let runsAt?) = await model.actions(in: 1, attempt: nil),
+              case .actionJobs(_, _, _, _, let jobsAt?) = await model.actions(in: 1, attempt: attempt),
+              case .actionRuns(_, _, let otherAt?) = await model.actions(in: 2, attempt: nil) else {
+            throw HostLinkError.unexpectedReply
+        }
+
+        await model.reloadRepositories()
+        #expect(model.errorMessage?.contains("503") == true)
+        guard case .actionRuns(_, _, runsAt) = await model.actions(in: 1, attempt: nil),
+              case .actionJobs(_, _, _, _, jobsAt) = await model.actions(in: 1, attempt: attempt) else {
+            throw HostLinkError.unexpectedReply
+        }
+
+        await model.reloadRepositories()
+        #expect(model.repositories.map(\.id) == [2])
+        #expect(model.savedRepositoryIDs == [1, 2])
+        for requestedAttempt in [nil, attempt] {
+            let reply = await model.actions(in: 1, attempt: requestedAttempt)
+            guard case .refused(let message) = reply else {
+                Issue.record("Expected a rate limit refusal, got \(reply).")
+                continue
+            }
+            #expect(message.contains("rate limit"))
+        }
+        guard case .actionRuns(_, _, otherAt) = await model.actions(in: 2, attempt: nil) else { throw HostLinkError.unexpectedReply }
+        #expect(await transport.requests.filter { $0.url?.path.contains("/actions/") == true }.count == 4)
+    }
+
+    @Test func missingAttemptDiscardsTheRunListAndItsValidator() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let path = "/repositories/1/actions/runs"
+        let (model, transport) = try await actionsHost(at: root, replies: [
+            .init(path: path, body: #"{"workflow_runs":[]}"#, headers: ["ETag": "\"before\""]),
+            .init(path: path + "/42/attempts/1", body: #"{"message":"Not Found"}"#, status: 404),
+            .init(path: path, body: #"{"workflow_runs":[]}"#)
+        ])
+        guard case .actionRuns = await model.actions(in: 1, attempt: nil),
+              case .refused(let denial) = await model.actions(in: 1, attempt: .init(run: 42, number: 1)),
+              case .actionRuns = await model.actions(in: 1, attempt: nil) else { throw HostLinkError.unexpectedReply }
+        #expect(denial.contains("404"))
+        let requests = await transport.requests.filter { $0.url?.path == path }
+        #expect(requests.map { $0.value(forHTTPHeaderField: "If-None-Match") } == [nil, nil])
+    }
+
+    @Test func changingAccountsDiscardsActionsAndTheirValidators() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let path = "/repositories/1/actions/runs"
+        let (model, transport) = try await actionsHost(at: root, replies: [
+            .init(path: path, body: #"{"workflow_runs":[]}"#, headers: ["ETag": "\"before\""]),
+            .init(path: "/login/device/code", body: #"{"device_code":"device","user_code":"CODE","verification_uri":"https://github.com/login/device","expires_in":900,"interval":5}"#),
+            .init(path: "/login/oauth/access_token", body: #"{"access_token":"other"}"#),
+            .init(path: "/user", body: #"{"id":2,"login":"other"}"#),
+            .init(path: "/user/installations", body: #"{"installations":[]}"#),
+            .init(path: path, body: #"{"workflow_runs":[]}"#)
+        ])
+        guard case .actionRuns = await model.actions(in: 1, attempt: nil) else { throw HostLinkError.unexpectedReply }
+        model.signIn(opensBrowser: false)
+        try await waitUntil { !model.isConnecting }
+        #expect(model.account?.id == 2)
+        guard case .actionRuns = await model.actions(in: 1, attempt: nil) else { throw HostLinkError.unexpectedReply }
+        let requests = await transport.requests.filter { $0.url?.path == path }
+        #expect(requests.map { $0.value(forHTTPHeaderField: "Authorization") } == ["Bearer token", "Bearer other"])
+        #expect(requests.last?.value(forHTTPHeaderField: "If-None-Match") == nil)
+        await model.signOut(confirmedLogin: "other")
+        guard case .refused = await model.actions(in: 1, attempt: nil) else { throw HostLinkError.unexpectedReply }
+    }
+
+    @Test(arguments: [false, true])
+    func removingTheSelectionOrStoppingTheHostDiscardsCachedAndInFlightActions(shutDown: Bool) async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let path = "/repositories/1/actions/runs"
+        let attempt = path + "/42/attempts/1"
+        let (pending, release) = AsyncStream<Void>.makeStream()
+        defer { release.finish() }
+        let (model, transport) = try await actionsHost(at: root, replies: [
+            .init(path: path, body: #"{"workflow_runs":[]}"#, headers: ["ETag": "\"before\""]),
+            .init(path: attempt, body: #"{"status":"in_progress"}"#, beforeReply: {
+                for await _ in pending { break }
+            }),
+            .init(path: path, body: #"{"workflow_runs":[]}"#)
+        ])
+        guard case .actionRuns = await model.actions(in: 1, attempt: nil) else { throw HostLinkError.unexpectedReply }
+        let jobs = Task { await model.actions(in: 1, attempt: .init(run: 42, number: 1)) }
+        try await waitUntil { await transport.requests.last?.url?.path == attempt }
+        if shutDown {
+            await model.shutDown()
+        } else {
+            try model.saveSelection([])
+            try model.saveSelection([1])
+        }
+        release.yield(())
+        guard case .refused(let reason) = await jobs.value else { throw HostLinkError.unexpectedReply }
+        #expect(reason == GitHubError.authenticationChanged.localizedDescription)
+        let runs = await model.actions(in: 1, attempt: nil)
+        if shutDown {
+            guard case .refused = runs else { throw HostLinkError.unexpectedReply }
+            return
+        }
+        guard case .actionRuns = runs else { throw HostLinkError.unexpectedReply }
+        let requests = await transport.requests.filter { $0.url?.path.hasPrefix(path) == true }
+        #expect(requests.compactMap { $0.url?.path } == [path, attempt, path])
+        #expect(requests.last?.value(forHTTPHeaderField: "If-None-Match") == nil)
+    }
+
+    @Test func completedAttemptsDoNotAccumulateAcrossDashboards() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let path = "/repositories/1/actions/runs/42/attempts/"
+        let replies = (Array(1...31) + [1]).flatMap { number -> [GitHubTestTransport.Reply] in
+            let attempt = path + String(number)
+            return [
+                .init(path: attempt, body: #"{"status":"completed","conclusion":"success"}"#),
+                .init(path: attempt + "/jobs", body: #"{"jobs":[]}"#)
+            ]
+        }
+        var now = ContinuousClock.now
+        let (model, transport) = try await actionsHost(at: root, replies: replies, now: { now })
+        // Reopening the oldest attempt doesn't make it the most recently checked.
+        for number in Array(1...30) + [1, 31, 1] {
+            let reply = await model.actions(in: 1, attempt: .init(run: 42, number: number))
+            guard case .actionJobs(_, "completed", "success", nil, _) = reply else { throw HostLinkError.unexpectedReply }
+            now = now.advanced(by: .milliseconds(1))
+        }
+        let requests = await transport.requests.filter { $0.url?.path.hasPrefix(path) == true }
+        #expect(requests.compactMap { $0.url?.path } == replies.map(\.path))
     }
 
     @Test func deviceSignInOpensGitHubAndKeepsTheRepositorySelection() async throws {
@@ -453,6 +845,155 @@ struct GitHubHostSettingsTests {
         await model.restore()
         #expect(model.account == nil)
         #expect(model.errorMessage != nil)
+    }
+
+    @Test func unreadableSettingsBlockSelectionUntilReload() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let installation = HostInstallation(homeDirectory: root)
+        let record = installation.hostRoot.appending(path: "github-host.json")
+        try FileManager.default.createDirectory(at: installation.hostRoot, withIntermediateDirectories: true)
+        let unreadable = Data(#"{"repositories":["#.utf8)
+        try unreadable.write(to: record)
+        let store = MemorySecretStore()
+        try store.write(JSONEncoder().encode(GitHubCredentials(
+            clientID: "app", account: GitHubAccount(id: 1, login: "owner"), accessToken: "token",
+            refreshToken: nil, expiresAt: nil, refreshExpiresAt: nil
+        )))
+        let listing: [GitHubTestTransport.Reply] = [
+            .init(path: "/user/installations", body: #"{"installations":[{"id":10}]}"#),
+            .init(path: "/user/installations/10/repositories", body: #"{"repositories":[{"id":2,"full_name":"owner/New","private":true,"visibility":"private"}]}"#),
+        ]
+        let transport = GitHubTestTransport(listing + [
+            .init(path: "/user/installations", body: #"{"message":"Network unavailable"}"#, status: 503),
+        ] + listing)
+        let client = await transport.client
+        let model = GitHubHostSettings(installation: installation, pool: HostExecutionPool(directory: installation.poolDirectory),
+            client: client, authentication: GitHubAuthentication(clientID: "app", client: client, store: store))
+        await model.restore()
+        let choice = try #require(model.selectableRepositories.first)
+        do {
+            _ = try await model.updateRepositorySelection([choice.id])
+            Issue.record("Saved a new selection over unreadable GitHub settings.")
+        } catch let error as HostSettingsError {
+            #expect(error.message.contains("github-host.json"))
+            #expect(error.message.contains("Reload"))
+        }
+        #expect(try Data(contentsOf: record) == unreadable)
+        let message = try #require(model.report.configurationReadError)
+        let settings = HostSettingsModel(installation: installation, github: model, installedXcodes: { [] })
+        let pane = OverviewModel(settings: settings, scope: .privateRunners, addMac: {})
+        pane.selection = [choice.id]
+        #expect(!pane.canSave)
+        pane.revert()
+        let edits = RepositoryEdits(scope: .privateRunners, login: "owner", added: [choice.id], removed: [])
+        guard case .refused(let reason) = await model.answer(.editRepositories(edits)),
+              case .refused(let commandError) = await model.answer(.selectRepositoriesWithPrivateRunners([]))
+        else { throw HostLinkError.unexpectedReply }
+        #expect(reason == message)
+        #expect(commandError == "Could not save the repository selection: \(message)")
+        model.storageIsReady = true
+        await model.synchronize()
+        await model.reloadRepositories()
+        let failed = model.report
+        #expect(failed.configurationReadError == message)
+        #expect(failed.errorMessage?.contains("Network unavailable") == true)
+        #expect(!pane.canRetryRegistration)
+        #expect(try Data(contentsOf: record) == unreadable)
+
+        let saved = GitHubRepository(id: 1, fullName: "owner/Existing", isPrivate: true, visibility: "internal")
+        let removed = GitHubRepository(id: 3, fullName: "owner/Removed")
+        var expected = GitHubHostConfiguration(repositories: [saved], viewOnly: [saved.id], unlinkedRepositories: [removed])
+        try expected.save(to: record)
+        guard case .github(let report) = await model.answer(.reloadRepositories) else { throw HostLinkError.unexpectedReply }
+        #expect(report.configurationReadError == nil)
+        #expect(report.errorMessage == nil)
+        #expect(report.savedRepositoryIDs == [saved.id])
+        #expect(model.selectedRepositoryIDs == [saved.id])
+        #expect(report.updating([choice.id], from: failed) == [saved.id])
+        pane.selection = [choice.id]
+        #expect(pane.canSave)
+        try model.saveSelection(edits.applying(to: report))
+        expected.repositories.append(choice)
+        #expect(try GitHubHostConfiguration.load(from: record) == expected)
+    }
+
+    @Test func unreadableSettingsBlockCachedActionsUntilReload() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let record = HostInstallation(homeDirectory: root).hostRoot.appending(path: "github-host.json")
+        let store = MemorySecretStore()
+        let path = "/repositories/1/actions/runs"
+        let listing: [GitHubTestTransport.Reply] = [
+            .init(path: "/user/installations", body: #"{"installations":[{"id":10}]}"#),
+            .init(path: "/user/installations/10/repositories", body: #"{"repositories":[{"id":1,"full_name":"owner/Project1","private":true,"visibility":"private"}]}"#),
+        ]
+        let (model, transport) = try await actionsHost(at: root, store: store, replies: [
+            .init(path: path, body: #"{"workflow_runs":[]}"#, headers: ["ETag": "\"before\""])
+        ] + listing + listing + [
+            .init(path: path, body: #"{"workflow_runs":[]}"#)
+        ])
+        let saved = try Data(contentsOf: record)
+        let credentials = try #require(store.read())
+        guard case .actionRuns = await model.actions(in: 1, attempt: nil) else { throw HostLinkError.unexpectedReply }
+
+        await model.signOut(confirmedLogin: "owner")
+        try store.write(credentials)
+        try Data("invalid".utf8).write(to: record)
+        await model.reloadRepositories()
+        #expect(model.account?.login == "owner")
+        #expect(model.report.configurationReadError != nil)
+        #expect(model.savedRepositoryIDs.isEmpty)
+        guard case .refused(let reason) = await model.actions(in: 1, attempt: nil) else { throw HostLinkError.unexpectedReply }
+        #expect(reason.contains("no longer selected"))
+        #expect(await transport.requests.filter { $0.url?.path == path }.count == 1)
+
+        try saved.write(to: record)
+        await model.reloadRepositories()
+        #expect(model.report.configurationReadError == nil)
+        #expect(model.savedRepositoryIDs == [1])
+        guard case .actionRuns = await model.actions(in: 1, attempt: nil) else { throw HostLinkError.unexpectedReply }
+        let requests = await transport.requests.filter { $0.url?.path == path }
+        #expect(requests.map { $0.value(forHTTPHeaderField: "If-None-Match") } == [nil, nil])
+    }
+
+    @Test(arguments: [true, false])
+    func reloadReadsSettingsWhileSignedOut(initiallyUnreadable: Bool) async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let installation = HostInstallation(homeDirectory: root)
+        let record = installation.hostRoot.appending(path: "github-host.json")
+        try FileManager.default.createDirectory(at: installation.hostRoot, withIntermediateDirectories: true)
+        let repository = GitHubRepository(id: 1, fullName: "owner/Existing")
+        let saved = GitHubHostConfiguration(repositories: [repository])
+        let unreadable = Data("invalid".utf8)
+        if initiallyUnreadable {
+            try unreadable.write(to: record)
+        } else {
+            try saved.save(to: record)
+        }
+        let client = await GitHubTestTransport([]).client
+        let model = GitHubHostSettings(installation: installation, pool: HostExecutionPool(directory: installation.poolDirectory),
+            client: client, authentication: GitHubAuthentication(clientID: "app", client: client, store: MemorySecretStore()))
+        await model.restore()
+        if !initiallyUnreadable {
+            #expect(model.savedRepositoryIDs == [repository.id])
+            try unreadable.write(to: record)
+            await model.reloadRepositories()
+        }
+        #expect(model.report.configurationReadError != nil)
+        #expect(model.savedRepositoryIDs.isEmpty)
+        #expect(throws: HostSettingsError.self) { try model.saveSelection([]) }
+        #expect(try Data(contentsOf: record) == unreadable)
+
+        try saved.save(to: record)
+        #expect(throws: HostSettingsError.self) { try model.saveSelection([]) }
+        await model.reloadRepositories()
+        #expect(model.report.configurationReadError == nil)
+        #expect(model.errorMessage == nil)
+        #expect(model.account == nil)
+        #expect(model.selectableRepositories == [repository])
+        #expect(model.selectedRepositoryIDs == [repository.id])
     }
 
     @Test func selectionSurvivesRestartAndRemainsEditableWhenGitHubIsUnavailable() async throws {

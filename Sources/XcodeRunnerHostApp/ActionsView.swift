@@ -128,7 +128,7 @@ struct ActionsView: View {
             let attempt = ActionAttempt(run: selection.run.id, number: selection.run.runAttempt)
             do {
                 let request = HostLinkRequest.actions(repository: selection.source.repository.id, attempt: attempt)
-                guard case .actionJobs(let list) = try await model.pairing.dashboardReply(request, from: host) else {
+                guard case .actionJobs(let list, _, _, _, _) = try await model.pairing.dashboardReply(request, from: host) else {
                     throw HostLinkError.unexpectedReply
                 }
                 try Task.checkCancellation()

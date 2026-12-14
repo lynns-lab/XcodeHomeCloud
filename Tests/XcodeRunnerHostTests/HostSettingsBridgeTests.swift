@@ -306,8 +306,100 @@ struct HostSettingsBridgeTests {
         #expect(try await perform(.read).accountLogin == "owner")
         #expect(try await perform(.signOut).accountLogin == nil)
 
-        // Reloading without a sign-in fails on the host, which says so in its answer for the command to fail with.
-        #expect(try await perform(.reloadRepositories).errorMessage != nil)
+        // With no saved sign-in, reloading succeeds without asking GitHub for repositories.
+        try await HostControl.change(.reloadRepositories, on: nil, over: bridge)
+        #expect(github.account == nil)
+        #expect(github.errorMessage == nil)
+    }
+
+    @Test func githubReloadFailsUntilTheHostCanReadItsSettings() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let installation = HostInstallation(homeDirectory: root)
+        let record = installation.hostRoot.appending(path: "github-host.json")
+        try FileManager.default.createDirectory(at: installation.hostRoot, withIntermediateDirectories: true)
+        try Data("invalid".utf8).write(to: record)
+        let transport = GitHubTestTransport([
+            .init(path: "/login/device/code", body: #"{"error":"incorrect_client_credentials","error_description":"The Client ID is incorrect."}"#),
+        ])
+        let client = await transport.client
+        let github = GitHubHostSettings(
+            installation: installation, pool: HostExecutionPool(directory: installation.poolDirectory),
+            client: client, authentication: GitHubAuthentication(clientID: "app", client: client, store: MemorySecretStore())
+        )
+        let (server, bridge) = serve(host(installation, github: github))
+        defer { server.stop() }
+
+        let error = try await #require(throws: HostSettingsError.self) {
+            try await HostControl.change(.reloadRepositories, on: nil, over: bridge)
+        }
+        let reason = try #require(github.report.configurationReadError)
+        #expect(HostControl.exitCode(for: error).rawValue != 0)
+        #expect(error.message.contains(reason))
+        #expect(error.message.contains("xcode-runner host github reload"))
+        try await HostControl.change(.signOut, on: nil, over: bridge)
+
+        github.signIn(opensBrowser: false)
+        try await waitUntil { !github.isConnecting }
+        #expect(github.report.errorMessage?.contains("The Client ID is incorrect.") == true)
+
+        let repository = GitHubRepository(id: 1, fullName: "owner/Existing")
+        try GitHubHostConfiguration(repositories: [repository]).save(to: record)
+        try await HostControl.change(.reloadRepositories, on: nil, over: bridge)
+        #expect(github.report.errorMessage == nil)
+        #expect(github.savedRepositoryIDs == [repository.id])
+    }
+
+    @Test(arguments: [false, true])
+    func githubReloadRetriesUnreadableCredentials(repairBothAtOnce: Bool) async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let installation = HostInstallation(homeDirectory: root)
+        let record = installation.hostRoot.appending(path: "github-host.json")
+        try FileManager.default.createDirectory(at: installation.hostRoot, withIntermediateDirectories: true)
+        try Data("invalid".utf8).write(to: record)
+        let store = MemorySecretStore()
+        try store.write(Data("invalid".utf8))
+        let transport = GitHubTestTransport([
+            .init(path: "/user/installations", body: #"{"installations":[{"id":10}]}"#),
+            .init(path: "/user/installations/10/repositories", body: #"{"repositories":[{"id":2,"full_name":"owner/New"}]}"#),
+        ])
+        let client = await transport.client
+        let github = GitHubHostSettings(
+            installation: installation, pool: HostExecutionPool(directory: installation.poolDirectory),
+            client: client, authentication: GitHubAuthentication(clientID: "app", client: client, store: store)
+        )
+        await github.restore()
+        #expect(github.report.configurationReadError != nil)
+        #expect(github.errorMessage?.contains("Could not access GitHub credentials") == true)
+        let (server, bridge) = serve(host(installation, github: github))
+        defer { server.stop() }
+
+        let repository = GitHubRepository(id: 1, fullName: "owner/Existing")
+        try GitHubHostConfiguration(repositories: [repository]).save(to: record)
+        if !repairBothAtOnce {
+            let error = try await #require(throws: HostSettingsError.self) {
+                try await HostControl.change(.reloadRepositories, on: nil, over: bridge)
+            }
+            #expect(HostControl.exitCode(for: error).rawValue != 0)
+            #expect(error.message.contains("Could not access GitHub credentials"))
+            #expect(github.report.errorMessage == error.message)
+            #expect(github.report.configurationReadError == nil)
+            #expect(github.account == nil)
+            #expect(github.savedRepositoryIDs == [repository.id])
+        }
+
+        try store.write(JSONEncoder().encode(GitHubCredentials(
+            clientID: "app", account: GitHubAccount(id: 1, login: "owner"), accessToken: "token",
+            refreshToken: nil, expiresAt: nil, refreshExpiresAt: nil
+        )))
+        try await HostControl.change(.reloadRepositories, on: nil, over: bridge)
+        let report = github.report
+        #expect(report.configurationReadError == nil)
+        #expect(report.errorMessage == nil)
+        #expect(report.accountLogin == "owner")
+        #expect(report.savedRepositoryIDs == [repository.id])
+        #expect(report.selectableRepositories.map(\.fullName) == ["owner/Existing", "owner/New"])
     }
 
     @Test func commandsReachAMacThatTheHostManages() async throws {

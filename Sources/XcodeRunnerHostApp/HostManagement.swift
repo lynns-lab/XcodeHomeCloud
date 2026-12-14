@@ -121,7 +121,7 @@ final class HostManagement {
     /// Accepts the connections of the Macs paired with this Mac.
     private func managementChanged() {
         settings?.refreshJobOptions()
-        settings?.github.packageManagerChanged()
+        settings?.github.managementChanged()
     }
 
     func start() {
@@ -465,6 +465,7 @@ final class HostManagement {
             for run in settings.operations.history.unfinishedRuns where run.id.dashboard == dashboard.id {
                 work.include(run)
             }
+            work.archives = settings.distribution.preparingArchiveCount(for: dashboard.id)
             if settings.distribution.pendingUploadDashboard == dashboard.id { work.uploads = 1 }
         }
         let pairing = "\(dashboard.name) can no longer connect to this Mac. To show this Mac there again, pair the Macs again."
