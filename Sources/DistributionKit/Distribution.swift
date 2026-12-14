@@ -128,6 +128,9 @@ package struct DistributionRun: Codable, Identifiable, Sendable {
     }
     package var expires: Date { created.addingTimeInterval(Double(plan.environment.retentionDays) * 86_400) }
     package var canUpload: Bool { !removed && (stage == .archived || stage == .failed) && digest != nil }
+    package var needsUploadAuthorization: Bool {
+        plan.delivery != .archive && (stage == .building || stage == .preparing)
+    }
     package var title: String { "\(plan.delivery == .archive ? "Archive" : "TestFlight") · \(plan.version)" }
     package var appURL: URL? {
         let base = URL(string: "https://appstoreconnect.apple.com/apps/\(plan.environment.appID)/testflight")
@@ -244,8 +247,7 @@ package final class DistributionManager {
 
     /// An upload requested later can depend on a different dashboard than the one that made the archive.
     package var pendingUploadDashboard: UUID? {
-        guard let active, let run = ledger.runs.first(where: { $0.id == active.id }),
-              run.plan.delivery != .archive, run.stage == .building || run.stage == .preparing else { return nil }
+        guard let active, let run = ledger.runs.first(where: { $0.id == active.id }), run.needsUploadAuthorization else { return nil }
         return active.dashboard
     }
 

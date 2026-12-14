@@ -78,6 +78,9 @@ final class RelayedMacs: MacList {
             } else {
                 settings.show(publicVM: report.runnerMacs.first { $0.id == mac.id }?.publicVM)
             }
+            if let session = settings.resourceHistory.samples.last?.clock?.session {
+                hosts?.pairedRunner(.relayedRunner(session: session))
+            }
         }
         settings = next
         self.report = report
@@ -160,11 +163,13 @@ final class RelayedMacs: MacList {
 
     func remove(_ id: HostPairing.ID) async {
         let runner = listedMacs.first { $0.id == id }
+        // The host keeps the stable Mac ID. Only the runner's current session survives a new pairing in this report.
+        let session = settings[id]?.resourceHistory.samples.last?.clock?.session
         guard let response = await send(.remove(mac: id)), !response.macs.contains(where: { $0.id == id }),
               let runner, let message = response.message,
               let notice = PairedMacs.removalNotice(for: runner.name, in: message) else { return }
         removalReport = notice
-        hosts?.showRemovalNotice(for: runner.name, role: .manager)
+        hosts?.showRemovalNotice(for: .relayedRunner(session: session), named: runner.name)
     }
 
     func discoverPairableMacs() {

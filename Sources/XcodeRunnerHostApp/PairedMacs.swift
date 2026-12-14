@@ -431,15 +431,30 @@ final class PairedMacs: MacList {
     }
     // Commands and relayed replies include the latest outcome even after the window dismisses it.
     private var removalReport: String?
-    private var removalNotices: [(hostID: UUID?, text: String)] = []
+
+    enum RemovedMac: Equatable {
+        case host
+        case runner(hostID: UUID)
+        case relayedRunner(session: UUID?)
+    }
+
+    private var removalNotices: [(mac: RemovedMac, text: String)] = []
     var removalNotice: String? { removalNotices.last?.text }
 
-    func showRemovalNotice(for mac: String, role: PairingRole, hostID: UUID? = nil) {
-        let instruction = switch role {
-        case .manager: "In Settings on \(mac), turn on Host and choose Stop Management."
-        case .dashboard: "In Settings on \(mac), remove \(name) under Dashboards."
+    func showRemovalNotice(for mac: RemovedMac, named macName: String) {
+        let instruction = switch mac {
+        case .host: "In Settings on \(macName), remove \(name) under Dashboards."
+        case .runner: "In Settings on \(macName), turn on Host and choose Stop Management."
+        case .relayedRunner:
+            "If the old pairing is still active, open Settings on \(macName), turn on Host and choose Stop Management."
         }
-        removalNotices.append((hostID, "Couldn’t confirm disconnection from \(mac). \(instruction)"))
+        removalNotices.append((mac, "Couldn’t confirm disconnection from \(macName). \(instruction)"))
+    }
+
+    // A runner can have only one manager. A new pairing supersedes the old one.
+    func pairedRunner(_ runner: RemovedMac) {
+        guard removalNotices.contains(where: { $0.mac == runner }) else { return }
+        removalNotices.removeAll { $0.mac == runner }
     }
 
     func dismissRemovalNotice() { _ = removalNotices.popLast() }
@@ -798,8 +813,6 @@ final class PairedMacs: MacList {
         }
         pairingMessage = nil
         updatePairings(next)
-        // A runner has only one manager. A new pairing replaces the one it could not forget.
-        if role == .manager { removalNotices.removeAll { $0.hostID == hostID } }
         return mac
     }
 
@@ -877,7 +890,10 @@ final class PairedMacs: MacList {
             setEndpoint(nil, for: mac.id)
             forgetSettings(of: mac.id)
         }
-        for mac in saved where settings[mac.id] == nil { settings[mac.id] = PairedMacSettings() }
+        for mac in saved where settings[mac.id] == nil {
+            settings[mac.id] = PairedMacSettings()
+            if role == .manager { pairedRunner(.runner(hostID: mac.hostID)) }
+        }
         macs = saved
         if role == .dashboard { dashboardJobs.keepJobs(for: dashboardHost) }
         if macs.isEmpty || hasLegacyHosts {
@@ -941,6 +957,9 @@ final class PairedMacs: MacList {
             if count > 0 {
                 sentences.append("\(count) \(count == 1 ? "run" : "runs") you started on \(mac.name) will stop.")
             }
+            // Disconnecting can interrupt the download. Once unpacking starts, the results are already here.
+            let transfers = jobs.count { $0.stage == .receiving && $0.task?.isCancelled == false }
+            if let message = InterruptedWork(transfers: transfers).message(uncertain: true) { sentences.append(message) }
             // A command has its own process. Its connection ends only if the host gets the request.
             if let report = settings[mac.id]?.lastRuns, status(of: mac.id) != .rejected {
                 let local = Set(jobs.map(\.id))
@@ -948,11 +967,10 @@ final class PairedMacs: MacList {
                 for run in report.runs where run.id.dashboard == mac.id && !local.contains(run.id) {
                     other.include(run)
                 }
-                if report.distributions?.contains(where: {
-                    $0.operatorID == mac.id && $0.stage == .building && $0.plan.delivery != .archive
-                }) == true {
-                    other.uploads = 1
-                }
+                // The report names the archive's creator. Any dashboard can request a later upload.
+                other.uploads = report.distributions?.count {
+                    $0.needsUploadAuthorization && ($0.stage == .preparing || $0.operatorID == mac.id)
+                } ?? 0
                 if let message = other.message(on: mac.name, uncertain: true) { sentences.append(message) }
             }
             return sentences.isEmpty ? nil : sentences.joined(separator: " ")
@@ -987,7 +1005,9 @@ final class PairedMacs: MacList {
             updatePairings(next)
             pairingMessage = nil
             removalReport = notice
-            if notice != nil { showRemovalNotice(for: mac.name, role: role, hostID: mac.hostID) }
+            if notice != nil {
+                showRemovalNotice(for: role == .manager ? .runner(hostID: mac.hostID) : .host, named: mac.name)
+            }
         } catch {
             pairingMessage = ["Could not remove \(mac.name): \(error.localizedDescription)", notice].compactMap { $0 }.joined(separator: " ")
         }

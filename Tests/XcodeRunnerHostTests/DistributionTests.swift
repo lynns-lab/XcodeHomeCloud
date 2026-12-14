@@ -147,6 +147,37 @@ struct DistributionTests {
         }
     }
 
+    @Test func removingAHostWarnsUntilTheTestFlightUploadStarts() throws {
+        var archive = run()
+        let host = PairedMac(pairing: HostPairing(id: archive.operatorID, name: "Studio", key: Data(count: 32)), hostID: UUID())
+        let store = MemorySecretStore()
+        try store.write(JSONEncoder().encode([host]))
+        let dashboard = PairedMacs(store: store, name: "Laptop", role: .dashboard, browses: false)
+        let settings = try #require(dashboard.settings(of: host.id))
+        func impact(_ run: DistributionRun) -> String? {
+            settings.lastRuns.distributions = [run]
+            return dashboard.removalImpact(of: host.listed)
+        }
+
+        let warning = "1 TestFlight upload may stop."
+        #expect(impact(archive) == nil)
+        archive.plan.delivery = .standard
+        #expect(impact(archive) == warning)
+        archive.stage = .preparing
+        #expect(impact(archive) == warning)
+        archive.stage = .sending
+        #expect(impact(archive) == nil)
+
+        var other = run()
+        other.plan.delivery = .internalOnly
+        #expect(impact(other) == nil)
+        // This dashboard can request an upload of another dashboard's archive, even on the first attempt.
+        other.stage = .preparing
+        #expect(impact(other) == warning)
+        other.attempts = 1
+        #expect(impact(other) == warning)
+    }
+
     @Test func archiveShowsWaitReasonsAndRunnerBeforeCompletion() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
