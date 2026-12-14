@@ -156,6 +156,24 @@ struct ActionJobLayoutTests {
         #expect(details.expandedMatrices.isEmpty)
     }
 
+    @MainActor @Test func keepsTheSelectedMatrixCollapsedUntilTheJobIsSelectedAgain() async {
+        let details = ActionDetails()
+        let jobs = [job(1, "Build"), job(2, "iOS", conclusion: "failure"), job(3, "macOS")]
+        let graph = graph(.init(id: "build", jobIDs: [1], needs: []),
+                          .init(id: "test", jobIDs: [2, 3], needs: ["build"]))
+        await details.watch { _ in .actionJobs(jobs, dependencies: graph) }
+        #expect(details.expandedMatrices == ["test"])
+        details.activate(.matrix("test"))
+        #expect(details.selectedJobID == 2)
+        #expect(details.expandedMatrices.isEmpty)
+
+        await details.watch { _ in .actionJobs(jobs.reversed(), dependencies: graph) }
+        #expect(details.selectedJobID == 2)
+        #expect(details.expandedMatrices.isEmpty)
+        details.activate(.job(2))
+        #expect(details.expandedMatrices == ["test"])
+    }
+
     @MainActor @Test func expandsWhenTheSelectedJobGainsAnotherMatrixMember() async {
         let details = ActionDetails()
         let jobs = [job(1, "Build"), job(2, "iOS", conclusion: "failure")]

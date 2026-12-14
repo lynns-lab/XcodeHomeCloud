@@ -181,13 +181,15 @@ final class ActionDetails {
     private(set) var expandedMatrices: Set<String> = []
     var selectedJobID: ActionJob.ID? {
         didSet {
-            if let selectedJobID, let matrix = dependencies?.jobs.first(where: {
-                guard let ids = $0.jobIDs else { return false }
-                return ids.count > 1 && ids.contains(selectedJobID)
-            }) {
-                expandedMatrices.insert(matrix.id)
-            }
+            if let selectedMatrixID { expandedMatrices.insert(selectedMatrixID) }
         }
+    }
+    private var selectedMatrixID: String? {
+        guard let selectedJobID else { return nil }
+        return dependencies?.jobs.first {
+            guard let ids = $0.jobIDs else { return false }
+            return ids.count > 1 && ids.contains(selectedJobID)
+        }?.id
     }
     var selectedJob: ActionJob? { jobs?.first { $0.id == selectedJobID } }
     private(set) var dependencies: ActionJobGraph?
@@ -278,8 +280,13 @@ final class ActionDetails {
                 try Task.checkCancellation()
                 guard requested == self.attempt else { continue }
                 jobs = list
+                let previousMatrixID = selectedMatrixID
                 dependencies = graph
-                selectedJobID = Self.selection(in: list, keeping: selectedJobID)
+                let selection = Self.selection(in: list, keeping: selectedJobID)
+                // Reassigning the same job would reopen a matrix the user collapsed.
+                if selection != selectedJobID || selectedMatrixID != previousMatrixID {
+                    selectedJobID = selection
+                }
                 attemptStatus = status.map { ActionStatus(status: $0, conclusion: conclusion) }
                 readAt = checked
                 hostCheck = refreshAfter.map { now().addingTimeInterval($0) }
@@ -389,27 +396,26 @@ private struct ActionRunDetails: View {
 
     var body: some View {
         let job = details.selectedJob
+        let layout = details.jobs.flatMap { ActionJobLayout(graph: details.dependencies, jobs: $0) }
         VSplitView {
-            Group {
-                if let jobs = details.jobs, let layout = ActionJobLayout(graph: details.dependencies, jobs: jobs) {
-                    ActionJobGraphView(layout: layout, details: details) {
-                        runHeader
-                        Text("Jobs").font(.headline).foregroundStyle(.secondary).padding(.top, 6)
-                        notices
-                    }
-                } else {
-                    ScrollViewReader { proxy in
-                        jobList.onChange(of: details.selectedJobID) {
-                            if let id = details.selectedJobID { proxy.scrollTo(id) }
-                        }
+            if let layout {
+                ActionJobGraphView(layout: layout, details: details) {
+                    runHeader
+                    Text("Jobs").font(.headline).foregroundStyle(.secondary).padding(.top, 6)
+                    notices
+                }
+            } else {
+                ScrollViewReader { proxy in
+                    jobList.onChange(of: details.selectedJobID) {
+                        if let id = details.selectedJobID { proxy.scrollTo(id) }
                     }
                 }
+                .frame(minHeight: 120, idealHeight: 280, maxHeight: job == nil ? .infinity : 400)
             }
-            .frame(minHeight: 120, idealHeight: 280, maxHeight: job == nil ? .infinity : 400)
             if let job {
                 ActionJobDetail(job: job, details: details)
                     .id(job.id)
-                    .frame(minHeight: 110, maxHeight: .infinity)
+                    .frame(minHeight: 110, idealHeight: layout == nil ? nil : 200, maxHeight: .infinity)
             }
         }
     }

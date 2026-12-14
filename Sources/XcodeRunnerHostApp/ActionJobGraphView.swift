@@ -18,6 +18,7 @@ struct ActionJobGraphView<Header: View>: View {
     @FocusState private var focus: Target?
     @State private var hovered: Target?
     @State private var frames: [Target: CGRect] = [:]
+    @State private var contentHeight: CGFloat?
 
     private let width: CGFloat = 204
     private let gap: CGFloat = 48
@@ -38,6 +39,7 @@ struct ActionJobGraphView<Header: View>: View {
                         .padding(.horizontal, 14)
                         .padding(.bottom, 14)
                 }
+                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { contentHeight = $0 }
             }
             .defaultScrollAnchor(.topLeading, for: .alignment)
             .onChange(of: details.selectedJobID, initial: true) {
@@ -47,6 +49,7 @@ struct ActionJobGraphView<Header: View>: View {
                 if let focus { proxy.scrollTo(focus) }
             }
         }
+        .frame(minHeight: 120, idealHeight: contentHeight, maxHeight: contentHeight ?? .infinity)
     }
 
     private var graph: some View {
@@ -104,16 +107,12 @@ struct ActionJobGraphView<Header: View>: View {
     @ViewBuilder private func group(_ box: ActionJobLayout.Box) -> some View {
         if case .matrix(let name) = box.id {
             let expanded = details.expandedMatrices.contains(name)
-            let selected = box.contains(details.selectedJobID)
+            let selected = !expanded && box.contains(details.selectedJobID)
             let summary = box.summary
             VStack(spacing: 6) {
-                button(box.id, in: box.id, needs: box.needs) {
-                    if selected, let id = details.selectedJobID {
-                        focus = .job(id)
-                    } else {
-                        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.18)) {
-                            details.activate(box.id)
-                        }
+                button(box.id, in: box.id, selected: selected, needs: box.needs) {
+                    withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.18)) {
+                        details.activate(box.id)
                     }
                 } label: {
                     VStack(alignment: .leading, spacing: 4) {
@@ -122,15 +121,15 @@ struct ActionJobGraphView<Header: View>: View {
                             Text(name).font(.headline).lineLimit(1).truncationMode(.middle)
                             Text("(\(box.jobs.count))").foregroundStyle(.secondary).fixedSize()
                             Spacer(minLength: 0)
-                            Image(systemName: selected ? "scope" : expanded ? "chevron.down" : "chevron.right")
+                            Image(systemName: expanded ? "chevron.down" : "chevron.right")
                                 .font(.caption.bold()).accessibilityHidden(true)
                         }
-                        Text(summary).font(.caption).lineLimit(2, reservesSpace: true)
+                        Text(summary).font(.caption).lineLimit(2)
                     }
                 }
                 .help("\(name) (\(box.jobs.count))\n\(summary)")
                 .accessibilityLabel("\(name), \(box.jobs.count) jobs, \(summary), \(expanded ? "expanded" : "collapsed")")
-                .accessibilityHint(selected ? "Show selected job." : expanded ? "Collapse jobs." : "Expand jobs.")
+                .accessibilityHint(expanded ? "Collapse jobs." : "Expand jobs.")
                 if expanded {
                     ForEach(box.jobs) { job in
                         jobButton(job, in: box.id, needs: box.needs)
@@ -143,7 +142,7 @@ struct ActionJobGraphView<Header: View>: View {
     }
 
     private func jobButton(_ job: ActionJob, in group: Target, needs: [String]) -> some View {
-        button(.job(job.id), in: group, needs: needs) {
+        button(.job(job.id), in: group, selected: job.id == details.selectedJobID, needs: needs) {
             details.activate(.job(job.id))
         } label: {
             VStack(alignment: .leading, spacing: 4) {
@@ -165,9 +164,8 @@ struct ActionJobGraphView<Header: View>: View {
         .help(job.name)
     }
 
-    private func button<Label: View>(_ id: Target, in group: Target, needs: [String],
+    private func button<Label: View>(_ id: Target, in group: Target, selected: Bool, needs: [String],
                                      action: @escaping () -> Void, @ViewBuilder label: () -> Label) -> some View {
-        let selected = id == details.selectedJobID.map(Target.job)
         let shape = RoundedRectangle(cornerRadius: 9)
         return Button(action: action) {
             label()
