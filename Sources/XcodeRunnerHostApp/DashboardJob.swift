@@ -388,6 +388,25 @@ struct JobStatusView: View {
     }
 }
 
+extension HostRun {
+    func submittingMac(for pairingID: HostPairing.ID) -> String {
+        guard id.dashboard != pairingID else { return dashboard }
+        // HostPane.macName uses "This Mac" when the submitting Mac has no name.
+        let name = dashboard.trimmingCharacters(in: .whitespacesAndNewlines)
+        return name.isEmpty || name == "This Mac" ? "another Mac" : dashboard
+    }
+
+    func stopInstructions(for pairingID: HostPairing.ID, hasDashboardJob: Bool, local: LocalRun?) -> String? {
+        guard !hasDashboardJob, finishedAt == nil, state != .collecting else { return nil }
+        if id.dashboard != pairingID {
+            return "This run started from \(submittingMac(for: pairingID)). To stop it, use that Mac."
+        }
+        // A saved plan identifies a dashboard run. Results can arrive before the next history update.
+        guard local == nil else { return nil }
+        return "This run started outside the app on this Mac. To stop it, cancel the original command or task."
+    }
+}
+
 struct RunResultsView: View {
     let run: HostRun
     let host: PairedMac
@@ -400,8 +419,11 @@ struct RunResultsView: View {
 
     var body: some View {
         Section("Results") {
+            if error == nil, let instructions = run.stopInstructions(for: host.id, hasDashboardJob: job != nil, local: local) {
+                Text(instructions).foregroundStyle(.secondary)
+            }
             if run.id.dashboard != host.id {
-                Text("Logs and result files stay on \(run.dashboard).").foregroundStyle(.secondary)
+                Text("Logs and result files stay on \(run.submittingMac(for: host.id)).").foregroundStyle(.secondary)
             } else {
                 if let plan = job?.plan ?? local?.plan, job?.task == nil {
                     Button("Run Again…", systemImage: "arrow.clockwise") { rerun(plan) }

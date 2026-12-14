@@ -682,7 +682,7 @@ struct RunsView: View {
                 } label: {
                     Text(run.project).font(.headline)
                 }
-                LabeledContent("Submitted by", value: run.dashboard)
+                LabeledContent("Submitted by", value: run.submittingMac(for: host.id))
                 if let runner = run.runner { LabeledContent("Runner", value: runner) }
                 if let cache = run.compilationCache {
                     LabeledContent("Compilation cache hits", value: cache.summary).monospacedDigit()

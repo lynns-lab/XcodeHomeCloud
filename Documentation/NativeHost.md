@@ -58,9 +58,11 @@ When you return to **Runs** on the same host, the dashboard keeps your search, f
 
 Open a run to follow its progress. On the Mac where you started the run in the dashboard, choose **Stop** to cancel it or **Run Again…** to review the options and submit the current contents of the checkout. Once the command exits, **Cancel Transfer…** discards an incomplete download after confirmation. Other paired Macs can see the status and timing. Logs, test results and workflow artifacts stay on the submitting Mac.
 
+If you started a run on another Mac, use that Mac to stop it. For a run you started outside the app on this Mac, cancel the CLI command or Swift task that started it. To rerun a CLI command, repeat it in Terminal.
+
 For a local workflow, **Results** lists every job, including skipped jobs and allowed failures. A failed job shows the step and its last few lines of output when available. A workflow in which every job was skipped appears as **Skipped**.
 
-The dashboard saves files under `XcodeRunnerOutput` at the checkout root. The CLI uses the output folder you specify. Use the CLI to stop or repeat a run you started there.
+The dashboard saves files under `XcodeRunnerOutput` at the checkout root. The CLI uses the output folder you specify.
 
 The dashboard and CLI index returned files in the submitting Mac’s caches. If the cache is cleared, use Finder to open the original output. If the results folder is missing, **Results** shows its original path. After you restore the folder or fix its permissions, click **Check Again**.
 

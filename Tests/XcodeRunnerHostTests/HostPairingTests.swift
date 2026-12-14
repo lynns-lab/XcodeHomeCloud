@@ -3037,6 +3037,39 @@ struct HostPairingTests {
         #expect(!LocalRun(folders: nil, plan: RunPlan()).usedCommandLine)
     }
 
+    @Test func stopInstructionsIdentifyWhereTheRunStarted() {
+        let dashboard = HostPairing(id: UUID(), name: "Laptop", key: Data())
+        let operation = RemoteOperation(repository: "App", name: "App", directory: "", command: .xcode(.init(.test)))
+        var run = HostRun(operation: operation, dashboard: dashboard)
+        run.runner = "Mini"
+        run.state = .running
+        let other = UUID()
+        #expect(run.stopInstructions(for: dashboard.id, hasDashboardJob: true, local: nil) == nil)
+        #expect(run.stopInstructions(for: dashboard.id, hasDashboardJob: false, local: nil) ==
+            "This run started outside the app on this Mac. To stop it, cancel the original command or task.")
+        #expect(run.stopInstructions(for: other, hasDashboardJob: false, local: nil) ==
+            "This run started from Laptop. To stop it, use that Mac.")
+
+        for local in [LocalRun(folders: nil, plan: RunPlan()), LocalRun(folders: [], plan: nil), LocalRun(folders: nil, plan: nil)] {
+            #expect(run.stopInstructions(for: dashboard.id, hasDashboardJob: false, local: local) == nil)
+        }
+        run.state = .collecting
+        #expect(run.stopInstructions(for: other, hasDashboardJob: false, local: nil) == nil)
+        run.state = .succeeded
+        run.finishedAt = .now
+        #expect(run.stopInstructions(for: dashboard.id, hasDashboardJob: false, local: nil) == nil)
+        #expect(run.stopInstructions(for: other, hasDashboardJob: false, local: nil) == nil)
+    }
+
+    @Test(arguments: ["", "This Mac"])
+    func stopInstructionsDoNotMistakeAnUnnamedDashboardForThisMac(_ name: String) {
+        let dashboard = HostPairing(id: UUID(), name: name, key: Data())
+        let operation = RemoteOperation(repository: "App", name: "App", directory: "", command: .xcode(.init(.build)))
+        let run = HostRun(operation: operation, dashboard: dashboard)
+        #expect(run.stopInstructions(for: UUID(), hasDashboardJob: false, local: nil) ==
+            "This run started from another Mac. To stop it, use that Mac.")
+    }
+
     @Test func missingResultFoldersCanBeReadAgainAfterRestoringThem() async throws {
         let folder = URL.temporaryDirectory.appending(path: UUID().uuidString)
         do {
