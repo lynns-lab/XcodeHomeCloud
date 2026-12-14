@@ -50,6 +50,8 @@ final class RunBrowser {
     @ObservationIgnored private var actionUpdates: ActionUpdates?
 
     @MainActor private final class ActionUpdates {
+        var cycle = 0
+        var hasSuccessfulRead = false
         var inFlight = Set<ActionsView.Source.ID>()
         var waitingForBatch = Set<ActionsView.Source.ID>()
         var pending: [ActionsView.Source.ID: ActionList] = [:]
@@ -196,6 +198,7 @@ final class RunBrowser {
         let rows: [Item]
         let current: Item?
         let selection: Selection
+        let submissionMessage: String?
 
         var visibleID: ID? {
             guard let id = current?.id, rows.contains(where: { $0.id == id }) else { return nil }
@@ -227,7 +230,18 @@ final class RunBrowser {
         if let current { resolved = .run(current.id) }
         else if case .run = selection { resolved = .none }
         else { resolved = selection }
-        return History(rows: rows, current: current, selection: resolved)
+
+        let submissionMessage: String?
+        if case .submitted(.mac(let id)) = resolved, let job = jobs.first(where: { $0.id == id }),
+           job.task == nil, job.exitCode == nil {
+            // A lost connection can also end the task without an exit code. Keep the selection for a later report.
+            submissionMessage = "\(job.status)."
+        } else if case .submitted = resolved {
+            submissionMessage = "Run details will appear when the host reports this run."
+        } else {
+            submissionMessage = nil
+        }
+        return History(rows: rows, current: current, selection: resolved, submissionMessage: submissionMessage)
     }
 
     func show(_ report: RunReport, selectionAtRequest: Selection, at date: Date = .now) {
@@ -279,12 +293,11 @@ final class RunBrowser {
     }
 
     private func readActions(
-        _ id: ActionsView.Source.ID, updates: ActionUpdates, now: @MainActor () -> Date,
+        _ id: ActionsView.Source.ID, updates: ActionUpdates, cycle: Int, now: @MainActor () -> Date,
         fetch: @MainActor (Int) async throws -> HostLinkReply
     ) async {
         guard !Task.isCancelled, actionUpdates === updates else { return }
         let list: ActionList
-        let delay: TimeInterval?
         do {
             guard case .actionRuns(let runs, let refreshAfter, let readAt) = try await fetch(id.repository) else {
                 throw HostLinkError.unexpectedReply
@@ -292,20 +305,26 @@ final class RunBrowser {
             guard !Task.isCancelled, actionUpdates === updates else { return }
             list = ActionList(completedAt: now(), runs: runs, readAt: readAt, error: nil)
             manualRefreshOnly = refreshAfter == nil
-            delay = refreshAfter
+            if let refreshAfter, cycle == updates.cycle {
+                // A full refresh before the last cache expires would trigger another round for each expiry.
+                let date = list.completedAt.addingTimeInterval(refreshAfter)
+                if updates.hasSuccessfulRead, let nextActionCheck {
+                    self.nextActionCheck = max(nextActionCheck, date)
+                } else {
+                    nextActionCheck = date
+                }
+                updates.hasSuccessfulRead = true
+            } else if manualRefreshOnly {
+                nextActionCheck = nil
+            }
         } catch {
             guard !Task.isCancelled, actionUpdates === updates else { return }
             let previous = actions[id]
             list = ActionList(completedAt: now(), runs: previous?.runs ?? [], readAt: previous?.readAt,
                               error: error.localizedDescription)
-            delay = manualRefreshOnly ? nil : 30
-        }
-
-        if let delay {
-            let date = list.completedAt.addingTimeInterval(delay)
-            nextActionCheck = min(nextActionCheck ?? date, date)
-        } else {
-            nextActionCheck = nil
+            if cycle == updates.cycle, !manualRefreshOnly, nextActionCheck == nil {
+                nextActionCheck = list.completedAt.addingTimeInterval(30)
+            }
         }
 
         updates.inFlight.remove(id)
@@ -346,12 +365,14 @@ final class RunBrowser {
                 if let nextActionCheck, nextActionCheck <= date {
                     publish(updates)
                     self.nextActionCheck = nil
-                    // Requests still waiting on the host will publish their own results when they arrive.
+                    // Older requests still publish their results, but only this cycle schedules the next check.
+                    updates.cycle += 1
+                    updates.hasSuccessfulRead = false
                     updates.waitingForBatch = ids.subtracting(updates.inFlight)
                     updates.inFlight = ids
                     for id in updates.waitingForBatch {
-                        group.addTask {
-                            await self.readActions(id, updates: updates, now: now, fetch: fetch)
+                        group.addTask { [cycle = updates.cycle] in
+                            await self.readActions(id, updates: updates, cycle: cycle, now: now, fetch: fetch)
                             return nil
                         }
                     }
@@ -360,7 +381,7 @@ final class RunBrowser {
                 }
 
                 guard !updates.inFlight.isEmpty || nextActionCheck != nil else { return }
-                // A late reply can move the next check earlier while the previous timer is still asleep.
+                // An earlier timer may still wake us. Recheck the current deadline before sending requests.
                 if let deadline = [updates.publishAt, nextActionCheck].compactMap({ $0 }).min(),
                    deadline < wakeAt ?? .distantFuture {
                     wakeAt = deadline
@@ -565,8 +586,8 @@ struct RunsView: View {
                             .id(ActionDetailID(id: current.id, attempt: item.run.runAttempt,
                                                status: item.run.status, conclusion: item.run.conclusion))
                     }
-                } else if case .submitted = history.selection {
-                    Text("Run details will appear when the host reports this run.").foregroundStyle(.secondary)
+                } else if let message = history.submissionMessage {
+                    Text(message).foregroundStyle(.secondary)
                 } else if !rows.isEmpty {
                     ContentUnavailableView("Select a run", systemImage: "play.rectangle")
                 } else if (browser.source != .github && report == nil && browser.failure == nil) ||

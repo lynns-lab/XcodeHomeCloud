@@ -225,14 +225,16 @@ struct GitHubHostSettingsTests {
         private var replies: [Int: AsyncStream<HostLinkReply>.Continuation] = [:]
         private var timers: [(Date, AsyncStream<Void>.Continuation)] = []
 
+        func sleep(until date: Date) async {
+            guard date > now else { return }
+            let (stream, timer) = AsyncStream<Void>.makeStream()
+            timers.append((date, timer))
+            for await _ in stream { break }
+        }
+
         func watch(_ browser: RunBrowser, _ sources: [ActionsView.Source]) -> Task<Void, Never> {
             Task {
-                await browser.watchActions(sources, now: { self.now }, sleepUntil: { date in
-                    guard date > self.now else { return }
-                    let (stream, timer) = AsyncStream<Void>.makeStream()
-                    self.timers.append((date, timer))
-                    for await _ in stream { break }
-                }) { id in
+                await browser.watchActions(sources, now: { self.now }, sleepUntil: sleep(until:)) { id in
                     let (stream, reply) = AsyncStream<HostLinkReply>.makeStream()
                     #expect(self.replies[id] == nil)
                     self.replies[id] = reply
@@ -268,6 +270,44 @@ struct GitHubHostSettingsTests {
          .init(login: "owner", repository: .init(id: 2, fullName: "owner/Library"))]
     }
 
+    @Test func staggeredActionCacheExpirationsNeedOnlyOneRequestPerRepositoryPerInterval() async throws {
+        let sources = (1...4).map {
+            ActionsView.Source(login: "owner", repository: .init(id: $0, fullName: "owner/App\($0)"))
+        }
+        let browser = RunBrowser()
+        let reads = ActionReads()
+        let interval: TimeInterval = 30
+        var cache: [Int: (readAt: Date, run: ActionRun)] = [:]
+        let watch = Task {
+            await browser.watchActions(sources, now: { reads.now }, sleepUntil: reads.sleep(until:)) { id in
+                reads.requests.append(id)
+                if let cached = cache[id] {
+                    let remaining = interval - reads.now.timeIntervalSince(cached.readAt)
+                    if remaining > 0 {
+                        return .actionRuns([cached.run], refreshAfter: remaining, readAt: cached.readAt)
+                    }
+                } else {
+                    // The host fills the four caches one at a time.
+                    reads.advance(by: 0.25)
+                }
+                let run = action(Int64(reads.requests.count))
+                cache[id] = (reads.now, run)
+                return .actionRuns([run], refreshAfter: interval, readAt: reads.now)
+            }
+        }
+        defer { watch.cancel() }
+        try await waitUntil { !browser.loadingActions(in: sources) }
+        let end = reads.now.addingTimeInterval(2 * interval)
+        while let next = browser.nextActionCheck, next <= end {
+            let count = reads.requests.count
+            reads.advance(by: next.timeIntervalSince(reads.now))
+            try await waitUntil { reads.requests.count == count + sources.count && browser.nextActionCheck != nil }
+        }
+        for source in sources {
+            #expect(reads.requests.count { $0 == source.repository.id } == 3)
+        }
+    }
+
     @Test func actionRefreshKeepsFailuresAndFollowsTheSelectedRunAcrossAttempts() async throws {
         let sources = actionSources
         let app = sources[0], library = sources[1]
@@ -284,7 +324,8 @@ struct GitHubHostSettingsTests {
         #expect(first.visibleID == .github(app.id, 7))
         browser.selection = first.selection
 
-        reads.advance(by: 30)
+        #expect(browser.nextActionCheck == reads.now.addingTimeInterval(60))
+        reads.advance(by: 60)
         try await waitUntil { reads.requests.count == 4 }
         try reads.reply(1, .actionRuns([action(8), action(7, attempt: 2, conclusion: "cancelled")], refreshAfter: 90))
         try await waitUntil { browser.nextActionCheck == reads.now.addingTimeInterval(90) }
@@ -297,7 +338,7 @@ struct GitHubHostSettingsTests {
         guard case .github(let current) = updated.current else { throw HostLinkError.unexpectedReply }
         #expect(current.run.id == 7 && current.run.runAttempt == 2)
         #expect(browser.actionErrors(in: sources) == ["owner/Library: Unavailable"])
-        #expect(browser.nextActionCheck == reads.now.addingTimeInterval(30))
+        #expect(browser.nextActionCheck == reads.now.addingTimeInterval(90))
         browser.filter = .active
         let filtered = browser.history(in: sources)
         #expect(filtered.rows.map(\.id) == [.github(app.id, 8), .github(library.id, 6)])
@@ -305,7 +346,7 @@ struct GitHubHostSettingsTests {
         browser.filter = .failed
         #expect(browser.history(in: sources).visibleID == first.visibleID)
 
-        reads.advance(by: 30)
+        reads.advance(by: 90)
         try await waitUntil { reads.requests.count == 6 }
         try reads.reply(1, .actionRuns([action(8, conclusion: "action_required"), action(5, conclusion: "stale")], refreshAfter: 60))
         try reads.reply(2, .actionRuns([], refreshAfter: 30))
@@ -315,6 +356,25 @@ struct GitHubHostSettingsTests {
         #expect(expired.selection == .none && expired.current == nil)
         browser.filter = .attention
         #expect(browser.history(in: sources).rows.map(\.id) == [.github(app.id, 8)])
+    }
+
+    @Test func aSuccessfulReadReplacesTheRetryTimeEvenAfterTheBatchAppears() async throws {
+        let sources = actionSources
+        let browser = RunBrowser()
+        let reads = ActionReads()
+        let watch = reads.watch(browser, sources)
+        defer { watch.cancel() }
+        try await waitUntil { reads.requests.count == 2 }
+        try reads.reply(1, .refused("Unavailable"))
+        try await waitUntil { browser.nextActionCheck == reads.now.addingTimeInterval(30) }
+        reads.advance(by: 2)
+        try await waitUntil { !browser.actionErrors(in: sources).isEmpty }
+        try reads.reply(2, .actionRuns([action(7)], refreshAfter: 12.5))
+        try await waitUntil { !browser.loadingActions(in: sources) }
+        #expect(browser.nextActionCheck == reads.now.addingTimeInterval(12.5))
+        reads.advance(by: 12.5)
+        try await waitUntil { reads.requests.count == 4 }
+        #expect(reads.requests.suffix(2).sorted() == [1, 2])
     }
 
     @Test func actionListsWithoutARefreshIntervalWaitForManualRefresh() async {
@@ -337,7 +397,26 @@ struct GitHubHostSettingsTests {
         #expect(browser.nextActionCheck == nil)
     }
 
-    @Test func slowActionReadsDoNotDelayOtherResultsOrTheirNextCheck() async throws {
+    @Test func aLateReplyFromAnOlderHostStopsAutomaticRetries() async throws {
+        let sources = actionSources
+        let browser = RunBrowser()
+        let reads = ActionReads()
+        let watch = reads.watch(browser, sources)
+        defer { watch.cancel() }
+        try await waitUntil { reads.requests.count == 2 }
+        try reads.reply(1, .refused("Unavailable"))
+        try await waitUntil { browser.nextActionCheck != nil }
+        reads.advance(by: 30)
+        try await waitUntil { reads.requests.count == 3 }
+        try reads.reply(2, .actionRuns([action(7)]))
+        try await waitUntil { !browser.loadingActions(in: sources) }
+        try reads.reply(1, .refused("Still unavailable"))
+        try await waitUntil { browser.actionErrors(in: sources) == ["owner/App: Still unavailable"] }
+        #expect(browser.nextActionCheck == nil)
+    }
+
+    @Test(arguments: [12.5, 120.0])
+    func slowActionReadsDoNotDelayOtherResultsOrRescheduleALaterCycle(delay: TimeInterval) async throws {
         let sources = actionSources
         let browser = RunBrowser()
         let reads = ActionReads()
@@ -359,11 +438,12 @@ struct GitHubHostSettingsTests {
         #expect(reads.requests.dropFirst(2) == [1])
         try reads.reply(1, .actionRuns([action(8)], refreshAfter: 60))
         try await waitUntil { browser.history(in: sources).visibleID == .github(sources[0].id, 8) }
+        let secondCheck = reads.now.addingTimeInterval(60)
         reads.advance(by: 10)
-        try reads.reply(2, .actionRuns([action(9)], refreshAfter: 12.5))
+        try reads.reply(2, .actionRuns([action(9)], refreshAfter: delay))
         try await waitUntil { browser.history(in: sources).rows.count == 2 }
-        #expect(browser.nextActionCheck == reads.now.addingTimeInterval(12.5))
-        reads.advance(by: 12.5)
+        #expect(browser.nextActionCheck == secondCheck)
+        reads.advance(by: 50)
         try await waitUntil { reads.requests.count >= 5 }
         #expect(reads.requests.suffix(2).sorted() == [1, 2])
     }
@@ -445,7 +525,7 @@ struct GitHubHostSettingsTests {
         let browser = RunBrowser()
         let reads = ActionReads()
         let readAt = reads.now.addingTimeInterval(-600)
-        let resume = reads.now.addingTimeInterval(repositories == 1 ? 900 : 120)
+        let resume = reads.now.addingTimeInterval(900)
         let interval: TimeInterval = repositories == 1 ? 30 : 60
         let watch = reads.watch(browser, sources)
         defer { watch.cancel() }

@@ -2480,13 +2480,32 @@ struct HostPairingTests {
         try Data("Package.swift\n".utf8).write(to: ignore)
         let checkout = try await Checkout.containing(source.deletingLastPathComponent())
         await #expect(throws: RemoteOperationFailure.self) { try await checkout.requireBuildSource(source) }
+        let jobs = DashboardJobs()
+        let browser = RunBrowser()
+        let rejected = jobs.submit(plan, to: shown, installation: installation) { _ in
+            Issue.record("Checkout validation should fail before connecting to the host.")
+            return endpoint
+        }
+        browser.selection = .submitted(.mac(rejected.id))
+        await rejected.task?.value
+        #expect(rejected.issue?.contains("Package.swift") == true)
+        #expect(browser.history(in: [], jobs: jobs.jobs).submissionMessage == "Could not complete run.")
+
         try FileManager.default.removeItem(at: ignore)
-        let job = DashboardJob(plan: plan, host: shown)
-        job.start(installation: installation, endpoint: { _ in endpoint })
+        let job = jobs.submit(plan, to: shown, installation: installation, endpoint: { _ in endpoint })
+        browser.selection = .submitted(.mac(job.id))
         await job.task?.value
         #expect(job.exitCode == 3)
         #expect(job.output.contains("--package=. --scheme=App --destination=platform=macOS"))
-        #expect(await host.operations.history.report().runs.first?.id == job.id)
+        let pending = browser.history(in: [], jobs: jobs.jobs)
+        #expect(pending.selection == .submitted(.mac(job.id)))
+        #expect(pending.submissionMessage == "Run details will appear when the host reports this run.")
+        let report = await host.operations.history.report()
+        #expect(report.runs.first?.id == job.id)
+        browser.show(report, selectionAtRequest: pending.selection)
+        let arrived = browser.history(in: [], jobs: jobs.jobs)
+        #expect(arrived.current?.id == .mac(job.id))
+        #expect(arrived.submissionMessage == nil)
         let file = LocalRun.file(for: job.id, in: installation)
         let local = try JSONDecoder().decode(LocalRun.self, from: Data(contentsOf: file))
         let folder = try #require(local.folders?.first)
