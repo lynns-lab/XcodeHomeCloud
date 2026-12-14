@@ -73,8 +73,11 @@ package struct ArchiveTools {
         if truncated, let end = text.range(of: #"-----END [A-Z ]*PRIVATE KEY-----"#, options: .regularExpression) {
             text.replaceSubrange(..<end.upperBound, with: "***")
         }
+        let credentialName = #"(?:token|password|secret|api[_-]?key)"#
+        let assignment = #"\#(credentialName)["']?\s*\\?[=:]"#
+        let argument = #"(?:^|\h)-[\w-]*\#(credentialName)\h+\S"#
         text = text.replacingOccurrences(
-            of: #"(?im)^.*(?:authorization:|bearer\s+|(?:token|password|secret|api[_-]?key)["']?\s*[=:]|https?://[^\s/]+@|gh[pousr]_|github_pat_).*$"#,
+            of: #"(?im)^.*(?:authorization:|bearer\s+|\#(assignment)|\#(argument)|https?://[^\s/]+@|gh[pousr]_|github_pat_).*$"#,
             with: "***", options: .regularExpression)
         return ArchiveOutput(step: step, truncated: truncated, text: text)
     }

@@ -400,12 +400,23 @@ struct DistributionTests {
         echo 'Authorization: Bearer hiddenToken'
         echo 'API_KEY=hiddenValue'
         echo 'PASSWORD=hiddenPassword'
+        printf '%s\\n' 'API_KEY\\=hiddenValue' 'PASSWORD\\:hiddenPassword'
+        echo 'tool --token=hiddenToken'
+        echo 'tool --token hiddenToken'
+        echo 'tool --auth-token hiddenToken'
+        echo 'tool --password hiddenPassword'
+        echo '-password hiddenPassword'
+        echo 'tool --api-key hiddenKey'
+        echo 'tool --client-secret hiddenSecret'
         echo 'https://user:hiddenPassword@example.org'
         echo '-----BEGIN PRIVATE KEY-----'
         echo 'hiddenKey'
         echo '-----END PRIVATE KEY-----'
         echo 'Building Project'
+        echo 'tool -p argument'
         echo 'Project.swift:12: error: missing argument' >&2
+        echo "error: unexpected token '}'" >&2
+        echo "expected ':' after token" >&2
         exit 65
         """)
         defer { listener.cancel() }
@@ -437,6 +448,8 @@ struct DistributionTests {
         let output = try #require(reply.output)
         #expect(try restored.output(for: failed.id, settings: host) == output)
         #expect(output.contains("Building Project") && output.contains("Project.swift:12: error: missing argument"))
+        #expect(output.contains("tool -p argument"))
+        #expect(output.contains("error: unexpected token '}'") && output.contains("expected ':' after token"))
         #expect(!output.contains("First line") && !output.contains("hidden") && !output.contains("0000"))
         #expect(output.utf8.count <= 64 * 1024)
         await #expect(throws: HostSettingsError.self) { try await restored.answer(.output(failed.id), from: UUID(), settings: host) }
