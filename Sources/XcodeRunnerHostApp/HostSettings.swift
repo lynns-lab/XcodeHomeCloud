@@ -211,6 +211,8 @@ extension HostExecutionPool.Status {
 extension HostSettingsReport {
     var workloadStatuses: [String: HostExecutionPool.Status] { additionalPoolStatus }
 
+    var needsXcodePlaceholder: Bool { xcodeError != nil && savedDeveloperDirectory == nil }
+
     /// Whether Save saves every pool setting, because the pool has none saved.
     var isNewPool: Bool { poolStatus == nil && poolError == nil }
 
@@ -298,18 +300,21 @@ struct HostSettingsReport: Codable, Equatable, Sendable {
     let hostState: HostState
     let isPaused: Bool
     let runnerLabels: [String]
+    let runnerLabelsReadError: String?
     let environmentLabels: [String]?
     let runners: [RunnerSettingsRow]
     let runnerScanError: String?
     let poolStatus: HostExecutionPool.Status?
     let hasLoadedPoolStatus: Bool
     let poolError: String?
+    let defaultPoolError: String?
     let simulatorPoolError: String?
     let configurationCleanupError: String?
     let savedStorageDirectory: URL?
     let activeStorageDirectory: URL?
     let externalVolumes: [RunnerVolume]?
     let storageError: String?
+    let storageReadError: String?
     let savedDeveloperDirectory: URL?
     let installedXcodes: [InstalledXcode]
     let savedXcodeIsMissing: Bool
@@ -338,18 +343,21 @@ struct HostSettingsReport: Codable, Equatable, Sendable {
         hostState = settings.hostState
         isPaused = settings.isPaused
         runnerLabels = settings.runnerLabels
+        runnerLabelsReadError = settings.runnerLabelsReadError
         environmentLabels = settings.registeredEnvironmentLabels
         runners = settings.runners
         runnerScanError = settings.runnerScanError
         poolStatus = settings.poolStatus
         hasLoadedPoolStatus = settings.hasLoadedPoolStatus
         poolError = settings.poolError
+        defaultPoolError = settings.defaultPoolError
         simulatorPoolError = settings.simulatorPoolError
         configurationCleanupError = settings.configurationCleanupError
         savedStorageDirectory = settings.savedStorageDirectory
         activeStorageDirectory = settings.activeStorageDirectory
         externalVolumes = settings.externalVolumes
         storageError = settings.storageError
+        storageReadError = settings.storageReadError
         savedDeveloperDirectory = settings.savedDeveloperDirectory
         installedXcodes = settings.installedXcodes
         savedXcodeIsMissing = settings.savedXcodeIsMissing
@@ -392,52 +400,148 @@ enum RunnerSetting: CaseIterable {
     case pool, runnerLabels, xcode, buildService, storage
 }
 
-/// A refresh follows the saved value only in fields the user left alone.
+/// Editing labels, Xcode, the build service or storage marks the field as touched until a successful save,
+/// Revert or “Keep saved Xcode”. A refresh clears the mark only if the input matched a readable value in the previous report.
 @MainActor @Observable
 final class RunnerSettingsDraft {
     let save = SettingsSave<RunnerSetting>()
     var errors: [RunnerSetting: String] = [:]
     var pool = PoolSettingsDraft()
-    var runnerLabels = ""
-    var selectedXcode: String?
-    var buildService = ""
-    var storageDirectory = ""
 
-    func updateLabels(from previous: [String], to saved: [String]) {
-        if runnerLabels == RunnerLabels.text(previous) { runnerLabels = RunnerLabels.text(saved) }
+    private var touched: Set<RunnerSetting> = []
+    private var labelsText = ""
+    private var xcodePath: String?
+    private var needsXcodePlaceholder = false
+    private var buildServicePath = ""
+    private var storagePath = ""
+
+    var runnerLabels: String {
+        get { labelsText }
+        set {
+            labelsText = newValue
+            touched.insert(.runnerLabels)
+        }
     }
 
-    func updateXcode(from previous: URL?, to saved: URL?) {
-        if selectedXcode == previous?.path(percentEncoded: false) { selectedXcode = saved?.path(percentEncoded: false) }
+    var selectedXcode: String? {
+        get {
+            if xcodePath == nil, !touched.contains(.xcode), needsXcodePlaceholder {
+                return MacPaneModel.XcodeChoice.keepSaved.id
+            }
+            return xcodePath
+        }
+        set {
+            if newValue == MacPaneModel.XcodeChoice.keepSaved.id {
+                resetXcode(to: nil)
+                errors[.xcode] = nil
+            } else {
+                xcodePath = newValue
+                touched.insert(.xcode)
+            }
+        }
     }
 
-    func updateBuildService(from previous: URL?, to saved: URL?) {
-        if buildService == previous?.path(percentEncoded: false) ?? "" { buildService = saved?.path(percentEncoded: false) ?? "" }
+    var buildService: String {
+        get { buildServicePath }
+        set {
+            buildServicePath = newValue
+            touched.insert(.buildService)
+        }
     }
 
-    func updateStorage(from previous: URL?, to saved: URL?) {
-        if storageDirectory == previous?.path(percentEncoded: false) ?? "" { storageDirectory = saved?.path(percentEncoded: false) ?? "" }
+    var storageDirectory: String {
+        get { storagePath }
+        set {
+            storagePath = newValue
+            touched.insert(.storage)
+        }
+    }
+
+    func resetLabels(to labels: [String]) {
+        labelsText = RunnerLabels.text(labels)
+        touched.remove(.runnerLabels)
+    }
+
+    func resetXcode(to directory: URL?) {
+        xcodePath = directory?.path(percentEncoded: false)
+        touched.remove(.xcode)
+    }
+
+    func resetBuildService(to executable: URL?) {
+        buildServicePath = executable?.path(percentEncoded: false) ?? ""
+        touched.remove(.buildService)
+    }
+
+    func resetStorage(to directory: URL?) {
+        storagePath = directory?.path(percentEncoded: false) ?? ""
+        touched.remove(.storage)
+    }
+
+    func finishPairedSave(_ field: RunnerSetting) {
+        // Paired saves put the returned value through the input setter, which marks it as touched.
+        if errors[field] == nil { touched.remove(field) }
+    }
+
+    private func keepsEdit(_ field: RunnerSetting, wasUnreadable: Bool, matchesPrevious: Bool) -> Bool {
+        touched.contains(field) && (wasUnreadable || !matchesPrevious)
+    }
+
+    func updateLabels(from previous: [String], to saved: [String], wasUnreadable: Bool) {
+        let labels = RunnerLabels.parse(labelsText)
+        if keepsEdit(.runnerLabels, wasUnreadable: wasUnreadable, matchesPrevious: labels == previous) { return }
+        touched.remove(.runnerLabels)
+        // A trailing comma starts the next label even though it doesn't change the parsed list yet.
+        if labels != saved { labelsText = RunnerLabels.text(saved) }
+    }
+
+    func updateXcode(from previous: URL?, to saved: URL?, wasUnreadable: Bool, needsPlaceholder: Bool) {
+        needsXcodePlaceholder = needsPlaceholder
+        let matches = xcodePath == previous?.path(percentEncoded: false)
+        if keepsEdit(.xcode, wasUnreadable: wasUnreadable, matchesPrevious: matches) { return }
+        resetXcode(to: saved)
+    }
+
+    func updateBuildService(from previous: URL?, to saved: URL?, wasUnreadable: Bool) {
+        let matches = buildServicePath == previous?.path(percentEncoded: false) ?? ""
+        if keepsEdit(.buildService, wasUnreadable: wasUnreadable, matchesPrevious: matches) { return }
+        resetBuildService(to: saved)
+    }
+
+    func updateStorage(from previous: URL?, to saved: URL?, wasUnreadable: Bool) {
+        let matches = storagePath == previous?.path(percentEncoded: false) ?? ""
+        if keepsEdit(.storage, wasUnreadable: wasUnreadable, matchesPrevious: matches) { return }
+        resetStorage(to: saved)
     }
 
     func editedFields(in report: HostSettingsReport) -> Set<RunnerSetting> {
         var fields: Set<RunnerSetting> = []
         if pool.isEdited { fields.insert(.pool) }
-        if RunnerLabels.parse(runnerLabels) != report.runnerLabels { fields.insert(.runnerLabels) }
-        if selectedXcode != report.savedDeveloperDirectory?.path(percentEncoded: false) { fields.insert(.xcode) }
-        // An unread build service path can only be replaced by an edit.
-        if buildService != report.savedBuildService?.path(percentEncoded: false) ?? "" {
+        if RunnerLabels.parse(runnerLabels) != report.runnerLabels
+            || (report.runnerLabelsReadError != nil && touched.contains(.runnerLabels)) {
+            fields.insert(.runnerLabels)
+        }
+        if xcodePath != report.savedDeveloperDirectory?.path(percentEncoded: false)
+            || (report.xcodeError != nil && touched.contains(.xcode)) {
+            fields.insert(.xcode)
+        }
+        if buildService != report.savedBuildService?.path(percentEncoded: false) ?? ""
+            || (report.buildServiceError != nil && touched.contains(.buildService)) {
             fields.insert(.buildService)
         }
-        if storageDirectory != report.savedStorageDirectory?.path(percentEncoded: false) ?? "" { fields.insert(.storage) }
+        if storageDirectory != report.savedStorageDirectory?.path(percentEncoded: false) ?? ""
+            || (report.storageReadError != nil && touched.contains(.storage)) {
+            fields.insert(.storage)
+        }
         return fields
     }
 
     func revert(to report: HostSettingsReport) {
+        errors.removeAll()
         pool.revert()
-        runnerLabels = RunnerLabels.text(report.runnerLabels)
-        selectedXcode = report.savedDeveloperDirectory?.path(percentEncoded: false)
-        buildService = report.savedBuildService?.path(percentEncoded: false) ?? ""
-        storageDirectory = report.savedStorageDirectory?.path(percentEncoded: false) ?? ""
+        resetLabels(to: report.runnerLabels)
+        resetXcode(to: report.savedDeveloperDirectory)
+        resetBuildService(to: report.savedBuildService)
+        resetStorage(to: report.savedStorageDirectory)
     }
 }
 
@@ -489,8 +593,9 @@ final class HostSettingsModel {
     private(set) var pauseError: String?
     var registeredEnvironmentLabels: [String] = []
     private(set) var runnerLabels: [String] = [] {
-        didSet { runnerDraft.updateLabels(from: oldValue, to: runnerLabels) }
+        didSet { runnerDraft.updateLabels(from: oldValue, to: runnerLabels, wasUnreadable: runnerLabelsReadError != nil) }
     }
+    private(set) var runnerLabelsReadError: String?
     let runnerDraft = RunnerSettingsDraft()
     var publicVM: PublicRunnerStatus?
     var vmSetup: VMSetupStatus?
@@ -534,6 +639,7 @@ final class HostSettingsModel {
     private(set) var additionalPoolStatus: [String: HostExecutionPool.Status] = [:]
     private(set) var poolStatus: HostExecutionPool.Status?
     private(set) var poolError: String?
+    private(set) var defaultPoolError: String?
     private(set) var simulatorPoolError: String?
     private(set) var configurationCleanupError: String?
     private(set) var hasLoadedPoolStatus = false
@@ -546,17 +652,22 @@ final class HostSettingsModel {
     }
 
     private(set) var storageError: String?
+    private(set) var storageReadError: String?
     private(set) var savedStorageDirectory: URL? {
-        didSet { runnerDraft.updateStorage(from: oldValue, to: savedStorageDirectory) }
+        didSet { runnerDraft.updateStorage(from: oldValue, to: savedStorageDirectory, wasUnreadable: storageReadError != nil) }
     }
     private(set) var savedDeveloperDirectory: URL? {
-        didSet { runnerDraft.updateXcode(from: oldValue, to: savedDeveloperDirectory) }
+        didSet {
+            runnerDraft.updateXcode(
+                from: oldValue, to: savedDeveloperDirectory, wasUnreadable: xcodeError != nil, needsPlaceholder: false
+            )
+        }
     }
     private(set) var installedXcodes: [InstalledXcode] = []
     private(set) var savedXcodeIsMissing = false
     private(set) var xcodeError: String?
     private(set) var savedBuildService: URL? {
-        didSet { runnerDraft.updateBuildService(from: oldValue, to: savedBuildService) }
+        didSet { runnerDraft.updateBuildService(from: oldValue, to: savedBuildService, wasUnreadable: buildServiceError != nil) }
     }
     private(set) var savedBuildServiceIsMissing = false
     private(set) var buildServiceError: String?
@@ -643,12 +754,7 @@ final class HostSettingsModel {
         refreshJobOptions()
         refreshXcodes()
         refreshBuildService()
-        do {
-            runnerLabels = try installation.runnerLabels()
-            runnerDraft.runnerLabels = RunnerLabels.text(runnerLabels)
-        } catch {
-            runnerDraft.errors[.runnerLabels] = "Could not read the runner labels: \(error.localizedDescription)"
-        }
+        refreshRunnerLabels()
         // The Macs paired with this Mac read and change its settings through the owner of this Mac's window.
         self.management.settings = self
         self.managedMacs.managingHost = self
@@ -697,6 +803,15 @@ final class HostSettingsModel {
         restartHost?()
     }
 
+    private func refreshRunnerLabels() {
+        do {
+            runnerLabels = try installation.runnerLabels()
+            runnerLabelsReadError = nil
+        } catch {
+            runnerLabelsReadError = "Could not read the runner labels: \(error.localizedDescription) Save new labels to replace them."
+        }
+    }
+
     /// Saves the edited labels from this Mac's window, and puts them on this Mac's runners when this Mac registers
     /// them itself.
     func saveRunnerLabelsInput() async {
@@ -705,10 +820,11 @@ final class HostSettingsModel {
         defer { writes.remove(.runnerLabels) }
         do {
             let previous = runnerLabels
+            let wasUnreadable = runnerLabelsReadError != nil
             try saveRunnerLabels(RunnerLabels.parse(runnerDraft.runnerLabels))
             runnerDraft.errors[.runnerLabels] = nil
-            runnerDraft.runnerLabels = RunnerLabels.text(runnerLabels)
-            if runnerLabels != previous { await github.synchronize() }
+            runnerDraft.resetLabels(to: runnerLabels)
+            if wasUnreadable || runnerLabels != previous { await github.synchronize() }
         } catch {
             runnerDraft.errors[.runnerLabels] = error.localizedDescription
         }
@@ -727,6 +843,7 @@ final class HostSettingsModel {
             throw HostSettingsError("Could not save the runner labels: \(error.localizedDescription)")
         }
         runnerLabels = labels
+        runnerLabelsReadError = nil
     }
 
     /// Reads the record again, which can change outside this window as the saved storage folder and Xcode can. The
@@ -760,7 +877,8 @@ final class HostSettingsModel {
     func saveStorageSelection() async {
         guard canEditStorage else { return }
         do {
-            runnerDraft.storageDirectory = try await saveStorageDirectory(runnerDraft.storageDirectory).path(percentEncoded: false)
+            let directory = try await saveStorageDirectory(runnerDraft.storageDirectory)
+            runnerDraft.resetStorage(to: directory)
             runnerDraft.errors[.storage] = nil
         } catch {
             runnerDraft.errors[.storage] = error.localizedDescription
@@ -776,6 +894,7 @@ final class HostSettingsModel {
         do {
             let directory = try await installation.requestStorageDirectory(URL(filePath: path))
             savedStorageDirectory = directory
+            storageReadError = nil
             return directory
         } catch {
             throw HostSettingsError("Could not save the storage folder: \(error.localizedDescription)")
@@ -840,7 +959,11 @@ final class HostSettingsModel {
             savedDeveloperDirectory = try installation.developerDirectory()
             xcodeError = nil
         } catch {
-            xcodeError = "Could not read the saved Xcode: \(error.localizedDescription)"
+            runnerDraft.updateXcode(
+                from: savedDeveloperDirectory, to: savedDeveloperDirectory,
+                wasUnreadable: xcodeError != nil, needsPlaceholder: savedDeveloperDirectory == nil
+            )
+            xcodeError = "Could not read the saved Xcode: \(error.localizedDescription) To replace it, choose an Xcode or “System selection” and click Save."
         }
         // The saved Xcode can be one that is not listed, such as a path through a symbolic link.
         savedXcodeIsMissing = savedDeveloperDirectory.map {
@@ -855,10 +978,11 @@ final class HostSettingsModel {
         guard !writes.contains(.xcode) else { return }
         do {
             let previous = savedDeveloperDirectory
+            let wasUnreadable = xcodeError != nil
             try saveDeveloperDirectory(runnerDraft.selectedXcode)
-            runnerDraft.selectedXcode = savedDeveloperDirectory?.path(percentEncoded: false)
+            runnerDraft.resetXcode(to: savedDeveloperDirectory)
             runnerDraft.errors[.xcode] = nil
-            if savedDeveloperDirectory != previous { await github.synchronize() }
+            if wasUnreadable || savedDeveloperDirectory != previous { await github.synchronize() }
         } catch {
             runnerDraft.errors[.xcode] = error.localizedDescription
         }
@@ -883,7 +1007,7 @@ final class HostSettingsModel {
             savedBuildService = try installation.buildServiceExecutableURL()
             buildServiceError = nil
         } catch {
-            // The unread path is not shown, so only saving another one replaces it.
+            runnerDraft.updateBuildService(from: savedBuildService, to: savedBuildService, wasUnreadable: buildServiceError != nil)
             buildServiceError = "Could not read the saved build service: \(error.localizedDescription) Save a path to replace it."
         }
         savedBuildServiceIsMissing = savedBuildService.map {
@@ -896,7 +1020,7 @@ final class HostSettingsModel {
         do {
             try saveBuildService(runnerDraft.buildService.isEmpty ? nil : runnerDraft.buildService)
             // The saved path is the entered one without its `.` and `..` components.
-            runnerDraft.buildService = savedBuildService?.path(percentEncoded: false) ?? ""
+            runnerDraft.resetBuildService(to: savedBuildService)
             runnerDraft.errors[.buildService] = nil
         } catch {
             runnerDraft.errors[.buildService] = error.localizedDescription
@@ -918,6 +1042,7 @@ final class HostSettingsModel {
 
     func refreshPoolStatus() async {
         if jobOptionsReadError != nil { refreshJobOptions() }
+        if runnerLabelsReadError != nil { refreshRunnerLabels() }
         refreshStorageSelection()
         refreshXcodes()
         refreshBuildService()
@@ -997,8 +1122,10 @@ final class HostSettingsModel {
     private func refreshStorageSelection() {
         do {
             savedStorageDirectory = try installation.requestedStorageDirectory() ?? installation.storage()?.directory
+            storageReadError = nil
         } catch {
-            runnerDraft.errors[.storage] = "Could not read the saved storage folder: \(error.localizedDescription)"
+            runnerDraft.updateStorage(from: savedStorageDirectory, to: savedStorageDirectory, wasUnreadable: storageReadError != nil)
+            storageReadError = "Could not read the saved storage folder: \(error.localizedDescription)"
         }
     }
 
@@ -1009,9 +1136,10 @@ final class HostSettingsModel {
             if saved?.macOSJobs == nil || saved?.checkJobs == nil {
                 try await pool.configureHosted(defaultMaximum: HostInstallation.defaultMaximumConcurrentJobs)
             }
+            defaultPoolError = nil
         } catch is CancellationError {
         } catch {
-            runnerDraft.errors[.pool] = "Could not save the default execution pool settings: \(error.localizedDescription)"
+            defaultPoolError = "Could not save the default execution pool settings: \(error.localizedDescription)"
         }
     }
 
@@ -1135,15 +1263,16 @@ final class HostSettingsModel {
             try storage.checkActive()
             _ = try VMFiles.guestSources(in: storage.directory)
         }
+        let saved: HostExecutionPool.Configuration
         do {
-            let saved = try await pool.configureHosted(changes)
-            vmControls?.hostedCount = saved.vmCount ?? 0
+            saved = try await pool.configureHosted(changes)
             configurationCleanupError = nil
-            return saved
         } catch let failure as HostExecutionPool.ConfigurationCleanupFailure {
-            vmControls?.hostedCount = failure.savedConfiguration.vmCount ?? 0
+            saved = failure.savedConfiguration
             configurationCleanupError = failure.localizedDescription
-            return failure.savedConfiguration
         }
+        defaultPoolError = nil
+        vmControls?.hostedCount = saved.vmCount ?? 0
+        return saved
     }
 }

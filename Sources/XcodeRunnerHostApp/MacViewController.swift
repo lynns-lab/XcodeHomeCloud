@@ -265,6 +265,7 @@ private struct OverviewSection: View {
                     .disabled(model.isSaving(.runnerLabels))
                     .accessibilityIdentifier("runner-labels")
                     .help("Separate multiple labels with commas.")
+                if let error = report.runnerLabelsReadError { ErrorText(error) }
                 if let error = draft.errors[.runnerLabels] { ErrorText(error) }
             }
             Section("Concurrency") {
@@ -294,6 +295,7 @@ private struct OverviewSection: View {
                             .font(.callout).foregroundStyle(.secondary)
                     }
                 }
+                if let error = report.defaultPoolError { ErrorText(error) }
                 if let error = draft.errors[.pool] { ErrorText(error) }
                 if let error = report.configurationCleanupError { ErrorText(error) }
             }
@@ -446,6 +448,7 @@ private struct StorageSection: View {
                 }
             }
             if let error = report.storageError { ErrorText(error) }
+            if let error = report.storageReadError { ErrorText(error) }
             if let error = draft.errors[.storage] { ErrorText(error) }
             if let error = model.restartError { ErrorText(error) }
         }

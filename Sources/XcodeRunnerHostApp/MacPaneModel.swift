@@ -216,7 +216,10 @@ final class MacPaneModel: PaneSaving {
 
     /// An Xcode that the Mac's jobs can use.
     struct XcodeChoice: Identifiable, Equatable {
-        /// Names the Xcode to the Mac that saves it.
+        // The picker reserves nil for System selection. A developer directory always has an absolute path.
+        static let keepSaved = Self(id: "keep", title: "Keep saved Xcode")
+
+        /// The developer directory for an Xcode, or the picker-only ID for keeping an unread record.
         let id: String
         let title: String
     }
@@ -228,6 +231,7 @@ final class MacPaneModel: PaneSaving {
         var choices = report.installedXcodes.map {
             XcodeChoice(id: $0.developerDirectory.path(percentEncoded: false), title: $0.name)
         }
+        if report.needsXcodePlaceholder { choices.insert(.keepSaved, at: 0) }
         if let savedXcode, !choices.contains(where: { $0.id == savedXcode }) {
             // People know an Xcode by its app, and a developer directory outside an app only by its path.
             let name = Self.xcodeApplication(at: savedXcode).map { URL(filePath: $0).deletingPathExtension().lastPathComponent }
@@ -329,18 +333,25 @@ final class MacPaneModel: PaneSaving {
 
     var saveProgress: (completed: Int, total: Int)? { savingPublicStorage ? (0, 1) : draft?.save.progress }
 
-    private var fieldsToSave: [RunnerSetting] {
-        guard let report, let draft, !isSaving else { return [] }
+    /// An earlier write can return a new read error. Check the latest report again before each queued write.
+    private static func requestedFields(in report: HostSettingsReport, draft: RunnerSettingsDraft) -> Set<RunnerSetting> {
         var fields = draft.editedFields(in: report)
-        if report.isNewPool { fields.insert(.pool) }
-        if fields.contains(.pool), !report.canApplyPoolConfiguration || isSaving(.pool) { return [] }
-        let retryPool = report.poolError != nil || draft.errors[.pool] != nil
+        let retryPool = report.poolError != nil || report.defaultPoolError != nil || draft.errors[.pool] != nil
             || report.configurationCleanupError != nil || report.simulatorPoolError != nil
         if retryPool, report.canApplyPoolConfiguration { fields.insert(.pool) }
-        if draft.errors[.runnerLabels] != nil { fields.insert(.runnerLabels) }
-        if report.xcodeError != nil || draft.errors[.xcode] != nil { fields.insert(.xcode) }
-        if report.storageError != nil || draft.errors[.storage] != nil { fields.insert(.storage) }
+        // Only an edit can replace an unread record, even if an earlier write failed.
+        if report.runnerLabelsReadError == nil, draft.errors[.runnerLabels] != nil { fields.insert(.runnerLabels) }
+        if report.xcodeError == nil, draft.errors[.xcode] != nil { fields.insert(.xcode) }
+        if report.storageReadError == nil, report.storageError != nil || draft.errors[.storage] != nil { fields.insert(.storage) }
         if !report.canEditStorage { fields.remove(.storage) }
+        if !fields.isEmpty, report.isNewPool { fields.insert(.pool) }
+        return fields
+    }
+
+    private var fieldsToSave: [RunnerSetting] {
+        guard let report, let draft, !isSaving else { return [] }
+        let fields = Self.requestedFields(in: report, draft: draft)
+        if fields.contains(.pool), !report.canApplyPoolConfiguration || isSaving(.pool) { return [] }
         // The limit comes first because saving labels can start runner registration.
         return RunnerSetting.allCases.filter { fields.contains($0) && !isSaving($0) }
     }
@@ -354,7 +365,7 @@ final class MacPaneModel: PaneSaving {
             return storageEdit.path != vm.details?.storage?.directory.path
         }
         guard let report, let draft else { return false }
-        return !draft.editedFields(in: report).isEmpty
+        return !draft.errors.isEmpty || !draft.editedFields(in: report).isEmpty
     }
 
     func revert() {
@@ -383,21 +394,33 @@ final class MacPaneModel: PaneSaving {
             return
         }
         draft?.save.start(fieldsToSave) { [source, registrationsChanged] field in
-            switch (source, field) {
-            case (.thisMac(let settings), .pool): await settings.applyPoolConfiguration()
-            case (.thisMac(let settings), .runnerLabels): await settings.saveRunnerLabelsInput()
-            case (.thisMac(let settings), .xcode): await settings.saveXcodeSelection()
-            case (.thisMac(let settings), .buildService): await settings.saveBuildServiceSelection()
-            case (.thisMac(let settings), .storage): await settings.saveStorageSelection()
-            case (.listed(let macs, let id), .pool):
-                if await macs.applyPoolConfiguration(of: id) { await registrationsChanged() }
-            case (.listed(let macs, let id), .runnerLabels):
-                if await macs.saveRunnerLabels(of: id) { await registrationsChanged() }
-            case (.listed(let macs, let id), .xcode):
-                await macs.saveXcodeSelection(of: id)
-                await registrationsChanged()
-            case (.listed(let macs, let id), .buildService): await macs.saveBuildService(of: id)
-            case (.listed(let macs, let id), .storage): await macs.saveStorageDirectory(of: id)
+            switch source {
+            case .thisMac(let settings):
+                guard Self.requestedFields(in: HostSettingsReport(settings), draft: settings.runnerDraft).contains(field) else { return }
+                switch field {
+                case .pool: await settings.applyPoolConfiguration()
+                case .runnerLabels: await settings.saveRunnerLabelsInput()
+                case .xcode: await settings.saveXcodeSelection()
+                case .buildService: await settings.saveBuildServiceSelection()
+                case .storage: await settings.saveStorageSelection()
+                }
+            case .listed(let macs, let id):
+                guard let settings = macs.settings(of: id), let report = settings.report,
+                      Self.requestedFields(in: report, draft: settings.runnerDraft).contains(field) else { return }
+                var updateRegistrations = false
+                switch field {
+                case .pool: updateRegistrations = await macs.applyPoolConfiguration(of: id)
+                case .runnerLabels:
+                    let changed = await macs.saveRunnerLabels(of: id)
+                    updateRegistrations = changed || (report.runnerLabelsReadError != nil && settings.report?.runnerLabelsReadError == nil)
+                case .xcode:
+                    await macs.saveXcodeSelection(of: id)
+                    updateRegistrations = true
+                case .buildService: await macs.saveBuildService(of: id)
+                case .storage: await macs.saveStorageDirectory(of: id)
+                }
+                settings.runnerDraft.finishPairedSave(field)
+                if updateRegistrations { await registrationsChanged() }
             }
         }
     }

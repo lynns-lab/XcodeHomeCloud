@@ -37,10 +37,13 @@ struct HostSettingsTests {
         #expect(activity.status.warning == report.admissionMessage)
         #expect(settings.hasLoadedPoolStatus)
         #expect(settings.poolStatus == nil)
+        let pane = MacPaneModel(settings: settings)
+        #expect(!pane.canSave)
         #expect(settings.runnerDraft.pool.base.simulatorRetention == .idleTimeout(minutes: 20))
         #expect(settings.runnerDraft.pool.simulatorIdleRetentionInput == "20")
         #expect(!FileManager.default.fileExists(atPath: settings.pool.directory.path()))
         settings.runnerDraft.pool.capacityInput = "6"
+        #expect(pane.canSave)
         await settings.applyPoolConfiguration()
         #expect(settings.runnerDraft.errors[.pool] == nil)
         #expect(settings.poolStatus?.configuration.maximumConcurrentJobs == 6)
@@ -269,11 +272,54 @@ struct HostSettingsTests {
         defer { try? FileManager.default.removeItem(at: root) }
         let settings = model(at: root)
         await settings.configureDefaultPool()
-        #expect(settings.runnerDraft.errors[.pool] == nil)
+        #expect(settings.defaultPoolError == nil)
         #expect(try await settings.pool.status()?.configuration.maximumConcurrentJobs == HostInstallation.defaultMaximumConcurrentJobs)
         try await settings.pool.configure(maximumConcurrentJobs: 6)
         await settings.configureDefaultPool()
         #expect(try await settings.pool.status()?.configuration.maximumConcurrentJobs == 6)
+    }
+
+    @Test func revertingEditsKeepsAFailedDefaultPoolSetupRetryable() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let settings = model(at: root)
+        let lock = settings.pool.directory.appending(path: "pool.lock")
+        try FileManager.default.createDirectory(at: lock, withIntermediateDirectories: true)
+        await settings.configureDefaultPool()
+        try FileManager.default.removeItem(at: lock)
+        await settings.refreshPoolStatus()
+        let pane = MacPaneModel(settings: settings)
+        let error = try #require(pane.report?.defaultPoolError)
+        #expect(pane.canSave)
+        settings.runnerDraft.pool.capacityInput = "-1"
+        pane.save()
+        try await waitUntil { !pane.isSaving }
+        #expect(settings.runnerDraft.errors[.pool] != nil)
+        pane.revert()
+        #expect(settings.runnerDraft.errors[.pool] == nil)
+        #expect(pane.report?.defaultPoolError == error)
+        #expect(!pane.hasEdits)
+        #expect(pane.canSave)
+        pane.save()
+        try await waitUntil { !pane.isSaving }
+        #expect(try settings.pool.configuration()?.maximumConcurrentJobs == HostInstallation.defaultMaximumConcurrentJobs)
+        #expect(pane.report?.defaultPoolError == nil)
+        #expect(!pane.canSave)
+    }
+
+    @Test func savingLabelsAlsoConfiguresANewPool() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let settings = model(at: root)
+        await settings.refreshPoolStatus()
+        let pane = MacPaneModel(settings: settings)
+        #expect(!pane.canSave)
+        settings.runnerDraft.runnerLabels = "fast"
+        pane.save()
+        try await waitUntil { !pane.isSaving }
+        #expect(try settings.pool.configuration()?.maximumConcurrentJobs == HostInstallation.defaultMaximumConcurrentJobs)
+        #expect(try settings.installation.runnerLabels() == ["fast"])
+        #expect(!pane.canSave)
     }
 
     @Test func runnerActivityDescribesJobsWhileTheCLIReportsFreeSlots() {
@@ -958,6 +1004,161 @@ struct HostSettingsTests {
         let options = try HostOptions.parse(Array(arguments.prefix(2)))
         #expect(options.installation.hostRoot == URL(filePath: "/tmp/Fixture home/Library/Application Support/XcodeRunnerKit"))
         #expect(options.installation.logsDirectory == options.installation.hostRoot.appending(path: "logs/runners"))
+    }
+
+    private func modelWithUnreadSettings(at root: URL) async throws -> HostSettingsModel {
+        let installation = HostInstallation(homeDirectory: root)
+        try FileManager.default.createDirectory(at: installation.hostRoot, withIntermediateDirectories: true)
+        try Data([0xff]).write(to: installation.hostRoot.appending(path: "runner-labels"))
+        try Data([0xff]).write(to: installation.hostRoot.appending(path: "developer-directory"))
+        let settings = HostSettingsModel(installation: installation, installedXcodes: { [] })
+        await settings.configureDefaultPool()
+        await settings.refreshPoolStatus()
+        return settings
+    }
+
+    @Test func unreadSettingsCanBeClearedAndFailedSavesRetried() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let settings = try await modelWithUnreadSettings(at: root)
+        let installation = settings.installation
+        let pane = MacPaneModel(settings: settings)
+        let draft = settings.runnerDraft
+        let keep = try #require(pane.xcodeChoices.first { $0.title == "Keep saved Xcode" })
+        #expect(draft.selectedXcode == keep.id)
+        draft.selectedXcode = nil
+        #expect(pane.canSave)
+        draft.selectedXcode = keep.id
+        #expect(!pane.canSave)
+        draft.runnerLabels = "fast"
+        draft.runnerLabels = ""
+        #expect(pane.canSave)
+        draft.selectedXcode = nil
+        #expect(pane.hasEdits && pane.canSave)
+        settings.hostState = .stopping
+        pane.save()
+        try await waitUntil { !pane.isSaving }
+        #expect(draft.errors[.runnerLabels] != nil)
+        #expect(pane.report?.runnerLabelsReadError != nil)
+        #expect(try Data(contentsOf: installation.hostRoot.appending(path: "runner-labels")) == Data([0xff]))
+        #expect(try installation.developerDirectory() == nil)
+        #expect(pane.report?.xcodeError == nil)
+
+        settings.hostState = .running
+        #expect(pane.canSave)
+        pane.save()
+        try await waitUntil { !pane.isSaving }
+        #expect(try installation.runnerLabels().isEmpty)
+        #expect(pane.report?.runnerLabelsReadError == nil)
+        #expect(draft.errors.isEmpty)
+        #expect(!pane.canSave)
+    }
+
+    @Test func keepingAnUnreadXcodeAfterAFailedSaveOmitsItUntilEditedAgain() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let settings = try await modelWithUnreadSettings(at: root)
+        let pane = MacPaneModel(settings: settings)
+        let draft = settings.runnerDraft
+        draft.selectedXcode = "relative"
+        pane.save()
+        try await waitUntil { !pane.isSaving }
+        #expect(draft.errors[.xcode] != nil)
+        let keep = try #require(pane.xcodeChoices.first { $0.title == "Keep saved Xcode" })
+        draft.selectedXcode = keep.id
+        #expect(draft.errors[.xcode] == nil)
+        #expect(pane.report?.xcodeError != nil)
+        #expect(!pane.hasEdits && !pane.canSave)
+        draft.pool.capacityInput = "3"
+        pane.save()
+        try await waitUntil { !pane.isSaving }
+        #expect(try settings.pool.configuration()?.maximumConcurrentJobs == 3)
+        #expect(try Data(contentsOf: settings.installation.hostRoot.appending(path: "developer-directory")) == Data([0xff]))
+        let restored = try settings.installation.saveDeveloperDirectory(root.appending(path: "Developer"))
+        await settings.refreshPoolStatus()
+        #expect(pane.report?.xcodeError == nil)
+        #expect(draft.selectedXcode == restored?.path(percentEncoded: false))
+        #expect(!pane.hasEdits && !pane.canSave)
+    }
+
+    @Test func aSuccessfulReadRestoresUneditedSettingsAndKeepsEdits() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let settings = try await modelWithUnreadSettings(at: root)
+        let pane = MacPaneModel(settings: settings)
+        settings.runnerDraft.selectedXcode = nil
+        try settings.installation.saveRunnerLabels(["fast"])
+        let developer = try settings.installation.saveDeveloperDirectory(root.appending(path: "Developer"))
+        await settings.refreshPoolStatus()
+        #expect(pane.report?.runnerLabelsReadError == nil)
+        #expect(pane.report?.xcodeError == nil)
+        #expect(settings.runnerDraft.runnerLabels == "fast")
+        #expect(settings.runnerDraft.selectedXcode == nil)
+        #expect(pane.canSave)
+        pane.revert()
+        #expect(settings.runnerDraft.selectedXcode == developer?.path(percentEncoded: false))
+        #expect(!pane.canSave)
+    }
+
+    @Test func aRecoveredSystemSelectionFollowsLaterXcodeChanges() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let settings = try await modelWithUnreadSettings(at: root)
+        let pane = MacPaneModel(settings: settings)
+        settings.runnerDraft.selectedXcode = nil
+        try settings.installation.saveDeveloperDirectory(nil)
+        await settings.refreshPoolStatus()
+        #expect(!pane.canSave)
+        let developer = try settings.installation.saveDeveloperDirectory(root.appending(path: "Developer"))
+        await settings.refreshPoolStatus()
+        #expect(settings.runnerDraft.selectedXcode == developer?.path(percentEncoded: false))
+        #expect(!pane.canSave)
+    }
+
+    @Test func revertDiscardsFailedSavesAndTheirErrors() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let settings = model(at: root)
+        await settings.configureDefaultPool()
+        await settings.refreshPoolStatus()
+        let pane = MacPaneModel(settings: settings)
+        let draft = settings.runnerDraft
+        draft.pool.capacityInput = "-1"
+        draft.runnerLabels = "self-hosted"
+        draft.selectedXcode = "relative"
+        draft.buildService = "relative"
+        draft.storageDirectory = "relative"
+        pane.save()
+        try await waitUntil { !pane.isSaving }
+        #expect(draft.errors.count == RunnerSetting.allCases.count)
+        #expect(pane.canSave)
+        pane.revert()
+        #expect(draft.errors.isEmpty)
+        #expect(!pane.hasEdits)
+        #expect(!pane.canSave)
+    }
+
+    @Test func savingAnotherSettingPreservesAnUnreadStorageRequest() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let installation = HostInstallation(homeDirectory: root.appending(path: "Home"))
+        _ = try installation.initializeStorage(at: root.appending(path: "Active"))
+        let settings = HostSettingsModel(installation: installation)
+        await settings.configureDefaultPool()
+        let pending = installation.hostRoot.appending(path: "requested-storage-directory")
+        let unreadable = Data([0xff])
+        try unreadable.write(to: pending)
+        settings.storagePreparationFailed(CocoaError(.fileReadCorruptFile))
+        await settings.refreshPoolStatus()
+        let pane = MacPaneModel(settings: settings)
+        #expect(pane.report?.storageReadError != nil)
+        #expect(!pane.canSave)
+        settings.runnerDraft.runnerLabels = "fast"
+        pane.save()
+        try await waitUntil { !pane.isSaving }
+        #expect(try installation.runnerLabels() == ["fast"])
+        #expect(try Data(contentsOf: pending) == unreadable)
+        #expect(!pane.canSave)
     }
 
     @Test func storageSaveKeepsRunningSnapshotAndDisplaysOnePendingFolder() async throws {
