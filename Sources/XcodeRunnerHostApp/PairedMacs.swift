@@ -1176,8 +1176,14 @@ final class PairedMacs: MacList {
         )
     }
 
-    func distribution(_ request: DistributionRequest, on host: PairedMac) async throws -> DistributionReport {
+    func distribution(_ request: DistributionRequest, on host: PairedMac,
+                      beginActivity: RunActivity.Begin = RunActivity.begin) async throws -> DistributionReport {
         do {
+            let endActivity: (() -> Void)? = switch request {
+            case .start, .upload, .cancel: beginActivity()
+            default: nil
+            }
+            defer { endActivity?() }
             guard case .distribution(let report) = try await dashboardReply(.distribution(request), from: host) else {
                 throw HostLinkError.unexpectedReply
             }
