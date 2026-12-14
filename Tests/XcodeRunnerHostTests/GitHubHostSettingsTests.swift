@@ -758,8 +758,8 @@ struct GitHubHostSettingsTests {
         reads.advance(by: 30)
         try await waitUntil { reads.requests.count == 4 }
         try reads.reply(1, .actionRuns([action(8)], refreshAfter: 30, readAt: reads.now))
-        try await waitUntil { browser.actionErrors(in: sources).isEmpty }
-        #expect(browser.actionNotice(in: sources) == nil)
+        try await waitUntil { browser.actionNotice(in: sources) == nil }
+        #expect(browser.actionErrors(in: sources).isEmpty)
     }
 
     @Test(arguments: [1, 10])
@@ -778,7 +778,7 @@ struct GitHubHostSettingsTests {
         for id in 1...repositories {
             try reads.reply(id, .actionRuns([action(7)], refreshAfter: id == 1 ? 900 : 120, readAt: id == 1 ? readAt : reads.now))
         }
-        try await waitUntil { !browser.loadingActions(in: sources) }
+        try await waitUntil { !browser.loadingActions(in: sources) && browser.actionNotice(in: sources) != nil }
         let notice = browser.actionNotice(in: sources)
         #expect(notice?.contains(readAt.formatted(date: .omitted, time: .shortened)) == true)
         #expect(notice?.contains(resume.formatted(date: .omitted, time: .shortened)) == true)
@@ -797,11 +797,12 @@ struct GitHubHostSettingsTests {
         #expect(browser.actionNotice(in: sources)?.contains(retry.formatted(date: .omitted, time: .shortened)) == true)
         reads.advance(by: 30)
         try await waitUntil { reads.requests.count == 3 * repositories }
+        #expect(browser.actionNotice(in: sources)?.contains(readAt.formatted(date: .omitted, time: .shortened)) == true)
         for id in 1...repositories {
             try reads.reply(id, .actionRuns([action(8)], refreshAfter: 1, readAt: reads.now.addingTimeInterval(1 - interval)))
         }
-        try await waitUntil { browser.actionErrors(in: sources).isEmpty }
-        #expect(browser.actionNotice(in: sources) == nil)
+        try await waitUntil { browser.actionNotice(in: sources) == nil }
+        #expect(browser.actionErrors(in: sources).isEmpty)
     }
 
     @Test(arguments: [1, 10])
