@@ -34,8 +34,16 @@ final class RunBrowser {
     var filter = Filter.all
     var source = Source.all
     var selection = Selection.initial
-    private(set) var actions: [ActionsView.Source.ID: [ActionRun]] = [:]
-    private(set) var actionErrors: [ActionsView.Source.ID: String] = [:]
+    private var actions: [ActionsView.Source.ID: ActionList] = [:]
+    private var actionRefresh: Int?
+
+    private struct ActionList {
+        let receivedAt: Date
+        var runs: [ActionRun] = []
+        var readAt: Date?
+        var refreshAt: Date?
+        var error: String?
+    }
 
     enum Filter: String, CaseIterable {
         case all = "All", active = "In progress", attention = "Needs attention", failed = "Failed", succeeded = "Succeeded"
@@ -185,7 +193,7 @@ final class RunBrowser {
             items.append(.mac(run, issue: issues[run.id]))
         }
         for source in sources {
-            items += (actions[source.id] ?? []).map { .github(.init(source: source, run: $0)) }
+            items += (actions[source.id]?.runs ?? []).map { .github(.init(source: source, run: $0)) }
         }
         let rows = items.filter {
             (source == .all || $0.source == source) && filter.includes($0) && $0.matches(search)
@@ -216,24 +224,69 @@ final class RunBrowser {
     var staleSince: Date? { failure == nil ? nil : lastUpdated }
 
     func loadingActions(in sources: [ActionsView.Source]) -> Bool {
-        sources.contains { actions[$0.id] == nil && actionErrors[$0.id] == nil }
+        sources.contains { actions[$0.id] == nil }
     }
 
-    func loadActions(_ sources: [ActionsView.Source], fetch: (Int) async throws -> [ActionRun]) async {
-        var next: [ActionsView.Source.ID: [ActionRun]] = [:]
-        var errors: [ActionsView.Source.ID: String] = [:]
+    func actionErrors(in sources: [ActionsView.Source]) -> [String] {
+        sources.compactMap { source in
+            actions[source.id]?.error.map { "\(source.repository.fullName): \($0)" }
+        }
+    }
+
+    func actionNotice(in sources: [ActionsView.Source]) -> String? {
+        // GitHubHostSettings.CachedActions uses this interval for a normal run list read.
+        let interval = TimeInterval(max(30, sources.count * 6))
+        let stale = sources.compactMap { source -> (readAt: Date, refreshAt: Date?)? in
+            guard let list = actions[source.id], let readAt = list.readAt,
+                  list.receivedAt.timeIntervalSince(readAt) > interval else { return nil }
+            return (readAt, list.refreshAt)
+        }
+        guard let oldest = stale.min(by: { $0.readAt < $1.readAt }) else { return nil }
+        let time = oldest.readAt.formatted(date: .omitted, time: .shortened)
+        var message = sources.count == 1 ? "GitHub Actions last checked at \(time)." : "The oldest GitHub Actions results are from \(time)."
+        if let next = oldest.refreshAt {
+            message += " Next check at \(next.formatted(date: .omitted, time: .shortened))."
+        }
+        return message
+    }
+
+    @discardableResult
+    func loadActions(_ sources: [ActionsView.Source], refresh: Int, now: () -> Date = { .now },
+                     fetch: (Int) async throws -> HostLinkReply) async -> Date? {
+        var next: [ActionsView.Source.ID: ActionList] = [:]
+        var pending: [Date] = []
+        var delays: [TimeInterval] = []
         for source in sources {
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled else { return nil }
+            let previous = actions[source.id]
+            if let previous, actionRefresh == refresh, previous.refreshAt.map({ $0 > now() }) ?? true {
+                next[source.id] = previous
+                if let deadline = previous.refreshAt { pending.append(deadline) }
+                continue
+            }
             do {
-                next[source.id] = try await fetch(source.repository.id)
+                guard case .actionRuns(let runs, let refreshAfter, let readAt) = try await fetch(source.repository.id) else {
+                    throw HostLinkError.unexpectedReply
+                }
+                let receivedAt = now()
+                next[source.id] = ActionList(receivedAt: receivedAt, runs: runs, readAt: readAt,
+                                             refreshAt: refreshAfter.map { receivedAt.addingTimeInterval($0) })
+                if let refreshAfter { delays.append(refreshAfter) }
             } catch {
-                next[source.id] = actions[source.id]
-                errors[source.id] = "\(source.repository.fullName): \(error.localizedDescription)"
+                let receivedAt = now()
+                var list = previous ?? ActionList(receivedAt: receivedAt)
+                if let deadline = list.refreshAt, deadline > receivedAt { pending.append(deadline) }
+                else { list.refreshAt = nil }
+                list.error = error.localizedDescription
+                next[source.id] = list
             }
         }
-        guard !Task.isCancelled else { return }
+        guard !Task.isCancelled else { return nil }
         actions = next
-        actionErrors = errors
+        actionRefresh = refresh
+        // Start the shortest new wait after the batch so staggered replies with the same delay refresh together.
+        if let delay = delays.min() { pending.append(now().addingTimeInterval(delay)) }
+        return pending.min()
     }
 }
 
@@ -368,7 +421,7 @@ struct RunsView: View {
         let conclusion: String?
     }
 
-    private var history: some View {
+    @ViewBuilder private var history: some View {
         // The last settings read still identifies the repositories while the host is unreachable.
         let sources = ActionsView.Source.selected(in: pairing.settings(of: host.id)?.github)
         let history = browser.history(in: sources, jobs: jobs.jobs)
@@ -376,9 +429,12 @@ struct RunsView: View {
         let visibleID = history.visibleID
         let showsActions = browser.source != .mac || history.current?.source == .github
         let query = showsActions && !model.isNavigating ? Query(sources: sources, refresh: model.refresh) : nil
-        let errors = sources.compactMap { browser.actionErrors[$0.id] }
+        let errors = browser.actionErrors(in: sources)
         let range = browser.source.historyRange
-        return HSplitView {
+        if showsActions, let notice = browser.actionNotice(in: sources) {
+            Text(notice).font(.callout).foregroundStyle(.secondary).padding(8)
+        }
+        HSplitView {
             VStack(alignment: .leading, spacing: 0) {
                 if showsActions, !errors.isEmpty {
                     DisclosureGroup("GitHub errors (\(errors.count))") {
@@ -447,15 +503,12 @@ struct RunsView: View {
         .task(id: query) {
             guard let query else { return }
             while !Task.isCancelled {
-                await browser.loadActions(query.sources) { repository in
+                let next = await browser.loadActions(query.sources, refresh: query.refresh) { repository in
                     let request = HostLinkRequest.actions(repository: repository, attempt: nil)
-                    guard case .actionRuns(let list, _, _) = try await pairing.dashboardReply(request, from: host) else {
-                        throw HostLinkError.unexpectedReply
-                    }
-                    return list
+                    return try await pairing.dashboardReply(request, from: host)
                 }
-                guard !query.sources.isEmpty else { return }
-                do { try await Task.sleep(for: .seconds(30)) } catch { return }
+                guard let next else { return }
+                do { try await Task.sleep(for: .seconds(max(0, next.timeIntervalSinceNow))) } catch { return }
             }
         }
     }

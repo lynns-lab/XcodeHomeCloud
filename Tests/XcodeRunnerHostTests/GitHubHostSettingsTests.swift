@@ -118,8 +118,9 @@ struct GitHubHostSettingsTests {
             .init(path: path, body: #"{"message":"Forbidden"}"#, status: 403),
             .init(path: path, body: #"{"message":"Bad credentials"}"#, status: 401)
         ], now: { now })
-        guard case .refused = await model.actions(in: 2, attempt: nil),
-              case .actionRuns(let runs, _, _) = await model.actions(in: 1, attempt: nil) else { throw HostLinkError.unexpectedReply }
+        guard case .refused = await model.actions(in: 2, attempt: nil) else { throw HostLinkError.unexpectedReply }
+        let listing = await model.actions(in: 1, attempt: nil)
+        guard case .actionRuns(let runs, _, _) = listing else { throw HostLinkError.unexpectedReply }
         #expect(runs.count == 2)
         #expect(runs.last?.runAttempt == nil)
         let run = try #require(runs.first)
@@ -127,7 +128,7 @@ struct GitHubHostSettingsTests {
         #expect(source.matches(.init(login: source.login, repository: .init(id: 1, fullName: "owner/Renamed"))))
         #expect(!source.matches(.init(login: "other", repository: source.repository)))
         let browser = RunBrowser()
-        await browser.loadActions([source]) { _ in runs }
+        await browser.loadActions([source], refresh: 0) { _ in listing }
         let pairing = HostPairing(id: UUID(), name: "Dashboard", key: Data())
         let operation = RemoteOperation(repository: "App", name: "Reader", directory: "", command: .xcode(.init(.build)))
         let local = HostRun(operation: operation, dashboard: pairing, requestedAt: run.createdAt.addingTimeInterval(-10))
@@ -198,13 +199,19 @@ struct GitHubHostSettingsTests {
         let library = ActionsView.Source(login: "owner", repository: .init(id: 2, fullName: "owner/Library"))
         let sources = [app, library]
         let browser = RunBrowser()
+        var now = Date.now
         #expect(browser.loadingActions(in: sources))
-        await browser.loadActions(sources) { id in [action(id == 1 ? 7 : 6)] }
+        let next = await browser.loadActions(sources, refresh: 0, now: { now }) { id in
+            now.addTimeInterval(1)
+            return .actionRuns([action(id == 1 ? 7 : 6)], refreshAfter: 30)
+        }
+        #expect(next == now.addingTimeInterval(30))
         let first = browser.history(in: sources)
         #expect(first.visibleID == .github(app.id, 7))
         browser.selection = first.selection
-        await browser.loadActions(sources) { id in
-            if id == 1 { return [action(8), action(7, attempt: 2, conclusion: "cancelled")] }
+        now = try #require(next)
+        let following = await browser.loadActions(sources, refresh: 0, now: { now }) { id in
+            if id == 1 { return .actionRuns([action(8), action(7, attempt: 2, conclusion: "cancelled")], refreshAfter: 30) }
             #expect(browser.history(in: sources).rows.map(\.id) == first.rows.map(\.id))
             #expect(!browser.loadingActions(in: sources))
             throw HostSettingsError("Unavailable")
@@ -213,22 +220,94 @@ struct GitHubHostSettingsTests {
         #expect(updated.rows.map(\.id) == [.github(app.id, 8), .github(app.id, 7), .github(library.id, 6)])
         guard case .github(let current) = updated.current else { throw HostLinkError.unexpectedReply }
         #expect(current.run.id == 7 && current.run.runAttempt == 2)
-        #expect(browser.actionErrors[library.id] == "owner/Library: Unavailable")
+        #expect(browser.actionErrors(in: sources) == ["owner/Library: Unavailable"])
+        #expect(following == now.addingTimeInterval(30))
         browser.filter = .active
         let filtered = browser.history(in: sources)
         #expect(filtered.rows.map(\.id) == [.github(app.id, 8), .github(library.id, 6)])
         #expect(filtered.visibleID == nil && filtered.current?.id == first.visibleID)
         browser.filter = .failed
         #expect(browser.history(in: sources).visibleID == first.visibleID)
-        await browser.loadActions(sources) { id in
-            id == 1 ? [action(8, conclusion: "action_required"), action(5, conclusion: "stale")] : []
+        await browser.loadActions(sources, refresh: 1, now: { now }) { id in
+            .actionRuns(id == 1 ? [action(8, conclusion: "action_required"), action(5, conclusion: "stale")] : [])
         }
-        #expect(browser.actionErrors.isEmpty)
+        #expect(browser.actionErrors(in: sources).isEmpty)
         let expired = browser.history(in: sources)
         #expect(expired.rows.map(\.id) == [.github(app.id, 8), .github(app.id, 5)])
         #expect(expired.selection == .none && expired.current == nil)
         browser.filter = .attention
         #expect(browser.history(in: sources).rows.map(\.id) == [.github(app.id, 8)])
+    }
+
+    @Test func actionListsWithoutARefreshIntervalWaitForManualRefresh() async {
+        let app = ActionsView.Source(login: "owner", repository: .init(id: 1, fullName: "owner/App"))
+        let browser = RunBrowser()
+        let start = Date.now
+        let next = await browser.loadActions([app], refresh: 0, now: { start }) { _ in .actionRuns([action(7)]) }
+        #expect(next == nil)
+        #expect(browser.actionNotice(in: [app]) == nil)
+        await browser.loadActions([app], refresh: 0, now: { start.addingTimeInterval(600) }) { _ in
+            Issue.record("The host did not schedule a refresh.")
+            return .actionRuns([])
+        }
+        await browser.loadActions([app], refresh: 1, now: { start.addingTimeInterval(600) }) { _ in .actionRuns([action(8)]) }
+        #expect(browser.history(in: [app]).visibleID == .github(app.id, 8))
+    }
+
+    @Test func actionListsRespectSeparateDeadlinesMeasuredFromEachReply() async {
+        let app = ActionsView.Source(login: "owner", repository: .init(id: 1, fullName: "owner/App"))
+        let library = ActionsView.Source(login: "owner", repository: .init(id: 2, fullName: "owner/Library"))
+        let sources = [app, library]
+        let browser = RunBrowser()
+        let start = Date.now
+        var now = start
+        let next = await browser.loadActions(sources, refresh: 0, now: { now }) { id in
+            now.addTimeInterval(1)
+            return .actionRuns([action(Int64(id))], refreshAfter: id == 1 ? 60 : 12.5)
+        }
+        #expect(next == start.addingTimeInterval(14.5))
+        now = start.addingTimeInterval(14)
+        await browser.loadActions(sources, refresh: 0, now: { now }) { _ in
+            Issue.record("Neither repository is due yet.")
+            return .actionRuns([])
+        }
+        now.addTimeInterval(0.5)
+        let following = await browser.loadActions(sources, refresh: 0, now: { now }) { id in
+            #expect(id == library.repository.id)
+            return .actionRuns([action(3)], refreshAfter: 90)
+        }
+        #expect(browser.history(in: sources).rows.map(\.id) == [.github(library.id, 3), .github(app.id, 1)])
+        #expect(following == start.addingTimeInterval(61))
+        let manual = await browser.loadActions(sources, refresh: 1, now: { now }) { _ in .actionRuns([]) }
+        #expect(browser.history(in: sources).rows.isEmpty)
+        #expect(manual == nil)
+    }
+
+    @Test(arguments: [1, 10])
+    func actionNoticeShowsTheLastReadAndNextCheckUntilFreshResultsArrive(repositories: Int) async {
+        let sources = (1...repositories).map {
+            ActionsView.Source(login: "owner", repository: .init(id: $0, fullName: "owner/App\($0)"))
+        }
+        let browser = RunBrowser()
+        let received = Date.now
+        let readAt = received.addingTimeInterval(-600)
+        let resume = received.addingTimeInterval(900)
+        let interval: TimeInterval = repositories == 1 ? 30 : 60
+        await browser.loadActions(sources, refresh: 0, now: { received }) { id in
+            .actionRuns([action(7)], refreshAfter: 900, readAt: id == 1 ? readAt : received)
+        }
+        let notice = browser.actionNotice(in: sources)
+        #expect(notice?.contains(readAt.formatted(date: .omitted, time: .shortened)) == true)
+        #expect(notice?.contains(resume.formatted(date: .omitted, time: .shortened)) == true)
+        let retry = await browser.loadActions(sources, refresh: 1, now: { received.addingTimeInterval(60) }) { _ in
+            throw HostSettingsError("Unavailable")
+        }
+        #expect(retry == resume)
+        #expect(browser.actionNotice(in: sources) == notice)
+        await browser.loadActions(sources, refresh: 1, now: { resume }) { _ in
+            .actionRuns([action(8)], refreshAfter: 1, readAt: resume.addingTimeInterval(1 - interval))
+        }
+        #expect(browser.actionNotice(in: sources) == nil)
     }
 
     @Test(arguments: [1, 10])
