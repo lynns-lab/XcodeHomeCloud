@@ -473,6 +473,7 @@ final class HostSettingsModel {
     private let listInstalledXcodes: @Sendable () -> [InstalledXcode]
     /// Runs the builds and tests that dashboards send to this Mac.
     let operations: RemoteOperations
+    let beginActivity: RunActivity.Begin
     let repositoryStore: (Int) -> any SecretStore
     @ObservationIgnored lazy var distribution = DistributionManager(root: installation.hostRoot.appending(path: "Distribution"), service: LocalDistributionService(settings: self))
     private(set) var runnerEnvironment: RunnerEnvironment.Detection?
@@ -623,6 +624,7 @@ final class HostSettingsModel {
             store: KeychainSecretStore.managingHost(hostRoot: installation.hostRoot), name: HostPane.macName
         )
         self.management = hostManagement
+        self.beginActivity = beginActivity
         self.operations = RemoteOperations(installation: installation, tool: operationTool, runnerName: hostManagement.name,
                                            keepaliveTimeout: operationKeepaliveTimeout, beginActivity: beginActivity)
         self.github = github ?? GitHubHostSettings(detectEnvironment: { installation in

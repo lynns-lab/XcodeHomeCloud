@@ -63,6 +63,7 @@ package protocol DistributionService {
 /// Read through to the current pairing and repository selection after each asynchronous operation.
 @MainActor
 package protocol DistributionHost: AnyObject {
+    var beginActivity: @Sendable () -> () -> Void { get }
     var isRunning: Bool { get }
     func authorizesDashboard(_ id: UUID) -> Bool
     func hasPrivateRepository(_ id: Int) -> Bool

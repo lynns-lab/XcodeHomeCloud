@@ -365,15 +365,17 @@ package final class DistributionManager {
             expected.delivery = plan.delivery
             guard plan == expected else { throw HostSettingsError("Review the updated archive plan before starting.") }
             try authorize(plan.environment, operatorID: id, settings: settings)
-            guard try await settings.releaseCommit(plan.environment) == plan.commit else {
-                throw HostSettingsError("The branch moved. Refresh the commit and review it again.")
+            try await begin(settings: settings, dashboard: id) {
+                guard try await settings.releaseCommit(plan.environment) == plan.commit else {
+                    throw HostSettingsError("The branch moved. Refresh the commit and review it again.")
+                }
+                let latest = try await service.latest(plan.environment)
+                try authorize(plan.environment, operatorID: id, settings: settings)
+                guard try ledger.nextNumber(for: plan.environment, latest: latest) == plan.number else {
+                    throw HostSettingsError("The build number changed. Refresh the archive plan.")
+                }
+                return DistributionRun(plan: plan, operatorID: id, waitingReasons: [], supportsCancellation: true)
             }
-            let latest = try await service.latest(plan.environment)
-            try authorize(plan.environment, operatorID: id, settings: settings)
-            guard try ledger.nextNumber(for: plan.environment, latest: latest) == plan.number else {
-                throw HostSettingsError("The build number changed. Refresh the archive plan.")
-            }
-            try begin(DistributionRun(plan: plan, operatorID: id, waitingReasons: [], supportsCancellation: true), settings: settings)
             offers[id] = nil
         case .cancel(let runID):
             try await cancel(runID, settings: settings)
@@ -392,7 +394,7 @@ package final class DistributionManager {
             run.cancelled = nil
             run.message = nil
             run.supportsCancellation = true
-            try begin(run, settings: settings, dashboard: id)
+            try await begin(settings: settings, dashboard: id) { run }
         case .check(let runID):
             guard let run = ledger.runs.first(where: { $0.id == runID }), run.stage.checksApple else {
                 throw HostSettingsError("This build does not need a status check.")
@@ -429,21 +431,31 @@ package final class DistributionManager {
         await active.task.value
     }
 
-    private func begin(_ run: DistributionRun, settings: any DistributionHost, dashboard: UUID? = nil) throws {
-        guard active == nil, settings.isRunning else {
-            throw HostSettingsError("The release runner is busy or unavailable. Try again when it is ready.")
+    private func begin(settings: any DistributionHost, dashboard: UUID,
+                       prepare: @MainActor () async throws -> DistributionRun) async throws {
+        let endActivity = settings.beginActivity()
+        let run: DistributionRun
+        do {
+            run = try await prepare()
+            guard active == nil, settings.isRunning else {
+                throw HostSettingsError("The release runner is busy or unavailable. Try again when it is ready.")
+            }
+            try store(run)
+        } catch {
+            endActivity()
+            throw error
         }
-        try store(run)
         active = (run.id, Task { [self] in
             defer {
                 active = nil
                 cancelling = false
+                endActivity()
             }
             do {
                 try await execute(run) { env in
-                    try authorize(env, operatorID: dashboard ?? run.operatorID, settings: settings)
+                    try authorize(env, operatorID: dashboard, settings: settings)
                     _ = try await settings.releaseCommit(env)
-                    try authorize(env, operatorID: dashboard ?? run.operatorID, settings: settings)
+                    try authorize(env, operatorID: dashboard, settings: settings)
                 }
             } catch {
                 // Keep the same retry boundary in memory as on launch if the last write failed.
