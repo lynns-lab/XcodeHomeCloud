@@ -198,10 +198,7 @@ public enum RunnerHostApplication {
                 guard let label = Bundle.main.bundleIdentifier, hasInstalledHost(label, in: installation) else {
                     let application = NSApplication.shared
                     // Only the pairings are kept, in the Keychain: a dashboard creates nothing under the host's folders.
-                    let dashboard = Dashboard(pairing: PairedMacs(
-                        store: KeychainSecretStore.dashboardHost(hostRoot: installation.hostRoot), name: HostPane.macName,
-                        role: .dashboard
-                    ))
+                    let dashboard = Dashboard(pairing: PairedMacs(dashboardOf: installation))
                     application.delegate = dashboard
                     withExtendedLifetime(dashboard) { application.run() }
                     return
@@ -610,9 +607,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
             default: throw HostLinkError.unexpectedReply
             }
         }
-        dashboardPairing = PairedMacs(
-            store: KeychainSecretStore.dashboardHost(hostRoot: installation.hostRoot), name: HostPane.macName, role: .dashboard
-        )
+        dashboardPairing = PairedMacs(dashboardOf: installation)
         guard let executable = Bundle.main.executableURL else {
             throw ValidationError("Cannot locate the runner host executable.")
         }

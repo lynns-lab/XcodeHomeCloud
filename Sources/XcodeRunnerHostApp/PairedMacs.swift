@@ -1,5 +1,6 @@
 import AppKit
 import ComputeKit
+import CryptoKit
 import DistributionKit
 import Foundation
 import Network
@@ -19,6 +20,33 @@ struct PairedMac: Codable, Equatable, Identifiable, Sendable {
     var id: HostPairing.ID { pairing.id }
     var name: String { pairing.name }
     var listed: ListedMac { ListedMac(id: id, name: name) }
+}
+
+extension HostInstallation {
+    /// Identifies this installation's dashboard to the hosts that it pairs with. It stays the same when the dashboard
+    /// pairs again, so that a host replaces the dashboard's earlier pairing.
+    ///
+    /// It comes from the Mac and from where the home folder is, and is kept nowhere. A copy of this Mac's Keychain on
+    /// another Mac is another dashboard, and so is another system or user on this Mac, which has a Keychain of its own.
+    /// `nil` when the Mac does not report its identifier in time. A host keeps every pairing of a dashboard that sends
+    /// no ID.
+    var dashboardID: UUID? {
+        var machine = [UInt8](repeating: 0, count: MemoryLayout<uuid_t>.size)
+        var wait = timespec(tv_sec: 1, tv_nsec: 0)
+        guard gethostuuid(&machine, &wait) == 0 else { return nil }
+        let volume = try? homeDirectory.resourceValues(forKeys: [.volumeUUIDStringKey]).volumeUUIDString
+        return Self.dashboardID(machine: machine, volume: volume, hostRoot: hostRoot)
+    }
+
+    /// - Parameters:
+    ///   - machine: The bytes of the Mac's identifier.
+    ///   - volume: The UUID of the home folder's volume, which not every file system has.
+    static func dashboardID(machine: [UInt8], volume: String?, hostRoot: URL) -> UUID {
+        // Hosts get a hash in place of the Mac's identifier.
+        let installation = (volume ?? "") + hostRoot.standardizedFileURL.path(percentEncoded: false)
+        let digest = SHA256.hash(data: Data("XcodeHomeRunner dashboard".utf8) + machine + Data(installation.utf8))
+        return digest.withUnsafeBytes { UUID(uuid: $0.loadUnaligned(as: uuid_t.self)) }
+    }
 }
 
 /// The settings that this Mac last read from a Mac paired with it, and the changes being edited for that Mac.
@@ -410,6 +438,7 @@ final class PairedMacs: MacList {
     @ObservationIgnored private(set) lazy var dashboardJobs = DashboardJobs()
     private let browses: Bool
     private let version: Int
+    private let dashboardID: UUID?
     private let openURL: @MainActor (URL) -> Bool
     private(set) var macs: [PairedMac] = [] {
         didSet { if packageServiceStarted { updatePackageListeners() } }
@@ -494,16 +523,19 @@ final class PairedMacs: MacList {
     /// - Parameters:
     ///   - browses: Whether to find Macs with Bonjour. Tests pass endpoints instead.
     ///   - version: The version of this Mac's messages.
+    ///   - dashboardID: Identifies this dashboard to the host that it pairs with, across pairings. Without one, the
+    ///     host keeps the dashboard's earlier pairings, as it does for a dashboard that has not updated.
     ///   - openURL: Opens GitHub's pages in this Mac's browser for a host that a dashboard shows.
     init(
         store: any SecretStore, name: String, role: PairingRole, browses: Bool = true, version: Int = HostLink.version,
-        openURL: @escaping @MainActor (URL) -> Bool = { NSWorkspace.shared.open($0) }
+        dashboardID: UUID? = nil, openURL: @escaping @MainActor (URL) -> Bool = { NSWorkspace.shared.open($0) }
     ) {
         self.store = store
         self.name = name
         self.role = role
         self.browses = browses
         self.version = version
+        self.dashboardID = dashboardID
         self.openURL = openURL
         do {
             macs = try readPairings()
@@ -511,6 +543,14 @@ final class PairedMacs: MacList {
         } catch {
             pairingMessage = "Could not read the paired Macs: \(error.localizedDescription)"
         }
+    }
+
+    /// The dashboard of an installation, which keeps its host in the Keychain.
+    convenience init(dashboardOf installation: HostInstallation, browses: Bool = true) {
+        self.init(
+            store: KeychainSecretStore.dashboardHost(hostRoot: installation.hostRoot), name: HostPane.macName, role: .dashboard,
+            browses: browses, dashboardID: installation.dashboardID
+        )
     }
 
     /// A dashboard with several legacy pairings has no destination until its user disconnects the extra hosts.
@@ -782,7 +822,7 @@ final class PairedMacs: MacList {
             codeConfirmation = nil
         }
         let (pairing, hostID) = try await HostLink.requestPairing(
-            at: endpoint, pairingID: UUID(), requesterName: name, role: role, version: version
+            at: endpoint, pairingID: UUID(), requesterName: name, role: role, version: version, dashboardID: dashboardID
         ) { macName, code in
             try await self.waitForConfirmation(of: code, from: macName)
         }

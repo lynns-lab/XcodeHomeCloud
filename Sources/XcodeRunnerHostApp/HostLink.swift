@@ -30,8 +30,11 @@ struct HostPairing: Codable, Equatable, Identifiable, Sendable {
     // Management and pending runner removals depend on the stored Mac identities. Keep them even
     // without a current credential, but never accept the former TLS PSK as an X-Wing pairing key.
     let key: Data?
+    /// On a host, the dashboard that asked for this pairing, as `HostInstallation.dashboardID` identifies it. `nil`
+    /// for a dashboard that sent none, as one that has not updated, and for every other pairing.
+    var dashboardID: UUID?
     private enum CodingKeys: String, CodingKey {
-        case id, name
+        case id, name, dashboardID
         case key = "xWingKey"
     }
 
@@ -361,7 +364,14 @@ enum HostLinkReply: Codable, Sendable {
 enum PairingRequest: Codable, Sendable {
     /// The requester commits to a random nonce before seeing the Mac's encapsulation. Neither Mac can
     /// choose its contribution after learning all the inputs to the six-digit code.
-    case begin(publicKey: Data, commitment: Data, pairingID: UUID, requesterName: String, role: PairingRole, version: Int)
+    ///
+    /// `dashboardID` stays the same when a dashboard pairs again, so the host replaces the dashboard's earlier
+    /// pairing. A Mac that has not updated sends none and ignores it, so it is no input to the code, which both Macs
+    /// have to derive alike.
+    case begin(
+        publicKey: Data, commitment: Data, pairingID: UUID, requesterName: String, role: PairingRole, version: Int,
+        dashboardID: UUID? = nil
+    )
     case reveal(nonce: Data)
     /// Sent after the person confirms on the asking Mac that both Macs show the same code.
     case confirm(Data)
@@ -775,10 +785,12 @@ enum HostLink {
     ///
     /// - Parameters:
     ///   - role: What this Mac does with the Mac. The Mac refuses a role that it does not wait for.
+    ///   - dashboardID: Identifies this Mac's dashboard to the Mac, which replaces the dashboard's earlier pairing.
     ///   - confirm: Shows the code and returns once the person confirms that the Mac shows the same code.
     /// - Returns: The pairing and the Mac's host ID.
     static func requestPairing(
         at endpoint: NWEndpoint, pairingID: UUID, requesterName: String, role: PairingRole, version: Int = version,
+        dashboardID: UUID? = nil,
         confirm: @escaping @Sendable (_ macName: String, _ code: String) async throws -> Void
     ) async throws -> (pairing: HostPairing, hostID: UUID) {
         let connection = NetworkConnection(to: endpoint) { clientTLS() }
@@ -790,7 +802,7 @@ enum HostLink {
             let reply = try await within(requestTimeout) {
                 try await messages.send(.begin(
                     publicKey: publicKey, commitment: Data(SHA256.hash(data: nonce)), pairingID: pairingID,
-                    requesterName: requesterName, role: role, version: version
+                    requesterName: requesterName, role: role, version: version, dashboardID: dashboardID
                 ))
                 return try await messages.receive()
             }
@@ -880,8 +892,10 @@ enum HostLink {
         // Cancelling a pending receive closes the connection, so the reply is sent before the group cancels it.
         await withThrowingTaskGroup(of: Step.self) { group in
             do {
-                guard case .begin(let publicKey, let commitment, let pairingID, let requesterName, let requestedRole, let requesterVersion)
-                        = try await within(requestTimeout, { try await messages.receive() }) else {
+                guard case .begin(
+                    let publicKey, let commitment, let pairingID, let requesterName, let requestedRole, let requesterVersion,
+                    let dashboardID
+                ) = try await within(requestTimeout, { try await messages.receive() }) else {
                     throw notVerified
                 }
                 if let mismatch = VersionMismatch(theirs: requesterVersion, own: version) {
@@ -935,7 +949,7 @@ enum HostLink {
                         }
                     }
                 }
-                try await save(HostPairing(id: pairingID, name: requesterName, key: agreement.key))
+                try await save(HostPairing(id: pairingID, name: requesterName, key: agreement.key, dashboardID: dashboardID))
                 try? await messages.send(.paired(agreement.proof(from: .mac)))
             } catch let refusal as PairingRefusal {
                 try? await messages.send(.refused(refusal.message))

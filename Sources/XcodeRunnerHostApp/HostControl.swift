@@ -1112,12 +1112,7 @@ struct HostControl: AsyncParsableCommand {
     }
 
     /// The host paired with this dashboard.
-    @MainActor static func dashboardPairing() -> PairedMacs {
-        PairedMacs(
-            store: KeychainSecretStore.dashboardHost(hostRoot: HostInstallation().hostRoot), name: HostPane.macName,
-            role: .dashboard
-        )
-    }
+    @MainActor static func dashboardPairing() -> PairedMacs { PairedMacs(dashboardOf: HostInstallation()) }
 
     /// Existing dashboards also receive this notification after a command changes the pairing.
     static let dashboardHostChangedNotification = Notification.Name("lynnpd.xcodehomerunner.dashboard-hosts-changed")
