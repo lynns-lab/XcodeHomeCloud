@@ -455,6 +455,95 @@ struct GitHubHostSettingsTests {
         #expect(model.errorMessage != nil)
     }
 
+    @Test func unreadableSettingsBlockSelectionUntilReload() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let installation = HostInstallation(homeDirectory: root)
+        let record = installation.hostRoot.appending(path: "github-host.json")
+        try FileManager.default.createDirectory(at: installation.hostRoot, withIntermediateDirectories: true)
+        let unreadable = Data(#"{"repositories":["#.utf8)
+        try unreadable.write(to: record)
+        let store = MemorySecretStore()
+        try store.write(JSONEncoder().encode(GitHubCredentials(
+            clientID: "app", account: GitHubAccount(id: 1, login: "owner"), accessToken: "token",
+            refreshToken: nil, expiresAt: nil, refreshExpiresAt: nil
+        )))
+        let listing: [GitHubTestTransport.Reply] = [
+            .init(path: "/user/installations", body: #"{"installations":[{"id":10}]}"#),
+            .init(path: "/user/installations/10/repositories", body: #"{"repositories":[{"id":2,"full_name":"owner/New","private":true,"visibility":"private"}]}"#),
+        ]
+        let transport = GitHubTestTransport(listing + [
+            .init(path: "/user/installations", body: #"{"message":"Network unavailable"}"#, status: 503),
+        ] + listing)
+        let client = await transport.client
+        let model = GitHubHostSettings(installation: installation, pool: HostExecutionPool(directory: installation.poolDirectory),
+            client: client, authentication: GitHubAuthentication(clientID: "app", client: client, store: store))
+        await model.restore()
+        let choice = try #require(model.selectableRepositories.first)
+        do {
+            _ = try await model.updateRepositorySelection([choice.id])
+            Issue.record("Saved a new selection over unreadable GitHub settings.")
+        } catch let error as HostSettingsError {
+            #expect(error.message.contains("github-host.json"))
+            #expect(error.message.contains("Reload"))
+        }
+        #expect(try Data(contentsOf: record) == unreadable)
+        let message = try #require(model.report.configurationReadError)
+        let settings = HostSettingsModel(installation: installation, github: model, installedXcodes: { [] })
+        let pane = OverviewModel(settings: settings, scope: .privateRunners, addMac: {})
+        pane.selection = [choice.id]
+        #expect(!pane.canSave)
+        pane.revert()
+        let edits = RepositoryEdits(scope: .privateRunners, login: "owner", added: [choice.id], removed: [])
+        guard case .refused(let reason) = await model.answer(.editRepositories(edits)),
+              case .refused(let commandError) = await model.answer(.selectRepositoriesWithPrivateRunners([]))
+        else { throw HostLinkError.unexpectedReply }
+        #expect(reason == message)
+        #expect(commandError == "Could not save the repository selection: \(message)")
+        model.storageIsReady = true
+        await model.synchronize()
+        await model.reloadRepositories()
+        let failed = model.report
+        #expect(failed.configurationReadError == message)
+        #expect(failed.errorMessage?.contains("Network unavailable") == true)
+        #expect(!pane.canRetryRegistration)
+        #expect(try Data(contentsOf: record) == unreadable)
+
+        let saved = GitHubRepository(id: 1, fullName: "owner/Existing", isPrivate: true, visibility: "internal")
+        let removed = GitHubRepository(id: 3, fullName: "owner/Removed")
+        var expected = GitHubHostConfiguration(repositories: [saved], viewOnly: [saved.id], unlinkedRepositories: [removed])
+        try expected.save(to: record)
+        guard case .github(let report) = await model.answer(.reloadRepositories) else { throw HostLinkError.unexpectedReply }
+        #expect(report.configurationReadError == nil)
+        #expect(report.errorMessage == nil)
+        #expect(report.savedRepositoryIDs == [saved.id])
+        #expect(model.selectedRepositoryIDs == [saved.id])
+        #expect(report.updating([choice.id], from: failed) == [saved.id])
+        pane.selection = [choice.id]
+        #expect(pane.canSave)
+        try model.saveSelection(edits.applying(to: report))
+        expected.repositories.append(choice)
+        #expect(try GitHubHostConfiguration.load(from: record) == expected)
+    }
+
+    @Test func reloadReadsRepairedSettingsWhileSignedOut() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let installation = HostInstallation(homeDirectory: root)
+        let record = installation.hostRoot.appending(path: "github-host.json")
+        try FileManager.default.createDirectory(at: installation.hostRoot, withIntermediateDirectories: true)
+        try Data("invalid".utf8).write(to: record)
+        let model = GitHubHostSettings(installation: installation, pool: HostExecutionPool(directory: installation.poolDirectory))
+        let repository = GitHubRepository(id: 1, fullName: "owner/Existing")
+        try GitHubHostConfiguration(repositories: [repository]).save(to: record)
+        #expect(throws: HostSettingsError.self) { try model.saveSelection([]) }
+        await model.reloadRepositories()
+        #expect(model.report.configurationReadError == nil)
+        #expect(model.errorMessage == nil)
+        #expect(model.selectableRepositories == [repository])
+        #expect(model.selectedRepositoryIDs == [repository.id])
+    }
+
     @Test func selectionSurvivesRestartAndRemainsEditableWhenGitHubIsUnavailable() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

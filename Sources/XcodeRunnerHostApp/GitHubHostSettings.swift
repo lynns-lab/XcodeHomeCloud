@@ -16,8 +16,7 @@ struct GitHubHostConfiguration: Codable, Equatable {
     var unlinkedRepositories: [GitHubRepository] = []
 
     static func load(from url: URL) throws -> Self {
-        do { return try JSONDecoder().decode(Self.self, from: Data(contentsOf: url)) }
-        catch let error as CocoaError where error.code == .fileReadNoSuchFile { return Self() }
+        try JSONDecoder().decode(Self.self, from: Data(contentsOf: url))
     }
 
     func save(to url: URL) throws {
@@ -65,11 +64,13 @@ final class GitHubHostSettings {
     /// This Mac's pairing with a managing host, which then registers this Mac's runners instead.
     @ObservationIgnored weak var management: HostManagement?
     private var pairedProvisioners: [HostPairing.ID: RunnerProvisioner] = [:]
-    private var configuration = GitHubHostConfiguration() {
+    private var savedConfiguration: GitHubHostConfiguration? {
         didSet {
-            if oldValue.repositories != configuration.repositories { updateRepositoryChoices() }
+            if oldValue?.repositories != savedConfiguration?.repositories { updateRepositoryChoices() }
         }
     }
+    private var configurationReadError: String?
+    private var configuration: GitHubHostConfiguration { savedConfiguration ?? GitHubHostConfiguration() }
     private var connectionTask: Task<Void, Never>?
     private var synchronizationTask: Task<Void, Never>?
     var selectedRepositoryIDs: Set<Int> = []
@@ -128,13 +129,30 @@ final class GitHubHostSettings {
             installerURL: Bundle.main.bundleURL.appending(path: "Contents/Resources/HostSetup/install-github-runner.sh"),
             reservations: reservations, client: client, detectEnvironment: detectEnvironment
         )
+        readConfiguration()
+    }
+
+    private func readConfiguration() {
         do {
-            configuration = try GitHubHostConfiguration.load(from: record)
-            updateRepositoryChoices()
-            selectedRepositoryIDs = Set(configuration.repositories.map(\.id))
+            savedConfiguration = try GitHubHostConfiguration.load(from: record)
+        } catch CocoaError.fileReadNoSuchFile {
+            savedConfiguration = nil
         } catch {
-            errorMessage = "Could not read GitHub settings: \(error.localizedDescription)"
+            configurationReadError = "The host could not read github-host.json. \(error.localizedDescription) "
+                + "Fix the file’s permissions or contents on the host, then choose Reload."
+            return
         }
+        configurationReadError = nil
+        selectedRepositoryIDs = savedRepositoryIDs
+    }
+
+    /// An unreadable file may still list repositories whose runners need to be removed.
+    private func updateConfiguration(_ update: (inout GitHubHostConfiguration) throws -> Void) throws {
+        if let configurationReadError { throw HostSettingsError(configurationReadError) }
+        var next = configuration
+        try update(&next)
+        try next.save(to: record)
+        savedConfiguration = next
     }
 
     private func updateRepositoryChoices() {
@@ -293,7 +311,7 @@ final class GitHubHostSettings {
             selectableRepositories: selectableRepositories, hasListedRepositories: !repositories.isEmpty,
             savedRepositoryIDs: savedRepositoryIDs,
             runnerStatuses: runnerStatuses.map(RepositoryRunnerReport.init),
-            errorMessage: errorMessage, queueAccessWarning: queueWarning,
+            configurationReadError: configurationReadError, errorMessage: errorMessage, queueAccessWarning: queueWarning,
             installationURL: installationURL, addOrganizationURL: app.installationURL,
             managerName: management?.manager?.name, managesMacs: pairedMacs?.macs.isEmpty == false,
             ownerSettings: Dictionary(installations.compactMap { installation -> (String, URL)? in
@@ -323,6 +341,10 @@ final class GitHubHostSettings {
 
     func reloadRepositories() async {
         guard canReloadRepositories else { return }
+        if configurationReadError != nil {
+            readConfiguration()
+            guard account != nil else { return }
+        }
         await loadRepositories()
     }
 
@@ -380,33 +402,32 @@ final class GitHubHostSettings {
 
     func saveSelection(_ selectedIDs: Set<Int>) throws {
         let previous = report
-        var available: [Int: GitHubRepository] = [:]
-        for repository in configuration.repositories + repositories { available[repository.id] = repository }
-        // Saving another pane must not approve a change from isolated to native execution.
-        for saved in configuration.repositories {
-            if let current = available[saved.id], approvedScope(saved) != RepositoryScope(current) {
-                available[saved.id] = saved
+        try updateConfiguration { next in
+            var available: [Int: GitHubRepository] = [:]
+            for repository in configuration.repositories + repositories { available[repository.id] = repository }
+            // Saving another pane must not approve a change from isolated to native execution.
+            for saved in configuration.repositories {
+                if let current = available[saved.id], approvedScope(saved) != RepositoryScope(current) {
+                    available[saved.id] = saved
+                }
             }
-        }
-        var next = configuration
-        next.repositories = try selectedIDs.sorted().map { id in
-            guard let repository = available[id] else {
-                throw CocoaError(.fileReadUnknown, userInfo: [NSLocalizedDescriptionKey: "Reload repositories before applying their selection."])
+            next.repositories = try selectedIDs.sorted().map { id in
+                guard let repository = available[id] else {
+                    throw CocoaError(.fileReadUnknown, userInfo: [NSLocalizedDescriptionKey: "Reload repositories before applying their selection."])
+                }
+                return repository
             }
-            return repository
+            next.viewOnly.formIntersection(selectedIDs)
+            for repo in next.repositories where !savedRepositoryIDs.contains(repo.id) && RepositoryScope(repo) == .other {
+                next.viewOnly.insert(repo.id)
+            }
+            // The next synchronization removes this Mac's runners of the repositories that leave the selection.
+            var unlinked: [Int: GitHubRepository] = [:]
+            for repository in configuration.unlinkedRepositories + configuration.repositories where !selectedIDs.contains(repository.id) {
+                unlinked[repository.id] = repository
+            }
+            next.unlinkedRepositories = unlinked.values.sorted { $0.id < $1.id }
         }
-        next.viewOnly = configuration.viewOnly.intersection(selectedIDs)
-        for repo in next.repositories where !savedRepositoryIDs.contains(repo.id) && RepositoryScope(repo) == .other {
-            next.viewOnly.insert(repo.id)
-        }
-        // The next synchronization removes this Mac's runners of the repositories that leave the selection.
-        var unlinked: [Int: GitHubRepository] = [:]
-        for repository in configuration.unlinkedRepositories + configuration.repositories where !selectedIDs.contains(repository.id) {
-            unlinked[repository.id] = repository
-        }
-        next.unlinkedRepositories = unlinked.values.sorted { $0.id < $1.id }
-        try next.save(to: record)
-        configuration = next
         for id in Array(queueReads.keys) where !selectedIDs.contains(id) {
             queueReads.removeValue(forKey: id)?.task.cancel()
         }
@@ -458,7 +479,7 @@ final class GitHubHostSettings {
                 await signOut(confirmedLogin: confirmedLogin)
             case .reloadRepositories:
                 guard canReloadRepositories else { throw Self.busy }
-                await loadRepositories()
+                await reloadRepositories()
             case .editRepositories(let edits):
                 try beginSelectionUpdate(edits.applying(to: report))
             case .selectRepositoriesWithPrivateRunners(let selectedIDs):
@@ -596,10 +617,7 @@ final class GitHubHostSettings {
             errorMessage = packageAccessError
             let finished = Set(statuses.filter(\.hasFinishedRemoval).map(\.id))
             if configuration.unlinkedRepositories.contains(where: { finished.contains($0.id) }) {
-                var next = configuration
-                next.unlinkedRepositories.removeAll { finished.contains($0.id) }
-                try next.save(to: record)
-                configuration = next
+                try updateConfiguration { $0.unlinkedRepositories.removeAll { finished.contains($0.id) } }
             }
         } catch is CancellationError {
         } catch { await handleGitHubFailure(error, operation: "synchronize runners") }
