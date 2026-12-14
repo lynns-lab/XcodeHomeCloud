@@ -24,13 +24,23 @@ A dashboard pairs with one host. To change hosts, disconnect the current one fir
 
 ## Review GitHub Actions
 
-Open **Runs** to see dashboard and CLI submissions alongside the 30 most recent GitHub Actions runs for each selected repository. Filter by source or status, or search for a repository, branch or commit. Select a workflow run to inspect its attempt, jobs and steps. **View job log** opens the job on GitHub.
+Open **Runs** to see dashboard and CLI submissions alongside the 30 most recent GitHub Actions runs for each selected repository. Filter by source or status, or search by title, repository, branch, commit or event. Select a workflow run to inspect its attempt, jobs and steps. **View job log** opens the job on GitHub.
+
+While the list is open, the dashboard refreshes the selected repositories together. The host sets a check time for each repository. The dashboard schedules the next refresh for the latest of those times. Results appear together unless a reply takes more than two seconds longer than the first. Late results appear as they arrive. If a request is still pending when the next refresh starts, the dashboard skips that repository for that round.
+
+If results are older than the usual refresh interval, **Runs** shows when the host last checked GitHub and when the dashboard expects to check again. If a request fails, the dashboard keeps the previous runs and retries that repository on the next refresh. If all requests fail, it retries after 30 seconds. Older hosts that send no refresh interval require a manual refresh. Press **⌘R** to refresh right away, or expand **GitHub errors** for details and click **Try Again**.
 
 While the details are open, the dashboard checks for job and step updates every 10 seconds. If the run is still in progress when all listed jobs finish, the dashboard checks again for jobs that depend on them. It shows **Completed** and stops refreshing when the next check finds the same jobs with the same results.
 
 If a refresh fails, the previous list stays visible. Choose **Try Again** or **Open run on GitHub**.
 
 The host needs access to the repository with **Actions: Read**. Its GitHub token stays on the host. Jobs submitted through **New Run** use the current checkout and appear in **Runs**.
+
+Dashboards paired with the same host share GitHub results. When you refresh **Runs**, the host reuses each repository’s list for at least 30 seconds. With more than five selected repositories, it waits six seconds per repository between checks (one minute for ten repositories). The host checks an attempt and its jobs at most once every 10 seconds while the attempt runs and once every 30 seconds while it waits. An attempt can still be running after all visible jobs finish.
+
+The host keeps jobs for up to 30 recently checked attempts across all dashboards. When a dashboard requests a completed attempt by number, the host reuses its cached jobs without contacting GitHub. If the request omits the number, the host checks for a rerun when you reopen the run 30 seconds or more after the last check.
+
+The host uses conditional requests to check for changes. If GitHub asks it to wait or the account has 10% or less of its API quota left, the host pauses these checks to reserve capacity for runner registration. It returns the last results with the time it checked them, or tells you when to try again if it has no results yet.
 
 ## Start a run from the dashboard
 
@@ -40,7 +50,11 @@ The host needs access to the repository with **Actions: Read**. Its GitHub token
 
 If dashboard jobs are still active when you quit, XcodeHomeRunner asks for confirmation. Quitting stops pending and running dashboard jobs. The app gives downloads up to a minute to finish and waits for downloaded results to finish unpacking. CLI jobs, GitHub Actions jobs and archives already accepted by the host continue running.
 
+XcodeHomeRunner prevents idle sleep on each Mac while it handles a dashboard or CLI run, including the wait for a runner. It also keeps the Mac running a GitHub Actions job awake. The display can still turn off. Closing the lid can put a Mac laptop to sleep and interrupt the run.
+
 Press **⌘F** to search runs by project, scheme or Mac. Use the status filter next to the search field to narrow the list. Double-click a run to open its details across the window. Use the toolbar arrows or **⌘[** and **⌘]** to move between the list and a run. Press **⌘R** to refresh the current page.
+
+When you return to **Runs** on the same host, the dashboard keeps your search, filters and selection. If the selected run no longer matches, its details stay open. If the host stops responding, the dashboard shows when it last checked the run in place of the elapsed time.
 
 Open a run to follow its progress. On the Mac that started a dashboard job, choose **Stop** to cancel it or **Run Again…** to review the options and submit the current contents of the checkout. Once the command exits, **Cancel Transfer…** discards an incomplete download after confirmation. Other paired Macs can see the status and timing. Logs, test results and workflow artifacts stay on the submitting Mac.
 
@@ -82,6 +96,10 @@ Every paired dashboard can change the configuration and submit releases. Pair on
 ### Archive and upload
 
 Choose **Runs → + → Archive**, select the repository and review the branch, commit, team and build number. The host downloads the pinned GitHub source archive. Local edits, Git history and submodule contents are absent. The selected private runner must be able to resolve the app’s dependencies.
+
+Open the run in **Runs** on a dashboard or under **Environments → Signing & TestFlight → Archives** on the managing Mac. **Waiting for a runner** changes to **Archiving** when a runner accepts the job. The details show which Mac took it. Choose **Cancel Archive** while waiting or building. During **Preparing upload**, choose **Cancel Upload** to keep the archive for a later retry. Once **Uploading** appears, you can no longer cancel.
+
+If an archive command fails, choose **View Output** in the run details. The managing Mac keeps up to the last 64 KiB of that command’s output for the archive retention period. Anyone who can view the run can read this output, so keep secrets out of build scripts’ messages. Signing, export and upload logs are excluded.
 
 **Archive Only** keeps an unsigned archive on the managing Mac for the configured retention period. Open the run and choose **Upload to TestFlight** to sign and send it later. **TestFlight** starts both steps after confirmation. **Internal testing only** permanently limits that build to internal testing. With [automatic distribution](https://developer.apple.com/help/app-store-connect/test-a-beta-version/add-internal-testers/), an internal group may receive the upload. The dashboard does not add testers or submit the app for review.
 
@@ -245,15 +263,21 @@ For a build inside a public workflow, pass `--compilation-cache "$XCODE_RUNNER_P
 
 ## Manage a runner
 
-Open **Runners** on the dashboard. Turn off **Take new jobs** to let current work finish. The runner confirms the change on its next status update and remembers it across restarts. Turn the switch on to resume.
+Open **Runners** on the dashboard. Turn off **Take new jobs** to let current work finish. Queued dashboard runs can use another eligible Mac. If none can take the run, it fails. The runner confirms the change on its next status update and remembers it across restarts. Turn the switch on to resume.
 
-**All Runners** shows the repository and VM status alongside native capacity for each Mac. Select a Mac to see CPU load, memory pressure and available storage on the physical Mac. The VM settings show the guest OS, Xcode version, virtual CPUs and allocated memory. Preflight cache hits measure the trusted build that runs before the VM accepts a job. Workflow builds have their own cache results. The Mac stays in this group as **Offline** if the host stops receiving updates. Macs waiting for a service report stay in the same list.
+**All Runners** shows the repository and VM status alongside native capacity for each Mac. Select a Mac to see CPU load, memory pressure and available storage on the physical Mac. The VM settings show the guest OS, Xcode version, virtual CPUs and allocated memory. Preflight cache hits measure the trusted build that runs before the VM accepts a job. Workflow builds have their own cache results. If the host stops receiving updates from a Mac, the Mac stays in the list. On Macs with public VMs, the VM status changes to **Offline**. Macs waiting for a service report stay in the same list.
 
 New hosts start with **Public VMs** off. Choose **2** to run two public jobs together, or use `xcode-runner host configure --mac "Runner" --vm-count 2`. Each VM has its own runner identity, GitHub session and writable disks. Both use the same read-only template and compiler cache. Check **Host Activity** under build load. Reducing the count lets the second guest finish its job. Pausing or moving storage drains both.
 
 To move a VM template, enter an absolute path in **VM Storage** and choose **Move VM Storage**, or use `xcode-runner host configure --mac "Runner" --vm-storage /Volumes/Builds/PublicVM`. Choose a new folder under a private directory on a local APFS volume with ownership enabled. Check that no other users have write access through sharing or ACLs. The command confirms the saved request. Check **Storage** for progress or errors. Once jobs finish, the runner copies the trusted template and cache and verifies two guests before switching. The original stays in place. Mount the selected disk before starting the service. Drain the jobs and stop the host before running `seed` or `verify` on the active folder. The host holds the image lock even while paused or configured for zero guests. Restart the host after maintenance.
 
-**All Runners** shows available slots and waiting jobs for native builds, tests and private Actions jobs. A disabled queue has a limit of zero. Choose **Runner Settings…** on that Mac to change its Xcode, storage, labels or job limits. To run your first macOS build, give **macOS builds and tests** at least one slot and save the change. Open **Environments** to edit shared **Build Settings** and **Environment Variables** on the managing host. These values are shared with runners. Keep secrets out of both tables. Hosted `xcode-runner` commands use these defaults. Override them with `--setting` or `--environment`. Use `--developer-directory` or `DEVELOPER_DIR` to override the runner’s Xcode for a job.
+**All Runners** lists active dashboard builds, tests and workflows under the Mac running them, with the project, submitting Mac, current stage and time since submission. Queued runs with no assigned Mac appear at the top under **Waiting for a Runner**. A run stays under the paired Mac that accepted it even if another Mac has the same name. If that Mac is no longer listed, the run appears under **Runner Not Identified**. Runs on the host itself and runs recorded by older versions of the host also appear there unless the recorded runner name matches exactly one Mac in the list. Slot counts include other work, such as private GitHub Actions jobs, even when those jobs have no individual rows. A disabled queue has a limit of zero.
+
+Archive and TestFlight requests appear under **Waiting for a Runner** while the host prepares the source and looks for an available Mac. When a Mac accepts the job, the host records its name. Look for the archive under that Mac, or under **Runner Not Identified** if the name is missing, shared or no longer listed. You can follow the upload and processing in **Runs**.
+
+Choose **Runner Settings…** on a Mac to change its Xcode, storage, labels or job limits. If a GitHub runner needs attention, check **Runners** below **Overview** for details. Expand **Environment labels** to copy the detected labels. To run your first macOS build, give **macOS builds and tests** at least one slot under **Concurrency** and save the change.
+
+Open **Environments** to edit shared **Build Settings** and **Environment Variables** on the managing host. These values are shared with runners. Keep secrets out of both tables. Hosted `xcode-runner` commands use these defaults. Override them with `--setting` or `--environment`. Use `--developer-directory` or `DEVELOPER_DIR` to override the runner’s Xcode for a job.
 
 Use `host runners --text` for a workload summary. The default `host runners` output is JSON with names, IDs, free slots and workload counts when the runner reports them. Use `"$runner" host status --mac NAME` for one managed runner, or omit `--mac` for the paired host. Use `--local` for the service on the current Mac.
 

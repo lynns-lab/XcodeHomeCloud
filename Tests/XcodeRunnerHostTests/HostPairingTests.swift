@@ -86,6 +86,7 @@ struct HostPairingTests {
         named name: String = "Managed", store: MemorySecretStore = MemorySecretStore(), at root: URL,
         github: ((HostInstallation) -> GitHubHostSettings)? = nil, operationTool: URL = URL(filePath: "/usr/bin/false"),
         operationKeepaliveTimeout: Duration = RemoteOperation.keepaliveTimeout,
+        activities: RunActivityCounter = RunActivityCounter(),
         repositoryStore: ((Int) -> any SecretStore)? = nil
     ) -> HostSettingsModel {
         let installation = HostInstallation(homeDirectory: root.appending(path: "Home"))
@@ -94,7 +95,7 @@ struct HostPairingTests {
             management: HostManagement(store: store, name: name, advertises: false),
             managedMacs: PairedMacs(store: MemorySecretStore(), name: name, role: .manager, browses: false),
             installedXcodes: { [xcode] in [xcode] }, operationTool: operationTool, operationKeepaliveTimeout: operationKeepaliveTimeout,
-            repositoryStore: repositoryStore
+            beginActivity: activities.begin, repositoryStore: repositoryStore
         )
     }
 
@@ -466,6 +467,8 @@ struct HostPairingTests {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let managed = managedMac(at: root)
+        let active = try managed.installation.initializeStorage(at: root.appending(path: "Active"))
+        managed.storageDidBecomeAvailable(active)
         let macs = PairedMacs(store: MemorySecretStore(), name: "Manager", role: .manager, browses: false)
         let mac = try await pair(macs, with: managed.management)
         await managed.configureDefaultPool()
@@ -505,6 +508,18 @@ struct HostPairingTests {
         #expect(settings.runnerDraft.errors[.storage] == nil)
         #expect(managed.savedStorageDirectory == (try managed.installation.requestedStorageDirectory()))
         #expect(settings.report?.savedStorageDirectory == managed.savedStorageDirectory)
+
+        let saved = managed.savedStorageDirectory
+        let occupied = root.appending(path: "Occupied")
+        try FileManager.default.createDirectory(at: occupied.appending(path: "Work"), withIntermediateDirectories: true)
+        managed.runnerDraft.storageDirectory = occupied.path(percentEncoded: false)
+        await managed.saveStorageSelection()
+        settings.runnerDraft.storageDirectory = occupied.path(percentEncoded: false)
+        await macs.saveStorageDirectory(of: mac.id)
+        #expect(managed.runnerDraft.errors[.storage] == "Could not save the storage folder: The chosen folder already contains Work. Choose a different folder so existing files are preserved.")
+        #expect(settings.runnerDraft.errors[.storage] == managed.runnerDraft.errors[.storage])
+        #expect(settings.report?.savedStorageDirectory == saved)
+        #expect(try managed.installation.requestedStorageDirectory() == saved)
 
         // The Mac lists its own Xcodes, and saves the one that its jobs use when they name none.
         #expect(settings.report?.installedXcodes == [xcode])
@@ -986,18 +1001,69 @@ struct HostPairingTests {
         await open.shutDown()
     }
 
+    @Test func allRunnersShowsEachUnfinishedRunOnce() {
+        let dashboard = HostPairing(id: UUID(), name: "Laptop", key: Data())
+        let operation = RemoteOperation(repository: "App", name: "App", directory: "", command: .xcode(.init(.test)))
+        func run(_ state: HostRun.State, on name: String? = nil, runnerID: HostPairing.ID? = nil) -> HostRun {
+            var run = HostRun(operation: operation, dashboard: dashboard)
+            run.runner = name
+            run.runnerID = runnerID
+            run.state = state
+            return run
+        }
+        let slots = RunnerSlots(state: "busy", limit: 2, active: 2, waiting: 0)
+        let firstMini = UUID(), secondMini = UUID(), studio = UUID()
+        let inventory = [
+            RunnerMacStatus(name: "Host", slots: slots),
+            RunnerMacStatus(id: firstMini, name: "Mini", slots: slots),
+            RunnerMacStatus(id: secondMini, name: "Mini", slots: slots),
+            RunnerMacStatus(id: studio, name: "Studio", slots: .init(state: "unknown", available: nil, reason: "No report.")),
+        ]
+        let waiting = run(.queued)
+        let transferring = run(.transferring, on: "Host")
+        let legacy = run(.running, on: "Studio")
+        let collecting = run(.collecting, on: "Host")
+        let renamed = run(.running, on: "Builder", runnerID: firstMini)
+        let collision = run(.running, on: "Studio", runnerID: secondMini)
+        let ambiguous = run(.running, on: "Mini")
+        let missing = run(.collecting, on: "Other")
+        let unpaired = run(.running, on: "Studio", runnerID: UUID())
+        var finished = run(.succeeded, on: "Studio")
+        finished.finishedAt = .now
+        let history = RunReport(runs: [
+            waiting, transferring, legacy, collecting, renamed, collision, ambiguous, missing, unpaired, finished,
+        ])
+        let active = RunsByRunner(history, inventory: inventory)
+        #expect(active.waiting.map(\.id) == [.mac(waiting.id)])
+        #expect(active.unidentified.map(\.id) == [.mac(ambiguous.id), .mac(missing.id), .mac(unpaired.id)])
+        #expect(active.unidentified.first?.title == "Running · Test · App · from Laptop · on Mini")
+        #expect(active.unidentified.last?.title == "Running · Test · App · from Laptop · on Studio")
+        #expect(active.byRunner.mapValues { $0.map(\.id) } == [
+            nil: [.mac(transferring.id), .mac(collecting.id)], studio: [.mac(legacy.id)],
+            firstMini: [.mac(renamed.id)], secondMini: [.mac(collision.id)],
+        ])
+    }
+
     @Test func runHistoryFollowsThePairedHostAndKeepsTheListSearch() async throws {
         _ = NSApplication.shared
         let pairing = HostPairing(id: UUID(), name: "Host", key: Data(repeating: 1, count: 32))
         let store = MemorySecretStore()
         try store.write(JSONEncoder().encode([PairedMac(pairing: pairing, hostID: UUID())]))
         let dashboard = PairedMacs(store: store, name: "Dashboard", role: .dashboard, browses: false)
-        let content = DashboardSplitViewController(model: DashboardWindowModel(pairing: dashboard))
+        let model = DashboardWindowModel(pairing: dashboard)
+        let content = DashboardSplitViewController(model: model)
         let window = NSWindow(contentViewController: content)
         defer { window.contentViewController = nil }
         let search = try #require(content.actionItems.compactMap { $0 as? NSSearchToolbarItem }.first)
         search.searchField.stringValue = "Reader"
         content.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: search.searchField))
+        model.pane = .settings(.runners)
+        try await waitUntil { content.title == "All Runners" }
+        #expect(search.isHidden)
+        #expect(!content.validateMenuItem(DashboardSplitViewController.newRunCommand()))
+        content.showRuns()
+        try await waitUntil { content.title == "Runs" }
+        #expect(!search.isHidden && search.searchField.stringValue == "Reader")
         let operation = RemoteOperation(repository: "App", name: "Reader", directory: "", command: .xcode(.init(.build)))
         let run = HostRun(operation: operation, dashboard: pairing)
         content.showRun(run)
@@ -1016,6 +1082,76 @@ struct HostPairingTests {
         #expect(search.searchField.stringValue.isEmpty)
         #expect(!content.validateMenuItem(DashboardSplitViewController.backCommand()))
         #expect(!content.validateMenuItem(DashboardSplitViewController.forwardCommand()))
+    }
+
+    @Test func submittedRunStaysSelectedWhenItFinishesOutsideTheFilter() throws {
+        let dashboard = HostPairing(id: UUID(), name: "Laptop", key: Data())
+        let operation = RemoteOperation(repository: "App", name: "Reader", directory: "", command: .xcode(.init(.test)))
+        var submitted = HostRun(operation: operation, dashboard: dashboard)
+        let other = HostRun(operation: operation, dashboard: dashboard, requestedAt: submitted.requestedAt.addingTimeInterval(1))
+        let browser = RunBrowser()
+        browser.selection = .submitted(.mac(submitted.id))
+        browser.show(RunReport(runs: [other]), selectionAtRequest: browser.selection)
+        let pending = browser.history(in: [])
+        #expect(pending.current == nil && pending.selection == .submitted(.mac(submitted.id)))
+        browser.show(RunReport(runs: [other, submitted]), selectionAtRequest: browser.selection)
+        let arrived = browser.history(in: [])
+        #expect(arrived.visibleID == .mac(submitted.id))
+        #expect(arrived.current?.row.context == "Laptop")
+        browser.selection = arrived.selection
+        browser.filter = .active
+        submitted.runner = "Mini"
+        submitted.state = .interrupted
+        submitted.finishedAt = submitted.requestedAt.addingTimeInterval(125)
+        let cache = try #require(CompilationCacheUsage(hits: 3, cacheableTasks: 4))
+        submitted.compilationCache = cache
+        browser.show(RunReport(runs: [other, submitted]), selectionAtRequest: browser.selection)
+        let hidden = browser.history(in: [])
+        #expect(hidden.rows.map(\.id) == [.mac(other.id)])
+        #expect(hidden.visibleID == nil && hidden.current?.id == .mac(submitted.id))
+        #expect(hidden.current?.row.context == "Laptop → Mini")
+        #expect(hidden.current?.row.duration == "2:05")
+        #expect(hidden.current?.row.cache == "Cache hits \(cache.percent)")
+        browser.filter = .failed
+        browser.search = "Mini"
+        #expect(browser.history(in: []).visibleID == .mac(submitted.id))
+        browser.search = "missing"
+        #expect(browser.history(in: []).current?.id == .mac(submitted.id))
+        browser.source = .github
+        browser.search = ""
+        #expect(browser.history(in: []).current?.id == .mac(submitted.id))
+        browser.show(RunReport(runs: [other]), selectionAtRequest: browser.selection)
+        #expect(browser.history(in: []).selection == .none)
+    }
+
+    @Test func macRunFiltersKeepCleanupWarningsSeparateFromTheOutcome() {
+        let dashboard = HostPairing(id: UUID(), name: "Laptop", key: Data())
+        let workflow = WorkflowInvocation(file: "ci.yml", event: "push", repository: "owner/App", sha: "abc123",
+                                          ref: "refs/heads/main", base: "", definition: "", localWorkflows: [:], routingLabels: [])
+        let operation = RemoteOperation(repository: "App", name: "App", directory: "", command: .workflow(workflow))
+        var run = HostRun(operation: operation, dashboard: dashboard)
+        run.state = .failed
+        run.finishedAt = .now
+        #expect(!RunBrowser.Filter.attention.includes(.mac(run, issue: nil)))
+        run.cleanupWarning = true
+        let failed = RunBrowser.Item.mac(run, issue: nil)
+        #expect(RunBrowser.Filter.failed.includes(failed))
+        #expect(RunBrowser.Filter.attention.includes(failed))
+        run.state = .succeeded
+        run.workflowSkipped = true
+        #expect(!RunBrowser.Filter.succeeded.includes(.mac(run, issue: nil)))
+    }
+
+    @Test func staleRunHistoryUsesTheLastSuccessfulReadUntilItRecovers() {
+        let browser = RunBrowser()
+        browser.failure = "Offline"
+        #expect(browser.staleSince == nil)
+        let checked = Date.now
+        browser.show(RunReport(runs: []), selectionAtRequest: browser.selection, at: checked)
+        browser.failure = "Offline"
+        #expect(browser.staleSince == checked)
+        browser.show(RunReport(runs: []), selectionAtRequest: browser.selection, at: checked.addingTimeInterval(30))
+        #expect(browser.staleSince == nil && browser.failure == nil)
     }
 
     @Test func aDashboardKeepsItsExistingHostAfterLegacyPairingsAreDisconnected() async throws {
@@ -1340,24 +1476,32 @@ struct HostPairingTests {
         let controls = PublicRunnerControls(installation: installation)
         let first = GitHubRepository(id: 1, fullName: "owner/A", isPrivate: false, visibility: "public")
         let second = GitHubRepository(id: 2, fullName: "owner/B", isPrivate: false, visibility: "public")
-        let slot = PublicVMSlot(1, controls: controls)
+        let activities = RunActivityCounter()
+        let slot = PublicVMSlot(1, controls: controls, beginActivity: activities.begin)
         controls.updateRepositories([first, second, .init(id: 3, fullName: "o/Unknown"),
                                      .init(id: 4, fullName: "o/Private", isPrivate: true, visibility: "private")])
         #expect(controls.repositoryIDs == [1, 2])
-        try slot.claim(first.id, name: first.fullName)
-        #expect(throws: PublicRunnerControls.Paused.self) { try slot.claim(second.id, name: second.fullName) }
-        slot.release() // GitHub withdrew the first offer before dispatch.
-        try slot.claim(second.id, name: second.fullName)
-        try slot.consume(second.id)
-        controls.updateRepositories([first])
-        #expect(slot.report?.repository == second.fullName)
-        slot.release()
-        #expect(throws: PublicRunnerControls.Paused.self) { try slot.claim(first.id, name: first.fullName) }
-        slot.freshGuest()
-        #expect(throws: PublicRunnerControls.Paused.self) { try slot.claim(second.id, name: second.fullName) }
-        try slot.claim(first.id, name: first.fullName)
-        try slot.consume(first.id)
-        #expect(slot.report?.repository == first.fullName)
+        try await slot.withFreshGuest {
+            try slot.claim(first.id, name: first.fullName)
+            #expect(throws: PublicRunnerControls.Paused.self) { try slot.claim(second.id, name: second.fullName) }
+            slot.release() // GitHub withdrew the first offer before dispatch.
+            try slot.claim(second.id, name: second.fullName)
+            #expect(activities.started == 0)
+            try slot.consume(second.id)
+            controls.updateRepositories([first])
+            #expect(slot.report?.repository == second.fullName)
+            slot.release()
+            #expect(activities.active == 1)
+            #expect(throws: PublicRunnerControls.Paused.self) { try slot.claim(first.id, name: first.fullName) }
+        }
+        #expect(activities.active == 0)
+        try await slot.withFreshGuest {
+            #expect(throws: PublicRunnerControls.Paused.self) { try slot.claim(second.id, name: second.fullName) }
+            try slot.claim(first.id, name: first.fullName)
+            try slot.consume(first.id)
+            #expect(slot.report?.repository == first.fullName)
+        }
+        #expect(activities.started == 2 && activities.active == 0)
         let root = installation.homeDirectory
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -1390,8 +1534,7 @@ struct HostPairingTests {
         controls.updateRepositories([first])
         restored.listenerEnded = true
         #expect(throws: PublicRunnerControls.Paused.self) { try restored.claim(1, name: first.fullName) }
-        restored.freshGuest()
-        try restored.claim(1, name: first.fullName)
+        try await restored.withFreshGuest { try restored.claim(1, name: first.fullName) }
         let fixed = PublicRunnerControls(installation: installation, pinnedRepositoryID: second.id)
         fixed.updateRepositories([first])
         #expect(fixed.repositoryIDs == [second.id])
@@ -1437,7 +1580,8 @@ struct HostPairingTests {
         }
         let controls = PublicRunnerControls(installation: installation, storage: settings, pinnedRepositoryID: 7)
         let first = PublicVMSlot(1, controls: controls)
-        let second = PublicVMSlot(2, controls: controls)
+        let activities = RunActivityCounter()
+        let second = PublicVMSlot(2, controls: controls, beginActivity: activities.begin)
         #expect(controls.vmCount == 1)
         #expect(first.suffix.isEmpty && second.suffix != first.suffix)
         #expect(PublicVMSlot.directoryName(1) != PublicVMSlot.directoryName(2))
@@ -1454,12 +1598,19 @@ struct HostPairingTests {
         try controls.checkAdmission(slot: 1)
         try controls.checkAdmission(slot: 2)
         first.state = .running
-        try second.claim(7, name: "owner/Project")
-        await controls.apply(.init(id: UUID(), operation: .setVMCount(1)))
-        #expect(first.report?.state == .running)
-        #expect(second.report?.state == .finishing)
-        try second.consume(7)
-        second.release()
+        await #expect(throws: CancellationError.self) {
+            try await second.withFreshGuest {
+                try second.claim(7, name: "owner/Project")
+                await controls.apply(.init(id: UUID(), operation: .setVMCount(1)))
+                #expect(first.report?.state == .running)
+                #expect(second.report?.state == .finishing)
+                try second.consume(7)
+                second.release()
+                #expect(activities.active == 1)
+                throw CancellationError()
+            }
+        }
+        #expect(activities.active == 0)
         #expect(throws: PublicRunnerControls.Paused.self) { try controls.checkAdmission(slot: 2) }
         try controls.checkAdmission(slot: 1)
         second.state = .preparingVM
@@ -1598,8 +1749,23 @@ struct HostPairingTests {
         let managed = dashboard.macsManaged(by: shown.id)
         let model = DashboardWindowModel(pairing: dashboard, pane: .managedMac(mac.id))
         let pane = MacPaneModel(macs: managed, id: mac.id, relay: (dashboard, shown.id), removed: {})
+        host.storageDidBecomeAvailable(try installation.initializeStorage())
+        host.hostState = .running
+        try await host.pool.configure(maximumConcurrentJobs: 3)
+        _ = await host.readRunnerSlots()
+        var sampler = RunnerMetricSampler()
+        host.publicVM = .init(repositoryID: 0, repository: nil, state: .waitingForJob,
+            details: .init(cpuCount: 6, memoryBytes: 1024, volumeFreeBytes: nil, guest: nil,
+                           hostSample: sampler.sample(), vmCount: 1,
+                           slots: [.init(number: 1, state: .waitingForJob, guest: nil, error: nil)], hosted: true))
+        host.runnerScanError = "Could not read runner services."
         await dashboard.checkStatus(of: shown.id, at: hostEndpoint)
         #expect(model.sidebarGroups.last?.rows.last?.title == mac.name)
+        let hostRow = try #require(model.sidebarGroups.last?.rows.first { $0.title == shown.name })
+        #expect(hostRow.subtitle == "Idle · 1 VM ready")
+        #expect(hostRow.status?.symbol == "exclamationmark.triangle.fill")
+        #expect(hostRow.status?.warning == "Could not check GitHub runners.")
+        host.runnerScanError = nil
         let restarted = ManagedMacsRelay().report(for: shown.id, on: host)
         _ = await runner.answer(.saveRunnerLabels(["old"]))
         await host.managedMacs.checkStatus(of: mac.id, at: nativeEndpoint)
@@ -1612,6 +1778,9 @@ struct HostPairingTests {
         await dashboard.checkStatus(of: shown.id, at: hostEndpoint)
         model.pane = .settings(.runners)
         model.showRunners(slowPoll, on: shown.id)
+        let live = try #require(model.sidebarGroups.last?.rows.first { $0.title == shown.name })
+        #expect(live.subtitle == hostRow.subtitle)
+        #expect(live.status?.symbol == "checkmark.circle.fill")
         #expect(model.inventory(for: shown.id)?.last == priorCapacity.last)
         model.pane = .settings(.managedMac(mac.id))
 
@@ -1636,7 +1805,6 @@ struct HostPairingTests {
             #expect(pane.report == nil && !pane.showsSave && !pane.canRemove)
         }
         #expect(pane.publicVM?.details == nil)
-        var sampler = RunnerMetricSampler()
         let first = sampler.sample()
         let latest = sampler.sample()
         let usage = try #require(CompilationCacheUsage(hits: 19, cacheableTasks: 21))
@@ -1872,6 +2040,15 @@ struct HostPairingTests {
         let shown = try await pair(dashboard, with: host.management)
         try await waitUntil { host.management.ports[shown.id] != nil }
         let endpoint = try local(host.management.ports[shown.id])
+        // The runner list can arrive before the dashboard has read the host's settings.
+        let window = DashboardWindowModel(pairing: dashboard, pane: .runners)
+        window.showRunners(host.managedMacsRelay.report(for: shown.id, on: host), on: shown.id)
+        let row = try #require(window.sidebarGroups.last?.rows.last)
+        #expect(row.subtitle == runner.runnerSlots.activity)
+        #expect(row.status?.symbol == HostSettingsReport(runner).stateSymbol)
+        window.runnerInventory = nil
+        #expect(window.sidebarGroups.last?.rows.last?.subtitle == dashboard.status(of: shown.id).title)
+
         await dashboard.checkStatus(of: shown.id, at: endpoint)
         let macs = dashboard.macsManaged(by: shown.id)
         #expect(macs.listedMacs == [managed.listed])
@@ -2100,6 +2277,7 @@ struct HostPairingTests {
     private func hostAndCheckout(
         at root: URL, operationKeepaliveTimeout: Duration = RemoteOperation.keepaliveTimeout,
         githubRepository: GitHubRepository? = nil, github: ((HostInstallation) -> GitHubHostSettings)? = nil,
+        activities: RunActivityCounter = RunActivityCounter(),
         repositoryStore: ((Int) -> any SecretStore)? = nil
     ) async throws -> (host: HostSettingsModel, storage: HostInstallation.Storage, shown: PairedMac, endpoint: NWEndpoint, checkout: URL) {
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
@@ -2109,7 +2287,7 @@ struct HostPairingTests {
                 .save(to: installation.hostRoot.appending(path: "github-host.json"))
         }
         let host = managedMac(at: root, github: github, operationTool: try operationTool(at: root),
-                              operationKeepaliveTimeout: operationKeepaliveTimeout, repositoryStore: repositoryStore)
+                              operationKeepaliveTimeout: operationKeepaliveTimeout, activities: activities, repositoryStore: repositoryStore)
         let storage = try installation.initializeStorage()
         host.storageDidBecomeAvailable(storage)
         let dashboard = PairedMacs(store: MemorySecretStore(), name: "Dashboard", role: .dashboard, browses: false)
@@ -2371,15 +2549,34 @@ struct HostPairingTests {
         try Data("Package.swift\n".utf8).write(to: ignore)
         let checkout = try await Checkout.containing(source.deletingLastPathComponent())
         await #expect(throws: RemoteOperationFailure.self) { try await checkout.requireBuildSource(source) }
-        try FileManager.default.removeItem(at: ignore)
         let jobs = DashboardJobs()
+        let browser = RunBrowser()
+        let rejected = jobs.submit(plan, to: shown, installation: installation) { _ in
+            Issue.record("Checkout validation should fail before connecting to the host.")
+            return endpoint
+        }
+        browser.selection = .submitted(.mac(rejected.id))
+        await rejected.task?.value
+        #expect(rejected.issue?.contains("Package.swift") == true)
+        #expect(browser.history(in: [], jobs: jobs.jobs).submissionMessage == "Could not complete run.")
+
+        try FileManager.default.removeItem(at: ignore)
         let job = jobs.submit(plan, to: shown, installation: installation, endpoint: { _ in endpoint })
+        browser.selection = .submitted(.mac(job.id))
         #expect(jobs.quitConfirmation?.buttonTitle == "Quit and Stop Job")
         await job.task?.value
         #expect(jobs.quitConfirmation == nil)
         #expect(job.exitCode == 3)
         #expect(job.output.contains("--package=. --scheme=App --destination=platform=macOS"))
-        #expect(await host.operations.history.report().runs.first?.id == job.id)
+        let pending = browser.history(in: [], jobs: jobs.jobs)
+        #expect(pending.selection == .submitted(.mac(job.id)))
+        #expect(pending.submissionMessage == "Run details will appear when the host reports this run.")
+        let report = await host.operations.history.report()
+        #expect(report.runs.first?.id == job.id)
+        browser.show(report, selectionAtRequest: pending.selection)
+        let arrived = browser.history(in: [], jobs: jobs.jobs)
+        #expect(arrived.current?.id == .mac(job.id))
+        #expect(arrived.submissionMessage == nil)
         let file = LocalRun.file(for: job.id, in: installation)
         let local = try JSONDecoder().decode(LocalRun.self, from: Data(contentsOf: file))
         #expect(!local.usedCommandLine)
@@ -2680,6 +2877,7 @@ struct HostPairingTests {
         let pairing = HostPairing(id: UUID(), name: "Manager", key: Data(repeating: 1, count: 32))
         let mac = PairedMac(pairing: pairing, hostID: UUID())
         let expectedMode = Mutex(WorkflowOutput.json)
+        let activities = RunActivityCounter()
         let acknowledgedResults = DispatchSemaphore(value: 0)
         let hold = Mutex<UUID?>(nil)
         let (server, endpoint) = try await listener(key: pairing.symmetricKey, identity: pairing.id.uuidString) { request, reply, next in
@@ -2692,6 +2890,7 @@ struct HostPairingTests {
             guard case .operation(.workflow(let operation, dispatch: true)) = request, operation.workflow?.output == expectedMode.withLock({ $0 }) else {
                 throw HostLinkError.unexpectedReply
             }
+            if operation.workflow?.output == .json { #expect(activities.active == 1) }
             let token = try #require(hold.withLock { $0 })
             #expect(operation.submissionHold == token)
             try await reply(.operation(.dispatching))
@@ -2718,7 +2917,15 @@ struct HostPairingTests {
         let progress = Output()
         let status = try await RemoteOperationClient.run(
             ["workflow", "ci.yml", "push", "main", "json"], in: checkout, host: mac, outputDirectory: root.appending(path: "Output"),
-            endpoint: { _ in endpoint }, progress: { progress.append(Data("\($0)\n".utf8)) }, output: {
+            endpoint: { _ in
+                #expect(activities.active == 1)
+                return endpoint
+            }, beginActivity: activities.begin, resultStage: { _ in
+                #expect(activities.active == 1)
+            }, received: { folders in
+                #expect(activities.active == 1)
+                #expect(folders.count == 1)
+            }, progress: { progress.append(Data("\($0)\n".utf8)) }, output: {
                 // A blocked stdout must not delay the host's acknowledgement and release of the slot.
                 if !connectionClosesAfterResults {
                     #expect(acknowledgedResults.wait(timeout: .now() + 5) == .success)
@@ -2727,6 +2934,7 @@ struct HostPairingTests {
             }
         )
         #expect(status == 0)
+        #expect(activities.started == 1 && activities.active == 0)
         #expect(progress.text.contains("Running on Runner\n"))
         let report = try JSONDecoder().decode(WorkflowSummary.self, from: Data(output.text.utf8))
         #expect(report.status == "passed")
@@ -3077,7 +3285,8 @@ struct HostPairingTests {
     @Test func dashboardWaiterSurvivesUntilDispatchCanReturnBusy() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
-        let host = managedMac(at: root)
+        let activities = RunActivityCounter()
+        let host = managedMac(at: root, activities: activities)
         host.storageDidBecomeAvailable(try host.installation.initializeStorage())
         try await host.pool.configure(maximumConcurrentJobs: 1)
         let job = RemoteOperation(repository: "Project", name: "Project", directory: "", command: .xcode(.init(.build)),
@@ -3088,8 +3297,12 @@ struct HostPairingTests {
                     guard case .operation(.busy) = response else { Issue.record("Expected a busy pool"); return }
                     try await Task.sleep(for: .seconds(6))
                     #expect(try await host.pool.status()?.waitingJobCount == 1)
+                    #expect(activities.active == 1)
                 })
         }
+        #expect(activities.active == 1)
+        try await waitUntil { activities.active == 0 }
+        #expect(try await host.pool.status()?.waitingJobCount == 0)
     }
 
     @Test(arguments: [false, true])
@@ -3097,10 +3310,12 @@ struct HostPairingTests {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let timeout = Duration.seconds(8)
-        let (host, _, shown, endpoint, _) = try await hostAndCheckout(at: root, operationKeepaliveTimeout: timeout)
+        let managerActivity = RunActivityCounter()
+        let workerActivity = RunActivityCounter()
+        let (host, _, shown, endpoint, _) = try await hostAndCheckout(at: root, operationKeepaliveTimeout: timeout, activities: managerActivity)
         let logs = host.installation.logsDirectory.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: logs, withIntermediateDirectories: true)
-        let worker = managedMac(at: root.appending(path: "Worker"), operationKeepaliveTimeout: timeout)
+        let worker = managedMac(at: root.appending(path: "Worker"), operationKeepaliveTimeout: timeout, activities: workerActivity)
         worker.storageDidBecomeAvailable(try worker.installation.initializeStorage())
         try await host.pool.configure(maximumConcurrentJobs: 1)
         try await worker.pool.configure(maximumConcurrentJobs: 1)
@@ -3128,9 +3343,11 @@ struct HostPairingTests {
         try await HostLink.exchange(with: endpoint, key: key, identity: identity) { link in
             try await link.send(.operation(.monitorSubmission(submission.id, hold: token)))
             guard case .completed = try await link.receive() else { throw HostLinkError.unexpectedReply }
+            #expect(managerActivity.active == 1 && workerActivity.started == 0)
             try await host.pool.withSlot {
                 try await worker.pool.withSlot {
                     guard case .operation(.busy) = try await dispatch(job) else { throw HostLinkError.unexpectedReply }
+                    #expect(managerActivity.active == 1 && workerActivity.active == 1)
                     let successorsOnPools = try await [pools[0].enqueue(requestedAt: after), pools[1].enqueue(requestedAt: after)]
                     successors.withLock { $0 = successorsOnPools }
                 }
@@ -3156,6 +3373,7 @@ struct HostPairingTests {
 
         let younger = successors.withLock { $0 }
         try await HostLink.within(.seconds(2)) {
+            try await waitUntil { managerActivity.active == 0 && workerActivity.active == 0 }
             for (pool, next) in zip(pools, younger) {
                 try await waitUntil { try await pool.status()?.waitingJobCount == 1 }
                 let entries = try FileManager.default.contentsOfDirectory(atPath: pool.directory.path)
@@ -3186,6 +3404,27 @@ struct HostPairingTests {
         await host.management.shutDown()
     }
 
+    @Test func aSupersededConnectionDoesNotKeepTheHostAwake() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let activities = RunActivityCounter()
+        let (host, _, shown, endpoint, _) = try await hostAndCheckout(at: root, activities: activities)
+        let key = try shown.pairing.symmetricKey
+        let identity = shown.id.uuidString
+        let submission = UUID()
+        try await HostLink.exchange(with: endpoint, key: key, identity: identity) { original in
+            try await original.send(.operation(.monitorSubmission(submission, hold: UUID())))
+            guard case .completed = try await original.receive() else { throw HostLinkError.unexpectedReply }
+            try await HostLink.exchange(with: endpoint, key: key, identity: identity) { replacement in
+                try await replacement.send(.operation(.monitorSubmission(submission, hold: UUID())))
+                guard case .completed = try await replacement.receive() else { throw HostLinkError.unexpectedReply }
+                #expect(activities.active == 1)
+            }
+            try await HostLink.within(.seconds(2)) { try await waitUntil { activities.active == 0 } }
+        }
+        await host.management.shutDown()
+    }
+
     @Test func recoveryRetainsAnOlderSubmissionThatWasStillActive() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -3200,7 +3439,9 @@ struct HostPairingTests {
             records[index].finishedAt = records[index].requestedAt
             records[index].state = .succeeded
         }
-        try JSONEncoder().encode(records).write(to: root.appending(path: "RunHistory.json"))
+        let data = try JSONEncoder().encode(records)
+        #expect(!String(decoding: data, as: UTF8.self).contains("\"runnerID\""))
+        try data.write(to: root.appending(path: "RunHistory.json"))
         let report = await RunHistory(root: root).report()
         #expect(report.runs.count == 200)
         #expect(report.runs.last?.id == records.last?.id)
@@ -3232,13 +3473,15 @@ struct HostPairingTests {
                                         submission: .init(id: UUID(), requestedAt: submitted))
         let run = HostRun(operation: operation, dashboard: dashboard)
         let history = RunHistory(root: root)
-        let probe = history.tracking(run, tracksQueue: false) { _ in }
-        try await probe(.operation(.busy))
+        let probe = history.trackingDispatch(run, tracksQueue: false) { _ in }
+        try await probe(.operation(.busy), nil)
         #expect(await history.report().runs.isEmpty)
         history.begin(run)
         history.record(.operation(.unavailable("Unavailable")), for: run.id)
-        history.begin(run)
-        history.record(.operation(.accepted(checkoutDirectory: "", outputDirectory: "", runner: "A")), for: run.id)
+        let runnerID = UUID()
+        let send = history.trackingDispatch(run, tracksQueue: true) { _ in }
+        try await send(.operation(.accepted(checkoutDirectory: "", outputDirectory: "", runner: "A")), runnerID)
+        #expect(await history.report().runs.first?.runnerID == runnerID)
         history.interrupt(run.id)
         history.begin(HostRun(operation: operation, dashboard: dashboard))
         history.record(.operation(.accepted(checkoutDirectory: "", outputDirectory: "", runner: "B")), for: run.id)
@@ -3251,6 +3494,7 @@ struct HostPairingTests {
         let report = await RunHistory(root: root).report()
         #expect(report.runs.map(\.state) == [.succeeded, .interrupted])
         #expect(report.runs.first?.runner == "B")
+        #expect(report.runs.first?.runnerID == nil)
         #expect(report.runs.first?.requestedAt == submitted)
     }
 
@@ -3303,7 +3547,9 @@ struct HostPairingTests {
                     }
                     let remaining = try FileManager.default.contentsOfDirectory(atPath: directory.path).filter { $0.hasPrefix("waiter-") }
                     #expect(remaining == waiters)
-                    #expect(await host.operations.history.report().runs.map(\.state) == [.queued])
+                    let queued = await host.operations.history.report().runs
+                    #expect(queued.map(\.state) == [.queued])
+                    #expect(queued.first?.runnerID == nil)
                 }
             }
         }
@@ -3315,7 +3561,9 @@ struct HostPairingTests {
     @Test func aDashboardReleasesItsWaiterWhenDiscoveryKeepsFailing() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
-        let (host, _, shown, endpoint, directory) = try await hostAndCheckout(at: root)
+        let dashboardActivity = RunActivityCounter()
+        let managerActivity = RunActivityCounter()
+        let (host, _, shown, endpoint, directory) = try await hostAndCheckout(at: root, activities: managerActivity)
         try await host.pool.configure(maximumConcurrentJobs: 1)
         let checkout = try await Checkout.containing(directory)
         let failure = HostLinkError.unreachable("The endpoint is unavailable.")
@@ -3326,17 +3574,21 @@ struct HostPairingTests {
                     try await RemoteOperationClient.run(
                         ["build"], in: checkout, host: shown, outputDirectory: root.appending(path: "Output"),
                         endpoint: { _ in
+                            #expect(dashboardActivity.active == 1)
                             if try await host.pool.status()?.waitingJobCount == 1 {
+                                #expect(managerActivity.active == 1)
                                 attempts.withLock { $0 += 1 }
                                 throw failure
                             }
                             return endpoint
-                        }, dispatchRetryTimeout: .milliseconds(1500)
+                        }, dispatchRetryTimeout: .milliseconds(1500), beginActivity: dashboardActivity.begin
                     ) { _ in }
                 }
                 #expect(error?.localizedDescription == "Could not reach a runner to continue waiting for an execution slot.")
                 #expect(attempts.withLock { $0 } >= 2)
+                #expect(dashboardActivity.started == 1 && dashboardActivity.active == 0)
                 try await waitUntil { try await host.pool.status()?.waitingJobCount == 0 }
+                try await waitUntil { managerActivity.active == 0 }
             }
         }
         await host.management.shutDown()
@@ -3412,11 +3664,15 @@ struct HostPairingTests {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let repository = GitHubRepository(id: 101, fullName: "Owner/Project", isPrivate: false)
-        let (host, storage, shown, endpoint, directory) = try await hostAndCheckout(at: root, githubRepository: repository)
+        let managerActivity = RunActivityCounter()
+        let workerActivity = RunActivityCounter()
+        let dashboardActivity = RunActivityCounter()
+        let (host, storage, shown, endpoint, directory) = try await hostAndCheckout(at: root, githubRepository: repository,
+                                                                                  activities: managerActivity)
         let logs = host.installation.logsDirectory.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: logs, withIntermediateDirectories: true)
         let worker = managedMac(named: "Runner", at: root.appending(path: "Runner"), operationTool: try operationTool(at: root),
-                                operationKeepaliveTimeout: .seconds(9))
+                                operationKeepaliveTimeout: .seconds(9), activities: workerActivity)
         let workerStorage = try worker.installation.initializeStorage()
         worker.storageDidBecomeAvailable(workerStorage)
         try await host.pool.configure(maximumConcurrentJobs: 1)
@@ -3427,6 +3683,7 @@ struct HostPairingTests {
 
         let checkout = try await Checkout.containing(directory.appending(path: "App/Empty"))
         let output = root.appending(path: "Output")
+        #expect(managerActivity.started == 0 && workerActivity.started == 0)
         // Rotate through both idle Macs and back to the host.
         for (index, expected) in [storage, workerStorage, storage].enumerated() {
             let log = Output()
@@ -3437,6 +3694,7 @@ struct HostPairingTests {
             #expect(log.text.contains("host storage: \(expected.directory.path(percentEncoded: false))"))
             try await waitUntil { try await host.pool.status()?.activeJobCount == 0 }
             try await waitUntil { try await worker.pool.status()?.activeJobCount == 0 }
+            try await waitUntil { managerActivity.active == 0 && workerActivity.active == 0 }
         }
 
         let received = Output()
@@ -3459,17 +3717,23 @@ struct HostPairingTests {
                         try await Task.sleep(for: .seconds(6))
                         #expect(try await host.pool.status()?.waitingJobCount == 1)
                         #expect(try await worker.pool.status()?.waitingJobCount == 1)
+                        #expect(dashboardActivity.active == 1 && managerActivity.active == 1 && workerActivity.active == 1)
                         occupied.cancel()
                         _ = await occupied.result
                     }
                     return endpoint
+                }, beginActivity: dashboardActivity.begin, resultStage: { _ in
+                    #expect(dashboardActivity.active == 1 && managerActivity.active == 1 && workerActivity.active == 1)
                 }, progress: { progress.append(Data("\($0)\n".utf8)) }, output: { received.append($0) }
             )
             #expect(result == 3)
+            #expect(dashboardActivity.started == 1 && dashboardActivity.active == 0)
             #expect(discoveryInterrupted.withLock { $0 })
             #expect(try await host.pool.status()?.waitingJobCount == 0)
             #expect(try await worker.pool.status()?.waitingJobCount == 0)
         }
+        try await waitUntil { managerActivity.active == 0 && workerActivity.active == 0 }
+        let submissions = managerActivity.started
         let viewer = PairedMacs(store: MemorySecretStore(), name: "Viewer", role: .dashboard, browses: false)
         let shared = try await pair(viewer, with: host.management)
         try await waitUntil { host.management.ports[shared.id] != nil }
@@ -3477,7 +3741,9 @@ struct HostPairingTests {
         guard case .runs(let report) = try await viewer.dashboardReply(.runs, from: shared) else {
             throw HostLinkError.unexpectedReply
         }
+        #expect(managerActivity.started == submissions)
         #expect(report.runs.map(\.runner) == ["Runner", "Managed", "Runner", "Managed"])
+        #expect(report.runs.map(\.runnerID) == [paired.id, nil, paired.id, nil])
         #expect(report.runs.allSatisfy {
             $0.dashboard == "Dashboard" && $0.state == .failed && $0.exitCode == 3 && $0.startedAt != nil && $0.finishedAt != nil
         })
@@ -3486,6 +3752,7 @@ struct HostPairingTests {
         #expect(await worker.operations.history.report().runs.isEmpty)
         let restored = await RunHistory(root: host.installation.hostRoot).report()
         #expect(restored.runs.map(\.id) == report.runs.map(\.id))
+        #expect(restored.runs.map(\.runnerID) == report.runs.map(\.runnerID))
         #expect(restored.runs.first?.compilationCache?.hits == 243)
         #expect(!String(decoding: try JSONEncoder().encode(report), as: UTF8.self).contains("host storage:"))
         await host.operations.timeline.flush()
@@ -3519,16 +3786,30 @@ struct HostPairingTests {
         let testing = Output()
         let test = Task {
             try await RemoteOperationClient.run(
-                ["test"], in: checkout, host: shown, outputDirectory: output, endpoint: { _ in endpoint }
+                ["test"], in: checkout, host: shown, outputDirectory: output, endpoint: { _ in endpoint },
+                beginActivity: dashboardActivity.begin
             ) { testing.append($0) }
         }
+        defer { test.cancel() }
         try await waitUntil { testing.text.contains("started\n") }
+        guard case .runs(let live) = try await viewer.dashboardReply(.runs, from: shared),
+              case .macs(let inventory) = try await viewer.dashboardReply(.macs(.listRunners), from: shared) else {
+            throw HostLinkError.unexpectedReply
+        }
+        let running = try #require(live.runs.first { $0.state == .running })
+        #expect(running.runnerID == paired.id)
+        let active = RunsByRunner(live, inventory: inventory.runnerMacs)
+        #expect(active.byRunner[paired.id]?.map(\.id) == [.mac(running.id)])
         // The CLI keeps a quiet job alive beyond the connection's silence deadline.
         try await Task.sleep(for: .seconds(11))
         #expect(try await worker.pool.status()?.activeJobCount == 1)
+        #expect(dashboardActivity.active == 1 && managerActivity.active == 1 && workerActivity.active == 1)
         test.cancel()
         await #expect(throws: (any Error).self) { try await test.value }
+        #expect(dashboardActivity.started == 2 && dashboardActivity.active == 0)
         try await waitUntil { try await worker.pool.status()?.activeJobCount == 0 }
+        try await waitUntil { managerActivity.active == 0 && workerActivity.active == 0 }
+        #expect(remoteFolders(in: workerStorage).isEmpty)
 
         await worker.management.shutDown()
         await host.managedMacs.shutDown()
@@ -3594,6 +3875,8 @@ struct HostPairingTests {
         #expect(slots.state == "unavailable")
         #expect(slots.reason?.contains(storage.directory.path(percentEncoded: false)) == true)
         #expect(HostSettingsReport(host).runnerSlots == slots)
+        #expect(HostSettingsReport(host).runnerUnavailableReason == slots.reason)
+        #expect(HostWindowModel(settings: host).sidebarGroups.last?.rows.last?.status?.symbol == "exclamationmark.triangle.fill")
         try await host.pool.configure(maximumConcurrentJobs: 1)
         try await host.pool.withSlot {
             let failure = await #expect(throws: HostAvailability.self) {
@@ -3638,7 +3921,8 @@ struct HostPairingTests {
     @Test func aHostStopsAnOperationWhenTheDashboardLeaves() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
-        let (host, storage, shown, endpoint, directory) = try await hostAndCheckout(at: root)
+        let activities = RunActivityCounter()
+        let (host, storage, shown, endpoint, directory) = try await hostAndCheckout(at: root, activities: activities)
         let checkout = try await Checkout.containing(directory)
         let outputDirectory = root.appending(path: "Output")
 
@@ -3649,6 +3933,7 @@ struct HostPairingTests {
             ) { received.append($0) }
         }
         try await waitUntil { received.text.contains("started\n") }
+        #expect(activities.active == 1)
         #expect(received.text.contains("folder: 0\n"))
         let runningFolders = remoteFolders(in: storage)
         let recovering = managedMac(at: root)
@@ -3660,14 +3945,20 @@ struct HostPairingTests {
         let overlapping = Output()
         _ = try await RemoteOperationClient.run(
             .xcode(.init(.build)), in: checkout, on: shown, at: endpoint, outputDirectory: outputDirectory
-        ) { overlapping.append($0) }
+        ) {
+            #expect(activities.active == 2)
+            overlapping.append($0)
+        }
         #expect(overlapping.text.contains("folder: 1\n"))
+        try await waitUntil { activities.active == 1 }
+        #expect(activities.started == 2)
 
         test.cancel()
         await #expect(throws: (any Error).self) { try await test.value }
         let stopped = root.appending(path: "Home/Library/Application Support/XcodeRunnerKit/stopped")
         try await waitUntil { FileManager.default.fileExists(atPath: stopped.path(percentEncoded: false)) }
-        try await waitUntil { remoteFolders(in: storage).isEmpty }
+        try await waitUntil { activities.active == 0 }
+        #expect(remoteFolders(in: storage).isEmpty)
 
         await host.management.shutDown()
     }
@@ -3675,9 +3966,11 @@ struct HostPairingTests {
     @Test func aForwardedOperationSurvivesBriefSilenceAndStopsWhenKeepalivesExpire() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
-        let (host, _, shown, endpoint, _) = try await hostAndCheckout(at: root)
+        let managerActivity = RunActivityCounter()
+        let workerActivity = RunActivityCounter()
+        let (host, _, shown, endpoint, _) = try await hostAndCheckout(at: root, activities: managerActivity)
         let worker = managedMac(named: "Runner", at: root.appending(path: "Runner"), operationTool: try operationTool(at: root),
-                                operationKeepaliveTimeout: .seconds(8))
+                                operationKeepaliveTimeout: .seconds(8), activities: workerActivity)
         let storage = try worker.installation.initializeStorage()
         worker.storageDidBecomeAvailable(storage)
         try await worker.pool.configure(maximumConcurrentJobs: 1)
@@ -3694,6 +3987,7 @@ struct HostPairingTests {
         let detachedPID = worker.installation.hostRoot.appending(path: "detached-pid")
         try await RemoteOperationClient.exchange(.dispatch(operation, allowRuntimeDownload: false), with: shown, at: endpoint) { accepted, link in
             guard case .operation(.accepted(_, _, "Runner")) = accepted else { throw HostLinkError.unexpectedReply }
+            #expect(managerActivity.active == 1 && workerActivity.active == 1)
             // An empty tar archive is enough for the fixture tool.
             try await link.send(.operation(.files(Data(repeating: 0, count: 1024))))
             try await link.send(.operation(.filesEnd))
@@ -3720,7 +4014,8 @@ struct HostPairingTests {
                 try await waitUntil { kill(pid, 0) == -1 && errno == ESRCH }
             }
         }
-        try await waitUntil { remoteFolders(in: storage).isEmpty }
+        try await waitUntil { managerActivity.active == 0 && workerActivity.active == 0 }
+        #expect(remoteFolders(in: storage).isEmpty)
         await worker.operations.timeline.flush()
         let timeline = try String(contentsOf: logs.appending(path: "github-job-timeline.jsonl"), encoding: .utf8)
         #expect(timeline.contains("\"reason\":\"keepaliveExpired\""))
@@ -4138,6 +4433,18 @@ private actor Installs {
         let registration = #"{"agentId":\#(agentID),"agentName":"\#(request.runnerName)","gitHubUrl":"https://github.com/\#(request.repository.fullName)"}"#
         try Data(registration.utf8).write(to: directory.appending(path: ".runner"))
         try Data().write(to: directory.appending(path: ".xcode-runner-host"))
+    }
+}
+
+final class RunActivityCounter: Sendable {
+    private let counts = Mutex((started: 0, ended: 0))
+
+    var started: Int { counts.withLock { $0.started } }
+    var active: Int { counts.withLock { $0.started - $0.ended } }
+
+    func begin() -> () -> Void {
+        counts.withLock { $0.started += 1 }
+        return { self.counts.withLock { $0.ended += 1 } }
     }
 }
 

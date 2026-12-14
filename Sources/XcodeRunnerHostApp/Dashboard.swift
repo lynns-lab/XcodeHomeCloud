@@ -395,6 +395,7 @@ final class DashboardWindowModel: PaneWindowModel {
         let connection = pairing.status(of: host.id)
         let managed = pairing.macsManaged(by: host.id)
         let live = inventory(for: host.id)
+        let activity = pairing.runnerActivity(of: host.id, sample: live?.first)
         return [
             SidebarGroup(title: nil, rows: [
                 SidebarRow(
@@ -414,17 +415,15 @@ final class DashboardWindowModel: PaneWindowModel {
             ]),
         ] + SidebarGroup.runners(
             host: SidebarRow(pane: DashboardPane(host: host.id, pane: .settings(.mac)), title: host.name,
-                             subtitle: live?.first?.slots.activity ?? answer?.report.runnerActivityTitle ?? connection.title,
-                             icon: HostPane.mac.icon),
+                             subtitle: activity.title, icon: HostPane.mac.icon, status: activity.status),
             managed: managed,
             pane: { DashboardPane(host: host.id, pane: .settings($0)) }
         ) { mac in
-            let status = answer == nil ? nil : managed.status(of: mac.id)
-            let activity = live?.first(where: { $0.id == mac.id })?.slots.activity ?? managed.runnerActivityTitle(of: mac)
+            let sample = live?.first { $0.id == mac.id } ?? answer.map { _ in managed.runnerStatus(of: mac) }
+            let activity = sample.map { managed.runnerActivity(of: mac.id, sample: $0) }
             return SidebarRow(
                 pane: DashboardPane(host: host.id, pane: .settings(.managedMac(mac.id))), title: mac.name,
-                subtitle: answer == nil ? connection.title : activity, icon: HostPane.mac.icon,
-                status: status.map { .init(symbol: $0.systemImage, color: $0.tint) }
+                subtitle: activity?.title ?? connection.title, icon: HostPane.mac.icon, status: activity?.status
             )
         }
     }
@@ -464,7 +463,8 @@ final class DashboardSplitViewController: PaneSplitViewController, NavigationSta
     required init?(coder: NSCoder) { nil }
 
     private var navigation: NavigationStackController?
-    private var runs: RunBrowser?
+    private var runBrowser: (host: HostPairing.ID, browser: RunBrowser)?
+    private var runs: RunBrowser? { navigation == nil ? nil : runBrowser?.browser }
     private var resetOnArrival = false
     private var animate: Bool { !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
 
@@ -473,7 +473,7 @@ final class DashboardSplitViewController: PaneSplitViewController, NavigationSta
         navigation = nil
         model.isNavigating = false
         resetOnArrival = false
-        runs = nil
+        if runBrowser?.host != pairing.dashboardHost?.id { runBrowser = nil }
         refresh.isEnabled = true
         defer { updateToolbar() }
         guard let host = pairing.dashboardHost else {
@@ -485,8 +485,8 @@ final class DashboardSplitViewController: PaneSplitViewController, NavigationSta
         case .settings(.environments):
             return EnvironmentsController(model: OverviewModel(hosts: pairing, host: host, addMac: {}))
         case .runs:
-            let browser = RunBrowser()
-            runs = browser
+            let browser = runBrowser?.browser ?? RunBrowser()
+            runBrowser = (host.id, browser)
             return stack(root: runsPage(host: host, browser: browser, selection: nil))
         case .settings(.overview):
             return OverviewViewController(model: OverviewModel(hosts: pairing, host: host) { [weak self] in self?.addRunner() })
@@ -539,27 +539,25 @@ final class DashboardSplitViewController: PaneSplitViewController, NavigationSta
         let sheet = NSHostingController(rootView: NewRunView(host: host, plan: plan, pairing: pairing, archived: { [weak self] id in
             guard let self, let sheet = runSheet, pairing.dashboardHost?.id == host.id else { return }
             dismiss(sheet)
-            runs.search = ""
-            runs.filter = .all
-            runs.source = .all
-            runs.selected = .distribution(id)
-            resetHistory()
-            updateToolbar()
-            model.refresh += 1
+            showSubmission(.distribution(id), in: runs)
         }) { [weak self] plan in
             guard let self, let sheet = runSheet else { return }
             dismiss(sheet)
             guard let plan, !pairing.isShuttingDown, pairing.dashboardHost?.id == host.id else { return }
-            pairing.dashboardJobs.submit(plan, to: host)
-            runs.search = ""
-            runs.filter = .all
-            runs.source = .all
-            runs.selected = nil
-            resetHistory()
-            updateToolbar()
-            model.refresh += 1
+            let job = pairing.dashboardJobs.submit(plan, to: host)
+            showSubmission(.mac(job.id), in: runs)
         })
         presentAsSheet(sheet)
+    }
+
+    private func showSubmission(_ id: RunBrowser.ID, in runs: RunBrowser) {
+        runs.search = ""
+        runs.filter = .all
+        runs.source = .all
+        runs.selection = .submitted(id)
+        resetHistory()
+        updateToolbar()
+        model.refresh += 1
     }
 
     func showRun(_ run: HostRun) {

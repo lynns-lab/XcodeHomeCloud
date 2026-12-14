@@ -9,10 +9,11 @@ struct SidebarRow: Equatable {
         case template(String)
     }
 
-    /// How the pane's Mac is doing, as a symbol at the row's trailing edge. The subtitle says the same in words.
+    /// How the pane's Mac is doing, with a warning when the symbol adds information to the subtitle.
     struct Status: Equatable {
         let symbol: String
         let color: NSColor
+        var warning: String?
     }
 
     /// The pane that the window shows while the row is selected.
@@ -269,6 +270,8 @@ private final class SidebarCellView: NSTableCellView {
         status.image = row.status.flatMap { NSImage(systemSymbolName: $0.symbol, accessibilityDescription: nil) }
         status.contentTintColor = row.status?.color
         status.isHidden = row.status == nil
-        setAccessibilityLabel([row.title, row.subtitle].compactMap { $0 }.joined(separator: ", "))
+        let description = [row.title, row.subtitle, row.status?.warning].compactMap { $0 }.joined(separator: ", ")
+        toolTip = row.subtitle == nil ? nil : description
+        setAccessibilityLabel(description)
     }
 }

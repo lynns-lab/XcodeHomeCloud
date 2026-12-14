@@ -156,7 +156,7 @@ struct ActionsView: View {
             var results = progress.shouldRefresh ? nil : previousResults
             while !Task.isCancelled {
                 do {
-                    guard case .actionJobs(let list) = try await model.pairing.dashboardReply(request, from: host) else {
+                    guard case .actionJobs(let list, _, _, _, _) = try await model.pairing.dashboardReply(request, from: host) else {
                         throw HostLinkError.unexpectedReply
                     }
                     try Task.checkCancellation()
