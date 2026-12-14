@@ -263,6 +263,41 @@ struct HostSettingsBridgeTests {
         #expect(expired["publicVM"] != nil && expired["isPaused"] == nil)
     }
 
+    @Test func storageReadingsExtendTheStatusWithoutChangingOlderFields() throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        let settings = host(HostInstallation(homeDirectory: root))
+        settings.sampleResources()
+        let volume = UUID().uuidString
+        settings.jobStorage = .init(startedAt: .now, freeBytes: 42, volumeUUID: volume)
+        settings.publicVM = .init(repositoryID: 0, repository: nil, state: .running,
+            details: .init(cpuCount: 6, memoryBytes: 1024, volumeFreeBytes: 12, volumeUUID: volume, guest: nil,
+                           hostSample: .init(time: .now, clock: nil, cpu: nil, memory: nil), hosted: true))
+        let report = HostSettingsReport(settings)
+        struct PreviousReport: Decodable {
+            struct VM: Decodable {
+                struct Details: Decodable {
+                    let volumeFreeBytes: Int64?
+                    let hostSample: RunnerMetricSample
+                }
+                let details: Details?
+            }
+            let runnerSlots: RunnerSlots
+            let resourceSample: RunnerMetricSample?
+            let publicVM: VM?
+        }
+        let data = try JSONEncoder().encode(report)
+        #expect(try JSONDecoder().decode(HostSettingsReport.self, from: data) == report)
+        let previous = try JSONDecoder().decode(PreviousReport.self, from: data)
+        #expect(previous.runnerSlots == report.runnerSlots)
+        #expect(previous.resourceSample == report.resourceSample)
+        #expect(previous.publicVM?.details?.volumeFreeBytes == 12)
+        #expect(previous.publicVM?.details?.hostSample == report.publicVM?.details?.hostSample)
+        let status = try JSONEncoder().encode(HostControl.Status.Output(report))
+        let fields = try #require(JSONSerialization.jsonObject(with: status) as? [String: Any])
+        #expect(fields["jobStorageFreeBytes"] as? Int == 42)
+        #expect(fields["jobStorageVolumeUUID"] as? String == volume)
+    }
+
     @Test func commandsConnectTheHostToGitHub() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

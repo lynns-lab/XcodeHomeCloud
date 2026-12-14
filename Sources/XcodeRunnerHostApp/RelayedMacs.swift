@@ -31,6 +31,7 @@ final class RelayedMacs: MacList {
     /// The host manages these Macs, so their panes are the host's panes for them.
     let role = PairingRole.manager
     var pairedWith: MacReference { MacReference(name: hostName) }
+    var relayIsOnline: Bool { hosts?.status(of: host) == .online }
     var listedMacs: [ListedMac] { report?.macs.map { ListedMac(id: $0.id, name: $0.name) } ?? [] }
     var message: String? { requestError ?? report?.message }
     /// Whether the host can pair with another Mac. A host that another Mac manages cannot.

@@ -291,6 +291,8 @@ struct HostSettingsReport: Codable, Equatable, Sendable {
     let buildProvenance: BuildProvenance?
     let runnerSlots: RunnerSlots
     let resourceSample: RunnerMetricSample?
+    let jobStorageFreeBytes: Int64?
+    let jobStorageVolumeUUID: String?
     let publicVM: PublicRunnerStatus?
     let activeVMJobs: Int?
     let vmSetup: VMSetupStatus?
@@ -332,6 +334,9 @@ struct HostSettingsReport: Codable, Equatable, Sendable {
         buildProvenance = BuildProvenance.current
         runnerSlots = settings.runnerSlots
         resourceSample = settings.resourceHistory.samples.last
+        let storage = settings.jobStorage?.recent
+        jobStorageFreeBytes = storage?.freeBytes
+        jobStorageVolumeUUID = storage?.volumeUUID
         additionalPoolStatus = settings.additionalPoolStatus
         publicVM = settings.publicVM
         activeVMJobs = settings.vmControls?.activeSlots.count
@@ -645,6 +650,7 @@ final class HostSettingsModel {
     private(set) var hasLoadedPoolStatus = false
     let hostDraft = HostSettingsDraft()
     private(set) var activeStorageDirectory: URL?
+    var jobStorage: RunnerStorageSample?
     private(set) var externalVolumes: [RunnerVolume]?
 
     func refreshExternalVolumes() async {

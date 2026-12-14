@@ -31,6 +31,27 @@ struct RunnerVolume: Codable, Equatable, Identifiable, Sendable {
     }
 }
 
+/// Only the Mac reading the disk knows how long a filesystem call has been stalled.
+struct RunnerStorageSample: Sendable {
+    static let interval = Duration.seconds(15)
+    let startedAt: ContinuousClock.Instant
+    let freeBytes: Int64
+    let volumeUUID: String?
+
+    var recent: Self? {
+        startedAt.duration(to: .now) < Self.interval * 2 ? self : nil
+    }
+
+    @concurrent static func read(in folder: URL) async -> Self? {
+        let start = ContinuousClock.now
+        var folder = folder
+        folder.removeAllCachedResourceValues()
+        guard let values = try? folder.resourceValues(forKeys: [.volumeAvailableCapacityKey, .volumeUUIDStringKey]),
+              let bytes = values.volumeAvailableCapacity else { return nil }
+        return Self(startedAt: start, freeBytes: Int64(bytes), volumeUUID: values.volumeUUIDString)
+    }
+}
+
 /// One sample from the runner Mac. CPU fractions include all its processors.
 struct RunnerMetricSample: Codable, Equatable, Sendable {
     struct CPU: Codable, Equatable, Sendable {

@@ -120,6 +120,10 @@ private extension RunnerSlots {
 }
 
 private extension PublicRunnerStatus {
+    var waitsForMemory: Bool {
+        state == .waitingForMemory || details?.slots?.contains { $0.state == .waitingForMemory } == true
+    }
+
     var needsAttention: Bool {
         guard state != .offline else { return false }
         return state == .failed || details?.slots?.contains { $0.state == .failed } == true
@@ -156,6 +160,7 @@ struct RunnerActivity {
     let sample: RunnerMacStatus?
     let report: HostSettingsReport?
     var connection: PairedMacs.Status = .online
+    var relayIsOnline = true
 
     private var slots: RunnerSlots? { sample?.slots ?? report?.runnerSlots }
     private var vm: PublicRunnerStatus? { sample?.publicVM ?? report?.publicVM }
@@ -195,6 +200,31 @@ struct RunnerActivity {
         return parts.joined(separator: " · ")
     }
 
+    private var resourceWarnings: [String] {
+        guard connection == .online, relayIsOnline else { return [] }
+        let onlineVM = vm.flatMap { $0.state == .offline ? nil : $0 }
+        let metrics = report == nil ? onlineVM?.details?.hostSample : report?.resourceSample
+        var warnings: [String] = []
+        if metrics?.memory?.pressure == 4 {
+            warnings.append("Memory pressure is critical. Close unused apps on the runner.")
+        }
+
+        func checkStorage(_ name: String, freeBytes: Int64?) {
+            // Leave room for a compiler cache the size of the public VM's 16G cache disk.
+            guard let freeBytes, freeBytes < 16_000_000_000 else { return }
+            let free = freeBytes.formatted(.byteCount(style: .decimal, spellsOutZero: false))
+            warnings.append("\(name) is low on space (\(free) free). Remove unused files.")
+        }
+        checkStorage("Job storage", freeBytes: report?.jobStorageFreeBytes)
+        if let details = onlineVM?.details, details.volumeUUID == nil || details.volumeUUID != report?.jobStorageVolumeUUID {
+            checkStorage("Public VM storage", freeBytes: details.volumeFreeBytes)
+        }
+        if onlineVM?.waitsForMemory == true {
+            warnings.append("A public VM is waiting for memory. It will retry automatically.")
+        }
+        return warnings
+    }
+
     var status: SidebarRow.Status {
         var warnings: [String] = []
         func add(_ message: String?) {
@@ -209,6 +239,7 @@ struct RunnerActivity {
         }
         for message in report?.jobWarnings ?? [] { add(message) }
         for message in vm?.warnings ?? [] { add(message) }
+        for message in resourceWarnings { add(message) }
         let unavailable = slots?.state == "unavailable" && sample?.isDedicatedVM != true
             && (report?.hostState == .running || (report == nil && connection == .online))
         let needsAttention = !warnings.isEmpty || unavailable
