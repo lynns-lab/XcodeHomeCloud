@@ -1,0 +1,119 @@
+import Foundation
+
+struct ActionJobLayout {
+    enum Target: Hashable {
+        case job(ActionJob.ID)
+        case matrix(String)
+    }
+
+    struct Box: Identifiable {
+        let id: Target
+        let jobs: [ActionJob]
+        let needs: [String]
+
+        func contains(_ selection: ActionJob.ID?) -> Bool {
+            jobs.contains { $0.id == selection }
+        }
+
+        var statusJob: ActionJob? {
+            jobs.first { $0.state == .failed } ?? jobs.first { $0.state == .running }
+                ?? jobs.first { $0.state == .queued } ?? jobs.first
+        }
+
+        var summary: String {
+            var counts: [String: Int] = [:]
+            for job in jobs {
+                let label: String = switch job.state {
+                case let state? where state != .interrupted: state.rawValue
+                default: (job.conclusion ?? job.status).replacingOccurrences(of: "_", with: " ")
+                }
+                counts[label, default: 0] += 1
+            }
+            var parts: [String] = []
+            if let failed = counts.removeValue(forKey: "failed") { parts.append("\(failed) failed") }
+            for (label, count) in counts.sorted(by: { $0.key < $1.key }) {
+                parts.append("\(count) \(label)")
+            }
+            return parts.joined(separator: " · ")
+        }
+    }
+
+    struct Edge: Equatable {
+        let from: Target
+        let to: Target
+
+        func touches(_ target: Target) -> Bool { from == target || to == target }
+    }
+
+    let columns: [[Box]]
+    let edges: [Edge]
+    let unmatched: [ActionJob]
+
+    init?(graph: ActionJobGraph?, jobs: [ActionJob]) {
+        guard let graph else { return nil }
+
+        // Assign a whole level at a time, including definitions still waiting for a run job.
+        var remaining: [String: Int] = [:]
+        var dependents: [String: [String]] = [:]
+        var ready: [String] = []
+        for job in graph.jobs {
+            remaining[job.id] = job.needs.count
+            if job.needs.isEmpty { ready.append(job.id) }
+            for id in job.needs { dependents[id, default: []].append(job.id) }
+        }
+        var depth: [String: Int] = [:]
+        var level = 0
+        while !ready.isEmpty {
+            let current = ready
+            ready = []
+            for id in current {
+                depth[id] = level
+                for next in dependents[id] ?? [] {
+                    remaining[next, default: 0] -= 1
+                    if remaining[next] == 0 { ready.append(next) }
+                }
+            }
+            level += 1
+        }
+        guard depth.count == graph.jobs.count else { return nil }
+
+        var byID = Dictionary(jobs.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        var matched: [String: [ActionJob]] = [:]
+        for definition in graph.jobs {
+            matched[definition.id] = definition.jobIDs?.sorted().compactMap { byID.removeValue(forKey: $0) }
+        }
+        var columns: [[Box]] = []
+        var targets: [String: Target] = [:]
+        for definition in graph.jobs {
+            guard let group = matched[definition.id], let first = group.first, let column = depth[definition.id] else { continue }
+            let target = group.count == 1 ? Target.job(first.id) : .matrix(definition.id)
+            targets[definition.id] = target
+            let names = definition.needs.flatMap { id in
+                guard let jobs = matched[id], !jobs.isEmpty else { return [id] }
+                return jobs.map(\.name)
+            }
+            while columns.count <= column { columns.append([]) }
+            columns[column].append(Box(id: target, jobs: group, needs: names))
+        }
+        var edges: [Edge] = []
+        for definition in graph.jobs {
+            guard let to = targets[definition.id] else { continue }
+            for id in definition.needs {
+                if let from = targets[id] { edges.append(Edge(from: from, to: to)) }
+            }
+        }
+        guard !edges.isEmpty else { return nil }
+        self.columns = columns
+        self.edges = edges
+        unmatched = byID.values.sorted { $0.id < $1.id }
+    }
+
+    func connected(to target: Target) -> Set<Target> {
+        var result: Set<Target> = [target]
+        for edge in edges where edge.touches(target) {
+            result.insert(edge.from)
+            result.insert(edge.to)
+        }
+        return result
+    }
+}

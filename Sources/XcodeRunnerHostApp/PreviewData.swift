@@ -27,6 +27,50 @@ final class PreviewSecretStore: SecretStore {
 /// Bonjour.
 @MainActor
 enum HostPreview {
+    static let actionRun = ActionsView.Selection(
+        source: .init(login: "example", repository: GitHubRepository(id: 1, fullName: "example/App")),
+        run: ActionRun(id: 42, name: "CI", displayTitle: "Check the release build", runNumber: 42, runAttempt: 1,
+                       event: "push", headBranch: "main", headSha: "abc1234", status: "completed", conclusion: "failure",
+                       createdAt: Date(timeIntervalSince1970: 1_800_000_000),
+                       htmlUrl: URL(string: "https://github.com/example/App/actions/runs/42")!)
+    )
+
+    static var actionJobs: HostLinkReply {
+        func job(_ id: Int64, _ name: String, _ start: TimeInterval, _ duration: TimeInterval,
+                 _ runner: String, conclusion: String = "success") -> ActionJob {
+            let date = actionRun.run.createdAt.addingTimeInterval(start)
+            let end = date.addingTimeInterval(duration)
+            return ActionJob(id: id, name: name, status: "completed", conclusion: conclusion, htmlUrl: nil,
+                             steps: [.init(name: "Set up job", number: 1, status: "completed", conclusion: "success",
+                                           startedAt: date, completedAt: date.addingTimeInterval(3)),
+                                     .init(name: name, number: 2, status: "completed", conclusion: conclusion,
+                                           startedAt: date.addingTimeInterval(3), completedAt: end)],
+                             startedAt: date, completedAt: end, runnerName: runner)
+        }
+        let jobs = [
+            job(1, "Build", 0, 98, "Mac Studio"),
+            job(2, "Lint", 0, 32, "Mac mini"),
+            job(3, "Test (macOS)", 98, 62, "Mac Studio"),
+            job(4, "Test (iOS)", 98, 112, "Mac mini", conclusion: "failure"),
+            job(5, "Build documentation", 98, 42, "MacBook Pro"),
+            job(6, "Check licenses", 32, 17, "Mac mini"),
+            job(7, "Upload coverage", 210, 14, "Mac Studio"),
+            job(8, "Collect results", 210, 18, "Mac mini"),
+            ActionJob(id: 9, name: "Publish", status: "completed", conclusion: "skipped", htmlUrl: nil, steps: nil),
+        ]
+        let graph = ActionJobGraph(jobs: [
+            .init(id: "build", jobIDs: [1], needs: []),
+            .init(id: "lint", jobIDs: [2], needs: []),
+            .init(id: "test", jobIDs: [3, 4], needs: ["build"]),
+            .init(id: "docs", jobIDs: [5], needs: ["build"]),
+            .init(id: "licenses", jobIDs: [6], needs: ["lint"]),
+            .init(id: "coverage", jobIDs: [7], needs: ["test"]),
+            .init(id: "results", jobIDs: [8], needs: ["build", "test", "docs", "licenses"]),
+            .init(id: "publish", jobIDs: [9], needs: ["coverage", "results"]),
+        ], reason: nil)
+        return .actionJobs(jobs, status: "completed", conclusion: "failure", dependencies: graph)
+    }
+
     /// The Macs that previews list under Runners.
     static let managedMacs = ["MacBook Air", "Mac Studio"].enumerated().map { index, name in
         PairedMac(

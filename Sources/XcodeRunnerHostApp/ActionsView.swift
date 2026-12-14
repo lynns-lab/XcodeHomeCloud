@@ -114,9 +114,10 @@ struct ActionStatus: View {
     let conclusion: String?
 
     var state: HostRun.State? { .action(status: status, conclusion: conclusion) }
+    var title: String { (conclusion ?? status).replacingOccurrences(of: "_", with: " ").capitalized }
 
     var body: some View {
-        Label((conclusion ?? status).replacingOccurrences(of: "_", with: " ").capitalized, systemImage: state?.symbol ?? "questionmark.circle")
+        Label(title, systemImage: state?.symbol ?? "questionmark.circle")
             .foregroundStyle(state?.tint ?? .secondary)
             .help(conclusion ?? status)
     }
@@ -177,12 +178,32 @@ struct ActionJobDependencies {
 @MainActor @Observable
 final class ActionDetails {
     private(set) var jobs: [ActionJob]?
-    var selectedJobID: ActionJob.ID?
+    private(set) var expandedMatrices: Set<String> = []
+    var selectedJobID: ActionJob.ID? {
+        didSet {
+            if let selectedJobID, let matrix = dependencies?.jobs.first(where: {
+                guard let ids = $0.jobIDs else { return false }
+                return ids.count > 1 && ids.contains(selectedJobID)
+            }) {
+                expandedMatrices.insert(matrix.id)
+            }
+        }
+    }
     var selectedJob: ActionJob? { jobs?.first { $0.id == selectedJobID } }
     private(set) var dependencies: ActionJobGraph?
     var selectedDependencies: ActionJobDependencies? {
         guard let selectedJobID, let dependencies, let jobs else { return nil }
         return ActionJobDependencies(selected: selectedJobID, graph: dependencies, jobs: jobs)
+    }
+
+    func activate(_ target: ActionJobLayout.Target) {
+        switch target {
+        case .job(let id):
+            selectedJobID = id
+        case .matrix(let name):
+            if expandedMatrices.contains(name) { expandedMatrices.remove(name) }
+            else { expandedMatrices.insert(name) }
+        }
     }
 
     func selectDependency(_ entry: ActionJobDependencies.Entry) {
@@ -200,6 +221,7 @@ final class ActionDetails {
             jobs = nil
             dependencies = nil
             selectedJobID = nil
+            expandedMatrices = []
             failure = nil
             attemptStatus = nil
             readAt = nil
@@ -333,20 +355,8 @@ struct ActionsView: View {
         let refresh = currentSource != nil && !model.isNavigating ? [model.refresh, retry] : nil
         VStack {
             if let currentSource {
-                let job = details.selectedJob
-                VSplitView {
-                    ScrollViewReader { proxy in
-                        jobList(selection.run, source: currentSource)
-                            .onChange(of: details.selectedJobID) {
-                                if let id = details.selectedJobID { proxy.scrollTo(id) }
-                            }
-                    }
-                    .frame(minHeight: 120, idealHeight: 280, maxHeight: job == nil ? .infinity : 400)
-                    if let job {
-                        ActionJobDetail(job: job, details: details)
-                            .id(job.id)
-                            .frame(minHeight: 110, maxHeight: .infinity)
-                    }
+                ActionRunDetails(selection: selection, repository: currentSource.repository.fullName, details: details) {
+                    retry += 1
                 }
             } else {
                 ContentUnavailableView("Repository unavailable", systemImage: "arrow.triangle.branch")
@@ -369,38 +379,78 @@ struct ActionsView: View {
             }
         }
     }
+}
 
-    private func jobList(_ run: ActionRun, source: Source) -> some View {
+private struct ActionRunDetails: View {
+    let selection: ActionsView.Selection
+    let repository: String
+    let details: ActionDetails
+    let retry: () -> Void
+
+    var body: some View {
+        let job = details.selectedJob
+        VSplitView {
+            Group {
+                if let jobs = details.jobs, let layout = ActionJobLayout(graph: details.dependencies, jobs: jobs) {
+                    ActionJobGraphView(layout: layout, details: details) {
+                        runHeader
+                        Text("Jobs").font(.headline).foregroundStyle(.secondary).padding(.top, 6)
+                        notices
+                    }
+                } else {
+                    ScrollViewReader { proxy in
+                        jobList.onChange(of: details.selectedJobID) {
+                            if let id = details.selectedJobID { proxy.scrollTo(id) }
+                        }
+                    }
+                }
+            }
+            .frame(minHeight: 120, idealHeight: 280, maxHeight: job == nil ? .infinity : 400)
+            if let job {
+                ActionJobDetail(job: job, details: details)
+                    .id(job.id)
+                    .frame(minHeight: 110, maxHeight: .infinity)
+            }
+        }
+    }
+
+    private var runHeader: some View {
+        let run = selection.run
+        return VStack(alignment: .leading, spacing: 6) {
+            Text(repository).foregroundStyle(.secondary)
+            Text(run.displayTitle ?? run.name ?? "Workflow").font(.title3.bold())
+            let attempt = run.runAttempt.map { "Attempt \($0)" } ?? "Latest attempt"
+            Text("Run #\(run.runNumber) · \(attempt) · \(run.headBranch ?? String(run.headSha.prefix(7)))")
+            details.status(fallback: selection.status)
+            GitHubLink(title: "Open run on GitHub", url: run.htmlUrl)
+        }
+    }
+
+    @ViewBuilder private var notices: some View {
+        if let notice = details.actionNotice {
+            Text(notice).font(.callout).foregroundStyle(.secondary)
+        }
+        if let notice = details.dependencies?.notice {
+            Text(notice).font(.callout).foregroundStyle(.secondary)
+        }
+        if let failure = details.failure {
+            Label("Couldn’t load jobs", systemImage: "exclamationmark.triangle")
+            Text(failure).textSelection(.enabled)
+            Button("Try Again", action: retry)
+        } else if details.jobs == nil {
+            ProgressView("Reading GitHub Actions…")
+        } else if details.jobs?.isEmpty == true {
+            Text("No jobs for this attempt yet.").foregroundStyle(.secondary)
+        }
+    }
+
+    private var jobList: some View {
         List(selection: Binding(get: { details.selectedJobID }, set: { id in
             if let id { details.selectedJobID = id }
         })) {
-            VStack(alignment: .leading, spacing: 6) {
-                Text(source.repository.fullName).foregroundStyle(.secondary)
-                Text(run.displayTitle ?? run.name ?? "Workflow").font(.title3.bold())
-                let attempt = run.runAttempt.map { "Attempt \($0)" } ?? "Latest attempt"
-                Text("Run #\(run.runNumber) · \(attempt) · \(run.headBranch ?? String(run.headSha.prefix(7)))")
-                details.status(fallback: selection.status)
-                GitHubLink(title: "Open run on GitHub", url: run.htmlUrl)
-            }
-            .selectionDisabled()
+            runHeader.selectionDisabled()
             Section("Jobs") {
-                Group {
-                    if let notice = details.actionNotice {
-                        Text(notice).font(.callout).foregroundStyle(.secondary)
-                    }
-                    if let notice = details.dependencies?.notice {
-                        Text(notice).font(.callout).foregroundStyle(.secondary)
-                    }
-                    if let failure = details.failure {
-                        Label("Couldn’t load jobs", systemImage: "exclamationmark.triangle")
-                        Text(failure).textSelection(.enabled)
-                        Button("Try Again") { retry += 1 }
-                    } else if details.jobs == nil {
-                        ProgressView("Reading GitHub Actions…")
-                    } else if details.jobs?.isEmpty == true {
-                        Text("No jobs for this attempt yet.").foregroundStyle(.secondary)
-                    }
-                }.selectionDisabled()
+                notices.selectionDisabled()
                 ForEach(details.jobs ?? []) { job in
                     ActionJobRow(job: job).tag(job.id)
                 }
@@ -508,7 +558,7 @@ private struct ActionDependencyRows: View {
     }
 }
 
-private struct ActionDuration: View {
+struct ActionDuration: View {
     let progress: any ActionProgress
 
     var body: some View {
@@ -529,3 +579,24 @@ private struct ActionDuration: View {
         }
     }
 }
+
+#if DEBUG
+private struct ActionRunPreview: View {
+    @State private var details = ActionDetails()
+
+    var body: some View {
+        let selection = HostPreview.actionRun
+        ActionRunDetails(selection: selection, repository: selection.source.repository.fullName, details: details) {}
+            .task {
+                await details.watch(attempt: selection.run.runAttempt) { _ in HostPreview.actionJobs }
+            }
+    }
+}
+
+#Preview("Workflow Jobs") {
+    ActionRunPreview().frame(width: 1040, height: 680)
+}
+#Preview("Workflow Jobs at Minimum Width") {
+    ActionRunPreview().frame(width: 290, height: 680)
+}
+#endif
