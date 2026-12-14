@@ -71,10 +71,10 @@ final class RunBrowser {
         @MainActor func includes(_ item: Item) -> Bool {
             switch (self, item) {
             case (.all, _): true
-            case (.active, .mac(let run, _)): run.finishedAt == nil
-            case (.succeeded, .mac(let run, _)): run.state == .succeeded && !run.skipped
-            case (.failed, .mac(let run, _)): run.state == .failed || run.state == .interrupted
-            case (.attention, .mac(let run, _)): run.cleanupWarning == true
+            case (.active, .mac(let run, _, _)): run.finishedAt == nil
+            case (.succeeded, .mac(let run, _, _)): run.state == .succeeded && !run.skipped
+            case (.failed, .mac(let run, _, _)): run.state == .failed || run.state == .interrupted
+            case (.attention, .mac(let run, _, _)): run.cleanupWarning == true
             case (.active, .distribution(let run)): run.stage.inProgress
             case (.succeeded, .distribution(let run)): run.stage.succeeded
             case (.failed, .distribution(let run)): run.listState == .failed
@@ -116,13 +116,13 @@ final class RunBrowser {
 
     enum Item: Identifiable {
         case distribution(DistributionRun)
-        case mac(HostRun, issue: String?)
+        case mac(HostRun, issue: String?, runnerName: String? = nil)
         case github(ActionsView.Selection)
 
         var id: ID {
             switch self {
             case .distribution(let run): .distribution(run.id)
-            case .mac(let run, _): .mac(run.id)
+            case .mac(let run, _, _): .mac(run.id)
             case .github(let item): .github(item.source.id, item.run.id)
             }
         }
@@ -130,7 +130,7 @@ final class RunBrowser {
         var date: Date {
             switch self {
             case .distribution(let run): run.created
-            case .mac(let run, _): run.requestedAt
+            case .mac(let run, _, _): run.requestedAt
             case .github(let item): item.run.createdAt
             }
         }
@@ -144,9 +144,9 @@ final class RunBrowser {
             switch self {
             case .distribution(let run):
                 return Row(status: run.status, title: run.title, repository: run.plan.environment.repository, context: run.runner)
-            case .mac(let run, let issue):
+            case .mac(let run, let issue, let runnerName):
                 return Row(status: run.outcome.capitalized, title: run.title, repository: run.project,
-                           context: [run.dashboard, run.runner].compactMap { $0 }.joined(separator: " → "),
+                           context: [run.dashboard, runnerName ?? run.runner].compactMap { $0 }.joined(separator: " → "),
                            duration: RunBrowser.duration(of: run),
                            cache: run.compilationCache.map { "Cache hits \($0.percent)" }, issue: issue)
             case .github(let action):
@@ -206,12 +206,20 @@ final class RunBrowser {
         }
     }
 
-    func history(in sources: [ActionsView.Source], jobs: [DashboardJob] = []) -> History {
+    func history(in sources: [ActionsView.Source], jobs: [DashboardJob] = [], runners: [RunnerMacStatus] = []) -> History {
+        func runnerName(for run: HostRun) -> String? {
+            guard let id = run.runnerID, let name = runners.first(where: { $0.id == id })?.name ?? run.runner else { return nil }
+            if runners.contains(where: { $0.id != id && $0.name == name }) {
+                return "\(name) (\(id.uuidString.prefix(8)))"
+            }
+            return name
+        }
+
         var issues: [HostRun.ID: String] = [:]
         for job in jobs { issues[job.id] = job.issue }
         var items = (report?.distributions ?? []).map(Item.distribution)
         for run in report?.runs ?? [] {
-            items.append(.mac(run, issue: issues[run.id]))
+            items.append(.mac(run, issue: issues[run.id], runnerName: runnerName(for: run)))
         }
         for source in sources {
             items += (actions[source.id]?.runs ?? []).map { .github(.init(source: source, run: $0)) }
@@ -532,7 +540,8 @@ struct RunsView: View {
     @ViewBuilder private var history: some View {
         // The last settings read still identifies the repositories while the host is unreachable.
         let sources = ActionsView.Source.selected(in: pairing.settings(of: host.id)?.github)
-        let history = browser.history(in: sources, jobs: jobs.jobs)
+        let runners = pairing.macsManaged(by: host.id).runnerMacs ?? []
+        let history = browser.history(in: sources, jobs: jobs.jobs, runners: runners)
         let rows = history.rows
         let visibleID = history.visibleID
         let showsActions = browser.source != .mac || history.current?.source == .github
@@ -580,7 +589,7 @@ struct RunsView: View {
                     switch current {
                     case .distribution(let run):
                         DistributionDetail(run: run, model: model, host: host, present: present).id(run.id)
-                    case .mac(let run, _): detail(run).id(run.id)
+                    case .mac(let run, _, _): detail(run).id(run.id)
                     case .github(let item):
                         ActionsView(model: model, host: host, selection: item, watchesHost: false)
                             .id(ActionDetailID(id: current.id, attempt: item.run.runAttempt,
@@ -622,7 +631,7 @@ struct RunsView: View {
         browser.selection = .run(item.id)
         switch item {
         case .distribution: break
-        case .mac(let run, _): showRun(run)
+        case .mac(let run, _, _): showRun(run)
         case .github(let action): showAction(action)
         }
     }
@@ -637,7 +646,7 @@ struct RunsView: View {
                 case .distribution(let run):
                     let state = run.listState
                     Image(systemName: state.symbol).foregroundStyle(state.tint).accessibilityLabel(row.status)
-                case .mac(let run, _):
+                case .mac(let run, _, _):
                     Image(systemName: run.skipped ? "forward.end.circle" : run.state.symbol)
                         .foregroundStyle(run.skipped ? Color.secondary : run.state.tint).accessibilityLabel(run.outcome)
                 case .github(let action):
@@ -674,7 +683,7 @@ struct RunsView: View {
                     Group {
                         if let checked {
                             Text("As of \(checked.formatted(date: .omitted, time: .standard))")
-                        } else if case .mac(let run, _) = item, run.finishedAt == nil {
+                        } else if case .mac(let run, _, _) = item, run.finishedAt == nil {
                             Text(run.requestedAt, style: .timer).monospacedDigit()
                         } else {
                             Text(item.date, format: .relative(presentation: .numeric))

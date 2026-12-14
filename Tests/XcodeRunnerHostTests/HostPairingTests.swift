@@ -1027,7 +1027,8 @@ struct HostPairingTests {
         let collision = run(.running, on: "Studio", runnerID: secondMini)
         let ambiguous = run(.running, on: "Mini")
         let missing = run(.collecting, on: "Other")
-        let unpaired = run(.running, on: "Studio", runnerID: UUID())
+        let formerRunner = UUID()
+        let unpaired = run(.running, on: "Studio", runnerID: formerRunner)
         var finished = run(.succeeded, on: "Studio")
         finished.finishedAt = .now
         let history = RunReport(runs: [
@@ -1042,6 +1043,16 @@ struct HostPairingTests {
             nil: [.mac(transferring.id), .mac(collecting.id)], studio: [.mac(legacy.id)],
             firstMini: [.mac(renamed.id)], secondMini: [.mac(collision.id)],
         ])
+
+        let browser = RunBrowser()
+        browser.show(history, selectionAtRequest: browser.selection)
+        let rows = browser.history(in: [], runners: inventory).rows
+        #expect(rows.first { $0.id == .mac(renamed.id) }?.row.context == "Laptop → Mini (\(firstMini.uuidString.prefix(8)))")
+        #expect(rows.first { $0.id == .mac(collision.id) }?.row.context == "Laptop → Mini (\(secondMini.uuidString.prefix(8)))")
+        #expect(rows.first { $0.id == .mac(ambiguous.id) }?.row.context == "Laptop → Mini")
+        #expect(rows.first { $0.id == .mac(unpaired.id) }?.row.context == "Laptop → Studio (\(formerRunner.uuidString.prefix(8)))")
+        browser.search = "Mini"
+        #expect(Set(browser.history(in: [], runners: inventory).rows.map(\.id)) == [.mac(renamed.id), .mac(collision.id), .mac(ambiguous.id)])
     }
 
     @Test func runHistoryFollowsThePairedHostAndKeepsTheListSearch() async throws {
