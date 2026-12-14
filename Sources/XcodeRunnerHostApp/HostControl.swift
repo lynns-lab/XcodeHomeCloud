@@ -617,9 +617,9 @@ struct HostControl: AsyncParsableCommand {
             private enum CodingKeys: String, CodingKey {
                 case id, name, status, readAt, buildProvenance, publicVM
                 case vmSetup, maximumVMCount, activeVMJobs, vmError, runnerSlots, resourceSample, additionalPoolStatus, hostState, isPaused
-                case runnerLabels, environmentLabels, runners, runnerScanError, poolStatus, hasLoadedPoolStatus
+                case runnerLabels, runnerLabelsReadError, environmentLabels, runners, runnerScanError, poolStatus, hasLoadedPoolStatus
                 case poolError, simulatorPoolError, configurationCleanupError
-                case savedStorageDirectory, activeStorageDirectory, externalVolumes, storageError
+                case savedStorageDirectory, activeStorageDirectory, externalVolumes, storageError, storageReadError
                 case savedDeveloperDirectory, installedXcodes, savedXcodeIsMissing, xcodeError
                 case savedBuildService, buildServiceIsMissing, buildServiceError
                 case jobOptions, jobOptionsReadError, canApplyPoolConfiguration, canEditStorage, canRestart
@@ -658,6 +658,7 @@ struct HostControl: AsyncParsableCommand {
                 try container.encode(report.hostState, forKey: .hostState)
                 try container.encode(report.isPaused, forKey: .isPaused)
                 try container.encode(report.runnerLabels, forKey: .runnerLabels)
+                try container.encodeIfPresent(report.runnerLabelsReadError, forKey: .runnerLabelsReadError)
                 try container.encodeIfPresent(report.environmentLabels, forKey: .environmentLabels)
                 try container.encode(report.runners, forKey: .runners)
                 try container.encodeIfPresent(report.runnerScanError, forKey: .runnerScanError)
@@ -670,6 +671,7 @@ struct HostControl: AsyncParsableCommand {
                 try container.encodeIfPresent(report.activeStorageDirectory, forKey: .activeStorageDirectory)
                 try container.encodeIfPresent(report.externalVolumes, forKey: .externalVolumes)
                 try container.encodeIfPresent(report.storageError, forKey: .storageError)
+                try container.encodeIfPresent(report.storageReadError, forKey: .storageReadError)
                 try container.encodeIfPresent(report.savedDeveloperDirectory, forKey: .savedDeveloperDirectory)
                 try container.encode(report.installedXcodes, forKey: .installedXcodes)
                 try container.encode(report.savedXcodeIsMissing, forKey: .savedXcodeIsMissing)

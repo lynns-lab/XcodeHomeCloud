@@ -170,12 +170,25 @@ struct HostSettingsBridgeTests {
             try JSONDecoder().decode(HostSettingsReport.self, from: JSONSerialization.data(withJSONObject: fields))
         }
         let older = try decode(wire)
+        #expect(older.runnerLabelsReadError == nil)
+        #expect(older.storageReadError == nil)
         let hostStatus = try fields(HostControl.Status.Output(older))
         #expect(hostStatus["buildProvenance"] is NSNull)
+        #expect(hostStatus["runnerLabelsReadError"] == nil)
+        #expect(hostStatus["storageReadError"] == nil)
 
         let provenance = ["sourceCommit": String(repeating: "a", count: 40), "builtAt": "2026-01-01T00:00:00Z"]
         wire["buildProvenance"] = provenance
+        wire["runnerLabelsReadError"] = "Could not read the runner labels."
+        wire["storageReadError"] = "Could not read the saved storage folder."
         let newer = try decode(wire)
+        struct PreviousReport: Decodable {
+            let runnerLabels: [String]
+            let savedStorageDirectory: URL?
+        }
+        let previous = try JSONDecoder().decode(PreviousReport.self, from: encoder.encode(newer))
+        #expect(previous.runnerLabels == older.runnerLabels)
+        #expect(previous.savedStorageDirectory == older.savedStorageDirectory)
 
         let id = UUID()
         let readAt = Date(timeIntervalSince1970: 42)
@@ -185,6 +198,8 @@ struct HostSettingsBridgeTests {
         #expect(runnerStatus["status"] as? [String: [String: String]] == ["online": [:]])
         #expect(runnerStatus["readAt"] as? String == "1970-01-01T00:00:42Z")
         #expect(runnerStatus["buildProvenance"] as? [String: String] == provenance)
+        #expect(runnerStatus["runnerLabelsReadError"] as? String == "Could not read the runner labels.")
+        #expect(runnerStatus["storageReadError"] as? String == "Could not read the saved storage folder.")
         #expect(runnerStatus["hostState"] as? String == hostStatus["hostState"] as? String)
         #expect(runnerStatus["hostState"] as? String == older.hostState.rawValue)
         #expect((runnerStatus["runners"] as? [[String: String]])?.map { $0["name"] } == ["Example"])

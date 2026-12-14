@@ -462,6 +462,85 @@ struct HostPairingTests {
         await macs.shutDown()
     }
 
+    @Test(arguments: [false, true])
+    func savingALimitPreservesUnreadRunnerSettings(paired: Bool) async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let installation = HostInstallation(homeDirectory: root.appending(path: "Home"))
+        try FileManager.default.createDirectory(at: installation.hostRoot, withIntermediateDirectories: true)
+        let labels = installation.hostRoot.appending(path: "runner-labels")
+        let developer = installation.hostRoot.appending(path: "developer-directory")
+        let unreadable = Data([0xff])
+        try unreadable.write(to: labels)
+        try unreadable.write(to: developer)
+        let runner = managedMac(at: root)
+        await runner.configureDefaultPool()
+        await runner.refreshPoolStatus()
+        let macs = PairedMacs(store: MemorySecretStore(), name: "Manager", role: .manager, browses: false)
+        let pane: MacPaneModel
+        if paired {
+            let mac = try await pair(macs, with: runner.management)
+            try await waitUntil { runner.management.managementPort != nil }
+            await macs.checkStatus(of: mac.id, at: try local(runner.management.managementPort))
+            pane = MacPaneModel(macs: macs, id: mac.id, removed: {})
+        } else {
+            pane = MacPaneModel(settings: runner)
+        }
+        let draft = try #require(pane.draft)
+        let labelsError = try #require(pane.report?.runnerLabelsReadError)
+        let xcodeError = try #require(pane.report?.xcodeError)
+        #expect(labelsError.contains("Save new labels to replace them."))
+        #expect(xcodeError.contains("System selection"))
+        #expect(!pane.canSave)
+        draft.pool.capacityInput = "2"
+        pane.save()
+        try await waitUntil { !pane.isSaving }
+        #expect(try runner.pool.configuration()?.maximumConcurrentJobs == 2)
+        #expect((try? Data(contentsOf: labels)) == unreadable)
+        #expect((try? Data(contentsOf: developer)) == unreadable)
+        #expect(!pane.canSave)
+
+        draft.runnerLabels = "self-hosted"
+        draft.selectedXcode = "relative"
+        pane.save()
+        try await waitUntil { !pane.isSaving }
+        #expect(draft.errors[.runnerLabels] != nil)
+        #expect(draft.errors[.xcode] != nil)
+        pane.revert()
+        #expect(draft.errors.isEmpty)
+        #expect(pane.report?.runnerLabelsReadError == labelsError)
+        #expect(pane.report?.xcodeError == xcodeError)
+        #expect(!pane.canSave)
+
+        draft.selectedXcode = nil
+        #expect(pane.canSave)
+        pane.revert()
+        #expect(!pane.canSave)
+
+        draft.runnerLabels = "fast"
+        draft.selectedXcode = xcode.developerDirectory.path(percentEncoded: false)
+        #expect(pane.canSave)
+        pane.save()
+        try await waitUntil { !pane.isSaving }
+        #expect(try installation.runnerLabels() == ["fast"])
+        #expect(try installation.developerDirectory() == xcode.developerDirectory)
+        #expect(pane.report?.runnerLabelsReadError == nil)
+        #expect(pane.report?.xcodeError == nil)
+        #expect(draft.errors.isEmpty)
+        #expect(!pane.canSave)
+
+        // A later read failure must not retry the selection that was already saved.
+        try unreadable.write(to: developer)
+        await runner.refreshPoolStatus()
+        if let mac = pane.listedMac {
+            await macs.checkStatus(of: mac.id, at: try local(runner.management.managementPort))
+        }
+        #expect(pane.report?.xcodeError != nil)
+        #expect(!pane.canSave)
+        await runner.management.shutDown()
+        await macs.shutDown()
+    }
+
     @Test func theManagingHostReadsAndChangesAPairedMacsSettings() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

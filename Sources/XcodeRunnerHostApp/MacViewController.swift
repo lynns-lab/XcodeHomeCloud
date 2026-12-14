@@ -261,6 +261,7 @@ private struct OverviewSection: View {
                     .disabled(model.isSaving(.runnerLabels))
                     .accessibilityIdentifier("runner-labels")
                     .help("Separate multiple labels with commas.")
+                if let error = report.runnerLabelsReadError { ErrorText(error) }
                 if let error = draft.errors[.runnerLabels] { ErrorText(error) }
                 runners(report)
             }
@@ -422,6 +423,7 @@ private struct StorageSection: View {
                 }
             }
             if let error = report.storageError { ErrorText(error) }
+            if let error = report.storageReadError { ErrorText(error) }
             if let error = draft.errors[.storage] { ErrorText(error) }
             if let error = model.restartError { ErrorText(error) }
         }

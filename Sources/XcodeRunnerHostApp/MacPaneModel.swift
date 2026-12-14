@@ -72,6 +72,12 @@ final class MacPaneModel: PaneSaving {
         self.relay = relay
         self.registrationsChanged = registrationsChanged
         self.removed = removed
+        if let paired {
+            paired.runnerDraft.showsPlaceholder = { [weak paired] in
+                let report = paired?.report
+                return (report?.runnerLabelsReadError != nil, report?.xcodeError != nil && report?.savedDeveloperDirectory == nil)
+            }
+        }
     }
 
     private var thisMac: HostSettingsModel? {
@@ -228,6 +234,9 @@ final class MacPaneModel: PaneSaving {
         var choices = report.installedXcodes.map {
             XcodeChoice(id: $0.developerDirectory.path(percentEncoded: false), title: $0.name)
         }
+        if report.xcodeError != nil, savedXcode == nil {
+            choices.insert(XcodeChoice(id: RunnerSettingsDraft.keepSavedXcode, title: "Keep saved Xcode"), at: 0)
+        }
         if let savedXcode, !choices.contains(where: { $0.id == savedXcode }) {
             // People know an Xcode by its app, and a developer directory outside an app only by its path.
             let name = Self.xcodeApplication(at: savedXcode).map { URL(filePath: $0).deletingPathExtension().lastPathComponent }
@@ -332,14 +341,14 @@ final class MacPaneModel: PaneSaving {
     private var fieldsToSave: [RunnerSetting] {
         guard let report, let draft, !isSaving else { return [] }
         var fields = draft.editedFields(in: report)
-        if report.isNewPool { fields.insert(.pool) }
         if fields.contains(.pool), !report.canApplyPoolConfiguration || isSaving(.pool) { return [] }
         let retryPool = report.poolError != nil || draft.errors[.pool] != nil
             || report.configurationCleanupError != nil || report.simulatorPoolError != nil
         if retryPool, report.canApplyPoolConfiguration { fields.insert(.pool) }
         if draft.errors[.runnerLabels] != nil { fields.insert(.runnerLabels) }
-        if report.xcodeError != nil || draft.errors[.xcode] != nil { fields.insert(.xcode) }
-        if report.storageError != nil || draft.errors[.storage] != nil { fields.insert(.storage) }
+        if draft.errors[.xcode] != nil { fields.insert(.xcode) }
+        let retryStorage = report.storageError != nil && report.storageReadError == nil
+        if retryStorage || draft.errors[.storage] != nil { fields.insert(.storage) }
         if !report.canEditStorage { fields.remove(.storage) }
         // The limit comes first because saving labels can start runner registration.
         return RunnerSetting.allCases.filter { fields.contains($0) && !isSaving($0) }
@@ -354,7 +363,7 @@ final class MacPaneModel: PaneSaving {
             return storageEdit.path != vm.details?.storage?.directory.path
         }
         guard let report, let draft else { return false }
-        return !draft.editedFields(in: report).isEmpty
+        return !draft.errors.isEmpty || !draft.editedFields(in: report).isEmpty
     }
 
     func revert() {
@@ -392,7 +401,10 @@ final class MacPaneModel: PaneSaving {
             case (.listed(let macs, let id), .pool):
                 if await macs.applyPoolConfiguration(of: id) { await registrationsChanged() }
             case (.listed(let macs, let id), .runnerLabels):
-                if await macs.saveRunnerLabels(of: id) { await registrationsChanged() }
+                let settings = macs.settings(of: id)
+                let wasUnreadable = settings?.report?.runnerLabelsReadError != nil
+                let changed = await macs.saveRunnerLabels(of: id)
+                if changed || (wasUnreadable && settings?.report?.runnerLabelsReadError == nil) { await registrationsChanged() }
             case (.listed(let macs, let id), .xcode):
                 await macs.saveXcodeSelection(of: id)
                 await registrationsChanged()
