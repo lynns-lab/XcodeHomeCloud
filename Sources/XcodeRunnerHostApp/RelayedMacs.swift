@@ -155,9 +155,9 @@ final class RelayedMacs: MacList {
     }
 
     func removalImpact(of mac: ListedMac) async -> String? {
-        guard let hosts, let hostName else { return nil }
+        guard let hosts else { return nil }
         let warning = await hosts.checkRuns(on: host, beforeRemoving: mac)
-        let work = hosts.settings(of: host)?.lastRuns.work(on: mac, among: listedMacs, hostName: hostName)
+        let work = hosts.settings(of: host)?.lastRuns.work(on: mac)
         return work?.message(on: mac.name, uncertain: true) ?? warning
     }
 

@@ -973,8 +973,7 @@ final class PairedMacs: MacList {
         switch role {
         case .manager:
             guard let managingHost else { return nil }
-            return managingHost.activeRuns.work(on: mac, among: listedMacs, hostName: name)
-                .message(on: mac.name, uncertain: true)
+            return managingHost.activeRuns.work(on: mac).message(on: mac.name, uncertain: true)
         case .dashboard:
             let warning = await checkRuns(on: mac.id, beforeRemoving: mac)
             let jobs = dashboardJobs.jobs.filter { $0.host.id == mac.id }

@@ -184,11 +184,6 @@ struct DistributionTests {
 
     @Test func quittingStopsArchivesAndUploadsButAppleKeepsProcessing() {
         var archive = run()
-        archive.runner = "Mini"
-        let mini = ListedMac(id: UUID(), name: "Mini")
-        let report = RunReport(runs: [], distributions: [archive])
-        #expect(report.work(on: mini, among: [mini], hostName: "Studio").message() == "1 archive will stop.")
-        #expect(report.work(on: mini, among: [mini], hostName: "Mini").message() == nil)
         for stage: DistributionRun.Stage in [.building, .preparing, .sending, .processing, .archived, .unknown] {
             archive.stage = stage
             var work = InterruptedWork()
@@ -199,6 +194,28 @@ struct DistributionTests {
             default: #expect(work.message() == nil)
             }
         }
+    }
+
+    @Test func removingRunnersWithTheSameNameWarnsAboutWorkWithoutARunnerID() {
+        let first = ListedMac(id: UUID(), name: "Mini")
+        let second = ListedMac(id: UUID(), name: "Mini")
+        var archive = run()
+        archive.runner = first.name
+        let dashboard = HostPairing(id: UUID(), name: "Laptop", key: Data())
+        let operation = RemoteOperation(repository: "App", name: "App", directory: "", command: .xcode(.init(.test)))
+        var legacy = HostRun(operation: operation, dashboard: dashboard)
+        legacy.state = .running
+        legacy.runner = first.name
+        var assigned = HostRun(operation: operation, dashboard: dashboard)
+        assigned.state = .running
+        assigned.runner = first.name
+        assigned.runnerID = first.id
+        let report = RunReport(runs: [legacy, assigned], distributions: [archive])
+        #expect(report.work(on: first).message(on: first.name, uncertain: true) ==
+            "2 runs on Mini may stop. 1 archive on Mini may stop.")
+        #expect(report.work(on: second).message(on: second.name, uncertain: true) ==
+            "1 run on Mini may stop. 1 archive on Mini may stop.")
+        #expect(report.work(on: ListedMac(id: UUID(), name: "Studio")).message() == nil)
     }
 
     @Test func removingAHostWarnsUntilTheTestFlightUploadStarts() async throws {
@@ -219,7 +236,11 @@ struct DistributionTests {
         }
 
         let warning = "1 TestFlight upload may stop."
+        archive.runner = host.name
         #expect(await impact(archive) == nil)
+        let runner = ListedMac(id: UUID(), name: host.name)
+        let relay = dashboard.macsManaged(by: host.id)
+        #expect(await relay.removalImpact(of: runner) == "1 archive on Studio may stop.")
         archive.plan.delivery = .standard
         #expect(await impact(archive) == warning)
         archive.stage = .preparing

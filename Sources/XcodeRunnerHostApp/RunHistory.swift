@@ -57,18 +57,15 @@ struct RunReport: Codable, Sendable {
     var distributions: [DistributionRun]?
     var warning: String?
 
-    func work(on runner: ListedMac, among macs: [ListedMac], hostName: String) -> InterruptedWork {
+    func work(on runner: ListedMac) -> InterruptedWork {
         var work = InterruptedWork()
-        // Archives and older runs identify the runner by name only, as in All Runners.
-        let unique = runner.name != hostName && !macs.contains { $0.name == runner.name && $0.id != runner.id }
+        // Archives and older runs record only the runner's name. Warn for every possible match.
         for run in runs {
-            let matches = run.runnerID.map { $0 == runner.id } ?? (unique && run.runner == runner.name)
+            let matches = run.runnerID.map { $0 == runner.id } ?? (run.runner == runner.name)
             if matches { work.include(run) }
         }
-        if unique {
-            for run in distributions ?? [] where run.stage == .building && run.runner == runner.name {
-                work.include(run)
-            }
+        for run in distributions ?? [] where run.stage == .building && run.runner == runner.name {
+            work.include(run)
         }
         return work
     }
