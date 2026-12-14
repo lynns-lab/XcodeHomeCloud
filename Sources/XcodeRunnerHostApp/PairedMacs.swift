@@ -813,9 +813,7 @@ final class PairedMacs: MacList {
     @discardableResult
     func pair(at endpoint: NWEndpoint) async throws -> PairedMac {
         guard !isPairing else { throw Self.alreadyPairing }
-        if role == .dashboard, let existing = try readPairings().first {
-            throw HostSettingsError("Disconnect \(existing.name) before pairing this dashboard with a host.")
-        }
+        try checkDashboardHasNoHost()
         isPairing = true
         defer {
             isPairing = false
@@ -825,6 +823,9 @@ final class PairedMacs: MacList {
             at: endpoint, pairingID: UUID(), requesterName: name, role: role, version: version, dashboardID: dashboardID
         ) { macName, code in
             try await self.waitForConfirmation(of: code, from: macName)
+            // The host replaces this dashboard's earlier pairing once it has the confirmation. Another process may
+            // have paired the dashboard while this one showed the code, and that pairing has to stay.
+            try await self.checkDashboardHasNoHost()
         }
         let macName = pairing.name
         let mac = PairedMac(pairing: pairing, hostID: hostID)
@@ -858,6 +859,12 @@ final class PairedMacs: MacList {
         pairingMessage = nil
         updatePairings(next)
         return mac
+    }
+
+    /// A dashboard pairs with one host, which it reads from the store that its other processes save to.
+    private func checkDashboardHasNoHost() throws {
+        guard role == .dashboard, let existing = try readPairings().first else { return }
+        throw HostSettingsError("Disconnect \(existing.name) before pairing this dashboard with a host.")
     }
 
     /// Pairs with a Mac that `pairableMacs` lists, for a command: the code that the Mac shows is compared with this

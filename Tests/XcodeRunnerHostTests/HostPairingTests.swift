@@ -5688,6 +5688,33 @@ struct HostPairingTests {
         for paired in [laptop, namesake, older, alsoOlder] { await paired.shutDown() }
     }
 
+    @Test func aDashboardStopsPairingOnceAnotherProcessPairedIt() async throws {
+        let host = HostManagement(store: MemorySecretStore(), name: "Studio", advertises: false)
+        // Two processes of one dashboard, the app and a command, that both read an empty Keychain before they ask.
+        let id = UUID(), keychain = MemorySecretStore(), saved = MemorySecretStore()
+        let first = PairedMacs(store: saved, name: "Laptop", role: .dashboard, browses: false, dashboardID: id)
+        let second = PairedMacs(store: keychain, name: "Laptop", role: .dashboard, browses: false, dashboardID: id)
+        let paired = try await pair(first, with: host)
+        try await waitUntil { host.ports[paired.id] != nil }
+
+        let endpoint = try await waitToPair(host, as: .dashboard)
+        let pairing = Task { try await second.pair(at: endpoint) }
+        try await waitUntil { second.codeConfirmation != nil && host.pairingWindow?.request?.code != nil }
+        // The first process saves its pairing while the second shows its code.
+        try keychain.write(try #require(saved.read()))
+        second.confirmCode()
+        host.allowPairing()
+        // The host would replace the pairing that the first process uses, so the second one sends no confirmation.
+        await #expect(throws: HostSettingsError.self) { try await pairing.value }
+        try await waitUntil { host.pairingWindow == nil }
+        #expect(host.dashboards.map(\.id) == [paired.id])
+        #expect(host.ports[paired.id] != nil)
+
+        await host.shutDown()
+        await first.shutDown()
+        await second.shutDown()
+    }
+
     @Test func aDashboardsIDStaysTheSameForItsMacAndInstallation() throws {
         let installation = HostInstallation()
         let own = try #require(installation.dashboardID)
