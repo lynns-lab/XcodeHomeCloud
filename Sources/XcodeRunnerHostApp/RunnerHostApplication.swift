@@ -523,6 +523,25 @@ extension GitHubRunnerScaleSet {
     }
 }
 
+extension NSApplication {
+    func confirmQuit(message: String) -> Bool {
+        let alert = NSAlert()
+        alert.messageText = "Quit XcodeHomeRunner?"
+        alert.informativeText = message
+        alert.addButton(withTitle: "Cancel").keyEquivalent = "\r"
+        alert.addButton(withTitle: "Quit").hasDestructiveAction = true
+        activate()
+        return alert.runModal() == .alertSecondButtonReturn
+    }
+}
+
+@MainActor
+func hostQuitCommand() -> NSMenuItem {
+    let item = NSMenuItem(title: "Quit XcodeHomeRunner", action: #selector(RunnerHost.requestQuit(_:)), keyEquivalent: "q")
+    item.target = NSApplication.shared.delegate
+    return item
+}
+
 @MainActor
 private final class RunnerHost: NSObject, NSApplicationDelegate {
     /// The runner installations of the prepared storage. Runner monitoring starts after it is set.
@@ -573,6 +592,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate {
     private var restartsAfterStopping = false
     private var stopped = false
     private var terminationReplyPending = false
+    private var quitRequested = false
 
     init(installation: HostInstallation, settingsService: Bool, authorization: RunnerHostApplication.Authorization?, transport: @escaping RunnerHostApplication.Transport) throws {
         let logs = installation.logsDirectory
@@ -906,9 +926,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate {
         dashboardItem = dashboard
         menu.addItem(dashboard)
         menu.addItem(.separator())
-        let quitItem = NSMenuItem(title: "Quit XcodeHomeRunner", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
-        quitItem.target = NSApplication.shared
-        menu.addItem(quitItem)
+        menu.addItem(hostQuitCommand())
         item.menu = menu
         statusItem = item
         poolMenuItem = poolItem
@@ -954,8 +972,21 @@ private final class RunnerHost: NSObject, NSApplicationDelegate {
         updatePoolMenuItem()
     }
 
+    // Only our Quit command asks for confirmation. A system quit must be able to log out an unattended Mac.
+    @objc func requestQuit(_ sender: Any?) {
+        quitRequested = true
+        defer { quitRequested = false }
+        NSApplication.shared.terminate(sender)
+    }
+
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         if stopped { return .terminateNow }
+        if quitRequested, !stopping, let message = settings.quitConsequence(
+            githubJobs: runners.values.count { $0.state == .running }, dashboardJobs: dashboardPairing.dashboardJobs
+        ) {
+            quitRequested = false
+            guard sender.confirmQuit(message: message) else { return .terminateCancel }
+        }
         terminationReplyPending = true
         beginShutdown()
         return .terminateLater

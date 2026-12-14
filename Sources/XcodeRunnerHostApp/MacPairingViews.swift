@@ -58,7 +58,7 @@ struct MacRolesSection: View {
         ) {
             Button("Stop Management", role: .destructive) { model.becomeHost() }
         } message: {
-            Text("The host can no longer connect to this Mac, which becomes a host itself. To have that host manage it again, pair the Macs again.")
+            Text(management.stopManagementConsequence)
         }
     }
 
@@ -114,7 +114,7 @@ struct HostDashboardsSection: View {
         ) { dashboard in
             Button("Remove", role: .destructive) { management.removeDashboard(dashboard.id) }
         } message: { dashboard in
-            Text("\(dashboard.name) can no longer connect to this Mac. To show this Mac there again, pair the Macs again.")
+            Text(management.removalConsequence(of: dashboard))
         }
     }
 }

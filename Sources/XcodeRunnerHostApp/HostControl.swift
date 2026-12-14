@@ -1165,6 +1165,11 @@ struct HostControl: AsyncParsableCommand {
             reply = try await bridge.send(request) { $0.link($1, withReply: $2) }
         }
         if case .refused(let reason) = reply { throw HostSettingsError(reason) }
+        // Commands print both whole reports and individual Macs with only their pairing IDs.
+        if case .macs(var report) = reply {
+            for index in report.macs.indices { report.macs[index].hostID = nil }
+            return .macs(report)
+        }
         return reply
     }
 }

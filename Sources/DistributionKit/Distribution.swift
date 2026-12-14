@@ -128,6 +128,9 @@ package struct DistributionRun: Codable, Identifiable, Sendable {
     }
     package var expires: Date { created.addingTimeInterval(Double(plan.environment.retentionDays) * 86_400) }
     package var canUpload: Bool { !removed && (stage == .archived || stage == .failed) && digest != nil }
+    package var needsUploadAuthorization: Bool {
+        plan.delivery != .archive && (stage == .building || stage == .preparing)
+    }
     package var title: String { "\(plan.delivery == .archive ? "Archive" : "TestFlight") · \(plan.version)" }
     package var appURL: URL? {
         let base = URL(string: "https://appstoreconnect.apple.com/apps/\(plan.environment.appID)/testflight")
@@ -227,11 +230,26 @@ package final class DistributionManager {
     private(set) var readFailure: String?
     private(set) var warning: String?
     package var issue: String? { readFailure ?? warning }
-    @ObservationIgnored private var active: (id: UUID, task: Task<Void, Never>)?
+    @ObservationIgnored private var active: (id: UUID, dashboard: UUID, task: Task<Void, Never>)?
     @ObservationIgnored private var cancelling = false
     @ObservationIgnored private var checking: Set<UUID> = []
     @ObservationIgnored private var offers: [UUID: (ArchivePlan, Date)] = [:]
+    @ObservationIgnored private var starting: [UUID: (plan: UUID, dashboard: UUID)] = [:]
     private let service: any DistributionService
+
+    /// A start still needs its dashboard while the host checks the commit and build number.
+    package func preparingArchiveCount(for dashboard: UUID? = nil) -> Int {
+        guard !starting.isEmpty else { return 0 }
+        // A retry can overlap the original request, even after one of them has saved the run.
+        let requests = starting.values.filter { dashboard == nil || $0.dashboard == dashboard }
+        return Set(requests.map(\.plan)).subtracting(ledger.runs.lazy.map(\.id)).count
+    }
+
+    /// An upload requested later can depend on a different dashboard than the one that made the archive.
+    package var pendingUploadDashboard: UUID? {
+        guard let active, let run = ledger.runs.first(where: { $0.id == active.id }), run.needsUploadAuthorization else { return nil }
+        return active.dashboard
+    }
 
     package init(root: URL, service: any DistributionService) {
         self.root = root
@@ -365,6 +383,9 @@ package final class DistributionManager {
             expected.delivery = plan.delivery
             guard plan == expected else { throw HostSettingsError("Review the updated archive plan before starting.") }
             try authorize(plan.environment, operatorID: id, settings: settings)
+            let requestID = UUID()
+            starting[requestID] = (plan.id, id)
+            defer { starting[requestID] = nil }
             try await begin(settings: settings, dashboard: id) {
                 guard try await settings.releaseCommit(plan.environment) == plan.commit else {
                     throw HostSettingsError("The branch moved. Refresh the commit and review it again.")
@@ -445,7 +466,7 @@ package final class DistributionManager {
             endActivity()
             throw error
         }
-        active = (run.id, Task { [self] in
+        active = (run.id, dashboard, Task { [self] in
             defer {
                 active = nil
                 cancelling = false

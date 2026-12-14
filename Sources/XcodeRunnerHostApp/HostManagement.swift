@@ -454,6 +454,24 @@ final class HostManagement {
         decide(request.id, .failure(PairingRefusal("\(name) did not allow the pairing.")))
     }
 
+    var stopManagementConsequence: String {
+        let pairing = "The host can no longer connect to this Mac, which becomes a host itself. To have that host manage it again, pair the Macs again."
+        return [settings?.workFromManager().message(), pairing].compactMap { $0 }.joined(separator: " ")
+    }
+
+    func removalConsequence(of dashboard: HostPairing) -> String {
+        var work = InterruptedWork()
+        if let settings {
+            for run in settings.operations.history.unfinishedRuns where run.id.dashboard == dashboard.id {
+                work.include(run)
+            }
+            work.archives = settings.distribution.preparingArchiveCount(for: dashboard.id)
+            if settings.distribution.pendingUploadDashboard == dashboard.id { work.uploads = 1 }
+        }
+        let pairing = "\(dashboard.name) can no longer connect to this Mac. To show this Mac there again, pair the Macs again."
+        return [work.message(), pairing].compactMap { $0 }.joined(separator: " ")
+    }
+
     /// Forgets the managing host. It can no longer connect until the Macs pair again.
     func stopManagement() {
         guard let manager, case .success = forget(manager.id) else { return }

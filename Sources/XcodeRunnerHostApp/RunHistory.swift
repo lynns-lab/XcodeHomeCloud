@@ -56,6 +56,66 @@ struct RunReport: Codable, Sendable {
     var runs: [HostRun]
     var distributions: [DistributionRun]?
     var warning: String?
+
+    func work(on runner: ListedMac) -> InterruptedWork {
+        var work = InterruptedWork()
+        // Archives and older runs record only the runner's name. Warn for every possible match.
+        for run in runs {
+            let matches = run.runnerID.map { $0 == runner.id } ?? (run.runner == runner.name)
+            if matches { work.include(run) }
+        }
+        for run in distributions ?? [] where run.stage == .building && run.runner == runner.name {
+            work.include(run)
+        }
+        return work
+    }
+}
+
+/// Work tied to a connection or to this host. A run stays in history while its results are in transit.
+struct InterruptedWork {
+    var runs = 0
+    var queued = 0
+    var transfers = 0
+    var archives = 0
+    var uploads = 0
+    var githubJobs = 0
+    var vmJobs = 0
+
+    mutating func include(_ run: HostRun) {
+        guard run.finishedAt == nil else { return }
+        switch run.state {
+        case .queued: queued += 1
+        case .transferring, .running: runs += 1
+        case .collecting: transfers += 1
+        case .succeeded, .failed, .interrupted: break
+        }
+    }
+
+    mutating func include(_ run: DistributionRun) {
+        switch run.stage {
+        case .building: archives += 1
+        case .preparing, .sending: uploads += 1
+        default: break // Apple continues processing a build after the upload.
+        }
+    }
+
+    func message(on mac: String? = nil, uncertain: Bool = false) -> String? {
+        var sentences: [String] = []
+        let verb = uncertain ? "may" : "will"
+        func stop(_ count: Int, _ name: String, location: String? = nil) {
+            guard count > 0 else { return }
+            let suffix = location.map { " on \($0)" } ?? ""
+            sentences.append("\(count) \(name)\(count == 1 ? "" : "s")\(suffix) \(verb) stop.")
+        }
+        stop(runs, "run", location: mac)
+        if queued > 0 { sentences.append("\(queued) queued \(queued == 1 ? "run" : "runs") \(verb) be cancelled.") }
+        stop(transfers, "result transfer", location: mac)
+        stop(archives, "archive", location: mac)
+        stop(uploads, "TestFlight upload")
+        stop(githubJobs, "GitHub Actions job", location: "this Mac")
+        stop(vmJobs, "GitHub Actions job", location: "public VMs")
+        return sentences.isEmpty ? nil : sentences.joined(separator: " ")
+    }
 }
 
 /// Only the manager records a submission, including attempts that move between workers.
@@ -63,6 +123,7 @@ struct RunReport: Codable, Sendable {
 final class RunHistory {
     private let file: URL
     private var runs: [HostRun] = []
+    var unfinishedRuns: [HostRun] { runs.filter { $0.finishedAt == nil } }
     private var readError: String?
     private var write: Task<String?, Never>?
 

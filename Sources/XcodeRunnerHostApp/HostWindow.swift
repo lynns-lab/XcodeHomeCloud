@@ -44,6 +44,7 @@ enum HostPane: Hashable {
 @MainActor @Observable
 final class HostWindowModel: PaneWindowModel {
     let settings: HostSettingsModel
+    var pairing: PairedMacs { settings.managedMacs }
     var pane: HostPane
     var runnerSamples: [RunnerMacStatus] = []
 
