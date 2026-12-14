@@ -18,12 +18,14 @@ struct ActionRun: Codable, Identifiable, Equatable, Sendable {
     let htmlUrl: URL
 }
 
-struct ActionJob: Codable, Identifiable, Sendable {
-    struct Step: Codable, Sendable {
+struct ActionJob: Codable, Identifiable, ActionProgress {
+    struct Step: Codable, ActionProgress {
         let name: String
         let number: Int
         let status: String
         let conclusion: String?
+        var startedAt: Date?
+        var completedAt: Date?
     }
     let id: Int64
     let name: String
@@ -31,6 +33,62 @@ struct ActionJob: Codable, Identifiable, Sendable {
     let conclusion: String?
     let htmlUrl: URL?
     let steps: [Step]?
+    var startedAt: Date?
+    var completedAt: Date?
+    var runnerName: String?
+}
+
+extension ActionJob {
+    init(from decoder: any Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        id = try values.decode(Int64.self, forKey: .id)
+        name = try values.decode(String.self, forKey: .name)
+        status = try values.decode(String.self, forKey: .status)
+        conclusion = try values.decodeIfPresent(String.self, forKey: .conclusion)
+        htmlUrl = try values.decodeIfPresent(URL.self, forKey: .htmlUrl)
+        steps = try values.decodeIfPresent([Step].self, forKey: .steps)
+        startedAt = try? values.decode(Date.self, forKey: .startedAt)
+        completedAt = try? values.decode(Date.self, forKey: .completedAt)
+        let runner = try values.decodeIfPresent(String.self, forKey: .runnerName)
+        runnerName = runner?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == true ? nil : runner
+    }
+}
+
+extension ActionJob.Step {
+    init(from decoder: any Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        name = try values.decode(String.self, forKey: .name)
+        number = try values.decode(Int.self, forKey: .number)
+        status = try values.decode(String.self, forKey: .status)
+        conclusion = try values.decodeIfPresent(String.self, forKey: .conclusion)
+        startedAt = try? values.decode(Date.self, forKey: .startedAt)
+        completedAt = try? values.decode(Date.self, forKey: .completedAt)
+    }
+}
+
+protocol ActionProgress: Sendable {
+    var status: String { get }
+    var conclusion: String? { get }
+    var startedAt: Date? { get }
+    var completedAt: Date? { get }
+}
+
+extension ActionProgress {
+    @MainActor var actionStatus: ActionStatus { ActionStatus(status: status, conclusion: conclusion) }
+
+    var state: HostRun.State? { .action(status: status, conclusion: conclusion) }
+
+    func duration(at now: Date) -> Duration? {
+        guard let startedAt else { return nil }
+        if state == .running {
+            let elapsed = now.timeIntervalSince(startedAt)
+            // The dashboard clock can be off. Even a self-hosted job can run for at most five days.
+            guard elapsed >= 0, elapsed <= 5 * 24 * 60 * 60 else { return nil }
+            return .seconds(elapsed)
+        }
+        guard status == "completed", conclusion != "skipped", let completedAt, completedAt >= startedAt else { return nil }
+        return .seconds(completedAt.timeIntervalSince(startedAt))
+    }
 }
 
 struct ActionAttempt: Codable, Hashable, Sendable {
@@ -38,11 +96,8 @@ struct ActionAttempt: Codable, Hashable, Sendable {
     let number: Int?
 }
 
-struct ActionStatus: View {
-    let status: String
-    let conclusion: String?
-
-    var state: HostRun.State? {
+private extension HostRun.State {
+    static func action(status: String, conclusion: String?) -> Self? {
         switch conclusion ?? status {
         case "success": .succeeded
         case "failure", "timed_out", "action_required", "startup_failure": .failed
@@ -52,6 +107,13 @@ struct ActionStatus: View {
         default: nil
         }
     }
+}
+
+struct ActionStatus: View {
+    let status: String
+    let conclusion: String?
+
+    var state: HostRun.State? { .action(status: status, conclusion: conclusion) }
 
     var body: some View {
         Label((conclusion ?? status).replacingOccurrences(of: "_", with: " ").capitalized, systemImage: state?.symbol ?? "questionmark.circle")
@@ -87,22 +149,36 @@ struct ActionNotice {
 @MainActor @Observable
 final class ActionDetails {
     private(set) var jobs: [ActionJob]?
+    var selectedJobID: ActionJob.ID?
+    var selectedJob: ActionJob? { jobs?.first { $0.id == selectedJobID } }
     private(set) var failure: String?
     private(set) var actionNotice: String?
     private var attemptStatus: ActionStatus?
     private var readAt: Date?
     private var hostCheck: Date?
-    private var attempt: Int?
+    private var attempt: Int? {
+        didSet {
+            guard oldValue != attempt else { return }
+            jobs = nil
+            selectedJobID = nil
+            failure = nil
+            attemptStatus = nil
+            readAt = nil
+            actionNotice = nil
+        }
+    }
+
+    nonisolated static func selection(in jobs: [ActionJob], keeping id: ActionJob.ID?) -> ActionJob.ID? {
+        if let id, jobs.contains(where: { $0.id == id }) { return id }
+        return jobs.first { $0.state == .failed }?.id
+            ?? jobs.first { $0.state == .running }?.id
+            ?? jobs.first?.id
+    }
 
     /// Return true to restart the view task now. A scheduled read will use the new attempt.
     func listChanged(from previous: ActionRun, to run: ActionRun) -> Bool {
         if previous.runAttempt != run.runAttempt {
             attempt = run.runAttempt
-            jobs = nil
-            failure = nil
-            attemptStatus = nil
-            readAt = nil
-            actionNotice = nil
         } else if previous.status == run.status, previous.conclusion == run.conclusion {
             return false
         }
@@ -140,6 +216,7 @@ final class ActionDetails {
                 try Task.checkCancellation()
                 guard requested == self.attempt else { continue }
                 jobs = list
+                selectedJobID = Self.selection(in: list, keeping: selectedJobID)
                 attemptStatus = status.map { ActionStatus(status: $0, conclusion: conclusion) }
                 readAt = checked
                 hostCheck = refreshAfter.map { now().addingTimeInterval($0) }
@@ -215,7 +292,21 @@ struct ActionsView: View {
         let refresh = currentSource != nil && !model.isNavigating ? [model.refresh, retry] : nil
         VStack {
             if let currentSource {
-                detail(selection.run, source: currentSource)
+                let job = details.selectedJob
+                VSplitView {
+                    ScrollViewReader { proxy in
+                        jobList(selection.run, source: currentSource)
+                            .onChange(of: details.selectedJobID) {
+                                if let id = details.selectedJobID { proxy.scrollTo(id) }
+                            }
+                    }
+                    .frame(minHeight: 120, idealHeight: 280, maxHeight: job == nil ? .infinity : 400)
+                    if let job {
+                        ActionJobDetail(job: job)
+                            .id(job.id)
+                            .frame(minHeight: 110, maxHeight: .infinity)
+                    }
+                }
             } else {
                 ContentUnavailableView("Repository unavailable", systemImage: "arrow.triangle.branch")
             }
@@ -238,52 +329,124 @@ struct ActionsView: View {
         }
     }
 
-    @ViewBuilder private func githubLink(_ title: String, _ url: URL?) -> some View {
-        if let url, url.scheme == "https", url.host == "github.com" {
-            Link(destination: url) { Label(title, systemImage: "arrow.up.forward.square") }
-        }
-    }
-
-    private func detail(_ run: ActionRun, source: Source) -> some View {
-        List {
-            Section {
+    private func jobList(_ run: ActionRun, source: Source) -> some View {
+        List(selection: Binding(get: { details.selectedJobID }, set: { id in
+            if let id { details.selectedJobID = id }
+        })) {
+            VStack(alignment: .leading, spacing: 6) {
                 Text(source.repository.fullName).foregroundStyle(.secondary)
                 Text(run.displayTitle ?? run.name ?? "Workflow").font(.title3.bold())
                 let attempt = run.runAttempt.map { "Attempt \($0)" } ?? "Latest attempt"
                 Text("Run #\(run.runNumber) · \(attempt) · \(run.headBranch ?? String(run.headSha.prefix(7)))")
                 details.status(fallback: selection.status)
-                githubLink("Open run on GitHub", run.htmlUrl)
+                GitHubLink(title: "Open run on GitHub", url: run.htmlUrl)
             }
+            .selectionDisabled()
             Section("Jobs") {
-                if let notice = details.actionNotice {
-                    Text(notice).font(.callout).foregroundStyle(.secondary)
-                }
-                if let failure = details.failure {
-                    Label("Couldn’t load jobs", systemImage: "exclamationmark.triangle")
-                    Text(failure).textSelection(.enabled)
-                    Button("Try Again") { retry += 1 }
-                } else if details.jobs == nil {
-                    ProgressView("Reading GitHub Actions…")
-                } else if details.jobs?.isEmpty == true {
-                    Text("No jobs for this attempt yet.").foregroundStyle(.secondary)
-                }
+                Group {
+                    if let notice = details.actionNotice {
+                        Text(notice).font(.callout).foregroundStyle(.secondary)
+                    }
+                    if let failure = details.failure {
+                        Label("Couldn’t load jobs", systemImage: "exclamationmark.triangle")
+                        Text(failure).textSelection(.enabled)
+                        Button("Try Again") { retry += 1 }
+                    } else if details.jobs == nil {
+                        ProgressView("Reading GitHub Actions…")
+                    } else if details.jobs?.isEmpty == true {
+                        Text("No jobs for this attempt yet.").foregroundStyle(.secondary)
+                    }
+                }.selectionDisabled()
                 ForEach(details.jobs ?? []) { job in
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack {
-                            Text(job.name).font(.headline)
-                            Spacer()
-                            ActionStatus(status: job.status, conclusion: job.conclusion)
-                        }
-                        ForEach(job.steps ?? [], id: \.number) { step in
-                            HStack {
-                                ActionStatus(status: step.status, conclusion: step.conclusion).labelStyle(.iconOnly)
-                                Text(step.name)
-                            }.padding(.leading)
-                        }
-                        githubLink("View job log", job.htmlUrl)
-                    }.padding(.vertical, 6)
+                    ActionJobRow(job: job).tag(job.id)
                 }
             }
+        }
+        .listStyle(.inset)
+    }
+}
+
+private struct GitHubLink: View {
+    let title: String
+    let url: URL?
+
+    var body: some View {
+        if let url, url.scheme == "https", url.host == "github.com" {
+            Link(destination: url) { Label(title, systemImage: "arrow.up.forward.square") }
+        }
+    }
+}
+
+private struct ActionJobRow: View {
+    let job: ActionJob
+
+    var body: some View {
+        HStack {
+            job.actionStatus.labelStyle(.iconOnly)
+            Text(job.name).font(.headline).truncationMode(.middle).help(job.name)
+            Spacer(minLength: 0)
+            ActionDuration(progress: job).layoutPriority(1)
+            if let runner = job.runnerName {
+                Text(runner).font(.caption).foregroundStyle(.secondary).truncationMode(.middle)
+                    .accessibilityLabel("Runner \(runner)").help(runner)
+            }
+        }
+        .lineLimit(1)
+        .accessibilityElement(children: .combine)
+    }
+}
+
+private struct ActionJobDetail: View {
+    let job: ActionJob
+
+    var body: some View {
+        List {
+            VStack(alignment: .leading, spacing: 6) {
+                Text(job.name).font(.headline).fixedSize(horizontal: false, vertical: true)
+                HStack {
+                    job.actionStatus
+                    Spacer()
+                    ActionDuration(progress: job)
+                }
+                if let runner = job.runnerName { LabeledContent("Runner", value: runner) }
+                GitHubLink(title: "View job log", url: job.htmlUrl)
+            }
+            if let steps = job.steps, !steps.isEmpty {
+                Section("Steps") {
+                    ForEach(steps, id: \.number) { step in
+                        HStack {
+                            step.actionStatus.labelStyle(.iconOnly)
+                            Text(step.name)
+                            Spacer(minLength: 0)
+                            ActionDuration(progress: step).layoutPriority(1)
+                        }
+                        .accessibilityElement(children: .combine)
+                    }
+                }
+            }
+        }
+        .listStyle(.inset)
+    }
+}
+
+private struct ActionDuration: View {
+    let progress: any ActionProgress
+
+    var body: some View {
+        if progress.state == .running, progress.startedAt != nil {
+            TimelineView(.periodic(from: .now, by: 1)) { context in
+                value(at: context.date)
+            }
+        } else {
+            value(at: .now)
+        }
+    }
+
+    @ViewBuilder private func value(at date: Date) -> some View {
+        if let duration = progress.duration(at: date) {
+            Text(duration, format: .time(pattern: .minuteSecond))
+                .monospacedDigit()
+                .accessibilityLabel("Duration \(duration, format: .units(allowed: [.minutes, .seconds], width: .wide))")
         }
     }
 }
