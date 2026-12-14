@@ -45,6 +45,7 @@ enum HostPane: Hashable {
 final class HostWindowModel: PaneWindowModel {
     let settings: HostSettingsModel
     var pane: HostPane
+    var runnerSamples: [RunnerMacStatus] = []
 
     init(settings: HostSettingsModel, pane: HostPane = .overview) {
         self.settings = settings
@@ -53,6 +54,7 @@ final class HostWindowModel: PaneWindowModel {
 
     var sidebarGroups: [SidebarGroup] {
         let report = HostSettingsReport(settings)
+        let activity = RunnerActivity(sample: nil, report: report)
         func row(_ pane: HostPane, subtitle: String?, status: SidebarRow.Status? = nil) -> SidebarRow {
             SidebarRow(pane: pane, title: pane.title(in: settings), subtitle: subtitle, icon: pane.icon, status: status)
         }
@@ -61,11 +63,11 @@ final class HostWindowModel: PaneWindowModel {
                 row(.environments, subtitle: nil),
                 row(.overview, subtitle: report.stateTitle, status: .init(symbol: report.stateSymbol, color: report.stateTint)),
             ]),
-        ] + SidebarGroup.runners(host: row(.mac, subtitle: report.runnerActivityTitle), managed: settings.managedMacs,
+        ] + SidebarGroup.runners(host: row(.mac, subtitle: activity.title, status: activity.status), managed: settings.managedMacs,
                                  pane: { $0 }) { mac in
-            let status = settings.managedMacs.status(of: mac.id)
-            return row(.managedMac(mac.id), subtitle: settings.managedMacs.runnerActivityTitle(of: mac),
-                       status: .init(symbol: status.systemImage, color: status.tint))
+            let sample = settings.managedMacs.runnerStatus(of: mac).withNativeCapacity(from: runnerSamples)
+            let activity = settings.managedMacs.runnerActivity(of: mac.id, sample: sample)
+            return row(.managedMac(mac.id), subtitle: activity.title, status: activity.status)
         }
     }
 

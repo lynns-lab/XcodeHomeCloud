@@ -986,6 +986,36 @@ struct HostPairingTests {
         await open.shutDown()
     }
 
+    @Test func allRunnersShowsEachUnfinishedRunOnce() {
+        let dashboard = HostPairing(id: UUID(), name: "Laptop", key: Data())
+        let operation = RemoteOperation(repository: "App", name: "App", directory: "", command: .xcode(.init(.test)))
+        func run(_ state: HostRun.State, on name: String? = nil) -> HostRun {
+            var run = HostRun(operation: operation, dashboard: dashboard)
+            run.runner = name
+            run.state = state
+            return run
+        }
+        let slots = RunnerSlots(state: "busy", limit: 2, active: 2, waiting: 0)
+        let inventory = [
+            RunnerMacStatus(name: "Host", slots: slots),
+            RunnerMacStatus(id: UUID(), name: "Mini", slots: slots),
+            RunnerMacStatus(id: UUID(), name: "Mini", slots: slots),
+            RunnerMacStatus(id: UUID(), name: "Studio", slots: slots),
+        ]
+        let waiting = run(.queued)
+        let transferring = run(.transferring, on: "Host")
+        let running = run(.running, on: "Studio")
+        let collecting = run(.collecting, on: "Host")
+        let ambiguous = run(.running, on: "Mini")
+        let missing = run(.collecting, on: "Other")
+        var finished = run(.succeeded, on: "Studio")
+        finished.finishedAt = .now
+        let active = RunsByRunner([waiting, transferring, running, collecting, ambiguous, missing, finished], inventory: inventory)
+        #expect(active.waiting.map(\.id) == [waiting.id])
+        #expect(active.unidentified.map(\.id) == [ambiguous.id, missing.id])
+        #expect(active.byRunner.mapValues { $0.map(\.id) } == ["Host": [transferring.id, collecting.id], "Studio": [running.id]])
+    }
+
     @Test func runHistoryFollowsThePairedHostAndKeepsTheListSearch() async throws {
         _ = NSApplication.shared
         let pairing = HostPairing(id: UUID(), name: "Host", key: Data(repeating: 1, count: 32))
@@ -1598,8 +1628,23 @@ struct HostPairingTests {
         let managed = dashboard.macsManaged(by: shown.id)
         let model = DashboardWindowModel(pairing: dashboard, pane: .managedMac(mac.id))
         let pane = MacPaneModel(macs: managed, id: mac.id, relay: (dashboard, shown.id), removed: {})
+        host.storageDidBecomeAvailable(try installation.initializeStorage())
+        host.hostState = .running
+        try await host.pool.configure(maximumConcurrentJobs: 3)
+        _ = await host.readRunnerSlots()
+        var sampler = RunnerMetricSampler()
+        host.publicVM = .init(repositoryID: 0, repository: nil, state: .waitingForJob,
+            details: .init(cpuCount: 6, memoryBytes: 1024, volumeFreeBytes: nil, guest: nil,
+                           hostSample: sampler.sample(), vmCount: 1,
+                           slots: [.init(number: 1, state: .waitingForJob, guest: nil, error: nil)], hosted: true))
+        host.runnerScanError = "Could not read runner services."
         await dashboard.checkStatus(of: shown.id, at: hostEndpoint)
         #expect(model.sidebarGroups.last?.rows.last?.title == mac.name)
+        let hostRow = try #require(model.sidebarGroups.last?.rows.first { $0.title == shown.name })
+        #expect(hostRow.subtitle == "Idle · 1 VM ready")
+        #expect(hostRow.status?.symbol == "exclamationmark.triangle.fill")
+        #expect(hostRow.status?.warning == "Could not check GitHub runners.")
+        host.runnerScanError = nil
         let restarted = ManagedMacsRelay().report(for: shown.id, on: host)
         _ = await runner.answer(.saveRunnerLabels(["old"]))
         await host.managedMacs.checkStatus(of: mac.id, at: nativeEndpoint)
@@ -1612,6 +1657,9 @@ struct HostPairingTests {
         await dashboard.checkStatus(of: shown.id, at: hostEndpoint)
         model.pane = .settings(.runners)
         model.showRunners(slowPoll, on: shown.id)
+        let live = try #require(model.sidebarGroups.last?.rows.first { $0.title == shown.name })
+        #expect(live.subtitle == hostRow.subtitle)
+        #expect(live.status?.symbol == "checkmark.circle.fill")
         #expect(model.inventory(for: shown.id)?.last == priorCapacity.last)
         model.pane = .settings(.managedMac(mac.id))
 
@@ -1636,7 +1684,6 @@ struct HostPairingTests {
             #expect(pane.report == nil && !pane.showsSave && !pane.canRemove)
         }
         #expect(pane.publicVM?.details == nil)
-        var sampler = RunnerMetricSampler()
         let first = sampler.sample()
         let latest = sampler.sample()
         let usage = try #require(CompilationCacheUsage(hits: 19, cacheableTasks: 21))
@@ -3539,6 +3586,8 @@ struct HostPairingTests {
         #expect(slots.state == "unavailable")
         #expect(slots.reason?.contains(storage.directory.path(percentEncoded: false)) == true)
         #expect(HostSettingsReport(host).runnerSlots == slots)
+        #expect(HostSettingsReport(host).runnerUnavailableReason == slots.reason)
+        #expect(HostWindowModel(settings: host).sidebarGroups.last?.rows.last?.status?.symbol == "exclamationmark.triangle.fill")
         try await host.pool.configure(maximumConcurrentJobs: 1)
         try await host.pool.withSlot {
             let failure = await #expect(throws: HostAvailability.self) {

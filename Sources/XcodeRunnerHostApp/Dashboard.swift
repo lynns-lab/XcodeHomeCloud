@@ -386,6 +386,7 @@ final class DashboardWindowModel: PaneWindowModel {
         let connection = pairing.status(of: host.id)
         let managed = pairing.macsManaged(by: host.id)
         let live = inventory(for: host.id)
+        let activity = pairing.runnerActivity(of: host.id, sample: live?.first)
         return [
             SidebarGroup(title: nil, rows: [
                 SidebarRow(
@@ -405,17 +406,16 @@ final class DashboardWindowModel: PaneWindowModel {
             ]),
         ] + SidebarGroup.runners(
             host: SidebarRow(pane: DashboardPane(host: host.id, pane: .settings(.mac)), title: host.name,
-                             subtitle: live?.first?.slots.activity ?? answer?.report.runnerActivityTitle ?? connection.title,
-                             icon: HostPane.mac.icon),
+                             subtitle: activity.title, icon: HostPane.mac.icon, status: activity.status),
             managed: managed,
             pane: { DashboardPane(host: host.id, pane: .settings($0)) }
         ) { mac in
-            let status = answer == nil ? nil : managed.status(of: mac.id)
-            let activity = live?.first(where: { $0.id == mac.id })?.slots.activity ?? managed.runnerActivityTitle(of: mac)
+            let sample = live?.first { $0.id == mac.id } ?? managed.runnerStatus(of: mac)
+            let activity = managed.runnerActivity(of: mac.id, sample: sample)
             return SidebarRow(
                 pane: DashboardPane(host: host.id, pane: .settings(.managedMac(mac.id))), title: mac.name,
-                subtitle: answer == nil ? connection.title : activity, icon: HostPane.mac.icon,
-                status: status.map { .init(symbol: $0.systemImage, color: $0.tint) }
+                subtitle: answer == nil ? connection.title : activity.title, icon: HostPane.mac.icon,
+                status: answer == nil ? nil : activity.status
             )
         }
     }

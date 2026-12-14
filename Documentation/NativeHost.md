@@ -237,7 +237,7 @@ For a build inside a public workflow, pass `--compilation-cache "$XCODE_RUNNER_P
 
 ## Manage a runner
 
-Open **Runners** on the dashboard. Turn off **Take new jobs** to let current work finish. The runner confirms the change on its next status update and remembers it across restarts. Turn the switch on to resume.
+Open **Runners** on the dashboard. Turn off **Take new jobs** to let current work finish. Queued dashboard runs can use another eligible Mac. If none can take the run, it fails. The runner confirms the change on its next status update and remembers it across restarts. Turn the switch on to resume.
 
 **All Runners** shows the repository and VM status alongside native capacity for each Mac. Select a Mac to see CPU load, memory pressure and available storage on the physical Mac. The VM settings show the guest OS, Xcode version, virtual CPUs and allocated memory. Preflight cache hits measure the trusted build that runs before the VM accepts a job. Workflow builds have their own cache results. The Mac stays in this group as **Offline** if the host stops receiving updates. Macs waiting for a service report stay in the same list.
 
@@ -245,7 +245,11 @@ New hosts start with **Public VMs** off. Choose **2** to run two public jobs tog
 
 To move a VM template, enter an absolute path in **VM Storage** and choose **Move VM Storage**, or use `xcode-runner host configure --mac "Runner" --vm-storage /Volumes/Builds/PublicVM`. Choose a new folder under a private directory on a local APFS volume with ownership enabled. Check that no other users have write access through sharing or ACLs. The command confirms the saved request. Check **Storage** for progress or errors. Once jobs finish, the runner copies the trusted template and cache and verifies two guests before switching. The original stays in place. Mount the selected disk before starting the service. Drain the jobs and stop the host before running `seed` or `verify` on the active folder. The host holds the image lock even while paused or configured for zero guests. Restart the host after maintenance.
 
-**All Runners** shows available slots and waiting jobs for native builds, tests and private Actions jobs. A disabled queue has a limit of zero. Choose **Runner Settings…** on that Mac to change its Xcode, storage, labels or job limits. To run your first macOS build, give **macOS builds and tests** at least one slot and save the change. Open **Environments** to edit shared **Build Settings** and **Environment Variables** on the managing host. These values are shared with runners. Keep secrets out of both tables. Hosted `xcode-runner` commands use these defaults. Override them with `--setting` or `--environment`. Use `--developer-directory` or `DEVELOPER_DIR` to override the runner’s Xcode for a job.
+**All Runners** lists each active dashboard run under the Mac running it, with the project, submitting Mac, current stage and time since submission. Runs waiting for a runner appear at the top. If several Macs share a name or the runner is no longer listed, the run appears under **Runner Not Identified**. Slot counts include other work, such as private GitHub Actions jobs, even when those jobs have no individual rows. A disabled queue has a limit of zero.
+
+Choose **Runner Settings…** on a Mac to change its Xcode, storage, labels or job limits. If a GitHub runner needs attention, check **Runners** below **Overview** for details. Expand **Environment labels** to copy the detected labels. To run your first macOS build, give **macOS builds and tests** at least one slot under **Concurrency** and save the change.
+
+Open **Environments** to edit shared **Build Settings** and **Environment Variables** on the managing host. These values are shared with runners. Keep secrets out of both tables. Hosted `xcode-runner` commands use these defaults. Override them with `--setting` or `--environment`. Use `--developer-directory` or `DEVELOPER_DIR` to override the runner’s Xcode for a job.
 
 Use `host runners --text` for a workload summary. The default `host runners` output is JSON with names, IDs, free slots and workload counts when the runner reports them. Use `"$runner" host status --mac NAME` for one managed runner, or omit `--mac` for the paired host. Use `--local` for the service on the current Mac.
 

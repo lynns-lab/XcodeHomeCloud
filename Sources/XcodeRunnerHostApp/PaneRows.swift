@@ -19,13 +19,15 @@ struct HostStatusRows: View {
     let settings: HostSettingsReport
 
     var body: some View {
-        LabeledContent("Status") {
+        let reason = settings.runnerUnavailableReason
+        LabeledContent("Host") {
             Label {
                 Text(settings.stateTitle)
             } icon: {
                 Image(systemName: settings.stateSymbol).foregroundStyle(Color(nsColor: settings.stateTint))
             }
         }
+        if let reason { ErrorText(reason) }
         if let simulator = settings.poolStatus, !settings.workloadStatuses.isEmpty {
             count("Simulator jobs", simulator)
             if let macOS = settings.workloadStatuses[RunnerWorkload.macOS.rawValue] { count("macOS builds and tests", macOS) }
@@ -33,9 +35,11 @@ struct HostStatusRows: View {
         } else {
             LabeledContent("Xcode jobs") { Text(settings.jobSummary).monospacedDigit() }
         }
-        Text(settings.admissionMessage).font(.callout).foregroundStyle(.secondary)
-        if let error = settings.storageError { ErrorText(error) }
-        if let error = settings.poolError { ErrorText(error) }
+        if reason == nil {
+            Text(settings.admissionMessage).font(.callout).foregroundStyle(.secondary)
+        }
+        if let error = settings.storageError, error != reason { ErrorText(error) }
+        if let error = settings.poolError, error != reason { ErrorText(error) }
     }
 
     private func count(_ label: LocalizedStringKey, _ status: HostExecutionPool.Status) -> some View {
@@ -56,37 +60,69 @@ extension HostSettingsReport {
     var stateSymbol: String { showsPaused ? "pause.circle.fill" : hostState.systemImage }
     var stateTint: NSColor { showsPaused ? .secondaryLabelColor : hostState.tint }
 
-    /// Sidebar activity uses running jobs even when the queue has reserved the remaining capacity.
-    var runnerActivityTitle: String {
-        if let activeVMJobs, activeVMJobs > 0, let vm = publicVM,
-           isPaused || vm.details?.isPaused == true || vm.details?.vmCount == 0 {
-            return "\(nativeActivityTitle) · \(activeVMJobs) VM jobs finishing"
-        }
-        guard !isPaused, let vm = publicVM, (vm.details?.vmCount ?? 0) > 0 else { return nativeActivityTitle }
-        if jobCounts?.limit == 0, hostState == .running, poolError == nil { return vm.state.rawValue }
-        let available = vm.readyCount == 1 ? "1 VM ready" : "\(vm.readyCount) VMs ready"
-        return "\(nativeActivityTitle) · \(available)"
+    var runnerUnavailableReason: String? {
+        guard runnerSlots.state == "unknown" || runnerSlots.state == "unavailable",
+              runnerSlots.reason != stateTitle else { return nil }
+        return runnerSlots.activity
     }
 
-    private var nativeActivityTitle: String {
-        if runnerSlots.state == "unknown" || runnerSlots.state == "unavailable" {
-            return runnerSlots.reason ?? runnerSlots.state.capitalized
+    var runnerServiceWarning: String? {
+        if runnerScanError != nil { return "Could not check GitHub runners." }
+        let count = runners.count(where: \.needsAttention)
+        guard count > 0 else { return nil }
+        return count == 1 ? "1 GitHub runner needs attention." : "\(count) GitHub runners need attention."
+    }
+}
+
+extension RunnerSettingsRow {
+    var needsAttention: Bool {
+        configurationError != nil || [.failed, .stopped, .individualService].contains(state)
+    }
+}
+
+/// The sidebar and All Runners use the same description, with a live capacity sample when available.
+@MainActor
+struct RunnerActivity {
+    let sample: RunnerMacStatus?
+    let report: HostSettingsReport?
+    var connection: PairedMacs.Status = .online
+
+    private var slots: RunnerSlots? { sample?.slots ?? report?.runnerSlots }
+    private var vm: PublicRunnerStatus? { sample?.publicVM ?? report?.publicVM }
+
+    var title: String {
+        if connection != .online, sample?.isDedicatedVM != true { return connection.title }
+        let native = slots?.activity ?? connection.title
+        guard let vm else { return native }
+        let paused = slots?.state == "paused"
+        if let count = report?.activeVMJobs, count > 0,
+           paused || vm.details?.isPaused == true || vm.details?.vmCount == 0 {
+            let finishing = count == 1 ? "1 VM job finishing" : "\(count) VM jobs finishing"
+            return "\(native) · \(finishing)"
         }
-        guard hostState == .running else { return stateTitle }
-        guard let counts = jobCounts, poolError == nil else { return isPaused ? "Paused" : jobSummary }
-        let running = counts.active
-        if isPaused { return running == 0 ? "Paused" : "Paused · \(running) running" }
-        if counts.waiting > 0 { return "\(running) running · \(counts.waiting) waiting" }
-        if running == 0 {
-            if counts.limit == 0 { return "Disabled" }
-            if workloadStatuses[RunnerWorkload.macOS.rawValue]?.configuration.maximumConcurrentJobs == 0 {
-                return "macOS disabled"
-            }
-            return "Idle"
+        let state = sample?.isDedicatedVM == true ? vm.state.rawValue : native
+        guard !paused, vm.state != .offline, (vm.details?.vmCount ?? 0) > 0 else { return state }
+        let ready = vm.readyCount == 1 ? "1 VM ready" : "\(vm.readyCount) VMs ready"
+        if slots?.state == "busy", slots?.limit == 0, slots?.active == 0, slots?.waiting == 0 {
+            return "Native jobs disabled · \(vm.state.rawValue) · \(ready)"
         }
-        let limit = counts.limit
-        if running > limit { return "\(running) running · Limit \(limit)" }
-        return "\(running) of \(limit) slots in use"
+        return "\(state) · \(ready)"
+    }
+
+    var status: SidebarRow.Status {
+        let connectionStatus = SidebarRow.Status(symbol: connection.systemImage, color: connection.tint)
+        guard connection == .online else { return connectionStatus }
+        let warning = report?.runnerServiceWarning
+        if warning != nil || vm?.state == .failed || (report?.hostState == .running && slots?.state == "unavailable") {
+            return .init(symbol: HostState.needsAttention.systemImage, color: HostState.needsAttention.tint, warning: warning)
+        }
+        if let report, report.hostState != .running {
+            return .init(symbol: report.stateSymbol, color: report.stateTint)
+        }
+        if slots?.state == "paused" || (sample?.isDedicatedVM == true && vm?.state == .paused) {
+            return .init(symbol: "pause.circle.fill", color: .secondaryLabelColor)
+        }
+        return connectionStatus
     }
 }
 
