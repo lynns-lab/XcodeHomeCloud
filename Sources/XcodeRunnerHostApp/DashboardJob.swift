@@ -242,7 +242,7 @@ final class DashboardJob: Identifiable {
                endpoint: @escaping @Sendable (PairedMac) async throws -> NWEndpoint = RemoteOperationClient.find) {
         task = Task {
             // The command can succeed even when receiving or saving its results subsequently throws.
-            var commandExitCode: Int32?
+            var commandExit: (code: Int32, workflowSkipped: Bool?)?
             do {
                 let input = try plan.invocation()
                 if let source = plan.source { _ = try source.checkResourceIsReachable() }
@@ -258,8 +258,8 @@ final class DashboardJob: Identifiable {
                     repositoryEnvironment: plan.repositoryEnvironment, endpoint: endpoint,
                     submissionID: id.submission,
                     accepted: { self.acceptedByHost = true },
-                    resultStage: { stage, code in
-                        commandExitCode = code
+                    exited: { commandExit = ($0, $1) },
+                    resultStage: { stage in
                         self.stage = stage
                         self.status = stage == .receiving ? "Receiving results…" : "Saving results…"
                     },
@@ -286,7 +286,7 @@ final class DashboardJob: Identifiable {
             isUnopenedFailure = failed && !Task.isCancelled && !isDetailVisible && plan.action != .archive
             if let notifications, let notification = RunNotification(
                 preference: notifications.preference, id: id, acceptedByHost: acceptedByHost, title: title, action: plan.action,
-                exitCode: exitCode ?? commandExitCode, hasIssue: issue != nil,
+                exitCode: commandExit?.code, workflowSkipped: commandExit?.workflowSkipped == true, hasIssue: issue != nil,
                 isCancelled: Task.isCancelled, isDetailVisible: isDetailVisible
             ) {
                 await notifications.post(notification)

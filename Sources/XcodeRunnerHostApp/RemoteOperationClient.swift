@@ -230,12 +230,15 @@ final class RemoteOperationProgress: Sendable {
 
     enum ResultStage: Sendable { case receiving, unpacking }
     let accepted: @MainActor @Sendable () -> Void
-    let resultStage: @MainActor @Sendable (ResultStage, Int32) -> Void
+    let exited: @MainActor @Sendable (Int32, Bool?) -> Void
+    let resultStage: @MainActor @Sendable (ResultStage) -> Void
 
     init(accepted: @escaping @MainActor @Sendable () -> Void,
-         resultStage: @escaping @MainActor @Sendable (ResultStage, Int32) -> Void,
+         exited: @escaping @MainActor @Sendable (Int32, Bool?) -> Void,
+         resultStage: @escaping @MainActor @Sendable (ResultStage) -> Void,
          write: @escaping @Sendable (String) -> Void) {
         self.accepted = accepted
+        self.exited = exited
         self.resultStage = resultStage
         self.write = write
     }
@@ -697,8 +700,11 @@ enum RemoteOperationClient {
                     if workflow?.output == .json {
                         diagnostic = (diagnostic + bytes).suffix(2048)
                     } else { try output(bytes) }
-                case .operation(.exited(let code, _, _)):
-                    await progress?.resultStage(.receiving, code)
+                case .operation(.exited(let code, let skipped, _)):
+                    await MainActor.run {
+                        progress?.exited(code, skipped)
+                        progress?.resultStage(.receiving)
+                    }
                     let remaining = rewriter.finish()
                     if workflow?.output == .json { diagnostic = (diagnostic + remaining).suffix(2048) }
                     else { try output(remaining) }
@@ -718,7 +724,7 @@ enum RemoteOperationClient {
                 case .operation(.finished(let cleanupWarning)):
                     guard let status else { throw HostLinkError.unexpectedReply }
                     try results?.handle?.close()
-                    await progress?.resultStage(.unpacking, status)
+                    await progress?.resultStage(.unpacking)
                     return ReceivedResults(status: status, archiveFolder: results?.folder, rewriter: rewriter, diagnostic: diagnostic,
                                            cleanupWarning: cleanupWarning)
                 case let reply:
@@ -792,7 +798,8 @@ enum RemoteOperationClient {
         submissionID: UUID = UUID(),
         beginActivity: RunActivity.Begin = RunActivity.begin,
         accepted: @escaping @MainActor @Sendable () -> Void = {},
-        resultStage: @escaping @MainActor @Sendable (RemoteOperationProgress.ResultStage, Int32) -> Void = { _, _ in },
+        exited: @escaping @MainActor @Sendable (Int32, Bool?) -> Void = { _, _ in },
+        resultStage: @escaping @MainActor @Sendable (RemoteOperationProgress.ResultStage) -> Void = { _ in },
         received: @escaping @Sendable ([URL]) throws -> Void = { _ in },
         progress: @escaping @Sendable (String) -> Void = { _ in },
         output: @escaping @Sendable (Data) throws -> Void
@@ -803,7 +810,7 @@ enum RemoteOperationClient {
             throw RemoteOperationFailure("The requested repository environment must match this checkout’s GitHub remote.")
         }
         try checkout.validateIncludedPaths(includePaths, excludingResultsIn: outputDirectory)
-        let reporter = RemoteOperationProgress(accepted: accepted, resultStage: resultStage, write: progress)
+        let reporter = RemoteOperationProgress(accepted: accepted, exited: exited, resultStage: resultStage, write: progress)
         reporter.show(.connecting(host.name))
         return try await withThrowingTaskGroup(of: Void.self) { group in
             group.addTask { await reporter.reportElapsedTime() }

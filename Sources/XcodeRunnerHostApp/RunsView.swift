@@ -270,13 +270,19 @@ final class RunBrowser {
                        selection: resolved, submissionMessage: submissionMessage)
     }
 
-    func show(_ report: RunReport, selectionAtRequest: Selection, at date: Date = .now) {
+    func show(_ report: RunReport, selectionAtRequest: Selection, jobs: [DashboardJob] = [], at date: Date = .now) {
         self.report = report
         lastUpdated = date
         failure = nil
-        if case .submitted(.distribution(let id)) = selectionAtRequest, selection == selectionAtRequest,
-           report.distributions?.contains(where: { $0.id == id }) != true {
-            selection = .none
+        guard selection == selectionAtRequest else { return }
+        switch selectionAtRequest {
+        case .submitted(.distribution(let id)):
+            if report.distributions?.contains(where: { $0.id == id }) != true { selection = .none }
+        case .submitted(.mac(let id)):
+            if !report.runs.contains(where: { $0.id == id }), !jobs.contains(where: { $0.id == id }) {
+                selection = .none
+            }
+        default: break
         }
     }
 
@@ -541,7 +547,7 @@ struct RunsView: View {
                         throw HostLinkError.unexpectedReply
                     }
                     try Task.checkCancellation()
-                    browser.show(response, selectionAtRequest: selectionAtRequest)
+                    browser.show(response, selectionAtRequest: selectionAtRequest, jobs: jobs.jobs)
                     jobs.trimCompleted(for: host, report: response)
                 } catch {
                     guard !Task.isCancelled else { return }

@@ -1498,8 +1498,9 @@ struct HostPairingTests {
         var submitted = HostRun(operation: operation, dashboard: dashboard)
         let other = HostRun(operation: operation, dashboard: dashboard, requestedAt: submitted.requestedAt.addingTimeInterval(1))
         let browser = RunBrowser()
+        let beforeSubmission = browser.selection
         browser.selection = .submitted(.mac(submitted.id))
-        browser.show(RunReport(runs: [other]), selectionAtRequest: browser.selection)
+        browser.show(RunReport(runs: [other]), selectionAtRequest: beforeSubmission)
         let pending = browser.history(in: [])
         #expect(pending.current == nil && pending.selection == .submitted(.mac(submitted.id)))
         browser.show(RunReport(runs: [other, submitted]), selectionAtRequest: browser.selection)
@@ -1606,7 +1607,7 @@ struct HostPairingTests {
         for (code, issue, body) in outcomes {
             func notification(_ action: RunPlan.Action = .test, cancelled: Bool = false, visible: Bool = false) -> RunNotification? {
                 RunNotification(preference: preference, id: id, acceptedByHost: true, title: title, action: action,
-                                exitCode: code, hasIssue: issue, isCancelled: cancelled, isDetailVisible: visible)
+                                exitCode: code, workflowSkipped: false, hasIssue: issue, isCancelled: cancelled, isDetailVisible: visible)
             }
             #expect(notification(.archive) == nil)
             #expect(notification(cancelled: true) == nil)
@@ -1621,6 +1622,19 @@ struct HostPairingTests {
                 #expect(HostRun.ID(notificationInfo: notice.userInfo) == id)
                 #expect(notice.id.notificationIdentifier == "\(id.dashboard.uuidString).\(id.submission.uuidString)")
             }
+        }
+    }
+
+    @Test(arguments: RunNotification.Preference.allCases, [false, true])
+    func skippedWorkflowNotifications(preference: RunNotification.Preference, hasIssue: Bool) {
+        let id = HostRun.ID(dashboard: UUID(), submission: UUID())
+        let notice = RunNotification(preference: preference, id: id, acceptedByHost: true, title: "Workflow · ci.yml",
+                                     action: .workflow, exitCode: 0, workflowSkipped: true, hasIssue: hasIssue,
+                                     isCancelled: false, isDetailVisible: false)
+        if preference == .off || (preference == .failures && !hasIssue) {
+            #expect(notice == nil)
+        } else {
+            #expect(notice?.body == (hasIssue ? "Skipped, but there was a problem with its results." : "Skipped."))
         }
     }
 
@@ -1771,17 +1785,18 @@ struct HostPairingTests {
         let browser = RunBrowser()
         func notification(for run: HostRun) throws -> RunNotification {
             try #require(RunNotification(preference: .all, id: run.id, acceptedByHost: true, title: run.title, action: .test,
-                                         exitCode: 0, hasIssue: false, isCancelled: false, isDetailVisible: false))
+                                         exitCode: 0, workflowSkipped: false, hasIssue: false, isCancelled: false, isDetailVisible: false))
         }
         let notice = try notification(for: run)
         var opened: [HostRun.ID?] = []
+        let beforeClick = browser.selection
         await notifications.respond(to: UNNotificationDefaultActionIdentifier, userInfo: notice.userInfo)
         notifications.didFinishLaunching { id in
             opened.append(id)
             browser.showSubmission(id.map(RunBrowser.ID.mac))
         }
         #expect(opened == [run.id])
-        browser.show(RunReport(runs: [another]), selectionAtRequest: browser.selection)
+        browser.show(RunReport(runs: [another]), selectionAtRequest: beforeClick)
         #expect(browser.history(in: []).selection == .submitted(.mac(run.id)))
         browser.show(RunReport(runs: [another, run]), selectionAtRequest: browser.selection)
         #expect(browser.history(in: []).visibleID == .mac(run.id))
@@ -1790,6 +1805,15 @@ struct HostPairingTests {
         await notifications.respond(to: UNNotificationDefaultActionIdentifier, userInfo: try notification(for: another).userInfo)
         #expect(opened == [run.id, another.id])
         #expect(browser.selection == .run(.mac(another.id)))
+    }
+
+    @Test func historyRequestedAfterSelectionClearsAMissingMacRunWithoutALocalJob() {
+        let browser = RunBrowser()
+        browser.showSubmission(.mac(HostRun.ID(dashboard: UUID(), submission: UUID())))
+        browser.show(RunReport(runs: []), selectionAtRequest: browser.selection)
+        let history = browser.history(in: [])
+        #expect(history.selection == .none)
+        #expect(history.submissionMessage == nil)
     }
 
     @Test func runMenuFollowsOnlyJobsSubmittedInThisApp() async throws {
@@ -3626,6 +3650,8 @@ struct HostPairingTests {
         await rejected.task?.value
         #expect(rejected.issue?.contains("Package.swift") == true)
         #expect(!rejected.isUnopenedFailure && dashboard.runMenu.icon == .idle)
+        browser.show(RunReport(runs: []), selectionAtRequest: browser.selection, jobs: jobs.jobs)
+        #expect(browser.selection == .submitted(.mac(rejected.id)))
         #expect(browser.history(in: [], jobs: jobs.jobs).submissionMessage == "Could not complete run.")
 
         try FileManager.default.removeItem(at: ignore)
@@ -4083,8 +4109,8 @@ struct HostPairingTests {
         #expect(report.jobs.first?.logLine == 50)
     }
 
-    @Test(arguments: [false, true])
-    func remoteWorkflowProgressLeavesStdoutAsJSON(connectionClosesAfterResults: Bool) async throws {
+    @Test(arguments: [("passed", false), ("passed", true), ("skipped", false)])
+    func remoteWorkflowProgressLeavesStdoutAsJSON(workflowStatus: String, connectionClosesAfterResults: Bool) async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         let directory = root.appending(path: "Checkout")
         defer { try? FileManager.default.removeItem(at: root) }
@@ -4097,7 +4123,9 @@ struct HostPairingTests {
 
         let job = root.appending(path: "Job")
         try FileManager.default.createDirectory(at: job, withIntermediateDirectories: false)
-        let summary = WorkflowSummary(status: "passed", runner: "Runner", jobs: [.init(name: "Test", status: "success")])
+        let skipped = workflowStatus == "skipped"
+        let summary = WorkflowSummary(status: workflowStatus, runner: "Runner",
+                                      jobs: [.init(name: "Test", status: skipped ? "skipped" : "success")])
         try JSONEncoder().encode(summary).write(to: job.appending(path: "summary.json"))
         let archive = root.appending(path: "results.tar")
         let tar = Process()
@@ -4138,7 +4166,7 @@ struct HostPairingTests {
             }
             try await reply(.operation(.output(Data(), startedOn: "Runner")))
             try await reply(.operation(.output(Data("Workflow log line\n".utf8))))
-            try await reply(.operation(.exited(0)))
+            try await reply(.operation(.exited(0, workflowSkipped: skipped)))
             try await reply(.operation(.results(results)))
             try await reply(.operation(.finished()))
             if connectionClosesAfterResults { throw CancellationError() }
@@ -4154,7 +4182,7 @@ struct HostPairingTests {
             endpoint: { _ in
                 #expect(activities.active == 1)
                 return endpoint
-            }, beginActivity: activities.begin, resultStage: { _, _ in
+            }, beginActivity: activities.begin, resultStage: { _ in
                 #expect(activities.active == 1)
             }, received: { folders in
                 #expect(activities.active == 1)
@@ -4171,7 +4199,7 @@ struct HostPairingTests {
         #expect(activities.started == 1 && activities.active == 0)
         #expect(progress.text.contains("Running on Runner\n"))
         let report = try JSONDecoder().decode(WorkflowSummary.self, from: Data(output.text.utf8))
-        #expect(report.status == "passed")
+        #expect(report.status == workflowStatus)
         #expect(report.jobs.map(\.name) == ["Test"])
         if !connectionClosesAfterResults {
             expectedMode.withLock { $0 = .concise }
@@ -4186,9 +4214,9 @@ struct HostPairingTests {
             await run.task?.value
             #expect(run.exitCode == 0)
             #expect(center.posted.map(\.id) == [run.id])
-            #expect(center.posted.first?.body == "Succeeded.")
+            #expect(center.posted.first?.body == (skipped ? "Skipped." : "Succeeded."))
             #expect(dashboard.runMenu.icon == .idle && !run.isUnopenedFailure)
-            #expect(run.output.contains("Workflow passed on Runner"))
+            #expect(run.output.contains("Workflow \(workflowStatus) on Runner"))
         }
     }
 
@@ -4964,7 +4992,7 @@ struct HostPairingTests {
                         _ = await occupied.result
                     }
                     return endpoint
-                }, beginActivity: dashboardActivity.begin, resultStage: { _, _ in
+                }, beginActivity: dashboardActivity.begin, resultStage: { _ in
                     #expect(dashboardActivity.active == 1 && managerActivity.active == 1 && workerActivity.active == 1)
                 }, progress: { progress.append(Data("\($0)\n".utf8)) }, output: { received.append($0) }
             )
