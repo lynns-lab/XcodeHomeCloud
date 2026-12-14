@@ -264,6 +264,49 @@ struct HostSettingsTests {
         #expect(RunnerSlots(state: "unavailable", reason: "Storage unavailable.").activity == "Storage unavailable.")
     }
 
+    @Test func unknownRunnerCapacityNeedsAttentionEvenWhileConnected() {
+        let slots = RunnerSlots(state: "unknown", available: nil, reason: "The request timed out.")
+        let activity = RunnerActivity(sample: RunnerMacStatus(name: "Host", slots: slots), report: nil)
+        #expect(activity.title == "The request timed out.")
+        #expect(activity.status.symbol == "exclamationmark.triangle.fill")
+        #expect(activity.status.warning == "Could not check runner capacity.")
+
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        let host = model(at: root)
+        host.storageDidBecomeAvailable(.init(directory: root))
+        host.hostState = .running
+        let report = HostSettingsReport(host)
+        #expect(report.runnerSlots.state == "unknown")
+        #expect(report.runnerUnavailableReason == "No runner slot report.")
+        #expect(report.overviewStatus == activity.status)
+        #expect(HostWindowModel(settings: host).sidebarGroups.last?.rows.last?.status == activity.status)
+    }
+
+    @Test func aFailedPublicVMExplainsTheWarningAlongsideNativeActivity() {
+        let host = model(at: URL.temporaryDirectory.appending(path: UUID().uuidString))
+        host.hostState = .running
+        var sampler = RunnerMetricSampler()
+        host.publicVM = .init(repositoryID: 0, repository: nil, state: .failed,
+            details: .init(cpuCount: 6, memoryBytes: 1024, volumeFreeBytes: nil, guest: nil,
+                           hostSample: sampler.sample(), vmCount: 1, hosted: true))
+        let idle = RunnerSlots(state: "available", available: 1, limit: 1, active: 0, waiting: 0)
+        let sample = RunnerMacStatus(name: "Host", slots: idle)
+        let activity = RunnerActivity(sample: sample, report: HostSettingsReport(host))
+        #expect(activity.title == "Idle · VM needs attention")
+        #expect(activity.status.symbol == "exclamationmark.triangle.fill")
+        #expect(activity.status.warning == "A public VM needs attention.")
+
+        host.runnerScanError = "Could not read the folder."
+        host.publicVM?.details?.vmCount = 2
+        host.publicVM?.details?.slots = [
+            .init(number: 1, state: .failed, guest: nil, error: "Could not start the VM."),
+            .init(number: 2, state: .waitingForJob, guest: nil, error: nil),
+        ]
+        let combined = RunnerActivity(sample: sample, report: HostSettingsReport(host))
+        #expect(combined.title == "Idle · VM needs attention · 1 VM ready")
+        #expect(combined.status.warning == "Could not check GitHub runners. A public VM needs attention.")
+    }
+
     @Test func runnerServiceProblemsLeaveNativeCapacityVisible() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

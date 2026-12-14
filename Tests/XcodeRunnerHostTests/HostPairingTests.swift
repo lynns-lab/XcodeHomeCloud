@@ -1000,7 +1000,7 @@ struct HostPairingTests {
             RunnerMacStatus(name: "Host", slots: slots),
             RunnerMacStatus(id: UUID(), name: "Mini", slots: slots),
             RunnerMacStatus(id: UUID(), name: "Mini", slots: slots),
-            RunnerMacStatus(id: UUID(), name: "Studio", slots: slots),
+            RunnerMacStatus(id: UUID(), name: "Studio", slots: .init(state: "unknown", available: nil, reason: "No report.")),
         ]
         let waiting = run(.queued)
         let transferring = run(.transferring, on: "Host")
@@ -1010,10 +1010,14 @@ struct HostPairingTests {
         let missing = run(.collecting, on: "Other")
         var finished = run(.succeeded, on: "Studio")
         finished.finishedAt = .now
-        let active = RunsByRunner([waiting, transferring, running, collecting, ambiguous, missing, finished], inventory: inventory)
-        #expect(active.waiting.map(\.id) == [waiting.id])
-        #expect(active.unidentified.map(\.id) == [ambiguous.id, missing.id])
-        #expect(active.byRunner.mapValues { $0.map(\.id) } == ["Host": [transferring.id, collecting.id], "Studio": [running.id]])
+        let history = RunReport(runs: [waiting, transferring, running, collecting, ambiguous, missing, finished])
+        let active = RunsByRunner(history, inventory: inventory)
+        #expect(active.waiting.map(\.id) == [.mac(waiting.id)])
+        #expect(active.unidentified.map(\.id) == [.mac(ambiguous.id), .mac(missing.id)])
+        #expect(active.unidentified.first?.title == "Running · Test · App · from Laptop · on Mini")
+        #expect(active.byRunner.mapValues { $0.map(\.id) } == [
+            "Host": [.mac(transferring.id), .mac(collecting.id)], "Studio": [.mac(running.id)],
+        ])
     }
 
     @Test func runHistoryFollowsThePairedHostAndKeepsTheListSearch() async throws {

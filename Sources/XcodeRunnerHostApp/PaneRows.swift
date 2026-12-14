@@ -20,13 +20,15 @@ struct HostStatusRows: View {
 
     var body: some View {
         let reason = settings.runnerUnavailableReason
+        let status = settings.overviewStatus
         LabeledContent("Host") {
             Label {
                 Text(settings.stateTitle)
             } icon: {
-                Image(systemName: settings.stateSymbol).foregroundStyle(Color(nsColor: settings.stateTint))
+                Image(systemName: status.symbol).foregroundStyle(Color(nsColor: status.color))
             }
         }
+        if let warning = status.warning { ErrorText(warning) }
         if let reason { ErrorText(reason) }
         if let simulator = settings.poolStatus, !settings.workloadStatuses.isEmpty {
             count("Simulator jobs", simulator)
@@ -60,6 +62,11 @@ extension HostSettingsReport {
     var stateSymbol: String { showsPaused ? "pause.circle.fill" : hostState.systemImage }
     var stateTint: NSColor { showsPaused ? .secondaryLabelColor : hostState.tint }
 
+    var overviewStatus: SidebarRow.Status {
+        if let warning = runnerSlots.capacityWarning { return .needsAttention(warning) }
+        return .init(symbol: stateSymbol, color: stateTint)
+    }
+
     var runnerUnavailableReason: String? {
         guard runnerSlots.state == "unknown" || runnerSlots.state == "unavailable",
               runnerSlots.reason != stateTitle else { return nil }
@@ -71,6 +78,18 @@ extension HostSettingsReport {
         let count = runners.count(where: \.needsAttention)
         guard count > 0 else { return nil }
         return count == 1 ? "1 GitHub runner needs attention." : "\(count) GitHub runners need attention."
+    }
+}
+
+private extension RunnerSlots {
+    var capacityWarning: String? {
+        state == "unknown" ? "Could not check runner capacity." : nil
+    }
+}
+
+private extension SidebarRow.Status {
+    static func needsAttention(_ warning: String?) -> Self {
+        .init(symbol: HostState.needsAttention.systemImage, color: HostState.needsAttention.tint, warning: warning)
     }
 }
 
@@ -100,11 +119,17 @@ struct RunnerActivity {
             let finishing = count == 1 ? "1 VM job finishing" : "\(count) VM jobs finishing"
             return "\(native) · \(finishing)"
         }
-        let state = sample?.isDedicatedVM == true ? vm.state.rawValue : native
+        let dedicated = sample?.isDedicatedVM == true
+        let state = dedicated ? vm.state.rawValue : native
         guard !paused, vm.state != .offline, (vm.details?.vmCount ?? 0) > 0 else { return state }
-        let ready = vm.readyCount == 1 ? "1 VM ready" : "\(vm.readyCount) VMs ready"
+        let readyCount = vm.readyCount
+        let ready = readyCount == 1 ? "1 VM ready" : "\(readyCount) VMs ready"
         if slots?.state == "busy", slots?.limit == 0, slots?.active == 0, slots?.waiting == 0 {
             return "Native jobs disabled · \(vm.state.rawValue) · \(ready)"
+        }
+        if vm.state == .failed, !dedicated {
+            let problem = "\(native) · VM needs attention"
+            return readyCount == 0 ? problem : "\(problem) · \(ready)"
         }
         return "\(state) · \(ready)"
     }
@@ -112,9 +137,10 @@ struct RunnerActivity {
     var status: SidebarRow.Status {
         let connectionStatus = SidebarRow.Status(symbol: connection.systemImage, color: connection.tint)
         guard connection == .online else { return connectionStatus }
-        let warning = report?.runnerServiceWarning
-        if warning != nil || vm?.state == .failed || (report?.hostState == .running && slots?.state == "unavailable") {
-            return .init(symbol: HostState.needsAttention.systemImage, color: HostState.needsAttention.tint, warning: warning)
+        let vmWarning = vm?.state == .failed ? "A public VM needs attention." : nil
+        let warnings = [slots?.capacityWarning, report?.runnerServiceWarning, vmWarning].compactMap { $0 }
+        if !warnings.isEmpty || (report?.hostState == .running && slots?.state == "unavailable") {
+            return .needsAttention(warnings.isEmpty ? nil : warnings.joined(separator: " "))
         }
         if let report, report.hostState != .running {
             return .init(symbol: report.stateSymbol, color: report.stateTint)

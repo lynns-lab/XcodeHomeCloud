@@ -1,3 +1,4 @@
+import DistributionKit
 import SwiftUI
 import XcodeRunnerHostSupport
 
@@ -78,8 +79,12 @@ struct HostRunnersView: View {
                 while !Task.isCancelled {
                     async let refresh = host.readRunnerSlots()
                     async let refreshPeers = managed.readRunnerSlots()
-                    let report = await host.operations.history.report()
+                    var report = await host.operations.history.report()
                     guard !Task.isCancelled else { return }
+                    report.distributions = host.distribution.history(settings: host)
+                    if let warning = host.distribution.issue {
+                        report.warning = [report.warning, warning].compactMap { $0 }.joined(separator: " ")
+                    }
                     history = report
                     let samples = await refreshPeers
                     guard !Task.isCancelled else { return }
@@ -92,20 +97,38 @@ struct HostRunnersView: View {
 }
 
 struct RunsByRunner {
-    private(set) var waiting: [HostRun] = []
-    private(set) var unidentified: [HostRun] = []
-    private(set) var byRunner: [String: [HostRun]] = [:]
+    struct Row: Identifiable {
+        let id: RunBrowser.ID
+        var title: String
+        let requestedAt: Date
+    }
 
-    init(_ runs: [HostRun], inventory: [RunnerMacStatus]) {
+    private(set) var waiting: [Row] = []
+    private(set) var unidentified: [Row] = []
+    private(set) var byRunner: [String: [Row]] = [:]
+
+    init(_ history: RunReport, inventory: [RunnerMacStatus]) {
         let macs = Dictionary(grouping: inventory, by: \.name)
-        for run in runs where run.finishedAt == nil {
-            if let name = run.runner, macs[name]?.count == 1 {
-                byRunner[name, default: []].append(run)
-            } else if run.runner == nil && run.state == .queued {
-                waiting.append(run)
+        func add(_ row: Row, on runner: String?, queued: Bool = false) {
+            if let name = runner, macs[name]?.count == 1 {
+                byRunner[name, default: []].append(row)
+            } else if runner == nil && queued {
+                waiting.append(row)
             } else {
-                unidentified.append(run)
+                var row = row
+                if let runner { row.title += " · on \(runner)" }
+                unidentified.append(row)
             }
+        }
+        for run in history.runs where run.finishedAt == nil {
+            let title = "\(run.state.rawValue.capitalized) · \(run.title) · \(run.project) · from \(run.dashboard)"
+            add(Row(id: .mac(run.id), title: title, requestedAt: run.requestedAt), on: run.runner, queued: run.state == .queued)
+        }
+        // Building includes the wait for capacity. The host records the runner only after the archive finishes.
+        for run in history.distributions ?? [] where run.stage == .building {
+            let action = run.plan.delivery == .archive ? "Archive" : "TestFlight archive"
+            let title = "\(action) · \(run.plan.version) · \(run.plan.environment.repository)"
+            add(Row(id: .distribution(run.id), title: title, requestedAt: run.created), on: run.runner)
         }
     }
 }
@@ -118,7 +141,7 @@ private struct RunnerList: View {
     let open: (HostPane) -> Void
 
     var body: some View {
-        let active = RunsByRunner(history.runs, inventory: inventory)
+        let active = RunsByRunner(history, inventory: inventory)
         Form {
             if let warning = history.warning {
                 Label(warning, systemImage: "exclamationmark.triangle")
@@ -130,7 +153,7 @@ private struct RunnerList: View {
             }
             if !active.unidentified.isEmpty {
                 Section("Runner Not Identified") {
-                    ForEach(active.unidentified) { runRow($0, runner: $0.runner) }
+                    ForEach(active.unidentified) { runRow($0) }
                 }
             }
             ForEach(inventory) { mac in
@@ -139,18 +162,17 @@ private struct RunnerList: View {
         }.formStyle(.grouped)
     }
 
-    private func runRow(_ run: HostRun, runner: String? = nil) -> some View {
-        let description = [run.state.rawValue.capitalized, run.title, run.project, "from \(run.dashboard)", runner.map { "on \($0)" }]
-            .compactMap { $0 }.joined(separator: " · ")
-        return LabeledContent {
+    private func runRow(_ run: RunsByRunner.Row) -> some View {
+        LabeledContent {
             Text(run.requestedAt, style: .timer).monospacedDigit()
         } label: {
-            Text(description).lineLimit(1).help(description)
+            Text(run.title).lineLimit(1).help(run.title)
         }
     }
 
-    @ViewBuilder private func runnerRows(_ mac: RunnerMacStatus, runs: [HostRun]) -> some View {
+    @ViewBuilder private func runnerRows(_ mac: RunnerMacStatus, runs: [RunsByRunner.Row]) -> some View {
         let activity = mac.id.map { managed.runnerActivity(of: $0, sample: mac) } ?? host
+        let status = activity.status
         LabeledContent {
             Text(activity.title).foregroundStyle(.secondary)
         } label: {
@@ -159,8 +181,8 @@ private struct RunnerList: View {
         if activity.connection != .online, let reason = mac.slots.reason, reason != activity.title {
             ErrorText(reason)
         }
-        if let warning = activity.report?.runnerServiceWarning {
-            Label(warning, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+        if let warning = status.warning {
+            Label(warning, systemImage: status.symbol).foregroundStyle(Color(nsColor: status.color))
         }
         ForEach(runs) { runRow($0) }
         if let vm = mac.publicVM {

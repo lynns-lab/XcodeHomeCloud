@@ -1,4 +1,5 @@
 import ArtifactStoreKit
+import ComputeKit
 @testable import DistributionKit
 import Foundation
 import Testing
@@ -42,6 +43,31 @@ struct DistributionTests {
     private func run() -> DistributionRun {
         let plan = ArchivePlan(environment: environment(), commit: String(repeating: "a", count: 40), number: 3, delivery: .archive)
         return DistributionRun(plan: plan, operatorID: UUID())
+    }
+
+    @Test func allRunnersIncludesOnlyTheArchiveStageOfDistribution() {
+        let inventory = [RunnerMacStatus(name: "Mini", slots: .init(state: "busy"))]
+        func rows(for run: DistributionRun) -> RunsByRunner {
+            RunsByRunner(RunReport(runs: [], distributions: [run]), inventory: inventory)
+        }
+        let archive = run()
+        let active = rows(for: archive)
+        #expect(active.waiting.isEmpty)
+        #expect(active.unidentified.map(\.id) == [.distribution(archive.id)])
+        #expect(active.unidentified.first?.title == "Archive · 1.0 (3) · owner/Project")
+        #expect(active.unidentified.first?.requestedAt == archive.created)
+
+        var testFlight = run()
+        testFlight.plan.delivery = .standard
+        testFlight.runner = "Mini"
+        let assigned = rows(for: testFlight)
+        #expect(assigned.byRunner["Mini"]?.map(\.id) == [.distribution(testFlight.id)])
+        #expect(assigned.byRunner["Mini"]?.first?.title == "TestFlight archive · 1.0 (3) · owner/Project")
+        for stage: DistributionRun.Stage in [.archived, .buildFailed, .preparing, .sending, .processing, .ready] {
+            testFlight.stage = stage
+            let inactive = rows(for: testFlight)
+            #expect(inactive.byRunner.isEmpty && inactive.unidentified.isEmpty && inactive.waiting.isEmpty)
+        }
     }
 
     @Test func runnerRequestContainsNoSigningCredentialsOrProfiles() throws {
