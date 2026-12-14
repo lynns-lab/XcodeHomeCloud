@@ -213,6 +213,8 @@ final class ActionDetails {
         case .matrix(let name):
             if expandedMatrices.contains(name) { expandedMatrices.remove(name) }
             else { expandedMatrices.insert(name) }
+        case .placeholder:
+            break
         }
     }
 

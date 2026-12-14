@@ -12,7 +12,7 @@ struct ActionJobLayoutTests {
         ActionJobGraph(jobs: jobs, reason: nil)
     }
 
-    @Test func keepsTheListUnlessTwoRunJobsAreConnected() {
+    @Test func keepsTheListUnlessThereIsADependencyAndAMatchedJob() {
         let build = ActionJobGraph.Job(id: "build", jobIDs: [1], needs: [])
         let jobs = [job(1, "Build"), job(2, "Test")]
         #expect(ActionJobLayout(graph: nil, jobs: jobs) == nil)
@@ -22,14 +22,31 @@ struct ActionJobLayoutTests {
         let independent = graph(build, .init(id: "test", jobIDs: [2], needs: []))
         #expect(ActionJobLayout(graph: independent, jobs: jobs) == nil)
         for ids: [Int64]? in [nil, []] {
+            let root = ActionJobGraph.Job(id: "build", jobIDs: ids, needs: [])
             let test = ActionJobGraph.Job(id: "test", jobIDs: ids, needs: ["build"])
-            #expect(ActionJobLayout(graph: graph(build, test), jobs: jobs) == nil)
+            #expect(ActionJobLayout(graph: graph(root, test), jobs: jobs) == nil)
+            let lint = ActionJobGraph.Job(id: "lint", jobIDs: [3], needs: [])
+            #expect(ActionJobLayout(graph: graph(root, test, lint), jobs: [job(3, "Lint")]) != nil)
         }
     }
 
-    @Test func missingLinkInAChainDoesNotCreateAShortcut() throws {
+    @Test func showsTheWholeWorkflowWhenOnlyTheFirstJobAppears() throws {
+        let graph = graph(.init(id: "build", jobIDs: [1], needs: []),
+                          .init(id: "test", jobIDs: [], needs: ["build"]),
+                          .init(id: "publish", jobIDs: [], needs: ["test"]))
+        let layout = try #require(ActionJobLayout(graph: graph, jobs: [job(1, "Build")]))
+        let test = ActionJobLayout.Target.placeholder("test", .notStarted)
+        let publish = ActionJobLayout.Target.placeholder("publish", .notStarted)
+        try #require(layout.columns.map { $0.map(\.id) } == [[.job(1)], [test], [publish]])
+        #expect(layout.edges == [.init(from: .job(1), to: test), .init(from: test, to: publish)])
+        #expect(layout.columns[1].first?.needs == ["Build"])
+        #expect(layout.columns.last?.first?.needs == ["test"])
+        #expect(layout.connected(to: test) == [.job(1), test, publish])
+    }
+
+    @Test func keepsBothEdgesOfAnUnmatchedJobInAChainWithoutCreatingAShortcut() throws {
         let jobs = [job(1, "Build"), job(2, "Test"), job(3, "Report"), job(4, "Publish")]
-        func chain(report: [Int64]) -> ActionJobGraph {
+        func chain(report: [Int64]?) -> ActionJobGraph {
             graph(.init(id: "build", jobIDs: [1], needs: []),
                   .init(id: "test", jobIDs: [2], needs: ["build"]),
                   .init(id: "report", jobIDs: report, needs: ["test"]),
@@ -38,9 +55,14 @@ struct ActionJobLayoutTests {
         let full = try #require(ActionJobLayout(graph: chain(report: [3]), jobs: jobs))
         #expect(full.columns.map { $0.map(\.id) } == [[.job(1)], [.job(2)], [.job(3)], [.job(4)]])
         #expect(full.connected(to: .job(2)) == [.job(1), .job(2), .job(3)])
-        let partial = try #require(ActionJobLayout(graph: chain(report: []), jobs: jobs.filter { $0.id != 3 }))
-        #expect(partial.columns.map { $0.map(\.id) } == [[.job(1)], [.job(2)], [], [.job(4)]])
-        #expect(partial.edges == [.init(from: .job(1), to: .job(2))])
+        let partial = try #require(ActionJobLayout(graph: chain(report: nil), jobs: jobs))
+        let report = ActionJobLayout.Target.placeholder("report", .unmatched)
+        #expect(partial.columns.map { $0.map(\.id) } == [[.job(1)], [.job(2)], [report], [.job(4)]])
+        #expect(partial.unmatched.map(\.id) == [3])
+        #expect(partial.edges == [.init(from: .job(1), to: .job(2)), .init(from: .job(2), to: report),
+                                  .init(from: report, to: .job(4))])
+        #expect(partial.connected(to: report) == [.job(2), report, .job(4)])
+        #expect(partial.columns.last?.first?.needs == ["report"])
     }
 
     @Test func followsForwardReferencesAndDrawsEveryDirectDependency() throws {
@@ -60,7 +82,7 @@ struct ActionJobLayoutTests {
         #expect(layout.connected(to: .job(3)) == [.job(1), .job(3), .job(4)])
     }
 
-    @Test func lateJobsFillTheirDefinedPositionsWithoutMovingSuccessorsToAnotherColumn() throws {
+    @Test func keepsTheSameRowsAndColumnsAsMatrixJobsAppear() throws {
         func layout(late: [Int64], jobs: [ActionJob]) throws -> ActionJobLayout {
             let graph = graph(
                 .init(id: "build", jobIDs: [1], needs: []),
@@ -72,12 +94,18 @@ struct ActionJobLayoutTests {
         }
         let jobs = [job(1, "Build"), job(3, "Test"), job(4, "Report")]
         let initial = try layout(late: [], jobs: jobs)
-        #expect(initial.columns.map { $0.map(\.id) } == [[.job(1)], [.job(3)], [.job(4)]])
-        #expect(initial.edges == [.init(from: .job(1), to: .job(3))])
+        let lint = ActionJobLayout.Target.placeholder("lint", .notStarted)
+        #expect(initial.columns.map { $0.map(\.id) } == [[.job(1)], [lint, .job(3)], [.job(4)]])
+        #expect(initial.edges == [.init(from: .job(1), to: lint), .init(from: .job(1), to: .job(3)),
+                                  .init(from: lint, to: .job(4))])
         #expect(initial.columns.last?.first?.needs == ["lint"])
-        let updated = try layout(late: [2], jobs: jobs + [job(2, "Lint")])
+        let first = job(2, "Lint (Swift)")
+        let updated = try layout(late: [2], jobs: jobs + [first])
         #expect(updated.columns.map { $0.map(\.id) } == [[.job(1)], [.job(2), .job(3)], [.job(4)]])
         #expect(updated.edges.last == .init(from: .job(2), to: .job(4)))
+        let matrix = try layout(late: [5, 2], jobs: [job(5, "Lint (YAML)"), first] + jobs)
+        #expect(matrix.columns.map { $0.map(\.id) } == [[.job(1)], [.matrix("lint"), .job(3)], [.job(4)]])
+        #expect(matrix.edges.last == .init(from: .matrix("lint"), to: .job(4)))
     }
 
     @Test func groupsOnlyConfirmedJobsAndKeepsOrderAcrossRefreshes() throws {
@@ -113,14 +141,15 @@ struct ActionJobLayoutTests {
         for (list, summary) in [(jobs, "2 queued"), (updated, "1 failed · 1 succeeded")] {
             let graph = ActionJobGraph.resolve(definitions: definitions, jobs: list)
             let layout = try #require(ActionJobLayout(graph: graph, jobs: list))
-            #expect(layout.columns.map { $0.map(\.id) } == [[.job(1)], [.matrix("test"), .job(4)], [.job(5)]])
+            let deploy = ActionJobLayout.Target.placeholder("deploy", .unmatched)
+            try #require(layout.columns.map { $0.map(\.id) } == [[.job(1)], [.matrix("test"), .job(4)], [.job(5)], [deploy]])
             #expect(layout.unmatched.map(\.id) == [6, 7])
             #expect(layout.edges == [.init(from: .job(1), to: .matrix("test")), .init(from: .job(1), to: .job(4)),
-                                     .init(from: .matrix("test"), to: .job(5))])
+                                     .init(from: .matrix("test"), to: .job(5)), .init(from: .job(5), to: deploy)])
             let matrix = layout.columns[1][0]
             #expect(matrix.jobs.map(\.id) == [2, 3])
             #expect(matrix.summary == summary)
-            #expect(layout.columns.last?.first?.needs == ["test (iOS)", "test (macOS)"])
+            #expect(layout.columns[2].first?.needs == ["test (iOS)", "test (macOS)"])
         }
     }
 
@@ -218,6 +247,31 @@ struct ActionJobLayoutTests {
         #expect(details.graphSelection?.jobID == 3)
         #expect(details.graphSelection?.matrixID == "test")
         #expect(details.expandedMatrices == ["test"])
+    }
+
+    @MainActor @Test func movesThroughPlaceholdersWithoutSelectingThem() async throws {
+        let jobs = [job(1, "Build")]
+        let graph = graph(.init(id: "build", jobIDs: [1], needs: []),
+                          .init(id: "docs", jobIDs: nil, needs: ["build"]),
+                          .init(id: "publish", jobIDs: [], needs: ["docs"]))
+        let layout = try #require(ActionJobLayout(graph: graph, jobs: jobs))
+        let details = ActionDetails()
+        await details.watch { _ in .actionJobs(jobs, dependencies: graph) }
+        let docs = ActionJobLayout.Target.placeholder("docs", .unmatched)
+        let publish = ActionJobLayout.Target.placeholder("publish", .notStarted)
+        let frames: [ActionJobLayout.Target: CGRect] = [
+            .job(1): CGRect(x: 0, y: 0, width: 200, height: 50),
+            docs: CGRect(x: 240, y: 0, width: 200, height: 50),
+            publish: CGRect(x: 480, y: 0, width: 200, height: 50)
+        ]
+        #expect(layout.neighbor(of: .job(1), in: .job(1), moving: .right, frames: frames) == docs)
+        #expect(layout.neighbor(of: docs, in: docs, moving: .right, frames: frames) == publish)
+        #expect(layout.neighbor(of: publish, in: publish, moving: .left, frames: frames) == docs)
+        for target in [docs, publish] {
+            details.activate(target)
+            #expect(details.selectedJobID == 1)
+            #expect(details.expandedMatrices.isEmpty)
+        }
     }
 
     @Test func arrowKeysUseVisibleRowsAndClosestDirectConnections() throws {

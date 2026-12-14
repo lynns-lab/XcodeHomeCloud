@@ -1,9 +1,15 @@
 import Foundation
 
 struct ActionJobLayout {
+    enum Placeholder: String {
+        case notStarted = "Not started"
+        case unmatched = "Jobs not matched"
+    }
+
     enum Target: Hashable {
         case job(ActionJob.ID)
         case matrix(String)
+        case placeholder(String, Placeholder)
     }
 
     struct Box: Identifiable {
@@ -60,7 +66,7 @@ struct ActionJobLayout {
     let unmatched: [ActionJob]
 
     init?(graph: ActionJobGraph?, jobs: [ActionJob]) {
-        guard let graph else { return nil }
+        guard let graph, graph.jobs.contains(where: { !$0.needs.isEmpty }) else { return nil }
 
         // Assign a whole level at a time, including definitions still waiting for a run job.
         var remaining: [String: Int] = [:]
@@ -92,27 +98,28 @@ struct ActionJobLayout {
         for definition in graph.jobs {
             matched[definition.id] = definition.jobIDs?.sorted().compactMap { byID.removeValue(forKey: $0) }
         }
-        var columns: [[Box]] = []
-        var targets: [String: Target] = [:]
+        guard matched.values.contains(where: { !$0.isEmpty }) else { return nil }
+
+        func target(for id: String) -> Target {
+            guard let group = matched[id] else { return .placeholder(id, .unmatched) }
+            guard let first = group.first else { return .placeholder(id, .notStarted) }
+            return group.count == 1 ? .job(first.id) : .matrix(id)
+        }
+
+        var columns = Array(repeating: [Box](), count: level)
+        var edges: [Edge] = []
         for definition in graph.jobs {
-            guard let group = matched[definition.id], let first = group.first, let column = depth[definition.id] else { continue }
-            let target = group.count == 1 ? Target.job(first.id) : .matrix(definition.id)
-            targets[definition.id] = target
+            guard let column = depth[definition.id] else { return nil }
+            let id = target(for: definition.id)
             let names = definition.needs.flatMap { id in
                 guard let jobs = matched[id], !jobs.isEmpty else { return [id] }
                 return jobs.map(\.name)
             }
-            while columns.count <= column { columns.append([]) }
-            columns[column].append(Box(id: target, jobs: group, needs: names))
-        }
-        var edges: [Edge] = []
-        for definition in graph.jobs {
-            guard let to = targets[definition.id] else { continue }
-            for id in definition.needs {
-                if let from = targets[id] { edges.append(Edge(from: from, to: to)) }
+            columns[column].append(Box(id: id, jobs: matched[definition.id] ?? [], needs: names))
+            for need in definition.needs {
+                edges.append(Edge(from: target(for: need), to: id))
             }
         }
-        guard !edges.isEmpty else { return nil }
         self.columns = columns
         self.edges = edges
         unmatched = byID.values.sorted { $0.id < $1.id }

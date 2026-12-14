@@ -61,6 +61,7 @@ struct ActionJobGraphView<Header: View>: View {
                         ForEach(column) { box in
                             group(box)
                                 .onHover { hover(box.id, inside: $0) }
+                                .onDisappear { hover(box.id, inside: false) }
                                 .opacity(highlighted?.contains(box.id) == false ? 0.4 : 1)
                         }
                     }
@@ -105,12 +106,29 @@ struct ActionJobGraphView<Header: View>: View {
     }
 
     @ViewBuilder private func group(_ box: ActionJobLayout.Box) -> some View {
-        if case .matrix(let name) = box.id {
+        switch box.id {
+        case .placeholder(let name, let state):
+            jobBox(box.id, in: box.id, selected: false, needs: box.needs) {
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 6) {
+                        Image(systemName: state == .notStarted ? "circle.dashed" : "questionmark.diamond")
+                            .accessibilityHidden(true)
+                        Text(name).font(.headline).truncationMode(.middle)
+                    }
+                    Text(state.rawValue).font(.caption)
+                }
+                .lineLimit(1)
+                .foregroundStyle(.secondary)
+            }
+            .accessibilityLabel("\(name), \(state.rawValue)")
+            .help(state == .notStarted ? name :
+                "The host couldn’t match workflow job “\(name)” to jobs in this run. Unmatched jobs appear under Other.")
+        case .matrix(let name):
             let expanded = details.expandedMatrices.contains(name)
             let selected = !expanded && box.contains(details.selectedJobID)
             let summary = box.summary
             VStack(spacing: 6) {
-                button(box.id, in: box.id, selected: selected, needs: box.needs) {
+                jobBox(box.id, in: box.id, selected: selected, needs: box.needs) {
                     withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.18)) {
                         details.activate(box.id)
                     }
@@ -136,13 +154,15 @@ struct ActionJobGraphView<Header: View>: View {
                     }
                 }
             }
-        } else if let job = box.jobs.first {
-            jobButton(job, in: box.id, needs: box.needs)
+        case .job:
+            if let job = box.jobs.first {
+                jobButton(job, in: box.id, needs: box.needs)
+            }
         }
     }
 
     private func jobButton(_ job: ActionJob, in group: Target, needs: [String]) -> some View {
-        button(.job(job.id), in: group, selected: job.id == details.selectedJobID, needs: needs) {
+        jobBox(.job(job.id), in: group, selected: job.id == details.selectedJobID, needs: needs) {
             details.activate(.job(job.id))
         } label: {
             VStack(alignment: .leading, spacing: 4) {
@@ -164,30 +184,35 @@ struct ActionJobGraphView<Header: View>: View {
         .help(job.name)
     }
 
-    private func button<Label: View>(_ id: Target, in group: Target, selected: Bool, needs: [String],
-                                     action: @escaping () -> Void, @ViewBuilder label: () -> Label) -> some View {
+    private func jobBox<Label: View>(_ id: Target, in group: Target, selected: Bool, needs: [String],
+                                     action: (() -> Void)? = nil, @ViewBuilder label: () -> Label) -> some View {
         let shape = RoundedRectangle(cornerRadius: 9)
-        return Button(action: action) {
-            label()
-                .padding(.horizontal, 10)
-                .padding(.vertical, 8)
-                .frame(width: width, alignment: .leading)
-                .frame(minHeight: 54)
-                .background {
-                    shape.fill(.background)
-                    if selected { shape.fill(Color.accentColor.opacity(0.12)) }
-                }
-                .overlay {
-                    shape.strokeBorder(selected || hovered == group ? Color.accentColor : .secondary.opacity(0.45),
-                                       lineWidth: selected ? 2 : 1)
-                }
-                .contentShape(shape)
-                .accessibilityElement(children: .combine)
+        let content = label()
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .frame(width: width, alignment: .leading)
+            .frame(minHeight: 54)
+            .background {
+                shape.fill(.background)
+                if selected { shape.fill(Color.accentColor.opacity(0.12)) }
+            }
+            .overlay {
+                shape.strokeBorder(selected || hovered == group ? Color.accentColor : .secondary.opacity(0.45),
+                                   style: StrokeStyle(lineWidth: selected ? 2 : 1, dash: action == nil ? [5, 3] : []))
+            }
+            .contentShape(shape)
+            .accessibilityElement(children: .combine)
+        return Group {
+            if let action {
+                Button(action: action) { content }.buttonStyle(.plain)
+            } else {
+                content
+            }
         }
-        .buttonStyle(.plain)
         .focusable()
         .focused($focus, equals: id)
         .onKeyPress(keys: [.return, .space], phases: .down) { _ in
+            guard let action else { return .ignored }
             action()
             return .handled
         }
