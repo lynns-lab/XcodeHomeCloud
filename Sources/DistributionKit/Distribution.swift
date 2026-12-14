@@ -102,6 +102,8 @@ package struct DistributionRun: Codable, Identifiable, Sendable {
     package var created = Date()
     package var stage: Stage = .building
     package var waitingReasons: [String]?
+    package var supportsCancellation: Bool?
+    package var cancelled: Bool?
     package var runner: String?
     package var digest: String?
     package var attempts = 0
@@ -111,7 +113,18 @@ package struct DistributionRun: Codable, Identifiable, Sendable {
     package var removed = false
     package var id: UUID { plan.id }
     package var isWaiting: Bool { stage == .building && waitingReasons != nil }
-    package var status: String { isWaiting ? "Waiting for a runner" : stage.rawValue }
+    package var status: String {
+        if cancelled == true { return stage == .interrupted ? "Archive cancelled" : "Upload cancelled" }
+        return isWaiting ? "Waiting for a runner" : stage.rawValue
+    }
+    package var canCancel: Bool { (stage == .building || stage == .preparing) && supportsCancellation == true }
+    package var cancellationNotice: String? {
+        guard stage == .building || stage == .preparing, !canCancel else { return nil }
+        if supportsCancellation == false, let runner {
+            return "Update XcodeHomeRunner on \(runner) to cancel this archive."
+        }
+        return "Update XcodeHomeRunner on the managing Mac to cancel this archive."
+    }
     package var expires: Date { created.addingTimeInterval(Double(plan.environment.retentionDays) * 86_400) }
     package var canUpload: Bool { !removed && (stage == .archived || stage == .failed) && digest != nil }
     package var title: String { "\(plan.delivery == .archive ? "Archive" : "TestFlight") · \(plan.version)" }
@@ -153,6 +166,7 @@ package enum DistributionRequest: Codable, Sendable {
     case remove(Int, UUID)
     case prepare(Int)
     case start(ArchivePlan)
+    case cancel(UUID)
     case upload(UUID, Delivery)
     case check(UUID)
 }
@@ -208,7 +222,8 @@ package final class DistributionManager {
     private(set) var readFailure: String?
     private(set) var warning: String?
     package var issue: String? { readFailure ?? warning }
-    @ObservationIgnored private var active: Task<Void, Never>?
+    @ObservationIgnored private var active: (id: UUID, task: Task<Void, Never>)?
+    @ObservationIgnored private var cancelling = false
     @ObservationIgnored private var checking: Set<UUID> = []
     @ObservationIgnored private var offers: [UUID: (ArchivePlan, Date)] = [:]
     private let service: any DistributionService
@@ -353,8 +368,11 @@ package final class DistributionManager {
             guard try ledger.nextNumber(for: plan.environment, latest: latest) == plan.number else {
                 throw HostSettingsError("The build number changed. Refresh the archive plan.")
             }
-            try begin(DistributionRun(plan: plan, operatorID: id, waitingReasons: []), settings: settings)
+            try begin(DistributionRun(plan: plan, operatorID: id, waitingReasons: [], supportsCancellation: true), settings: settings)
             offers[id] = nil
+        case .cancel(let runID):
+            try await cancel(runID, settings: settings)
+            try requireDashboard(id, settings: settings)
         case .upload(let runID, let mode):
             guard var run = ledger.runs.first(where: { $0.id == runID }), run.canUpload,
                   mode != .archive, run.expires > Date(), run.stage == .archived || mode == run.plan.delivery else {
@@ -364,6 +382,9 @@ package final class DistributionManager {
             run.plan.delivery = mode
             try authorize(run.plan.environment, operatorID: id, settings: settings)
             run.stage = .preparing
+            run.cancelled = nil
+            run.message = nil
+            run.supportsCancellation = true
             try begin(run, settings: settings, dashboard: id)
         case .check(let runID):
             guard let run = ledger.runs.first(where: { $0.id == runID }), run.stage.checksApple else {
@@ -384,13 +405,25 @@ package final class DistributionManager {
         return ledger.history(for: Set(visible.map(\.id)))
     }
 
+    package func cancel(_ id: UUID, settings: any DistributionHost) async throws {
+        guard let active, active.id == id, let run = history(settings: settings).first(where: { $0.id == id }), run.canCancel else {
+            throw HostSettingsError("This archive can no longer be cancelled. Refresh Runs.")
+        }
+        cancelling = true
+        active.task.cancel()
+        await active.task.value
+    }
+
     private func begin(_ run: DistributionRun, settings: any DistributionHost, dashboard: UUID? = nil) throws {
         guard active == nil, settings.isRunning else {
             throw HostSettingsError("The release runner is busy or unavailable. Try again when it is ready.")
         }
         try store(run)
-        active = Task { [self] in
-            defer { active = nil }
+        active = (run.id, Task { [self] in
+            defer {
+                active = nil
+                cancelling = false
+            }
             do {
                 try await execute(run) { env in
                     try authorize(env, operatorID: dashboard ?? run.operatorID, settings: settings)
@@ -404,7 +437,7 @@ package final class DistributionManager {
                 }
                 warning = "Could not save distribution progress. Check the archive and Apple’s upload status. \(error.localizedDescription)"
             }
-        }
+        })
     }
 
     func execute(_ initial: DistributionRun, authorize: (SigningEnvironment) async throws -> Void) async throws {
@@ -413,38 +446,58 @@ package final class DistributionManager {
         let env = run.plan.environment
         if run.stage == .building {
             do {
+                try Task.checkCancellation()
                 try await authorize(env)
+                try Task.checkCancellation()
                 let digest = try await service.build(run.plan, to: path) { progress in
+                    try Task.checkCancellation()
                     switch progress {
                     case .waiting(let reasons):
                         guard reasons != run.waitingReasons else { return }
                         run.waitingReasons = reasons
-                    case .building(let runner):
+                    case .building(let runner, let supportsCancellation):
                         run.waitingReasons = nil
                         run.runner = runner
+                        run.supportsCancellation = supportsCancellation
                     }
                     try self.store(run)
                 }
+                try Task.checkCancellation()
                 run.digest = digest
             } catch {
                 run.waitingReasons = nil
-                run.stage = .buildFailed
-                run.message = error.localizedDescription
+                run.cleanupWarning = (error as? ArchiveFailure)?.cleanupWarning
+                if Task.isCancelled {
+                    run.stage = .interrupted
+                    if cancelling {
+                        run.cancelled = true
+                        run.message = "The archive was cancelled."
+                    }
+                } else {
+                    run.stage = .buildFailed
+                    run.message = error.localizedDescription
+                }
+                do { try artifacts.removeArchive(for: run.id) }
+                catch { run.cleanupWarning = [run.cleanupWarning, error.localizedDescription].compactMap { $0 }.joined(separator: " ") }
                 try store(run)
                 return
             }
             run.stage = run.plan.delivery == .archive ? .archived : .preparing
+            run.supportsCancellation = true
             try store(run)
         }
         guard run.stage == .preparing else { return }
         run.attempts += 1
         run.message = nil
         do {
+            try Task.checkCancellation()
             try await authorize(env)
             guard let digest = run.digest, try await ArtifactStore.digest(path) == digest else {
                 throw HostSettingsError("The archived file changed. Create a new archive.")
             }
+            try Task.checkCancellation()
             try await service.upload(run.plan, file: path, digest: digest) {
+                try Task.checkCancellation()
                 try await authorize(env)
                 try Task.checkCancellation()
                 var sending = run
@@ -455,8 +508,13 @@ package final class DistributionManager {
             run.stage = .processing
         } catch {
             run.message = error.localizedDescription
+            if let warning = (error as? ArchiveFailure)?.cleanupWarning { run.cleanupWarning = warning }
             if run.stage == .preparing {
                 run.stage = .failed
+                if cancelling {
+                    run.cancelled = true
+                    run.message = "The upload was cancelled. You can retry it with this archive."
+                }
                 try store(run)
                 return
             }
@@ -487,8 +545,8 @@ package final class DistributionManager {
     }
 
     package func shutdown() async {
-        active?.cancel()
-        await active?.value
+        active?.task.cancel()
+        await active?.task.value
     }
 
     package func maintain() async {

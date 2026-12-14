@@ -13,9 +13,15 @@ struct SigningView: View {
     @State private var issue: String?
     @State private var confirmRemove = false
     @State private var removing = false
+    @State private var selected: DistributionRun?
 
     private var existing: SigningEnvironment? {
         settings?.distribution.ledger.environments.first { $0.id == repository.id } ?? remote
+    }
+
+    private var archives: [DistributionRun] {
+        guard let settings else { return [] }
+        return settings.distribution.history(settings: settings).filter { $0.plan.environment.id == repository.id }
     }
 
     var body: some View {
@@ -65,9 +71,32 @@ struct SigningView: View {
                         }
                 }
             }
+            if !archives.isEmpty {
+                Section("Archives") {
+                    ForEach(archives) { run in
+                        Button { selected = run } label: {
+                            LabeledContent(run.title, value: run.status)
+                        }
+                    }
+                }
+            }
             if let error = issue ?? settings?.distribution.issue { ErrorText(error) }
         }
         .formStyle(.grouped).textSelection(.enabled).disabled(removing)
+        .sheet(item: $selected) { selection in
+            VStack {
+                if let settings, let run = archives.first(where: { $0.id == selection.id }) {
+                    Form {
+                        ArchiveDetails(run: run, signingMac: HostPane.macName) {
+                            try await settings.distribution.cancel(run.id, settings: settings)
+                        }
+                    }.formStyle(.grouped).textSelection(.enabled)
+                } else {
+                    ContentUnavailableView("Run no longer in history", systemImage: "clock")
+                }
+                Button("Done") { selected = nil }.keyboardShortcut(.defaultAction)
+            }.padding().frame(width: 500, height: 500)
+        }
         .sheet(item: $editing) { entry in
             SigningEditor(repository: repository, entry: entry) { proposed, update in
                 if let settings { try await settings.distribution.apply(proposed, update: update, settings: settings) }

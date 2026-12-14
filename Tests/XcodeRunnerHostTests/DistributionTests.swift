@@ -1,6 +1,7 @@
 import ArtifactStoreKit
 @testable import DistributionKit
 import Foundation
+import Network
 import Testing
 import XcodeRunnerHostProtocol
 import XcodeRunnerHostSupport
@@ -9,7 +10,29 @@ import XcodeRunnerKit
 
 @MainActor @Suite(.timeLimit(.minutes(2)))
 struct DistributionTests {
+    private final class Host: DistributionHost {
+        var isRunning = true
+        var paired: Set<UUID> = []
+        var visible = true
+        func authorizesDashboard(_ id: UUID) -> Bool { paired.contains(id) }
+        func hasPrivateRepository(_ id: Int) -> Bool { visible && id == 17 }
+        func canDistribute(_ environment: SigningEnvironment) -> Bool { hasPrivateRepository(environment.id) }
+        func releaseCommit(_ environment: SigningEnvironment) async throws -> String { "commit" }
+    }
+
     private final class Service: DistributionService {
+        enum Pause { case waiting, building, preparing, sending }
+        var pause: Pause?
+        var paused = false
+
+        private func wait(at step: Pause) async throws {
+            guard pause == step else { return }
+            paused = true
+            defer { paused = false }
+            do { try await waitUntil { pause != step } }
+            catch { throw ArchiveFailure(error, warnings: ["Cleanup deferred."]) }
+        }
+
         var builds = 0
         var uploads = 0
         var status: TestFlightStatus?
@@ -22,16 +45,20 @@ struct DistributionTests {
             builds += 1
             try progress(.waiting(["Studio is offline."]))
             observeProgress?()
+            try await wait(at: .waiting)
             try progress(.building("Private Mac"))
             observeProgress?()
+            try await wait(at: .building)
             try Data(plan.commit.utf8).write(to: file, options: .withoutOverwriting)
             return try await ArtifactStore.digest(file)
         }
 
         func upload(_ plan: ArchivePlan, file: URL, digest: String, willSend: @MainActor () async throws -> Void) async throws {
             if refuse { throw HostSettingsError("No certificate") }
+            try await wait(at: .preparing)
             try await willSend()
             uploads += 1
+            try await wait(at: .sending)
             if disconnect { throw HostLinkError.timedOut }
         }
 
@@ -105,6 +132,166 @@ struct DistributionTests {
         item.recover()
         #expect(item.waitingReasons == nil)
         #expect(item.status == "Archive interrupted")
+    }
+
+    @Test(arguments: [Service.Pause.waiting, .building, .preparing, .sending])
+    private func onlyVisibleArchivesCanBeCancelledBeforeTransfer(_ pause: Service.Pause) async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let ledger = DistributionLedger(environments: [environment()])
+        try JSONEncoder().encode(ledger).write(to: root.appending(path: "Distribution.json"))
+        let service = Service()
+        service.pause = pause
+        let manager = DistributionManager(root: root, service: service)
+        let host = Host()
+        let dashboard = UUID()
+        let other = UUID()
+        host.paired = [dashboard, other]
+        let offer = try await manager.answer(.prepare(17), from: dashboard, settings: host)
+        var plan = try #require(offer.plan)
+        plan.delivery = .standard
+        let started = try await manager.answer(.start(plan), from: dashboard, settings: host)
+        #expect(started.runs.first?.isWaiting == true)
+        try await waitUntil { service.paused }
+        let request = DistributionRequest.cancel(plan.id)
+        await #expect(throws: HostSettingsError.self) { try await manager.answer(request, from: UUID(), settings: host) }
+        host.visible = false
+        await #expect(throws: HostSettingsError.self) { try await manager.answer(request, from: dashboard, settings: host) }
+        host.visible = true
+        if pause == .sending {
+            await #expect(throws: HostSettingsError.self) { try await manager.answer(request, from: dashboard, settings: host) }
+            service.pause = nil
+            try await waitUntil { manager.ledger.runs.first?.stage == .processing }
+            #expect(service.uploads == 1)
+            return
+        }
+        let reply = try await manager.answer(request, from: other, settings: host)
+        let cancelled = try #require(reply.runs.first)
+        #expect(cancelled.status == (pause == .preparing ? "Upload cancelled" : "Archive cancelled"))
+        #expect(cancelled.message?.contains("cancelled") == true)
+        #expect(!cancelled.canCancel && !cancelled.stage.inProgress)
+        #expect(cancelled.canUpload == (pause == .preparing))
+        #expect(cancelled.cleanupWarning == "Cleanup deferred.")
+        #expect(service.uploads == 0)
+        let restored = DistributionManager(root: root, service: service)
+        #expect(restored.ledger.runs.first?.status == cancelled.status)
+        service.pause = nil
+        let next = try await manager.answer(.prepare(17), from: dashboard, settings: host)
+        let proposal = try #require(next.plan)
+        _ = try await manager.answer(.start(proposal), from: dashboard, settings: host)
+        try await waitUntil { manager.ledger.runs.first?.stage == .archived }
+        #expect(manager.ledger.runs.first?.id == proposal.id)
+    }
+
+    @Test func archiveMessagesRemainCompatibleWithEarlierPeers() throws {
+        enum PreviousEvent: Codable { case busy, accepted, bytes(Data), finished(String) }
+        struct PreviousJob: Codable {
+            let project, scheme: String
+            let number: Int
+            let team, bundleID: String
+            let bundleIDs: Set<String>
+            let version: String
+        }
+        enum PreviousRequest: Codable { case buildArchive(PreviousJob) }
+        let job = ArchiveJob(run().plan)
+        let encoder = JSONEncoder()
+        let decoder = JSONDecoder()
+        let previous = try decoder.decode(PreviousRequest.self, from: encoder.encode(HostLinkRequest.buildArchive(job)))
+        let request = try decoder.decode(HostLinkRequest.self, from: encoder.encode(previous))
+        guard case .buildArchive(let old) = request else { Issue.record("Expected an archive request"); return }
+        #expect(old.runID == nil && old.project == job.project)
+        let accepted = try decoder.decode(ArchiveEvent.self, from: encoder.encode(PreviousEvent.accepted))
+        guard case .accepted(nil) = accepted else { Issue.record("Unexpected cancellation support"); return }
+        let reply = try decoder.decode(PreviousEvent.self, from: encoder.encode(ArchiveEvent.accepted(supportsCancellation: true)))
+        guard case .accepted = reply else { Issue.record("Expected acceptance"); return }
+        let finished = try decoder.decode(ArchiveEvent.self, from: encoder.encode(PreviousEvent.finished("digest")))
+        guard case .finished("digest", nil) = finished else { Issue.record("Missing digest"); return }
+        let result = try decoder.decode(PreviousEvent.self, from: encoder.encode(finished))
+        guard case .finished("digest") = result else { Issue.record("Missing legacy digest"); return }
+        var legacy = run()
+        #expect(!legacy.canCancel && legacy.cancellationNotice?.contains("managing Mac") == true)
+        legacy.runner = "Studio"
+        legacy.supportsCancellation = false
+        #expect(!legacy.canCancel && legacy.cancellationNotice?.contains("Studio") == true)
+    }
+
+    @Test(arguments: [true, false])
+    func remoteCancellationAndDisconnectStopTheBuildAndReleaseTheSlot(disconnect: Bool) async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let installation = HostInstallation(homeDirectory: root)
+        let runner = HostSettingsModel(installation: installation,
+            management: HostManagement(store: MemorySecretStore(), name: "Studio", advertises: false),
+            managedMacs: PairedMacs(store: MemorySecretStore(), name: "Studio", role: .manager, browses: false),
+            installedXcodes: { [] })
+        runner.storageDidBecomeAvailable(try installation.initializeStorage())
+        runner.hostState = .running
+        try await runner.pool.configure(maximumConcurrentJobs: 1)
+        let source = root.appending(path: "Source.tar.gz")
+        try FileManager.default.createDirectory(at: root.appending(path: "Project/Project.xcodeproj"), withIntermediateDirectories: true)
+        let tar = Process()
+        tar.executableURL = URL(filePath: "/usr/bin/tar")
+        tar.arguments = ["-czf", source.path, "-C", root.path, "Project"]
+        try tar.run()
+        tar.waitUntilExit()
+        try #require(tar.terminationStatus == 0)
+        let pids = root.appending(path: "pids")
+        let tool = root.appending(path: "xcodebuild")
+        try Data("""
+        #!/bin/sh
+        sleep 90 &
+        echo "$$ $!" > '\(pids.path)'
+        wait
+        """.utf8).write(to: tool)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: tool.path)
+        let pairing = HostPairing(id: UUID(), name: "Studio", key: Data(repeating: 1, count: 32))
+        let mac = PairedMac(pairing: pairing, hostID: UUID())
+        let key = try pairing.symmetricKey
+        let (ports, port) = AsyncStream<NWEndpoint.Port>.makeStream()
+        let listener = Task {
+            try await HostLink.listen(key: key, identity: mac.id.uuidString, advertising: nil,
+                                      ready: { port.yield($0) }, connected: { _ in }) { request, reply, next in
+                guard case .buildArchive(let job) = request else { throw HostLinkError.unexpectedReply }
+                try await runner.acceptArchive(job, xcodebuild: tool.path, next: next, reply: reply)
+            }
+        }
+        defer { listener.cancel() }
+        var iterator = ports.makeAsyncIterator()
+        let endpoint = NWEndpoint.hostPort(host: "127.0.0.1", port: try #require(await iterator.next()))
+        let job = ArchiveJob(run().plan)
+        var ended = false
+        let build = Task {
+            defer { ended = true }
+            if disconnect {
+                try await HostLink.exchange(with: endpoint, key: key, identity: mac.id.uuidString, forOperation: true) { link in
+                    try await link.send(.buildArchive(job))
+                    guard case .archiveEvent(.accepted) = try await link.receive() else { throw HostLinkError.unexpectedReply }
+                    try await link.send(.archiveChunk(Data(contentsOf: source)))
+                    try await link.send(.archiveChunk(Data()))
+                    if case .archiveEvent(.finished(_, let failure)) = try await link.receive(), let failure { throw failure }
+                }
+            } else {
+                _ = try await LocalDistributionService.remote(job, source: source, to: root.appending(path: "result"),
+                                                              mac: mac, endpoint: endpoint) { supported in
+                    #expect(supported)
+                }
+            }
+        }
+        defer { build.cancel() }
+        try await waitUntil { ended || (try? String(contentsOf: pids, encoding: .utf8))?.contains(" ") == true }
+        if ended { try await build.value }
+        let processes = try String(contentsOf: pids, encoding: .utf8).split(whereSeparator: \.isWhitespace).compactMap { Int32($0) }
+        try #require(processes.count == 2)
+        #expect(try await runner.pool.status()?.activeJobCount == 1)
+        build.cancel()
+        if case .failure(let error) = await build.result {
+            if !disconnect { #expect(error is ArchiveFailure) }
+        } else { Issue.record("The cancelled archive succeeded") }
+        try await waitUntil { processes.allSatisfy { kill($0, 0) == -1 && errno == ESRCH } }
+        try await waitUntil { try await runner.pool.status()?.activeJobCount == 0 }
+        let next = try await runner.archiveSlot()
+        try await next.withDescriptor { _ in }
     }
 
     @Test func runnerRequestContainsNoSigningCredentialsOrProfiles() throws {

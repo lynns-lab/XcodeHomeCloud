@@ -1,5 +1,6 @@
 import CryptoKit
 import Darwin
+import DistributionKit
 import Foundation
 import Network
 import OSLog
@@ -522,16 +523,20 @@ final class RemoteOperations {
         guard let storage else { throw HostSettingsError("No build storage available.") }
         try await Self.requireStorage(storage)
         let allocation = try await operationStorage.prepare(in: storage, repository: "Distribution", workflow: false)
+        let value: Value
         do {
-            let value = try await operation(allocation.checkout.url, allocation.lease.fileDescriptor)
-            let warnings = await operationStorage.finish(allocation)
-            for message in warnings { Logger().error("Archive cleanup deferred: \(message, privacy: .private)") }
-            return value
+            value = try await operation(allocation.checkout.url, allocation.lease.fileDescriptor)
         } catch {
             let warnings = await operationStorage.finish(allocation)
             guard !warnings.isEmpty else { throw error }
-            throw HostSettingsError(([error.localizedDescription] + warnings).joined(separator: " "))
+            throw ArchiveFailure(error, warnings: warnings)
         }
+        let warnings = await operationStorage.finish(allocation)
+        if Task.isCancelled && !warnings.isEmpty {
+            throw ArchiveFailure(CancellationError(), warnings: warnings)
+        }
+        for message in warnings { Logger().error("Archive cleanup deferred: \(message, privacy: .private)") }
+        return value
     }
 
     func recoverLeftovers() async {

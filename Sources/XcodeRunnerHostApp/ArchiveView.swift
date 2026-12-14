@@ -205,26 +205,11 @@ struct DistributionDetail: View {
     var body: some View {
         let env = run.plan.environment
         Form {
-            Section(run.title) {
-                LabeledContent("Status", value: run.status)
-                if let reasons = run.waitingReasons, !reasons.isEmpty {
-                    Text(reasons.joined(separator: "\n")).foregroundStyle(.secondary)
-                }
-                LabeledContent("App", value: env.bundleID)
-                LabeledContent("Team", value: env.teamID)
-                LabeledContent("Commit", value: String(run.plan.commit.prefix(12)))
-                LabeledContent("Branch", value: env.branch)
-                LabeledContent("Archive runner", value: run.runner ?? "Automatic · Private")
-                LabeledContent("Signing Mac", value: host.name)
-                LabeledContent("Destination", value: run.plan.delivery.label)
-                LabeledContent("Upload attempts", value: String(run.attempts))
-                if let message = run.message { ErrorText(message) }
-                if let warning = run.cleanupWarning { ErrorText(warning) }
-                if let issue { ErrorText(issue) }
-                if run.digest != nil {
-                    LabeledContent("Archive", value: run.removed ? "Removed" : "Expires \(run.expires.formatted())")
-                }
+            ArchiveDetails(run: run, signingMac: host.name) {
+                _ = try await model.pairing.distribution(.cancel(run.id), on: host)
+                model.refresh += 1
             }
+            if let issue { ErrorText(issue) }
             Section {
                 if run.canUpload && run.expires > Date() {
                     Button(run.stage == .failed ? "Retry Upload…" : "Upload to TestFlight…") { confirmation = run.plan }
@@ -256,6 +241,53 @@ struct DistributionDetail: View {
                 issue = nil
                 model.refresh += 1
             } catch { issue = error.localizedDescription }
+        }
+    }
+}
+
+struct ArchiveDetails: View {
+    let run: DistributionRun
+    let signingMac: String
+    let cancel: () async throws -> Void
+    @State private var cancelling = false
+    @State private var issue: String?
+
+    var body: some View {
+        let env = run.plan.environment
+        Section(run.title) {
+            LabeledContent("Status", value: run.status)
+            if let reasons = run.waitingReasons, !reasons.isEmpty {
+                Text(reasons.joined(separator: "\n")).foregroundStyle(.secondary)
+            }
+            LabeledContent("App", value: env.bundleID)
+            LabeledContent("Team", value: env.teamID)
+            LabeledContent("Commit", value: String(run.plan.commit.prefix(12)))
+            LabeledContent("Branch", value: env.branch)
+            LabeledContent("Archive runner", value: run.runner ?? "Automatic · Private")
+            LabeledContent("Signing Mac", value: signingMac)
+            LabeledContent("Destination", value: run.plan.delivery.label)
+            LabeledContent("Upload attempts", value: String(run.attempts))
+            if let message = run.message {
+                if run.cancelled == true { Text(message).foregroundStyle(.secondary) }
+                else { ErrorText(message) }
+            }
+            if let warning = run.cleanupWarning { ErrorText(warning) }
+            if run.canCancel {
+                Button(run.stage == .preparing ? "Cancel Upload" : "Cancel Archive", role: .destructive) {
+                    Task {
+                        cancelling = true
+                        defer { cancelling = false }
+                        do { try await cancel() }
+                        catch { issue = error.localizedDescription }
+                    }
+                }.disabled(cancelling)
+            } else if let notice = run.cancellationNotice {
+                Text(notice).foregroundStyle(.secondary)
+            }
+            if let issue { ErrorText(issue) }
+            if run.digest != nil {
+                LabeledContent("Archive", value: run.removed ? "Removed" : "Expires \(run.expires.formatted())")
+            }
         }
     }
 }

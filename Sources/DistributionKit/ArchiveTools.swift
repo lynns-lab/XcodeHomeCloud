@@ -18,7 +18,9 @@ package struct ArchiveTools {
         self.lease = lease
     }
 
-    private func command(_ executable: String, _ arguments: [String], step: String, capture: Bool = false, inheriting descriptor: Int32? = nil) async throws -> String {
+    private func command(_ executable: String, _ arguments: [String], step: String, archiveStep: Bool = false,
+                         capture: Bool = false, inheriting descriptor: Int32? = nil) async throws -> String {
+        if archiveStep { try Task.checkCancellation() }
         let log = root.appending(path: "build.log")
         let fd = open(log.path, O_WRONLY | O_TRUNC | O_CREAT | O_NOFOLLOW, 0o600)
         guard fd >= 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
@@ -27,6 +29,10 @@ package struct ArchiveTools {
         if let developer { environment["DEVELOPER_DIR"] = developer }
         var platform = PlatformOptions()
         platform.inheritRemoteOperation(lease, slot: descriptor)
+        if archiveStep {
+            platform.createSession = true
+            platform.teardownSequence = [.send(signal: .kill, toProcessGroup: true, allowedDurationToNextStep: .zero)]
+        }
         let process = try await Subprocess.run(.path(.init(executable)), arguments: .init(arguments),
             environment: .custom(Dictionary(uniqueKeysWithValues: environment.map { (Environment.Key(stringLiteral: $0.key), $0.value) })),
             workingDirectory: .init(root.path), platformOptions: platform,
@@ -51,14 +57,14 @@ package struct ArchiveTools {
                 "DEVELOPMENT_TEAM=\(job.team)", "CODE_SIGNING_ALLOWED=NO", "CURRENT_PROJECT_VERSION=\(job.number)"]
     }
 
-    package func archive(_ job: ArchiveJob, source: URL, zip: URL, slot: Int32) async throws {
+    package func archive(_ job: ArchiveJob, source: URL, zip: URL, slot: Int32, xcodebuild: String = "/usr/bin/xcodebuild") async throws {
         let checkout = root.appending(path: "Source")
         try FileManager.default.createDirectory(at: checkout, withIntermediateDirectories: false)
-        _ = try await command("/usr/bin/tar", ["-xzf", source.path, "-C", checkout.path, "--strip-components", "1"], step: "Open checkout")
+        _ = try await command("/usr/bin/tar", ["-xzf", source.path, "-C", checkout.path, "--strip-components", "1"], step: "Open checkout", archiveStep: true)
         let args = try Self.buildArguments(job, source: checkout, root: root)
-        _ = try await command("/usr/bin/xcodebuild", args, step: "Archive", inheriting: slot)
+        _ = try await command(xcodebuild, args, step: "Archive", archiveStep: true, inheriting: slot)
         try await verify(job, applications: archiveURL.appending(path: "Products/Applications"), signed: false)
-        _ = try await command("/usr/bin/ditto", ["-c", "-k", "--keepParent", archiveURL.path, zip.path], step: "Save archive")
+        _ = try await command("/usr/bin/ditto", ["-c", "-k", "--keepParent", archiveURL.path, zip.path], step: "Save archive", archiveStep: true)
     }
 
     func verify(_ job: ArchiveJob, applications: URL, signed: Bool) async throws {
@@ -153,6 +159,7 @@ extension ArchiveTools {
         let copy = root.appending(path: "Archive.zip")
         try await Self.copyArchive(archive, to: copy, expected: digest)
         let package = try await prepareUpload(plan, zip: copy)
+        try Task.checkCancellation()
         guard try await store.status(plan) == nil else { throw HostSettingsError("The build is already on App Store Connect.") }
         try await upload(package, credentials: store.credentials, willSend: willSend)
     }

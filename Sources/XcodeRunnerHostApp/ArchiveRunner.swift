@@ -9,7 +9,8 @@ import XcodeRunnerHostSupport
 import XcodeRunnerKit
 
 enum ArchiveEvent: Codable, Sendable {
-    case busy, accepted, bytes(Data), finished(String)
+    case busy, accepted(supportsCancellation: Bool? = nil), bytes(Data)
+    case finished(String?, failure: ArchiveFailure? = nil)
 }
 
 struct LocalDistributionService: DistributionService {
@@ -56,10 +57,10 @@ struct LocalDistributionService: DistributionService {
                     catch { reasons.append("\(mac.name): \(error.localizedDescription)"); continue }
                     try requireDispatch()
                     do {
-                        return try await Self.remote(job, source: tar, to: file, mac: mac, endpoint: endpoint) {
+                        return try await Self.remote(job, source: tar, to: file, mac: mac, endpoint: endpoint) { supportsCancellation in
                             try requireDispatch()
                             guard peers.mac(mac.id) != nil else { throw HostSettingsError("The runner is no longer paired.") }
-                            try progress(.building(mac.name))
+                            try progress(.building(mac.name, supportsCancellation: supportsCancellation))
                         }
                     } catch HostAvailability.busy { busy = true }
                     catch HostAvailability.unavailable(let reason) { reasons.append("\(mac.name): \(reason)") }
@@ -82,42 +83,91 @@ struct LocalDistributionService: DistributionService {
         }
     }
 
-    private static func remote(_ job: ArchiveJob, source: URL, to result: URL, mac: PairedMac, endpoint: NWEndpoint,
-                               beforeTransfer: @escaping @MainActor @Sendable () throws -> Void) async throws -> String {
-        let accepted = Mutex(false)
-        do {
-            return try await HostLink.exchange(with: endpoint, key: mac.pairing.symmetricKey, identity: mac.id.uuidString, forOperation: true) { link in
+    static func remote(_ job: ArchiveJob, source: URL, to result: URL, mac: PairedMac, endpoint: NWEndpoint,
+                       beforeTransfer: @escaping @MainActor @Sendable (Bool) throws -> Void) async throws -> String {
+        enum Phase { case requesting, legacy, running, cancelling }
+        let phase = Mutex(Phase.requesting)
+        let cancel = AsyncStream<Void>.makeStream()
+        // Keep the reply channel open until the runner releases its slot and reports any cleanup failure.
+        let exchange = Task {
+            try await HostLink.exchange(with: endpoint, key: mac.pairing.symmetricKey, identity: mac.id.uuidString, forOperation: true) { link in
                 let reply = try await HostLink.within(HostLink.requestTimeout) {
                     try await link.send(.buildArchive(job))
                     return try await link.receive()
                 }
+                let supportsCancellation: Bool
                 switch reply {
                 case .archiveEvent(.busy): throw HostAvailability.busy
-                case .archiveEvent(.accepted): accepted.withLock { $0 = true }
+                case .archiveEvent(.accepted(let supported)):
+                    supportsCancellation = supported == true && job.runID != nil
                 case .refused(let reason): throw HostAvailability.unavailable(reason)
                 default: throw HostLinkError.unexpectedReply
                 }
-                try await beforeTransfer()
-                try await ArtifactStore.stream(source) { data in try await link.send(.archiveChunk(data)) }
-                try await link.send(.archiveChunk(Data()))
-                let output = try ArtifactStore.output(result)
-                defer { try? output.close() }
-                while true {
-                    switch try await link.receive() {
-                    case .archiveEvent(.bytes(let bytes)): try output.write(contentsOf: bytes)
-                    case .archiveEvent(.finished(let digest)):
-                        try output.synchronize()
-                        guard try await ArtifactStore.digest(result) == digest else { throw HostSettingsError("Archive transfer failed verification.") }
-                        return digest
-                    case .refused(let reason): throw HostSettingsError(reason)
-                    default: throw HostLinkError.unexpectedReply
+                phase.withLock { $0 = supportsCancellation ? .running : .legacy }
+                try await beforeTransfer(supportsCancellation)
+                do {
+                    try await ArtifactStore.stream(source) { data in
+                        if phase.withLock({ $0 == .cancelling }) { throw CancellationError() }
+                        try await link.send(.archiveChunk(data))
                     }
+                    try await link.send(.archiveChunk(Data()))
+                } catch is CancellationError where phase.withLock({ $0 == .cancelling }) {
+                    // Send cancellation below, in order after the last chunk, and read the cleanup result.
+                }
+                guard supportsCancellation, let id = job.runID else { return try await receive(link, to: result) }
+                return try await withThrowingTaskGroup(of: String.self) { group in
+                    defer { group.cancelAll() }
+                    group.addTask { try await receive(link, to: result) }
+                    group.addTask {
+                        for await _ in cancel.stream {
+                            try await HostLink.within(HostLink.requestTimeout) { try await link.send(.distribution(.cancel(id))) }
+                            try await Task.sleep(for: .seconds(60))
+                            throw HostLinkError.timedOut
+                        }
+                        throw CancellationError()
+                    }
+                    return try await group.next()!
                 }
             }
+        }
+        do {
+            return try await withTaskCancellationHandler {
+                try await exchange.value
+            } onCancel: {
+                let notify = phase.withLock { phase in
+                    guard phase == .running else { return false }
+                    phase = .cancelling
+                    return true
+                }
+                if notify { cancel.continuation.yield(()) }
+                else { exchange.cancel() }
+            }
         } catch {
-            try Task.checkCancellation()
-            if accepted.withLock({ $0 }) || error is HostAvailability { throw error }
+            if Task.isCancelled {
+                if phase.withLock({ $0 == .cancelling }), !(error is ArchiveFailure) {
+                    throw ArchiveFailure(error, warnings: ["Could not confirm that \(mac.name) stopped the archive. \(error.localizedDescription)"])
+                }
+                throw error
+            }
+            if phase.withLock({ $0 != .requesting }) || error is HostAvailability { throw error }
             throw HostAvailability.unavailable(error.localizedDescription)
+        }
+    }
+
+    private nonisolated static func receive(_ link: HostLink.Exchange, to result: URL) async throws -> String {
+        let output = try ArtifactStore.output(result)
+        defer { try? output.close() }
+        while true {
+            switch try await link.receive() {
+            case .archiveEvent(.bytes(let bytes)): try output.write(contentsOf: bytes)
+            case .archiveEvent(.finished(let digest, let failure)):
+                if let failure { throw failure }
+                try output.synchronize()
+                guard let digest, try await ArtifactStore.digest(result) == digest else { throw HostSettingsError("Archive transfer failed verification.") }
+                return digest
+            case .refused(let reason): throw HostSettingsError(reason)
+            default: throw HostLinkError.unexpectedReply
+            }
         }
     }
 
@@ -164,38 +214,73 @@ extension HostSettingsModel {
         return slot
     }
 
-    func runArchive(_ job: ArchiveJob, slot: HostExecutionPool.Reservation, source: URL, result: URL) async throws {
+    func runArchive(_ job: ArchiveJob, slot: HostExecutionPool.Reservation, source: URL, result: URL,
+                    xcodebuild: String = "/usr/bin/xcodebuild") async throws {
         guard !isPaused else { throw HostSettingsError("Runner unavailable.") }
         let developer = try distributionDeveloperDirectory()
         try await operations.withArchiveWorkspace { root, lease in
-            try await slot.withDescriptor { descriptor in
-                try await ArchiveTools(root: root, developer: developer, lease: lease)
-                    .archive(job, source: source, zip: result, slot: descriptor)
+            do {
+                try await slot.withDescriptor { descriptor in
+                    try await ArchiveTools(root: root, developer: developer, lease: lease)
+                        .archive(job, source: source, zip: result, slot: descriptor, xcodebuild: xcodebuild)
+                }
+            } catch let failure as HostExecutionCleanupFailure {
+                throw ArchiveFailure(failure.operationError ?? failure, warnings: failure.cleanupErrors.map(\.localizedDescription))
             }
         }
     }
 
-    func acceptArchive(_ job: ArchiveJob, next: @escaping @Sendable () async throws -> HostLinkRequest,
+    func acceptArchive(_ job: ArchiveJob, xcodebuild: String = "/usr/bin/xcodebuild", next: @escaping @Sendable () async throws -> HostLinkRequest,
                        reply: @escaping @Sendable (HostLinkReply) async throws -> Void) async throws {
-        do {
-            let slot = try await archiveSlot()
-            try await operations.withArchiveWorkspace { folder, _ in
-                let source = folder.appending(path: "Source.tar.gz")
-                let result = folder.appending(path: "Archive.zip")
-                let output = try ArtifactStore.output(source)
-                try await reply(.archiveEvent(.accepted))
-                while true {
-                    guard case .archiveChunk(let bytes) = try await HostLink.within(.seconds(60), next) else { throw HostLinkError.unexpectedReply }
-                    if bytes.isEmpty { break }
-                    try output.write(contentsOf: bytes)
+        try await withThrowingTaskGroup(of: String?.self) { group in
+            // Cancelling a pending receive closes the connection. Send the final reply first.
+            defer { group.cancelAll() }
+            let response: HostLinkReply
+            var accepted = false
+            do {
+                let slot = try await archiveSlot()
+                let digest = try await operations.withArchiveWorkspace { folder, _ in
+                    let source = folder.appending(path: "Source.tar.gz")
+                    let result = folder.appending(path: "Archive.zip")
+                    let output = try ArtifactStore.output(source)
+                    try await reply(.archiveEvent(.accepted(supportsCancellation: true)))
+                    accepted = true
+                    while true {
+                        let request = try await HostLink.within(.seconds(60), next)
+                        if case .distribution(.cancel(let id)) = request, id == job.runID { throw CancellationError() }
+                        guard case .archiveChunk(let bytes) = request else { throw HostLinkError.unexpectedReply }
+                        if bytes.isEmpty { break }
+                        try output.write(contentsOf: bytes)
+                    }
+                    try output.close()
+                    group.addTask {
+                        try await self.runArchive(job, slot: slot, source: source, result: result, xcodebuild: xcodebuild)
+                        let digest = try await ArtifactStore.digest(result)
+                        try await ArtifactStore.stream(result) { data in try await reply(.archiveEvent(.bytes(data))) }
+                        return digest
+                    }
+                    group.addTask {
+                        // The manager sends nothing else after the checkout except cancellation.
+                        while case .distribution(.cancel(let id)) = try? await next(), id != job.runID { continue }
+                        return nil
+                    }
+                    if let digest = try await group.next()! { return digest }
+                    group.cancelAll()
+                    _ = try await group.next()
+                    throw CancellationError()
                 }
-                try output.close()
-                try await self.runArchive(job, slot: slot, source: source, result: result)
-                let digest = try await ArtifactStore.digest(result)
-                try await ArtifactStore.stream(result) { data in try await reply(.archiveEvent(.bytes(data))) }
-                try await reply(.archiveEvent(.finished(digest)))
+                response = .archiveEvent(.finished(digest))
+            } catch HostAvailability.busy {
+                response = .archiveEvent(.busy)
+            } catch {
+                let failure = ArchiveFailure(error)
+                if accepted, job.runID != nil {
+                    response = .archiveEvent(.finished(nil, failure: failure))
+                } else {
+                    response = .refused([failure.message, failure.cleanupWarning].compactMap { $0 }.joined(separator: " "))
+                }
             }
-        } catch HostAvailability.busy { try await reply(.archiveEvent(.busy)) }
-        catch { try await reply(.refused(error.localizedDescription)) }
+            try await reply(response)
+        }
     }
 }
