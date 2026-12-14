@@ -58,11 +58,14 @@ package struct ArchiveTools {
         let length = try log.seekToEnd()
         let truncated = length > limit
         try log.seek(toOffset: truncated ? length - limit : 0)
-        guard let bytes = try log.read(upToCount: Int(limit)), !bytes.isEmpty else { return nil }
-        var text = String(decoding: bytes, as: UTF8.self)
-        if truncated, let newline = text.firstIndex(of: "\n"), text.index(after: newline) < text.endIndex {
-            text.removeSubrange(...newline)
+        guard var bytes = try log.read(upToCount: Int(limit)) else { return nil }
+        if truncated {
+            // The missing prefix could contain the credential name used for masking.
+            guard let newline = bytes.firstIndex(of: UInt8(ascii: "\n")) else { return nil }
+            bytes.removeSubrange(...newline)
         }
+        guard !bytes.isEmpty else { return nil }
+        var text = String(decoding: bytes, as: UTF8.self)
         // Build scripts can print credentials even with the shell environment hidden.
         text = text.replacingOccurrences(
             of: #"(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|\z)"#,

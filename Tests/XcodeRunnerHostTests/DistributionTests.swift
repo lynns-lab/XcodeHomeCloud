@@ -271,6 +271,18 @@ struct DistributionTests {
         let tool = root.appending(path: "xcodebuild")
         try Data("#!/bin/sh\n\(script)\n".utf8).write(to: tool)
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: tool.path)
+        let (mac, endpoint, listener) = try await archiveListener { job, reply, next in
+            try await runner.acceptArchive(job, xcodebuild: tool.path, next: next, reply: reply)
+        }
+        return (runner, source, mac, endpoint, listener)
+    }
+
+    private func archiveListener(
+        handle: @escaping @MainActor @Sendable (
+            ArchiveJob, _ reply: @escaping @Sendable (HostLinkReply) async throws -> Void,
+            _ next: @escaping @Sendable () async throws -> HostLinkRequest
+        ) async throws -> Void
+    ) async throws -> (PairedMac, NWEndpoint, Task<Void, any Error>) {
         let pairing = HostPairing(id: UUID(), name: "Studio", key: Data(repeating: 1, count: 32))
         let mac = PairedMac(pairing: pairing, hostID: UUID())
         let key = try pairing.symmetricKey
@@ -279,12 +291,12 @@ struct DistributionTests {
             try await HostLink.listen(key: key, identity: mac.id.uuidString, advertising: nil,
                                       ready: { port.yield($0) }, connected: { _ in }) { request, reply, next in
                 guard case .buildArchive(let job) = request else { throw HostLinkError.unexpectedReply }
-                try await runner.acceptArchive(job, xcodebuild: tool.path, next: next, reply: reply)
+                try await handle(job, reply, next)
             }
         }
         var iterator = ports.makeAsyncIterator()
         let endpoint = NWEndpoint.hostPort(host: "127.0.0.1", port: try #require(await iterator.next()))
-        return (runner, source, mac, endpoint, listener)
+        return (mac, endpoint, listener)
     }
 
     @Test(arguments: [true, false])
@@ -326,12 +338,55 @@ struct DistributionTests {
         #expect(try await runner.pool.status()?.activeJobCount == 1)
         build.cancel()
         if case .failure(let error) = await build.result {
-            if !disconnect { #expect(error is ArchiveFailure) }
+            if !disconnect {
+                let failure = try #require(error as? ArchiveFailure)
+                #expect(failure.cleanupWarning == nil)
+            }
         } else { Issue.record("The cancelled archive succeeded") }
         try await waitUntil { processes.allSatisfy { kill($0, 0) == -1 && errno == ESRCH } }
         try await waitUntil { try await runner.pool.status()?.activeJobCount == 0 }
         let next = try await runner.archiveSlot()
         try await next.withDescriptor { _ in }
+    }
+
+    @Test func remoteCancellationTimesOutWhenTheRunnerStopsReadingTheCheckout() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appending(path: "Source.tar.gz")
+        let file = try ArtifactStore.output(source)
+        try file.truncate(atOffset: 64 * 1024 * 1024)
+        try file.close()
+        var receivedChunk = false
+        let (mac, endpoint, listener) = try await archiveListener { _, reply, next in
+            try await reply(.archiveEvent(.accepted(supportsCancellation: true)))
+            guard case .archiveChunk(let data) = try await next(), !data.isEmpty else { throw HostLinkError.unexpectedReply }
+            receivedChunk = true
+            // Stop reading, but close the connection if the manager never cancels the blocked send.
+            try await Task.sleep(for: .seconds(5))
+            throw HostLinkError.timedOut
+        }
+        defer { listener.cancel() }
+        let timeout = Duration.milliseconds(200)
+        var ended = false
+        let build = Task {
+            defer { ended = true }
+            return try await LocalDistributionService.remote(ArchiveJob(run().plan), source: source, to: root.appending(path: "result"),
+                                                              mac: mac, endpoint: endpoint, cancellationTimeout: timeout) { _ in }
+        }
+        defer { build.cancel() }
+        try await waitUntil { receivedChunk || ended }
+        try #require(receivedChunk)
+        let start = ContinuousClock.now
+        build.cancel()
+        do {
+            _ = try await build.value
+            Issue.record("The cancelled archive succeeded")
+        } catch let failure as ArchiveFailure {
+            let elapsed = ContinuousClock.now - start
+            #expect(elapsed >= timeout && elapsed < .seconds(2))
+            #expect(failure.cleanupWarning == "Could not confirm that Studio stopped the archive. The Mac did not answer.")
+        }
     }
 
     @Test func failedStepOutputSurvivesRemoteCleanupAndIsOnlyFetchedOnDemand() async throws {
@@ -341,7 +396,7 @@ struct DistributionTests {
         let (_, source, mac, endpoint, listener) = try await archiveRunner(at: root, script: """
         pwd > '\(workspace.path)'
         echo "First line"
-        printf '%070000d\\n' 0
+        printf 'TOKEN=%070000d\\n' 0
         echo 'Authorization: Bearer hiddenToken'
         echo 'API_KEY=hiddenValue'
         echo 'PASSWORD=hiddenPassword'
@@ -382,7 +437,7 @@ struct DistributionTests {
         let output = try #require(reply.output)
         #expect(try restored.output(for: failed.id, settings: host) == output)
         #expect(output.contains("Building Project") && output.contains("Project.swift:12: error: missing argument"))
-        #expect(!output.contains("First line") && !output.contains("hidden"))
+        #expect(!output.contains("First line") && !output.contains("hidden") && !output.contains("0000"))
         #expect(output.utf8.count <= 64 * 1024)
         await #expect(throws: HostSettingsError.self) { try await restored.answer(.output(failed.id), from: UUID(), settings: host) }
         host.visible = false
@@ -403,6 +458,25 @@ struct DistributionTests {
         #expect(removed.ledger.runs.first?.removed == true)
         #expect(removed.ledger.runs.first?.output == nil)
         #expect(try !String(contentsOf: file, encoding: .utf8).contains("missing argument"))
+    }
+
+    @Test(arguments: [true, false])
+    func truncatedTokenWithoutAnotherLineHasNoOutput(trailingNewline: Bool) async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (_, source, mac, endpoint, listener) = try await archiveRunner(at: root, script: """
+        printf 'TOKEN=%070000d\(trailingNewline ? "\\n" : "")' 0
+        exit 65
+        """)
+        defer { listener.cancel() }
+        do {
+            _ = try await LocalDistributionService.remote(ArchiveJob(run().plan), source: source, to: root.appending(path: "result"),
+                                                          mac: mac, endpoint: endpoint) { _ in }
+            Issue.record("The failing archive succeeded")
+        } catch let failure as ArchiveFailure {
+            #expect(failure.message.contains("Archive failed"))
+            #expect(failure.output == nil)
+        }
     }
 
     @Test func failureOutputIsLimitedToUnsignedArchiveCommands() async throws {

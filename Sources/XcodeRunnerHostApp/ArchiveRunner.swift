@@ -84,9 +84,18 @@ struct LocalDistributionService: DistributionService {
     }
 
     static func remote(_ job: ArchiveJob, source: URL, to result: URL, mac: PairedMac, endpoint: NWEndpoint,
+                       cancellationTimeout: Duration = HostLink.requestTimeout + .seconds(60),
                        beforeTransfer: @escaping @MainActor @Sendable (Bool) throws -> Void) async throws -> String {
-        enum Phase { case requesting, legacy, running, cancelling }
+        enum Phase: Equatable {
+            case requesting, legacy, running, cancelling(Task<Void, any Error>)
+
+            var cancellationTimer: Task<Void, any Error>? {
+                if case .cancelling(let timer) = self { return timer }
+                return nil
+            }
+        }
         let phase = Mutex(Phase.requesting)
+        defer { phase.withLock { $0.cancellationTimer }?.cancel() }
         let cancel = AsyncStream<Void>.makeStream()
         // Keep the reply channel open until the runner releases its slot and reports any cleanup failure.
         let exchange = Task {
@@ -107,11 +116,11 @@ struct LocalDistributionService: DistributionService {
                 try await beforeTransfer(supportsCancellation)
                 do {
                     try await ArtifactStore.stream(source) { data in
-                        if phase.withLock({ $0 == .cancelling }) { throw CancellationError() }
+                        if phase.withLock({ $0.cancellationTimer != nil }) { throw CancellationError() }
                         try await link.send(.archiveChunk(data))
                     }
                     try await link.send(.archiveChunk(Data()))
-                } catch is CancellationError where phase.withLock({ $0 == .cancelling }) {
+                } catch is CancellationError where phase.withLock({ $0.cancellationTimer != nil }) {
                     // Send cancellation below, in order after the last chunk, and read the cleanup result.
                 }
                 guard supportsCancellation, let id = job.runID else { return try await receive(link, to: result) }
@@ -120,9 +129,7 @@ struct LocalDistributionService: DistributionService {
                     group.addTask { try await receive(link, to: result) }
                     group.addTask {
                         for await _ in cancel.stream {
-                            try await HostLink.within(HostLink.requestTimeout) { try await link.send(.distribution(.cancel(id))) }
-                            try await Task.sleep(for: .seconds(60))
-                            throw HostLinkError.timedOut
+                            try await link.send(.distribution(.cancel(id)))
                         }
                         throw CancellationError()
                     }
@@ -136,7 +143,12 @@ struct LocalDistributionService: DistributionService {
             } onCancel: {
                 let notify = phase.withLock { phase in
                     guard phase == .running else { return false }
-                    phase = .cancelling
+                    // The current chunk may block before the cancellation request can be sent.
+                    let deadline = ContinuousClock.now + cancellationTimeout
+                    phase = .cancelling(Task {
+                        try await Task.sleep(until: deadline)
+                        exchange.cancel()
+                    })
                     return true
                 }
                 if notify { cancel.continuation.yield(()) }
@@ -144,8 +156,9 @@ struct LocalDistributionService: DistributionService {
             }
         } catch {
             if Task.isCancelled {
-                if phase.withLock({ $0 == .cancelling }), !(error is ArchiveFailure) {
-                    throw ArchiveFailure(error, warnings: ["Could not confirm that \(mac.name) stopped the archive. \(error.localizedDescription)"])
+                if phase.withLock({ $0.cancellationTimer != nil }), !(error is ArchiveFailure) {
+                    let cause = exchange.isCancelled ? HostLinkError.timedOut : error
+                    throw ArchiveFailure(cause, warnings: ["Could not confirm that \(mac.name) stopped the archive. \(cause.localizedDescription)"])
                 }
                 throw error
             }
