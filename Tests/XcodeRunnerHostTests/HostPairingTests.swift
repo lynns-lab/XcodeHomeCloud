@@ -1614,7 +1614,7 @@ struct HostPairingTests {
         #expect(relay.listedMacs == [peer.listed])
         #expect(runner.manager?.id == managed.id)
         await dashboard.refresh(shown.id)
-        #expect(dashboard.removalNotice == "Couldn’t confirm disconnection from Mini. If the old pairing is still active, open Settings on Mini, turn on Host and choose Stop Management.")
+        #expect(dashboard.removalNotice == "Couldn’t confirm disconnection from Mini. In Settings on Mini, turn on Host and choose Stop Management.")
         #expect(relay.paneMessage == "Worker: Package service unavailable.")
         dashboard.dismissRemovalNotice()
         await dashboard.refresh(shown.id)
@@ -1628,25 +1628,55 @@ struct HostPairingTests {
         await dashboard.shutDown()
     }
 
-    @Test func pairingARunnerAgainThroughItsHostClearsOnlyItsRemovalNotice() async throws {
+    @Test func managedMacListsRemainCompatibleWithEarlierPeers() throws {
+        struct PreviousMac: Codable {
+            let id: HostPairing.ID
+            let name: String
+            let status: PairedMacs.Status
+            let settings: HostSettingsReport?
+            let readAt: Date?
+            let publicVM: PublicRunnerStatus?
+        }
+        let encoder = PropertyListEncoder()
+        let decoder = PropertyListDecoder()
+        var mac = ManagedMacsReport.Mac(id: UUID(), hostID: UUID(), name: "Mini", status: .notFound, settings: nil, readAt: nil)
+        let previous = try decoder.decode([PreviousMac].self, from: encoder.encode([mac]))
+        #expect(previous.map(\.id) == [mac.id])
+        let restored = try decoder.decode([ManagedMacsReport.Mac].self, from: encoder.encode(previous))
+        mac.hostID = nil
+        #expect(restored == [mac])
+    }
+
+    @Test(arguments: [true, false])
+    func pairingARunnerAgainThroughItsHostClearsOnlyItsRemovalNotice(hadHostID: Bool) async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let host = managedMac(named: "Studio", at: root.appending(path: "Host"))
-        let runner = managedMac(named: "Mini", at: root.appending(path: "Runner"))
+        let store = MemorySecretStore()
+        let runnerRoot = root.appending(path: "Runner")
+        let runner = managedMac(named: "Mini", store: store, at: runnerRoot)
         let other = managedMac(named: "Mini", at: root.appending(path: "Other"))
         let original = try await pair(host.managedMacs, with: runner.management)
         // The host has the runner's last report but no longer has an endpoint for it.
         runner.sampleResources()
+        let session = try #require(runner.resourceHistory.samples.last?.clock?.session)
         host.managedMacs.settings(of: original.id)?.show(HostSettingsReport(runner))
+        await runner.management.shutDown()
         let dashboard = PairedMacs(store: MemorySecretStore(), name: "Laptop", role: .dashboard, browses: false)
         let shown = try await pair(dashboard, with: host.management)
         try await waitUntil { host.management.ports[shown.id] != nil }
         await dashboard.checkStatus(of: shown.id, at: try local(host.management.ports[shown.id]))
         let relay = dashboard.macsManaged(by: shown.id)
+        if !hadHostID {
+            // An older host omitted the Mac ID at removal, even if it updates before pairing again.
+            var previous = host.managedMacsRelay.report(for: shown.id, on: host)
+            previous.macs[0].hostID = nil
+            relay.show(previous)
+        }
         await relay.remove(original.id)
         #expect(runner.management.manager?.id == original.id)
         let notice = try #require(dashboard.removalNotice)
-        #expect(notice.contains("Stop Management"))
+        #expect(notice == host.managedMacs.removalNotice)
 
         relay.discoverPairableMacs()
         try await waitUntil { host.managedMacs.isDiscovering }
@@ -1666,11 +1696,19 @@ struct HostPairingTests {
             await dashboard.refresh(shown.id)
         }
 
+        #expect(other.management.hostID != original.hostID)
         try await add(other, id: "other")
         #expect(dashboard.removalNotice == notice)
         #expect(host.managedMacs.removalNotice != nil)
-        runner.management.stopManagement()
-        try await add(runner, id: "original")
+        let restarted = managedMac(named: "Mini", store: store, at: runnerRoot)
+        #expect(restarted.management.hostID == original.hostID)
+        restarted.management.stopManagement()
+        try await add(restarted, id: "original")
+        #expect(try #require(restarted.resourceHistory.samples.last?.clock?.session) != session)
+        if !hadHostID {
+            #expect(dashboard.removalNotice == notice)
+            dashboard.dismissRemovalNotice()
+        }
         #expect(dashboard.removalNotice == nil)
         #expect(host.managedMacs.removalNotice == nil)
         #expect(relay.paneMessage == nil)
@@ -1678,7 +1716,7 @@ struct HostPairingTests {
         await host.managedMacsRelay.shutDown()
         await host.managedMacs.shutDown()
         await host.management.shutDown()
-        await runner.management.shutDown()
+        await restarted.management.shutDown()
         await other.management.shutDown()
         await dashboard.shutDown()
     }
@@ -2571,6 +2609,7 @@ struct HostPairingTests {
             return
         }
         #expect(inventory.runnerMacs.map(\.name) == [shown.name, managed.name])
+        #expect(inventory.macs.first?.hostID == managed.hostID)
         let pausedSlots = try #require(inventory.runnerMacs.last?.slots)
         #expect(pausedSlots.state == "paused" && pausedSlots.available == 0 && pausedSlots.limit == 2)
         #expect(pausedSlots.active == 0 && pausedSlots.waiting == 0)

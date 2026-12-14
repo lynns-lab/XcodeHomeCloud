@@ -427,6 +427,7 @@ struct HostSettingsBridgeTests {
         // The command names the Mac as the host lists it, and the host passes the change on as for a dashboard.
         let paused = try await HostControl.managed("Managed", on: nil, over: bridge) { .setPaused(true, mac: $0) }
         #expect(paused.id == mac.id && paused.settings?.isPaused == true)
+        #expect(paused.hostID == nil)
         #expect(managed.installation.isPaused())
         let encoder = JSONEncoder()
         let hostStatus = try await HostControl.Status.output(host: nil, mac: nil, over: bridge)
@@ -562,6 +563,7 @@ struct HostSettingsBridgeTests {
         try await find()
         let report = try await pairing.value
         #expect(report.pairedMac?.name == "Managed" && report.macs.map(\.name) == ["Managed"])
+        #expect(report.macs.first?.hostID == nil)
         #expect(managed.management.manager?.name == "Host")
 
         await managed.management.shutDown()

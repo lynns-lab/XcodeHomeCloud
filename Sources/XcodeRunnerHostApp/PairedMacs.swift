@@ -434,8 +434,7 @@ final class PairedMacs: MacList {
 
     enum RemovedMac: Equatable {
         case host
-        case runner(hostID: UUID)
-        case relayedRunner(session: UUID?)
+        case runner(hostID: UUID?)
     }
 
     private var removalNotices: [(mac: RemovedMac, text: String)] = []
@@ -445,14 +444,13 @@ final class PairedMacs: MacList {
         let instruction = switch mac {
         case .host: "In Settings on \(macName), remove \(name) under Dashboards."
         case .runner: "In Settings on \(macName), turn on Host and choose Stop Management."
-        case .relayedRunner:
-            "If the old pairing is still active, open Settings on \(macName), turn on Host and choose Stop Management."
         }
         removalNotices.append((mac, "Couldn’t confirm disconnection from \(macName). \(instruction)"))
     }
 
     // A runner can have only one manager. A new pairing supersedes the old one.
-    func pairedRunner(_ runner: RemovedMac) {
+    func pairedRunner(hostID: UUID) {
+        let runner = RemovedMac.runner(hostID: hostID)
         guard removalNotices.contains(where: { $0.mac == runner }) else { return }
         removalNotices.removeAll { $0.mac == runner }
     }
@@ -892,7 +890,7 @@ final class PairedMacs: MacList {
         }
         for mac in saved where settings[mac.id] == nil {
             settings[mac.id] = PairedMacSettings()
-            if role == .manager { pairedRunner(.runner(hostID: mac.hostID)) }
+            if role == .manager { pairedRunner(hostID: mac.hostID) }
         }
         macs = saved
         if role == .dashboard { dashboardJobs.keepJobs(for: dashboardHost) }
