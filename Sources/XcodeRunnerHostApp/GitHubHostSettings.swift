@@ -343,7 +343,10 @@ final class GitHubHostSettings {
         guard canReloadRepositories else { return }
         if configurationReadError != nil {
             readConfiguration()
-            guard account != nil else { return }
+            guard account != nil else {
+                if configurationReadError == nil { errorMessage = packageAccessError }
+                return
+            }
         }
         await loadRepositories()
     }

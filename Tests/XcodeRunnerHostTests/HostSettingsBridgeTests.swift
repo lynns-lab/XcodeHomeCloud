@@ -300,9 +300,13 @@ struct HostSettingsBridgeTests {
         let record = installation.hostRoot.appending(path: "github-host.json")
         try FileManager.default.createDirectory(at: installation.hostRoot, withIntermediateDirectories: true)
         try Data("invalid".utf8).write(to: record)
+        let transport = GitHubTestTransport([
+            .init(path: "/login/device/code", body: #"{"error":"incorrect_client_credentials","error_description":"The Client ID is incorrect."}"#),
+        ])
+        let client = await transport.client
         let github = GitHubHostSettings(
             installation: installation, pool: HostExecutionPool(directory: installation.poolDirectory),
-            authentication: GitHubAuthentication(clientID: "app", client: .init(), store: MemorySecretStore())
+            client: client, authentication: GitHubAuthentication(clientID: "app", client: client, store: MemorySecretStore())
         )
         let (server, bridge) = serve(host(installation, github: github))
         defer { server.stop() }
@@ -316,9 +320,14 @@ struct HostSettingsBridgeTests {
         #expect(error.message.contains("xcode-runner host github reload"))
         try await HostControl.change(.signOut, on: nil, over: bridge)
 
+        github.signIn(opensBrowser: false)
+        try await waitUntil { !github.isConnecting }
+        #expect(github.report.errorMessage?.contains("The Client ID is incorrect.") == true)
+
         let repository = GitHubRepository(id: 1, fullName: "owner/Existing")
         try GitHubHostConfiguration(repositories: [repository]).save(to: record)
         try await HostControl.change(.reloadRepositories, on: nil, over: bridge)
+        #expect(github.report.errorMessage == nil)
         #expect(github.savedRepositoryIDs == [repository.id])
     }
 
