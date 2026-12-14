@@ -1068,11 +1068,17 @@ struct HostControl: AsyncParsableCommand {
         return (match.id, list.runnerMacs.first { $0.id == match.id && $0.isDedicatedVM }?.publicVM)
     }
 
-    /// Signs the host out or reloads its repositories, and prints its answer. The host reports what went wrong with
-    /// GitHub or the Keychain in its answer, and clears that after either succeeds, so it is the command's failure.
-    @MainActor static func change(_ request: GitHubRequest, on host: PairedMac?) async throws {
-        guard case .github(let report) = try await reply(to: .github(request), on: host) else { throw unexpectedAnswer }
+    /// Prints the host's answer and throws if the requested operation failed.
+    /// Unreadable repository settings prevent a reload but do not prevent sign-out.
+    @MainActor static func change(
+        _ request: GitHubRequest, on host: PairedMac?,
+        over bridge: HostSettingsBridge = .init()
+    ) async throws {
+        guard case .github(let report) = try await reply(to: .github(request), on: host, over: bridge) else { throw unexpectedAnswer }
         try write(report)
+        if case .reloadRepositories = request, let error = report.configurationReadError {
+            throw HostSettingsError("\(error) You can also retry with `xcode-runner host github reload`.")
+        }
         if let error = report.errorMessage { throw HostSettingsError(error) }
     }
 

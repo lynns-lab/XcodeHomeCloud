@@ -287,8 +287,39 @@ struct HostSettingsBridgeTests {
         #expect(try await perform(.read).accountLogin == "owner")
         #expect(try await perform(.signOut).accountLogin == nil)
 
-        // Reloading without a sign-in fails on the host, which says so in its answer for the command to fail with.
-        #expect(try await perform(.reloadRepositories).errorMessage != nil)
+        // Listing repositories on GitHub still requires a sign-in.
+        await #expect(throws: HostSettingsError.self) {
+            try await HostControl.change(.reloadRepositories, on: nil, over: bridge)
+        }
+    }
+
+    @Test func githubReloadFailsUntilTheHostCanReadItsSettings() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let installation = HostInstallation(homeDirectory: root)
+        let record = installation.hostRoot.appending(path: "github-host.json")
+        try FileManager.default.createDirectory(at: installation.hostRoot, withIntermediateDirectories: true)
+        try Data("invalid".utf8).write(to: record)
+        let github = GitHubHostSettings(
+            installation: installation, pool: HostExecutionPool(directory: installation.poolDirectory),
+            authentication: GitHubAuthentication(clientID: "app", client: .init(), store: MemorySecretStore())
+        )
+        let (server, bridge) = serve(host(installation, github: github))
+        defer { server.stop() }
+
+        let error = try await #require(throws: HostSettingsError.self) {
+            try await HostControl.change(.reloadRepositories, on: nil, over: bridge)
+        }
+        let reason = try #require(github.report.configurationReadError)
+        #expect(HostControl.exitCode(for: error).rawValue != 0)
+        #expect(error.message.contains(reason))
+        #expect(error.message.contains("xcode-runner host github reload"))
+        try await HostControl.change(.signOut, on: nil, over: bridge)
+
+        let repository = GitHubRepository(id: 1, fullName: "owner/Existing")
+        try GitHubHostConfiguration(repositories: [repository]).save(to: record)
+        try await HostControl.change(.reloadRepositories, on: nil, over: bridge)
+        #expect(github.savedRepositoryIDs == [repository.id])
     }
 
     @Test func commandsReachAMacThatTheHostManages() async throws {
