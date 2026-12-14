@@ -83,6 +83,9 @@ private struct PublicRunnerSections: View {
                     .accessibilityIdentifier(hosted ? "take-public-jobs" : "take-new-jobs")
                 if paused {
                     Text("Active jobs finish before the runner pauses.").font(.callout).foregroundStyle(.secondary)
+                } else {
+                    Text("Turn this off to let active jobs finish without taking new ones.")
+                        .font(.callout).foregroundStyle(.secondary)
                 }
                 if let error = hosted ? model.vmChangeError : model.pauseError { ErrorText(error) }
             }
@@ -132,13 +135,17 @@ private struct PublicRunnerSections: View {
         }
         if let details = vm.details {
             if let slots = details.slots, !slots.isEmpty, vm.state != .offline {
-                Section("Virtual Machines") {
+                Section {
                     ForEach(slots) { slot in
                         LabeledContent("VM \(slot.number)", value: slot.state.rawValue)
                         if let name = slot.repository { LabeledContent("Repository", value: name) }
                         if let guest = slot.guest { LabeledContent("Preflight cache hits", value: guest.preflight.summary) }
                         if let error = slot.error { ErrorText(error) }
                     }
+                } header: {
+                    Text("Virtual Machines")
+                } footer: {
+                    if slots.contains(where: { $0.guest != nil }) { cacheExplanation }
                 }
             }
             if let storage = details.storage, let target = vm.target {
@@ -146,8 +153,10 @@ private struct PublicRunnerSections: View {
                     ForEach(storage.volumes ?? []) { VolumeUsageRow(volume: $0) }
                     if hosted {
                         LabeledContent("Active folder", value: storage.directory.path)
+                            .help(storage.directory.path)
                         if storage.pending == nil {
                             TextField("New folder", text: $destination, prompt: Text("/Volumes/…"))
+                                .help(destination)
                                 .disabled(model.changingVM)
                             Button("Move VM Storage") {
                                 model.changeVM(.saveStorage(directory: destination), target: target)
@@ -160,14 +169,17 @@ private struct PublicRunnerSections: View {
                             set: { model.editPublicStorage($0, target: target) }
                         ))
                         .accessibilityIdentifier("storage-folder")
+                        .help(model.publicStoragePath)
                         .disabled(!model.canEditPublicStorage)
                     }
                     if let pending = storage.pending {
-                        LabeledContent("New folder") { Text(pending.path).textSelection(.enabled) }
+                        LabeledContent("New folder") { Text(pending.path).textSelection(.enabled) }.help(pending.path)
                         Text(storage.copying ? "Copying and verifying the template…" : "Waiting for active jobs to finish…")
                             .foregroundStyle(.secondary)
                     } else {
-                        if !hosted && model.hasEdits { LabeledContent("Active folder", value: storage.directory.path) }
+                        if !hosted && model.hasEdits {
+                            LabeledContent("Active folder", value: storage.directory.path).help(storage.directory.path)
+                        }
                         Text("Enter a new folder on a local APFS volume with ownership enabled. After active jobs finish, the runner copies and verifies the template. The original stays in place.")
                             .font(.callout).foregroundStyle(.secondary)
                     }
@@ -188,15 +200,18 @@ private struct PublicRunnerSections: View {
             } header: {
                 Text("Per-VM Settings")
             } footer: {
+                if details.guest != nil, details.slots == nil { cacheExplanation }
                 if vm.state == .offline {
                     Text("Last reported \(details.hostSample.time, format: .dateTime).")
-                } else if details.guest != nil {
-                    Text("The cache hit rate comes from the build that checks the VM before it accepts a job.")
                 }
             }
         } else {
             Section("Environment") { Text("Single-use macOS VM") }
         }
+    }
+
+    private var cacheExplanation: Text {
+        Text("The cache hit rate comes from the build that checks the VM before it accepts a job.")
     }
 }
 
@@ -217,12 +232,42 @@ private struct OverviewSection: View {
                 if report.isPaused {
                     Text("\(model.mac.subject) is paused. Its runner services stop after the jobs that they run, and its runners stay registered and appear offline on GitHub.")
                         .font(.callout).foregroundStyle(.secondary)
+                } else {
+                    Text("Turn this off to let active jobs finish without taking new ones. Queued dashboard runs need another eligible Mac or they fail.")
+                        .font(.callout).foregroundStyle(.secondary)
                 }
                 if let error = model.pauseError { ErrorText(error) }
             }
         }
         if let report = model.report, let draft = model.draft {
             @Bindable var draft = draft
+            Section("Runners") {
+                LabeledContent("GitHub runners", value: report.runnerServiceSummary)
+                ForEach(report.runners.filter(\.needsAttention)) { runner in
+                    VStack(alignment: .leading, spacing: 4) {
+                        LabeledContent(runner.name, value: runner.state.rawValue)
+                        if runner.state == .individualService {
+                            Text("This runner uses its individual service. The host does not start another service for it.")
+                                .font(.callout).foregroundStyle(.secondary)
+                        }
+                        if let error = runner.configurationError { ErrorText(error) }
+                    }
+                }
+                if let error = report.runnerScanError { ErrorText(error) }
+                if let labels = report.environmentLabels, !labels.isEmpty {
+                    DisclosureGroup("Environment labels (\(labels.count))") {
+                        Text(labels.joined(separator: ", "))
+                            .multilineTextAlignment(.leading)
+                            .textSelection(.enabled)
+                    }
+                }
+                TextField("Additional labels", text: $draft.runnerLabels, prompt: Text("None"))
+                    .disabled(model.isSaving(.runnerLabels))
+                    .accessibilityIdentifier("runner-labels")
+                    .help("Separate multiple labels with commas.")
+                if let error = report.runnerLabelsReadError { ErrorText(error) }
+                if let error = draft.errors[.runnerLabels] { ErrorText(error) }
+            }
             Section("Concurrency") {
                 TextField("Simulator jobs", text: $draft.pool.capacityInput)
                     .disabled(model.isSaving(.pool))
@@ -253,60 +298,37 @@ private struct OverviewSection: View {
                 if let error = report.defaultPoolError { ErrorText(error) }
                 if let error = draft.errors[.pool] { ErrorText(error) }
                 if let error = report.configurationCleanupError { ErrorText(error) }
-                if let labels = report.environmentLabels, !labels.isEmpty {
-                    LabeledContent("Environment labels") {
-                        Text(labels.joined(separator: ", ")).textSelection(.enabled)
-                    }
-                }
-                TextField("Additional labels", text: $draft.runnerLabels, prompt: Text("None"))
-                    .disabled(model.isSaving(.runnerLabels))
-                    .accessibilityIdentifier("runner-labels")
-                    .help("Separate multiple labels with commas.")
-                if let error = report.runnerLabelsReadError { ErrorText(error) }
-                if let error = draft.errors[.runnerLabels] { ErrorText(error) }
-                runners(report)
             }
         }
     }
+}
 
-    /// How many runner services the Mac has in each state, and the runners that need attention.
-    @ViewBuilder
-    private func runners(_ report: HostSettingsReport) -> some View {
-        if report.runners.isEmpty {
-            LabeledContent("Runners") {
-                if report.hostState == .stillPreparingStorage {
-                    Text("Start after storage preparation")
-                } else {
-                    Text(report.storageError == nil ? "None" : "Not started because storage needs attention")
-                }
-            }
-        } else {
-            LabeledContent("Runners", value: summary(of: report.runners))
+extension HostSettingsReport {
+    var runnerServiceSummary: String {
+        if runners.isEmpty {
+            if hostState == .stillPreparingStorage { return "Start after storage preparation" }
+            return storageError == nil ? "None" : "Not started because storage needs attention"
         }
-        ForEach(report.runners.filter(needsAttention)) { runner in
-            VStack(alignment: .leading, spacing: 4) {
-                LabeledContent(runner.name, value: runner.state.rawValue)
-                if runner.state == .individualService {
-                    Text("This runner uses its individual service. The host does not start another service for it.")
-                        .font(.callout).foregroundStyle(.secondary)
-                }
-                if let error = runner.configurationError { ErrorText(error) }
-            }
-        }
-        if let error = report.runnerScanError { ErrorText(error) }
-    }
-
-    /// The states of the runners with how many are in each, in the order of the first runner in each.
-    private func summary(of runners: [RunnerSettingsRow]) -> String {
         var states: [RunnerServiceState] = []
         for runner in runners where !states.contains(runner.state) { states.append(runner.state) }
-        return states.map { state in "\(runners.count { $0.state == state }) \(state.rawValue.lowercased())" }
+        return states.map { state in state.summary(count: runners.count { $0.state == state }) }
             .joined(separator: " · ")
     }
+}
 
-    /// Whether a runner is listed by name: its service does not do what the Mac's other settings say.
-    private func needsAttention(_ runner: RunnerSettingsRow) -> Bool {
-        runner.configurationError != nil || [.failed, .stopped, .individualService].contains(runner.state)
+private extension RunnerServiceState {
+    func summary(count: Int) -> String {
+        switch self {
+        case .starting: "\(count) starting"
+        case .listening: "\(count) listening for GitHub jobs"
+        case .running: "\(count) running"
+        case .stopped: "\(count) stopped"
+        case .failed: count == 1 ? "1 needs attention" : "\(count) need attention"
+        case .individualService: count == 1 ? "1 individual service" : "\(count) individual services"
+        case .paused: "\(count) paused"
+        case .finishing: count == 1 ? "1 finishing a job" : "\(count) finishing jobs"
+        default: "\(count) \(rawValue)"
+        }
     }
 }
 
@@ -362,6 +384,7 @@ private struct XcodeSection: View {
             if let error = report.xcodeError { ErrorText(error) }
             if let error = draft.errors[.xcode] { ErrorText(error) }
             TextField("Build service", text: $draft.buildService, prompt: Text("None"))
+                .help(draft.buildService)
                 .disabled(model.isSaving(.buildService))
                 .accessibilityIdentifier("build-service")
             if model.canChooseFiles {
@@ -402,6 +425,7 @@ private struct StorageSection: View {
                 }
             }
             TextField("Storage folder", text: $draft.storageDirectory, prompt: Text("Not chosen"))
+                .help(draft.storageDirectory)
                 .accessibilityIdentifier("storage-folder")
                 .disabled(!canEdit)
             // A panel on this Mac cannot choose a folder of another Mac.

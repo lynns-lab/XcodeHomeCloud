@@ -1,5 +1,6 @@
 import CryptoKit
 import Darwin
+import DistributionKit
 import Foundation
 import Network
 import OSLog
@@ -522,16 +523,20 @@ final class RemoteOperations {
         guard let storage else { throw HostSettingsError("No build storage available.") }
         try await Self.requireStorage(storage)
         let allocation = try await operationStorage.prepare(in: storage, repository: "Distribution", workflow: false)
+        let value: Value
         do {
-            let value = try await operation(allocation.checkout.url, allocation.lease.fileDescriptor)
-            let warnings = await operationStorage.finish(allocation)
-            for message in warnings { Logger().error("Archive cleanup deferred: \(message, privacy: .private)") }
-            return value
+            value = try await operation(allocation.checkout.url, allocation.lease.fileDescriptor)
         } catch {
             let warnings = await operationStorage.finish(allocation)
             guard !warnings.isEmpty else { throw error }
-            throw HostSettingsError(([error.localizedDescription] + warnings).joined(separator: " "))
+            throw ArchiveFailure(error, warnings: warnings)
         }
+        let warnings = await operationStorage.finish(allocation)
+        if Task.isCancelled && !warnings.isEmpty {
+            throw ArchiveFailure(CancellationError(), warnings: warnings)
+        }
+        for message in warnings { Logger().error("Archive cleanup deferred: \(message, privacy: .private)") }
+        return value
     }
 
     func recoverLeftovers() async {
@@ -1337,7 +1342,12 @@ extension HostSettingsModel {
             let run = includingManagedMacs ? management.dashboards.first { $0.id == dashboard }.map {
                 HostRun(operation: operation, dashboard: $0)
             } : nil
-            let send = run.map { operations.history.tracking($0, tracksQueue: request != nil, reply: reply) } ?? reply
+            let send: RunHistory.DispatchReply
+            if let run {
+                send = operations.history.trackingDispatch(run, tracksQueue: request != nil, reply: reply)
+            } else {
+                send = { answer, _ in try await reply(answer) }
+            }
             do {
                 try await dispatch(operation, from: dashboard, pending: request, includingManagedMacs: includingManagedMacs,
                                    allowRuntimeDownload: allowRuntimeDownload, next: next, reply: send)
@@ -1357,8 +1367,9 @@ extension HostSettingsModel {
         _ operation: RemoteOperation, from dashboard: HostPairing.ID, pending request: RemoteOperations.Pending?,
         includingManagedMacs: Bool, allowRuntimeDownload: Bool,
         next: @escaping @Sendable () async throws -> HostLinkRequest,
-        reply: @escaping @Sendable (HostLinkReply) async throws -> Void
+        reply send: @escaping RunHistory.DispatchReply
     ) async throws {
+        let reply: @Sendable (HostLinkReply) async throws -> Void = { try await send($0, nil) }
         var expectsRetry = false
         defer { operations.endDispatch(request, expectsRetry: expectsRetry) }
         var busy = false
@@ -1425,7 +1436,7 @@ extension HostSettingsModel {
                                 guard values == nil || self.managedMacs.nativeMacs.contains(where: { $0.id == mac.id }) else {
                                     throw HostSettingsError("The selected runner is no longer paired.")
                                 }
-                                try await self.operations.sendAcceptance(answer, for: request, reply: reply)
+                                try await self.operations.sendAcceptance(answer, for: request) { try await send($0, mac.id) }
                                 return values
                             }
                             catch {

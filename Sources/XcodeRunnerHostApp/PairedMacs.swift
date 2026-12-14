@@ -1189,10 +1189,20 @@ final class PairedMacs: MacList {
     }
 
     func distribution(_ request: DistributionRequest, on host: PairedMac) async throws -> DistributionReport {
-        guard case .distribution(let report) = try await dashboardReply(.distribution(request), from: host) else {
-            throw HostLinkError.unexpectedReply
+        do {
+            guard case .distribution(let report) = try await dashboardReply(.distribution(request), from: host) else {
+                throw HostLinkError.unexpectedReply
+            }
+            return report
+        } catch let error as HostLinkError {
+            // A host that predates cancellation closes the connection when decoding the request.
+            if case .cancel(let id) = request, error.isConnectionFailure,
+               let report = try? await distribution(.list, on: host),
+               let notice = report.runs.first(where: { $0.id == id })?.cancellationNotice {
+                throw HostSettingsError(notice)
+            }
+            throw error
         }
-        return report
     }
 
     func dashboardReply(_ request: HostLinkRequest, from host: PairedMac) async throws -> HostLinkReply {
