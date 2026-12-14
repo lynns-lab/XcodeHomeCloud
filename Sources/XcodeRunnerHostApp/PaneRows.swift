@@ -37,8 +37,8 @@ struct HostStatusRows: View {
         } else {
             LabeledContent("Xcode jobs") { Text(settings.jobSummary).monospacedDigit() }
         }
-        if reason == nil {
-            Text(settings.admissionMessage).font(.callout).foregroundStyle(.secondary)
+        if let message = settings.admissionMessage {
+            Text(message).font(.callout).foregroundStyle(.secondary)
         }
         if let error = settings.storageError, error != reason { ErrorText(error) }
         if let error = settings.poolError, error != reason { ErrorText(error) }
@@ -63,13 +63,18 @@ extension HostSettingsReport {
     var stateTint: NSColor { showsPaused ? .secondaryLabelColor : hostState.tint }
 
     var overviewStatus: SidebarRow.Status {
-        if let warning = runnerSlots.capacityWarning { return .needsAttention(warning) }
+        if poolError != nil || runnerSlots.poolNeedsSetup || (hostState == .running && runnerSlots.state == "unavailable") {
+            return .needsAttention(nil)
+        }
+        if let warning = runnerSlots.capacityWarning(in: self) { return .needsAttention(warning) }
         return .init(symbol: stateSymbol, color: stateTint)
     }
 
     var runnerUnavailableReason: String? {
         guard runnerSlots.state == "unknown" || runnerSlots.state == "unavailable",
+              !runnerSlots.poolNeedsSetup, !runnerSlots.isChecking(in: self),
               runnerSlots.reason != stateTitle else { return nil }
+        if runnerSlots.repeatsPoolError(poolError) { return nil }
         return runnerSlots.activity
     }
 
@@ -79,11 +84,38 @@ extension HostSettingsReport {
         guard count > 0 else { return nil }
         return count == 1 ? "1 GitHub runner needs attention." : "\(count) GitHub runners need attention."
     }
+
+    fileprivate var jobWarnings: [String] {
+        var warnings = [runnerServiceWarning, vmError].compactMap { $0 }
+        if vmSetup != nil, (poolStatus?.configuration.vmCount ?? 0) > 0 {
+            warnings.append("Set Public VMs to Off and save before setting up a new image.")
+        }
+        if let xcodeError { warnings.append(xcodeError) }
+        else if savedXcodeIsMissing { warnings.append("The saved Xcode is no longer installed.") }
+        if let buildServiceError { warnings.append(buildServiceError) }
+        else if savedBuildServiceIsMissing { warnings.append("The saved build service is missing.") }
+        if jobOptionsReadError != nil { warnings.append("Could not read job defaults.") }
+        return warnings
+    }
 }
 
 private extension RunnerSlots {
-    var capacityWarning: String? {
-        state == "unknown" ? "Could not check runner capacity." : nil
+    // The wire format uses "unknown" for a pending read, an unconfigured pool and a failed read.
+    func isChecking(in report: HostSettingsReport?) -> Bool {
+        state == "unknown" && report?.hasLoadedPoolStatus == false && reason == "No runner slot report."
+    }
+
+    var poolNeedsSetup: Bool { state == "unknown" && reason == "No pool status." }
+
+    func repeatsPoolError(_ error: String?) -> Bool {
+        // The settings report adds context to the same underlying error returned by the slot probe.
+        guard state == "unknown", let reason, let error else { return false }
+        return error == reason || error.hasSuffix(": \(reason)")
+    }
+
+    func capacityWarning(in report: HostSettingsReport?) -> String? {
+        guard state == "unknown", !isChecking(in: report) else { return nil }
+        return poolNeedsSetup ? HostSettingsReport.poolSetupMessage : "Could not check runner capacity."
     }
 }
 
@@ -91,6 +123,15 @@ private extension PublicRunnerStatus {
     var needsAttention: Bool {
         guard state != .offline else { return false }
         return state == .failed || details?.slots?.contains { $0.state == .failed } == true
+    }
+
+    var warnings: [String] {
+        guard state != .offline else { return [] }
+        var warnings = needsAttention ? ["A public VM needs attention."] : []
+        for repository in details?.repositories ?? [] {
+            if let error = repository.error { warnings.append("\(repository.fullName): \(error)") }
+        }
+        return warnings
     }
 }
 
@@ -108,8 +149,8 @@ extension RunnerSettingsRow {
 
 /// The title uses the live sample, then the online settings report, then the connection.
 /// A saved pause can mask a startup problem, so the reported host state takes precedence over "Paused".
-/// The icon prioritizes connection problems, then capacity, runner and VM warnings, host state,
-/// pause and normal operation. The warning explains what the title leaves out.
+/// Status flags connection problems and failures that can prevent jobs from starting or finishing.
+/// Warnings exclude pending checks, errors limited to editing settings and deferred cleanup.
 @MainActor
 struct RunnerActivity {
     let sample: RunnerMacStatus?
@@ -122,6 +163,9 @@ struct RunnerActivity {
     private var nativeTitle: String {
         guard let slots else { return connection.title }
         if slots.state == "paused", let report, report.hostState != .running { return report.stateTitle }
+        if slots.isChecking(in: report) { return PairedMacs.Status.checking.title }
+        if slots.poolNeedsSetup { return "Execution pool not configured" }
+        if let error = report?.poolError, slots.repeatsPoolError(error) { return error }
         return slots.activity
     }
 
@@ -151,24 +195,39 @@ struct RunnerActivity {
     }
 
     var status: SidebarRow.Status {
-        func warning(_ message: String) -> String? { message == nativeTitle ? nil : message }
-
-        if connection != .online {
-            let reason = if case .unreachable(let message) = connection { message } else { connection.title }
-            return .init(symbol: connection.systemImage, color: connection.tint, warning: warning(reason))
+        var warnings: [String] = []
+        func add(_ message: String?) {
+            if let message, !warnings.contains(message) { warnings.append(message) }
         }
-        let vmWarning = vm?.needsAttention == true ? "A public VM needs attention." : nil
-        let warnings = [slots?.capacityWarning, report?.runnerServiceWarning, vmWarning].compactMap { $0 }
-        if !warnings.isEmpty || (report?.hostState == .running && slots?.state == "unavailable") {
-            return .needsAttention(warnings.isEmpty ? nil : warnings.joined(separator: " "))
+        let disconnected = connection != .online && connection != .checking
+        if disconnected {
+            if case .unreachable(let reason) = connection { add(reason) }
+            else { add(connection.title) }
+        } else {
+            add(report?.poolError ?? slots?.capacityWarning(in: report))
         }
+        for message in report?.jobWarnings ?? [] { add(message) }
+        for message in vm?.warnings ?? [] { add(message) }
+        let unavailable = slots?.state == "unavailable" && sample?.isDedicatedVM != true
+            && (report?.hostState == .running || (report == nil && connection == .online))
+        let needsAttention = !warnings.isEmpty || unavailable
+        let title = nativeTitle
+        if let report, report.hostState != .running,
+           report.hostState != .waitingForStorage || title != report.stateTitle {
+            add(report.storageError ?? report.stateTitle)
+        }
+        warnings.removeAll { $0 == title }
+        let warning = warnings.isEmpty ? nil : warnings.joined(separator: " ")
+        if disconnected { return .init(symbol: connection.systemImage, color: connection.tint, warning: warning) }
+        if needsAttention { return .needsAttention(warning) }
         if let report, report.hostState != .running {
-            return .init(symbol: report.stateSymbol, color: report.stateTint, warning: warning(report.stateTitle))
+            return .init(symbol: report.stateSymbol, color: report.stateTint, warning: warning)
         }
         if slots?.state == "paused" || (sample?.isDedicatedVM == true && vm?.state == .paused) {
             return .init(symbol: "pause.circle.fill", color: .secondaryLabelColor)
         }
-        return .init(symbol: connection.systemImage, color: connection.tint)
+        let state: PairedMacs.Status = slots?.isChecking(in: report) == true ? .checking : connection
+        return .init(symbol: state.systemImage, color: state.tint)
     }
 }
 

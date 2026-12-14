@@ -16,11 +16,25 @@ struct HostSettingsTests {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         let settings = model(at: root)
         #expect(!settings.hasLoadedPoolStatus)
+        #expect(HostSettingsReport(settings).admissionMessage == "Checking the execution pool…")
         await settings.applyPoolConfiguration()
         #expect(!FileManager.default.fileExists(atPath: settings.pool.directory.path()))
         await settings.trimSimulatorPool()
         #expect(settings.simulatorPoolError == nil)
+        settings.storageDidBecomeAvailable(try settings.installation.initializeStorage(at: root.appending(path: "Active")))
+        settings.hostState = .running
         await settings.refreshPoolStatus()
+        let slots = await settings.readRunnerSlots()
+        let report = HostSettingsReport(settings)
+        #expect(slots.state == "unknown")
+        #expect(report.jobSummary == "Not configured")
+        #expect(report.runnerUnavailableReason == nil)
+        #expect(report.overviewStatus.warning == nil)
+        #expect(report.admissionMessage == "Set a limit to configure the shared execution pool.")
+        let activity = RunnerActivity(sample: nil, report: report)
+        #expect(activity.title == "Execution pool not configured")
+        #expect(activity.status.symbol == "exclamationmark.triangle.fill")
+        #expect(activity.status.warning == report.admissionMessage)
         #expect(settings.hasLoadedPoolStatus)
         #expect(settings.poolStatus == nil)
         #expect(settings.runnerDraft.pool.base.simulatorRetention == .idleTimeout(minutes: 20))
@@ -32,6 +46,7 @@ struct HostSettingsTests {
         #expect(settings.poolStatus?.configuration.maximumConcurrentJobs == 6)
         #expect(settings.poolStatus?.activeJobCount == 0)
         #expect(settings.poolStatus?.waitingJobCount == 0)
+        #expect(HostSettingsReport(settings).admissionMessage == "Each job uses a slot for its workload. A limit of zero disables new jobs for that workload.")
         #expect(settings.pool.directory == settings.installation.poolDirectory)
         try FileManager.default.removeItem(at: root)
     }
@@ -188,7 +203,9 @@ struct HostSettingsTests {
         settings.maximumVMCount = 1
         #expect(controls.vmCount == 1)
         #expect(throws: PublicRunnerControls.Paused.self) { try controls.checkAdmission(slot: 2) }
-        #expect(HostSettingsReport(settings).vmError != nil)
+        let limited = HostSettingsReport(settings)
+        #expect(limited.vmError != nil)
+        #expect(RunnerActivity(sample: nil, report: limited).status.warning == limited.vmError)
         settings.maximumVMCount = 2
         var sampler = RunnerMetricSampler()
         settings.publicVM = .init(repositoryID: 0, repository: nil, state: .waitingForJob,
@@ -277,6 +294,7 @@ struct HostSettingsTests {
         let waiting = window.sidebarGroups.last?.rows.last
         #expect(waiting?.subtitle == "Waiting for storage")
         #expect(waiting?.status?.symbol == "clock")
+        #expect(waiting?.status?.warning == nil)
 
         host.storagePreparationFailed(CocoaError(.fileWriteNoPermission))
         let report = HostSettingsReport(host)
@@ -284,16 +302,17 @@ struct HostSettingsTests {
         let failed = RunnerActivity(sample: sample, report: report)
         #expect(failed.title == "Needs attention")
         #expect(failed.status.symbol == "exclamationmark.triangle.fill")
-        #expect(failed.status.warning == nil)
+        #expect(failed.status.warning == host.storageError)
         #expect(RunnerActivity(sample: sample, report: nil).title == "Paused")
 
         let running = RunnerMacStatus(name: "Host", slots: RunnerSlots(state: "busy", limit: 1, active: 1, waiting: 0))
         let resumed = RunnerActivity(sample: running, report: report)
         #expect(resumed.title == "1 running")
-        #expect(resumed.status.warning == "Needs attention")
+        #expect(resumed.status.warning == host.storageError)
 
         host.setPaused(false)
         #expect(window.sidebarGroups.last?.rows.last?.subtitle == host.storageError)
+        #expect(window.sidebarGroups.last?.rows.last?.status?.warning == nil)
     }
 
     @Test func aFailedSettingsReadLeavesLiveRunnerActivityVisible() {
@@ -301,6 +320,7 @@ struct HostSettingsTests {
         let mac = ListedMac(id: UUID(), name: "Runner")
         let slots = RunnerSlots(state: "busy", limit: 2, active: 2, waiting: 1)
         let sample = RunnerMacStatus(id: mac.id, name: mac.name, slots: slots)
+        #expect(RunnerActivity(sample: sample, report: nil, connection: .checking).status.warning == nil)
         let timeout = RunnerActivity(sample: sample, report: nil, connection: .unreachable("The request timed out."))
         #expect(timeout.title == "2 running · 1 waiting")
         #expect(timeout.status.symbol == "exclamationmark.triangle.fill")
@@ -333,20 +353,37 @@ struct HostSettingsTests {
         host.hostState = .running
         let report = HostSettingsReport(host)
         #expect(report.runnerSlots.state == "unknown")
-        #expect(report.runnerUnavailableReason == "No runner slot report.")
-        #expect(report.overviewStatus == activity.status)
-        #expect(HostWindowModel(settings: host).sidebarGroups.last?.rows.last?.status == activity.status)
+        #expect(report.runnerUnavailableReason == nil)
+        #expect(report.overviewStatus.warning == nil)
+        let initial = HostWindowModel(settings: host).sidebarGroups.last?.rows.last
+        #expect(initial?.subtitle == "Checking…")
+        #expect(initial?.status?.symbol == "circle.dotted")
+        #expect(initial?.status?.warning == nil)
+        #expect(RunnerActivity(sample: activity.sample, report: report).status == activity.status)
+
+        let unavailable = RunnerMacStatus(name: "Host", slots: RunnerSlots(state: "unavailable", reason: "Storage unavailable."))
+        let missingStorage = RunnerActivity(sample: unavailable, report: nil)
+        #expect(missingStorage.title == "Storage unavailable.")
+        #expect(missingStorage.status.symbol == "exclamationmark.triangle.fill")
+        #expect(missingStorage.status.warning == nil)
     }
 
     @Test func aFailedPublicVMExplainsTheWarningAlongsideNativeActivity() {
         let host = model(at: URL.temporaryDirectory.appending(path: UUID().uuidString))
         host.hostState = .running
+        let idle = RunnerSlots(state: "available", available: 1, limit: 1, active: 0, waiting: 0)
+        let sample = RunnerMacStatus(name: "Host", slots: idle)
+        host.vmError = "Could not open the VM image."
+        let unattached = RunnerActivity(sample: sample, report: HostSettingsReport(host))
+        #expect(unattached.title == "Idle")
+        #expect(unattached.status.symbol == "exclamationmark.triangle.fill")
+        #expect(unattached.status.warning == host.vmError)
+
         var sampler = RunnerMetricSampler()
+        host.vmError = nil
         host.publicVM = .init(repositoryID: 0, repository: nil, state: .failed,
             details: .init(cpuCount: 6, memoryBytes: 1024, volumeFreeBytes: nil, guest: nil,
                            hostSample: sampler.sample(), vmCount: 1, hosted: true))
-        let idle = RunnerSlots(state: "available", available: 1, limit: 1, active: 0, waiting: 0)
-        let sample = RunnerMacStatus(name: "Host", slots: idle)
         let activity = RunnerActivity(sample: sample, report: HostSettingsReport(host))
         #expect(activity.title == "Idle · VM needs attention")
         #expect(activity.status.symbol == "exclamationmark.triangle.fill")
@@ -387,10 +424,56 @@ struct HostSettingsTests {
         #expect(stale.status.warning == nil)
 
         vm.details?.slots = [running, .init(number: 2, state: .waitingForJob, guest: nil, error: nil)]
+        vm.details?.receipt = .init(id: UUID(), error: "Could not save the change.")
+        vm.details?.storage = .init(directory: URL(filePath: "/VM"), pending: nil, volumes: nil, copying: false,
+                                   error: "The move failed. The original is still in use.")
         let healthy = RunnerActivity(sample: RunnerMacStatus(name: "Host", slots: idle, publicVM: vm), report: nil)
         #expect(healthy.title == "Idle · 1 VM ready")
         #expect(healthy.status.symbol == "checkmark.circle.fill")
         #expect(healthy.status.warning == nil)
+
+        vm.details?.repositories = [
+            .init(id: 1, fullName: "owner/One", error: nil, readyCount: 1),
+            .init(id: 2, fullName: "owner/Two", error: "Approval missing.", readyCount: 0),
+        ]
+        let partial = RunnerActivity(sample: RunnerMacStatus(name: "Host", slots: idle, publicVM: vm), report: nil)
+        #expect(partial.status.symbol == "exclamationmark.triangle.fill")
+        #expect(partial.status.warning == "owner/Two: Approval missing.")
+    }
+
+    @Test(arguments: ["developer-directory", "build-service-path", "JobDefaults/options.json"])
+    func unreadableJobSettingsNeedAttentionEvenWithFreeSlots(_ path: String) throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let installation = HostInstallation(homeDirectory: root)
+        let file = installation.hostRoot.appending(path: path)
+        try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("invalid".utf8).write(to: file)
+        let host = HostSettingsModel(installation: installation)
+        host.hostState = .running
+        let sample = RunnerMacStatus(name: "Host", slots: RunnerSlots(state: "available", available: 1))
+        let report = HostSettingsReport(host)
+        let activity = RunnerActivity(sample: sample, report: report)
+        #expect(activity.title == "Idle")
+        #expect(activity.status.symbol == "exclamationmark.triangle.fill")
+        let warning = try #require(activity.status.warning)
+        #expect(warning == (report.xcodeError ?? report.buildServiceError ?? "Could not read job defaults."))
+    }
+
+    @Test func missingJobToolsAreReportedTogetherWithServiceProblems() throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let installation = HostInstallation(homeDirectory: root)
+        try installation.saveDeveloperDirectory(root.appending(path: "Xcode.app/Contents/Developer"))
+        try installation.saveBuildServiceExecutableURL(root.appending(path: "BuildService"))
+        let host = HostSettingsModel(installation: installation)
+        host.hostState = .running
+        host.setPaused(true)
+        host.runnerScanError = "Could not read the folder."
+        let activity = RunnerActivity(sample: nil, report: HostSettingsReport(host))
+        #expect(activity.title == "Paused")
+        #expect(activity.status.symbol == "exclamationmark.triangle.fill")
+        #expect(activity.status.warning == "Could not check GitHub runners. The saved Xcode is no longer installed. The saved build service is missing.")
     }
 
     @Test func runnerServiceProblemsLeaveNativeCapacityVisible() async throws {
@@ -400,6 +483,7 @@ struct HostSettingsTests {
         host.storageDidBecomeAvailable(try host.installation.initializeStorage(at: root.appending(path: "Active")))
         host.hostState = .running
         try await host.pool.configure(maximumConcurrentJobs: 3)
+        await host.refreshPoolStatus()
         let slots = await host.readRunnerSlots()
         let sample = RunnerMacStatus(name: "Host", slots: slots)
         let window = HostWindowModel(settings: host)
@@ -411,10 +495,12 @@ struct HostSettingsTests {
         #expect(healthy.runnerServiceSummary == "2 listening for GitHub jobs · 1 paused · 1 finishing a job")
         #expect(healthy.runnerServiceWarning == nil)
         #expect(healthy.runnerUnavailableReason == nil)
+        #expect(healthy.admissionMessage == "New jobs can start while slots are available.")
         #expect(window.sidebarGroups.last?.rows.last?.status?.symbol == healthy.stateSymbol)
         #expect(window.sidebarGroups.last?.rows.last?.subtitle == "Idle")
         host.setPaused(true)
         #expect(window.sidebarGroups.last?.rows.last?.status?.symbol == "pause.circle.fill")
+        #expect(HostSettingsReport(host).admissionMessage == "Runner services stop after the jobs that they run, and no new jobs start.")
         host.setPaused(false)
         host.runners += [runner("E", .failed), runner("F", .stopped), runner("G", .starting, error: "Invalid settings."),
                          runner("H", .individualService)]
@@ -438,7 +524,8 @@ struct HostSettingsTests {
     @Test func reportedSpareSlotsCanBeReservedAlongsideAnOlderWaiter() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
-        let pool = model(at: root).pool
+        let host = model(at: root)
+        let pool = host.pool
         try await pool.configure(maximumConcurrentJobs: 2)
         let older = try await pool.enqueue(requestedAt: Date())
         let slots = RunnerSlots(pool: try await pool.status(), poolError: nil, storageError: nil)
@@ -447,7 +534,11 @@ struct HostSettingsTests {
         let spare = try #require(try await pool.reserveAvailableSlot())
         try await spare.withDescriptor { _ in
             let next = try #require(try await pool.reserve(older))
-            try await next.withDescriptor { _ in () }
+            try await next.withDescriptor { _ in
+                await host.refreshPoolStatus()
+                let message = await MainActor.run { HostSettingsReport(host).admissionMessage }
+                #expect(message == "New jobs wait for an available slot.")
+            }
         }
     }
 
@@ -468,7 +559,7 @@ struct HostSettingsTests {
                     #expect(try await checks.status()?.activeJobCount == 1)
                     await host.refreshPoolStatus()
                     let message = await MainActor.run { HostSettingsReport(host).admissionMessage }
-                    #expect(message.contains("Disabled workloads accept no new jobs"))
+                    #expect(message?.contains("Disabled workloads accept no new jobs") == true)
                     let slots = await host.readRunnerSlots()
                     #expect(slots.workloads?.last?.summary == "Disabled · 1 running · 0 waiting")
                     #expect(try await checks.reserveAvailableSlot() == nil)
@@ -485,6 +576,19 @@ struct HostSettingsTests {
         let simulator = statuses.removeValue(forKey: .simulator)
         let disabled = RunnerSlots(pool: simulator, additional: statuses, poolError: nil, storageError: nil)
         #expect(disabled.activity == "Disabled")
+        host.storagePreparationFailed(CocoaError(.fileWriteNoPermission))
+        await host.refreshPoolStatus()
+        let report = HostSettingsReport(host)
+        #expect(report.runnerUnavailableReason == host.storageError)
+        #expect(report.admissionMessage == "Set a limit above zero to accept jobs.")
+
+        host.vmSetup = VMSetupStatus(error: "Could not verify the image.")
+        #expect(RunnerActivity(sample: nil, report: HostSettingsReport(host)).status.warning == nil)
+        try await base.configureHosted(.init(vmCount: 1))
+        await host.refreshPoolStatus()
+        let vmOnly = HostSettingsReport(host)
+        #expect(vmOnly.admissionMessage == "Only public VM jobs are enabled.")
+        #expect(RunnerActivity(sample: nil, report: vmOnly).status.warning == "Set Public VMs to Off and save before setting up a new image.")
     }
 
     @Test func poolApplySavesCapacityAndRetentionWithoutSavingRepositoryDraft() async throws {
@@ -792,15 +896,31 @@ struct HostSettingsTests {
     @Test func readFailureDoesNotPresentOldStatusAsCurrent() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         let settings = model(at: root)
+        settings.storageDidBecomeAvailable(try settings.installation.initializeStorage(at: root.appending(path: "Active")))
+        settings.hostState = .running
         await settings.refreshPoolStatus()
         await settings.applyPoolConfiguration()
         #expect(settings.poolStatus?.configuration.maximumConcurrentJobs == 4)
+        _ = await settings.readRunnerSlots()
         try FileManager.default.removeItem(at: settings.pool.directory)
         try Data().write(to: settings.pool.directory)
         await settings.refreshPoolStatus()
         #expect(settings.poolStatus == nil)
         #expect(settings.poolError != nil)
-        #expect(HostSettingsReport(settings).admissionMessage == "The execution pool is unavailable.")
+        let report = HostSettingsReport(settings)
+        #expect(report.admissionMessage == nil)
+        let sample = RunnerMacStatus(name: "Host", slots: RunnerSlots(state: "available", available: 1))
+        let activity = RunnerActivity(sample: sample, report: report)
+        #expect(activity.status.symbol == "exclamationmark.triangle.fill")
+        #expect(activity.status.warning == report.poolError)
+        _ = await settings.readRunnerSlots()
+        let unavailable = HostSettingsReport(settings)
+        #expect(unavailable.runnerUnavailableReason == nil)
+        #expect(unavailable.overviewStatus.warning == nil)
+        let failed = RunnerActivity(sample: nil, report: unavailable)
+        #expect(failed.title == unavailable.poolError)
+        #expect(failed.status.warning == nil)
+        #expect(failed.status.symbol == "exclamationmark.triangle.fill")
         try FileManager.default.removeItem(at: root)
     }
 
