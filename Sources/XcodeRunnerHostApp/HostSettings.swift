@@ -211,6 +211,8 @@ extension HostExecutionPool.Status {
 extension HostSettingsReport {
     var workloadStatuses: [String: HostExecutionPool.Status] { additionalPoolStatus }
 
+    var needsXcodePlaceholder: Bool { xcodeError != nil && savedDeveloperDirectory == nil }
+
     /// Whether Save saves every pool setting, because the pool has none saved.
     var isNewPool: Bool { poolStatus == nil && poolError == nil }
 
@@ -300,6 +302,7 @@ struct HostSettingsReport: Codable, Equatable, Sendable {
     let poolStatus: HostExecutionPool.Status?
     let hasLoadedPoolStatus: Bool
     let poolError: String?
+    let defaultPoolError: String?
     let simulatorPoolError: String?
     let configurationCleanupError: String?
     let savedStorageDirectory: URL?
@@ -342,6 +345,7 @@ struct HostSettingsReport: Codable, Equatable, Sendable {
         poolStatus = settings.poolStatus
         hasLoadedPoolStatus = settings.hasLoadedPoolStatus
         poolError = settings.poolError
+        defaultPoolError = settings.defaultPoolError
         simulatorPoolError = settings.simulatorPoolError
         configurationCleanupError = settings.configurationCleanupError
         savedStorageDirectory = settings.savedStorageDirectory
@@ -398,53 +402,69 @@ final class RunnerSettingsDraft {
     var errors: [RunnerSetting: String] = [:]
     var pool = PoolSettingsDraft()
 
-    // The same empty input can mean an unread setting or an explicit choice of the default.
-    @ObservationIgnored var showsPlaceholder: () -> (labels: Bool, xcode: Bool) = { (false, false) }
+    // A paired Mac passes only the values to updateLabels and updateXcode. Its previous report is still
+    // available until both inputs have been updated.
+    @ObservationIgnored weak var paired: PairedMacSettings?
+    private var touched: Set<RunnerSetting> = []
     private var labelsText = ""
     private var xcodePath: String?
-    private var replacingLabels = false
-    private var replacingXcode = false
+
     var runnerLabels: String {
         get { labelsText }
         set {
             labelsText = newValue
-            replacingLabels = showsPlaceholder().labels
+            touched.insert(.runnerLabels)
         }
     }
 
-    // The picker uses nil for System selection. An empty string cannot name a developer directory.
-    static let keepSavedXcode = ""
+    private var localXcodePlaceholder = false
     var selectedXcode: String? {
         get {
-            if xcodePath == nil, !replacingXcode, showsPlaceholder().xcode { return Self.keepSavedXcode }
-            return xcodePath
+            if xcodePath != nil || touched.contains(.xcode) { return xcodePath }
+            let keep = paired?.report?.needsXcodePlaceholder ?? localXcodePlaceholder
+            return keep ? MacPaneModel.XcodeChoice.keepSaved.id : nil
         }
         set {
-            if newValue == Self.keepSavedXcode {
-                xcodePath = nil
-                replacingXcode = false
-                errors[.xcode] = nil
-            } else {
-                xcodePath = newValue
-                replacingXcode = showsPlaceholder().xcode
-            }
+            let keep = newValue == MacPaneModel.XcodeChoice.keepSaved.id
+            xcodePath = keep ? nil : newValue
+            if keep { touched.remove(.xcode) } else { touched.insert(.xcode) }
         }
     }
 
     var buildService = ""
     var storageDirectory = ""
 
-    // This Mac only supplies successful reads. A paired Mac can repeat a placeholder across reports.
-    func updateLabels(from previous: [String], to saved: [String], confirmed: Bool = false) {
-        let keepEdit = replacingLabels && (confirmed || showsPlaceholder().labels)
-        if !keepEdit, runnerLabels == RunnerLabels.text(previous) { labelsText = RunnerLabels.text(saved) }
-        replacingLabels = keepEdit && !confirmed && previous == saved
+    func resetLabels(to labels: [String]) {
+        labelsText = RunnerLabels.text(labels)
+        touched.remove(.runnerLabels)
     }
 
-    func updateXcode(from previous: URL?, to saved: URL?, confirmed: Bool = false) {
-        let keepEdit = replacingXcode && (confirmed || showsPlaceholder().xcode)
-        if !keepEdit, xcodePath == previous?.path(percentEncoded: false) { xcodePath = saved?.path(percentEncoded: false) }
-        replacingXcode = keepEdit && !confirmed && previous == saved
+    func resetXcode(to directory: URL?) {
+        xcodePath = directory?.path(percentEncoded: false)
+        touched.remove(.xcode)
+    }
+
+    func updateLabels(from previous: [String], to saved: [String], wasUnreadable: Bool = false) {
+        let pairedReadFailed = paired?.report?.runnerLabelsReadError != nil
+        if pairedReadFailed, previous == saved { return }
+        let edited = touched.remove(.runnerLabels) != nil
+        if edited, wasUnreadable || pairedReadFailed { return }
+        if labelsText == RunnerLabels.text(previous) { labelsText = RunnerLabels.text(saved) }
+    }
+
+    func updateXcode(from previous: URL?, to saved: URL?, wasUnreadable: Bool = false) {
+        localXcodePlaceholder = false
+        let pairedReadFailed = paired?.report?.xcodeError != nil
+        if pairedReadFailed, previous == saved { return }
+        let edited = touched.remove(.xcode) != nil
+        if edited, wasUnreadable || pairedReadFailed { return }
+        if xcodePath == previous?.path(percentEncoded: false) { xcodePath = saved?.path(percentEncoded: false) }
+    }
+
+    func xcodeReadFailed(previous: URL?) {
+        // An edit that already matched the last successful read must not replace the unread record.
+        if xcodePath == previous?.path(percentEncoded: false) { touched.remove(.xcode) }
+        localXcodePlaceholder = previous == nil
     }
 
     func updateBuildService(from previous: URL?, to saved: URL?) {
@@ -458,10 +478,12 @@ final class RunnerSettingsDraft {
     func editedFields(in report: HostSettingsReport) -> Set<RunnerSetting> {
         var fields: Set<RunnerSetting> = []
         if pool.isEdited { fields.insert(.pool) }
-        if RunnerLabels.parse(runnerLabels) != report.runnerLabels || (report.runnerLabelsReadError != nil && replacingLabels) {
+        if RunnerLabels.parse(runnerLabels) != report.runnerLabels
+            || (report.runnerLabelsReadError != nil && touched.contains(.runnerLabels)) {
             fields.insert(.runnerLabels)
         }
-        if xcodePath != report.savedDeveloperDirectory?.path(percentEncoded: false) || (report.xcodeError != nil && replacingXcode) {
+        if xcodePath != report.savedDeveloperDirectory?.path(percentEncoded: false)
+            || (report.xcodeError != nil && touched.contains(.xcode)) {
             fields.insert(.xcode)
         }
         // An unread build service path can only be replaced by an edit.
@@ -475,10 +497,8 @@ final class RunnerSettingsDraft {
     func revert(to report: HostSettingsReport) {
         errors.removeAll()
         pool.revert()
-        labelsText = RunnerLabels.text(report.runnerLabels)
-        xcodePath = report.savedDeveloperDirectory?.path(percentEncoded: false)
-        replacingLabels = false
-        replacingXcode = false
+        resetLabels(to: report.runnerLabels)
+        resetXcode(to: report.savedDeveloperDirectory)
         buildService = report.savedBuildService?.path(percentEncoded: false) ?? ""
         storageDirectory = report.savedStorageDirectory?.path(percentEncoded: false) ?? ""
     }
@@ -531,7 +551,7 @@ final class HostSettingsModel {
     private(set) var pauseError: String?
     var registeredEnvironmentLabels: [String] = []
     private(set) var runnerLabels: [String] = [] {
-        didSet { runnerDraft.updateLabels(from: oldValue, to: runnerLabels, confirmed: true) }
+        didSet { runnerDraft.updateLabels(from: oldValue, to: runnerLabels, wasUnreadable: runnerLabelsReadError != nil) }
     }
     private(set) var runnerLabelsReadError: String?
     let runnerDraft = RunnerSettingsDraft()
@@ -577,6 +597,7 @@ final class HostSettingsModel {
     private(set) var additionalPoolStatus: [String: HostExecutionPool.Status] = [:]
     private(set) var poolStatus: HostExecutionPool.Status?
     private(set) var poolError: String?
+    private(set) var defaultPoolError: String?
     private(set) var simulatorPoolError: String?
     private(set) var configurationCleanupError: String?
     private(set) var hasLoadedPoolStatus = false
@@ -594,7 +615,7 @@ final class HostSettingsModel {
         didSet { runnerDraft.updateStorage(from: oldValue, to: savedStorageDirectory) }
     }
     private(set) var savedDeveloperDirectory: URL? {
-        didSet { runnerDraft.updateXcode(from: oldValue, to: savedDeveloperDirectory, confirmed: true) }
+        didSet { runnerDraft.updateXcode(from: oldValue, to: savedDeveloperDirectory, wasUnreadable: xcodeError != nil) }
     }
     private(set) var installedXcodes: [InstalledXcode] = []
     private(set) var savedXcodeIsMissing = false
@@ -681,9 +702,6 @@ final class HostSettingsModel {
         self.managedMacs = managedMacs ?? PairedMacs(
             store: KeychainSecretStore.managedMacs(hostRoot: installation.hostRoot), name: HostPane.macName, role: .manager
         )
-        runnerDraft.showsPlaceholder = { [weak self] in
-            (self?.runnerLabelsReadError != nil, self?.xcodeError != nil && self?.savedDeveloperDirectory == nil)
-        }
         refreshStorageSelection()
         refreshJobOptions()
         refreshXcodes()
@@ -742,7 +760,7 @@ final class HostSettingsModel {
             runnerLabels = try installation.runnerLabels()
             runnerLabelsReadError = nil
         } catch {
-            runnerLabelsReadError = "Could not read the runner labels: \(error.localizedDescription) Save new labels to replace them. To clear them, type a label and delete it before saving."
+            runnerLabelsReadError = "Could not read the runner labels: \(error.localizedDescription) Save new labels to replace them."
         }
     }
 
@@ -757,7 +775,7 @@ final class HostSettingsModel {
             let wasUnreadable = runnerLabelsReadError != nil
             try saveRunnerLabels(RunnerLabels.parse(runnerDraft.runnerLabels))
             runnerDraft.errors[.runnerLabels] = nil
-            runnerDraft.runnerLabels = RunnerLabels.text(runnerLabels)
+            runnerDraft.resetLabels(to: runnerLabels)
             if wasUnreadable || runnerLabels != previous { await github.synchronize() }
         } catch {
             runnerDraft.errors[.runnerLabels] = error.localizedDescription
@@ -892,6 +910,7 @@ final class HostSettingsModel {
             savedDeveloperDirectory = try installation.developerDirectory()
             xcodeError = nil
         } catch {
+            if xcodeError == nil { runnerDraft.xcodeReadFailed(previous: savedDeveloperDirectory) }
             xcodeError = "Could not read the saved Xcode: \(error.localizedDescription) To replace it, choose an Xcode or “System selection” and click Save."
         }
         // The saved Xcode can be one that is not listed, such as a path through a symbolic link.
@@ -909,7 +928,7 @@ final class HostSettingsModel {
             let previous = savedDeveloperDirectory
             let wasUnreadable = xcodeError != nil
             try saveDeveloperDirectory(runnerDraft.selectedXcode)
-            runnerDraft.selectedXcode = savedDeveloperDirectory?.path(percentEncoded: false)
+            runnerDraft.resetXcode(to: savedDeveloperDirectory)
             runnerDraft.errors[.xcode] = nil
             if wasUnreadable || savedDeveloperDirectory != previous { await github.synchronize() }
         } catch {
@@ -1064,9 +1083,10 @@ final class HostSettingsModel {
             if saved?.macOSJobs == nil || saved?.checkJobs == nil {
                 try await pool.configureHosted(defaultMaximum: HostInstallation.defaultMaximumConcurrentJobs)
             }
+            defaultPoolError = nil
         } catch is CancellationError {
         } catch {
-            runnerDraft.errors[.pool] = "Could not save the default execution pool settings: \(error.localizedDescription)"
+            defaultPoolError = "Could not save the default execution pool settings: \(error.localizedDescription)"
         }
     }
 
@@ -1190,15 +1210,16 @@ final class HostSettingsModel {
             try storage.checkActive()
             _ = try VMFiles.guestSources(in: storage.directory)
         }
+        let saved: HostExecutionPool.Configuration
         do {
-            let saved = try await pool.configureHosted(changes)
-            vmControls?.hostedCount = saved.vmCount ?? 0
+            saved = try await pool.configureHosted(changes)
             configurationCleanupError = nil
-            return saved
         } catch let failure as HostExecutionPool.ConfigurationCleanupFailure {
-            vmControls?.hostedCount = failure.savedConfiguration.vmCount ?? 0
+            saved = failure.savedConfiguration
             configurationCleanupError = failure.localizedDescription
-            return failure.savedConfiguration
         }
+        defaultPoolError = nil
+        vmControls?.hostedCount = saved.vmCount ?? 0
+        return saved
     }
 }

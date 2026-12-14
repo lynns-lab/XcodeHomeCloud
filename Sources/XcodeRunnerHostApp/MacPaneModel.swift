@@ -72,12 +72,7 @@ final class MacPaneModel: PaneSaving {
         self.relay = relay
         self.registrationsChanged = registrationsChanged
         self.removed = removed
-        if let paired {
-            paired.runnerDraft.showsPlaceholder = { [weak paired] in
-                let report = paired?.report
-                return (report?.runnerLabelsReadError != nil, report?.xcodeError != nil && report?.savedDeveloperDirectory == nil)
-            }
-        }
+        if let paired { paired.runnerDraft.paired = paired }
     }
 
     private var thisMac: HostSettingsModel? {
@@ -222,7 +217,10 @@ final class MacPaneModel: PaneSaving {
 
     /// An Xcode that the Mac's jobs can use.
     struct XcodeChoice: Identifiable, Equatable {
-        /// Names the Xcode to the Mac that saves it.
+        // The picker reserves nil for System selection. A developer directory always has an absolute path.
+        static let keepSaved = Self(id: "keep", title: "Keep saved Xcode")
+
+        /// The developer directory for an Xcode, or the picker-only ID for keeping an unread record.
         let id: String
         let title: String
     }
@@ -234,9 +232,7 @@ final class MacPaneModel: PaneSaving {
         var choices = report.installedXcodes.map {
             XcodeChoice(id: $0.developerDirectory.path(percentEncoded: false), title: $0.name)
         }
-        if report.xcodeError != nil, savedXcode == nil {
-            choices.insert(XcodeChoice(id: RunnerSettingsDraft.keepSavedXcode, title: "Keep saved Xcode"), at: 0)
-        }
+        if report.needsXcodePlaceholder { choices.insert(.keepSaved, at: 0) }
         if let savedXcode, !choices.contains(where: { $0.id == savedXcode }) {
             // People know an Xcode by its app, and a developer directory outside an app only by its path.
             let name = Self.xcodeApplication(at: savedXcode).map { URL(filePath: $0).deletingPathExtension().lastPathComponent }
@@ -341,15 +337,17 @@ final class MacPaneModel: PaneSaving {
     private var fieldsToSave: [RunnerSetting] {
         guard let report, let draft, !isSaving else { return [] }
         var fields = draft.editedFields(in: report)
-        if fields.contains(.pool), !report.canApplyPoolConfiguration || isSaving(.pool) { return [] }
-        let retryPool = report.poolError != nil || draft.errors[.pool] != nil
+        let retryPool = report.poolError != nil || report.defaultPoolError != nil || draft.errors[.pool] != nil
             || report.configurationCleanupError != nil || report.simulatorPoolError != nil
         if retryPool, report.canApplyPoolConfiguration { fields.insert(.pool) }
         if draft.errors[.runnerLabels] != nil { fields.insert(.runnerLabels) }
-        if draft.errors[.xcode] != nil { fields.insert(.xcode) }
+        if draft.errors[.xcode] != nil, draft.selectedXcode != XcodeChoice.keepSaved.id { fields.insert(.xcode) }
         let retryStorage = report.storageError != nil && report.storageReadError == nil
         if retryStorage || draft.errors[.storage] != nil { fields.insert(.storage) }
         if !report.canEditStorage { fields.remove(.storage) }
+        guard !fields.isEmpty else { return [] }
+        if report.isNewPool { fields.insert(.pool) }
+        if fields.contains(.pool), !report.canApplyPoolConfiguration || isSaving(.pool) { return [] }
         // The limit comes first because saving labels can start runner registration.
         return RunnerSetting.allCases.filter { fields.contains($0) && !isSaving($0) }
     }

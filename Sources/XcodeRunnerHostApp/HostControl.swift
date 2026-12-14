@@ -618,7 +618,7 @@ struct HostControl: AsyncParsableCommand {
                 case id, name, status, readAt, buildProvenance, publicVM
                 case vmSetup, maximumVMCount, activeVMJobs, vmError, runnerSlots, resourceSample, additionalPoolStatus, hostState, isPaused
                 case runnerLabels, runnerLabelsReadError, environmentLabels, runners, runnerScanError, poolStatus, hasLoadedPoolStatus
-                case poolError, simulatorPoolError, configurationCleanupError
+                case poolError, defaultPoolError, simulatorPoolError, configurationCleanupError
                 case savedStorageDirectory, activeStorageDirectory, externalVolumes, storageError, storageReadError
                 case savedDeveloperDirectory, installedXcodes, savedXcodeIsMissing, xcodeError
                 case savedBuildService, buildServiceIsMissing, buildServiceError
@@ -665,6 +665,7 @@ struct HostControl: AsyncParsableCommand {
                 try container.encodeIfPresent(report.poolStatus, forKey: .poolStatus)
                 try container.encode(report.hasLoadedPoolStatus, forKey: .hasLoadedPoolStatus)
                 try container.encodeIfPresent(report.poolError, forKey: .poolError)
+                try container.encodeIfPresent(report.defaultPoolError, forKey: .defaultPoolError)
                 try container.encodeIfPresent(report.simulatorPoolError, forKey: .simulatorPoolError)
                 try container.encodeIfPresent(report.configurationCleanupError, forKey: .configurationCleanupError)
                 try container.encodeIfPresent(report.savedStorageDirectory, forKey: .savedStorageDirectory)

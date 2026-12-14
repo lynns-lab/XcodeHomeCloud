@@ -486,10 +486,16 @@ struct HostPairingTests {
         } else {
             pane = MacPaneModel(settings: runner)
         }
+        func refresh() async throws {
+            await runner.refreshPoolStatus()
+            if let mac = pane.listedMac {
+                await macs.checkStatus(of: mac.id, at: try local(runner.management.managementPort))
+            }
+        }
         let draft = try #require(pane.draft)
         let labelsError = try #require(pane.report?.runnerLabelsReadError)
         let xcodeError = try #require(pane.report?.xcodeError)
-        #expect(labelsError.contains("Save new labels to replace them."))
+        #expect(labelsError.hasSuffix("Save new labels to replace them."))
         #expect(xcodeError.contains("System selection"))
         #expect(!pane.canSave)
         draft.pool.capacityInput = "2"
@@ -531,11 +537,35 @@ struct HostPairingTests {
 
         // A later read failure must not retry the selection that was already saved.
         try unreadable.write(to: developer)
-        await runner.refreshPoolStatus()
-        if let mac = pane.listedMac {
-            await macs.checkStatus(of: mac.id, at: try local(runner.management.managementPort))
-        }
+        try await refresh()
         #expect(pane.report?.xcodeError != nil)
+        #expect(!pane.canSave)
+        let path = xcode.developerDirectory.path(percentEncoded: false)
+        #expect(draft.selectedXcode == path)
+        draft.selectedXcode = path
+        try await refresh()
+        #expect(pane.hasEdits && pane.canSave)
+        pane.save()
+        try await waitUntil { !pane.isSaving }
+        #expect(try installation.developerDirectory() == xcode.developerDirectory)
+        #expect(pane.report?.xcodeError == nil)
+        #expect(!pane.canSave)
+
+        // Returning to a readable selection leaves the picker free to follow the next external change.
+        draft.selectedXcode = nil
+        draft.selectedXcode = path
+        #expect(!pane.hasEdits)
+        try installation.saveDeveloperDirectory(nil)
+        try await refresh()
+        #expect(draft.selectedXcode == nil)
+        #expect(!pane.canSave)
+
+        draft.selectedXcode = path
+        draft.selectedXcode = nil
+        try unreadable.write(to: developer)
+        try await refresh()
+        let keep = try #require(pane.xcodeChoices.first { $0.title == "Keep saved Xcode" })
+        #expect(draft.selectedXcode == keep.id)
         #expect(!pane.canSave)
         await runner.management.shutDown()
         await macs.shutDown()

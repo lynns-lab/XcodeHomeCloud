@@ -250,6 +250,7 @@ private struct OverviewSection: View {
                             .font(.callout).foregroundStyle(.secondary)
                     }
                 }
+                if let error = report.defaultPoolError { ErrorText(error) }
                 if let error = draft.errors[.pool] { ErrorText(error) }
                 if let error = report.configurationCleanupError { ErrorText(error) }
                 if let labels = report.environmentLabels, !labels.isEmpty {
