@@ -400,9 +400,16 @@ struct DistributionTests {
         echo 'Authorization: Bearer hiddenToken'
         echo 'API_KEY=hiddenValue'
         echo 'PASSWORD=hiddenPassword'
+        echo 'AWS_SECRET_ACCESS_KEY=hiddenSecret'
+        echo 'AWS_ACCESS_KEY_ID=hiddenKey'
+        echo 'GITHUB_TOKEN: hiddenToken'
+        echo '"clientSecret": "hiddenSecret"'
         printf '%s\\n' 'API_KEY\\=hiddenValue' 'PASSWORD\\:hiddenPassword'
         echo 'tool --token=hiddenToken'
         echo 'tool --token hiddenToken'
+        echo 'tool "--token" "hiddenToken"'
+        echo "tool '--token-file' 'hiddenFile'"
+        echo 'tool --aws-secret-access-key hiddenSecret'
         echo 'tool --auth-token hiddenToken'
         echo 'tool --password hiddenPassword'
         echo '-password hiddenPassword'
@@ -417,6 +424,8 @@ struct DistributionTests {
         echo 'Project.swift:12: error: missing argument' >&2
         echo "error: unexpected token '}'" >&2
         echo "expected ':' after token" >&2
+        echo "cannot find 'secretKey' in scope" >&2
+        echo '/Sources/TokenStore.swift:12:5: error: missing return' >&2
         exit 65
         """)
         defer { listener.cancel() }
@@ -450,6 +459,8 @@ struct DistributionTests {
         #expect(output.contains("Building Project") && output.contains("Project.swift:12: error: missing argument"))
         #expect(output.contains("tool -p argument"))
         #expect(output.contains("error: unexpected token '}'") && output.contains("expected ':' after token"))
+        #expect(output.contains("cannot find 'secretKey' in scope"))
+        #expect(output.contains("/Sources/TokenStore.swift:12:5: error: missing return"))
         #expect(!output.contains("First line") && !output.contains("hidden") && !output.contains("0000"))
         #expect(output.utf8.count <= 64 * 1024)
         await #expect(throws: HostSettingsError.self) { try await restored.answer(.output(failed.id), from: UUID(), settings: host) }
