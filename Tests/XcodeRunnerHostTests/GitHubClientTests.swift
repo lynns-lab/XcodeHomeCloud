@@ -124,6 +124,31 @@ struct GitHubClientTests {
         if case .queuedJobs(let jobs) = decoded { #expect(jobs.isEmpty) }
     }
 
+    @Test func actionsRepliesRemainCompatibleWithPeersWithoutRefreshTiming() throws {
+        enum PreviousReply: Codable {
+            case actionRuns([ActionRun])
+            case actionJobs([ActionJob])
+        }
+        let encoder = JSONEncoder()
+        let decoder = JSONDecoder()
+        let runs = try decoder.decode(HostLinkReply.self, from: encoder.encode(PreviousReply.actionRuns([])))
+        let jobs = try decoder.decode(HostLinkReply.self, from: encoder.encode(PreviousReply.actionJobs([])))
+        guard case .actionRuns(let list, let refresh, let readAt) = runs,
+              case .actionJobs(let details, let status, let conclusion, let next, let checked) = jobs else {
+            throw HostLinkError.unexpectedReply
+        }
+        #expect(list.isEmpty && refresh == nil && readAt == nil)
+        #expect(details.isEmpty && status == nil && conclusion == nil && next == nil && checked == nil)
+
+        let newRuns = HostLinkReply.actionRuns([], refreshAfter: 30, readAt: Date())
+        let newJobs = HostLinkReply.actionJobs([], status: "in_progress", refreshAfter: 10, readAt: Date())
+        guard case .actionRuns(let oldRuns) = try decoder.decode(PreviousReply.self, from: encoder.encode(newRuns)),
+              case .actionJobs(let oldJobs) = try decoder.decode(PreviousReply.self, from: encoder.encode(newJobs)) else {
+            throw HostLinkError.unexpectedReply
+        }
+        #expect(oldRuns.isEmpty && oldJobs.isEmpty)
+    }
+
     @Test func backgroundQueueReadsLeaveQuotaForRunnerRegistration() async throws {
         let reset = String(Int(Date().timeIntervalSince1970) + 3600)
         let path = "/repositories/7/actions/runs"
@@ -199,10 +224,12 @@ struct GitHubClientTests {
         let headers = retryAfter ? ["Retry-After": "10"] : [:]
         let limited = GitHubTestTransport.Reply(path: "/repositories/1/actions/runs", body: #"{"message":"Secondary rate limit"}"#,
                                                status: status, headers: headers)
-        let partial: [GitHubTestTransport.Reply] = [.init(path: limited.path, body: empty), limited]
+        let runs = GitHubTestTransport.Reply(path: limited.path, body: empty)
+        let partial = [runs, limited]
         let other = GitHubTestTransport.Reply(path: "/repositories/2/actions/runs", body: empty)
         let nextRepository = GitHubTestTransport.Reply(path: other.path, body: limited.body, status: status, headers: headers)
-        let client = await GitHubTestTransport(partial + Array(repeating: other, count: 5) + partial + [nextRepository]).client
+        let replies = partial + Array(repeating: other, count: 5) + [runs] + partial + [runs, nextRepository]
+        let client = await GitHubTestTransport(replies).client
         let first = retryAfter ? 10.0 : 60.0
         for (repository, delay) in [(1, first), (1, first * 2), (2, first * 4)] {
             let previous = time.withLock { $0 }
@@ -215,6 +242,9 @@ struct GitHubClientTests {
             }
             if delay == first {
                 #expect(try await client.queuedJobs(repositoryID: 2, accessToken: "fixture", quota: quota).jobs.isEmpty)
+            }
+            if repository == 1 {
+                _ = try await client.actions(in: repository, attempt: nil, accessToken: "fixture", quota: quota, previous: nil)
             }
         }
     }
