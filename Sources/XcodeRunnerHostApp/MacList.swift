@@ -91,11 +91,10 @@ extension MacList {
         }
     }
 
-    func runnerActivityTitle(of mac: ListedMac) -> String {
-        if let vm = settings(of: mac.id)?.publicVM { return vm.state.rawValue }
-        let connection = status(of: mac.id)
-        guard connection == .online else { return connection.title }
-        return settings(of: mac.id)?.report?.runnerActivityTitle ?? "Checking…"
+    func runnerActivity(of id: HostPairing.ID, sample: RunnerMacStatus?) -> RunnerActivity {
+        let connection = status(of: id)
+        let report = connection == .online ? settings(of: id)?.report : nil
+        return RunnerActivity(sample: sample, report: report, connection: connection)
     }
 
     func runnerStatus(of mac: ListedMac) -> RunnerMacStatus {

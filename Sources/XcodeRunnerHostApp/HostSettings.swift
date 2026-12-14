@@ -235,11 +235,13 @@ extension HostSettingsReport {
     /// Whether the host runs and takes no new jobs, which is not a problem to solve.
     var showsPaused: Bool { isPaused && hostState == .running }
 
-    var admissionMessage: String {
+    static let poolSetupMessage = "Set a limit to configure the shared execution pool."
+
+    var admissionMessage: String? {
         if showsPaused { return "Runner services stop after the jobs that they run, and no new jobs start." }
         if !hasLoadedPoolStatus { return "Checking the execution pool…" }
-        if poolError != nil { return "The execution pool is unavailable." }
-        guard let poolStatus else { return "Set a limit to configure the shared execution pool." }
+        if poolError != nil { return nil }
+        guard let poolStatus else { return Self.poolSetupMessage }
         let queues = [poolStatus] + workloadStatuses.values
         if queues.contains(where: { $0.configuration.maximumConcurrentJobs == 0 && $0.activeJobCount > 0 }) {
             return "Existing jobs will finish. Disabled workloads accept no new jobs until you raise their limits."

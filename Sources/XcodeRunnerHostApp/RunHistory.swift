@@ -20,6 +20,8 @@ struct HostRun: Codable, Identifiable, Sendable {
     let target: String?
     let requestedAt: Date
     var runner: String?
+    /// The host's pairing with the managed runner. Local runs and older records have no pairing ID.
+    var runnerID: HostPairing.ID?
     var state: State = .queued
     var startedAt: Date?
     var finishedAt: Date?
@@ -133,12 +135,13 @@ final class RunHistory {
         save()
     }
 
-    func record(_ reply: HostLinkReply, for id: HostRun.ID) {
+    func record(_ reply: HostLinkReply, for id: HostRun.ID, runnerID: HostPairing.ID? = nil) {
         guard let index = runs.firstIndex(where: { $0.id == id }), runs[index].finishedAt == nil else { return }
         var run = runs[index]
         switch reply {
         case .operation(.accepted(_, _, let name)):
             run.runner = name
+            run.runnerID = runnerID
             run.state = .transferring
         case .operation(.output(_, .some(let name))):
             run.runner = name
@@ -162,11 +165,19 @@ final class RunHistory {
         save()
     }
 
-    func tracking(_ run: HostRun, tracksQueue: Bool = true, reply: @escaping @Sendable (HostLinkReply) async throws -> Void)
+    func tracking(_ run: HostRun, reply: @escaping @Sendable (HostLinkReply) async throws -> Void)
         -> @Sendable (HostLinkReply) async throws -> Void {
+        let send = trackingDispatch(run, tracksQueue: true, reply: reply)
+        return { try await send($0, nil) }
+    }
+
+    typealias DispatchReply = @Sendable (HostLinkReply, HostPairing.ID?) async throws -> Void
+
+    func trackingDispatch(_ run: HostRun, tracksQueue: Bool,
+                          reply: @escaping @Sendable (HostLinkReply) async throws -> Void) -> DispatchReply {
         let id = run.id
         if tracksQueue { begin(run) }
-        return { answer in
+        return { answer, runnerID in
             // Without a submission ID, retryable probes cannot be linked to a run.
             if !tracksQueue {
                 switch answer {
@@ -180,7 +191,7 @@ final class RunHistory {
             case .operation(.accepted), .operation(.finished):
                 // A lost acceptance can be retried. A lost final message leaves the transfer incomplete.
                 try await reply(answer)
-                await self.record(answer, for: id)
+                await self.record(answer, for: id, runnerID: runnerID)
             default:
                 await self.record(answer, for: id)
                 try await reply(answer)

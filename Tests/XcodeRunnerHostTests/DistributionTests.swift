@@ -1,4 +1,5 @@
 import ArtifactStoreKit
+import ComputeKit
 @testable import DistributionKit
 import Foundation
 import Network
@@ -77,6 +78,47 @@ struct DistributionTests {
     private func run() -> DistributionRun {
         let plan = ArchivePlan(environment: environment(), commit: String(repeating: "a", count: 40), number: 3, delivery: .archive)
         return DistributionRun(plan: plan, operatorID: UUID())
+    }
+
+    @Test func allRunnersIncludesOnlyTheArchiveStageOfDistribution() {
+        let mac = RunnerMacStatus(name: "Mini", slots: .init(state: "busy"))
+        func rows(for run: DistributionRun) -> RunsByRunner {
+            RunsByRunner(RunReport(runs: [], distributions: [run]), inventory: [mac])
+        }
+        var archive = run()
+        let legacy = rows(for: archive)
+        #expect(legacy.waiting.isEmpty)
+        #expect(legacy.unidentified.map(\.id) == [.distribution(archive.id)])
+        #expect(legacy.unidentified.first?.title == "Archive · 1.0 (3) · owner/Project")
+        #expect(legacy.unidentified.first?.requestedAt == archive.created)
+
+        archive.waitingReasons = []
+        let queued = rows(for: archive)
+        #expect(queued.waiting.map(\.id) == [.distribution(archive.id)])
+        #expect(queued.unidentified.isEmpty && queued.byRunner.isEmpty)
+
+        archive.waitingReasons = nil
+        archive.runner = mac.name
+        let accepted = rows(for: archive)
+        #expect(accepted.byRunner[mac.id]?.map(\.id) == [.distribution(archive.id)])
+        #expect(accepted.waiting.isEmpty && accepted.unidentified.isEmpty)
+
+        archive.stage = .interrupted
+        archive.cancelled = true
+        let cancelled = rows(for: archive)
+        #expect(cancelled.byRunner.isEmpty && cancelled.unidentified.isEmpty && cancelled.waiting.isEmpty)
+
+        var testFlight = run()
+        testFlight.plan.delivery = .standard
+        testFlight.runner = mac.name
+        let assigned = rows(for: testFlight)
+        #expect(assigned.byRunner[mac.id]?.map(\.id) == [.distribution(testFlight.id)])
+        #expect(assigned.byRunner[mac.id]?.first?.title == "TestFlight archive · 1.0 (3) · owner/Project")
+        for stage: DistributionRun.Stage in [.archived, .buildFailed, .preparing, .sending, .processing, .ready] {
+            testFlight.stage = stage
+            let inactive = rows(for: testFlight)
+            #expect(inactive.byRunner.isEmpty && inactive.unidentified.isEmpty && inactive.waiting.isEmpty)
+        }
     }
 
     @Test func archiveShowsWaitReasonsAndRunnerBeforeCompletion() async throws {
