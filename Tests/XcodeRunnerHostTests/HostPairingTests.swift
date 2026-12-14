@@ -2986,7 +2986,9 @@ struct HostPairingTests {
         try FileManager.default.removeItem(at: ignore)
         let job = jobs.submit(plan, to: shown, installation: installation, endpoint: { _ in endpoint })
         browser.selection = .submitted(.mac(job.id))
+        #expect(jobs.quitConfirmation?.message.hasPrefix("1 run you started will stop.") == true)
         await job.task?.value
+        #expect(jobs.quitConfirmation == nil)
         #expect(job.exitCode == 3)
         #expect(job.output.contains("--package=. --scheme=App --destination=platform=macOS"))
         let pending = browser.history(in: [], jobs: jobs.jobs)
@@ -3000,6 +3002,7 @@ struct HostPairingTests {
         #expect(arrived.submissionMessage == nil)
         let file = LocalRun.file(for: job.id, in: installation)
         let local = try JSONDecoder().decode(LocalRun.self, from: Data(contentsOf: file))
+        #expect(!local.usedCommandLine)
         let folder = try #require(local.folders?.first)
         try Data("error: Missing package dependency\n".utf8).write(to: folder.appending(path: "xcodebuild.log"))
         let result = try await ResultFolderView.contents(of: folder, failed: true)
@@ -3026,6 +3029,87 @@ struct HostPairingTests {
         let stopped = try Data(contentsOf: LocalRun.file(for: test.id, in: installation))
         #expect(try JSONDecoder().decode(LocalRun.self, from: stopped).plan?.onlyTesting == "AppTests")
         await host.management.shutDown()
+    }
+
+    @Test func quittingDistinguishesActiveRunsFromResultsBeingDownloadedOrSaved() throws {
+        let confirmation = try #require(DashboardJobs.QuitConfirmation(stages: [nil, .receiving, nil, .unpacking]))
+        #expect(confirmation.message == """
+            2 runs you started will stop.
+
+            Results for 1 run are still downloading. Incomplete downloads are discarded after \(RemoteOperation.keepaliveTimeout.components.seconds) seconds.
+
+            XcodeHomeRunner will finish saving results for 1 run before quitting.
+
+            Runs started from the command line, GitHub Actions jobs and archives the host has accepted keep going.
+            """)
+
+        let transfer = try #require(DashboardJobs.QuitConfirmation(stages: [.receiving, .receiving, .unpacking, .unpacking]))
+        #expect(transfer.message.contains("Results for 2 runs are still downloading."))
+        #expect(transfer.message.contains("finish saving results for 2 runs"))
+        #expect(!transfer.message.contains("will stop"))
+        #expect(DashboardJobs.QuitConfirmation(stages: []) == nil)
+    }
+
+    @Test func onlyCommandLineResultsHaveFoldersWithoutARunPlan() {
+        #expect(LocalRun(folders: [], plan: nil).usedCommandLine)
+        #expect(!LocalRun(folders: nil, plan: nil).usedCommandLine)
+        #expect(!LocalRun(folders: nil, plan: RunPlan()).usedCommandLine)
+    }
+
+    @Test func stopInstructionsIdentifyWhereTheRunStarted() {
+        let dashboard = HostPairing(id: UUID(), name: "Laptop", key: Data())
+        let operation = RemoteOperation(repository: "App", name: "App", directory: "", command: .xcode(.init(.test)))
+        var run = HostRun(operation: operation, dashboard: dashboard)
+        run.runner = "Mini"
+        run.state = .running
+        let other = UUID()
+        #expect(run.stopInstructions(for: dashboard.id, hasDashboardJob: true, local: nil) == nil)
+        #expect(run.stopInstructions(for: dashboard.id, hasDashboardJob: false, local: nil) ==
+            "This run started outside the app on this Mac. To stop it, cancel the original command or task.")
+        #expect(run.stopInstructions(for: other, hasDashboardJob: false, local: nil) ==
+            "This run started from Laptop. To stop it, use that Mac.")
+
+        for local in [LocalRun(folders: nil, plan: RunPlan()), LocalRun(folders: [], plan: nil), LocalRun(folders: nil, plan: nil)] {
+            #expect(run.stopInstructions(for: dashboard.id, hasDashboardJob: false, local: local) == nil)
+        }
+        run.state = .collecting
+        #expect(run.stopInstructions(for: other, hasDashboardJob: false, local: nil) == nil)
+        run.state = .succeeded
+        run.finishedAt = .now
+        #expect(run.stopInstructions(for: dashboard.id, hasDashboardJob: false, local: nil) == nil)
+        #expect(run.stopInstructions(for: other, hasDashboardJob: false, local: nil) == nil)
+    }
+
+    @Test(arguments: ["", "This Mac"])
+    func stopInstructionsDoNotMistakeAnUnnamedDashboardForThisMac(_ name: String) {
+        let dashboard = HostPairing(id: UUID(), name: name, key: Data())
+        let operation = RemoteOperation(repository: "App", name: "App", directory: "", command: .xcode(.init(.build)))
+        let run = HostRun(operation: operation, dashboard: dashboard)
+        #expect(run.stopInstructions(for: UUID(), hasDashboardJob: false, local: nil) ==
+            "This run started from another Mac. To stop it, use that Mac.")
+    }
+
+    @Test func missingResultFoldersCanBeReadAgainAfterRestoringThem() async throws {
+        let folder = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        do {
+            _ = try await ResultFolderView.contents(of: folder, failed: true)
+            Issue.record("The results folder does not exist.")
+        } catch {
+            #expect(ResultFolderView.ReadFailure(error) == .missing)
+        }
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let log = folder.appending(path: "xcodebuild.log")
+        try Data(String(repeating: "error: Build failed\n", count: 6).utf8).write(to: log)
+        let restored = try await ResultFolderView.contents(of: folder, failed: true)
+        #expect(restored.files.map(\.lastPathComponent) == ["xcodebuild.log"])
+        #expect(restored.issues == Array(repeating: "error: Build failed", count: 5))
+    }
+
+    @Test func unreadableResultFoldersKeepTheReason() {
+        #expect(ResultFolderView.ReadFailure(CocoaError(.fileReadNoPermission)) ==
+            .unreadable("You don’t have permission to view its contents."))
+        #expect(ResultFolderView.ReadFailure(RemoteOperationFailure("Read failed.")) == .unreadable("Read failed."))
     }
 
     @Test func aRepeatedRunSendsSourceButLeavesDownloadedResultsOnTheDashboard() async throws {
@@ -3196,7 +3280,7 @@ struct HostPairingTests {
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: folder) }
         let successes = (1...20).map { WorkflowSummary.Job(name: "Build \($0)", status: "success") }
-        let failure = WorkflowSummary.Job(name: "Test", status: "failure", step: "Run tests", logLine: 50)
+        let failure = WorkflowSummary.Job(name: "Test", status: "failure", step: "Run tests", logLine: 50, message: "Test failed")
         let allowed = WorkflowSummary.Job(name: "Experiment", status: "failure", allowedFailure: true)
         var jobs = successes + [failure, allowed]
         jobs[0].compilationCache = .init(hits: 1, cacheableTasks: 1)
@@ -3206,10 +3290,19 @@ struct HostPairingTests {
         let json = try WorkflowSummary.report(in: folder, format: .json, exitCode: 1)
         let report = try JSONDecoder().decode(WorkflowSummary.self, from: json)
         let result = try await ResultFolderView.contents(of: folder, failed: true)
-        #expect(result.issues == ["Test · Run tests"])
+        #expect(result.issues.isEmpty)
+        let displayed = try #require(result.workflow?.jobs)
+        try #require(displayed.count == 22)
+        #expect(displayed[20].step == "Run tests")
+        #expect(displayed[20].message == "Test failed")
+        #expect(displayed.suffix(2).map { ResultFolderView.jobStatus($0).title } == ["Failed", "Allowed failure"])
+        #expect(ResultFolderView.jobStatus(displayed[0]).title == "Succeeded")
+        #expect(ResultFolderView.jobStatus(.init(name: "Lint", status: "incomplete")).title == "Incomplete")
         let skipped = WorkflowSummary(status: "skipped", runner: "Runner", jobs: [.init(name: "Test", status: "skipped")])
         try JSONEncoder().encode(skipped).write(to: folder.appending(path: "summary.json"))
-        #expect(try await ResultFolderView.contents(of: folder, failed: false).workflow?.status == "skipped")
+        let workflow = try #require(try await ResultFolderView.contents(of: folder, failed: false).workflow)
+        #expect(workflow.status == "skipped")
+        #expect(workflow.jobs.map { ResultFolderView.jobStatus($0).title } == ["Skipped"])
         #expect(report.compilationCache == .init(hits: 1, cacheableTasks: 10))
         #expect(report.jobCount == 22)
         #expect(report.jobs.count == 12)

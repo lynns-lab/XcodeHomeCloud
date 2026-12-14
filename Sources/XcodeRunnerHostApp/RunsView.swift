@@ -45,7 +45,7 @@ final class RunBrowser {
     var source = Source.all
     var selection = Selection.initial
     private var actions: [ActionsView.Source.ID: ActionList] = [:]
-    private var staleActionRead: Date?
+    private var notice = ActionNotice()
     private(set) var nextActionCheck: Date?
     @ObservationIgnored private var manualRefreshOnly = false
     @ObservationIgnored private var actionUpdates: ActionUpdates?
@@ -283,25 +283,8 @@ final class RunBrowser {
         }
     }
 
-    private func updateActionNotice(at date: Date, interval: TimeInterval) -> Date? {
-        let oldest = actions.values.lazy.compactMap(\.readAt).min()
-        guard let freshThrough = oldest?.addingTimeInterval(interval), date <= freshThrough else {
-            staleActionRead = oldest
-            return nil
-        }
-        staleActionRead = nil
-        // At exactly one interval the results are still fresh. Wake just past that boundary.
-        return Date(timeIntervalSinceReferenceDate: freshThrough.timeIntervalSinceReferenceDate.nextUp)
-    }
-
     func actionNotice(in sources: [ActionsView.Source]) -> String? {
-        guard let oldest = staleActionRead else { return nil }
-        let time = oldest.formatted(date: .omitted, time: .shortened)
-        var message = sources.count == 1 ? "GitHub Actions last checked at \(time)." : "The oldest GitHub Actions results are from \(time)."
-        if let next = nextActionCheck {
-            message += " Next check at \(next.formatted(date: .omitted, time: .shortened))."
-        }
-        return message
+        notice.message(nextCheck: nextActionCheck, multiple: sources.count > 1)
     }
 
     private func publish(_ updates: ActionUpdates) {
@@ -405,7 +388,8 @@ final class RunBrowser {
                     publish(updates)
                 }
 
-                let noticeAt = updateActionNotice(at: date, interval: interval)
+                let oldest = actions.values.lazy.compactMap(\.readAt).min()
+                let noticeAt = notice.update(readAt: oldest, interval: interval, at: date)
                 let deadline = [updates.publishAt, nextActionCheck, noticeAt].compactMap({ $0 }).min()
                 guard !updates.inFlight.isEmpty || deadline != nil else { return }
                 // An earlier timer may still wake us. Recheck the current deadline before sending requests.
@@ -548,11 +532,6 @@ struct RunsView: View {
         }
     }
 
-    private struct ActionDetailID: Hashable {
-        let id: RunBrowser.ID
-        let attempt: Int?
-    }
-
     @ViewBuilder private var history: some View {
         // The last settings read still identifies the repositories while the host is unreachable.
         let sources = ActionsView.Source.selected(in: pairing.settings(of: host.id)?.github)
@@ -616,7 +595,7 @@ struct RunsView: View {
                     case .mac(let run, _): detail(run).id(run.id)
                     case .github(let item):
                         ActionsView(model: model, host: host, selection: item, watchesHost: false)
-                            .id(ActionDetailID(id: current.id, attempt: item.run.runAttempt))
+                            .id(current.id)
                     }
                 } else if let message = history.submissionMessage {
                     Text(message).foregroundStyle(.secondary)
@@ -730,7 +709,7 @@ struct RunsView: View {
                 } label: {
                     Text(run.project).font(.headline)
                 }
-                LabeledContent("Submitted by", value: run.dashboard)
+                LabeledContent("Submitted by", value: run.submittingMac(for: host.id))
                 if let runner = run.runner { LabeledContent("Runner", value: runner) }
                 if let cache = run.compilationCache {
                     LabeledContent("Compilation cache hits", value: cache.summary).monospacedDigit()

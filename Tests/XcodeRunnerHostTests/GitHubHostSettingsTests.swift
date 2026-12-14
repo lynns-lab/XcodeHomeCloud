@@ -158,6 +158,7 @@ struct GitHubHostSettingsTests {
         guard case .actionJobs(let result, "completed", "failure", nil, let readAt?) = detail else { throw HostLinkError.unexpectedReply }
         #expect(result.map(\.name) == ["Build", "Test"])
         #expect(result.last?.steps?.first?.name == "Unit tests")
+        #expect(updated.status.state == .failed)
         now = now.advanced(by: .seconds(31))
         let reopened = await model.actions(in: 1, attempt: selected)
         guard case .actionJobs(let cached, "completed", "failure", nil, readAt) = reopened else { throw HostLinkError.unexpectedReply }
@@ -172,6 +173,224 @@ struct GitHubHostSettingsTests {
         #expect(await transport.requests.filter { $0.url?.path == jobs }.allSatisfy { $0.cachePolicy == .reloadIgnoringLocalCacheData })
         #expect(await transport.requests.last?.value(forHTTPHeaderField: "Authorization") == "Bearer token")
         await model.shutDown()
+    }
+
+    @Test func actionDetailsRefreshUntilTheAttemptFinishes() async {
+        let details = ActionDetails()
+        let listed = ActionStatus(status: "completed", conclusion: "success")
+        let build = ActionJob(id: 1, name: "Build", status: "in_progress", conclusion: nil, htmlUrl: nil, steps: nil)
+        let passed = ActionJob(id: 1, name: "Build", status: "completed", conclusion: "success", htmlUrl: nil, steps: nil)
+        let start = Date.now
+        var now = start
+        var requests: [Date] = []
+        #expect(details.status(fallback: listed).state == .succeeded)
+        await details.watch(now: { now }, sleepUntil: { now = $0 }) { _ in
+            requests.append(now)
+            if requests.count == 1 {
+                now.addTimeInterval(2)
+                return .actionJobs([build], status: "in_progress", refreshAfter: 3.5, readAt: start.addingTimeInterval(-4))
+            }
+            #expect(details.status(fallback: listed).state == .running)
+            #expect(details.jobs?.first?.status == "in_progress")
+            return .actionJobs([passed], status: "completed", conclusion: "success", readAt: now)
+        }
+        #expect(requests == [start, start.addingTimeInterval(5.5)])
+        #expect(details.status(fallback: listed).state == .succeeded)
+        #expect(details.jobs?.first?.conclusion == "success")
+    }
+
+    @Test func actionDetailsFollowNewJobsWhileTheAttemptStaysInProgress() async {
+        let details = ActionDetails()
+        let listed = ActionStatus(status: "in_progress", conclusion: nil)
+        let running = ActionJob(id: 1, name: "Build", status: "in_progress", conclusion: nil, htmlUrl: nil, steps: nil)
+        let build = ActionJob(id: 1, name: "Build", status: "completed", conclusion: "success", htmlUrl: nil, steps: nil)
+        let test = ActionJob(id: 2, name: "Test", status: "in_progress", conclusion: nil, htmlUrl: nil, steps: nil)
+        let failed = ActionJob(id: 2, name: "Test", status: "completed", conclusion: "failure", htmlUrl: nil, steps: nil)
+        let start = Date.now
+        var now = start
+        var requests: [TimeInterval] = []
+        await details.watch(now: { now }, sleepUntil: { now = $0 }) { _ in
+            requests.append(now.timeIntervalSince(start))
+            #expect(details.status(fallback: listed).state == .running)
+            switch requests.count {
+            case 1:
+                return .actionJobs([running], status: "in_progress", refreshAfter: 10, readAt: now)
+            case 2, 3:
+                return .actionJobs([build], status: "in_progress", refreshAfter: 10, readAt: now)
+            case 4:
+                #expect(details.jobs?.map(\.id) == [1])
+                #expect(details.jobs?.first?.status == "completed")
+                return .actionJobs([build, test], status: "in_progress", refreshAfter: 7, readAt: now)
+            default:
+                #expect(details.jobs?.map(\.id) == [1, 2])
+                #expect(details.jobs?.last?.status == "in_progress")
+                return .actionJobs([build, failed], status: "completed", conclusion: "failure", readAt: now)
+            }
+        }
+        #expect(requests == [0, 10, 20, 30, 37])
+        #expect(details.status(fallback: listed).state == .failed)
+        #expect(details.jobs?.last?.conclusion == "failure")
+    }
+
+    @Test func actionDetailsRetryAfterAnInitialFailure() async {
+        let details = ActionDetails()
+        let start = Date.now
+        var now = start
+        var requests: [Date] = []
+        await details.watch(now: { now }, sleepUntil: { now = $0 }) { _ in
+            requests.append(now)
+            if requests.count == 1 { throw HostSettingsError("Unavailable") }
+            #expect(details.failure == "Unavailable")
+            return .actionJobs([], status: "completed", conclusion: "success")
+        }
+        #expect(requests == [start, start.addingTimeInterval(30)])
+        #expect(details.failure == nil)
+        #expect(details.jobs?.isEmpty == true)
+    }
+
+    @Test func aRunFinishingInTheListRetriesFailedDetailsImmediately() async {
+        let details = ActionDetails()
+        let running = action(7)
+        let finished = action(7, conclusion: "success")
+        let start = Date.now
+        var now = start
+        var requests: [Date] = []
+        await details.watch(attempt: running.runAttempt, now: { now }, sleepUntil: { date in
+            #expect(date == start.addingTimeInterval(30))
+            now.addTimeInterval(5)
+            throw CancellationError()
+        }) { _ in
+            requests.append(now)
+            throw HostSettingsError("Unavailable")
+        }
+        #expect(details.failure == "Unavailable")
+        if details.listChanged(from: running, to: finished) {
+            await details.watch(attempt: finished.runAttempt, now: { now }, sleepUntil: { now = $0 }) { _ in
+                requests.append(now)
+                return .actionJobs([], status: "completed", conclusion: "success")
+            }
+        }
+        #expect(requests == [start, start.addingTimeInterval(5)])
+        #expect(details.failure == nil)
+        #expect(details.status(fallback: .init(status: "in_progress", conclusion: nil)).state == .succeeded)
+    }
+
+    @Test func actionDetailsFollowARerunWithoutAnAttemptNumber() async {
+        let details = ActionDetails()
+        let finished = action(7, attempt: nil, conclusion: "success")
+        let rerun = action(7, attempt: nil)
+        await details.watch { _ in .actionJobs([], status: "completed", conclusion: "success") }
+        #expect(!details.listChanged(from: finished, to: action(7, attempt: nil, conclusion: "success", title: "CI")))
+        if details.listChanged(from: finished, to: rerun) {
+            await details.watch { number in
+                #expect(number == nil)
+                return .actionJobs([], status: "in_progress")
+            }
+        }
+        #expect(details.status(fallback: .init(status: "completed", conclusion: "success")).state == .running)
+    }
+
+    @Test(arguments: [1, 2])
+    func aListChangeKeepsTheScheduledActionDetailsCheck(attempt: Int) async {
+        let details = ActionDetails()
+        let running = action(7)
+        let updated = action(7, attempt: attempt, conclusion: attempt == 1 ? "success" : nil)
+        let start = Date.now
+        var now = start
+        var requests: [Date] = []
+        await details.watch(attempt: running.runAttempt, now: { now }, sleepUntil: { deadline in
+            now.addTimeInterval(3)
+            #expect(!details.listChanged(from: running, to: updated))
+            now = deadline
+        }) { number in
+            requests.append(now)
+            #expect(number == (requests.count == 1 ? 1 : attempt))
+            if requests.count == 1 { return .actionJobs([], status: "in_progress", refreshAfter: 10) }
+            return .actionJobs([], status: "completed", conclusion: "success")
+        }
+        #expect(requests == [start, start.addingTimeInterval(10)])
+    }
+
+    @Test func aManualRefreshDuringAnAutomaticReadKeepsCheckingAfterAFailure() async {
+        let details = ActionDetails()
+        let reads = ActionReads()
+        let start = reads.now
+        let (pending, started) = AsyncStream<Void>.makeStream()
+        let automatic = Task {
+            await details.watch(now: { reads.now }, sleepUntil: { reads.now = $0 }) { _ in
+                if reads.now == start { return .actionJobs([], status: "in_progress", refreshAfter: 10) }
+                started.finish()
+                await reads.sleep(until: .distantFuture)
+                return .actionJobs([], status: "completed", conclusion: "failure")
+            }
+        }
+        for await _ in pending { break }
+        automatic.cancel()
+        var requests: [Date] = []
+        await details.watch(now: { reads.now }, sleepUntil: { reads.now = $0 }) { _ in
+            requests.append(reads.now)
+            if requests.count == 1 { throw HostSettingsError("Unavailable") }
+            return .actionJobs([], status: "completed", conclusion: "success")
+        }
+        await automatic.value
+        #expect(requests == [start.addingTimeInterval(10), start.addingTimeInterval(40)])
+        #expect(details.status(fallback: ActionStatus(status: "in_progress", conclusion: nil)).state == .succeeded)
+    }
+
+    @Test func actionDetailsWithoutARefreshIntervalWaitForManualRefresh() async {
+        let details = ActionDetails()
+        let queued = ActionStatus(status: "queued", conclusion: nil)
+        let job = ActionJob(id: 1, name: "Build", status: "in_progress", conclusion: nil, htmlUrl: nil, steps: nil)
+        var requests = 0
+        for (reply, status) in [(HostLinkReply.actionJobs([]), "queued"), (.actionJobs([job]), "in_progress"),
+                                (.actionJobs([], status: "waiting"), "waiting")] {
+            await details.watch(sleepUntil: { _ in
+                Issue.record("The host did not schedule another check.")
+                throw CancellationError()
+            }) { _ in
+                requests += 1
+                return reply
+            }
+            #expect(details.status(fallback: queued).status == status)
+            #expect(details.actionNotice == nil)
+        }
+        #expect(requests == 3)
+    }
+
+    @Test(arguments: ["in_progress", "waiting"])
+    func actionDetailsShowTheLastReadDuringAPauseAndKeepJobsOnFailure(status: String) async {
+        let details = ActionDetails()
+        let job = ActionJob(id: 1, name: "Build", status: status, conclusion: nil, htmlUrl: nil, steps: nil)
+        let readAt = Date.now
+        let interval: TimeInterval = status == "in_progress" ? 10 : 30
+        let resume = readAt.addingTimeInterval(120)
+        var now = readAt
+        var requests: [Date] = []
+        await details.watch(now: { now }, sleepUntil: { date in
+            if date < resume {
+                #expect(date > readAt.addingTimeInterval(interval))
+                #expect(date < readAt.addingTimeInterval(interval + 1))
+                #expect(details.actionNotice == nil)
+            } else {
+                let last = readAt.formatted(date: .omitted, time: .shortened)
+                let next = date.formatted(date: .omitted, time: .shortened)
+                #expect(details.actionNotice == "GitHub Actions last checked at \(last). Next check at \(next).")
+            }
+            now = date
+        }) { _ in
+            requests.append(now)
+            switch requests.count {
+            case 1: return .actionJobs([job], status: status, refreshAfter: 120, readAt: readAt)
+            case 2: throw HostSettingsError("Unavailable")
+            default:
+                #expect(details.failure == "Unavailable")
+                #expect(details.jobs?.map(\.id) == [1])
+                return .actionJobs([], status: "completed", conclusion: "cancelled", readAt: now)
+            }
+        }
+        #expect(requests == [readAt, resume, resume.addingTimeInterval(30)])
+        #expect(details.failure == nil)
+        #expect(details.actionNotice == nil)
     }
 
     @Test func anEarlierHistoryRequestKeepsTheSubmittedArchiveSelectedUntilItArrives() {
@@ -197,7 +416,7 @@ struct GitHubHostSettingsTests {
         #expect(browser.history(in: []).selection == .none)
     }
 
-    private func action(_ id: Int64, attempt: Int = 1, status: String = "in_progress", conclusion: String? = nil,
+    private func action(_ id: Int64, attempt: Int? = 1, status: String = "in_progress", conclusion: String? = nil,
                         title: String? = nil, branch: String? = nil) -> ActionRun {
         ActionRun(id: id, name: "CI", displayTitle: title, runNumber: Int(id), runAttempt: attempt,
                   event: "pull_request", headBranch: branch, headSha: "abcdef123456",
@@ -272,7 +491,7 @@ struct GitHubHostSettingsTests {
          .init(login: "owner", repository: .init(id: 2, fullName: "owner/Library"))]
     }
 
-    @Test func runsInProgressComeFirstAndTheSelectedRunFollowsItsDateWhenItFinishes() async {
+    @Test func runsInProgressComeFirstAndTheSelectedRunFollowsItsDateWhenItFinishes() async throws {
         let source = actionSources[0]
         let dashboard = HostPairing(id: UUID(), name: "Laptop", key: Data())
         let operation = RemoteOperation(repository: "App", name: "App", directory: "", command: .xcode(.init(.test)))
@@ -293,13 +512,21 @@ struct GitHubHostSettingsTests {
         #expect(first.remaining.map(\.id) == [.github(source.id, 5), .github(source.id, 2)])
         #expect(first.visibleID == selected)
         browser.selection = first.selection
+        guard case .github(let running) = first.current else { throw HostLinkError.unexpectedReply }
+        let details = ActionDetails()
+        let job = ActionJob(id: 1, name: "Build", status: "in_progress", conclusion: nil, htmlUrl: nil, steps: nil)
+        await details.watch(attempt: running.run.runAttempt) { _ in .actionJobs([job]) }
 
         await browser.watchActions([source]) { _ in .actionRuns([latest, action(4, conclusion: "success"), earlier]) }
         let finished = browser.history(in: [source])
         #expect(finished.inProgress.map(\.id) == [.distribution(archive.id), .mac(mac.id)])
         #expect(finished.remaining.map(\.id) == [.github(source.id, 5), selected, .github(source.id, 2)])
         #expect(finished.visibleID == selected && finished.selection == .run(selected))
+        #expect(finished.current?.id == first.current?.id)
         #expect(finished.current?.row.status == "Success")
+        guard case .github(let current) = finished.current else { throw HostLinkError.unexpectedReply }
+        #expect(details.listChanged(from: running.run, to: current.run))
+        #expect(details.jobs?.map(\.id) == [job.id])
 
         browser.source = .github
         let completed = browser.history(in: [source])
