@@ -25,6 +25,16 @@ extension HostRun.State {
     }
 }
 
+private extension DistributionRun {
+    var listState: HostRun.State {
+        if cancelled == true { return .interrupted }
+        if isWaiting { return .queued }
+        if stage.inProgress { return .running }
+        if stage.succeeded { return .succeeded }
+        return stage.checksApple ? .queued : .failed
+    }
+}
+
 @MainActor @Observable
 final class RunBrowser {
     private(set) var report: RunReport?
@@ -65,7 +75,7 @@ final class RunBrowser {
             case (.attention, .mac(let run, _)): run.cleanupWarning == true
             case (.active, .distribution(let run)): run.stage.inProgress
             case (.succeeded, .distribution(let run)): run.stage.succeeded
-            case (.failed, .distribution(let run)): !run.stage.inProgress && !run.stage.succeeded && !run.stage.checksApple
+            case (.failed, .distribution(let run)): run.listState == .failed
             case (.attention, .distribution(let run)): [.unknown, .compliance].contains(run.stage) || run.cleanupWarning != nil
             case (.active, .github(let item)):
                 ["queued", "waiting", "pending", "requested", "in_progress"].contains(item.run.status ?? "")
@@ -131,7 +141,7 @@ final class RunBrowser {
         var row: Row {
             switch self {
             case .distribution(let run):
-                return Row(status: run.stage.rawValue, title: run.title, repository: run.plan.environment.repository)
+                return Row(status: run.status, title: run.title, repository: run.plan.environment.repository, context: run.runner)
             case .mac(let run, let issue):
                 return Row(status: run.outcome.capitalized, title: run.title, repository: run.project,
                            context: [run.dashboard, run.runner].compactMap { $0 }.joined(separator: " → "),
@@ -604,8 +614,7 @@ struct RunsView: View {
             Group {
                 switch item {
                 case .distribution(let run):
-                    let state: HostRun.State = run.stage.inProgress ? .running : run.stage.succeeded ? .succeeded :
-                        run.stage.checksApple ? .queued : .failed
+                    let state = run.listState
                     Image(systemName: state.symbol).foregroundStyle(state.tint).accessibilityLabel(row.status)
                 case .mac(let run, _):
                     Image(systemName: run.skipped ? "forward.end.circle" : run.state.symbol)
