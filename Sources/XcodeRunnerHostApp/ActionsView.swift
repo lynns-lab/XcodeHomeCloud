@@ -101,9 +101,16 @@ struct ActionsView: View {
         Source.selected(in: model.pairing.answer(of: host.id)?.github).first(where: selection.source.matches)
     }
 
+    private struct JobQuery: Equatable {
+        let refresh: Int
+        let status: String?
+        let conclusion: String?
+    }
+
     var body: some View {
         let available = currentSource != nil
-        let refresh = available && !model.isNavigating ? model.refresh : nil
+        let query = available && !model.isNavigating
+            ? JobQuery(refresh: model.refresh, status: selection.run.status, conclusion: selection.run.conclusion) : nil
         VStack {
             if !available {
                 ContentUnavailableView("Repository unavailable", systemImage: "arrow.triangle.branch")
@@ -122,8 +129,8 @@ struct ActionsView: View {
         .task(id: model.isNavigating) {
             if watchesHost && !model.isNavigating { await model.pairing.watchSettings(of: host.id) }
         }
-        .task(id: refresh) {
-            guard refresh != nil else { return }
+        .task(id: query) {
+            guard query != nil else { return }
             failure = nil
             let attempt = ActionAttempt(run: selection.run.id, number: selection.run.runAttempt)
             do {

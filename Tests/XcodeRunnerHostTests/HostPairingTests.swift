@@ -1551,11 +1551,30 @@ struct HostPairingTests {
         browser.failure = "Offline"
         #expect(browser.staleSince == nil)
         let checked = Date.now
-        browser.show(RunReport(runs: []), selectionAtRequest: browser.selection, at: checked)
+        let dashboard = HostPairing(id: UUID(), name: "Laptop", key: Data())
+        let operation = RemoteOperation(repository: "App", name: "Reader", directory: "", command: .xcode(.init(.test)))
+        let waiting = HostRun(operation: operation, dashboard: dashboard, requestedAt: checked.addingTimeInterval(-60))
+        var finished = HostRun(operation: operation, dashboard: dashboard, requestedAt: checked.addingTimeInterval(-30))
+        finished.state = .succeeded
+        finished.finishedAt = checked
+        let report = RunReport(runs: [finished, waiting])
+        browser.show(report, selectionAtRequest: browser.selection, at: checked)
+        browser.selection = browser.history(in: []).selection
         browser.failure = "Offline"
         #expect(browser.staleSince == checked)
-        browser.show(RunReport(runs: []), selectionAtRequest: browser.selection, at: checked.addingTimeInterval(30))
+        let stale = browser.history(in: [])
+        #expect(stale.inProgress.isEmpty)
+        #expect(stale.rows.map(\.id) == [.mac(finished.id), .mac(waiting.id)])
+        #expect(stale.visibleID == .mac(waiting.id))
+        browser.filter = .active
+        #expect(browser.history(in: []).rows.map(\.id) == [.mac(waiting.id)])
+
+        browser.filter = .all
+        browser.show(report, selectionAtRequest: browser.selection, at: checked.addingTimeInterval(30))
         #expect(browser.staleSince == nil && browser.failure == nil)
+        let recovered = browser.history(in: [])
+        #expect(recovered.inProgress.map(\.id) == [.mac(waiting.id)])
+        #expect(recovered.remaining.map(\.id) == [.mac(finished.id)])
     }
 
     @Test func aDashboardKeepsItsExistingHostAfterLegacyPairingsAreDisconnected() async throws {
