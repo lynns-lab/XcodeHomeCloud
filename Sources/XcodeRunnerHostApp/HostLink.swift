@@ -322,7 +322,7 @@ enum HostLinkReply: Codable, Sendable {
     case queueReadPaused(retryAfter: TimeInterval)
     case actionRuns([ActionRun], refreshAfter: TimeInterval? = nil, readAt: Date? = nil)
     case actionJobs([ActionJob], status: String? = nil, conclusion: String? = nil,
-                    refreshAfter: TimeInterval? = nil, readAt: Date? = nil)
+                    refreshAfter: TimeInterval? = nil, readAt: Date? = nil, dependencies: ActionJobGraph? = nil)
     case runs(RunReport)
     case repositoryEntries([RepositoryEntry])
     case distribution(DistributionReport)

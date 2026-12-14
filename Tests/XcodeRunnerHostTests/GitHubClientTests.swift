@@ -134,7 +134,7 @@ struct GitHubClientTests {
         let runs = try decoder.decode(HostLinkReply.self, from: encoder.encode(PreviousReply.actionRuns([])))
         let jobs = try decoder.decode(HostLinkReply.self, from: encoder.encode(PreviousReply.actionJobs([])))
         guard case .actionRuns(let list, let refresh, let readAt) = runs,
-              case .actionJobs(let details, let status, let conclusion, let next, let checked) = jobs else {
+              case .actionJobs(let details, let status, let conclusion, let next, let checked, nil) = jobs else {
             throw HostLinkError.unexpectedReply
         }
         #expect(list.isEmpty && refresh == nil && readAt == nil)
@@ -147,6 +147,75 @@ struct GitHubClientTests {
             throw HostLinkError.unexpectedReply
         }
         #expect(oldRuns.isEmpty && oldJobs.isEmpty)
+    }
+
+    @Test func actionJobDependenciesRemainCompatibleWithPreviousPeers() throws {
+        enum PreviousReply: Codable {
+            case actionJobs([ActionJob], status: String?, conclusion: String?, refreshAfter: TimeInterval?, readAt: Date?)
+        }
+        let encoder = JSONEncoder()
+        let decoder = JSONDecoder()
+        let job = ActionJob(id: 12, name: "Test", status: "queued", conclusion: nil, htmlUrl: nil, steps: nil)
+        let checked = Date(timeIntervalSinceReferenceDate: 123)
+        let old = PreviousReply.actionJobs([job], status: "in_progress", conclusion: nil, refreshAfter: 10, readAt: checked)
+        guard case .actionJobs(let list, "in_progress", nil, 10, checked, nil) =
+            try decoder.decode(HostLinkReply.self, from: encoder.encode(old)) else { throw HostLinkError.unexpectedReply }
+        #expect(list.map(\.id) == [12])
+
+        let graph = ActionJobGraph(jobs: [.init(id: "build", jobIDs: [], needs: []),
+                                          .init(id: "test", jobIDs: [12], needs: ["build"])], reason: nil)
+        let data = try encoder.encode(HostLinkReply.actionJobs([job], status: "in_progress", refreshAfter: 10,
+                                                              readAt: checked, dependencies: graph))
+        guard case .actionJobs(let previous, "in_progress", nil, 10, checked) = try decoder.decode(PreviousReply.self, from: data),
+              case .actionJobs(_, _, _, _, _, graph) = try decoder.decode(HostLinkReply.self, from: data) else {
+            throw HostLinkError.unexpectedReply
+        }
+        #expect(previous.map(\.id) == [12])
+        #expect(HostLink.version == 48)
+    }
+
+    @Test func workflowFileUsesTheAttemptCommitAndTheSharedQuota() async throws {
+        let sha = String(repeating: "a", count: 40)
+        let file = try #require(GitHubClient.WorkflowFile(attempt: .init(runAttempt: 2, status: "completed", conclusion: nil,
+                                                                         path: ".github/workflows/CI mac.yaml", headSha: sha)))
+        let yaml = Data("jobs:\n  build:\n    runs-on: macos\n".utf8).base64EncodedString()
+        let path = "/repositories/7/contents/.github/workflows/CI mac.yaml"
+        let transport = GitHubTestTransport([
+            .init(path: path, body: #"{"type":"file","encoding":"base64","content":"\#(yaml)\n"}"#),
+            .init(path: path, body: "", status: 429, headers: ["Retry-After": "120"])
+        ])
+        let client = await transport.client
+        let quota = GitHubClient.QueueQuota()
+        let jobs = try await client.workflowJobs(in: 7, file: file, accessToken: "token", quota: quota)
+        #expect(jobs.map(\.id) == ["build"])
+        let first = try #require(await transport.requests.first)
+        #expect(first.url?.query == "ref=\(sha)")
+        #expect(first.httpMethod == "GET")
+        #expect(first.value(forHTTPHeaderField: "Accept") == "application/vnd.github+json")
+        #expect(first.value(forHTTPHeaderField: "Authorization") == "Bearer token")
+        await #expect(throws: GitHubClient.QueueQuota.Pause.self) {
+            try await client.workflowJobs(in: 7, file: file, accessToken: "token", quota: quota)
+        }
+        await #expect(throws: GitHubClient.QueueQuota.Pause.self) { try await quota.check() }
+        #expect(await transport.requests.count == 2)
+    }
+
+    @Test(arguments: [
+        (#"{"type":"file","encoding":"none","content":"","size":1048577}"#, GitHubClient.WorkflowFailure.tooLarge),
+        (#"{"type":"dir","encoding":"base64","content":"YWJj"}"#, .missing),
+        (#"{"type":"file","encoding":"base64"}"#, .decoding),
+        (#"{"type":"file","encoding":"base64","content":"YWJj#"}"#, .decoding),
+        (#"{"type":"file","encoding":"base64","content":"/w=="}"#, .decoding),
+        (#"{"type":"file","encoding":"base64","content":"YWJj"}"#, .unsupported)
+    ])
+    func workflowFileFailuresExplainMissingOrUnreadableContent(body: String, reason: GitHubClient.WorkflowFailure) async throws {
+        let transport = GitHubTestTransport([.init(path: "/repositories/7/contents/.github/workflows/ci.yml", body: body)])
+        let attempt = GitHubClient.AttemptState(runAttempt: 1, status: nil, conclusion: nil, path: ".github/workflows/ci.yml",
+                                                headSha: String(repeating: "1", count: 40))
+        let file = try #require(GitHubClient.WorkflowFile(attempt: attempt))
+        await #expect(throws: reason) {
+            try await transport.client.workflowJobs(in: 7, file: file, accessToken: "token", quota: .init())
+        }
     }
 
     @Test func actionJobsReadEachTimestampIndependently() async throws {
@@ -207,7 +276,7 @@ struct GitHubClientTests {
                               htmlUrl: URL(string: "https://github.com/owner/Project/actions/runs/8/job/1"),
                               steps: [.init(name: "Compile", number: 1, status: "completed", conclusion: "success")])
         let old = PreviousReply.actionJobs([job], status: "in_progress", conclusion: nil, refreshAfter: 10, readAt: checked)
-        guard case .actionJobs(let jobs, "in_progress", nil, 10, checked) =
+        guard case .actionJobs(let jobs, "in_progress", nil, 10, checked, nil) =
             try decoder.decode(HostLinkReply.self, from: encoder.encode(old)) else { throw HostLinkError.unexpectedReply }
         let build = try #require(jobs.first)
         var step = try #require(build.steps?.first)
@@ -221,7 +290,7 @@ struct GitHubClientTests {
                                 completedAt: checked, runnerName: "Mac Studio")
         let data = try encoder.encode(HostLinkReply.actionJobs([current], status: "in_progress", refreshAfter: 10, readAt: checked))
         guard case .actionJobs(let previous, "in_progress", nil, 10, checked) = try decoder.decode(PreviousReply.self, from: data),
-              case .actionJobs(let updated, _, _, _, _) = try decoder.decode(HostLinkReply.self, from: data) else {
+              case .actionJobs(let updated, _, _, _, _, _) = try decoder.decode(HostLinkReply.self, from: data) else {
             throw HostLinkError.unexpectedReply
         }
         #expect(previous == [job])
