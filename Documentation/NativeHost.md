@@ -24,7 +24,9 @@ A dashboard pairs with one host. To change hosts, disconnect the current one fir
 
 ## Review GitHub Actions
 
-Open **Runs** to see dashboard and CLI submissions alongside the 30 most recent GitHub Actions runs for each selected repository. Filter by source or status, or search for a repository, branch or commit. Select a workflow run to inspect its attempt, jobs and steps. **View job log** opens the job on GitHub.
+Open **Runs** to see dashboard and CLI submissions alongside the 30 most recent GitHub Actions runs for each selected repository. Filter by source or status, or search by title, repository, branch, commit or event. Select a workflow run to inspect its attempt, jobs and steps. **View job log** opens the job on GitHub.
+
+While the list is open, the dashboard checks GitHub Actions about every 30 seconds. If a repository fails to refresh, its previous runs stay in the list. Expand **GitHub errors** for details or press **⌘R** to try again.
 
 The host needs access to the repository with **Actions: Read**. Its GitHub token stays on the host. Jobs submitted through **New Run** use the current checkout and appear in **Runs**.
 
@@ -35,6 +37,8 @@ The host needs access to the repository with **Actions: Read**. Its GitHub token
 3. Start the run. The dashboard sends uncommitted changes and unignored new files along with tracked sources. Closing the window keeps the job running. Quitting the app stops active dashboard jobs. It gives unfinished result transfers up to a minute and waits for downloaded archives to finish unpacking.
 
 Press **⌘F** to search runs by project, scheme or Mac. Use the status filter next to the search field to narrow the list. Double-click a run to open its details across the window. Use the toolbar arrows or **⌘[** and **⌘]** to move between the list and a run. Press **⌘R** to refresh the current page.
+
+When you return to **Runs** on the same host, the dashboard keeps your search, filters and selection. If the selected run no longer matches, its details stay open. If the host stops responding, the dashboard shows when it last checked the run in place of the elapsed time.
 
 Open a run to follow its progress. On the Mac that started a dashboard job, choose **Stop** to cancel it or **Run Again…** to review the options and submit the current contents of the checkout. Once the command exits, **Cancel Transfer…** discards an incomplete download after confirmation. Other paired Macs can see the status and timing. Logs, test results and workflow artifacts stay on the submitting Mac.
 

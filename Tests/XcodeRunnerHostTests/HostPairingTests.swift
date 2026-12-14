@@ -992,12 +992,20 @@ struct HostPairingTests {
         let store = MemorySecretStore()
         try store.write(JSONEncoder().encode([PairedMac(pairing: pairing, hostID: UUID())]))
         let dashboard = PairedMacs(store: store, name: "Dashboard", role: .dashboard, browses: false)
-        let content = DashboardSplitViewController(model: DashboardWindowModel(pairing: dashboard))
+        let model = DashboardWindowModel(pairing: dashboard)
+        let content = DashboardSplitViewController(model: model)
         let window = NSWindow(contentViewController: content)
         defer { window.contentViewController = nil }
         let search = try #require(content.actionItems.compactMap { $0 as? NSSearchToolbarItem }.first)
         search.searchField.stringValue = "Reader"
         content.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: search.searchField))
+        model.pane = .settings(.runners)
+        try await waitUntil { content.title == "All Runners" }
+        #expect(search.isHidden)
+        #expect(!content.validateMenuItem(DashboardSplitViewController.newRunCommand()))
+        content.showRuns()
+        try await waitUntil { content.title == "Runs" }
+        #expect(!search.isHidden && search.searchField.stringValue == "Reader")
         let operation = RemoteOperation(repository: "App", name: "Reader", directory: "", command: .xcode(.init(.build)))
         let run = HostRun(operation: operation, dashboard: pairing)
         content.showRun(run)
@@ -1016,6 +1024,76 @@ struct HostPairingTests {
         #expect(search.searchField.stringValue.isEmpty)
         #expect(!content.validateMenuItem(DashboardSplitViewController.backCommand()))
         #expect(!content.validateMenuItem(DashboardSplitViewController.forwardCommand()))
+    }
+
+    @Test func submittedRunStaysSelectedWhenItFinishesOutsideTheFilter() throws {
+        let dashboard = HostPairing(id: UUID(), name: "Laptop", key: Data())
+        let operation = RemoteOperation(repository: "App", name: "Reader", directory: "", command: .xcode(.init(.test)))
+        var submitted = HostRun(operation: operation, dashboard: dashboard)
+        let other = HostRun(operation: operation, dashboard: dashboard, requestedAt: submitted.requestedAt.addingTimeInterval(1))
+        let browser = RunBrowser()
+        browser.selection = .submitted(.mac(submitted.id))
+        browser.show(RunReport(runs: [other]))
+        let pending = browser.history(in: [])
+        #expect(pending.current == nil && pending.selection == .submitted(.mac(submitted.id)))
+        browser.show(RunReport(runs: [other, submitted]))
+        let arrived = browser.history(in: [])
+        #expect(arrived.visibleID == .mac(submitted.id))
+        #expect(arrived.current?.row.context == "Laptop")
+        browser.selection = arrived.selection
+        browser.filter = .active
+        submitted.runner = "Mini"
+        submitted.state = .interrupted
+        submitted.finishedAt = submitted.requestedAt.addingTimeInterval(125)
+        let cache = try #require(CompilationCacheUsage(hits: 3, cacheableTasks: 4))
+        submitted.compilationCache = cache
+        browser.show(RunReport(runs: [other, submitted]))
+        let hidden = browser.history(in: [])
+        #expect(hidden.rows.map(\.id) == [.mac(other.id)])
+        #expect(hidden.visibleID == nil && hidden.current?.id == .mac(submitted.id))
+        #expect(hidden.current?.row.context == "Laptop → Mini")
+        #expect(hidden.current?.row.duration == "2:05")
+        #expect(hidden.current?.row.cache == "Cache hits \(cache.percent)")
+        browser.filter = .failed
+        browser.search = "Mini"
+        #expect(browser.history(in: []).visibleID == .mac(submitted.id))
+        browser.search = "missing"
+        #expect(browser.history(in: []).current?.id == .mac(submitted.id))
+        browser.source = .github
+        browser.search = ""
+        #expect(browser.history(in: []).current?.id == .mac(submitted.id))
+        browser.show(RunReport(runs: [other]))
+        #expect(browser.history(in: []).selection == .none)
+    }
+
+    @Test func macRunFiltersKeepCleanupWarningsSeparateFromTheOutcome() {
+        let dashboard = HostPairing(id: UUID(), name: "Laptop", key: Data())
+        let workflow = WorkflowInvocation(file: "ci.yml", event: "push", repository: "owner/App", sha: "abc123",
+                                          ref: "refs/heads/main", base: "", definition: "", localWorkflows: [:], routingLabels: [])
+        let operation = RemoteOperation(repository: "App", name: "App", directory: "", command: .workflow(workflow))
+        var run = HostRun(operation: operation, dashboard: dashboard)
+        run.state = .failed
+        run.finishedAt = .now
+        #expect(!RunBrowser.Filter.attention.includes(.mac(run, issue: nil)))
+        run.cleanupWarning = true
+        let failed = RunBrowser.Item.mac(run, issue: nil)
+        #expect(RunBrowser.Filter.failed.includes(failed))
+        #expect(RunBrowser.Filter.attention.includes(failed))
+        run.state = .succeeded
+        run.workflowSkipped = true
+        #expect(!RunBrowser.Filter.succeeded.includes(.mac(run, issue: nil)))
+    }
+
+    @Test func staleRunHistoryUsesTheLastSuccessfulReadUntilItRecovers() {
+        let browser = RunBrowser()
+        browser.failure = "Offline"
+        #expect(browser.staleSince == nil)
+        let checked = Date.now
+        browser.show(RunReport(runs: []), at: checked)
+        browser.failure = "Offline"
+        #expect(browser.staleSince == checked)
+        browser.show(RunReport(runs: []), at: checked.addingTimeInterval(30))
+        #expect(browser.staleSince == nil && browser.failure == nil)
     }
 
     @Test func aDashboardKeepsItsExistingHostAfterLegacyPairingsAreDisconnected() async throws {

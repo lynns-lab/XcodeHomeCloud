@@ -112,26 +112,26 @@ struct GitHubHostSettingsTests {
         #expect(source.matches(.init(login: source.login, repository: .init(id: 1, fullName: "owner/Renamed"))))
         #expect(!source.matches(.init(login: "other", repository: source.repository)))
         let browser = RunBrowser()
-        browser.actions[source.id] = runs
+        await browser.loadActions([source]) { _ in runs }
         let pairing = HostPairing(id: UUID(), name: "Dashboard", key: Data())
         let operation = RemoteOperation(repository: "App", name: "Reader", directory: "", command: .xcode(.init(.build)))
         let local = HostRun(operation: operation, dashboard: pairing, requestedAt: run.createdAt.addingTimeInterval(-10))
-        browser.report = RunReport(runs: [local])
-        let first = RunBrowser.ID.github("owner", 1, 42, 2)
-        #expect(browser.items(in: [source]).map(\.id) == [first, .mac(local.id), .github("owner", 1, 41, nil)])
+        browser.show(RunReport(runs: [local]))
+        let first = RunBrowser.ID.github(source.id, 42)
+        #expect(browser.history(in: [source]).rows.map(\.id) == [first, .mac(local.id), .github(source.id, 41)])
         let renamed = ActionsView.Source(login: source.login, repository: .init(id: 1, fullName: "owner/Renamed"))
-        guard case .github(let updated) = browser.items(in: [renamed]).first else { throw HostLinkError.unexpectedReply }
+        guard case .github(let updated) = browser.history(in: [renamed]).rows.first else { throw HostLinkError.unexpectedReply }
         #expect(updated.source == renamed)
         browser.filter = .failed
-        #expect(browser.items(in: [source]).map(\.id) == [first])
+        #expect(browser.history(in: [source]).rows.map(\.id) == [first])
         browser.filter = .all
         browser.source = .github
         browser.search = "abc123"
-        #expect(browser.items(in: [source]).map(\.id) == [first])
-        #expect(browser.items(in: []).isEmpty)
+        #expect(browser.history(in: [source]).rows.map(\.id) == [first])
+        #expect(browser.history(in: []).rows.isEmpty)
         browser.source = .mac
         browser.search = "Reader"
-        #expect(browser.items(in: [source]).map(\.id) == [.mac(local.id)])
+        #expect(browser.history(in: [source]).rows.map(\.id) == [.mac(local.id)])
         guard case .actionJobs(let result) = await model.actions(in: 1, attempt: .init(run: run.id, number: run.runAttempt)),
               case .refused(let denied) = await model.actions(in: 1, attempt: nil) else { throw HostLinkError.unexpectedReply }
         #expect(result.map(\.name) == ["Build", "Test"])
@@ -143,6 +143,68 @@ struct GitHubHostSettingsTests {
         #expect(await transport.requests.filter { $0.url?.path == jobs }.allSatisfy { $0.cachePolicy == .reloadIgnoringLocalCacheData })
         #expect(await transport.requests.last?.value(forHTTPHeaderField: "Authorization") == "Bearer token")
         await model.shutDown()
+    }
+
+    private func action(_ id: Int64, attempt: Int = 1, conclusion: String? = nil,
+                        title: String? = nil, branch: String? = nil) -> ActionRun {
+        ActionRun(id: id, name: "CI", displayTitle: title, runNumber: Int(id), runAttempt: attempt,
+                  event: "pull_request", headBranch: branch, headSha: "abcdef123456",
+                  status: conclusion == nil ? "in_progress" : "completed", conclusion: conclusion,
+                  createdAt: Date(timeIntervalSince1970: Double(id)), htmlUrl: URL(string: "https://github.com/owner/App")!)
+    }
+
+    @Test func actionRowsShowAndSearchTheTitleWorkflowAndRef() {
+        let source = ActionsView.Source(login: "owner", repository: .init(id: 1, fullName: "owner/App"))
+        let run = action(7, title: "Update the reader", branch: "feature/reader")
+        let item = RunBrowser.Item.github(.init(source: source, run: run))
+        #expect(item.row.title == "Update the reader")
+        #expect(item.row.workflow == "CI #7")
+        #expect(item.row.context == "feature/reader · pull_request")
+        for query in ["update", "CI #7", "owner/App", "feature/reader", "pull_request", "abcdef123456"] {
+            #expect(item.matches(query))
+        }
+        let fallback = RunBrowser.Item.github(.init(source: source, run: action(8)))
+        #expect(fallback.row.title == "CI #8")
+        #expect(fallback.row.workflow == nil)
+        #expect(fallback.row.context == "abcdef1 · pull_request")
+    }
+
+    @Test func actionRefreshKeepsFailuresAndFollowsTheSelectedRunAcrossAttempts() async throws {
+        let app = ActionsView.Source(login: "owner", repository: .init(id: 1, fullName: "owner/App"))
+        let library = ActionsView.Source(login: "owner", repository: .init(id: 2, fullName: "owner/Library"))
+        let sources = [app, library]
+        let browser = RunBrowser()
+        #expect(browser.loadingActions(in: sources))
+        await browser.loadActions(sources) { id in [action(id == 1 ? 7 : 6)] }
+        let first = browser.history(in: sources)
+        #expect(first.visibleID == .github(app.id, 7))
+        browser.selection = first.selection
+        await browser.loadActions(sources) { id in
+            if id == 1 { return [action(8), action(7, attempt: 2, conclusion: "cancelled")] }
+            #expect(browser.history(in: sources).rows.map(\.id) == first.rows.map(\.id))
+            #expect(!browser.loadingActions(in: sources))
+            throw HostSettingsError("Unavailable")
+        }
+        let updated = browser.history(in: sources)
+        #expect(updated.rows.map(\.id) == [.github(app.id, 8), .github(app.id, 7), .github(library.id, 6)])
+        guard case .github(let current) = updated.current else { throw HostLinkError.unexpectedReply }
+        #expect(current.run.id == 7 && current.run.runAttempt == 2)
+        #expect(browser.actionErrors[library.id] == "owner/Library: Unavailable")
+        browser.filter = .active
+        let filtered = browser.history(in: sources)
+        #expect(filtered.rows.map(\.id) == [.github(app.id, 8), .github(library.id, 6)])
+        #expect(filtered.visibleID == nil && filtered.current?.id == first.visibleID)
+        browser.filter = .failed
+        #expect(browser.history(in: sources).visibleID == first.visibleID)
+        await browser.loadActions(sources) { id in
+            id == 1 ? [action(8, conclusion: "action_required"), action(5, conclusion: "stale")] : []
+        }
+        #expect(browser.actionErrors.isEmpty)
+        let expired = browser.history(in: sources)
+        #expect(expired.rows.map(\.id) == [.github(app.id, 8), .github(app.id, 5)])
+        #expect(expired.selection == .none && expired.current == nil)
+        browser.filter = .attention
+        #expect(browser.history(in: sources).rows.map(\.id) == [.github(app.id, 8)])
     }
 
     @Test func deviceSignInOpensGitHubAndKeepsTheRepositorySelection() async throws {

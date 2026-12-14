@@ -44,6 +44,27 @@ struct DistributionTests {
         return DistributionRun(plan: plan, operatorID: UUID())
     }
 
+    @Test func cleanupWarningDoesNotHideAnArchiveFailure() {
+        var failed = run()
+        failed.stage = .buildFailed
+        failed.cleanupWarning = "Could not remove the archive."
+        var archived = run()
+        archived.stage = .archived
+        archived.cleanupWarning = failed.cleanupWarning
+        var unconfirmed = run()
+        unconfirmed.stage = .unknown
+        var compliance = run()
+        compliance.stage = .compliance
+        let browser = RunBrowser()
+        browser.show(RunReport(runs: [], distributions: [failed, archived, unconfirmed, compliance]))
+        browser.filter = .failed
+        #expect(browser.history(in: []).rows.map(\.id) == [.distribution(failed.id)])
+        browser.filter = .attention
+        #expect(browser.history(in: []).rows.count == 4)
+        browser.filter = .succeeded
+        #expect(browser.history(in: []).rows.map(\.id) == [.distribution(archived.id)])
+    }
+
     @Test func runnerRequestContainsNoSigningCredentialsOrProfiles() throws {
         var example = run()
         let env = example.plan.environment
