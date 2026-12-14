@@ -121,6 +121,25 @@ struct DistributionTests {
         }
     }
 
+    @Test func quittingStopsArchivesAndUploadsButAppleKeepsProcessing() {
+        var archive = run()
+        archive.runner = "Mini"
+        let mini = ListedMac(id: UUID(), name: "Mini")
+        let report = RunReport(runs: [], distributions: [archive])
+        #expect(report.work(on: mini, among: [mini], hostName: "Studio").message() == "1 archive will stop.")
+        #expect(report.work(on: mini, among: [mini], hostName: "Mini").message() == nil)
+        for stage: DistributionRun.Stage in [.building, .preparing, .sending, .processing, .archived, .unknown] {
+            archive.stage = stage
+            var work = InterruptedWork()
+            work.include(archive)
+            switch stage {
+            case .building: #expect(work.message() == "1 archive will stop.")
+            case .preparing, .sending: #expect(work.message() == "1 TestFlight upload will stop.")
+            default: #expect(work.message() == nil)
+            }
+        }
+    }
+
     @Test func archiveShowsWaitReasonsAndRunnerBeforeCompletion() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -209,6 +228,7 @@ struct DistributionTests {
         let started = try await manager.answer(.start(plan), from: dashboard, settings: host)
         #expect(started.runs.first?.isWaiting == true)
         try await waitUntil { service.paused }
+        #expect(manager.pendingUploadDashboard == (pause == .sending ? nil : dashboard))
         let request = DistributionRequest.cancel(plan.id)
         await #expect(throws: HostSettingsError.self) { try await manager.answer(request, from: UUID(), settings: host) }
         host.visible = false
@@ -237,6 +257,14 @@ struct DistributionTests {
         _ = try await manager.answer(.start(proposal), from: dashboard, settings: host)
         try await waitUntil { manager.ledger.runs.first?.stage == .archived }
         #expect(manager.ledger.runs.first?.id == proposal.id)
+        if pause == .preparing {
+            service.pause = .preparing
+            _ = try await manager.answer(.upload(proposal.id, .standard), from: other, settings: host)
+            try await waitUntil { service.paused }
+            #expect(manager.pendingUploadDashboard == other)
+            await manager.shutdown()
+            #expect(manager.pendingUploadDashboard == nil)
+        }
     }
 
     @Test func archiveMessagesRemainCompatibleWithEarlierPeers() async throws {
@@ -378,6 +406,7 @@ struct DistributionTests {
         let processes = try String(contentsOf: pids, encoding: .utf8).split(whereSeparator: \.isWhitespace).compactMap { Int32($0) }
         try #require(processes.count == 2)
         #expect(try await runner.pool.status()?.activeJobCount == 1)
+        #expect(runner.management.stopManagementConsequence.hasPrefix("1 archive will stop."))
         build.cancel()
         if case .failure(let error) = await build.result {
             if !disconnect {
@@ -387,6 +416,8 @@ struct DistributionTests {
         } else { Issue.record("The cancelled archive succeeded") }
         try await waitUntil { processes.allSatisfy { kill($0, 0) == -1 && errno == ESRCH } }
         try await waitUntil { try await runner.pool.status()?.activeJobCount == 0 }
+        // The runner releases its slot before it finishes sending the archive or the failure.
+        try await waitUntil { !runner.management.stopManagementConsequence.contains("will stop") }
         let next = try await runner.archiveSlot()
         try await next.withDescriptor { _ in }
     }

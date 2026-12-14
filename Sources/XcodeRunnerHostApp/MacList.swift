@@ -39,7 +39,7 @@ protocol MacList: AnyObject, Observable {
     /// The Mac that is paired with these Macs: this Mac, or the host that a dashboard reaches them through.
     var pairedWith: MacReference { get }
     var listedMacs: [ListedMac] { get }
-    var message: String? { get }
+    var paneMessage: String? { get }
     func nativeStatus(of id: HostPairing.ID) -> PairedMacs.Status
     func settings(of id: HostPairing.ID) -> PairedMacSettings?
     func runtimes(_ request: SimulatorRuntimeRequest, on id: HostPairing.ID) async throws -> SimulatorRuntimeReply
@@ -63,6 +63,7 @@ protocol MacList: AnyObject, Observable {
     func changePublic(_ operation: PublicRunnerChange.Operation, target: PublicRunnerChange.Target, of id: HostPairing.ID) async throws
     /// Restarts a Mac's host, which applies its saved storage folder.
     func restart(_ id: HostPairing.ID) async
+    func removalImpact(of mac: ListedMac) -> String?
     /// Ends the pairing with a Mac.
     func remove(_ id: HostPairing.ID) async
 

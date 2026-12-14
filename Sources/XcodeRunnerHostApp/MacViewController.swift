@@ -513,23 +513,25 @@ private struct VolumeUsageRow: View {
 private struct RemovalSection: View {
     let model: MacPaneModel
     let mac: ListedMac
-    @State private var isConfirming = false
+    @State private var consequence: String?
 
     var body: some View {
         Section {
             HStack {
                 Spacer()
-                Button(model.isRemoving ? "Removing…" : "Remove Mac…", role: .destructive) { isConfirming = true }
+                Button(model.isRemoving ? "Removing…" : "Remove Mac…", role: .destructive) { consequence = model.removalConsequence }
                     .disabled(model.isRemoving)
                     .accessibilityIdentifier("remove-mac")
             }
         } footer: {
-            Text("Removing ends the pairing on both Macs. Runner services on \(mac.name) keep running.")
+            Text("If \(mac.name) can’t be reached, finish disconnecting on that Mac. Runner services on \(mac.name) keep running.")
         }
-        .confirmationDialog("Remove \(mac.name)?", isPresented: $isConfirming) {
+        .confirmationDialog("Remove \(mac.name)?", isPresented: Binding(
+            get: { consequence != nil }, set: { if !$0 { consequence = nil } }
+        ), presenting: consequence) { _ in
             Button("Remove", role: .destructive) { model.remove() }
-        } message: {
-            Text(model.removalConsequence)
+        } message: { message in
+            Text(message)
         }
     }
 }

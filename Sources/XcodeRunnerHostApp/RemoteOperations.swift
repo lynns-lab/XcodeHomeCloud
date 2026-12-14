@@ -1517,6 +1517,8 @@ extension HostSettingsModel {
             if let selected {
                 let reservation = selected.reservation
                 expectsRetry = true
+                if !includingManagedMacs { workFromManager.runs += 1 }
+                defer { if !includingManagedMacs { workFromManager.runs -= 1 } }
                 do {
                     try await reservation.withDescriptor { descriptor in
                         let values = try await loadValues()

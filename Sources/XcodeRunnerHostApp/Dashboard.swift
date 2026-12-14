@@ -757,7 +757,7 @@ struct NoMacsView: View {
                 Text("Within five minutes, choose Pair Host here. Check the code on both Macs, then select Runs and click + in the toolbar.")
             }
             else { Text("Open Settings to manage the runners on this host.") }
-            if let message = pairing.message { ErrorText(message) }
+            if let message = pairing.paneMessage { ErrorText(message) }
         } actions: {
             if pairing.hasLegacyHosts {
                 Menu("Disconnect Host…") {
@@ -770,8 +770,9 @@ struct NoMacsView: View {
                     get: { confirming != nil }, set: { if !$0 { confirming = nil } }
                 ), presenting: confirming) { mac in
                     Button("Disconnect", role: .destructive) { Task { await pairing.remove(mac.id) } }
-                } message: { _ in
-                    Text("To connect to this host again, you will need to pair the Macs again.")
+                } message: { mac in
+                    let pairingAgain = "To connect to this host again, you will need to pair the Macs again."
+                    Text([pairing.removalImpact(of: mac.listed), pairingAgain].compactMap { $0 }.joined(separator: " "))
                 }
             } else if canPairHost(), pairing.macs.isEmpty {
                 Button("Pair Host…", action: addMac).buttonStyle(.borderedProminent)

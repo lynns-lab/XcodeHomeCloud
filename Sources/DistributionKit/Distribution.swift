@@ -227,11 +227,18 @@ package final class DistributionManager {
     private(set) var readFailure: String?
     private(set) var warning: String?
     package var issue: String? { readFailure ?? warning }
-    @ObservationIgnored private var active: (id: UUID, task: Task<Void, Never>)?
+    @ObservationIgnored private var active: (id: UUID, dashboard: UUID, task: Task<Void, Never>)?
     @ObservationIgnored private var cancelling = false
     @ObservationIgnored private var checking: Set<UUID> = []
     @ObservationIgnored private var offers: [UUID: (ArchivePlan, Date)] = [:]
     private let service: any DistributionService
+
+    /// An upload requested later can depend on a different dashboard than the one that made the archive.
+    package var pendingUploadDashboard: UUID? {
+        guard let active, let run = ledger.runs.first(where: { $0.id == active.id }),
+              run.plan.delivery != .archive, run.stage == .building || run.stage == .preparing else { return nil }
+        return active.dashboard
+    }
 
     package init(root: URL, service: any DistributionService) {
         self.root = root
@@ -434,16 +441,17 @@ package final class DistributionManager {
             throw HostSettingsError("The release runner is busy or unavailable. Try again when it is ready.")
         }
         try store(run)
-        active = (run.id, Task { [self] in
+        let operatorID = dashboard ?? run.operatorID
+        active = (run.id, operatorID, Task { [self] in
             defer {
                 active = nil
                 cancelling = false
             }
             do {
                 try await execute(run) { env in
-                    try authorize(env, operatorID: dashboard ?? run.operatorID, settings: settings)
+                    try authorize(env, operatorID: operatorID, settings: settings)
                     _ = try await settings.releaseCommit(env)
-                    try authorize(env, operatorID: dashboard ?? run.operatorID, settings: settings)
+                    try authorize(env, operatorID: operatorID, settings: settings)
                 }
             } catch {
                 // Keep the same retry boundary in memory as on launch if the last write failed.

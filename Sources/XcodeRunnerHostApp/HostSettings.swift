@@ -576,8 +576,28 @@ final class HostSettingsModel {
     private let listInstalledXcodes: @Sendable () -> [InstalledXcode]
     /// Runs the builds and tests that dashboards send to this Mac.
     let operations: RemoteOperations
+    // Forwarded work has a history entry only on the managing host.
+    var workFromManager = InterruptedWork()
     let repositoryStore: (Int) -> any SecretStore
     @ObservationIgnored lazy var distribution = DistributionManager(root: installation.hostRoot.appending(path: "Distribution"), service: LocalDistributionService(settings: self))
+
+    var activeRuns: RunReport {
+        RunReport(runs: operations.history.unfinishedRuns, distributions: distribution.ledger.runs.filter { $0.stage.inProgress })
+    }
+
+    func quitConsequence(githubJobs: Int, dashboardJobs: DashboardJobs) -> String? {
+        var work = workFromManager
+        let report = activeRuns
+        for run in report.runs { work.include(run) }
+        for run in report.distributions ?? [] { work.include(run) }
+        work.runs += dashboardJobs.jobs.count(where: \.canStop)
+        work.githubJobs = githubJobs
+        work.vmJobs = vmControls?.activeSlots.count ?? 0
+        guard let message = work.message() else { return nil }
+        let relay = report.runs.contains { $0.runnerID != nil } ? " This includes work on managed Macs." : ""
+        return message + relay + " Quitting stops runner services and public VMs on this Mac."
+    }
+
     private(set) var runnerEnvironment: RunnerEnvironment.Detection?
     private(set) var resourceHistory = RunnerMetricHistory()
     @ObservationIgnored private var resourceSampler = RunnerMetricSampler()

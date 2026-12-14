@@ -133,6 +133,7 @@ final class DashboardJob: Identifiable {
     private(set) var warning: String?
     private(set) var stage: RemoteOperationProgress.ResultStage?
     var collecting: Bool { stage != nil }
+    var canStop: Bool { !collecting && task?.isCancelled == false }
     private let console = Mutex(Data())
 
     init(plan: RunPlan, host: PairedMac) {
@@ -144,9 +145,9 @@ final class DashboardJob: Identifiable {
     var output: String { console.withLock { String(decoding: $0, as: UTF8.self) } }
 
     func stop() {
-        guard !collecting, let task, !task.isCancelled else { return }
+        guard canStop else { return }
         status = "Stopping…"
-        task.cancel()
+        task?.cancel()
     }
 
     // After disconnection or quit there is no longer a window in which to cancel a stalled transfer.

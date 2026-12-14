@@ -322,6 +322,43 @@ struct HostSettingsTests {
         #expect(!pane.canSave)
     }
 
+    @Test func quittingCountsOnlyWorkThatEndsWithThisHost() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let settings = model(at: root)
+        let jobs = DashboardJobs()
+        let controls = PublicRunnerControls(installation: settings.installation)
+        settings.vmControls = controls
+        let history = settings.operations.history
+        let operation = RemoteOperation(repository: "App", name: "App", directory: "", command: .xcode(.init(.test)))
+        let dashboard = HostPairing(id: UUID(), name: "Laptop", key: Data())
+        let services = " Quitting stops runner services and public VMs on this Mac."
+        let relay = " This includes work on managed Macs."
+        #expect(settings.quitConsequence(githubJobs: 0, dashboardJobs: jobs) == nil)
+        let queued = history.begin(HostRun(operation: operation, dashboard: dashboard))
+        #expect(settings.quitConsequence(githubJobs: 0, dashboardJobs: jobs) == "1 queued run will be cancelled." + services)
+        var forwarded = HostRun(operation: operation, dashboard: dashboard)
+        forwarded.state = .running
+        forwarded.runnerID = UUID()
+        history.begin(forwarded)
+        history.interrupt(queued)
+        #expect(settings.quitConsequence(githubJobs: 0, dashboardJobs: jobs) == "1 run will stop." + relay + services)
+        var local = HostRun(operation: operation, dashboard: dashboard)
+        local.state = .transferring
+        history.begin(local)
+        #expect(settings.quitConsequence(githubJobs: 0, dashboardJobs: jobs) == "2 runs will stop." + relay + services)
+        history.record(.operation(.exited(0)), for: forwarded.id)
+        #expect(settings.quitConsequence(githubJobs: 0, dashboardJobs: jobs) == "1 run will stop. 1 result transfer will stop." + relay + services)
+        history.interrupt(forwarded.id)
+        history.interrupt(local.id)
+        controls.activeSlots = [1, 2]
+        #expect(settings.quitConsequence(githubJobs: 1, dashboardJobs: jobs) ==
+            "1 GitHub Actions job on this Mac will stop. 2 GitHub Actions jobs on public VMs will stop." + services)
+        controls.activeSlots = []
+        #expect(settings.quitConsequence(githubJobs: 0, dashboardJobs: jobs) == nil)
+        await history.flush()
+    }
+
     @Test func runnerActivityDescribesJobsWhileTheCLIReportsFreeSlots() {
         let idle = RunnerSlots(state: "available", available: 3, limit: 3, active: 0, waiting: 0)
         #expect(idle.activity == "Idle")
