@@ -4,6 +4,10 @@ import UserNotifications
 extension HostRun.ID {
     var notificationIdentifier: String { "\(dashboard.uuidString).\(submission.uuidString)" }
 
+    var notificationInfo: [String: String] {
+        ["dashboard": dashboard.uuidString, "submission": submission.uuidString]
+    }
+
     init?(notificationInfo info: [AnyHashable: Any]) {
         guard let dashboard = info["dashboard"] as? String, let submission = info["submission"] as? String,
               let dashboardID = UUID(uuidString: dashboard), let submissionID = UUID(uuidString: submission) else { return nil }
@@ -25,19 +29,13 @@ struct RunNotification: Equatable, Sendable {
     }
 
     let id: HostRun.ID
-    let acceptedByHost: Bool
     let title: String
     let body: String
 
-    var userInfo: [String: Any] {
-        ["dashboard": id.dashboard.uuidString, "submission": id.submission.uuidString, "acceptedByHost": acceptedByHost]
-    }
-
-    init?(preference: Preference, id: HostRun.ID, acceptedByHost: Bool, title: String, action: RunPlan.Action,
+    init?(preference: Preference, id: HostRun.ID, title: String, action: RunPlan.Action,
           exitCode: Int32?, workflowSkipped: Bool, hasIssue: Bool, isCancelled: Bool, isDetailVisible: Bool) {
         guard preference != .off, action != .archive, !isCancelled, !isDetailVisible else { return nil }
         self.id = id
-        self.acceptedByHost = acceptedByHost
         self.title = title
         switch exitCode {
         case nil: body = "Could not complete run."
@@ -55,7 +53,8 @@ protocol RunNotificationCenter {
     func authorizationStatus() async -> UNAuthorizationStatus
     func requestPermission() async throws -> Bool
     func post(_ notification: RunNotification)
-    func remove(_ identifier: String)
+    func deliveredIdentifiers() async -> [String]
+    func removeDeliveredNotifications(withIdentifiers identifiers: [String])
 }
 
 extension UNUserNotificationCenter: RunNotificationCenter {
@@ -72,13 +71,13 @@ extension UNUserNotificationCenter: RunNotificationCenter {
         content.title = notification.title
         content.body = notification.body
         content.sound = .default
-        content.userInfo = notification.userInfo
+        content.userInfo = notification.id.notificationInfo
         add(UNNotificationRequest(identifier: notification.id.notificationIdentifier, content: content, trigger: nil),
             withCompletionHandler: nil)
     }
 
-    func remove(_ identifier: String) {
-        removeDeliveredNotifications(withIdentifiers: [identifier])
+    nonisolated func deliveredIdentifiers() async -> [String] {
+        await deliveredNotifications().map(\.request.identifier)
     }
 }
 
@@ -88,8 +87,8 @@ final class RunNotifications: NSObject, UNUserNotificationCenterDelegate {
     private let defaults: UserDefaults
     private let center: any RunNotificationCenter
     private weak var pairing: PairedMacs?
-    private var openRun: ((HostRun.ID?) -> Void)?
-    private var pendingRun: (id: HostRun.ID, acceptedByHost: Bool)?
+    private var openRun: ((HostRun.ID) -> Void)?
+    private var pendingRun: HostRun.ID?
     private var denied = false
 
     init(center: any RunNotificationCenter, defaults: UserDefaults, pairing: PairedMacs) {
@@ -106,11 +105,11 @@ final class RunNotifications: NSObject, UNUserNotificationCenterDelegate {
         center.delegate = notifications
     }
 
-    func didFinishLaunching(openRun: @escaping (HostRun.ID?) -> Void) {
+    func didFinishLaunching(openRun: @escaping (HostRun.ID) -> Void) {
         self.openRun = openRun
         if let pendingRun {
             self.pendingRun = nil
-            open(pendingRun.id, acceptedByHost: pendingRun.acceptedByHost)
+            openRun(pendingRun)
         }
     }
 
@@ -170,7 +169,15 @@ final class RunNotifications: NSObject, UNUserNotificationCenterDelegate {
     }
 
     func remove(for id: HostRun.ID) {
-        center.remove(id.notificationIdentifier)
+        center.removeDeliveredNotifications(withIdentifiers: [id.notificationIdentifier])
+    }
+
+    func removeAll(for pairingID: HostPairing.ID) {
+        Task { [center] in
+            let prefix = pairingID.uuidString + "."
+            let identifiers = await center.deliveredIdentifiers().filter { $0.hasPrefix(prefix) }
+            center.removeDeliveredNotifications(withIdentifiers: identifiers)
+        }
     }
 
     nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification) async
@@ -196,15 +203,11 @@ final class RunNotifications: NSObject, UNUserNotificationCenterDelegate {
 
     nonisolated func respond(to action: String, userInfo: [AnyHashable: Any]) async {
         guard action == UNNotificationDefaultActionIdentifier, let id = HostRun.ID(notificationInfo: userInfo) else { return }
-        await open(id, acceptedByHost: userInfo["acceptedByHost"] as? Bool == true)
+        await open(id)
     }
 
-    private func open(_ id: HostRun.ID, acceptedByHost: Bool) {
-        guard let openRun else {
-            pendingRun = (id, acceptedByHost)
-            return
-        }
-        let hasJob = pairing?.dashboardJobs.jobs.contains { $0.id == id } == true
-        openRun(acceptedByHost || hasJob ? id : nil)
+    private func open(_ id: HostRun.ID) {
+        if let openRun { openRun(id) }
+        else { pendingRun = id }
     }
 }

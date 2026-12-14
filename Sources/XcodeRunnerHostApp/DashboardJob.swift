@@ -141,8 +141,6 @@ final class DashboardJobs: NSObject {
     func shutDown() async {
         let pending = jobs.map { job in Task { await job.finish() } }
         for task in pending { await task.value }
-        // Accepted runs can still be opened from the host's history after relaunch.
-        for job in jobs where !job.acceptedByHost { notifications?.remove(for: job.id) }
         jobs.removeAll()
     }
 
@@ -178,7 +176,6 @@ final class DashboardJob: Identifiable {
     let host: PairedMac
     private let notifications: RunNotifications?
     fileprivate var appeared = false
-    @ObservationIgnored fileprivate var acceptedByHost = false
     private(set) var isUnopenedFailure = false
     @ObservationIgnored var isDetailVisible = false {
         didSet {
@@ -257,7 +254,6 @@ final class DashboardJob: Identifiable {
                     outputDirectory: checkout.root.appending(path: "XcodeRunnerOutput"),
                     repositoryEnvironment: plan.repositoryEnvironment, endpoint: endpoint,
                     submissionID: id.submission,
-                    accepted: { self.acceptedByHost = true },
                     exited: { commandExit = ($0, $1) },
                     resultStage: { stage in
                         self.stage = stage
@@ -285,7 +281,7 @@ final class DashboardJob: Identifiable {
             let failed = issue != nil || (exitCode != nil && exitCode != 0)
             isUnopenedFailure = failed && !Task.isCancelled && !isDetailVisible && plan.action != .archive
             if let notifications, let notification = RunNotification(
-                preference: notifications.preference, id: id, acceptedByHost: acceptedByHost, title: title, action: plan.action,
+                preference: notifications.preference, id: id, title: title, action: plan.action,
                 exitCode: commandExit?.code, workflowSkipped: commandExit?.workflowSkipped == true, hasIssue: issue != nil,
                 isCancelled: Task.isCancelled, isDetailVisible: isDetailVisible
             ) {

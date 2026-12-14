@@ -229,15 +229,12 @@ final class RemoteOperationProgress: Sendable {
     private let write: @Sendable (String) -> Void
 
     enum ResultStage: Sendable { case receiving, unpacking }
-    let accepted: @MainActor @Sendable () -> Void
     let exited: @MainActor @Sendable (Int32, Bool?) -> Void
     let resultStage: @MainActor @Sendable (ResultStage) -> Void
 
-    init(accepted: @escaping @MainActor @Sendable () -> Void,
-         exited: @escaping @MainActor @Sendable (Int32, Bool?) -> Void,
+    init(exited: @escaping @MainActor @Sendable (Int32, Bool?) -> Void,
          resultStage: @escaping @MainActor @Sendable (ResultStage) -> Void,
          write: @escaping @Sendable (String) -> Void) {
-        self.accepted = accepted
         self.exited = exited
         self.resultStage = resultStage
         self.write = write
@@ -614,7 +611,6 @@ enum RemoteOperationClient {
                 guard case .operation(.accepted(let hostCheckout, let hostOutput, let runner)) = accepted else {
                     throw unexpected(accepted)
                 }
-                await progress?.accepted()
                 let received = try await withKeepalive(to: exchange) {
                     let received = try await receiveResults(
                         afterSending: checkout, to: exchange, hostCheckout: hostCheckout, hostOutput: hostOutput, runner: runner,
@@ -797,7 +793,6 @@ enum RemoteOperationClient {
         endpoint: @Sendable (PairedMac) async throws -> NWEndpoint, dispatchRetryTimeout: Duration = RemoteOperation.keepaliveTimeout,
         submissionID: UUID = UUID(),
         beginActivity: RunActivity.Begin = RunActivity.begin,
-        accepted: @escaping @MainActor @Sendable () -> Void = {},
         exited: @escaping @MainActor @Sendable (Int32, Bool?) -> Void = { _, _ in },
         resultStage: @escaping @MainActor @Sendable (RemoteOperationProgress.ResultStage) -> Void = { _ in },
         received: @escaping @Sendable ([URL]) throws -> Void = { _ in },
@@ -810,7 +805,7 @@ enum RemoteOperationClient {
             throw RemoteOperationFailure("The requested repository environment must match this checkout’s GitHub remote.")
         }
         try checkout.validateIncludedPaths(includePaths, excludingResultsIn: outputDirectory)
-        let reporter = RemoteOperationProgress(accepted: accepted, exited: exited, resultStage: resultStage, write: progress)
+        let reporter = RemoteOperationProgress(exited: exited, resultStage: resultStage, write: progress)
         reporter.show(.connecting(host.name))
         return try await withThrowingTaskGroup(of: Void.self) { group in
             group.addTask { await reporter.reportElapsedTime() }

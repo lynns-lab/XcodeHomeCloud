@@ -893,6 +893,7 @@ final class PairedMacs: MacList {
         for mac in macs where !saved.contains(where: { $0.id == mac.id }) {
             setEndpoint(nil, for: mac.id)
             forgetSettings(of: mac.id)
+            if role == .dashboard { dashboardJobs.notifications?.removeAll(for: mac.id) }
         }
         for mac in saved where settings[mac.id] == nil {
             settings[mac.id] = PairedMacSettings()
