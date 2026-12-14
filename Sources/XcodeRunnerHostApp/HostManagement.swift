@@ -514,9 +514,17 @@ final class HostManagement {
         // Closing the window here lets only one Mac pair through it.
         guard let open = pairingWindow, open.id == window else { throw PairingRefusal("\(name) is no longer waiting to pair.") }
         var record = Record(hostID: hostID, manager: manager, dashboards: dashboards)
+        // The pairings that this one replaces. A Mac has one managing host. A dashboard pairs only while it keeps no
+        // pairing, so its earlier one here is one that it removed without reaching this Mac, and whose key it deleted.
+        let replaced: [HostPairing]
         switch open.role {
-        case .manager: record.manager = pairing
-        case .dashboard: record.dashboards.append(pairing)
+        case .manager:
+            replaced = [manager].compactMap { $0 }
+            record.manager = pairing
+        case .dashboard:
+            replaced = pairing.dashboardID.map { id in dashboards.filter { $0.dashboardID == id } } ?? []
+            record.dashboards.removeAll { replaced.contains($0) }
+            record.dashboards.append(pairing)
         }
         do {
             try store.write(JSONEncoder().encode(record))
@@ -526,8 +534,7 @@ final class HostManagement {
         }
         pairingWindow = nil
         endedPairing = EndedPairing(window: window, paired: pairing.id)
-        // A Mac has one managing host, so a new one replaces the previous one. Dashboards stay as they are.
-        if open.role == .manager, let previous = manager { stopListening(to: previous.id) }
+        for previous in replaced { stopListening(to: previous.id) }
         manager = record.manager
         dashboards = record.dashboards
         if open.role == .manager { managementChanged() }

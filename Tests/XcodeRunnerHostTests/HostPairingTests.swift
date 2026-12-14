@@ -5644,6 +5644,93 @@ struct HostPairingTests {
         await macs.shutDown()
     }
 
+    @Test func aDashboardThatPairsAgainReplacesItsEarlierEntry() async throws {
+        let store = MemorySecretStore()
+        let host = HostManagement(store: store, name: "Studio", advertises: false)
+        func dashboard(_ id: UUID?) -> PairedMacs {
+            PairedMacs(store: MemorySecretStore(), name: "Laptop", role: .dashboard, browses: false, dashboardID: id)
+        }
+        // Another Mac of the same name, and two Macs that have not updated and send no ID.
+        let laptop = dashboard(UUID()), namesake = dashboard(UUID()), older = dashboard(nil), alsoOlder = dashboard(nil)
+        var kept: [HostPairing.ID] = []
+        for other in [namesake, older, alsoOlder] { kept.append(try await pair(other, with: host).id) }
+        let original = try await pair(laptop, with: host)
+        try await waitUntil { host.ports[original.id] != nil }
+
+        // The dashboards do not find the host on the network, so only they forget their pairings.
+        await laptop.remove(original.id)
+        await older.remove(kept[1])
+        #expect(laptop.macs.isEmpty && older.macs.isEmpty)
+        #expect(host.dashboards.map(\.id) == kept + [original.id])
+
+        let replacement = try await pair(laptop, with: host)
+        #expect(host.dashboards.map(\.id) == kept + [replacement.id])
+        #expect(host.ports[original.id] == nil)
+        // A host cannot tell a dashboard that sends no ID from another, so that dashboard's earlier entry stays.
+        let added = try await pair(older, with: host)
+        #expect(host.dashboards.map(\.id) == kept + [replacement.id, added.id])
+        #expect(HostManagement(store: store, name: "Studio", advertises: false).dashboards == host.dashboards)
+
+        // A pairing that the host could not save replaces nothing, and the host keeps accepting the earlier one.
+        try await waitUntil { host.ports[replacement.id] != nil }
+        await laptop.remove(replacement.id)
+        store.failWrites(with: CocoaError(.fileWriteNoPermission))
+        let endpoint = try await waitToPair(host, as: .dashboard)
+        let unsaved = Task { try await laptop.pair(at: endpoint) }
+        try await waitUntil { laptop.codeConfirmation != nil && host.pairingWindow?.request?.code != nil }
+        laptop.confirmCode()
+        host.allowPairing()
+        await #expect(throws: HostLinkError.refused("Studio could not save the pairing.")) { try await unsaved.value }
+        #expect(host.dashboards.map(\.id) == kept + [replacement.id, added.id])
+        #expect(host.ports[replacement.id] != nil)
+
+        await host.shutDown()
+        for paired in [laptop, namesake, older, alsoOlder] { await paired.shutDown() }
+    }
+
+    @Test func aDashboardStopsPairingOnceAnotherProcessPairedIt() async throws {
+        let host = HostManagement(store: MemorySecretStore(), name: "Studio", advertises: false)
+        // Two processes of one dashboard, the app and a command, that both read an empty Keychain before they ask.
+        let id = UUID(), keychain = MemorySecretStore(), saved = MemorySecretStore()
+        let first = PairedMacs(store: saved, name: "Laptop", role: .dashboard, browses: false, dashboardID: id)
+        let second = PairedMacs(store: keychain, name: "Laptop", role: .dashboard, browses: false, dashboardID: id)
+        let paired = try await pair(first, with: host)
+        try await waitUntil { host.ports[paired.id] != nil }
+
+        let endpoint = try await waitToPair(host, as: .dashboard)
+        let pairing = Task { try await second.pair(at: endpoint) }
+        try await waitUntil { second.codeConfirmation != nil && host.pairingWindow?.request?.code != nil }
+        // The first process saves its pairing while the second shows its code.
+        try keychain.write(try #require(saved.read()))
+        second.confirmCode()
+        host.allowPairing()
+        // The host would replace the pairing that the first process uses, so the second one sends no confirmation.
+        await #expect(throws: HostSettingsError.self) { try await pairing.value }
+        try await waitUntil { host.pairingWindow == nil }
+        #expect(host.dashboards.map(\.id) == [paired.id])
+        #expect(host.ports[paired.id] != nil)
+
+        await host.shutDown()
+        await first.shutDown()
+        await second.shutDown()
+    }
+
+    @Test func aDashboardsIDStaysTheSameForItsMacAndInstallation() throws {
+        let installation = HostInstallation()
+        let own = try #require(installation.dashboardID)
+        #expect(own == installation.dashboardID)
+
+        func id(machine: UInt8 = 1, volume: String? = "A", home: String = "/Users/tester") -> UUID {
+            HostInstallation.dashboardID(
+                machine: [UInt8](repeating: machine, count: 16), volume: volume,
+                hostRoot: HostInstallation(homeDirectory: URL(filePath: home)).hostRoot
+            )
+        }
+        #expect(id() == id())
+        // A copy of the Keychain on another Mac, and another system or user on this Mac, are other dashboards.
+        #expect(Set([id(), id(machine: 2), id(volume: "B"), id(volume: nil), id(home: "/Users/other")]).count == 5)
+    }
+
     @Test func pairingRejectsAnOversizedMessageBeforeReadingItsBody() async throws {
         let management = HostManagement(store: MemorySecretStore(), name: "Managed", advertises: false)
         let client = pairingConnection(to: try await waitToPair(management))

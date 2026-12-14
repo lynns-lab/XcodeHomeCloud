@@ -30,8 +30,11 @@ struct HostPairing: Codable, Equatable, Identifiable, Sendable {
     // Management and pending runner removals depend on the stored Mac identities. Keep them even
     // without a current credential, but never accept the former TLS PSK as an X-Wing pairing key.
     let key: Data?
+    /// On a host, the dashboard that asked for this pairing, as `HostInstallation.dashboardID` identifies it. `nil`
+    /// for a dashboard that sent none, as one that has not updated, and for every other pairing.
+    var dashboardID: UUID?
     private enum CodingKeys: String, CodingKey {
-        case id, name
+        case id, name, dashboardID
         case key = "xWingKey"
     }
 
@@ -364,7 +367,11 @@ enum PairingRequest: Codable, Sendable {
     case begin(publicKey: Data, commitment: Data, pairingID: UUID, requesterName: String, role: PairingRole, version: Int)
     case reveal(nonce: Data)
     /// Sent after the person confirms on the asking Mac that both Macs show the same code.
-    case confirm(Data)
+    ///
+    /// `dashboardID` stays the same when a dashboard pairs again, so the host replaces the dashboard's earlier
+    /// pairing. It comes only now, so that a Mac learns it once the person confirmed that Mac's code. A Mac that has
+    /// not updated sends none and ignores it, so it is no input to the proof.
+    case confirm(Data, dashboardID: UUID? = nil)
 }
 
 enum PairingReply: Codable, Sendable {
@@ -775,10 +782,13 @@ enum HostLink {
     ///
     /// - Parameters:
     ///   - role: What this Mac does with the Mac. The Mac refuses a role that it does not wait for.
+    ///   - dashboardID: Identifies this Mac's dashboard to the Mac, which replaces the dashboard's earlier pairing. It
+    ///     is sent once the person confirmed the Mac's code.
     ///   - confirm: Shows the code and returns once the person confirms that the Mac shows the same code.
     /// - Returns: The pairing and the Mac's host ID.
     static func requestPairing(
         at endpoint: NWEndpoint, pairingID: UUID, requesterName: String, role: PairingRole, version: Int = version,
+        dashboardID: UUID? = nil,
         confirm: @escaping @Sendable (_ macName: String, _ code: String) async throws -> Void
     ) async throws -> (pairing: HostPairing, hostID: UUID) {
         let connection = NetworkConnection(to: endpoint) { clientTLS() }
@@ -810,7 +820,7 @@ enum HostLink {
                 }
                 group.addTask {
                     try await confirm(macName, agreement.code)
-                    try await messages.send(.confirm(agreement.proof(from: .requester)))
+                    try await messages.send(.confirm(agreement.proof(from: .requester), dashboardID: dashboardID))
                     return nil
                 }
                 defer { group.cancelAll() }
@@ -876,7 +886,7 @@ enum HostLink {
     ) async {
         let messages = Messages<PairingReply, PairingRequest>(connection: connection, limit: pairingMessageLimit)
         let notVerified = PairingRefusal("\(name) could not verify the pairing request.")
-        enum Step { case allowed, confirmed }
+        enum Step { case allowed, confirmed(dashboardID: UUID?) }
         // Cancelling a pending receive closes the connection, so the reply is sent before the group cancels it.
         await withThrowingTaskGroup(of: Step.self) { group in
             do {
@@ -915,18 +925,20 @@ enum HostLink {
                     return .allowed
                 }
                 group.addTask {
-                    guard case .confirm(let proof) = try await messages.receive(),
+                    guard case .confirm(let proof, let dashboardID) = try await messages.receive(),
                           agreement.isValid(proof, from: .requester) else { throw notVerified }
-                    return .confirmed
+                    return .confirmed(dashboardID: dashboardID)
                 }
                 var isAllowed = false
                 var isConfirmed = false
+                var dashboardID: UUID?
                 // Unlike `waitForAll()`, this stops at the first failure, such as the person refusing.
                 while !(isAllowed && isConfirmed), let step = try await group.next() {
                     switch step {
                     case .allowed: isAllowed = true
-                    case .confirmed:
+                    case .confirmed(let id):
                         isConfirmed = true
+                        dashboardID = id
                         // The asking Mac sends nothing more, so a message or the end of the connection means that
                         // it stopped pairing while the person here decides.
                         group.addTask {
@@ -935,7 +947,7 @@ enum HostLink {
                         }
                     }
                 }
-                try await save(HostPairing(id: pairingID, name: requesterName, key: agreement.key))
+                try await save(HostPairing(id: pairingID, name: requesterName, key: agreement.key, dashboardID: dashboardID))
                 try? await messages.send(.paired(agreement.proof(from: .mac)))
             } catch let refusal as PairingRefusal {
                 try? await messages.send(.refused(refusal.message))

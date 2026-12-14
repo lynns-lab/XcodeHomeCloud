@@ -735,10 +735,7 @@ enum RemoteOperationClient {
     }
 
     @MainActor static func pairedHost(installation: HostInstallation) throws -> PairedMac? {
-        let dashboard = PairedMacs(
-            store: KeychainSecretStore.dashboardHost(hostRoot: installation.hostRoot), name: HostPane.macName,
-            role: .dashboard, browses: false
-        )
+        let dashboard = PairedMacs(dashboardOf: installation, browses: false)
         if let message = dashboard.legacyHostMessage ?? dashboard.message { throw RemoteOperationFailure(message) }
         return dashboard.dashboardHost
     }
