@@ -74,11 +74,11 @@ package struct ArchiveTools {
             text.replaceSubrange(..<end.upperBound, with: "***")
         }
         // Mask credentials in assignments and command options while keeping diagnostics like "unexpected token".
-        let credentialName = #"[\w-]*(?:token|password|secret|(?:api|access)[_-]?key)[\w-]*["']?"#
+        let credentialName = #"[\w-]*(?:token|password|secret|authorization|(?:api|access)[_-]?key)[\w-]*["']?"#
         let assignment = #"(?<![\w-])\#(credentialName)\h*\\?[=:]\h*\S"#
         let argument = #"(?:^|\h)["']?-\#(credentialName)\h+\S"#
         text = text.replacingOccurrences(
-            of: #"(?im)^.*(?:authorization:|bearer\s+|\#(assignment)|\#(argument)|https?://[^\s/]+@|gh[pousr]_|github_pat_).*$"#,
+            of: #"(?im)^.*(?:bearer\s+|\#(assignment)|\#(argument)|https?://[^\s/]+@|gh[pousr]_|github_pat_).*$"#,
             with: "***", options: .regularExpression)
         return ArchiveOutput(step: step, truncated: truncated, text: text)
     }

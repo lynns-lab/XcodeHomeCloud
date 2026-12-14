@@ -398,6 +398,9 @@ struct DistributionTests {
         echo "First line"
         printf 'TOKEN=%070000d\\n' 0
         echo 'Authorization: Bearer hiddenToken'
+        echo '{"Authorization": "Basic hiddenValue"}'
+        echo 'tool -H "Authorization: Basic hiddenValue"'
+        echo 'tool --authorization hiddenValue'
         echo 'API_KEY=hiddenValue'
         echo 'PASSWORD=hiddenPassword'
         echo 'AWS_SECRET_ACCESS_KEY=hiddenSecret'
@@ -422,6 +425,7 @@ struct DistributionTests {
         echo 'Building Project'
         echo 'tool -p argument'
         echo 'Project.swift:12: error: missing argument' >&2
+        echo 'error: authorization failed' >&2
         echo "error: unexpected token '}'" >&2
         echo "expected ':' after token" >&2
         echo "cannot find 'secretKey' in scope" >&2
@@ -458,6 +462,7 @@ struct DistributionTests {
         #expect(try restored.output(for: failed.id, settings: host) == output)
         #expect(output.contains("Building Project") && output.contains("Project.swift:12: error: missing argument"))
         #expect(output.contains("tool -p argument"))
+        #expect(output.contains("error: authorization failed"))
         #expect(output.contains("error: unexpected token '}'") && output.contains("expected ':' after token"))
         #expect(output.contains("cannot find 'secretKey' in scope"))
         #expect(output.contains("/Sources/TokenStore.swift:12:5: error: missing return"))
