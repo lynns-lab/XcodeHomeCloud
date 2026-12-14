@@ -73,6 +73,7 @@ struct LocalRun: Codable, Sendable {
 final class DashboardJobs: NSObject {
     private(set) var jobs: [DashboardJob] = []
     private(set) var indexRevision = 0
+    @ObservationIgnored var notifications: RunNotifications?
 
     override init() {
         super.init()
@@ -86,7 +87,7 @@ final class DashboardJobs: NSObject {
     @discardableResult
     func submit(_ plan: RunPlan, to host: PairedMac, installation: HostInstallation = .init(),
                 endpoint: @escaping @Sendable (PairedMac) async throws -> NWEndpoint = RemoteOperationClient.find) -> DashboardJob {
-        let job = DashboardJob(plan: plan, host: host)
+        let job = DashboardJob(plan: plan, host: host, notifications: notifications)
         jobs.insert(job, at: 0)
         job.start(installation: installation, endpoint: endpoint)
         return job
@@ -165,10 +166,15 @@ final class DashboardJob: Identifiable {
     let id: HostRun.ID
     let plan: RunPlan
     let host: PairedMac
+    private let notifications: RunNotifications?
     fileprivate var appeared = false
     private(set) var isUnopenedFailure = false
     @ObservationIgnored var isDetailVisible = false {
-        didSet { if isDetailVisible { isUnopenedFailure = false } }
+        didSet {
+            guard isDetailVisible else { return }
+            isUnopenedFailure = false
+            if task == nil { notifications?.remove(for: id) }
+        }
     }
     private(set) var status = "Preparing checkout…"
     private(set) var task: Task<Void, Never>?
@@ -180,9 +186,10 @@ final class DashboardJob: Identifiable {
     var canStop: Bool { !collecting && task?.isCancelled == false }
     private let console = Mutex(Data())
 
-    init(plan: RunPlan, host: PairedMac) {
+    init(plan: RunPlan, host: PairedMac, notifications: RunNotifications?) {
         self.plan = plan
         self.host = host
+        self.notifications = notifications
         id = HostRun.ID(dashboard: host.id, submission: UUID())
     }
 
@@ -223,11 +230,8 @@ final class DashboardJob: Identifiable {
     func start(installation: HostInstallation = .init(),
                endpoint: @escaping @Sendable (PairedMac) async throws -> NWEndpoint = RemoteOperationClient.find) {
         task = Task {
-            defer {
-                task = nil
-                let failed = issue != nil || (exitCode != nil && exitCode != 0)
-                isUnopenedFailure = failed && !Task.isCancelled && !isDetailVisible && plan.action != .archive
-            }
+            // The command can succeed even when receiving or saving its results subsequently throws.
+            var commandExitCode: Int32?
             do {
                 let input = try plan.invocation()
                 if let source = plan.source { _ = try source.checkResourceIsReachable() }
@@ -242,7 +246,8 @@ final class DashboardJob: Identifiable {
                     outputDirectory: checkout.root.appending(path: "XcodeRunnerOutput"),
                     repositoryEnvironment: plan.repositoryEnvironment, endpoint: endpoint,
                     submissionID: id.submission,
-                    resultStage: { stage in
+                    resultStage: { stage, code in
+                        commandExitCode = code
                         self.stage = stage
                         self.status = stage == .receiving ? "Receiving results…" : "Saving results…"
                     },
@@ -263,6 +268,16 @@ final class DashboardJob: Identifiable {
             } catch {
                 status = Task.isCancelled ? "Stopped" : "Could not complete run"
                 if !Task.isCancelled { issue = error.localizedDescription }
+            }
+            task = nil
+            let failed = issue != nil || (exitCode != nil && exitCode != 0)
+            isUnopenedFailure = failed && !Task.isCancelled && !isDetailVisible && plan.action != .archive
+            if let notifications, let notification = RunNotification(
+                preference: notifications.preference, id: id, title: title, action: plan.action,
+                exitCode: exitCode ?? commandExitCode, hasIssue: issue != nil,
+                isCancelled: Task.isCancelled, isDetailVisible: isDetailVisible
+            ) {
+                await notifications.post(notification)
             }
         }
     }

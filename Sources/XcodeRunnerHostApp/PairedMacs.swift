@@ -517,7 +517,8 @@ final class PairedMacs: MacList {
     var dashboardHost: PairedMac? { macs.count == 1 ? macs.first : nil }
 
     var hasLegacyHosts: Bool { role == .dashboard && macs.count > 1 }
-    private(set) var isDisconnectingLegacyHost = false
+    private(set) var disconnectingHost: HostPairing.ID?
+    var isDisconnectingLegacyHost: Bool { hasLegacyHosts && disconnectingHost != nil }
 
     var legacyHostMessage: String? {
         guard hasLegacyHosts else { return nil }
@@ -1011,8 +1012,8 @@ final class PairedMacs: MacList {
     /// pairing there.
     func remove(_ id: HostPairing.ID) async {
         guard let mac = mac(id), !isDisconnectingLegacyHost else { return }
-        isDisconnectingLegacyHost = hasLegacyHosts
-        defer { isDisconnectingLegacyHost = false }
+        if role == .dashboard { disconnectingHost = id }
+        defer { disconnectingHost = nil }
         var notice: String?
         if mac.pairing.needsPairing {
             notice = Self.missingKeyNotice(on: mac.name, role: role)

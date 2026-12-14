@@ -480,13 +480,14 @@ struct RunsView: View {
         }.padding(.horizontal).padding(.bottom)
     }
 
-    var selectedJob: DashboardJob? {
+    var selectedRunID: HostRun.ID? {
         if let selection {
             guard report?.runs.contains(where: { $0.id == selection }) == true else { return nil }
-            return jobs.jobs.first { $0.id == selection }
+            return selection
         }
         switch browser.selection {
-        case .run(.mac(let id)), .submitted(.mac(let id)): return jobs.jobs.first { $0.id == id }
+        case .run(.mac(let id)): return id
+        case .submitted(.mac(let id)): return jobs.jobs.first { $0.id == id }?.id
         default: return nil
         }
     }
@@ -523,7 +524,7 @@ struct RunsView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .background(Color(nsColor: .windowBackgroundColor))
-        .onChange(of: selectedJob?.id, initial: true) { detailChanged() }
+        .onChange(of: selectedRunID, initial: true) { detailChanged() }
         .task(id: model.isNavigating) {
             if refresh != nil { await pairing.watchSettings(of: host.id) }
         }

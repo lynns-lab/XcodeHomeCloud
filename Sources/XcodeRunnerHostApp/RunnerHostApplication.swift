@@ -194,9 +194,9 @@ public enum RunnerHostApplication {
                 Task { Darwin.exit(await command.value) }
                 withExtendedLifetime(signals) { dispatchMain() }
             }
-            let application = NSApplication.shared
             if !options.host {
                 guard let label = Bundle.main.bundleIdentifier, hasInstalledHost(label, in: installation) else {
+                    let application = NSApplication.shared
                     // Only the pairings are kept, in the Keychain: a dashboard creates nothing under the host's folders.
                     let dashboard = Dashboard(pairing: PairedMacs(
                         store: KeychainSecretStore.dashboardHost(hostRoot: installation.hostRoot), name: HostPane.macName,
@@ -206,14 +206,15 @@ public enum RunnerHostApplication {
                     withExtendedLifetime(dashboard) { application.run() }
                     return
                 }
-                // This Mac's host owns its runners, so opening the app starts it, as it did before dashboards. If
-                // launchd cannot start its service, the host runs in this process without the settings service.
+                // Leave AppKit launch and notification handling to the host process. If launchd cannot start
+                // its service, the host runs in this process without the settings service.
                 if startInstalledHost(label) {
                     if options.homeDirectory == nil { Dashboard.retireLoginItemForHost() }
                     return
                 }
             }
             if options.settingsService, options.homeDirectory == nil { Dashboard.retireLoginItemForHost() }
+            let application = NSApplication.shared
             let host = try RunnerHost(installation: installation, settingsService: options.settingsService, authorization: authorization, transport: transport)
             application.setActivationPolicy(.accessory)
             application.delegate = host
@@ -648,11 +649,16 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
 
     deinit { close(lockDescriptor) }
 
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        RunNotifications.install(for: dashboardPairing)
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         installStatusItem()
         settingsServer?.start()
         settings.management.start()
         settings.managedMacs.start()
+        dashboardPairing.dashboardJobs.notifications?.didFinishLaunching { [weak self] in self?.openRun($0) }
         #if arch(arm64)
         if #available(macOS 27, *) {
             let (completion, finished) = AsyncStream<Void>.makeStream()
@@ -921,6 +927,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
         menu.addItem(poolMenuItem)
         dashboardPairing.runMenu.addItems(to: menu, target: self, action: #selector(showMenuRun(_:)))
         menu.addItem(.separator())
+        dashboardPairing.dashboardJobs.notifications?.addMenu(to: menu)
         let settingsItem = NSMenuItem(title: "Settings…", action: #selector(showSettings(_:)), keyEquivalent: ",")
         settingsItem.target = self
         menu.addItem(settingsItem)

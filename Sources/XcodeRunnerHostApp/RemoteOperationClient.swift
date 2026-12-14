@@ -229,9 +229,10 @@ final class RemoteOperationProgress: Sendable {
     private let write: @Sendable (String) -> Void
 
     enum ResultStage: Sendable { case receiving, unpacking }
-    let resultStage: @MainActor @Sendable (ResultStage) -> Void
+    let resultStage: @MainActor @Sendable (ResultStage, Int32) -> Void
 
-    init(resultStage: @escaping @MainActor @Sendable (RemoteOperationProgress.ResultStage) -> Void = { _ in }, write: @escaping @Sendable (String) -> Void) {
+    init(resultStage: @escaping @MainActor @Sendable (ResultStage, Int32) -> Void = { _, _ in },
+         write: @escaping @Sendable (String) -> Void) {
         self.resultStage = resultStage
         self.write = write
     }
@@ -693,7 +694,7 @@ enum RemoteOperationClient {
                         diagnostic = (diagnostic + bytes).suffix(2048)
                     } else { try output(bytes) }
                 case .operation(.exited(let code, _, _)):
-                    await progress?.resultStage(.receiving)
+                    await progress?.resultStage(.receiving, code)
                     let remaining = rewriter.finish()
                     if workflow?.output == .json { diagnostic = (diagnostic + remaining).suffix(2048) }
                     else { try output(remaining) }
@@ -713,7 +714,7 @@ enum RemoteOperationClient {
                 case .operation(.finished(let cleanupWarning)):
                     guard let status else { throw HostLinkError.unexpectedReply }
                     try results?.handle?.close()
-                    await progress?.resultStage(.unpacking)
+                    await progress?.resultStage(.unpacking, status)
                     return ReceivedResults(status: status, archiveFolder: results?.folder, rewriter: rewriter, diagnostic: diagnostic,
                                            cleanupWarning: cleanupWarning)
                 case let reply:
@@ -786,7 +787,7 @@ enum RemoteOperationClient {
         endpoint: @Sendable (PairedMac) async throws -> NWEndpoint, dispatchRetryTimeout: Duration = RemoteOperation.keepaliveTimeout,
         submissionID: UUID = UUID(),
         beginActivity: RunActivity.Begin = RunActivity.begin,
-        resultStage: @escaping @MainActor @Sendable (RemoteOperationProgress.ResultStage) -> Void = { _ in },
+        resultStage: @escaping @MainActor @Sendable (RemoteOperationProgress.ResultStage, Int32) -> Void = { _, _ in },
         received: @escaping @Sendable ([URL]) throws -> Void = { _ in },
         progress: @escaping @Sendable (String) -> Void = { _ in },
         output: @escaping @Sendable (Data) throws -> Void
