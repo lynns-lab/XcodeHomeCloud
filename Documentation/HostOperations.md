@@ -36,7 +36,11 @@ xcode-runner host resume --mac "Runner" --scope public
 
 On Macs with an attached VM image, use `--native-storage` for native jobs and `--vm-storage` for the VM template. Request each move separately. See [VM setup and migration](NativeHost.md#accept-public-jobs).
 
-Choose a folder in the runner’s **Storage** settings and save. The destination must be free of `Work`, `CompilationCache` and `Build`. Drain jobs and stop other tools using the files, then choose **Restart to Apply…**. The host copies job data, preserves the originals and registers new runners. If the volume is unavailable, restore access and restart.
+In the runner’s **Storage** settings, choose an existing folder outside `Work`, `CompilationCache` and `Build`, including any linked runner work folders. Leave those three names free in the destination. If the move changes where runners are installed, the new runner folder must be free of registrations from earlier storage.
+
+The host checks the destination when you save and again at startup. If the check fails when you save, the host keeps your previous selection. Save the current storage path to cancel a pending move.
+
+Drain jobs and stop other tools using the files, then choose **Restart to Apply…**. The host copies job data, preserves the originals and registers new runners. If the volume is unavailable, restore access and restart.
 
 | Job data folder | Contents |
 | --- | --- |

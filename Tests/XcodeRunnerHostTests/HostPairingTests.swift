@@ -466,6 +466,8 @@ struct HostPairingTests {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let managed = managedMac(at: root)
+        let active = try managed.installation.initializeStorage(at: root.appending(path: "Active"))
+        managed.storageDidBecomeAvailable(active)
         let macs = PairedMacs(store: MemorySecretStore(), name: "Manager", role: .manager, browses: false)
         let mac = try await pair(macs, with: managed.management)
         await managed.configureDefaultPool()
@@ -505,6 +507,18 @@ struct HostPairingTests {
         #expect(settings.runnerDraft.errors[.storage] == nil)
         #expect(managed.savedStorageDirectory == (try managed.installation.requestedStorageDirectory()))
         #expect(settings.report?.savedStorageDirectory == managed.savedStorageDirectory)
+
+        let saved = managed.savedStorageDirectory
+        let occupied = root.appending(path: "Occupied")
+        try FileManager.default.createDirectory(at: occupied.appending(path: "Work"), withIntermediateDirectories: true)
+        managed.runnerDraft.storageDirectory = occupied.path(percentEncoded: false)
+        await managed.saveStorageSelection()
+        settings.runnerDraft.storageDirectory = occupied.path(percentEncoded: false)
+        await macs.saveStorageDirectory(of: mac.id)
+        #expect(managed.runnerDraft.errors[.storage] == "Could not save the storage folder: The chosen folder already contains Work. Choose a different folder so existing files are preserved.")
+        #expect(settings.runnerDraft.errors[.storage] == managed.runnerDraft.errors[.storage])
+        #expect(settings.report?.savedStorageDirectory == saved)
+        #expect(try managed.installation.requestedStorageDirectory() == saved)
 
         // The Mac lists its own Xcodes, and saves the one that its jobs use when they name none.
         #expect(settings.report?.installedXcodes == [xcode])

@@ -22,7 +22,9 @@ extension HostInstallation {
         }
         let physical = try resolved.compilerCanonicalURL()
         try await withStorageLock {
-            _ = try activeStorageForChange()
+            if let active = try activeStorageForChange(), physical != active.directory {
+                _ = try migrationSources(from: active, to: Storage(directory: physical))
+            }
             try Data(physical.path(percentEncoded: false).utf8).write(to: requestedStorageRecord, options: .atomic)
         }
         return physical
@@ -98,7 +100,7 @@ extension HostInstallation {
         let staging: URL
         let token: String
         let registrations: [RegistrationBackup]
-        var directoryNames: [String] { ["Work", "CompilationCache", "Build"] }
+        static let directoryNames = ["Work", "CompilationCache", "Build"]
         var ownershipName: String { ".xcode-runner-migration-\(token)" }
     }
 
@@ -109,13 +111,11 @@ extension HostInstallation {
         return try JSONDecoder().decode(MigrationJournal.self, from: data)
     }
 
-    private func migrateStorage(from source: Storage, to directory: URL) throws -> Storage {
-        let manager = FileManager.default
-        try source.requireAvailableParent()
-        let target = Storage(directory: try directory.resolvingSymlinksInPath().compilerCanonicalURL())
-        let sourceDirectories = [source.workDirectory, source.compilationCacheDirectory, source.buildDirectory]
-        let names = ["Work", "CompilationCache", "Build"]
-        for name in names {
+    // Check the selection without touching runner data. Re-read the sources at launch before copying them.
+    private func migrationSources(from source: Storage, to target: Storage) throws -> (
+        registrations: [RegistrationBackup], directories: [URL?], runnerWorkCopies: [(name: String, source: URL)]
+    ) {
+        for name in MigrationJournal.directoryNames {
             let destination = target.directory.appending(path: name)
             if try migrationItemExists(at: destination) {
                 throw StorageMigrationError("The chosen folder already contains \(name). Choose a different folder so existing files are preserved.")
@@ -132,7 +132,9 @@ extension HostInstallation {
                         + "Remove them before choosing this folder. \(error.localizedDescription)")
             }
         }
-        let physicalSources = try sourceDirectories.map { try copySource(at: $0)?.directory }
+        let physicalSources = try MigrationJournal.directoryNames.map { name in
+            try copySource(at: source.directory.appending(path: name))?.directory
+        }
         let runnerWorkCopies = try registrations.compactMap { registration -> (name: String, source: URL)? in
             let name = registration.file.deletingLastPathComponent().lastPathComponent
             let work = source.workDirectory.appending(path: name)
@@ -141,13 +143,22 @@ extension HostInstallation {
         }
         for copiedDirectory in physicalSources.compactMap({ $0 }) + runnerWorkCopies.map({ $0.source }) {
             var relationship = FileManager.URLRelationship.other
-            try manager.getRelationship(
+            try FileManager.default.getRelationship(
                 &relationship, ofDirectoryAt: copiedDirectory, toItemAt: target.directory
             )
             guard relationship == .other else {
                 throw StorageMigrationError("Choose a storage folder outside the work, cache, and build folders being copied.")
             }
         }
+        return (registrations, physicalSources, runnerWorkCopies)
+    }
+
+    private func migrateStorage(from source: Storage, to directory: URL) throws -> Storage {
+        let manager = FileManager.default
+        // A new folder can be saved while the host waits for the original volume to return.
+        try source.requireAvailableParent()
+        let target = Storage(directory: try directory.resolvingSymlinksInPath().compilerCanonicalURL())
+        let (registrations, physicalSources, runnerWorkCopies) = try migrationSources(from: source, to: target)
         let token = UUID().uuidString
         let journal = MigrationJournal(
             source: source.directory, target: target.directory,
@@ -158,7 +169,7 @@ extension HostInstallation {
         var didCommit = false
         do {
             try manager.createDirectory(at: journal.staging, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
-            for (name, physical) in zip(names, physicalSources) {
+            for (name, physical) in zip(MigrationJournal.directoryNames, physicalSources) {
                 try Task.checkCancellation()
                 let staged = journal.staging.appending(path: name)
                 if let physical {
@@ -307,7 +318,7 @@ extension HostInstallation {
             }
             catch { failures.append(error.localizedDescription) }
         }
-        for name in journal.directoryNames {
+        for name in MigrationJournal.directoryNames {
             let directory = journal.target.appending(path: name)
             do {
                 guard try migrationItemExists(at: directory) else { continue }
@@ -370,7 +381,7 @@ extension HostInstallation {
     }
 
     private func cleanCommittedMigration(_ journal: MigrationJournal) throws {
-        for name in journal.directoryNames {
+        for name in MigrationJournal.directoryNames {
             let token = journal.target.appending(path: name).appending(path: journal.ownershipName)
             do { try FileManager.default.removeItem(at: token) }
             catch let error as CocoaError where error.code == .fileNoSuchFile { continue }
