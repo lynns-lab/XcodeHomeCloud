@@ -21,6 +21,7 @@ struct RepositoryEdits: Codable, Sendable {
     let removed: Set<Int>
 
     func applying(to report: GitHubReport) throws -> Set<Int> {
+        if let error = report.configurationReadError { throw HostSettingsError(error) }
         guard report.accountLogin == login, report.managerName == nil else {
             throw HostSettingsError("The GitHub account changed. Review the repositories before saving.")
         }
@@ -83,6 +84,7 @@ struct GitHubReport: Codable, Equatable, Sendable {
     let hasListedRepositories: Bool
     let savedRepositoryIDs: Set<Int>
     let runnerStatuses: [RepositoryRunnerReport]
+    let configurationReadError: String?
     let errorMessage: String?
     let queueAccessWarning: String?
     /// The page where the person chooses the GitHub App's repositories: the settings of the app's installation for
@@ -108,7 +110,8 @@ struct GitHubReport: Codable, Equatable, Sendable {
 
     // Drop confirmed edits and never carry an unsaved choice across an account or visibility change.
     func updating(_ draft: Set<Int>, from previous: GitHubReport?) -> Set<Int> {
-        guard let previous, accountLogin == previous.accountLogin else { return savedRepositoryIDs }
+        guard let previous, accountLogin == previous.accountLogin,
+              configurationReadError == nil, previous.configurationReadError == nil else { return savedRepositoryIDs }
         let changed = previous.savedRepositoryIDs.symmetricDifference(draft)
         guard !changed.isEmpty else { return savedRepositoryIDs }
         let before = Dictionary(previous.selectableRepositories.map { ($0.id, RepositoryScope($0)) }, uniquingKeysWith: { first, _ in first })
