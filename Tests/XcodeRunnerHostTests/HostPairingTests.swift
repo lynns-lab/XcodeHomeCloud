@@ -462,21 +462,11 @@ struct HostPairingTests {
         await macs.shutDown()
     }
 
-    @Test(arguments: [false, true])
-    func savingALimitPreservesUnreadRunnerSettings(paired: Bool) async throws {
-        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: root) }
-        let installation = HostInstallation(homeDirectory: root.appending(path: "Home"))
-        try FileManager.default.createDirectory(at: installation.hostRoot, withIntermediateDirectories: true)
-        let labels = installation.hostRoot.appending(path: "runner-labels")
-        let developer = installation.hostRoot.appending(path: "developer-directory")
-        let unreadable = Data([0xff])
-        try unreadable.write(to: labels)
-        try unreadable.write(to: developer)
-        let runner = managedMac(at: root)
+    private func runnerPane(
+        for runner: HostSettingsModel, paired: Bool, macs: PairedMacs
+    ) async throws -> (MacPaneModel, @MainActor () async throws -> Void) {
         await runner.configureDefaultPool()
         await runner.refreshPoolStatus()
-        let macs = PairedMacs(store: MemorySecretStore(), name: "Manager", role: .manager, browses: false)
         let pane: MacPaneModel
         if paired {
             let mac = try await pair(macs, with: runner.management)
@@ -492,6 +482,23 @@ struct HostPairingTests {
                 await macs.checkStatus(of: mac.id, at: try local(runner.management.managementPort))
             }
         }
+        return (pane, refresh)
+    }
+
+    @Test(arguments: [false, true])
+    func savingALimitPreservesUnreadRunnerSettings(paired: Bool) async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let installation = HostInstallation(homeDirectory: root.appending(path: "Home"))
+        try FileManager.default.createDirectory(at: installation.hostRoot, withIntermediateDirectories: true)
+        let labels = installation.hostRoot.appending(path: "runner-labels")
+        let developer = installation.hostRoot.appending(path: "developer-directory")
+        let unreadable = Data([0xff])
+        try unreadable.write(to: labels)
+        try unreadable.write(to: developer)
+        let runner = managedMac(at: root)
+        let macs = PairedMacs(store: MemorySecretStore(), name: "Manager", role: .manager, browses: false)
+        let (pane, refresh) = try await runnerPane(for: runner, paired: paired, macs: macs)
         let draft = try #require(pane.draft)
         let labelsError = try #require(pane.report?.runnerLabelsReadError)
         let xcodeError = try #require(pane.report?.xcodeError)
@@ -567,12 +574,124 @@ struct HostPairingTests {
         let keep = try #require(pane.xcodeChoices.first { $0.title == "Keep saved Xcode" })
         #expect(draft.selectedXcode == keep.id)
         #expect(!pane.canSave)
+        draft.selectedXcode = "relative"
+        pane.save()
+        try await waitUntil { !pane.isSaving }
+        #expect(draft.errors[.xcode] != nil)
+        draft.selectedXcode = keep.id
+        #expect(draft.errors[.xcode] == nil)
         try installation.saveDeveloperDirectory(nil)
         try await refresh()
         #expect(draft.selectedXcode == nil)
         #expect(!pane.canSave)
         await runner.management.shutDown()
         await macs.shutDown()
+    }
+
+    @Test(arguments: [false, true])
+    func reselectingUnreadStorageAndBuildServicePathsSurvivesRefresh(paired: Bool) async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let runner = managedMac(at: root)
+        let macs = PairedMacs(store: MemorySecretStore(), name: "Manager", role: .manager, browses: false)
+        defer {
+            await runner.management.shutDown()
+            await macs.shutDown()
+        }
+        let installation = runner.installation
+        let folder = root.appending(path: "Storage")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let storage = try await installation.requestStorageDirectory(folder)
+        let service = try #require(try installation.saveBuildServiceExecutableURL(root.appending(path: "BuildService")))
+        let (pane, refresh) = try await runnerPane(for: runner, paired: paired, macs: macs)
+        let draft = try #require(pane.draft)
+        let pending = installation.hostRoot.appending(path: "requested-storage-directory")
+        let executable = installation.hostRoot.appending(path: "build-service-path")
+        let unreadable = Data([0xff])
+        func corruptRecords() async throws {
+            try unreadable.write(to: pending)
+            try unreadable.write(to: executable)
+            try await refresh()
+            #expect(pane.report?.storageReadError != nil && pane.report?.buildServiceError != nil)
+        }
+        func reselectPaths() {
+            draft.storageDirectory = storage.path(percentEncoded: false)
+            draft.buildService = service.path(percentEncoded: false)
+        }
+
+        // Input that matched a readable record was not an edit.
+        reselectPaths()
+        try await corruptRecords()
+        #expect(!pane.hasEdits && !pane.canSave)
+        draft.runnerLabels = "fast"
+        pane.save()
+        try await waitUntil { !pane.isSaving }
+        #expect(try installation.runnerLabels() == ["fast"])
+        #expect(try Data(contentsOf: pending) == unreadable)
+        #expect(try Data(contentsOf: executable) == unreadable)
+        #expect(!pane.canSave)
+
+        reselectPaths()
+        #expect(pane.canSave)
+        try await refresh()
+        let report = try #require(pane.report)
+        #expect(draft.editedFields(in: report) == [.storage, .buildService])
+        pane.save()
+        try await waitUntil { !pane.isSaving }
+        #expect(pane.report?.storageReadError == nil && pane.report?.buildServiceError == nil)
+        #expect(try installation.requestedStorageDirectory() == storage)
+        #expect(try installation.buildServiceExecutableURL() == service)
+        #expect(!pane.canSave)
+
+        // Returning to readable paths after a failed save must not queue them for a later unreadable report.
+        draft.storageDirectory = "relative"
+        draft.buildService = "relative"
+        pane.save()
+        try await waitUntil { !pane.isSaving }
+        #expect(draft.errors[.storage] != nil && draft.errors[.buildService] != nil)
+        reselectPaths()
+        try await corruptRecords()
+        #expect(!pane.canSave)
+        reselectPaths()
+        let replacement = try await installation.requestStorageDirectory(root)
+        try installation.saveBuildServiceExecutableURL(nil)
+        try await refresh()
+        #expect(draft.storageDirectory == storage.path(percentEncoded: false))
+        #expect(draft.buildService == service.path(percentEncoded: false))
+        #expect(pane.hasEdits && pane.canSave)
+        pane.revert()
+        #expect(draft.storageDirectory == replacement.path(percentEncoded: false))
+        #expect(draft.buildService.isEmpty)
+        #expect(!pane.canSave)
+    }
+
+    @Test(arguments: [false, true])
+    func savingALimitSkipsAStorageRetryIfTheFolderBecomesUnreadable(paired: Bool) async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let runner = managedMac(at: root)
+        let macs = PairedMacs(store: MemorySecretStore(), name: "Manager", role: .manager, browses: false)
+        defer {
+            await runner.management.shutDown()
+            await macs.shutDown()
+        }
+        let installation = runner.installation
+        _ = try installation.initializeStorage(at: root.appending(path: "Active"))
+        runner.storagePreparationFailed(CocoaError(.fileWriteNoPermission))
+        let (pane, _) = try await runnerPane(for: runner, paired: paired, macs: macs)
+        #expect(pane.canSave && !pane.hasEdits)
+
+        // The limit is saved first. Its reply is the first report of the unreadable folder.
+        let pending = installation.hostRoot.appending(path: "requested-storage-directory")
+        let unreadable = Data([0xff])
+        try unreadable.write(to: pending)
+        pane.draft?.pool.capacityInput = "2"
+        pane.save()
+        try await waitUntil { !pane.isSaving }
+        #expect(try runner.pool.configuration()?.maximumConcurrentJobs == 2)
+        #expect(try Data(contentsOf: pending) == unreadable)
+        #expect(pane.report?.storageReadError != nil)
+        #expect(!pane.canSave)
     }
 
     @Test(arguments: [RunnerSetting.xcode, .runnerLabels])
@@ -594,7 +713,14 @@ struct HostPairingTests {
         let draft = try #require(pane.draft)
         #expect(draft.selectedXcode == xcode.developerDirectory.path(percentEncoded: false))
         #expect(draft.runnerLabels == "fast")
-        if field == .xcode { draft.selectedXcode = nil } else { draft.runnerLabels = "" }
+        draft.selectedXcode = "relative"
+        draft.runnerLabels = "self-hosted"
+        pane.save()
+        try await waitUntil { !pane.isSaving }
+        #expect(draft.errors[.xcode] != nil && draft.errors[.runnerLabels] != nil)
+        // Only the field being cleared is still edited when the runner restarts.
+        draft.selectedXcode = field == .xcode ? nil : xcode.developerDirectory.path(percentEncoded: false)
+        draft.runnerLabels = field == .runnerLabels ? "" : "fast"
         #expect(pane.canSave)
 
         await runner.management.shutDown()
@@ -632,7 +758,7 @@ struct HostPairingTests {
         #expect(!pane.canSave)
     }
 
-    @Test func aPairedSaveEndsTheEditEvenIfTheRunnerCannotReadTheXcodeItSaved() async throws {
+    @Test func aPairedSaveEndsEditsEvenIfTheRunnerCannotReadThePathsItSaved() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let runner = managedMac(at: root)
@@ -640,12 +766,18 @@ struct HostPairingTests {
         await runner.refreshPoolStatus()
         let macs = PairedMacs(store: MemorySecretStore(), name: "Manager", role: .manager, browses: false)
         let mac = try await pair(macs, with: runner.management)
-        let record = runner.installation.hostRoot.appending(path: "developer-directory")
+        let hostRoot = runner.installation.hostRoot
         let server = try await listener(key: mac.pairing.symmetricKey, identity: mac.id.uuidString) { request, reply, _ in
             guard case .settings(let action) = request else { throw HostLinkError.unexpectedReply }
-            if case .saveXcode = action {
+            let record: String? = switch action {
+            case .saveXcode: "developer-directory"
+            case .saveBuildService: "build-service-path"
+            case .saveStorage: "requested-storage-directory"
+            default: nil
+            }
+            if let record {
                 guard case .settings = await runner.answer(action) else { throw HostLinkError.unexpectedReply }
-                try Data([0xff]).write(to: record)
+                try Data([0xff]).write(to: hostRoot.appending(path: record))
                 await runner.refreshPoolStatus()
             }
             try await reply(await runner.answer(.read))
@@ -659,10 +791,14 @@ struct HostPairingTests {
         let pane = MacPaneModel(macs: macs, id: mac.id, removed: {})
         let draft = try #require(pane.draft)
         draft.selectedXcode = xcode.developerDirectory.path(percentEncoded: false)
+        draft.buildService = root.appending(path: "BuildService").path(percentEncoded: false)
+        draft.storageDirectory = root.path(percentEncoded: false)
         pane.save()
         try await waitUntil { !pane.isSaving }
         #expect(pane.report?.savedDeveloperDirectory == xcode.developerDirectory)
         #expect(pane.report?.xcodeError != nil)
+        #expect(pane.report?.buildServiceError != nil)
+        #expect(pane.report?.storageReadError != nil)
         #expect(draft.errors.isEmpty)
         #expect(!pane.hasEdits && !pane.canSave)
     }

@@ -395,8 +395,8 @@ enum RunnerSetting: CaseIterable {
     case pool, runnerLabels, xcode, buildService, storage
 }
 
-/// Editing labels or selecting an Xcode marks that field as touched until a successful save, Revert,
-/// or “Keep saved Xcode”. A refresh clears the mark only if the input matched a readable value in the previous report.
+/// Editing labels, Xcode, the build service or storage marks the field as touched until a successful save,
+/// Revert or “Keep saved Xcode”. A refresh clears the mark only if the input matched a readable value in the previous report.
 @MainActor @Observable
 final class RunnerSettingsDraft {
     let save = SettingsSave<RunnerSetting>()
@@ -407,6 +407,8 @@ final class RunnerSettingsDraft {
     private var labelsText = ""
     private var xcodePath: String?
     private var needsXcodePlaceholder = false
+    private var buildServicePath = ""
+    private var storagePath = ""
 
     var runnerLabels: String {
         get { labelsText }
@@ -424,14 +426,31 @@ final class RunnerSettingsDraft {
             return xcodePath
         }
         set {
-            let keep = newValue == MacPaneModel.XcodeChoice.keepSaved.id
-            xcodePath = keep ? nil : newValue
-            if keep { touched.remove(.xcode) } else { touched.insert(.xcode) }
+            if newValue == MacPaneModel.XcodeChoice.keepSaved.id {
+                resetXcode(to: nil)
+                errors[.xcode] = nil
+            } else {
+                xcodePath = newValue
+                touched.insert(.xcode)
+            }
         }
     }
 
-    var buildService = ""
-    var storageDirectory = ""
+    var buildService: String {
+        get { buildServicePath }
+        set {
+            buildServicePath = newValue
+            touched.insert(.buildService)
+        }
+    }
+
+    var storageDirectory: String {
+        get { storagePath }
+        set {
+            storagePath = newValue
+            touched.insert(.storage)
+        }
+    }
 
     func resetLabels(to labels: [String]) {
         labelsText = RunnerLabels.text(labels)
@@ -443,23 +462,48 @@ final class RunnerSettingsDraft {
         touched.remove(.xcode)
     }
 
+    func resetBuildService(to executable: URL?) {
+        buildServicePath = executable?.path(percentEncoded: false) ?? ""
+        touched.remove(.buildService)
+    }
+
+    func resetStorage(to directory: URL?) {
+        storagePath = directory?.path(percentEncoded: false) ?? ""
+        touched.remove(.storage)
+    }
+
+    func finishPairedSave(_ field: RunnerSetting) {
+        // Paired saves put the returned value through the input setter, which marks it as touched.
+        if errors[field] == nil { touched.remove(field) }
+    }
+
+    private func keepsEdit(_ field: RunnerSetting, wasUnreadable: Bool, matchesPrevious: Bool) -> Bool {
+        touched.contains(field) && (wasUnreadable || !matchesPrevious)
+    }
+
     func updateLabels(from previous: [String], to saved: [String], wasUnreadable: Bool) {
-        if touched.contains(.runnerLabels), wasUnreadable || labelsText != RunnerLabels.text(previous) { return }
+        let matches = labelsText == RunnerLabels.text(previous)
+        if keepsEdit(.runnerLabels, wasUnreadable: wasUnreadable, matchesPrevious: matches) { return }
         resetLabels(to: saved)
     }
 
     func updateXcode(from previous: URL?, to saved: URL?, wasUnreadable: Bool, needsPlaceholder: Bool) {
         needsXcodePlaceholder = needsPlaceholder
-        if touched.contains(.xcode), wasUnreadable || xcodePath != previous?.path(percentEncoded: false) { return }
+        let matches = xcodePath == previous?.path(percentEncoded: false)
+        if keepsEdit(.xcode, wasUnreadable: wasUnreadable, matchesPrevious: matches) { return }
         resetXcode(to: saved)
     }
 
-    func updateBuildService(from previous: URL?, to saved: URL?) {
-        if buildService == previous?.path(percentEncoded: false) ?? "" { buildService = saved?.path(percentEncoded: false) ?? "" }
+    func updateBuildService(from previous: URL?, to saved: URL?, wasUnreadable: Bool) {
+        let matches = buildServicePath == previous?.path(percentEncoded: false) ?? ""
+        if keepsEdit(.buildService, wasUnreadable: wasUnreadable, matchesPrevious: matches) { return }
+        resetBuildService(to: saved)
     }
 
-    func updateStorage(from previous: URL?, to saved: URL?) {
-        if storageDirectory == previous?.path(percentEncoded: false) ?? "" { storageDirectory = saved?.path(percentEncoded: false) ?? "" }
+    func updateStorage(from previous: URL?, to saved: URL?, wasUnreadable: Bool) {
+        let matches = storagePath == previous?.path(percentEncoded: false) ?? ""
+        if keepsEdit(.storage, wasUnreadable: wasUnreadable, matchesPrevious: matches) { return }
+        resetStorage(to: saved)
     }
 
     func editedFields(in report: HostSettingsReport) -> Set<RunnerSetting> {
@@ -473,11 +517,14 @@ final class RunnerSettingsDraft {
             || (report.xcodeError != nil && touched.contains(.xcode)) {
             fields.insert(.xcode)
         }
-        // An unread build service path can only be replaced by an edit.
-        if buildService != report.savedBuildService?.path(percentEncoded: false) ?? "" {
+        if buildService != report.savedBuildService?.path(percentEncoded: false) ?? ""
+            || (report.buildServiceError != nil && touched.contains(.buildService)) {
             fields.insert(.buildService)
         }
-        if storageDirectory != report.savedStorageDirectory?.path(percentEncoded: false) ?? "" { fields.insert(.storage) }
+        if storageDirectory != report.savedStorageDirectory?.path(percentEncoded: false) ?? ""
+            || (report.storageReadError != nil && touched.contains(.storage)) {
+            fields.insert(.storage)
+        }
         return fields
     }
 
@@ -486,8 +533,8 @@ final class RunnerSettingsDraft {
         pool.revert()
         resetLabels(to: report.runnerLabels)
         resetXcode(to: report.savedDeveloperDirectory)
-        buildService = report.savedBuildService?.path(percentEncoded: false) ?? ""
-        storageDirectory = report.savedStorageDirectory?.path(percentEncoded: false) ?? ""
+        resetBuildService(to: report.savedBuildService)
+        resetStorage(to: report.savedStorageDirectory)
     }
 }
 
@@ -599,7 +646,7 @@ final class HostSettingsModel {
     private(set) var storageError: String?
     private(set) var storageReadError: String?
     private(set) var savedStorageDirectory: URL? {
-        didSet { runnerDraft.updateStorage(from: oldValue, to: savedStorageDirectory) }
+        didSet { runnerDraft.updateStorage(from: oldValue, to: savedStorageDirectory, wasUnreadable: storageReadError != nil) }
     }
     private(set) var savedDeveloperDirectory: URL? {
         didSet {
@@ -612,7 +659,7 @@ final class HostSettingsModel {
     private(set) var savedXcodeIsMissing = false
     private(set) var xcodeError: String?
     private(set) var savedBuildService: URL? {
-        didSet { runnerDraft.updateBuildService(from: oldValue, to: savedBuildService) }
+        didSet { runnerDraft.updateBuildService(from: oldValue, to: savedBuildService, wasUnreadable: buildServiceError != nil) }
     }
     private(set) var savedBuildServiceIsMissing = false
     private(set) var buildServiceError: String?
@@ -820,7 +867,8 @@ final class HostSettingsModel {
     func saveStorageSelection() async {
         guard canEditStorage else { return }
         do {
-            runnerDraft.storageDirectory = try await saveStorageDirectory(runnerDraft.storageDirectory).path(percentEncoded: false)
+            let directory = try await saveStorageDirectory(runnerDraft.storageDirectory)
+            runnerDraft.resetStorage(to: directory)
             runnerDraft.errors[.storage] = nil
         } catch {
             runnerDraft.errors[.storage] = error.localizedDescription
@@ -949,7 +997,7 @@ final class HostSettingsModel {
             savedBuildService = try installation.buildServiceExecutableURL()
             buildServiceError = nil
         } catch {
-            // The unread path is not shown, so only saving another one replaces it.
+            runnerDraft.updateBuildService(from: savedBuildService, to: savedBuildService, wasUnreadable: buildServiceError != nil)
             buildServiceError = "Could not read the saved build service: \(error.localizedDescription) Save a path to replace it."
         }
         savedBuildServiceIsMissing = savedBuildService.map {
@@ -962,7 +1010,7 @@ final class HostSettingsModel {
         do {
             try saveBuildService(runnerDraft.buildService.isEmpty ? nil : runnerDraft.buildService)
             // The saved path is the entered one without its `.` and `..` components.
-            runnerDraft.buildService = savedBuildService?.path(percentEncoded: false) ?? ""
+            runnerDraft.resetBuildService(to: savedBuildService)
             runnerDraft.errors[.buildService] = nil
         } catch {
             runnerDraft.errors[.buildService] = error.localizedDescription
@@ -1066,6 +1114,7 @@ final class HostSettingsModel {
             savedStorageDirectory = try installation.requestedStorageDirectory() ?? installation.storage()?.directory
             storageReadError = nil
         } catch {
+            runnerDraft.updateStorage(from: savedStorageDirectory, to: savedStorageDirectory, wasUnreadable: storageReadError != nil)
             storageReadError = "Could not read the saved storage folder: \(error.localizedDescription)"
         }
     }

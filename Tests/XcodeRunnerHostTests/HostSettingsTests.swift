@@ -726,20 +726,22 @@ struct HostSettingsTests {
         draft.selectedXcode = "relative"
         pane.save()
         try await waitUntil { !pane.isSaving }
-        let error = try #require(draft.errors[.xcode])
+        #expect(draft.errors[.xcode] != nil)
         let keep = try #require(pane.xcodeChoices.first { $0.title == "Keep saved Xcode" })
         draft.selectedXcode = keep.id
-        #expect(draft.errors[.xcode] == error)
-        #expect(!pane.canSave)
+        #expect(draft.errors[.xcode] == nil)
+        #expect(pane.report?.xcodeError != nil)
+        #expect(!pane.hasEdits && !pane.canSave)
         draft.pool.capacityInput = "3"
         pane.save()
         try await waitUntil { !pane.isSaving }
         #expect(try settings.pool.configuration()?.maximumConcurrentJobs == 3)
-        #expect(draft.errors[.xcode] == error)
         #expect(try Data(contentsOf: settings.installation.hostRoot.appending(path: "developer-directory")) == Data([0xff]))
-        pane.revert()
-        #expect(draft.errors.isEmpty)
-        #expect(!pane.canSave)
+        let restored = try settings.installation.saveDeveloperDirectory(root.appending(path: "Developer"))
+        await settings.refreshPoolStatus()
+        #expect(pane.report?.xcodeError == nil)
+        #expect(draft.selectedXcode == restored?.path(percentEncoded: false))
+        #expect(!pane.hasEdits && !pane.canSave)
     }
 
     @Test func aSuccessfulReadRestoresUneditedSettingsAndKeepsEdits() async throws {
