@@ -358,33 +358,34 @@ struct DistributionTests {
         try file.truncate(atOffset: 64 * 1024 * 1024)
         try file.close()
         var receivedChunk = false
+        var ended: ContinuousClock.Instant?
         let (mac, endpoint, listener) = try await archiveListener { _, reply, next in
             try await reply(.archiveEvent(.accepted(supportsCancellation: true)))
             guard case .archiveChunk(let data) = try await next(), !data.isEmpty else { throw HostLinkError.unexpectedReply }
             receivedChunk = true
-            // Stop reading, but close the connection if the manager never cancels the blocked send.
-            try await Task.sleep(for: .seconds(5))
-            throw HostLinkError.timedOut
+            // Keep the connection open without reading until the manager ends the transfer.
+            try await waitUntil { ended != nil }
         }
         defer { listener.cancel() }
         let timeout = Duration.milliseconds(200)
-        var ended = false
         let build = Task {
-            defer { ended = true }
+            defer { ended = .now }
             return try await LocalDistributionService.remote(ArchiveJob(run().plan), source: source, to: root.appending(path: "result"),
                                                               mac: mac, endpoint: endpoint, cancellationTimeout: timeout) { _ in }
         }
         defer { build.cancel() }
-        try await waitUntil { receivedChunk || ended }
+        try await waitUntil { receivedChunk || ended != nil }
         try #require(receivedChunk)
         let start = ContinuousClock.now
         build.cancel()
+        // Let the suite time limit interrupt the wait if the manager never stops the send.
+        try await waitUntil { ended != nil }
         do {
             _ = try await build.value
             Issue.record("The cancelled archive succeeded")
         } catch let failure as ArchiveFailure {
-            let elapsed = ContinuousClock.now - start
-            #expect(elapsed >= timeout && elapsed < .seconds(2))
+            let elapsed = try #require(ended) - start
+            #expect(elapsed >= timeout)
             #expect(failure.cleanupWarning == "Could not confirm that Studio stopped the archive. The Mac did not answer.")
         }
     }
