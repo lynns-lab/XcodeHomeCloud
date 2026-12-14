@@ -6,6 +6,93 @@ import SwiftUI
 import XcodeRunnerHostProtocol
 import XcodeRunnerHostSupport
 
+struct RunMenu {
+    enum Icon: String {
+        case idle = "hammer.circle"
+        case active = "play.circle.fill"
+        case failure = "exclamationmark.triangle.fill"
+
+        var description: String {
+            switch self {
+            case .idle: "XcodeHomeRunner"
+            case .active: "XcodeHomeRunner · Run in progress"
+            case .failure: "XcodeHomeRunner · Unopened failure"
+            }
+        }
+    }
+
+    struct Item {
+        let id: HostRun.ID
+        let title: String
+        let status: String
+    }
+
+    static let limit = 5
+    let inProgress: [Item]
+    let failures: [Item]
+    let remaining: Int
+
+    var icon: Icon {
+        if !failures.isEmpty { return .failure }
+        return inProgress.isEmpty ? .idle : .active
+    }
+
+    @MainActor init(jobs: [DashboardJob], pairingID: HostPairing.ID?) {
+        var active: [Item] = []
+        var unopened: [Item] = []
+        for job in jobs where job.id.dashboard == pairingID && job.plan.action != .archive {
+            guard job.task != nil || job.isUnopenedFailure else { continue }
+            let item = Item(id: job.id, title: job.title, status: job.status)
+            if job.isUnopenedFailure { unopened.append(item) }
+            else { active.append(item) }
+        }
+        // Keep at least one failure reachable even when every slot could be filled by active runs.
+        inProgress = Array(active.prefix(unopened.isEmpty ? Self.limit : Self.limit - 1))
+        failures = Array(unopened.prefix(Self.limit - inProgress.count))
+        remaining = active.count + unopened.count - inProgress.count - failures.count
+    }
+
+    @MainActor func addItems(to menu: NSMenu, target: AnyObject, action: Selector) {
+        func add(_ items: [Item], title: String, symbol: String) {
+            guard !items.isEmpty else { return }
+            menu.addItem(.separator())
+            menu.addItem(.sectionHeader(title: title))
+            for run in items {
+                let item = menu.addItem(withTitle: run.title, action: action, keyEquivalent: "")
+                item.target = target
+                item.representedObject = run.id
+                item.subtitle = run.status
+                item.image = NSImage(systemSymbolName: symbol, accessibilityDescription: run.status)
+            }
+        }
+        add(inProgress, title: "In Progress", symbol: HostRun.State.running.symbol)
+        add(failures, title: "Unopened Failures", symbol: HostRun.State.failed.symbol)
+        if remaining > 0 {
+            let title = remaining == 1 ? "Show 1 More Run" : "Show \(remaining) More Runs"
+            menu.addItem(withTitle: title, action: action, keyEquivalent: "").target = target
+        }
+    }
+}
+
+extension PairedMacs {
+    var runMenu: RunMenu { RunMenu(jobs: dashboardJobs.jobs, pairingID: dashboardHost?.id) }
+
+    func observeStatusButton(_ button: NSButton) {
+        let icon = withObservationTracking {
+            runMenu.icon
+        } onChange: { [weak self, weak button] in
+            Task { @MainActor in
+                if let button { self?.observeStatusButton(button) }
+            }
+        }
+        let image = NSImage(systemSymbolName: icon.rawValue, accessibilityDescription: icon.description)
+        image?.isTemplate = true
+        button.image = image
+        button.toolTip = icon.description
+        button.setAccessibilityLabel(icon.description)
+    }
+}
+
 /// The app opened without a host: a menu bar item and a window that show the host paired with this Mac.
 ///
 /// It creates no runner folders or execution pool, registers no runners, and keeps only its pairing in the Keychain.
@@ -70,7 +157,7 @@ final class Dashboard: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenuIt
         return .terminateLater
     }
 
-    private func showWindow(_ sender: Any?) {
+    private func showWindow(_ select: ((DashboardSplitViewController) -> Void)?) {
         if windowController == nil {
             windowController = makePaneWindowController(
                 content: DashboardSplitViewController(model: DashboardWindowModel(pairing: pairing)),
@@ -81,6 +168,8 @@ final class Dashboard: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenuIt
                 object: windowController?.window
             )
         }
+        // Select before showing the window so reopening it doesn't acknowledge the previous run.
+        if let content { select?(content) }
         // The window's menus are in the menu bar only for an app that is in the Dock.
         NSApplication.shared.setActivationPolicy(.regular)
         NSApplication.shared.activate()
@@ -177,10 +266,7 @@ final class Dashboard: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenuIt
 
     private func installStatusItem() {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-        let image = NSImage(systemSymbolName: "hammer.circle", accessibilityDescription: "XcodeHomeRunner")
-        image?.isTemplate = true
-        item.button?.image = image
-        item.button?.toolTip = "XcodeHomeRunner"
+        if let button = item.button { pairing.observeStatusButton(button) }
         statusMenu.delegate = self
         item.menu = statusMenu
         statusItem = item
@@ -204,6 +290,7 @@ final class Dashboard: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenuIt
         } else {
             statusMenu.addItem(withTitle: "Open Dashboard…", action: #selector(showHost(_:)), keyEquivalent: "").target = self
         }
+        pairing.runMenu.addItems(to: statusMenu, target: self, action: #selector(showMenuRun(_:)))
         statusMenu.addItem(.separator())
         statusMenu.addItem(withTitle: "Settings…", action: #selector(showSettings(_:)), keyEquivalent: ",").target = self
         statusMenu.addItem(.separator())
@@ -213,8 +300,15 @@ final class Dashboard: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenuIt
     }
 
     @objc private func showHost(_ sender: Any?) {
-        showWindow(nil)
-        content?.showRuns()
+        showWindow { $0.showRuns() }
+    }
+
+    @objc private func showMenuRun(_ sender: NSMenuItem) {
+        openRun(sender.representedObject as? HostRun.ID)
+    }
+
+    func openRun(_ id: HostRun.ID?) {
+        showWindow { $0.openRun(id) }
     }
 
     @objc private func showHelp(_ sender: Any?) {
@@ -457,6 +551,12 @@ final class DashboardSplitViewController: PaneSplitViewController, NavigationSta
     required init?(coder: NSCoder) { nil }
 
     private var navigation: NavigationStackController?
+    private weak var displayedJob: DashboardJob? {
+        didSet {
+            oldValue?.isDetailVisible = false
+            displayedJob?.isDetailVisible = true
+        }
+    }
     private var runBrowser: (host: HostPairing.ID, browser: RunBrowser)?
     private var runs: RunBrowser? { navigation == nil ? nil : runBrowser?.browser }
     private var resetOnArrival = false
@@ -464,6 +564,7 @@ final class DashboardSplitViewController: PaneSplitViewController, NavigationSta
 
     override func makePaneViewController() -> NSViewController {
         if let runSheet { dismiss(runSheet) }
+        displayedJob = nil
         navigation = nil
         model.isNavigating = false
         resetOnArrival = false
@@ -479,9 +580,7 @@ final class DashboardSplitViewController: PaneSplitViewController, NavigationSta
         case .settings(.environments):
             return EnvironmentsController(model: OverviewModel(hosts: pairing, host: host, addMac: {}))
         case .runs:
-            let browser = runBrowser?.browser ?? RunBrowser()
-            runBrowser = (host.id, browser)
-            return stack(root: runsPage(host: host, browser: browser, selection: nil))
+            return stack(root: runsPage(host: host, browser: browser(for: host), selection: nil))
         case .settings(.overview):
             return OverviewViewController(model: OverviewModel(hosts: pairing, host: host) { [weak self] in self?.addRunner() })
         case .settings(.repositories(let scope)):
@@ -510,8 +609,17 @@ final class DashboardSplitViewController: PaneSplitViewController, NavigationSta
         return stack
     }
 
+    private func browser(for host: PairedMac) -> RunBrowser {
+        if let runBrowser, runBrowser.host == host.id { return runBrowser.browser }
+        let browser = RunBrowser()
+        runBrowser = (host.id, browser)
+        return browser
+    }
+
     private func runsPage(host: PairedMac, browser: RunBrowser, selection: HostRun.ID?) -> NSViewController {
-        hosting(RunsView(model: model, host: host, browser: browser, selection: selection) { [weak self] run in
+        hosting(RunsView(model: model, host: host, browser: browser, selection: selection) { [weak self] in
+            self?.updateDisplayedJob()
+        } showRun: { [weak self] run in
             self?.showRun(run)
         } showAction: { [weak self] selection in
             guard let self else { return }
@@ -530,13 +638,14 @@ final class DashboardSplitViewController: PaneSplitViewController, NavigationSta
     // Both pages are on screen during a swipe, so the window owns the one draft for either page.
     private func presentRun(_ plan: RunPlan) {
         guard let host = pairing.dashboardHost, let runs, runSheet == nil else { return }
+        // Dismissal can deliver didEndSheet synchronously, so select the new run first.
         let sheet = NSHostingController(rootView: NewRunView(host: host, plan: plan, pairing: pairing, archived: { [weak self] id in
             guard let self, let sheet = runSheet, pairing.dashboardHost?.id == host.id else { return }
-            dismiss(sheet)
             showSubmission(.distribution(id), in: runs)
+            dismiss(sheet)
         }) { [weak self] plan in
             guard let self, let sheet = runSheet else { return }
-            dismiss(sheet)
+            defer { dismiss(sheet) }
             guard let plan, !pairing.isShuttingDown, pairing.dashboardHost?.id == host.id else { return }
             let job = pairing.dashboardJobs.submit(plan, to: host)
             showSubmission(.mac(job.id), in: runs)
@@ -545,13 +654,16 @@ final class DashboardSplitViewController: PaneSplitViewController, NavigationSta
     }
 
     private func showSubmission(_ id: RunBrowser.ID, in runs: RunBrowser) {
-        runs.search = ""
-        runs.filter = .all
-        runs.source = .all
-        runs.selection = .submitted(id)
-        resetHistory()
-        updateToolbar()
+        runs.showSubmission(id)
+        showRuns()
         model.refresh += 1
+    }
+
+    func openRun(_ id: HostRun.ID?) {
+        guard let host = pairing.dashboardHost else { return }
+        if let id, id.dashboard != host.id { return }
+        browser(for: host).showSubmission(id.map(RunBrowser.ID.mac))
+        showRuns()
     }
 
     func showRun(_ run: HostRun) {
@@ -574,6 +686,7 @@ final class DashboardSplitViewController: PaneSplitViewController, NavigationSta
                                    operation: NavigationStackOperation, animated: Bool) {
         guard controller === navigation else { return }
         model.isNavigating = true
+        displayedJob = nil
     }
 
     func navigationStackController(_ controller: NavigationStackController, didShow viewController: NSViewController,
@@ -584,6 +697,7 @@ final class DashboardSplitViewController: PaneSplitViewController, NavigationSta
             resetOnArrival = false
             resetHistory()
         }
+        updateDisplayedJob()
         updateToolbar()
     }
 
@@ -592,6 +706,38 @@ final class DashboardSplitViewController: PaneSplitViewController, NavigationSta
     override func viewWillAppear() {
         super.viewWillAppear()
         updateToolbar()
+    }
+
+    private static let visibilityNotifications = [
+        NSWindow.didChangeOcclusionStateNotification, NSWindow.willBeginSheetNotification, NSWindow.didEndSheetNotification,
+    ]
+
+    override func viewDidAppear() {
+        super.viewDidAppear()
+        for name in Self.visibilityNotifications {
+            NotificationCenter.default.addObserver(self, selector: #selector(updateDisplayedJob(_:)), name: name, object: view.window)
+        }
+        updateDisplayedJob()
+    }
+
+    override func viewDidDisappear() {
+        super.viewDidDisappear()
+        for name in Self.visibilityNotifications {
+            NotificationCenter.default.removeObserver(self, name: name, object: nil)
+        }
+        displayedJob = nil
+    }
+
+    @objc private func updateDisplayedJob(_ notification: Notification? = nil) {
+        guard notification?.name != NSWindow.willBeginSheetNotification,
+              let window = viewIfLoaded?.window, window.attachedSheet == nil,
+              window.isVisible, !window.isMiniaturized, window.occlusionState.contains(.visible),
+              !model.isNavigating, model.shownPane == .runs,
+              let page = navigation?.topViewController as? NSHostingController<RunsView> else {
+            displayedJob = nil
+            return
+        }
+        displayedJob = page.rootView.selectedJob
     }
 
     private func button(_ id: String, _ label: String, _ symbol: String, _ action: Selector, navigation: Bool = false) -> NSToolbarItem {
@@ -715,7 +861,10 @@ final class DashboardSplitViewController: PaneSplitViewController, NavigationSta
 
     func showRuns() {
         model.pane = .runs
-        if runs != nil { resetHistory() }
+        if runs != nil {
+            resetHistory()
+            updateToolbar()
+        }
     }
 
     @objc func showMacOnDashboard(_ sender: Any?) {

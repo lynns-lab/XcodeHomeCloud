@@ -543,7 +543,7 @@ func hostQuitCommand() -> NSMenuItem {
 }
 
 @MainActor
-private final class RunnerHost: NSObject, NSApplicationDelegate {
+private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// The runner installations of the prepared storage. Runner monitoring starts after it is set.
     private var root: URL?
     private let logs: URL
@@ -566,7 +566,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate {
     private let settings: HostSettingsModel
     private var settingsServer: HostSettingsServer?
     private var statusItem: NSStatusItem?
-    private var poolMenuItem: NSMenuItem?
+    private let poolMenuItem = NSMenuItem(title: "Checking execution pool…", action: nil, keyEquivalent: "")
     private var settingsWindow: NSWindowController?
     /// A dashboard Mac can also be a managed runner. Its local runner settings are accessible in their own window.
     private let dashboardPairing: PairedMacs
@@ -909,13 +909,17 @@ private final class RunnerHost: NSObject, NSApplicationDelegate {
 
     private func installStatusItem() {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-        let image = NSImage(systemSymbolName: "hammer.circle", accessibilityDescription: "XcodeHomeRunner")
-        image?.isTemplate = true
-        item.button?.image = image
-        item.button?.toolTip = "XcodeHomeRunner"
+        if let button = item.button { dashboardPairing.observeStatusButton(button) }
         let menu = NSMenu()
-        let poolItem = NSMenuItem(title: "Checking execution pool…", action: nil, keyEquivalent: "")
-        menu.addItem(poolItem)
+        menu.delegate = self
+        item.menu = menu
+        statusItem = item
+    }
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        menu.removeAllItems()
+        menu.addItem(poolMenuItem)
+        dashboardPairing.runMenu.addItems(to: menu, target: self, action: #selector(showMenuRun(_:)))
         menu.addItem(.separator())
         let settingsItem = NSMenuItem(title: "Settings…", action: #selector(showSettings(_:)), keyEquivalent: ",")
         settingsItem.target = self
@@ -927,9 +931,6 @@ private final class RunnerHost: NSObject, NSApplicationDelegate {
         menu.addItem(dashboard)
         menu.addItem(.separator())
         menu.addItem(hostQuitCommand())
-        item.menu = menu
-        statusItem = item
-        poolMenuItem = poolItem
     }
 
     // A Mac with an existing dashboard pairing can still use or disconnect it after upgrading.
@@ -938,9 +939,9 @@ private final class RunnerHost: NSObject, NSApplicationDelegate {
     private func updatePoolMenuItem() {
         dashboardItem?.isHidden = !canOpenDashboard
         if let counts = settings.poolStatus?.jobCounts(including: settings.additionalPoolStatus) {
-            poolMenuItem?.title = "\(counts.active) running · Limit \(counts.limit)"
+            poolMenuItem.title = "\(counts.active) running · Limit \(counts.limit)"
         } else {
-            poolMenuItem?.title = settings.poolError == nil ? "Execution pool not configured" : "Execution pool unavailable"
+            poolMenuItem.title = settings.poolError == nil ? "Execution pool not configured" : "Execution pool unavailable"
         }
     }
 
@@ -952,6 +953,10 @@ private final class RunnerHost: NSObject, NSApplicationDelegate {
     }
 
     @objc private func showDashboard(_ sender: Any?) {
+        showDashboardWindow(nil)
+    }
+
+    private func showDashboardWindow(_ select: ((DashboardSplitViewController) -> Void)?) {
         guard canOpenDashboard else { return }
         if dashboardWindow == nil {
             dashboardPairing.reload()
@@ -963,8 +968,17 @@ private final class RunnerHost: NSObject, NSApplicationDelegate {
                 autosaveName: "XcodeHomeRunnerDashboard"
             )
         }
+        if let content = dashboardWindow?.contentViewController as? DashboardSplitViewController { select?(content) }
         NSApplication.shared.activate()
         dashboardWindow?.showWindow(nil)
+    }
+
+    @objc private func showMenuRun(_ sender: NSMenuItem) {
+        openRun(sender.representedObject as? HostRun.ID)
+    }
+
+    func openRun(_ id: HostRun.ID?) {
+        showDashboardWindow { $0.openRun(id) }
     }
 
     @objc private func dashboardHostChanged(_ notification: Notification) {

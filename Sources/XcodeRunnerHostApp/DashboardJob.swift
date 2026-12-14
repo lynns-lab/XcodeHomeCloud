@@ -144,11 +144,14 @@ final class DashboardJobs: NSObject {
     }
 
     func trimCompleted(for host: PairedMac, report: RunReport) {
-        for job in jobs where job.host.id == host.id && report.runs.contains(where: { $0.id == job.id }) {
-            job.appeared = true
-        }
+        let ids = Set(report.runs.map(\.id))
         jobs.removeAll { job in
-            job.host.id == host.id && job.task == nil && job.appeared && !report.runs.contains { $0.id == job.id }
+            guard job.host.id == host.id else { return false }
+            if ids.contains(job.id) {
+                job.appeared = true
+                return false
+            }
+            return job.task == nil && job.appeared
         }
     }
 
@@ -162,7 +165,11 @@ final class DashboardJob: Identifiable {
     let id: HostRun.ID
     let plan: RunPlan
     let host: PairedMac
-    var appeared = false
+    fileprivate var appeared = false
+    private(set) var isUnopenedFailure = false
+    @ObservationIgnored var isDetailVisible = false {
+        didSet { if isDetailVisible { isUnopenedFailure = false } }
+    }
     private(set) var status = "Preparing checkout…"
     private(set) var task: Task<Void, Never>?
     private(set) var issue: String?
@@ -180,6 +187,15 @@ final class DashboardJob: Identifiable {
     }
 
     var output: String { console.withLock { String(decoding: $0, as: UTF8.self) } }
+
+    var title: String {
+        let target = plan.action == .workflow ? plan.source?.lastPathComponent : plan.scheme
+        return HostRun.title(action: plan.action.rawValue, target: target)
+    }
+
+    var projectName: String? {
+        plan.action == .workflow ? nil : plan.source?.lastPathComponent
+    }
 
     func stop() {
         guard canStop else { return }
@@ -207,7 +223,11 @@ final class DashboardJob: Identifiable {
     func start(installation: HostInstallation = .init(),
                endpoint: @escaping @Sendable (PairedMac) async throws -> NWEndpoint = RemoteOperationClient.find) {
         task = Task {
-            defer { task = nil }
+            defer {
+                task = nil
+                let failed = issue != nil || (exitCode != nil && exitCode != 0)
+                isUnopenedFailure = failed && !Task.isCancelled && !isDetailVisible && plan.action != .archive
+            }
             do {
                 let input = try plan.invocation()
                 if let source = plan.source { _ = try source.checkResourceIsReachable() }
