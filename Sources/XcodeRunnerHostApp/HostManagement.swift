@@ -121,7 +121,7 @@ final class HostManagement {
     /// Accepts the connections of the Macs paired with this Mac.
     private func managementChanged() {
         settings?.refreshJobOptions()
-        settings?.github.packageManagerChanged()
+        settings?.github.managementChanged()
     }
 
     func start() {
