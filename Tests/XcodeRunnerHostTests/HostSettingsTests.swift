@@ -179,6 +179,7 @@ struct HostSettingsTests {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let settings = model(at: root)
+        settings.hostState = .running
         try await settings.pool.configureHosted(.init(maximumConcurrentJobs: 1, vmCount: 2))
         await settings.refreshPoolStatus()
         let controls = PublicRunnerControls(installation: settings.installation)
@@ -264,6 +265,31 @@ struct HostSettingsTests {
         #expect(RunnerSlots(state: "unavailable", reason: "Storage unavailable.").activity == "Storage unavailable.")
     }
 
+    @Test func aSavedPauseDoesNotHideStorageProblemsAtStartup() throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let installation = HostInstallation(homeDirectory: root)
+        try installation.savePaused(true)
+        let host = HostSettingsModel(installation: installation)
+        let window = HostWindowModel(settings: host)
+
+        host.storageDidBecomeUnavailable(CocoaError(.fileReadNoSuchFile))
+        let waiting = window.sidebarGroups.last?.rows.last
+        #expect(waiting?.subtitle == "Waiting for storage")
+        #expect(waiting?.status?.symbol == "clock")
+
+        host.storagePreparationFailed(CocoaError(.fileWriteNoPermission))
+        let report = HostSettingsReport(host)
+        let sample = RunnerMacStatus(name: "Host", slots: report.runnerSlots)
+        let failed = RunnerActivity(sample: sample, report: report)
+        #expect(failed.title == "Needs attention")
+        #expect(failed.status.symbol == "exclamationmark.triangle.fill")
+        #expect(RunnerActivity(sample: sample, report: nil).title == "Paused")
+
+        host.setPaused(false)
+        #expect(window.sidebarGroups.last?.rows.last?.subtitle == host.storageError)
+    }
+
     @Test func unknownRunnerCapacityNeedsAttentionEvenWhileConnected() {
         let slots = RunnerSlots(state: "unknown", available: nil, reason: "The request timed out.")
         let activity = RunnerActivity(sample: RunnerMacStatus(name: "Host", slots: slots), report: nil)
@@ -305,6 +331,36 @@ struct HostSettingsTests {
         let combined = RunnerActivity(sample: sample, report: HostSettingsReport(host))
         #expect(combined.title == "Idle · VM needs attention · 1 VM ready")
         #expect(combined.status.warning == "Could not check GitHub runners. A public VM needs attention.")
+    }
+
+    @Test func aRunningPublicVMDoesNotHideAnotherVMsFailure() {
+        var sampler = RunnerMetricSampler()
+        let running = PublicRunnerStatus.Slot(number: 1, state: .running, guest: nil, error: nil)
+        let failed = PublicRunnerStatus.Slot(number: 2, state: .failed, guest: nil, error: "Could not start the VM.")
+        var vm = PublicRunnerStatus(repositoryID: 0, repository: nil, state: .running,
+            details: .init(cpuCount: 6, memoryBytes: 1024, volumeFreeBytes: nil, guest: nil,
+                           hostSample: sampler.sample(), vmCount: 2, slots: [running, failed], hosted: true))
+        let idle = RunnerSlots(state: "available", available: 1, limit: 1, active: 0, waiting: 0)
+        let activity = RunnerActivity(sample: RunnerMacStatus(name: "Host", slots: idle, publicVM: vm), report: nil)
+        #expect(activity.title == "Idle · VM needs attention")
+        #expect(activity.status.symbol == "exclamationmark.triangle.fill")
+        #expect(activity.status.warning == "A public VM needs attention.")
+
+        let disabled = RunnerSlots(state: "busy", limit: 0, active: 0, waiting: 0)
+        let vmOnly = RunnerActivity(sample: RunnerMacStatus(name: "Host", slots: disabled, publicVM: vm), report: nil)
+        #expect(vmOnly.title == "Native jobs disabled · Running · VM needs attention")
+
+        var offline = vm
+        offline.state = .offline
+        let stale = RunnerActivity(sample: RunnerMacStatus(name: "Host", slots: idle, publicVM: offline), report: nil)
+        #expect(stale.title == "Idle")
+        #expect(stale.status.warning == nil)
+
+        vm.details?.slots = [running, .init(number: 2, state: .waitingForJob, guest: nil, error: nil)]
+        let healthy = RunnerActivity(sample: RunnerMacStatus(name: "Host", slots: idle, publicVM: vm), report: nil)
+        #expect(healthy.title == "Idle · 1 VM ready")
+        #expect(healthy.status.symbol == "checkmark.circle.fill")
+        #expect(healthy.status.warning == nil)
     }
 
     @Test func runnerServiceProblemsLeaveNativeCapacityVisible() async throws {

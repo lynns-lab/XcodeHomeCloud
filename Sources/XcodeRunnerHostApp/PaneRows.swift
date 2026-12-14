@@ -87,6 +87,13 @@ private extension RunnerSlots {
     }
 }
 
+private extension PublicRunnerStatus {
+    var needsAttention: Bool {
+        guard state != .offline else { return false }
+        return state == .failed || details?.slots?.contains { $0.state == .failed } == true
+    }
+}
+
 private extension SidebarRow.Status {
     static func needsAttention(_ warning: String?) -> Self {
         .init(symbol: HostState.needsAttention.systemImage, color: HostState.needsAttention.tint, warning: warning)
@@ -109,35 +116,43 @@ struct RunnerActivity {
     private var slots: RunnerSlots? { sample?.slots ?? report?.runnerSlots }
     private var vm: PublicRunnerStatus? { sample?.publicVM ?? report?.publicVM }
 
+    private var nativeTitle: String {
+        guard let slots else { return connection.title }
+        if slots.state == "unknown" || slots.state == "unavailable" { return slots.activity }
+        if let report, report.hostState != .running { return report.stateTitle }
+        return slots.activity
+    }
+
     var title: String {
-        if connection != .online, sample?.isDedicatedVM != true { return connection.title }
-        let native = slots?.activity ?? connection.title
-        guard let vm else { return native }
-        let paused = slots?.state == "paused"
-        if let count = report?.activeVMJobs, count > 0,
-           paused || vm.details?.isPaused == true || vm.details?.vmCount == 0 {
-            let finishing = count == 1 ? "1 VM job finishing" : "\(count) VM jobs finishing"
-            return "\(native) · \(finishing)"
-        }
         let dedicated = sample?.isDedicatedVM == true
-        let state = dedicated ? vm.state.rawValue : native
-        guard !paused, vm.state != .offline, (vm.details?.vmCount ?? 0) > 0 else { return state }
-        let readyCount = vm.readyCount
-        let ready = readyCount == 1 ? "1 VM ready" : "\(readyCount) VMs ready"
-        if slots?.state == "busy", slots?.limit == 0, slots?.active == 0, slots?.waiting == 0 {
-            return "Native jobs disabled · \(vm.state.rawValue) · \(ready)"
+        if connection != .online, !dedicated { return connection.title }
+        guard let vm else { return nativeTitle }
+        let paused = slots?.state == "paused"
+        let draining = paused || vm.details?.isPaused == true || vm.details?.vmCount == 0
+        let finishing = draining ? report?.activeVMJobs ?? 0 : 0
+        let showsCapacity = finishing == 0 && !paused && vm.state != .offline && (vm.details?.vmCount ?? 0) > 0
+        let nativeDisabled = showsCapacity && (report == nil || report?.hostState == .running)
+            && slots?.state == "busy" && slots?.limit == 0 && slots?.active == 0 && slots?.waiting == 0
+        let showsVMState = dedicated || nativeDisabled
+
+        var parts: [String] = []
+        if !dedicated { parts.append(nativeDisabled ? "Native jobs disabled" : nativeTitle) }
+        if showsVMState { parts.append(vm.state.rawValue) }
+        let showFailure = vm.needsAttention && !(showsVMState && vm.state == .failed)
+        if showFailure { parts.append("VM needs attention") }
+        if finishing > 0 {
+            parts.append(finishing == 1 ? "1 VM job finishing" : "\(finishing) VM jobs finishing")
+        } else if showsCapacity {
+            let ready = vm.readyCount
+            if !showFailure || ready > 0 { parts.append(ready == 1 ? "1 VM ready" : "\(ready) VMs ready") }
         }
-        if vm.state == .failed, !dedicated {
-            let problem = "\(native) · VM needs attention"
-            return readyCount == 0 ? problem : "\(problem) · \(ready)"
-        }
-        return "\(state) · \(ready)"
+        return parts.joined(separator: " · ")
     }
 
     var status: SidebarRow.Status {
         let connectionStatus = SidebarRow.Status(symbol: connection.systemImage, color: connection.tint)
         guard connection == .online else { return connectionStatus }
-        let vmWarning = vm?.state == .failed ? "A public VM needs attention." : nil
+        let vmWarning = vm?.needsAttention == true ? "A public VM needs attention." : nil
         let warnings = [slots?.capacityWarning, report?.runnerServiceWarning, vmWarning].compactMap { $0 }
         if !warnings.isEmpty || (report?.hostState == .running && slots?.state == "unavailable") {
             return .needsAttention(warnings.isEmpty ? nil : warnings.joined(separator: " "))
