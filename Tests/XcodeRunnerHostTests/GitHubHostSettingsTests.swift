@@ -78,7 +78,8 @@ struct GitHubHostSettingsTests {
     }
 
     private func actionsHost(
-        at root: URL, repositories: Int = 1, store: MemorySecretStore = MemorySecretStore(), replies: [GitHubTestTransport.Reply],
+        at root: URL, repositories: Int = 1, store: MemorySecretStore = MemorySecretStore(), refreshToken: String? = nil,
+        replies: [GitHubTestTransport.Reply],
         now: @escaping @MainActor () -> ContinuousClock.Instant = { .now }
     ) async throws -> (GitHubHostSettings, GitHubTestTransport) {
         let installation = HostInstallation(homeDirectory: root)
@@ -86,7 +87,7 @@ struct GitHubHostSettingsTests {
         try GitHubHostConfiguration(repositories: selected).save(to: installation.hostRoot.appending(path: "github-host.json"))
         try store.write(JSONEncoder().encode(GitHubCredentials(
             clientID: "app", account: GitHubAccount(id: 1, login: "owner"), accessToken: "token",
-            refreshToken: nil, expiresAt: nil, refreshExpiresAt: nil
+            refreshToken: refreshToken, expiresAt: nil, refreshExpiresAt: nil
         )))
         let listing = String(decoding: try JSONEncoder().encode(["repositories": selected]), as: UTF8.self)
         let transport = GitHubTestTransport([
@@ -935,7 +936,7 @@ struct GitHubHostSettingsTests {
         #expect(requests.map { $0.value(forHTTPHeaderField: "If-None-Match") } == [nil, nil, nil, "\"attempt\"", "\"build\"", "\"empty\""])
     }
 
-    private let workflowPath = "/repos/owner/Project1/contents/.github/workflows/ci.yml"
+    private let workflowPath = "/repositories/1/contents/.github/workflows/ci.yml"
 
     private func workflowAttempt(_ path: String, sha: String = String(repeating: "a", count: 40),
                                  file: String = ".github/workflows/ci.yml") -> GitHubTestTransport.Reply {
@@ -988,6 +989,48 @@ struct GitHubHostSettingsTests {
         #expect(requests.map { $0.url?.query } == ["ref=" + String(repeating: "a", count: 40), "ref=" + other])
     }
 
+    @Test func workflowReadRetriesWithTheRefreshedTokenAndCachesTheDefinitions() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let path = "/repositories/1/actions/runs/42"
+        let other = "/repositories/1/actions/runs/43"
+        let attempt = ActionAttempt(run: 42, number: nil)
+        let jobs = GitHubTestTransport.Reply(path: path + "/jobs", body: #"{"jobs":[{"id":1,"name":"Build","status":"completed"}]}"#)
+        let refresh = "/login/oauth/access_token"
+        let (pending, release) = AsyncStream<Void>.makeStream()
+        defer { release.finish() }
+        var now = ContinuousClock.now
+        let (model, transport) = try await actionsHost(at: root, refreshToken: "refresh", replies: [
+            workflowAttempt(path), jobs,
+            .init(path: workflowPath, body: "", status: 401),
+            .init(path: refresh, body: #"{"access_token":"fresh"}"#, beforeReply: {
+                for await _ in pending { break }
+            }),
+            workflowAttempt(other),
+            .init(path: other + "/jobs", body: #"{"jobs":[{"id":2,"name":"test","status":"queued"}]}"#),
+            workflowContents(),
+            workflowAttempt(path), jobs
+        ], now: { now })
+        let first = Task { await model.actions(in: 1, attempt: attempt) }
+        try await waitUntil { await transport.requests.last?.url?.path == refresh }
+        let second = Task { await model.actions(in: 1, attempt: .init(run: 43, number: nil)) }
+        try await waitUntil { await transport.requests.last?.url?.path == other + "/jobs" }
+        release.yield(())
+        guard case .actionJobs(_, _, _, 10, _, let graph?) = await first.value,
+              case .actionJobs(_, _, _, 10, _, let shared?) = await second.value else { throw HostLinkError.unexpectedReply }
+        #expect(graph.jobs.map(\.jobIDs) == [[1], []])
+        #expect(graph.jobs.last?.needs == ["build"])
+        #expect(graph.reason == nil)
+        #expect(shared.jobs.map(\.jobIDs) == [[], [2]])
+        now = now.advanced(by: .seconds(90))
+        guard case .actionJobs(_, _, _, 10, _, graph) = await model.actions(in: 1, attempt: attempt)
+        else { throw HostLinkError.unexpectedReply }
+        let requests = await transport.requests
+        #expect(requests.filter { $0.url?.path == refresh }.count == 1)
+        let files = requests.filter { $0.url?.path == workflowPath }
+        #expect(files.map { $0.value(forHTTPHeaderField: "Authorization") } == ["Bearer token", "Bearer fresh"])
+    }
+
     @Test(arguments: [(403, GitHubClient.WorkflowFailure.accessDenied, 900), (404, .missing, 900), (500, .unavailable, 90)])
     func workflowFailuresKeepJobsAndWaitToRetry(status: Int, failure: GitHubClient.WorkflowFailure, interval: Int) async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
@@ -995,43 +1038,53 @@ struct GitHubHostSettingsTests {
         let path = "/repositories/1/actions/runs/42/attempts/2"
         let attempt = ActionAttempt(run: 42, number: 2)
         let jobs = GitHubTestTransport.Reply(path: path + "/jobs", body: #"{"jobs":[{"id":1,"name":"Build","status":"completed"}]}"#)
-        var now = ContinuousClock.now
+        let start = ContinuousClock.now
+        var now = start
         let (model, transport) = try await actionsHost(at: root, replies: [
             workflowAttempt(path), jobs,
             .init(path: workflowPath, body: #"{"message":"private text"}"#, status: status),
             workflowAttempt(path), jobs,
             workflowAttempt(path), jobs, workflowContents()
         ], now: { now })
-        for _ in 0..<2 {
+        for elapsed in [0, interval - 10] {
+            now = start.advanced(by: .seconds(elapsed))
             guard case .actionJobs(let list, "in_progress", nil, 10, _, let graph?) = await model.actions(in: 1, attempt: attempt)
             else { throw HostLinkError.unexpectedReply }
             #expect(list.map(\.name) == ["Build"])
             #expect(graph == .unavailable(failure.rawValue))
-            now = now.advanced(by: .seconds(10))
         }
         #expect(await transport.requests.filter { $0.url?.path == workflowPath }.count == 1)
-        now = now.advanced(by: .seconds(interval - 20))
+        now = start.advanced(by: .seconds(interval))
         guard case .actionJobs(_, _, _, 10, _, let graph?) = await model.actions(in: 1, attempt: attempt)
         else { throw HostLinkError.unexpectedReply }
         #expect(graph.jobs.first?.jobIDs == [1])
         #expect(await transport.requests.filter { $0.url?.path == workflowPath }.count == 2)
     }
 
-    @Test func reopeningACompletedAttemptRetriesOnlyTheWorkflowFile() async throws {
+    @Test(arguments: [503, 401])
+    func reopeningACompletedAttemptRetriesOnlyTheWorkflowFile(status: Int) async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let path = "/repositories/1/actions/runs/42/attempts/1"
         let attempt = ActionAttempt(run: 42, number: 1)
         let sha = String(repeating: "a", count: 40)
         var now = ContinuousClock.now
-        let (model, transport) = try await actionsHost(at: root, replies: [
+        let refresh = "/login/oauth/access_token"
+        let failed = GitHubTestTransport.Reply(path: workflowPath, body: "", status: status)
+        let retry: [GitHubTestTransport.Reply] = status == 401 ? [
+            .init(path: refresh, body: #"{"access_token":"fresh","refresh_token":"next"}"#), failed
+        ] : []
+        let (model, transport) = try await actionsHost(at: root, refreshToken: "refresh", replies: [
             .init(path: path, body: #"{"status":"completed","path":".github/workflows/ci.yml","head_sha":"\#(sha)"}"#),
             .init(path: path + "/jobs", body: #"{"jobs":[{"id":1,"name":"Build","status":"completed"}]}"#),
-            .init(path: workflowPath, body: "", status: 503),
-            workflowContents()
-        ], now: { now })
-        guard case .actionJobs(_, _, _, nil, let checked?, let failure?) = await model.actions(in: 1, attempt: attempt)
+            failed
+        ] + retry + [workflowContents()], now: { now })
+        guard case .actionJobs(let jobs, _, _, nil, let checked?, let failure?) = await model.actions(in: 1, attempt: attempt)
         else { throw HostLinkError.unexpectedReply }
+        #expect(jobs.map(\.id) == [1])
+        #expect(failure == .unavailable(GitHubClient.WorkflowFailure.unavailable.rawValue))
+        let paths = [path, path + "/jobs", workflowPath] + retry.map(\.path)
+        #expect(await transport.requests.dropFirst(2).map { $0.url?.path } == paths)
         now = now.advanced(by: .seconds(89))
         guard case .actionJobs(_, _, _, nil, checked, failure) = await model.actions(in: 1, attempt: attempt)
         else { throw HostLinkError.unexpectedReply }
@@ -1039,7 +1092,7 @@ struct GitHubHostSettingsTests {
         guard case .actionJobs(_, _, _, nil, checked, let graph?) = await model.actions(in: 1, attempt: attempt)
         else { throw HostLinkError.unexpectedReply }
         #expect(graph.jobs.first?.jobIDs == [1])
-        #expect(await transport.requests.dropFirst(2).map { $0.url?.path } == [path, path + "/jobs", workflowPath, workflowPath])
+        #expect(await transport.requests.dropFirst(2).map { $0.url?.path } == paths + [workflowPath])
     }
 
     @Test func invalidWorkflowMetadataDoesNotHideJobs() async throws {
@@ -1074,16 +1127,25 @@ struct GitHubHostSettingsTests {
         #expect(await transport.requests.count == 4)
     }
 
-    @Test(arguments: [false, true])
-    func workflowReadsAreDiscardedOnSignOutOrAccountChange(signOut: Bool) async throws {
+    @Test(arguments: [false, true], [false, true])
+    func workflowReadsAreDiscardedOnSignOutOrAccountChange(signOut: Bool, duringRetry: Bool) async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let path = "/repositories/1/actions/runs/42"
         let attempt = ActionAttempt(run: 42, number: nil)
         let account = signOut ? 1 : 2
         let jobs = GitHubTestTransport.Reply(path: path + "/jobs", body: #"{"jobs":[]}"#)
-        let (model, transport) = try await actionsHost(at: root, replies: [
-            workflowAttempt(path), jobs, workflowContents(),
+        let (pending, release) = AsyncStream<Void>.makeStream()
+        defer { release.finish() }
+        var file = workflowContents()
+        var replies = [workflowAttempt(path), jobs]
+        if duringRetry {
+            replies.append(.init(path: workflowPath, body: "", status: 401))
+            replies.append(.init(path: "/login/oauth/access_token", body: #"{"access_token":"fresh"}"#))
+            file.beforeReply = { for await _ in pending { break } }
+        }
+        let (model, transport) = try await actionsHost(at: root, refreshToken: "refresh", replies: replies + [
+            file,
             .init(path: "/login/device/code", body: #"{"device_code":"device","user_code":"CODE","verification_uri":"https://github.com/login/device","expires_in":900,"interval":5}"#),
             .init(path: "/login/oauth/access_token", body: #"{"access_token":"next"}"#),
             .init(path: "/user", body: #"{"id":\#(account),"login":"owner"}"#),
@@ -1091,7 +1153,12 @@ struct GitHubHostSettingsTests {
             .init(path: "/user/installations/10/repositories", body: #"{"repositories":[{"id":1,"full_name":"owner/Project1","private":true,"visibility":"private"}]}"#),
             workflowAttempt(path), jobs, workflowContents()
         ])
-        guard case .actionJobs = await model.actions(in: 1, attempt: attempt) else { throw HostLinkError.unexpectedReply }
+        let read = Task { await model.actions(in: 1, attempt: attempt) }
+        if duringRetry {
+            try await waitUntil { await transport.requests.last?.value(forHTTPHeaderField: "Authorization") == "Bearer fresh" }
+        } else {
+            guard case .actionJobs = await read.value else { throw HostLinkError.unexpectedReply }
+        }
         if signOut {
             await model.signOut(confirmedLogin: "owner")
             guard case .refused = await model.actions(in: 1, attempt: attempt) else { throw HostLinkError.unexpectedReply }
@@ -1099,9 +1166,14 @@ struct GitHubHostSettingsTests {
         model.signIn(opensBrowser: false)
         try await waitUntil { !model.isConnecting }
         #expect(model.account?.id == account)
+        if duringRetry {
+            release.yield(())
+            guard case .refused = await read.value else { throw HostLinkError.unexpectedReply }
+        }
         guard case .actionJobs = await model.actions(in: 1, attempt: attempt) else { throw HostLinkError.unexpectedReply }
         let requests = await transport.requests.filter { $0.url?.path == workflowPath }
-        #expect(requests.map { $0.value(forHTTPHeaderField: "Authorization") } == ["Bearer token", "Bearer next"])
+        let expected = duringRetry ? ["Bearer token", "Bearer fresh", "Bearer next"] : ["Bearer token", "Bearer next"]
+        #expect(requests.map { $0.value(forHTTPHeaderField: "Authorization") } == expected)
     }
 
     @Test func deselectionDiscardsAnInFlightWorkflowRead() async throws {

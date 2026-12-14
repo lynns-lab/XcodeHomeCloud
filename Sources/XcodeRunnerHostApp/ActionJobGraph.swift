@@ -31,7 +31,8 @@ struct ActionJobGraph: Codable, Equatable, Sendable {
         for definition in definitions {
             let id = definition.id
             let name = definition.name ?? id
-            let skipped = name.contains("${{") && byName[name]?.first?.conclusion == "skipped" && definition.canMatch
+            // GitHub can skip a job before expanding its name or adding the default matrix suffix.
+            let skipped = definition.canMatch && byName[name]?.first?.conclusion == "skipped"
             var names: Set<String>
             if let exact = definition.names(matching: observed, upTo: longest) {
                 names = exact
@@ -83,7 +84,7 @@ private extension WorkflowJobDefinition {
             guard !reusable, let end = template.range(of: "}}", options: .backwards) else { return true }
             return other.hasSuffix(template[end.upperBound...])
         }
-        return other == template || other.hasPrefix(template + (reusable ? " / " : " ("))
+        return other == template || other.hasPrefix(template + " (") || (reusable && other.hasPrefix(template + " / "))
     }
 
     func names(matching observed: Set<String>, upTo limit: Int) -> Set<String>? {
