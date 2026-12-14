@@ -47,10 +47,10 @@ final class RunBrowser {
     }
 
     private struct ActionList {
-        let receivedAt: Date
-        var runs: [ActionRun] = []
-        var readAt: Date?
-        var error: String?
+        let completedAt: Date
+        let runs: [ActionRun]
+        let readAt: Date?
+        let error: String?
     }
 
     enum Filter: String, CaseIterable {
@@ -220,11 +220,12 @@ final class RunBrowser {
         return History(rows: rows, current: current, selection: resolved)
     }
 
-    func show(_ report: RunReport, at date: Date = .now) {
+    func show(_ report: RunReport, selectionAtRequest: Selection, at date: Date = .now) {
         self.report = report
         lastUpdated = date
         failure = nil
-        if case .submitted(.distribution(let id)) = selection, report.distributions?.contains(where: { $0.id == id }) != true {
+        if case .submitted(.distribution(let id)) = selectionAtRequest, selection == selectionAtRequest,
+           report.distributions?.contains(where: { $0.id == id }) != true {
             selection = .none
         }
     }
@@ -246,7 +247,7 @@ final class RunBrowser {
         let interval = TimeInterval(max(30, sources.count * 6))
         let stale = sources.compactMap { source -> Date? in
             guard let list = actions[source.id], let readAt = list.readAt,
-                  list.receivedAt.timeIntervalSince(readAt) > interval else { return nil }
+                  list.completedAt.timeIntervalSince(readAt) > interval else { return nil }
             return readAt
         }
         guard let oldest = stale.min() else { return nil }
@@ -272,28 +273,26 @@ final class RunBrowser {
         fetch: @MainActor (Int) async throws -> HostLinkReply
     ) async {
         guard !Task.isCancelled, actionUpdates === updates else { return }
-        var list: ActionList
-        let received: Date
+        let list: ActionList
         let delay: TimeInterval?
         do {
             guard case .actionRuns(let runs, let refreshAfter, let readAt) = try await fetch(id.repository) else {
                 throw HostLinkError.unexpectedReply
             }
             guard !Task.isCancelled, actionUpdates === updates else { return }
-            received = now()
-            list = ActionList(receivedAt: received, runs: runs, readAt: readAt)
+            list = ActionList(completedAt: now(), runs: runs, readAt: readAt, error: nil)
             manualRefreshOnly = refreshAfter == nil
             delay = refreshAfter
         } catch {
             guard !Task.isCancelled, actionUpdates === updates else { return }
-            received = now()
-            list = actions[id] ?? ActionList(receivedAt: received)
-            list.error = error.localizedDescription
+            let previous = actions[id]
+            list = ActionList(completedAt: now(), runs: previous?.runs ?? [], readAt: previous?.readAt,
+                              error: error.localizedDescription)
             delay = manualRefreshOnly ? nil : 30
         }
 
         if let delay {
-            let date = received.addingTimeInterval(delay)
+            let date = list.completedAt.addingTimeInterval(delay)
             nextActionCheck = min(nextActionCheck ?? date, date)
         } else {
             nextActionCheck = nil
@@ -306,7 +305,7 @@ final class RunBrowser {
         }
         updates.pending[id] = list
         if updates.waitingForBatch.isEmpty { publish(updates) }
-        else if updates.publishAt == nil { updates.publishAt = received.addingTimeInterval(2) }
+        else if updates.publishAt == nil { updates.publishAt = list.completedAt.addingTimeInterval(2) }
     }
 
     func watchActions(
@@ -447,11 +446,12 @@ struct RunsView: View {
             }
             while !Task.isCancelled {
                 do {
+                    let selectionAtRequest = browser.selection
                     guard case .runs(let response) = try await pairing.dashboardReply(.runs, from: host) else {
                         throw HostLinkError.unexpectedReply
                     }
                     try Task.checkCancellation()
-                    browser.show(response)
+                    browser.show(response, selectionAtRequest: selectionAtRequest)
                     jobs.trimCompleted(for: host, report: response)
                 } catch {
                     guard !Task.isCancelled else { return }

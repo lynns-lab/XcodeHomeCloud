@@ -1,4 +1,4 @@
-import DistributionKit
+@testable import DistributionKit
 import Foundation
 import Testing
 import XcodeRunnerHostProtocol
@@ -135,7 +135,7 @@ struct GitHubHostSettingsTests {
         let pairing = HostPairing(id: UUID(), name: "Dashboard", key: Data())
         let operation = RemoteOperation(repository: "App", name: "Reader", directory: "", command: .xcode(.init(.build)))
         let local = HostRun(operation: operation, dashboard: pairing, requestedAt: run.createdAt.addingTimeInterval(-10))
-        browser.show(RunReport(runs: [local]))
+        browser.show(RunReport(runs: [local]), selectionAtRequest: browser.selection)
         let first = RunBrowser.ID.github(source.id, 42)
         #expect(browser.history(in: [source]).rows.map(\.id) == [first, .mac(local.id), .github(source.id, 41)])
         let renamed = ActionsView.Source(login: source.login, repository: .init(id: 1, fullName: "owner/Renamed"))
@@ -171,6 +171,29 @@ struct GitHubHostSettingsTests {
         #expect(await transport.requests.filter { $0.url?.path == jobs }.allSatisfy { $0.cachePolicy == .reloadIgnoringLocalCacheData })
         #expect(await transport.requests.last?.value(forHTTPHeaderField: "Authorization") == "Bearer token")
         await model.shutDown()
+    }
+
+    @Test func anEarlierHistoryRequestKeepsTheSubmittedArchiveSelectedUntilItArrives() {
+        let browser = RunBrowser()
+        let beforeSubmission = browser.selection
+        let plan = ArchivePlan(environment: .init(id: 1, repository: "owner/App"), commit: "abc123", number: 1, delivery: .archive)
+        let archive = DistributionRun(plan: plan, operatorID: UUID())
+        browser.selection = .submitted(.distribution(archive.id))
+        browser.show(RunReport(runs: []), selectionAtRequest: beforeSubmission)
+        let pending = browser.history(in: [])
+        #expect(pending.current == nil && pending.selection == .submitted(.distribution(archive.id)))
+
+        browser.show(RunReport(runs: [], distributions: [archive]), selectionAtRequest: browser.selection)
+        let arrived = browser.history(in: [])
+        #expect(arrived.current?.id == .distribution(archive.id))
+        #expect(arrived.selection == .run(.distribution(archive.id)))
+    }
+
+    @Test func historyRequestedAfterSubmissionClearsAMissingArchive() {
+        let browser = RunBrowser()
+        browser.selection = .submitted(.distribution(UUID()))
+        browser.show(RunReport(runs: []), selectionAtRequest: browser.selection)
+        #expect(browser.history(in: []).selection == .none)
     }
 
     private func action(_ id: Int64, attempt: Int = 1, conclusion: String? = nil,
@@ -306,6 +329,7 @@ struct GitHubHostSettingsTests {
         #expect(browser.actionNotice(in: sources) == nil)
         await browser.watchActions(sources) { _ in throw HostSettingsError("Unavailable") }
         #expect(browser.nextActionCheck == nil)
+        #expect(browser.actionNotice(in: sources) == nil)
         #expect(browser.history(in: sources).visibleID == .github(sources[0].id, 7))
         #expect(browser.actionErrors(in: sources).count == 2)
         await browser.watchActions(sources) { id in .actionRuns(id == 1 ? [action(8)] : []) }
@@ -377,6 +401,41 @@ struct GitHubHostSettingsTests {
         #expect(browser.actionErrors(in: sources).isEmpty)
         #expect(browser.history(in: sources).visibleID == .github(sources[0].id, 7))
         #expect(browser.nextActionCheck == nil)
+    }
+
+    @Test func repeatedFailuresShowWhenPreviouslyFreshActionsWereReadUntilRecovery() async throws {
+        let sources = [actionSources[0]]
+        let browser = RunBrowser()
+        let reads = ActionReads()
+        let readAt = reads.now
+        let watch = reads.watch(browser, sources)
+        defer { watch.cancel() }
+        try await waitUntil { reads.requests.count == 1 }
+        try reads.reply(1, .actionRuns([action(7)], refreshAfter: 30, readAt: readAt))
+        try await waitUntil { !browser.loadingActions(in: sources) }
+        #expect(browser.actionNotice(in: sources) == nil)
+
+        reads.advance(by: 30)
+        try await waitUntil { reads.requests.count == 2 }
+        try reads.reply(1, .refused("Unavailable"))
+        try await waitUntil { !browser.actionErrors(in: sources).isEmpty }
+        #expect(browser.actionNotice(in: sources) == nil)
+
+        reads.advance(by: 30)
+        try await waitUntil { reads.requests.count == 3 }
+        try reads.reply(1, .refused("Unavailable"))
+        let retry = reads.now.addingTimeInterval(30)
+        try await waitUntil { browser.nextActionCheck == retry }
+        let notice = browser.actionNotice(in: sources)
+        #expect(notice?.contains(readAt.formatted(date: .omitted, time: .shortened)) == true)
+        #expect(notice?.contains(retry.formatted(date: .omitted, time: .shortened)) == true)
+        #expect(browser.history(in: sources).visibleID == .github(sources[0].id, 7))
+
+        reads.advance(by: 30)
+        try await waitUntil { reads.requests.count == 4 }
+        try reads.reply(1, .actionRuns([action(8)], refreshAfter: 30, readAt: reads.now))
+        try await waitUntil { browser.actionErrors(in: sources).isEmpty }
+        #expect(browser.actionNotice(in: sources) == nil)
     }
 
     @Test(arguments: [1, 10])

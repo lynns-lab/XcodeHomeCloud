@@ -1033,10 +1033,10 @@ struct HostPairingTests {
         let other = HostRun(operation: operation, dashboard: dashboard, requestedAt: submitted.requestedAt.addingTimeInterval(1))
         let browser = RunBrowser()
         browser.selection = .submitted(.mac(submitted.id))
-        browser.show(RunReport(runs: [other]))
+        browser.show(RunReport(runs: [other]), selectionAtRequest: browser.selection)
         let pending = browser.history(in: [])
         #expect(pending.current == nil && pending.selection == .submitted(.mac(submitted.id)))
-        browser.show(RunReport(runs: [other, submitted]))
+        browser.show(RunReport(runs: [other, submitted]), selectionAtRequest: browser.selection)
         let arrived = browser.history(in: [])
         #expect(arrived.visibleID == .mac(submitted.id))
         #expect(arrived.current?.row.context == "Laptop")
@@ -1047,7 +1047,7 @@ struct HostPairingTests {
         submitted.finishedAt = submitted.requestedAt.addingTimeInterval(125)
         let cache = try #require(CompilationCacheUsage(hits: 3, cacheableTasks: 4))
         submitted.compilationCache = cache
-        browser.show(RunReport(runs: [other, submitted]))
+        browser.show(RunReport(runs: [other, submitted]), selectionAtRequest: browser.selection)
         let hidden = browser.history(in: [])
         #expect(hidden.rows.map(\.id) == [.mac(other.id)])
         #expect(hidden.visibleID == nil && hidden.current?.id == .mac(submitted.id))
@@ -1062,7 +1062,7 @@ struct HostPairingTests {
         browser.source = .github
         browser.search = ""
         #expect(browser.history(in: []).current?.id == .mac(submitted.id))
-        browser.show(RunReport(runs: [other]))
+        browser.show(RunReport(runs: [other]), selectionAtRequest: browser.selection)
         #expect(browser.history(in: []).selection == .none)
     }
 
@@ -1089,10 +1089,10 @@ struct HostPairingTests {
         browser.failure = "Offline"
         #expect(browser.staleSince == nil)
         let checked = Date.now
-        browser.show(RunReport(runs: []), at: checked)
+        browser.show(RunReport(runs: []), selectionAtRequest: browser.selection, at: checked)
         browser.failure = "Offline"
         #expect(browser.staleSince == checked)
-        browser.show(RunReport(runs: []), at: checked.addingTimeInterval(30))
+        browser.show(RunReport(runs: []), selectionAtRequest: browser.selection, at: checked.addingTimeInterval(30))
         #expect(browser.staleSince == nil && browser.failure == nil)
     }
 

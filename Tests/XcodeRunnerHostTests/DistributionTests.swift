@@ -56,7 +56,7 @@ struct DistributionTests {
         var compliance = run()
         compliance.stage = .compliance
         let browser = RunBrowser()
-        browser.show(RunReport(runs: [], distributions: [failed, archived, unconfirmed, compliance]))
+        browser.show(RunReport(runs: [], distributions: [failed, archived, unconfirmed, compliance]), selectionAtRequest: browser.selection)
         browser.filter = .failed
         #expect(browser.history(in: []).rows.map(\.id) == [.distribution(failed.id)])
         browser.filter = .attention
