@@ -28,8 +28,16 @@ package enum ArchiveProgress: Sendable {
     case building(String, supportsCancellation: Bool = true)
 }
 
+package struct ArchiveOutput: Codable, Sendable {
+    package let step: String
+    package let truncated: Bool
+    // Only the ledger and the failing runner's reply include the text.
+    var text: String?
+}
+
 package struct ArchiveFailure: LocalizedError, Codable, Sendable {
     package let message: String
+    var output: ArchiveOutput?
     package var cleanupWarning: String?
     package var errorDescription: String? { message }
 

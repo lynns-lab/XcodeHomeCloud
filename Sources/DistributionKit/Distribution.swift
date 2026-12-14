@@ -109,6 +109,7 @@ package struct DistributionRun: Codable, Identifiable, Sendable {
     package var attempts = 0
     package var appleID: String?
     package var message: String?
+    package var output: ArchiveOutput?
     package var cleanupWarning: String?
     package var removed = false
     package var id: UUID { plan.id }
@@ -167,6 +168,7 @@ package enum DistributionRequest: Codable, Sendable {
     case prepare(Int)
     case start(ArchivePlan)
     case cancel(UUID)
+    case output(UUID)
     case upload(UUID, Delivery)
     case check(UUID)
 }
@@ -176,6 +178,7 @@ package struct DistributionReport: Codable, Sendable {
     package var runs: [DistributionRun]
     package var plan: ArchivePlan?
     package var warning: String?
+    package var output: String?
 }
 
 package struct DistributionLedger: Codable {
@@ -195,9 +198,11 @@ package struct DistributionLedger: Codable {
 
     func history(for repositories: Set<Int>, now: Date = Date()) -> [DistributionRun] {
         var results: [DistributionRun] = []
-        for run in runs where repositories.contains(run.plan.environment.id) {
-            let retained = !run.removed && run.digest != nil && run.expires > now
+        for var run in runs where repositories.contains(run.plan.environment.id) {
+            let retained = !run.removed && (run.digest != nil || run.output != nil) && run.expires > now
             if results.count < 200 || retained || run.stage.inProgress || run.stage.checksApple {
+                if !retained { run.output = nil }
+                run.output?.text = nil
                 results.append(run)
             }
         }
@@ -373,6 +378,8 @@ package final class DistributionManager {
         case .cancel(let runID):
             try await cancel(runID, settings: settings)
             try requireDashboard(id, settings: settings)
+        case .output(let runID):
+            return DistributionReport(environments: [], runs: [], output: try output(for: runID, settings: settings))
         case .upload(let runID, let mode):
             guard var run = ledger.runs.first(where: { $0.id == runID }), run.canUpload,
                   mode != .archive, run.expires > Date(), run.stage == .archived || mode == run.plan.delivery else {
@@ -403,6 +410,14 @@ package final class DistributionManager {
     package func history(settings: any DistributionHost) -> [DistributionRun] {
         let visible = ledger.environments.filter { settings.hasPrivateRepository($0.id) }
         return ledger.history(for: Set(visible.map(\.id)))
+    }
+
+    package func output(for id: UUID, settings: any DistributionHost) throws -> String {
+        guard history(settings: settings).contains(where: { $0.id == id && $0.output != nil }),
+              let text = ledger.runs.first(where: { $0.id == id })?.output?.text else {
+            throw HostSettingsError("The archive output is no longer available.")
+        }
+        return text
     }
 
     package func cancel(_ id: UUID, settings: any DistributionHost) async throws {
@@ -476,6 +491,7 @@ package final class DistributionManager {
                 } else {
                     run.stage = .buildFailed
                     run.message = error.localizedDescription
+                    run.output = (error as? ArchiveFailure)?.output
                 }
                 do { try artifacts.removeArchive(for: run.id) }
                 catch { run.cleanupWarning = [run.cleanupWarning, error.localizedDescription].compactMap { $0 }.joined(separator: " ") }
@@ -554,6 +570,7 @@ package final class DistributionManager {
             if run.stage.checksApple && run.expires > Date() && ledger.environments.contains(where: { $0.id == run.plan.environment.id }) { await check(run) }
             guard run.expires <= Date(), !run.removed, active == nil, !checking.contains(run.id),
                   var item = ledger.runs.first(where: { $0.id == run.id }) else { continue }
+            item.output = nil
             do {
                 try artifacts.removeArchive(for: item.id)
                 item.removed = true

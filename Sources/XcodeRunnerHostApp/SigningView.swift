@@ -89,6 +89,8 @@ struct SigningView: View {
                     Form {
                         ArchiveDetails(run: run, signingMac: HostPane.macName) {
                             try await settings.distribution.cancel(run.id, settings: settings)
+                        } loadOutput: {
+                            try settings.distribution.output(for: run.id, settings: settings)
                         }
                     }.formStyle(.grouped).textSelection(.enabled)
                 } else {

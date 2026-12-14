@@ -208,6 +208,10 @@ struct DistributionDetail: View {
             ArchiveDetails(run: run, signingMac: host.name) {
                 _ = try await model.pairing.distribution(.cancel(run.id), on: host)
                 model.refresh += 1
+            } loadOutput: {
+                let report = try await model.pairing.distribution(.output(run.id), on: host)
+                guard let output = report.output else { throw HostLinkError.unexpectedReply }
+                return output
             }
             if let issue { ErrorText(issue) }
             Section {
@@ -249,7 +253,9 @@ struct ArchiveDetails: View {
     let run: DistributionRun
     let signingMac: String
     let cancel: () async throws -> Void
+    let loadOutput: () async throws -> String
     @State private var cancelling = false
+    @State private var showingOutput = false
     @State private var issue: String?
 
     var body: some View {
@@ -271,6 +277,12 @@ struct ArchiveDetails: View {
                 if run.cancelled == true { Text(message).foregroundStyle(.secondary) }
                 else { ErrorText(message) }
             }
+            if let output = run.output {
+                Button("View Output…") { showingOutput = true }
+                    .sheet(isPresented: $showingOutput) {
+                        ArchiveOutputView(output: output, load: loadOutput)
+                    }
+            }
             if let warning = run.cleanupWarning { ErrorText(warning) }
             if run.canCancel {
                 Button(run.stage == .preparing ? "Cancel Upload" : "Cancel Archive", role: .destructive) {
@@ -288,6 +300,45 @@ struct ArchiveDetails: View {
             if run.digest != nil {
                 LabeledContent("Archive", value: run.removed ? "Removed" : "Expires \(run.expires.formatted())")
             }
+        }
+    }
+}
+
+private struct ArchiveOutputView: View {
+    let output: ArchiveOutput
+    let load: () async throws -> String
+    @Environment(\.dismiss) private var dismiss
+    @State private var text: String?
+    @State private var issue: String?
+    @State private var refresh = 0
+
+    var body: some View {
+        VStack(alignment: .leading) {
+            Text("Output · \(output.step)").font(.title2.bold())
+            if output.truncated {
+                Text("Only the last 64 KB of output was saved.").foregroundStyle(.secondary)
+            }
+            if let text {
+                ScrollView([.horizontal, .vertical]) {
+                    Text(verbatim: text).font(.body.monospaced()).textSelection(.enabled)
+                }
+            } else if let issue {
+                ErrorText(issue)
+                Button("Try Again") { refresh += 1 }
+            } else {
+                ProgressView("Loading output…")
+            }
+            Spacer()
+            HStack {
+                Spacer()
+                Button("Done") { dismiss() }.keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding().frame(minWidth: 620, minHeight: 400)
+        .task(id: refresh) {
+            issue = nil
+            do { text = try await load() }
+            catch { if !Task.isCancelled { issue = error.localizedDescription } }
         }
     }
 }

@@ -22,7 +22,7 @@ package struct ArchiveTools {
                          capture: Bool = false, inheriting descriptor: Int32? = nil) async throws -> String {
         if archiveStep { try Task.checkCancellation() }
         let log = root.appending(path: "build.log")
-        let fd = open(log.path, O_WRONLY | O_TRUNC | O_CREAT | O_NOFOLLOW, 0o600)
+        let fd = open(log.path, (archiveStep ? O_RDWR : O_WRONLY) | O_TRUNC | O_CREAT | O_NOFOLLOW, 0o600)
         guard fd >= 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
         defer { close(fd) }
         var environment = ["HOME": NSHomeDirectory(), "PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "GIT_TERMINAL_PROMPT": "0"]
@@ -39,9 +39,41 @@ package struct ArchiveTools {
             output: .fileDescriptor(.init(rawValue: fd), closeAfterSpawningProcess: false),
             error: .fileDescriptor(.init(rawValue: fd), closeAfterSpawningProcess: false))
         guard process.terminationStatus.isSuccess else {
-            throw HostSettingsError("\(step) failed (\(process.terminationStatus)). Check the \(NSUserName()) account’s Xcode and signing settings.")
+            let message = "\(step) failed (\(process.terminationStatus)). Check the \(NSUserName()) account’s Xcode and signing settings."
+            guard archiveStep, !Task.isCancelled else { throw HostSettingsError(message) }
+            var failure = ArchiveFailure(HostSettingsError(message))
+            do {
+                failure.output = try Self.output(of: step, from: FileHandle(fileDescriptor: fd, closeOnDealloc: false))
+            } catch {
+                throw HostSettingsError("\(message) Could not read the output. \(error.localizedDescription)")
+            }
+            throw failure
         }
         return capture ? try String(contentsOf: log, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines) : ""
+    }
+
+    // Snapshot the failed command's own descriptor before the workspace is cleaned up.
+    private static func output(of step: String, from log: FileHandle) throws -> ArchiveOutput? {
+        let limit: UInt64 = 64 * 1024
+        let length = try log.seekToEnd()
+        let truncated = length > limit
+        try log.seek(toOffset: truncated ? length - limit : 0)
+        guard let bytes = try log.read(upToCount: Int(limit)), !bytes.isEmpty else { return nil }
+        var text = String(decoding: bytes, as: UTF8.self)
+        if truncated, let newline = text.firstIndex(of: "\n"), text.index(after: newline) < text.endIndex {
+            text.removeSubrange(...newline)
+        }
+        // Build scripts can print credentials even with the shell environment hidden.
+        text = text.replacingOccurrences(
+            of: #"(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|\z)"#,
+            with: "***", options: .regularExpression)
+        if truncated, let end = text.range(of: #"-----END [A-Z ]*PRIVATE KEY-----"#, options: .regularExpression) {
+            text.replaceSubrange(..<end.upperBound, with: "***")
+        }
+        text = text.replacingOccurrences(
+            of: #"(?im)^.*(?:authorization:|bearer\s+|(?:token|password|secret|api[_-]?key)["']?\s*[=:]|https?://[^\s/]+@|gh[pousr]_|github_pat_).*$"#,
+            with: "***", options: .regularExpression)
+        return ArchiveOutput(step: step, truncated: truncated, text: text)
     }
 
     static func buildArguments(_ job: ArchiveJob, source: URL, root: URL) throws -> [String] {
@@ -52,7 +84,7 @@ package struct ArchiveTools {
             throw HostSettingsError("The project and shared scheme must belong to the release checkout.")
         }
         return ["archive", job.project.hasSuffix(".xcworkspace") ? "-workspace" : "-project", project.path,
-                "-scheme", job.scheme, "-configuration", "Release", "-destination", "generic/platform=iOS",
+                "-scheme", job.scheme, "-configuration", "Release", "-destination", "generic/platform=iOS", "-hideShellScriptEnvironment",
                 "-archivePath", root.appending(path: "App.xcarchive").path, "-derivedDataPath", root.appending(path: "DerivedData").path,
                 "DEVELOPMENT_TEAM=\(job.team)", "CODE_SIGNING_ALLOWED=NO", "CURRENT_PROJECT_VERSION=\(job.number)"]
     }
