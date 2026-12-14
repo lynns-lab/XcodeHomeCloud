@@ -78,7 +78,7 @@ final class RelayedMacs: MacList {
             } else {
                 settings.show(publicVM: report.runnerMacs.first { $0.id == mac.id }?.publicVM)
             }
-            if let hostID = mac.hostID { hosts?.pairedRunner(hostID: hostID) }
+            if let hostID = mac.hostID { hosts?.clearRemovalNotices(for: hostID) }
         }
         settings = next
         self.report = report

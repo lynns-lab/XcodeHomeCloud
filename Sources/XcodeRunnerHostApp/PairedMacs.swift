@@ -432,9 +432,16 @@ final class PairedMacs: MacList {
     // Commands and relayed replies include the latest outcome even after the window dismisses it.
     private var removalReport: String?
 
-    enum RemovedMac: Equatable {
-        case host
+    enum RemovedMac {
+        case host(hostID: UUID)
         case runner(hostID: UUID?)
+
+        var hostID: UUID? {
+            switch self {
+            case .host(let id): id
+            case .runner(let id): id
+            }
+        }
     }
 
     private var removalNotices: [(mac: RemovedMac, text: String)] = []
@@ -448,11 +455,9 @@ final class PairedMacs: MacList {
         removalNotices.append((mac, "Couldn’t confirm disconnection from \(macName). \(instruction)"))
     }
 
-    // A runner can have only one manager. A new pairing supersedes the old one.
-    func pairedRunner(hostID: UUID) {
-        let runner = RemovedMac.runner(hostID: hostID)
-        guard removalNotices.contains(where: { $0.mac == runner }) else { return }
-        removalNotices.removeAll { $0.mac == runner }
+    func clearRemovalNotices(for hostID: UUID) {
+        guard removalNotices.contains(where: { $0.mac.hostID == hostID }) else { return }
+        removalNotices.removeAll { $0.mac.hostID == hostID }
     }
 
     func dismissRemovalNotice() { _ = removalNotices.popLast() }
@@ -890,7 +895,7 @@ final class PairedMacs: MacList {
         }
         for mac in saved where settings[mac.id] == nil {
             settings[mac.id] = PairedMacSettings()
-            if role == .manager { pairedRunner(hostID: mac.hostID) }
+            clearRemovalNotices(for: mac.hostID)
         }
         macs = saved
         if role == .dashboard { dashboardJobs.keepJobs(for: dashboardHost) }
@@ -1028,7 +1033,8 @@ final class PairedMacs: MacList {
             pairingMessage = nil
             removalReport = notice
             if notice != nil {
-                showRemovalNotice(for: role == .manager ? .runner(hostID: mac.hostID) : .host, named: mac.name)
+                let removed: RemovedMac = role == .manager ? .runner(hostID: mac.hostID) : .host(hostID: mac.hostID)
+                showRemovalNotice(for: removed, named: mac.name)
             }
         } catch {
             pairingMessage = ["Could not remove \(mac.name): \(error.localizedDescription)", notice].compactMap { $0 }.joined(separator: " ")

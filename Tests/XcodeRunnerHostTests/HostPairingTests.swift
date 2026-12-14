@@ -1590,6 +1590,26 @@ struct HostPairingTests {
         #expect(try JSONDecoder().decode([PairedMac].self, from: #require(store.read())) == [keep])
     }
 
+    @Test(arguments: [true, false])
+    func pairingWithAHostAgainClearsOnlyItsRemovalNotice(sameHost: Bool) async throws {
+        let store = MemorySecretStore()
+        let host = HostManagement(store: store, name: "Studio", advertises: false)
+        let dashboard = PairedMacs(store: MemorySecretStore(), name: "Laptop", role: .dashboard, browses: false)
+        let original = try await pair(dashboard, with: host)
+        await host.shutDown()
+        await dashboard.remove(original.id)
+        let notice = try #require(dashboard.removalNotice)
+        #expect(notice == "Couldn’t confirm disconnection from Studio. In Settings on Studio, remove Laptop under Dashboards.")
+
+        let next = HostManagement(store: sameHost ? store : MemorySecretStore(), name: "Studio", advertises: false)
+        let replacement = try await pair(dashboard, with: next)
+        #expect(replacement.id != original.id)
+        #expect((replacement.hostID == original.hostID) == sameHost)
+        #expect(dashboard.removalNotice == (sameHost ? nil : notice))
+        await next.shutDown()
+        await dashboard.shutDown()
+    }
+
     @Test func dashboardsPairWithAHostThatKeepsManagingItsMacs() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
