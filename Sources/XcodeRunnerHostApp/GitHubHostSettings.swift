@@ -108,7 +108,8 @@ final class GitHubHostSettings {
     private var configuration = GitHubHostConfiguration() {
         didSet {
             if oldValue.repositories != configuration.repositories {
-                clearActionReads(except: savedRepositoryIDs)
+                let selected = savedRepositoryIDs
+                clearActionReads { !selected.contains($0.repository) }
                 updateRepositoryChoices()
             }
         }
@@ -823,6 +824,7 @@ final class GitHubHostSettings {
             if read.cached == nil { actionReads[key] = nil }
             else if key.attempt != nil { trimActionJobs(keeping: key) }
         }
+        // readActions checks the state before handling errors, since an error can itself clear the read.
         if case .refused = reply { return reply }
         guard management?.manager == nil, actionReads[key] === read else {
             return .refused(GitHubError.authenticationChanged.localizedDescription)
@@ -856,6 +858,8 @@ final class GitHubHostSettings {
             result = CachedActions(snapshot: snapshot, checked: queueNow())
             read.cached = result
             resumeAfter = await quota.resumeAfter
+        } catch where !current() {
+            return .refused(GitHubError.authenticationChanged.localizedDescription)
         } catch let pause as GitHubClient.QueueQuota.Pause {
             guard let cached = read.cached else {
                 return .refused("GitHub Actions updates are paused to stay within the rate limit. Try again after \(pause.until.ISO8601Format()).")
@@ -863,17 +867,18 @@ final class GitHubHostSettings {
             result = cached
             resumeAfter = pause.until
         } catch GitHubError.response(let status, let reason) where status == 403 || status == 404 {
-            read.cached = nil
+            // A 404 for one attempt can also mean the token lost access to the entire repository.
+            clearActionReads { $0.repository == key.repository }
             return .refused("GitHub returned \(status). \(reason) Check that the app can read Actions for this repository.")
         } catch {
-            if current() { await clearInvalidAccount(after: error) }
+            await clearInvalidAccount(after: error)
             return .refused(error.localizedDescription)
         }
         return result.reply(refreshAfter: max(0, remaining(result), resumeAfter.timeIntervalSinceNow))
     }
 
-    private func clearActionReads(except selected: Set<Int> = []) {
-        for key in Array(actionReads.keys) where !selected.contains(key.repository) {
+    private func clearActionReads(where matches: (ActionKey) -> Bool = { _ in true }) {
+        for key in Array(actionReads.keys) where matches(key) {
             actionReads.removeValue(forKey: key)?.task?.cancel()
         }
     }
@@ -1046,6 +1051,7 @@ extension GitHubHostSettings {
                     // The account quota owns this deadline. A repository cache must not extend it.
                     queueReads[repositoryID] = nil
                 case GitHubError.queueAccessDenied:
+                    clearActionReads { $0.repository == repositoryID }
                     queueSnapshots[repositoryID] = nil
                     queueAccessDenied.insert(repositoryID)
                     queueReads[repositoryID]?.expires = queueNow().advanced(by: .seconds(15 * 60))

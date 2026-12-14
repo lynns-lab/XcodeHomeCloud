@@ -127,7 +127,8 @@ struct GitHubClient: Sendable {
             guard now() >= resumeAfter else { throw Pause(until: resumeAfter) }
         }
 
-        func finishedRead(in repository: Int) {
+        // Both kinds of reads can hit a secondary limit. Only a complete queue scan confirms recovery.
+        func finishedQueueRead(in repository: Int) {
             if now() >= resumeAfter {
                 accountDelay = 0
                 secondaryDelays[repository] = nil
@@ -241,7 +242,7 @@ struct GitHubClient: Sendable {
         let source = ReadSource(quota: quota, repository: repositoryID, timeline: timeline)
         do {
             let snapshot = try await readQueue(source, accessToken: accessToken, previous: previous)
-            await quota.finishedRead(in: repositoryID)
+            await quota.finishedQueueRead(in: repositoryID)
             return snapshot
         } catch let pause as QueueQuota.Pause {
             throw GitHubError.queueReadPaused(until: pause.until)
@@ -564,7 +565,6 @@ struct GitHubClient: Sendable {
             if let date = try? Date(value, strategy: Date.ISO8601FormatStyle(includingFractionalSeconds: true)) { return date }
             return try Date(value, strategy: .iso8601)
         }
-        let snapshot: ActionSnapshot
         if let attempt {
             struct Listing: Decodable { let jobs: [ActionJob] }
             var lastState: Page<AttemptState>?
@@ -584,18 +584,16 @@ struct GitHubClient: Sendable {
             var jobPages: [URL: Page<[ActionJob]>] = [:]
             let jobs = try await pages(path: jobsPath, accessToken: accessToken, source: source,
                                        previous: lastPages, saving: &jobPages) { try decoder.decode(Listing.self, from: $0).jobs }
-            snapshot = .jobs(jobs, attempt: state, pages: jobPages)
+            return .jobs(jobs, attempt: state, pages: jobPages)
         } else {
             struct Listing: Decodable { let workflowRuns: [ActionRun] }
             var lastPage: Page<[ActionRun]>?
             if case .runs(let runs) = previous { lastPage = runs }
             let url = base.appending(path: path).appending(queryItems: [.init(name: "per_page", value: "30")])
-            snapshot = .runs(try await page(url, accessToken: accessToken, source: source, previous: lastPage) {
+            return .runs(try await page(url, accessToken: accessToken, source: source, previous: lastPage) {
                 try decoder.decode(Listing.self, from: $0).workflowRuns
             })
         }
-        await quota.finishedRead(in: repository)
-        return snapshot
     }
 
     private func apiRequest(url: URL, accessToken: String?) -> URLRequest {

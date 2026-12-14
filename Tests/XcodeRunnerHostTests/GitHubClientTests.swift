@@ -224,10 +224,12 @@ struct GitHubClientTests {
         let headers = retryAfter ? ["Retry-After": "10"] : [:]
         let limited = GitHubTestTransport.Reply(path: "/repositories/1/actions/runs", body: #"{"message":"Secondary rate limit"}"#,
                                                status: status, headers: headers)
-        let partial: [GitHubTestTransport.Reply] = [.init(path: limited.path, body: empty), limited]
+        let runs = GitHubTestTransport.Reply(path: limited.path, body: empty)
+        let partial = [runs, limited]
         let other = GitHubTestTransport.Reply(path: "/repositories/2/actions/runs", body: empty)
         let nextRepository = GitHubTestTransport.Reply(path: other.path, body: limited.body, status: status, headers: headers)
-        let client = await GitHubTestTransport(partial + Array(repeating: other, count: 5) + partial + [nextRepository]).client
+        let replies = partial + Array(repeating: other, count: 5) + [runs] + partial + [runs, nextRepository]
+        let client = await GitHubTestTransport(replies).client
         let first = retryAfter ? 10.0 : 60.0
         for (repository, delay) in [(1, first), (1, first * 2), (2, first * 4)] {
             let previous = time.withLock { $0 }
@@ -240,6 +242,9 @@ struct GitHubClientTests {
             }
             if delay == first {
                 #expect(try await client.queuedJobs(repositoryID: 2, accessToken: "fixture", quota: quota).jobs.isEmpty)
+            }
+            if repository == 1 {
+                _ = try await client.actions(in: repository, attempt: nil, accessToken: "fixture", quota: quota, previous: nil)
             }
         }
     }
