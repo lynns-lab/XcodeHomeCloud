@@ -5598,7 +5598,7 @@ struct HostPairingTests {
         let serving = Task {
             try await impostor.run { connection in
                 let messages = HostLink.Messages<PairingReply, PairingRequest>(connection: connection, limit: HostLink.pairingMessageLimit)
-                guard case .begin(let publicKey, _, let pairingID, let requesterName, let role, let version, _)
+                guard case .begin(let publicKey, _, let pairingID, let requesterName, let role, let version)
                         = try await messages.receive() else { return }
                 let result = try XWingMLKEM768X25519.PublicKey(rawRepresentation: publicKey).encapsulate()
                 let hostID = UUID()
