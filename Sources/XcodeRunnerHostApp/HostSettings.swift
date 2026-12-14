@@ -395,19 +395,18 @@ enum RunnerSetting: CaseIterable {
     case pool, runnerLabels, xcode, buildService, storage
 }
 
-/// A refresh follows the saved value only in fields the user left alone.
+/// Editing labels or selecting an Xcode marks that field as touched until a successful save, Revert,
+/// or “Keep saved Xcode”. A refresh clears the mark only if the input matched a readable value in the previous report.
 @MainActor @Observable
 final class RunnerSettingsDraft {
     let save = SettingsSave<RunnerSetting>()
     var errors: [RunnerSetting: String] = [:]
     var pool = PoolSettingsDraft()
 
-    // A paired Mac passes only the values to updateLabels and updateXcode. Its previous report is still
-    // available until both inputs have been updated.
-    @ObservationIgnored weak var paired: PairedMacSettings?
     private var touched: Set<RunnerSetting> = []
     private var labelsText = ""
     private var xcodePath: String?
+    private var needsXcodePlaceholder = false
 
     var runnerLabels: String {
         get { labelsText }
@@ -417,12 +416,12 @@ final class RunnerSettingsDraft {
         }
     }
 
-    private var localXcodePlaceholder = false
     var selectedXcode: String? {
         get {
-            if xcodePath != nil || touched.contains(.xcode) { return xcodePath }
-            let keep = paired?.report?.needsXcodePlaceholder ?? localXcodePlaceholder
-            return keep ? MacPaneModel.XcodeChoice.keepSaved.id : nil
+            if xcodePath == nil, !touched.contains(.xcode), needsXcodePlaceholder {
+                return MacPaneModel.XcodeChoice.keepSaved.id
+            }
+            return xcodePath
         }
         set {
             let keep = newValue == MacPaneModel.XcodeChoice.keepSaved.id
@@ -444,27 +443,15 @@ final class RunnerSettingsDraft {
         touched.remove(.xcode)
     }
 
-    func updateLabels(from previous: [String], to saved: [String], wasUnreadable: Bool = false) {
-        let pairedReadFailed = paired?.report?.runnerLabelsReadError != nil
-        if pairedReadFailed, previous == saved { return }
-        let edited = touched.remove(.runnerLabels) != nil
-        if edited, wasUnreadable || pairedReadFailed { return }
-        if labelsText == RunnerLabels.text(previous) { labelsText = RunnerLabels.text(saved) }
+    func updateLabels(from previous: [String], to saved: [String], wasUnreadable: Bool) {
+        if touched.contains(.runnerLabels), wasUnreadable || labelsText != RunnerLabels.text(previous) { return }
+        resetLabels(to: saved)
     }
 
-    func updateXcode(from previous: URL?, to saved: URL?, wasUnreadable: Bool = false) {
-        localXcodePlaceholder = false
-        let pairedReadFailed = paired?.report?.xcodeError != nil
-        if pairedReadFailed, previous == saved { return }
-        let edited = touched.remove(.xcode) != nil
-        if edited, wasUnreadable || pairedReadFailed { return }
-        if xcodePath == previous?.path(percentEncoded: false) { xcodePath = saved?.path(percentEncoded: false) }
-    }
-
-    func xcodeReadFailed(previous: URL?) {
-        // An edit that already matched the last successful read must not replace the unread record.
-        if xcodePath == previous?.path(percentEncoded: false) { touched.remove(.xcode) }
-        localXcodePlaceholder = previous == nil
+    func updateXcode(from previous: URL?, to saved: URL?, wasUnreadable: Bool, needsPlaceholder: Bool) {
+        needsXcodePlaceholder = needsPlaceholder
+        if touched.contains(.xcode), wasUnreadable || xcodePath != previous?.path(percentEncoded: false) { return }
+        resetXcode(to: saved)
     }
 
     func updateBuildService(from previous: URL?, to saved: URL?) {
@@ -615,7 +602,11 @@ final class HostSettingsModel {
         didSet { runnerDraft.updateStorage(from: oldValue, to: savedStorageDirectory) }
     }
     private(set) var savedDeveloperDirectory: URL? {
-        didSet { runnerDraft.updateXcode(from: oldValue, to: savedDeveloperDirectory, wasUnreadable: xcodeError != nil) }
+        didSet {
+            runnerDraft.updateXcode(
+                from: oldValue, to: savedDeveloperDirectory, wasUnreadable: xcodeError != nil, needsPlaceholder: false
+            )
+        }
     }
     private(set) var installedXcodes: [InstalledXcode] = []
     private(set) var savedXcodeIsMissing = false
@@ -910,7 +901,10 @@ final class HostSettingsModel {
             savedDeveloperDirectory = try installation.developerDirectory()
             xcodeError = nil
         } catch {
-            if xcodeError == nil { runnerDraft.xcodeReadFailed(previous: savedDeveloperDirectory) }
+            runnerDraft.updateXcode(
+                from: savedDeveloperDirectory, to: savedDeveloperDirectory,
+                wasUnreadable: xcodeError != nil, needsPlaceholder: savedDeveloperDirectory == nil
+            )
             xcodeError = "Could not read the saved Xcode: \(error.localizedDescription) To replace it, choose an Xcode or “System selection” and click Save."
         }
         // The saved Xcode can be one that is not listed, such as a path through a symbolic link.

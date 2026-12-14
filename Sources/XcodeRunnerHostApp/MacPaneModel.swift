@@ -72,7 +72,6 @@ final class MacPaneModel: PaneSaving {
         self.relay = relay
         self.registrationsChanged = registrationsChanged
         self.removed = removed
-        if let paired { paired.runnerDraft.paired = paired }
     }
 
     private var thisMac: HostSettingsModel? {
@@ -398,13 +397,21 @@ final class MacPaneModel: PaneSaving {
             case (.thisMac(let settings), .storage): await settings.saveStorageSelection()
             case (.listed(let macs, let id), .pool):
                 if await macs.applyPoolConfiguration(of: id) { await registrationsChanged() }
+            // Paired saves put the returned labels and Xcode through the input setters, which mark them as touched.
             case (.listed(let macs, let id), .runnerLabels):
                 let settings = macs.settings(of: id)
                 let wasUnreadable = settings?.report?.runnerLabelsReadError != nil
                 let changed = await macs.saveRunnerLabels(of: id)
+                if let settings, let saved = settings.report, settings.runnerDraft.errors[.runnerLabels] == nil {
+                    settings.runnerDraft.resetLabels(to: saved.runnerLabels)
+                }
                 if changed || (wasUnreadable && settings?.report?.runnerLabelsReadError == nil) { await registrationsChanged() }
             case (.listed(let macs, let id), .xcode):
+                let settings = macs.settings(of: id)
                 await macs.saveXcodeSelection(of: id)
+                if let settings, let saved = settings.report, settings.runnerDraft.errors[.xcode] == nil {
+                    settings.runnerDraft.resetXcode(to: saved.savedDeveloperDirectory)
+                }
                 await registrationsChanged()
             case (.listed(let macs, let id), .buildService): await macs.saveBuildService(of: id)
             case (.listed(let macs, let id), .storage): await macs.saveStorageDirectory(of: id)

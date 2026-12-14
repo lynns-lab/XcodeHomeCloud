@@ -567,8 +567,104 @@ struct HostPairingTests {
         let keep = try #require(pane.xcodeChoices.first { $0.title == "Keep saved Xcode" })
         #expect(draft.selectedXcode == keep.id)
         #expect(!pane.canSave)
+        try installation.saveDeveloperDirectory(nil)
+        try await refresh()
+        #expect(draft.selectedXcode == nil)
+        #expect(!pane.canSave)
         await runner.management.shutDown()
         await macs.shutDown()
+    }
+
+    @Test(arguments: [RunnerSetting.xcode, .runnerLabels])
+    func clearingASettingSurvivesAnUnreadableReportAfterRestart(_ field: RunnerSetting) async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let installation = HostInstallation(homeDirectory: root.appending(path: "Home"))
+        try installation.saveRunnerLabels(["fast"])
+        try installation.saveDeveloperDirectory(xcode.developerDirectory)
+        let store = MemorySecretStore()
+        let runner = managedMac(store: store, at: root)
+        await runner.configureDefaultPool()
+        await runner.refreshPoolStatus()
+        let macs = PairedMacs(store: MemorySecretStore(), name: "Manager", role: .manager, browses: false)
+        let mac = try await pair(macs, with: runner.management)
+        try await waitUntil { runner.management.managementPort != nil }
+        await macs.checkStatus(of: mac.id, at: try local(runner.management.managementPort))
+        let pane = MacPaneModel(macs: macs, id: mac.id, removed: {})
+        let draft = try #require(pane.draft)
+        #expect(draft.selectedXcode == xcode.developerDirectory.path(percentEncoded: false))
+        #expect(draft.runnerLabels == "fast")
+        if field == .xcode { draft.selectedXcode = nil } else { draft.runnerLabels = "" }
+        #expect(pane.canSave)
+
+        await runner.management.shutDown()
+        let labels = installation.hostRoot.appending(path: "runner-labels")
+        let developer = installation.hostRoot.appending(path: "developer-directory")
+        let unreadable = Data([0xff])
+        try unreadable.write(to: labels)
+        try unreadable.write(to: developer)
+        let restarted = managedMac(store: store, at: root)
+        defer {
+            await restarted.management.shutDown()
+            await macs.shutDown()
+        }
+        await restarted.refreshPoolStatus()
+        restarted.management.start()
+        try await waitUntil { restarted.management.managementPort != nil }
+        await macs.checkStatus(of: mac.id, at: try local(restarted.management.managementPort))
+        let report = try #require(pane.report)
+        #expect(report.xcodeError != nil && report.runnerLabelsReadError != nil)
+        #expect(draft.selectedXcode == (field == .xcode ? nil : MacPaneModel.XcodeChoice.keepSaved.id))
+        #expect(draft.runnerLabels.isEmpty)
+        #expect(draft.editedFields(in: report) == [field])
+        #expect(pane.hasEdits && pane.canSave)
+        pane.save()
+        try await waitUntil { !pane.isSaving }
+        if field == .xcode {
+            #expect(try installation.developerDirectory() == nil)
+            #expect(try Data(contentsOf: labels) == unreadable)
+            #expect(pane.report?.xcodeError == nil)
+        } else {
+            #expect(try installation.runnerLabels().isEmpty)
+            #expect(try Data(contentsOf: developer) == unreadable)
+            #expect(pane.report?.runnerLabelsReadError == nil)
+        }
+        #expect(!pane.canSave)
+    }
+
+    @Test func aPairedSaveEndsTheEditEvenIfTheRunnerCannotReadTheXcodeItSaved() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let runner = managedMac(at: root)
+        await runner.configureDefaultPool()
+        await runner.refreshPoolStatus()
+        let macs = PairedMacs(store: MemorySecretStore(), name: "Manager", role: .manager, browses: false)
+        let mac = try await pair(macs, with: runner.management)
+        let record = runner.installation.hostRoot.appending(path: "developer-directory")
+        let server = try await listener(key: mac.pairing.symmetricKey, identity: mac.id.uuidString) { request, reply, _ in
+            guard case .settings(let action) = request else { throw HostLinkError.unexpectedReply }
+            if case .saveXcode = action {
+                guard case .settings = await runner.answer(action) else { throw HostLinkError.unexpectedReply }
+                try Data([0xff]).write(to: record)
+                await runner.refreshPoolStatus()
+            }
+            try await reply(await runner.answer(.read))
+        }
+        defer {
+            server.task.cancel()
+            await runner.management.shutDown()
+            await macs.shutDown()
+        }
+        await macs.checkStatus(of: mac.id, at: server.endpoint)
+        let pane = MacPaneModel(macs: macs, id: mac.id, removed: {})
+        let draft = try #require(pane.draft)
+        draft.selectedXcode = xcode.developerDirectory.path(percentEncoded: false)
+        pane.save()
+        try await waitUntil { !pane.isSaving }
+        #expect(pane.report?.savedDeveloperDirectory == xcode.developerDirectory)
+        #expect(pane.report?.xcodeError != nil)
+        #expect(draft.errors.isEmpty)
+        #expect(!pane.hasEdits && !pane.canSave)
     }
 
     @Test func theManagingHostReadsAndChangesAPairedMacsSettings() async throws {

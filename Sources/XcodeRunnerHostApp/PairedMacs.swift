@@ -161,9 +161,15 @@ final class PairedMacSettings {
         if let sample = report.resourceSample { resourceHistory.append(sample) }
         if report.hasLoadedPoolStatus, report.poolError == nil { runnerDraft.pool.update(from: report.poolStatus?.configuration) }
         runnerDraft.updateStorage(from: nativeReport?.savedStorageDirectory, to: report.savedStorageDirectory)
-        runnerDraft.updateXcode(from: nativeReport?.savedDeveloperDirectory, to: report.savedDeveloperDirectory)
+        runnerDraft.updateXcode(
+            from: nativeReport?.savedDeveloperDirectory, to: report.savedDeveloperDirectory,
+            wasUnreadable: nativeReport?.xcodeError != nil, needsPlaceholder: report.needsXcodePlaceholder
+        )
         runnerDraft.updateBuildService(from: nativeReport?.savedBuildService, to: report.savedBuildService)
-        runnerDraft.updateLabels(from: nativeReport?.runnerLabels ?? [], to: report.runnerLabels)
+        runnerDraft.updateLabels(
+            from: nativeReport?.runnerLabels ?? [], to: report.runnerLabels,
+            wasUnreadable: nativeReport?.runnerLabelsReadError != nil
+        )
         nativeReport = report
         self.readAt = readAt
     }
