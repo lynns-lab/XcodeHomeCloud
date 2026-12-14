@@ -546,6 +546,71 @@ struct GitHubClient: Sendable {
         let runAttempt: Int?
         let status: String?
         let conclusion: String?
+        let path: String?
+        let headSha: String?
+    }
+
+    struct WorkflowFile: Hashable, Sendable {
+        let path: String
+        let sha: String
+
+        init?(attempt: AttemptState) {
+            guard let path = attempt.path, path.hasPrefix(".github/workflows/"),
+                  path.hasSuffix(".yml") || path.hasSuffix(".yaml"),
+                  path.dropFirst(".github/workflows/".count).unicodeScalars.allSatisfy({
+                      !"/@\\?#%".unicodeScalars.contains($0) && !CharacterSet.controlCharacters.contains($0)
+                  }),
+                  let sha = attempt.headSha, sha.count == 40, sha.allSatisfy(\.isHexDigit) else { return nil }
+            self.path = path
+            self.sha = sha
+        }
+    }
+
+    enum WorkflowFailure: String, Error {
+        case accessDenied = "The GitHub App needs read access to repository contents."
+        case missing = "GitHub couldn’t find the workflow file at this commit."
+        case tooLarge = "The workflow file is too large to read."
+        case decoding = "The workflow file couldn’t be decoded."
+        case unsupported = "The workflow file uses an unsupported or invalid job definition."
+        case paused = "GitHub’s rate limit paused the workflow file request."
+        case unavailable = "The host couldn’t read the workflow file from GitHub."
+    }
+
+    func workflowJobs(in repository: GitHubRepository, file: WorkflowFile, accessToken: String,
+                      quota: QueueQuota) async -> Result<[WorkflowJobDefinition], WorkflowFailure> {
+        struct Contents: Decodable {
+            let type: String
+            let encoding: String?
+            let content: String?
+            let size: Int?
+        }
+        let url = URL(string: "https://api.github.com/")!.appending(path: "repos/\(repository.fullName)/contents/\(file.path)")
+            .appending(queryItems: [.init(name: "ref", value: file.sha)])
+        let source = ReadSource(quota: quota, repository: repository.id, timeline: nil)
+        do {
+            let page = try await page(url, accessToken: accessToken, source: source, previous: nil) {
+                try JSONDecoder().decode(Contents.self, from: $0)
+            }
+            let contents = page.contents
+            guard contents.type == "file" else { return .failure(.missing) }
+            guard contents.encoding != "none", (contents.size ?? 0) <= 1024 * 1024 else { return .failure(.tooLarge) }
+            guard contents.encoding == "base64", let content = contents.content,
+                  let bytes = Data(base64Encoded: content.filter { !$0.isNewline }), !bytes.isEmpty,
+                  let workflow = String(data: bytes, encoding: .utf8) else { return .failure(.decoding) }
+            return .success(try WorkflowJobDefinitions.read(workflow))
+        } catch GitHubError.response(401, _), GitHubError.response(403, _) {
+            return .failure(.accessDenied)
+        } catch GitHubError.response(404, _) {
+            return .failure(.missing)
+        } catch is QueueQuota.Pause {
+            return .failure(.paused)
+        } catch is DecodingError {
+            return .failure(.decoding)
+        } catch is WorkflowJobDefinitions.Unsupported {
+            return .failure(.unsupported)
+        } catch {
+            return .failure(.unavailable)
+        }
     }
 
     enum ActionSnapshot: Sendable {
@@ -631,6 +696,20 @@ struct GitHubClient: Sendable {
             let message = (try? JSONDecoder().decode(Failure.self, from: data).message) ?? HTTPURLResponse.localizedString(forStatusCode: response.statusCode)
             throw GitHubError.response(status: response.statusCode, message: message)
         }
+    }
+}
+
+extension GitHubClient.AttemptState {
+    private enum CodingKeys: String, CodingKey { case runAttempt, status, conclusion, path, headSha }
+
+    init(from decoder: any Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        runAttempt = try values.decodeIfPresent(Int.self, forKey: .runAttempt)
+        status = try values.decodeIfPresent(String.self, forKey: .status)
+        conclusion = try values.decodeIfPresent(String.self, forKey: .conclusion)
+        // Invalid workflow metadata must not prevent reading the attempt's jobs.
+        path = try? values.decode(String.self, forKey: .path)
+        headSha = try? values.decode(String.self, forKey: .headSha)
     }
 }
 

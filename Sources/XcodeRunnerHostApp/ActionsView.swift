@@ -146,11 +146,49 @@ struct ActionNotice {
     }
 }
 
+struct ActionJobDependencies {
+    struct Entry: Identifiable {
+        let workflowID: String
+        let job: ActionJob?
+
+        var id: String { job.map { String($0.id) } ?? workflowID }
+    }
+
+    let needs: [Entry]
+    let neededBy: [Entry]
+    let independent: Bool
+
+    init?(selected: ActionJob.ID, graph: ActionJobGraph, jobs: [ActionJob]) {
+        guard let node = graph.jobs.first(where: { $0.jobIDs?.contains(selected) == true }) else { return nil }
+        let byID = Dictionary(jobs.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        func entries(_ node: ActionJobGraph.Job) -> [Entry] {
+            guard let ids = node.jobIDs else { return [] }
+            if ids.isEmpty { return [Entry(workflowID: node.id, job: nil)] }
+            return ids.compactMap { id in byID[id].map { Entry(workflowID: node.id, job: $0) } }
+        }
+        let prerequisites = Set(node.needs)
+        let dependents = graph.jobs.filter { $0.needs.contains(node.id) }
+        needs = graph.jobs.filter { prerequisites.contains($0.id) }.flatMap(entries)
+        neededBy = dependents.flatMap(entries)
+        independent = prerequisites.isEmpty && dependents.isEmpty
+    }
+}
+
 @MainActor @Observable
 final class ActionDetails {
     private(set) var jobs: [ActionJob]?
     var selectedJobID: ActionJob.ID?
     var selectedJob: ActionJob? { jobs?.first { $0.id == selectedJobID } }
+    private(set) var dependencies: ActionJobGraph?
+    var selectedDependencies: ActionJobDependencies? {
+        guard let selectedJobID, let dependencies, let jobs else { return nil }
+        return ActionJobDependencies(selected: selectedJobID, graph: dependencies, jobs: jobs)
+    }
+
+    func selectDependency(_ entry: ActionJobDependencies.Entry) {
+        if let job = entry.job { selectedJobID = job.id }
+    }
+
     private(set) var failure: String?
     private(set) var actionNotice: String?
     private var attemptStatus: ActionStatus?
@@ -160,6 +198,7 @@ final class ActionDetails {
         didSet {
             guard oldValue != attempt else { return }
             jobs = nil
+            dependencies = nil
             selectedJobID = nil
             failure = nil
             attemptStatus = nil
@@ -210,12 +249,14 @@ final class ActionDetails {
             let requested = self.attempt
             var retryAt: Date?
             do {
-                guard case .actionJobs(let list, let status, let conclusion, let refreshAfter, let checked) = try await fetch(requested) else {
+                guard case .actionJobs(let list, let status, let conclusion, let refreshAfter, let checked, let graph)
+                        = try await fetch(requested) else {
                     throw HostLinkError.unexpectedReply
                 }
                 try Task.checkCancellation()
                 guard requested == self.attempt else { continue }
                 jobs = list
+                dependencies = graph
                 selectedJobID = Self.selection(in: list, keeping: selectedJobID)
                 attemptStatus = status.map { ActionStatus(status: $0, conclusion: conclusion) }
                 readAt = checked
@@ -302,7 +343,7 @@ struct ActionsView: View {
                     }
                     .frame(minHeight: 120, idealHeight: 280, maxHeight: job == nil ? .infinity : 400)
                     if let job {
-                        ActionJobDetail(job: job)
+                        ActionJobDetail(job: job, details: details)
                             .id(job.id)
                             .frame(minHeight: 110, maxHeight: .infinity)
                     }
@@ -345,6 +386,9 @@ struct ActionsView: View {
             Section("Jobs") {
                 Group {
                     if let notice = details.actionNotice {
+                        Text(notice).font(.callout).foregroundStyle(.secondary)
+                    }
+                    if let notice = details.dependencies?.notice {
                         Text(notice).font(.callout).foregroundStyle(.secondary)
                     }
                     if let failure = details.failure {
@@ -398,6 +442,7 @@ private struct ActionJobRow: View {
 
 private struct ActionJobDetail: View {
     let job: ActionJob
+    let details: ActionDetails
 
     var body: some View {
         List {
@@ -410,6 +455,21 @@ private struct ActionJobDetail: View {
                 }
                 if let runner = job.runnerName { LabeledContent("Runner", value: runner) }
                 GitHubLink(title: "View job log", url: job.htmlUrl)
+            }
+            if let dependencies = details.selectedDependencies {
+                if dependencies.independent {
+                    Text("No job dependencies.").foregroundStyle(.secondary)
+                }
+                if !dependencies.needs.isEmpty {
+                    Section("Needs") {
+                        ActionDependencyRows(entries: dependencies.needs, select: details.selectDependency)
+                    }
+                }
+                if !dependencies.neededBy.isEmpty {
+                    Section("Needed By") {
+                        ActionDependencyRows(entries: dependencies.neededBy, select: details.selectDependency)
+                    }
+                }
             }
             if let steps = job.steps, !steps.isEmpty {
                 Section("Steps") {
@@ -426,6 +486,25 @@ private struct ActionJobDetail: View {
             }
         }
         .listStyle(.inset)
+    }
+}
+
+private struct ActionDependencyRows: View {
+    let entries: [ActionJobDependencies.Entry]
+    let select: (ActionJobDependencies.Entry) -> Void
+
+    var body: some View {
+        ForEach(entries) { entry in
+            if let job = entry.job {
+                Button { select(entry) } label: {
+                    Label { Text(job.name) } icon: { job.actionStatus.labelStyle(.iconOnly) }
+                }
+                .buttonStyle(.link)
+                .accessibilityValue(job.conclusion ?? job.status)
+            } else {
+                Text(entry.workflowID).foregroundStyle(.secondary)
+            }
+        }
     }
 }
 

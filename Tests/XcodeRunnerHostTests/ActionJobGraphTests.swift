@@ -1,0 +1,273 @@
+import Foundation
+import Testing
+@testable import XcodeRunnerHostApp
+
+struct ActionJobGraphTests {
+    private func job(_ id: Int64, _ name: String, skipped: Bool = false) -> ActionJob {
+        ActionJob(id: id, name: name, status: skipped ? "completed" : "queued",
+                  conclusion: skipped ? "skipped" : nil, htmlUrl: nil, steps: nil)
+    }
+
+    private let workflow = """
+        name: CI
+        on: [push, pull_request]
+
+        jobs: # Workflow jobs
+          prior-validation:
+            name: 'Validate #1: it''s ready' # comment
+            needs: []
+            steps:
+              - &select-xcode
+                run: |
+                  echo "not a job"
+                  jobs:
+                    hidden:
+                      needs: missing
+          release-tests:
+            steps:
+              - *select-xcode
+          runtime-tests:
+            needs: prior-validation
+          consumer-tests:
+            needs: [prior-validation]
+          public-api-tests:
+            needs:
+              - prior-validation
+          platform-builds:
+            name: "Apple device SDK builds (${{ matrix.platforms }}, Xcode 27)"
+            needs: [prior-validation, 'release-tests'] # both roots
+            strategy:
+              matrix:
+                platforms:
+                  - iOS tvOS
+                  - "visionOS watchOS"
+          simulator-tests:
+            needs:
+            - "prior-validation"
+            - release-tests
+          validated-tree:
+            if: >-
+              always() &&
+              needs: ignored
+            needs:
+              - prior-validation
+              - release-tests
+              - runtime-tests
+              - consumer-tests
+              - public-api-tests
+              - platform-builds
+              - simulator-tests
+        """
+
+    @Test func readsAllDirectNeedsWithoutReadingStepsOrFoldedValues() throws {
+        let definitions = try WorkflowJobDefinitions.read(workflow.replacingOccurrences(of: "\n", with: "\r\n"))
+        #expect(definitions.map(\.id) == ["prior-validation", "release-tests", "runtime-tests", "consumer-tests",
+                                         "public-api-tests", "platform-builds", "simulator-tests", "validated-tree"])
+        #expect(definitions.map(\.needs).flatMap { $0 }.count == 14)
+        #expect(definitions.first?.name == "Validate #1: it's ready")
+        #expect(definitions[1].name == nil)
+        #expect(definitions[2...4].allSatisfy { $0.needs == ["prior-validation"] })
+        #expect(definitions[5...6].allSatisfy { $0.needs == ["prior-validation", "release-tests"] })
+        #expect(definitions.last?.needs == definitions.dropLast().map(\.id))
+        let jobs = [job(7, "Apple device SDK builds (iOS tvOS, Xcode 27)"),
+                    job(8, "Apple device SDK builds (visionOS watchOS, Xcode 27)"),
+                    job(9, "validated-tree"), job(1, "Validate #1: it's ready")]
+        let graph = ActionJobGraph.resolve(definitions: definitions, jobs: jobs)
+        #expect(graph.jobs[5].jobIDs == [7, 8])
+        #expect(graph.jobs[1].jobIDs == [])
+        #expect(graph.reason == nil)
+        #expect(graph.jobs.map(\.needs) == definitions.map(\.needs))
+    }
+
+    @Test(arguments: [
+        "jobs: &jobs\n  build:\n    name: Build",
+        "jobs: *jobs",
+        "jobs:\n  build: &job\n    name: Build",
+        "jobs:\n  build: *job",
+        "jobs:\n  build: !job\n    name: Build",
+        "jobs:\n  build:\n    <<: *job\n    name: Build",
+        "jobs:\n  build:\n    name: Build\n  build:\n    name: Test",
+        "jobs:\n  build:\n    name: Build\n    name: Test",
+        "jobs:\n  build:\n    needs: absent",
+        "jobs:\n  build:\n    needs: test\n  test:\n    needs: build",
+        "jobs:\n  build:\n    name: Build\n---\njobs:\n  test:\n    name: Test",
+        "jobs:\n  build:\n    name: 'unclosed",
+        "jobs:\n  build:\n    name: |\n      Build",
+        "jobs:\n  build:\n    name: Test\n      continued",
+        "jobs:\n  build:\n    name: null",
+        "jobs:\n  build:\n    runs-on: macos\n      needs: hidden",
+        "jobs:\n  build:\n    if: 'unclosed\n    needs: ignored",
+        "jobs:\n  build:\n    name: *name",
+        "jobs:\n  build:\n    needs: [test\n  test:\n    name: Test",
+        "jobs:\n  build:\n    needs: ${{ inputs.jobs }}",
+        "jobs:\n  build:\n    needs: []\n      - test",
+        "jobs:\n  build:\n    needs: *needs",
+        "jobs:\n  build:\n    needs:\n      - test\n        - release",
+        "jobs:\n  build:\n    runs-on: macos\n   test:\n    name: Test"
+    ])
+    func rejectsUncertainStructureAndInvalidDependencies(yaml: String) {
+        #expect(throws: WorkflowJobDefinitions.Unsupported.self) { try WorkflowJobDefinitions.read(yaml) }
+    }
+
+    @Test func matchesOnlyExactNamesAndSkippedUnevaluatedExpressions() throws {
+        let definitions = try WorkflowJobDefinitions.read("""
+            jobs:
+              build:
+                runs-on: macos
+              check:
+                name: Test
+                needs: build
+              publish:
+                name: Deploy ${{ github.ref }}
+                needs: check
+            """)
+        let skipped = job(4, "Deploy ${{ github.ref }}", skipped: true)
+        let jobs = [job(1, "build"), job(2, "Test"), job(3, "Test (macOS)"), skipped, job(5, "Build")]
+        for list in [jobs, Array(jobs.reversed())] {
+            let graph = ActionJobGraph.resolve(definitions: definitions, jobs: list)
+            #expect(graph.jobs.map(\.jobIDs) == [[1], [2], [4]])
+            #expect(graph.reason != nil)
+        }
+        let dynamic = ActionJobGraph.resolve(definitions: definitions, jobs: [job(1, "Deploy main")])
+        #expect(dynamic.jobs.last?.jobIDs == nil)
+    }
+
+    @Test func omitsDuplicateNamesAndPossibleMatchesForDynamicNames() throws {
+        let definitions = try WorkflowJobDefinitions.read("""
+            jobs:
+              first:
+                name: Same
+              second:
+                name: Same
+              fixed:
+                name: Test macOS
+              dynamic:
+                name: Test ${{ format('{0}', inputs.platform) }}
+              unique:
+                name: Build
+            """)
+        let graph = ActionJobGraph.resolve(definitions: definitions, jobs: [job(1, "Same"), job(2, "Test macOS"), job(3, "Build")])
+        #expect(graph.jobs.map(\.jobIDs) == [nil, nil, nil, nil, [3]])
+        #expect(graph.notice == "Some dependencies are unavailable. The host couldn’t match every job name uniquely.")
+        let duplicates = ActionJobGraph.resolve(definitions: definitions, jobs: [job(4, "Build"), job(5, "Build")])
+        #expect(duplicates.jobs.last?.jobIDs == nil)
+    }
+
+    @Test func enumeratesOnlyTheDeclaredMatrixValuesAndKeepsUnambiguousRows() throws {
+        let definitions = try WorkflowJobDefinitions.read("""
+            jobs:
+              test:
+                strategy:
+                  matrix:
+                    os: [macOS, 'iOS']
+                    mode: [debug, "release"]
+              check:
+                name: Test ${{ matrix.os }}!
+                strategy:
+                  matrix:
+                    os: [macOS, iOS]
+              fixed:
+                name: Test iOS!
+            """)
+        let jobs = [job(1, "test (iOS, debug)"), job(2, "test (macOS, release)"), job(3, "test (macOS)"),
+                    job(4, "Test iOS!"), job(5, "Test macOS!"), job(6, "Test tvOS!")]
+        for list in [jobs, Array(jobs.reversed())] {
+            let graph = ActionJobGraph.resolve(definitions: definitions, jobs: list)
+            #expect(graph.jobs.first?.jobIDs?.sorted() == [1, 2])
+            #expect(graph.jobs[1].jobIDs == [5])
+            #expect(graph.jobs[2].jobIDs == nil)
+            #expect(graph.reason != nil)
+        }
+    }
+
+    @Test(arguments: [
+        "matrix: ${{ fromJSON(inputs.matrix) }}",
+        "matrix:\n        os: [macOS]\n        include:\n          - os: iOS",
+        "matrix:\n        os: [macOS]\n        exclude:\n          - os: iOS",
+        "matrix:\n        os: [macOS, 42]",
+        "matrix:\n        os: ['${{ inputs.os }}']",
+        "matrix:\n        os: [macOS, a, b, c, d, e, f]\n        b: [a, b, c, d, e, f, g]\n        c: [a, b, c, d, e, f, g]"
+    ])
+    func skipsUnsupportedMatricesAndReusableWorkflows(matrix: String) throws {
+        let definitions = try WorkflowJobDefinitions.read("""
+            jobs:
+              test:
+                name: Test ${{ matrix.os }}
+                strategy:
+                  \(matrix)
+              call:
+                uses: ./.github/workflows/reusable.yml
+              build:
+                runs-on: macos
+            """)
+        let graph = ActionJobGraph.resolve(definitions: definitions,
+                                           jobs: [job(1, "Test macOS"), job(2, "call / check"), job(3, "build"), job(4, "call")])
+        #expect(graph.jobs.map(\.jobIDs) == [nil, nil, [3]])
+        #expect(graph.reason != nil)
+    }
+
+    @MainActor @Test func selectingDependenciesFollowsMatrixJobsAndKeepsSelectionAcrossRefreshes() async throws {
+        let definitions = try WorkflowJobDefinitions.read(workflow)
+        let first = job(7, "Apple device SDK builds (iOS tvOS, Xcode 27)")
+        let second = job(8, "Apple device SDK builds (visionOS watchOS, Xcode 27)")
+        let last = job(9, "validated-tree")
+        let jobs = [last, first, second]
+        let details = ActionDetails()
+        await details.watch(attempt: 1) { _ in .actionJobs(jobs, dependencies: .resolve(definitions: definitions, jobs: jobs)) }
+        let needs = try #require(details.selectedDependencies?.needs)
+        #expect(needs.compactMap { $0.job?.id } == [7, 8])
+        let absent = try #require(needs.first)
+        #expect(absent.workflowID == "prior-validation" && absent.job == nil)
+        details.selectDependency(absent)
+        #expect(details.selectedJobID == last.id)
+        let matrix = try #require(needs.first { $0.job?.id == second.id })
+        details.selectDependency(matrix)
+        #expect(details.selectedJobID == second.id)
+        #expect(details.selectedDependencies?.needs.map(\.workflowID) == ["prior-validation", "release-tests"])
+        let updated = [first, second, last, job(1, "Validate #1: it's ready")]
+        await details.watch(attempt: 1) { _ in .actionJobs(updated, dependencies: .resolve(definitions: definitions, jobs: updated)) }
+        #expect(details.selectedJobID == second.id)
+        #expect(details.selectedDependencies?.needs.first?.job?.id == 1)
+        let dependent = try #require(details.selectedDependencies?.neededBy.first)
+        details.selectDependency(dependent)
+        #expect(details.selectedJobID == last.id)
+        await details.watch(attempt: 1) { _ in .actionJobs(jobs) }
+        #expect(details.selectedDependencies == nil && details.dependencies?.notice == nil)
+    }
+
+    @MainActor @Test func independentJobsKeepTheirDetailsOnFailureAndClearThemForANewAttempt() async throws {
+        let definitions = try WorkflowJobDefinitions.read("""
+            jobs:
+              checks:
+                name: Tests, CLI and host
+                runs-on: [self-hosted, macOS]
+                steps:
+                  - run: |
+                      echo 'Checks'
+            """)
+        let jobs = [job(1, "Tests, CLI and host")]
+        let details = ActionDetails()
+        await details.watch(attempt: 1) { _ in .actionJobs(jobs, dependencies: .resolve(definitions: definitions, jobs: jobs)) }
+        #expect(details.selectedDependencies?.independent == true)
+        await details.watch(attempt: 1, sleepUntil: { _ in throw CancellationError() }) { _ in
+            throw HostLinkError.unexpectedReply
+        }
+        #expect(details.failure != nil && details.selectedDependencies?.independent == true)
+        await details.watch(attempt: 2) { _ in
+            #expect(details.selectedJobID == nil && details.dependencies == nil)
+            return .actionJobs([])
+        }
+    }
+
+    @MainActor @Test func unmatchedOrUnreadableJobsKeepDetailsWithoutDependencyRows() async throws {
+        let details = ActionDetails()
+        let jobs = [job(1, "Renamed")]
+        let definitions = try WorkflowJobDefinitions.read(workflow)
+        await details.watch { _ in .actionJobs(jobs, dependencies: .resolve(definitions: definitions, jobs: jobs)) }
+        #expect(details.selectedDependencies == nil)
+        await details.watch { _ in .actionJobs(jobs, dependencies: .unavailable(GitHubClient.WorkflowFailure.missing.rawValue)) }
+        #expect(details.selectedJob?.name == "Renamed")
+        #expect(details.selectedDependencies == nil)
+        #expect(details.dependencies?.notice == "Dependencies are unavailable. GitHub couldn’t find the workflow file at this commit.")
+    }
+}
