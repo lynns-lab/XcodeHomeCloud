@@ -24,7 +24,11 @@ A dashboard pairs with one host. To change hosts, disconnect the current one fir
 
 ## Review GitHub Actions
 
-Open **Runs** to see dashboard and CLI submissions alongside the 30 most recent GitHub Actions runs for each selected repository. Filter by source or status, or search for a repository, branch or commit. Select a workflow run to inspect its attempt, jobs and steps. **View job log** opens the job on GitHub.
+Open **Runs** to see dashboard and CLI submissions alongside the 30 most recent GitHub Actions runs for each selected repository. Filter by source or status, or search by title, repository, branch, commit or event. Select a workflow run to inspect its attempt, jobs and steps. **View job log** opens the job on GitHub.
+
+While the list is open, the dashboard refreshes the selected repositories together. The host sets a check time for each repository. The dashboard schedules the next refresh for the latest of those times. Results appear together unless a reply takes more than two seconds longer than the first. Late results appear as they arrive. If a request is still pending when the next refresh starts, the dashboard skips that repository for that round.
+
+If results are older than the usual refresh interval, **Runs** shows when the host last checked GitHub and when the dashboard expects to check again. If a request fails, the dashboard keeps the previous runs and retries that repository on the next refresh. If all requests fail, it retries after 30 seconds. Older hosts that send no refresh interval require a manual refresh. Press **⌘R** to refresh right away, or expand **GitHub errors** for details and click **Try Again**.
 
 The host needs access to the repository with **Actions: Read**. Its GitHub token stays on the host. Jobs submitted through **New Run** use the current checkout and appear in **Runs**.
 
@@ -43,6 +47,8 @@ The host uses conditional requests to check for changes. If GitHub asks it to wa
 XcodeHomeRunner prevents idle sleep on each Mac while it handles a dashboard or CLI run, including the wait for a runner. It also keeps the Mac running a GitHub Actions job awake. The display can still turn off. Closing the lid can put a Mac laptop to sleep and interrupt the run.
 
 Press **⌘F** to search runs by project, scheme or Mac. Use the status filter next to the search field to narrow the list. Double-click a run to open its details across the window. Use the toolbar arrows or **⌘[** and **⌘]** to move between the list and a run. Press **⌘R** to refresh the current page.
+
+When you return to **Runs** on the same host, the dashboard keeps your search, filters and selection. If the selected run no longer matches, its details stay open. If the host stops responding, the dashboard shows when it last checked the run in place of the elapsed time.
 
 Open a run to follow its progress. On the Mac that started a dashboard job, choose **Stop** to cancel it or **Run Again…** to review the options and submit the current contents of the checkout. Once the command exits, **Cancel Transfer…** discards an incomplete download after confirmation. Other paired Macs can see the status and timing. Logs, test results and workflow artifacts stay on the submitting Mac.
 

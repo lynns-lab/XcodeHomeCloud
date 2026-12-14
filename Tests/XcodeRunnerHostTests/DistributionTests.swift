@@ -83,6 +83,60 @@ struct DistributionTests {
         return DistributionRun(plan: plan, operatorID: UUID())
     }
 
+    @Test func cleanupWarningDoesNotHideAnArchiveFailure() {
+        var failed = run()
+        failed.stage = .buildFailed
+        failed.cleanupWarning = "Could not remove the archive."
+        var archived = run()
+        archived.stage = .archived
+        archived.cleanupWarning = failed.cleanupWarning
+        var unconfirmed = run()
+        unconfirmed.stage = .unknown
+        var compliance = run()
+        compliance.stage = .compliance
+        let browser = RunBrowser()
+        let report = RunReport(runs: [], distributions: [failed, archived, unconfirmed, compliance])
+        browser.show(report, selectionAtRequest: browser.selection)
+        browser.filter = .failed
+        #expect(browser.history(in: []).rows.map(\.id) == [.distribution(failed.id)])
+        browser.filter = .attention
+        #expect(browser.history(in: []).rows.count == 4)
+        browser.filter = .succeeded
+        #expect(browser.history(in: []).rows.map(\.id) == [.distribution(archived.id)])
+    }
+
+    @Test(arguments: [DistributionRun.Stage.interrupted, .failed])
+    func cancellingAnArchiveOrUploadKeepsItsDetailsOpenOutsideTheActiveFilter(stage: DistributionRun.Stage) throws {
+        let browser = RunBrowser()
+        var archive = run()
+        if stage == .failed {
+            archive.plan.delivery = .standard
+            archive.stage = .preparing
+            archive.digest = "digest"
+        }
+        browser.filter = .active
+        browser.selection = .submitted(.distribution(archive.id))
+        browser.show(RunReport(runs: [], distributions: [archive]), selectionAtRequest: browser.selection)
+        let active = browser.history(in: [])
+        #expect(active.visibleID == .distribution(archive.id))
+        browser.selection = active.selection
+
+        archive.stage = stage
+        archive.cancelled = true
+        browser.show(RunReport(runs: [], distributions: [archive]), selectionAtRequest: browser.selection)
+        let history = browser.history(in: [])
+        #expect(history.rows.isEmpty)
+        let current = try #require(history.current)
+        #expect(current.id == .distribution(archive.id))
+        let status = stage == .interrupted ? "Archive cancelled" : "Upload cancelled"
+        #expect(current.row.status == status)
+        #expect(current.matches(status))
+        #expect(RunBrowser.Filter.allCases.filter { $0.includes(current) } == [.all])
+
+        archive.cancelled = nil
+        #expect(RunBrowser.Filter.failed.includes(.distribution(archive)))
+    }
+
     @Test func allRunnersIncludesOnlyTheArchiveStageOfDistribution() {
         let mac = RunnerMacStatus(name: "Mini", slots: .init(state: "busy"))
         func rows(for run: DistributionRun) -> RunsByRunner {
@@ -139,6 +193,15 @@ struct DistributionTests {
         #expect(snapshots.last?.runner == "Private Mac")
         #expect(snapshots.last?.digest == nil)
         #expect(manager.ledger.runs.first?.status == "Archived")
+
+        let waiting = RunBrowser.Item.distribution(try #require(snapshots.first))
+        #expect(RunBrowser.Filter.allCases.filter { $0.includes(waiting) } == [.all, .active])
+        #expect(waiting.row.status == "Waiting for a runner")
+        #expect(waiting.matches("Waiting for a runner"))
+        let building = RunBrowser.Item.distribution(try #require(snapshots.last))
+        #expect(building.row.context == "Private Mac")
+        #expect(building.matches("Private Mac"))
+        #expect(!building.matches("Waiting for a runner"))
     }
 
     @Test func archiveHistoryRemainsCompatibleWithoutWaitDetails() throws {
@@ -234,6 +297,7 @@ struct DistributionTests {
         #expect(!cancelled.canCancel && !cancelled.stage.inProgress)
         #expect(cancelled.canUpload == (pause == .preparing))
         #expect(cancelled.cleanupWarning == "Cleanup deferred.")
+        #expect(RunBrowser.Filter.allCases.filter { $0.includes(.distribution(cancelled)) } == [.all, .attention])
         #expect(service.uploads == 0)
         #expect(host.activities.started == 1 && host.activities.active == 0)
         let restored = DistributionManager(root: root, service: service)
