@@ -118,7 +118,7 @@ struct RunsByRunner {
     init(_ history: RunReport, inventory: [RunnerMacStatus]) {
         let byID = Dictionary(grouping: inventory, by: \.id)
         let byName = Dictionary(grouping: inventory, by: \.name)
-        func add(_ row: Row, on runner: String?, runnerID: HostPairing.ID? = nil, queued: Bool = false) {
+        func add(_ row: Row, on runner: String?, runnerID: HostPairing.ID? = nil, queued: Bool) {
             let matches = if let runnerID { byID[runnerID] } else { runner.flatMap { byName[$0] } }
             if let matches, matches.count == 1 {
                 byRunner[matches[0].id, default: []].append(row)
@@ -135,11 +135,11 @@ struct RunsByRunner {
             add(Row(id: .mac(run.id), title: title, requestedAt: run.requestedAt),
                 on: run.runner, runnerID: run.runnerID, queued: run.state == .queued)
         }
-        // Building includes the wait for capacity. The host records the runner only after the archive finishes.
         for run in history.distributions ?? [] where run.stage == .building {
             let action = run.plan.delivery == .archive ? "Archive" : "TestFlight archive"
             let title = "\(action) · \(run.plan.version) · \(run.plan.environment.repository)"
-            add(Row(id: .distribution(run.id), title: title, requestedAt: run.created), on: run.runner)
+            add(Row(id: .distribution(run.id), title: title, requestedAt: run.created),
+                on: run.runner, queued: run.isWaiting)
         }
     }
 }

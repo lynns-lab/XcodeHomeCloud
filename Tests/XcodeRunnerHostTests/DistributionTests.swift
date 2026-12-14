@@ -85,16 +85,32 @@ struct DistributionTests {
         func rows(for run: DistributionRun) -> RunsByRunner {
             RunsByRunner(RunReport(runs: [], distributions: [run]), inventory: [mac])
         }
-        let archive = run()
-        let active = rows(for: archive)
-        #expect(active.waiting.isEmpty)
-        #expect(active.unidentified.map(\.id) == [.distribution(archive.id)])
-        #expect(active.unidentified.first?.title == "Archive · 1.0 (3) · owner/Project")
-        #expect(active.unidentified.first?.requestedAt == archive.created)
+        var archive = run()
+        let legacy = rows(for: archive)
+        #expect(legacy.waiting.isEmpty)
+        #expect(legacy.unidentified.map(\.id) == [.distribution(archive.id)])
+        #expect(legacy.unidentified.first?.title == "Archive · 1.0 (3) · owner/Project")
+        #expect(legacy.unidentified.first?.requestedAt == archive.created)
+
+        archive.waitingReasons = []
+        let queued = rows(for: archive)
+        #expect(queued.waiting.map(\.id) == [.distribution(archive.id)])
+        #expect(queued.unidentified.isEmpty && queued.byRunner.isEmpty)
+
+        archive.waitingReasons = nil
+        archive.runner = mac.name
+        let accepted = rows(for: archive)
+        #expect(accepted.byRunner[mac.id]?.map(\.id) == [.distribution(archive.id)])
+        #expect(accepted.waiting.isEmpty && accepted.unidentified.isEmpty)
+
+        archive.stage = .interrupted
+        archive.cancelled = true
+        let cancelled = rows(for: archive)
+        #expect(cancelled.byRunner.isEmpty && cancelled.unidentified.isEmpty && cancelled.waiting.isEmpty)
 
         var testFlight = run()
         testFlight.plan.delivery = .standard
-        testFlight.runner = "Mini"
+        testFlight.runner = mac.name
         let assigned = rows(for: testFlight)
         #expect(assigned.byRunner[mac.id]?.map(\.id) == [.distribution(testFlight.id)])
         #expect(assigned.byRunner[mac.id]?.first?.title == "TestFlight archive · 1.0 (3) · owner/Project")

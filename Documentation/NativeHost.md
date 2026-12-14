@@ -251,7 +251,7 @@ To move a VM template, enter an absolute path in **VM Storage** and choose **Mov
 
 **All Runners** lists active dashboard builds, tests and workflows under the Mac running them, with the project, submitting Mac, current stage and time since submission. Queued runs appear at the top. If several Macs share a name or the runner is no longer listed, the run appears under **Runner Not Identified**. Slot counts include other work, such as private GitHub Actions jobs, even when those jobs have no individual rows. A disabled queue has a limit of zero.
 
-Archive and TestFlight requests also appear under **Runner Not Identified** while the host prepares the source, waits for a runner or builds the archive. The host records the Mac’s name when the archive finishes. You can follow the upload and processing in **Runs**.
+Archive and TestFlight requests appear under **Waiting for a Runner** while the host prepares the source and looks for an available Mac. When a Mac accepts the job, the host records its name. Look for the archive under that Mac, or under **Runner Not Identified** if the name is missing, shared or no longer listed. You can follow the upload and processing in **Runs**.
 
 Choose **Runner Settings…** on a Mac to change its Xcode, storage, labels or job limits. If a GitHub runner needs attention, check **Runners** below **Overview** for details. Expand **Environment labels** to copy the detected labels. To run your first macOS build, give **macOS builds and tests** at least one slot under **Concurrency** and save the change.
 
