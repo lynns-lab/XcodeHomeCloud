@@ -53,6 +53,20 @@ struct ActionStatus: View {
         }
     }
 
+    func progress(for jobs: [ActionJob]?) -> (summary: Self, shouldRefresh: Bool) {
+        guard let jobs, !jobs.isEmpty else {
+            return (self, state == .queued || state == .running)
+        }
+        if jobs.allSatisfy({ $0.status == "completed" }) {
+            // A job can fail without failing the workflow.
+            return (Self(status: "completed", conclusion: conclusion), false)
+        }
+        if jobs.contains(where: { $0.status == "in_progress" || $0.status == "completed" }) {
+            return (Self(status: "in_progress", conclusion: nil), true)
+        }
+        return (self, true)
+    }
+
     var body: some View {
         Label((conclusion ?? status).replacingOccurrences(of: "_", with: " ").capitalized, systemImage: state?.symbol ?? "questionmark.circle")
             .foregroundStyle(state?.tint ?? .secondary)
@@ -96,25 +110,19 @@ struct ActionsView: View {
     var sourceChanged: (() -> Void)?
     @State private var jobs: [ActionJob]?
     @State private var failure: String?
+    @State private var retry = 0
 
     var currentSource: Source? {
         Source.selected(in: model.pairing.answer(of: host.id)?.github).first(where: selection.source.matches)
     }
 
     var body: some View {
-        let available = currentSource != nil
-        let refresh = available && !model.isNavigating ? model.refresh : nil
+        let refresh = currentSource != nil && !model.isNavigating ? [model.refresh, retry] : nil
         VStack {
-            if !available {
-                ContentUnavailableView("Repository unavailable", systemImage: "arrow.triangle.branch")
-            } else if let failure {
-                ContentUnavailableView {
-                    Label("Couldn’t load jobs", systemImage: "exclamationmark.triangle")
-                } description: { Text(failure) } actions: { Button("Try Again") { model.refresh += 1 } }
-            } else if let jobs {
-                detail(selection.run, jobs: jobs)
+            if let currentSource {
+                detail(selection.run, source: currentSource)
             } else {
-                ProgressView("Reading GitHub Actions…")
+                ContentUnavailableView("Repository unavailable", systemImage: "arrow.triangle.branch")
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -126,15 +134,21 @@ struct ActionsView: View {
             guard refresh != nil else { return }
             failure = nil
             let attempt = ActionAttempt(run: selection.run.id, number: selection.run.runAttempt)
-            do {
-                let request = HostLinkRequest.actions(repository: selection.source.repository.id, attempt: attempt)
-                guard case .actionJobs(let list) = try await model.pairing.dashboardReply(request, from: host) else {
-                    throw HostLinkError.unexpectedReply
+            let request = HostLinkRequest.actions(repository: selection.source.repository.id, attempt: attempt)
+            while !Task.isCancelled {
+                do {
+                    guard case .actionJobs(let list) = try await model.pairing.dashboardReply(request, from: host) else {
+                        throw HostLinkError.unexpectedReply
+                    }
+                    try Task.checkCancellation()
+                    jobs = list
+                    failure = nil
+                } catch {
+                    guard !Task.isCancelled else { return }
+                    failure = error.localizedDescription
                 }
-                try Task.checkCancellation()
-                jobs = list
-            } catch {
-                if !Task.isCancelled { failure = error.localizedDescription }
+                guard selection.status.progress(for: jobs).shouldRefresh else { return }
+                do { try await Task.sleep(for: .seconds(10)) } catch { return }
             }
         }
     }
@@ -145,18 +159,27 @@ struct ActionsView: View {
         }
     }
 
-    private func detail(_ run: ActionRun, jobs: [ActionJob]) -> some View {
+    private func detail(_ run: ActionRun, source: Source) -> some View {
         List {
             Section {
-                if let currentSource { Text(currentSource.repository.fullName).foregroundStyle(.secondary) }
+                Text(source.repository.fullName).foregroundStyle(.secondary)
                 Text(run.displayTitle ?? run.name ?? "Workflow").font(.title3.bold())
                 let attempt = run.runAttempt.map { "Attempt \($0)" } ?? "Latest attempt"
                 Text("Run #\(run.runNumber) · \(attempt) · \(run.headBranch ?? String(run.headSha.prefix(7)))")
+                selection.status.progress(for: jobs).summary
                 githubLink("Open run on GitHub", run.htmlUrl)
             }
             Section("Jobs") {
-                if jobs.isEmpty { Text("No jobs for this attempt yet.").foregroundStyle(.secondary) }
-                ForEach(jobs) { job in
+                if let failure {
+                    Label("Couldn’t load jobs", systemImage: "exclamationmark.triangle")
+                    Text(failure).textSelection(.enabled)
+                    Button("Try Again") { retry += 1 }
+                } else if jobs == nil {
+                    ProgressView("Reading GitHub Actions…")
+                } else if jobs?.isEmpty == true {
+                    Text("No jobs for this attempt yet.").foregroundStyle(.secondary)
+                }
+                ForEach(jobs ?? []) { job in
                     VStack(alignment: .leading, spacing: 6) {
                         HStack {
                             Text(job.name).font(.headline)

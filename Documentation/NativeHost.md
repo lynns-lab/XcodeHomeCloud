@@ -26,21 +26,27 @@ A dashboard pairs with one host. To change hosts, disconnect the current one fir
 
 Open **Runs** to see dashboard and CLI submissions alongside the 30 most recent GitHub Actions runs for each selected repository. Filter by source or status, or search for a repository, branch or commit. Select a workflow run to inspect its attempt, jobs and steps. **View job log** opens the job on GitHub.
 
+While the details are open, the dashboard checks for job and step updates every 10 seconds until all jobs finish. If a refresh fails, the previous list stays visible. Choose **Try Again** or **Open run on GitHub**.
+
 The host needs access to the repository with **Actions: Read**. Its GitHub token stays on the host. Jobs submitted through **New Run** use the current checkout and appear in **Runs**.
 
 ## Start a run from the dashboard
 
 1. Select **Runs**. Click **+** in the toolbar or press **⌘N**, then choose **Build**, **Test** or **Workflow**.
 2. Choose a workspace, project, `Package.swift` or workflow YAML file in a Git checkout on this Mac. Confirm the shared scheme and destination, or choose a workflow event.
-3. Start the run. The dashboard sends uncommitted changes and unignored new files along with tracked sources. Closing the window keeps the job running. Quitting the app stops active dashboard jobs. It gives unfinished result transfers up to a minute and waits for downloaded archives to finish unpacking.
+3. Start the run. The dashboard sends uncommitted changes and unignored new files along with tracked sources. Closing the window keeps the job running.
+
+If dashboard jobs are still active when you quit, XcodeHomeRunner asks for confirmation. Quitting stops pending and running dashboard jobs. The app gives downloads up to a minute to finish and waits for downloaded results to finish unpacking. CLI jobs, GitHub Actions jobs and archives already accepted by the host continue running.
 
 Press **⌘F** to search runs by project, scheme or Mac. Use the status filter next to the search field to narrow the list. Double-click a run to open its details across the window. Use the toolbar arrows or **⌘[** and **⌘]** to move between the list and a run. Press **⌘R** to refresh the current page.
 
 Open a run to follow its progress. On the Mac that started a dashboard job, choose **Stop** to cancel it or **Run Again…** to review the options and submit the current contents of the checkout. Once the command exits, **Cancel Transfer…** discards an incomplete download after confirmation. Other paired Macs can see the status and timing. Logs, test results and workflow artifacts stay on the submitting Mac.
 
-A workflow in which every job was skipped appears as **Skipped**.
+For a local workflow, **Results** lists every job, including skipped jobs and allowed failures. A failed job shows the step and its last few lines of output when available. A workflow in which every job was skipped appears as **Skipped**.
 
-The dashboard saves files under `XcodeRunnerOutput` at the checkout root. The CLI uses the output folder you specify. Both index returned files in the submitting Mac’s caches. If the cache is cleared, use Finder to open the original output.
+The dashboard saves files under `XcodeRunnerOutput` at the checkout root. The CLI uses the output folder you specify. Use the CLI to stop or repeat a run you started there.
+
+The dashboard and CLI index returned files in the submitting Mac’s caches. If the cache is cleared, use Finder to open the original output. If the results folder is missing, **Results** shows its original path. Restore the folder there and press **⌘R** to see the files again.
 
 
 ## Repository secrets and variables

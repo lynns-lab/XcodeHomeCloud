@@ -45,6 +45,9 @@ struct LocalRun: Codable, Sendable {
     let folders: [URL]?
     let plan: RunPlan?
 
+    // The command-line process writes its record only after receiving results.
+    var usedCommandLine: Bool { plan == nil && folders != nil }
+
     static func file(for id: HostRun.ID, in installation: HostInstallation) -> URL {
         installation.homeDirectory.appending(path: "Library/Caches/XcodeHomeRunner/Runs")
             .appending(component: id.dashboard.uuidString).appending(component: id.submission.uuidString + ".json")
@@ -98,6 +101,40 @@ final class DashboardJobs: NSObject {
                 self?.dismiss(job)
             }
         }
+    }
+
+    struct QuitConfirmation {
+        let message: String
+        let buttonTitle: String
+
+        init?(stages: [RemoteOperationProgress.ResultStage?]) {
+            guard !stages.isEmpty else { return nil }
+            let stopping = stages.count { $0 == nil }
+            let receiving = stages.count { $0 == .receiving }
+            let saving = stages.count { $0 == .unpacking }
+            var lines: [String] = []
+            if stopping > 0 {
+                lines.append(stopping == 1 ? "Quitting will stop 1 dashboard job." : "Quitting will stop \(stopping) dashboard jobs.")
+                buttonTitle = stopping == 1 ? "Quit and Stop Job" : "Quit and Stop Jobs"
+            } else {
+                buttonTitle = "Quit"
+            }
+            if receiving > 0 {
+                let jobs = receiving == 1 ? "1 job" : "\(receiving) jobs"
+                let seconds = RemoteOperation.keepaliveTimeout.components.seconds
+                lines.append("Results for \(jobs) are still downloading. Incomplete downloads will be discarded after \(seconds) seconds.")
+            }
+            if saving > 0 {
+                let jobs = saving == 1 ? "1 job" : "\(saving) jobs"
+                lines.append("XcodeHomeRunner will finish saving results for \(jobs) before quitting.")
+            }
+            lines.append("Quitting won’t stop command-line jobs, GitHub Actions jobs, or archives the host has already accepted.")
+            message = lines.joined(separator: "\n\n")
+        }
+    }
+
+    var quitConfirmation: QuitConfirmation? {
+        QuitConfirmation(stages: jobs.filter { $0.task != nil }.map(\.stage))
     }
 
     func shutDown() async {
@@ -376,6 +413,9 @@ struct RunResultsView: View {
                 }
                 if let job {
                     JobStatusView(job: job)
+                } else if error == nil, local?.usedCommandLine == true {
+                    Text("This run started from the command line. Use the same tool to stop it or run it again.")
+                        .foregroundStyle(.secondary)
                 }
                 if let error { Text(error).foregroundStyle(.secondary) }
                 if let folders = local?.folders {
@@ -386,7 +426,8 @@ struct RunResultsView: View {
                         ResultFolderView(folder: folder, failed: run.state == .failed, refresh: refresh)
                     }
                 } else if run.finishedAt != nil && job?.task == nil && error == nil {
-                    Text("No local results indexed. Check the output directory on this Mac.").foregroundStyle(.secondary)
+                    Text("No results were found for this run. In Finder, check XcodeRunnerOutput in your checkout or the output folder you chose.")
+                        .foregroundStyle(.secondary)
                 }
             }
         }
@@ -404,51 +445,97 @@ struct ResultFolderView: View {
     let folder: URL
     let failed: Bool
     var refresh = 0
-    @State private var files: [URL] = []
-    @State private var issues: [String] = []
-    @State private var workflow: WorkflowSummary?
-    @State private var failure: String?
+    typealias Contents = (files: [URL], issues: [String], workflow: WorkflowSummary?)
+    @State private var result: Result<Contents, ReadFailure>?
+    @State private var openFailure: String?
 
-    var body: some View {
-        if let failure { Text(failure) }
-        if let workflow {
-            LabeledContent("Workflow", value: workflow.status.capitalized)
-            ForEach(workflow.jobs.indices, id: \.self) { index in
-                let job = workflow.jobs[index]
-                if let cache = job.compilationCache {
-                    LabeledContent("\(job.name) cache hits", value: cache.summary).monospacedDigit()
-                }
+    enum ReadFailure: Error, Equatable {
+        case missing
+        case unreadable(String)
+
+        init(_ error: any Error) {
+            switch error {
+            case CocoaError.fileReadNoSuchFile, CocoaError.fileNoSuchFile:
+                self = .missing
+            case CocoaError.fileReadNoPermission:
+                self = .unreadable("You don’t have permission to view its contents.")
+            default:
+                self = .unreadable((error as NSError).localizedFailureReason ?? error.localizedDescription)
             }
         }
-        ForEach(issues.indices, id: \.self) { index in
-            Label(issues[index], systemImage: "xmark.circle").foregroundStyle(.red)
-        }
-        ForEach(files, id: \.self) { file in
-            Button(file.lastPathComponent, systemImage: file.pathExtension == "log" ? "doc.text" : "folder") {
-                if file.lastPathComponent == "artifacts" { NSWorkspace.shared.activateFileViewerSelecting([file]) }
-                else if !NSWorkspace.shared.open(file) { failure = "Could not open \(file.lastPathComponent)." }
-            }
-        }
-        Button("Show in Finder", systemImage: "folder") { NSWorkspace.shared.activateFileViewerSelecting([folder]) }
-            .task(id: [refresh, failed ? 1 : 0]) {
-                do {
-                    let result = try await Self.contents(of: folder, failed: failed)
-                    try Task.checkCancellation()
-                    failure = nil
-                    files = result.files
-                    issues = result.issues
-                    workflow = result.workflow
-                } catch {
-                    guard !Task.isCancelled else { return }
-                    files = []
-                    workflow = nil
-                    issues = []
-                    failure = error.localizedDescription
-                }
-            }
     }
 
-    @concurrent nonisolated static func contents(of folder: URL, failed: Bool) async throws -> (files: [URL], issues: [String], workflow: WorkflowSummary?) {
+    var body: some View {
+        if case .success(let contents) = result {
+            if let openFailure { Text(openFailure) }
+            if let workflow = contents.workflow {
+                LabeledContent("Workflow", value: workflow.status.capitalized)
+                ForEach(workflow.jobs.enumerated(), id: \.offset) { _, job in
+                    let status = Self.jobStatus(job)
+                    VStack(alignment: .leading, spacing: 4) {
+                        LabeledContent(job.name) {
+                            Label(status.title, systemImage: status.symbol).foregroundStyle(status.tint)
+                        }
+                        if job.status == "failure" {
+                            if let step = job.step { Text(step).fontWeight(.medium) }
+                            if let message = job.message {
+                                Text(message).font(.system(.caption, design: .monospaced)).textSelection(.enabled)
+                            }
+                        }
+                        if let cache = job.compilationCache {
+                            LabeledContent("\(job.name) cache hits", value: cache.summary).monospacedDigit()
+                        }
+                    }
+                }
+            }
+            ForEach(contents.issues.indices, id: \.self) { index in
+                Label(contents.issues[index], systemImage: "xmark.circle").foregroundStyle(.red)
+            }
+            ForEach(contents.files, id: \.self) { file in
+                Button(file.lastPathComponent, systemImage: file.pathExtension == "log" ? "doc.text" : "folder") {
+                    if file.lastPathComponent == "artifacts" { NSWorkspace.shared.activateFileViewerSelecting([file]) }
+                    else if !NSWorkspace.shared.open(file) { openFailure = "Could not open \(file.lastPathComponent)." }
+                }
+            }
+        }
+        VStack(alignment: .leading, spacing: 6) {
+            if case .failure(.missing) = result {
+                Text("The result files are no longer on this Mac.")
+                Text(folder.path(percentEncoded: false)).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+            } else if result != nil {
+                if case .failure(.unreadable(let reason)) = result {
+                    Text("Couldn’t read the results folder. \(reason)")
+                }
+                Button("Show in Finder", systemImage: "folder") { NSWorkspace.shared.activateFileViewerSelecting([folder]) }
+            } else {
+                ProgressView().controlSize(.small)
+            }
+        }
+        .task(id: [refresh, failed ? 1 : 0]) {
+            do {
+                let contents = try await Self.contents(of: folder, failed: failed)
+                try Task.checkCancellation()
+                openFailure = nil
+                result = .success(contents)
+            } catch {
+                guard !Task.isCancelled else { return }
+                result = .failure(ReadFailure(error))
+            }
+        }
+    }
+
+    static func jobStatus(_ job: WorkflowSummary.Job) -> (title: String, symbol: String, tint: Color) {
+        switch job.status {
+        case "success": ("Succeeded", HostRun.State.succeeded.symbol, HostRun.State.succeeded.tint)
+        case "failure" where job.allowedFailure == true: ("Allowed failure", "exclamationmark.triangle", .orange)
+        case "failure": ("Failed", HostRun.State.failed.symbol, HostRun.State.failed.tint)
+        case "skipped": ("Skipped", "forward.end.circle", .secondary)
+        default: ("Incomplete", HostRun.State.interrupted.symbol, HostRun.State.interrupted.tint)
+        }
+    }
+
+    @concurrent nonisolated static func contents(of folder: URL, failed: Bool) async throws -> Contents {
         let files = try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
             .filter { ["log", "xcresult"].contains($0.pathExtension) || ["summary.json", "artifacts"].contains($0.lastPathComponent) }
             .sorted { $0.lastPathComponent < $1.lastPathComponent }
@@ -459,9 +546,6 @@ struct ResultFolderView: View {
                 let report = try JSONDecoder().decode(WorkflowSummary.self, from: Data(contentsOf: summary))
                 workflow = report
                 if let message = report.message { issues.append(message) }
-                for job in report.jobs where job.status == "failure" && job.allowedFailure != true {
-                    issues.append([job.name, job.step, job.message].compactMap { $0 }.joined(separator: " · "))
-                }
             } else if failed, let log = files.first(where: { $0.lastPathComponent == "xcodebuild.log" }) {
                 for try await line in log.lines {
                     try Task.checkCancellation()

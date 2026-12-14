@@ -136,6 +136,9 @@ struct GitHubHostSettingsTests {
               case .refused(let denied) = await model.actions(in: 1, attempt: nil) else { throw HostLinkError.unexpectedReply }
         #expect(result.map(\.name) == ["Build", "Test"])
         #expect(result.last?.steps?.first?.name == "Unit tests")
+        let progress = updated.status.progress(for: result)
+        #expect(!progress.shouldRefresh)
+        #expect(progress.summary.state == .failed)
         #expect(denied.contains("403"))
         #expect(model.account != nil)
         guard case .refused = await model.actions(in: 1, attempt: nil) else { throw HostLinkError.unexpectedReply }
@@ -143,6 +146,24 @@ struct GitHubHostSettingsTests {
         #expect(await transport.requests.filter { $0.url?.path == jobs }.allSatisfy { $0.cachePolicy == .reloadIgnoringLocalCacheData })
         #expect(await transport.requests.last?.value(forHTTPHeaderField: "Authorization") == "Bearer token")
         await model.shutDown()
+    }
+
+    @Test func actionDetailsRefreshUntilTheAttemptFinishes() {
+        let queued = ActionStatus(status: "queued", conclusion: nil)
+        let build = ActionJob(id: 1, name: "Build", status: "completed", conclusion: "failure", htmlUrl: nil, steps: nil)
+        let test = ActionJob(id: 2, name: "Test", status: "in_progress", conclusion: nil, htmlUrl: nil, steps: nil)
+        let finished = ActionJob(id: 2, name: "Test", status: "completed", conclusion: "success", htmlUrl: nil, steps: nil)
+
+        #expect(queued.progress(for: []).shouldRefresh)
+        #expect(queued.progress(for: []).summary.state == .queued)
+        let active = queued.progress(for: [build, test])
+        #expect(active.shouldRefresh)
+        #expect(active.summary.state == .running)
+        let complete = queued.progress(for: [build, finished])
+        #expect(!complete.shouldRefresh)
+        #expect(complete.summary.status == "completed")
+        #expect(complete.summary.conclusion == nil)
+        #expect(!complete.summary.progress(for: []).shouldRefresh)
     }
 
     @Test func deviceSignInOpensGitHubAndKeepsTheRepositorySelection() async throws {
