@@ -172,10 +172,11 @@ struct RunnerActivity {
     var title: String {
         let dedicated = sample?.isDedicatedVM == true
         guard let vm else { return nativeTitle }
+        if vm.state == .offline { return dedicated ? vm.state.rawValue : nativeTitle }
         let paused = slots?.state == "paused"
         let draining = paused || vm.details?.isPaused == true || vm.details?.vmCount == 0
         let finishing = draining ? report?.activeVMJobs ?? 0 : 0
-        let showsCapacity = finishing == 0 && !paused && vm.state != .offline && (vm.details?.vmCount ?? 0) > 0
+        let showsCapacity = finishing == 0 && !paused && (vm.details?.vmCount ?? 0) > 0
         let nativeDisabled = showsCapacity && slots?.state == "busy" && slots?.limit == 0
             && slots?.active == 0 && slots?.waiting == 0
         let showsVMState = dedicated || nativeDisabled
@@ -187,7 +188,7 @@ struct RunnerActivity {
         if showFailure { parts.append("VM needs attention") }
         if finishing > 0 {
             parts.append(finishing == 1 ? "1 VM job finishing" : "\(finishing) VM jobs finishing")
-        } else if showsCapacity {
+        } else if showsCapacity, vm.details?.slots?.isEmpty == false {
             let ready = vm.readyCount
             if !showFailure || ready > 0 { parts.append(ready == 1 ? "1 VM ready" : "\(ready) VMs ready") }
         }

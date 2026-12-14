@@ -240,6 +240,13 @@ struct HostSettingsTests {
             settings.setPaused(true)
             #expect(RunnerActivity(sample: nil, report: HostSettingsReport(settings)).title == "Paused · 1 VM job finishing")
             settings.setPaused(false)
+            try await settings.changeVM(.setPaused(true), target: target)
+            let report = HostSettingsReport(settings)
+            let mac = RunnerMacStatus(id: UUID(), name: "Mini", slots: report.runnerSlots, publicVM: report.publicVM)
+            let failed = RunnerMacStatus(id: mac.id, name: mac.name, slots: .init(state: "unknown", reason: "Timed out."))
+            let offline = mac.withNativeCapacity(from: [failed])
+            #expect(RunnerActivity(sample: offline, report: report).title == "Timed out.")
+            try await settings.changeVM(.setPaused(false), target: target)
             guard case .refused = await settings.answer(.restart) else {
                 Issue.record("Restarting without confirmation would interrupt a VM job.")
                 return
@@ -398,6 +405,24 @@ struct HostSettingsTests {
         let combined = RunnerActivity(sample: sample, report: HostSettingsReport(host))
         #expect(combined.title == "Idle · VM needs attention · 1 VM ready")
         #expect(combined.status.warning == "Could not check GitHub runners. A public VM needs attention.")
+    }
+
+    @Test func publicRunnerReadinessRequiresIndividualVMReports() {
+        var sampler = RunnerMetricSampler()
+        var vm = PublicRunnerStatus(repositoryID: 7, repository: "owner/App", state: .waitingForJob,
+            details: .init(cpuCount: 6, memoryBytes: 1024, volumeFreeBytes: nil, guest: nil,
+                           hostSample: sampler.sample(), vmCount: 1))
+        func title() -> String {
+            let mac = RunnerMacStatus(name: "Mini", slots: .init(state: "unavailable"), publicVM: vm)
+            return RunnerActivity(sample: mac, report: nil).title
+        }
+        #expect(title() == "Waiting for a job")
+        vm.state = .init(rawValue: "Waiting for repositories")
+        vm.details?.slots = []
+        #expect(title() == "Waiting for repositories")
+        vm.state = .running
+        vm.details?.slots = [.init(number: 1, state: .running, guest: nil, error: nil)]
+        #expect(title() == "Running · 0 VMs ready")
     }
 
     @Test func aRunningPublicVMDoesNotHideAnotherVMsFailure() {
