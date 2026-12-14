@@ -21,10 +21,16 @@ package struct ArchiveJob: Codable, Sendable {
     }
 }
 
+package enum ArchiveProgress: Sendable {
+    case waiting([String])
+    case building(String)
+}
+
 @MainActor
 package protocol DistributionService {
     func latest(_ environment: SigningEnvironment) async throws -> Int
-    func build(_ plan: ArchivePlan, to file: URL) async throws -> (digest: String, runner: String)
+    func build(_ plan: ArchivePlan, to file: URL,
+               progress: @escaping @MainActor @Sendable (ArchiveProgress) throws -> Void) async throws -> String
     func upload(_ plan: ArchivePlan, file: URL, digest: String, willSend: @MainActor () async throws -> Void) async throws
     func status(_ plan: ArchivePlan) async throws -> TestFlightStatus?
 }

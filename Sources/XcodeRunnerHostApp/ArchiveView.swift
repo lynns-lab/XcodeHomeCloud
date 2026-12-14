@@ -206,7 +206,10 @@ struct DistributionDetail: View {
         let env = run.plan.environment
         Form {
             Section(run.title) {
-                LabeledContent("Status", value: run.stage.rawValue)
+                LabeledContent("Status", value: run.status)
+                if let reasons = run.waitingReasons, !reasons.isEmpty {
+                    Text(reasons.joined(separator: "\n")).foregroundStyle(.secondary)
+                }
                 LabeledContent("App", value: env.bundleID)
                 LabeledContent("Team", value: env.teamID)
                 LabeledContent("Commit", value: String(run.plan.commit.prefix(12)))

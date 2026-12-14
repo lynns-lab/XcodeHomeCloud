@@ -23,15 +23,17 @@ struct LocalDistributionService: DistributionService {
         try await AppStoreConnect(plan.environment, root: settings.installation.hostRoot).status(plan)
     }
 
-    func build(_ plan: ArchivePlan, to file: URL) async throws -> (digest: String, runner: String) {
+    func build(_ plan: ArchivePlan, to file: URL,
+               progress: @escaping @MainActor @Sendable (ArchiveProgress) throws -> Void) async throws -> String {
         try await settings.operations.withArchiveWorkspace { folder, _ in
             let tar = folder.appending(path: "Source.tar.gz")
             try await settings.github.downloadRelease(plan, to: tar)
-            return try await schedule(plan, tar: tar, file: file)
+            return try await schedule(plan, tar: tar, file: file, progress: progress)
         }
     }
 
-    private func schedule(_ plan: ArchivePlan, tar: URL, file: URL) async throws -> (digest: String, runner: String) {
+    private func schedule(_ plan: ArchivePlan, tar: URL, file: URL,
+                          progress: @escaping @MainActor @Sendable (ArchiveProgress) throws -> Void) async throws -> String {
         let job = ArchiveJob(plan)
         let peers = settings.managedMacs
         let requireDispatch: @MainActor @Sendable () throws -> Void = { [settings] in
@@ -46,31 +48,36 @@ struct LocalDistributionService: DistributionService {
             for mac in settings.operations.archiveOrder(peers: peers.nativeMacs) {
                 try requireDispatch()
                 if let mac {
-                    guard let endpoint = peers.endpoint(for: mac) else { continue }
+                    guard let endpoint = peers.endpoint(for: mac) else {
+                        reasons.append("\(mac.name) is offline.")
+                        continue
+                    }
                     do { _ = try await peers.synchronizedSettings(of: mac, at: endpoint) }
                     catch { reasons.append("\(mac.name): \(error.localizedDescription)"); continue }
                     try requireDispatch()
                     do {
-                        let digest = try await Self.remote(job, source: tar, to: file, mac: mac, endpoint: endpoint) {
+                        return try await Self.remote(job, source: tar, to: file, mac: mac, endpoint: endpoint) {
                             try requireDispatch()
                             guard peers.mac(mac.id) != nil else { throw HostSettingsError("The runner is no longer paired.") }
+                            try progress(.building(mac.name))
                         }
-                        return (digest, mac.name)
                     } catch HostAvailability.busy { busy = true }
                     catch HostAvailability.unavailable(let reason) { reasons.append("\(mac.name): \(reason)") }
                 } else {
                     let slot: HostExecutionPool.Reservation
                     do { slot = try await settings.archiveSlot() }
                     catch HostAvailability.busy { busy = true; continue }
-                    catch { reasons.append(error.localizedDescription); continue }
+                    catch { reasons.append("\(HostPane.macName): \(error.localizedDescription)"); continue }
                     try requireDispatch()
+                    try progress(.building(HostPane.macName))
                     try await settings.runArchive(job, slot: slot, source: tar, result: file)
-                    return (try await ArtifactStore.digest(file), HostPane.macName)
+                    return try await ArtifactStore.digest(file)
                 }
             }
             guard busy else {
                 throw HostSettingsError("No private runner is available for iOS jobs. " + reasons.joined(separator: " "))
             }
+            try progress(.waiting(reasons))
             try await Task.sleep(for: .seconds(3))
         }
     }

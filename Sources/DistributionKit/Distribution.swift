@@ -101,6 +101,7 @@ package struct DistributionRun: Codable, Identifiable, Sendable {
     package let operatorID: UUID
     package var created = Date()
     package var stage: Stage = .building
+    package var waitingReasons: [String]?
     package var runner: String?
     package var digest: String?
     package var attempts = 0
@@ -109,6 +110,8 @@ package struct DistributionRun: Codable, Identifiable, Sendable {
     package var cleanupWarning: String?
     package var removed = false
     package var id: UUID { plan.id }
+    package var isWaiting: Bool { stage == .building && waitingReasons != nil }
+    package var status: String { isWaiting ? "Waiting for a runner" : stage.rawValue }
     package var expires: Date { created.addingTimeInterval(Double(plan.environment.retentionDays) * 86_400) }
     package var canUpload: Bool { !removed && (stage == .archived || stage == .failed) && digest != nil }
     package var title: String { "\(plan.delivery == .archive ? "Archive" : "TestFlight") · \(plan.version)" }
@@ -134,7 +137,9 @@ package struct DistributionRun: Codable, Identifiable, Sendable {
 
     mutating func recover() {
         switch stage {
-        case .building: stage = .interrupted
+        case .building:
+            waitingReasons = nil
+            stage = .interrupted
         case .preparing: stage = .failed
         case .sending: stage = .unknown
         default: break
@@ -348,7 +353,7 @@ package final class DistributionManager {
             guard try ledger.nextNumber(for: plan.environment, latest: latest) == plan.number else {
                 throw HostSettingsError("The build number changed. Refresh the archive plan.")
             }
-            try begin(DistributionRun(plan: plan, operatorID: id), settings: settings)
+            try begin(DistributionRun(plan: plan, operatorID: id, waitingReasons: []), settings: settings)
             offers[id] = nil
         case .upload(let runID, let mode):
             guard var run = ledger.runs.first(where: { $0.id == runID }), run.canUpload,
@@ -409,10 +414,20 @@ package final class DistributionManager {
         if run.stage == .building {
             do {
                 try await authorize(env)
-                let result = try await service.build(run.plan, to: path)
-                run.digest = result.digest
-                run.runner = result.runner
+                let digest = try await service.build(run.plan, to: path) { progress in
+                    switch progress {
+                    case .waiting(let reasons):
+                        guard reasons != run.waitingReasons else { return }
+                        run.waitingReasons = reasons
+                    case .building(let runner):
+                        run.waitingReasons = nil
+                        run.runner = runner
+                    }
+                    try self.store(run)
+                }
+                run.digest = digest
             } catch {
+                run.waitingReasons = nil
                 run.stage = .buildFailed
                 run.message = error.localizedDescription
                 try store(run)

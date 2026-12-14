@@ -15,11 +15,17 @@ struct DistributionTests {
         var status: TestFlightStatus?
         var disconnect = false
         var refuse = false
+        var observeProgress: (() -> Void)?
         func latest(_ environment: SigningEnvironment) async throws -> Int { 2 }
-        func build(_ plan: ArchivePlan, to file: URL) async throws -> (digest: String, runner: String) {
+        func build(_ plan: ArchivePlan, to file: URL,
+                   progress: @escaping @MainActor @Sendable (ArchiveProgress) throws -> Void) async throws -> String {
             builds += 1
+            try progress(.waiting(["Studio is offline."]))
+            observeProgress?()
+            try progress(.building("Private Mac"))
+            observeProgress?()
             try Data(plan.commit.utf8).write(to: file, options: .withoutOverwriting)
-            return (try await ArtifactStore.digest(file), "Private Mac")
+            return try await ArtifactStore.digest(file)
         }
 
         func upload(_ plan: ArchivePlan, file: URL, digest: String, willSend: @MainActor () async throws -> Void) async throws {
@@ -42,6 +48,63 @@ struct DistributionTests {
     private func run() -> DistributionRun {
         let plan = ArchivePlan(environment: environment(), commit: String(repeating: "a", count: 40), number: 3, delivery: .archive)
         return DistributionRun(plan: plan, operatorID: UUID())
+    }
+
+    @Test func archiveShowsWaitReasonsAndRunnerBeforeCompletion() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let service = Service()
+        let manager = DistributionManager(root: root, service: service)
+        var snapshots: [DistributionRun] = []
+        service.observeProgress = { snapshots += manager.ledger.runs }
+        try await manager.execute(run()) { _ in }
+        service.observeProgress = nil
+        #expect(snapshots.map(\.status) == ["Waiting for a runner", "Archiving"])
+        #expect(snapshots.first?.waitingReasons == ["Studio is offline."])
+        #expect(snapshots.last?.waitingReasons == nil)
+        #expect(snapshots.last?.runner == "Private Mac")
+        #expect(snapshots.last?.digest == nil)
+        #expect(manager.ledger.runs.first?.status == "Archived")
+    }
+
+    @Test func archiveHistoryRemainsCompatibleWithoutWaitDetails() throws {
+        struct PreviousRun: Codable {
+            enum Stage: String, Codable { case building = "Archiving", archived = "Archived" }
+            let plan: ArchivePlan
+            let operatorID: UUID
+            let created: Date
+            let stage: Stage
+            var runner: String?
+            var digest: String?
+            var attempts = 0
+            var removed = false
+        }
+        struct PreviousLedger: Codable {
+            let environments: [SigningEnvironment]
+            let runs: [PreviousRun]
+        }
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        var item = run()
+        let previous = PreviousRun(plan: item.plan, operatorID: item.operatorID, created: item.created, stage: .building)
+        let data = try JSONEncoder().encode(previous)
+        #expect(try JSONDecoder().decode(DistributionRun.self, from: data).status == "Archiving")
+        let archived = PreviousRun(plan: run().plan, operatorID: item.operatorID, created: item.created,
+                                   stage: .archived, runner: "Studio", digest: "digest")
+        let ledger = PreviousLedger(environments: [item.plan.environment], runs: [previous, archived])
+        try JSONEncoder().encode(ledger).write(to: root.appending(path: "Distribution.json"))
+        let restored = DistributionManager(root: root, service: Service())
+        #expect(restored.issue == nil)
+        #expect(restored.ledger.runs.map(\.status) == ["Archive interrupted", "Archived"])
+        #expect(restored.ledger.runs.last?.canUpload == true)
+        item.waitingReasons = []
+        let report = DistributionReport(environments: ledger.environments, runs: [item])
+        let old = try JSONDecoder().decode(PreviousLedger.self, from: JSONEncoder().encode(report))
+        #expect(old.runs.first?.stage == .building)
+        item.recover()
+        #expect(item.waitingReasons == nil)
+        #expect(item.status == "Archive interrupted")
     }
 
     @Test func runnerRequestContainsNoSigningCredentialsOrProfiles() throws {

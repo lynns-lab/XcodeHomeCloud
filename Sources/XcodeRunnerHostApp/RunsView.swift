@@ -318,14 +318,14 @@ struct RunsView: View {
         HStack(alignment: .top, spacing: 8) {
             switch item {
             case .distribution(let run):
-                let state: HostRun.State = run.stage.inProgress ? .running : run.stage.succeeded ? .succeeded :
+                let state: HostRun.State = run.isWaiting ? .queued : run.stage.inProgress ? .running : run.stage.succeeded ? .succeeded :
                     run.stage.checksApple ? .queued : .failed
                 Image(systemName: state.symbol).foregroundStyle(state.tint)
                 VStack(alignment: .leading, spacing: 3) {
                     Text(run.title).font(.headline)
                     Text(run.plan.environment.repository)
                     HStack {
-                        Text(run.stage.rawValue)
+                        Text(run.status)
                         Spacer()
                         Text(run.created, format: .relative(presentation: .numeric))
                     }.font(.caption).foregroundStyle(.secondary)
