@@ -29,6 +29,42 @@ struct HostStorageMigrationTests {
         return try await installation.requestStorageDirectory(directory)
     }
 
+    // Earlier hosts could save the same selection without checking it.
+    private func launchRefusal(for directory: URL, installation: HostInstallation) async throws -> String? {
+        let path = try directory.compilerCanonicalURL().path(percentEncoded: false)
+        try Data(path.utf8).write(to: installation.hostRoot.appending(path: "requested-storage-directory"))
+        let error = await #expect(throws: (any Error).self) { try await installation.prepareStorageForLaunch() }
+        return error?.localizedDescription
+    }
+
+    @Test(arguments: ["Work", "CompilationCache", "Build"])
+    func destinationCollisionKeepsThePreviousSelection(_ name: String) async throws {
+        let (root, installation, source) = try fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let previous = try await choose(root.appending(path: "Previous"), installation: installation)
+        let target = root.appending(path: "Second")
+        try FileManager.default.createDirectory(at: target.appending(path: name), withIntermediateDirectories: true)
+
+        let error = await #expect(throws: (any Error).self) { try await installation.requestStorageDirectory(target) }
+        #expect(error?.localizedDescription == "The chosen folder already contains \(name). Choose a different folder so existing files are preserved.")
+        #expect(try installation.requestedStorageDirectory() == previous)
+        #expect(try installation.storage()?.directory == source.directory)
+    }
+
+    @Test(arguments: ["Work", "CompilationCache/Next", "Build/Next"])
+    func storageCannotMoveIntoACopySource(_ path: String) async throws {
+        let (root, installation, source) = try fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let target = source.directory.appending(path: path)
+        try FileManager.default.createDirectory(at: target, withIntermediateDirectories: true)
+        let alias = root.appending(path: "Chosen folder")
+        try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: target)
+
+        let error = await #expect(throws: (any Error).self) { try await installation.requestStorageDirectory(alias) }
+        #expect(error?.localizedDescription == "Choose a storage folder outside the work, cache, and build folders being copied.")
+        #expect(try installation.requestedStorageDirectory() == nil)
+    }
+
     @Test(.timeLimit(.minutes(1))) func waitsForSavedStorageAndLeavesLaterSelectionsForNextLaunch() async throws {
         let (root, installation, source) = try fixture()
         defer { try? FileManager.default.removeItem(at: root) }
@@ -79,7 +115,9 @@ struct HostStorageMigrationTests {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let installation = HostInstallation(homeDirectory: root.appending(path: "Home"))
-        let selected = try await choose(root.appending(path: "Selected storage"), installation: installation)
+        let folder = root.appending(path: "Selected storage")
+        try FileManager.default.createDirectory(at: folder.appending(path: "Work"), withIntermediateDirectories: true)
+        let selected = try await installation.requestStorageDirectory(folder)
         let disconnected = root.appending(path: "Disconnected storage")
         let retained = Data("existing job data".utf8)
         try retained.write(to: selected.appending(path: "retained"))
@@ -281,10 +319,12 @@ struct HostStorageMigrationTests {
         let content = Data("retained linked output".utf8)
         try content.write(to: physical.appending(path: "output"))
         try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: physical)
+        let target = try await choose(root.appending(path: "Second"), installation: installation)
         let unavailable = root.appending(path: "Disconnected data")
         try FileManager.default.moveItem(at: physical, to: unavailable)
-        let target = try await choose(root.appending(path: "Second"), installation: installation)
-        await #expect(throws: (any Error).self) { try await installation.prepareStorageForLaunch() }
+        let saveError = await #expect(throws: (any Error).self) { try await installation.requestStorageDirectory(target) }
+        let launchError = await #expect(throws: (any Error).self) { try await installation.prepareStorageForLaunch() }
+        #expect(saveError?.localizedDescription == launchError?.localizedDescription)
         #expect(try installation.storage()?.directory == source.directory)
         #expect(try installation.requestedStorageDirectory() == target)
         #expect(try Data(contentsOf: file) == original)
@@ -315,8 +355,12 @@ struct HostStorageMigrationTests {
         try JSONSerialization.data(withJSONObject: object).write(to: file)
         #expect(try await installation.prepareStorageForLaunch().directory == source.directory)
         let original = try Data(contentsOf: file)
-        let nestedTarget = try await choose(physicalWork.appending(path: "NewStorage"), installation: installation)
-        await #expect(throws: (any Error).self) { try await installation.prepareStorageForLaunch() }
+        let nestedTarget = physicalWork.appending(path: "NewStorage")
+        try FileManager.default.createDirectory(at: nestedTarget, withIntermediateDirectories: false)
+        let error = await #expect(throws: (any Error).self) { try await installation.requestStorageDirectory(nestedTarget) }
+        #expect(error?.localizedDescription == "Choose a storage folder outside the work, cache, and build folders being copied.")
+        #expect(try installation.requestedStorageDirectory() == nil)
+        #expect(try await launchRefusal(for: nestedTarget, installation: installation) == error?.localizedDescription)
         #expect(try FileManager.default.contentsOfDirectory(atPath: nestedTarget.path(percentEncoded: false)).isEmpty)
         #expect(!FileManager.default.fileExists(atPath: installation.hostRoot.appending(path: "storage-migration.json").path(percentEncoded: false)))
         #expect(try installation.storage()?.directory == source.directory)
@@ -342,9 +386,12 @@ struct HostStorageMigrationTests {
         _ = try runner("runner-one", installation: installation, storage: source)
         let selected = try await choose(root.appending(path: "Selected"), installation: installation)
         #expect(try await installation.prepareStorageForLaunch().directory == selected)
-        _ = try await choose(root.appending(path: "With space"), installation: installation)
-        let error = await #expect(throws: (any Error).self) { try await installation.prepareStorageForLaunch() }
+        let target = root.appending(path: "With space")
+        try FileManager.default.createDirectory(at: target, withIntermediateDirectories: false)
+        let error = await #expect(throws: (any Error).self) { try await installation.requestStorageDirectory(target) }
         #expect(error?.localizedDescription.contains("holds runners from earlier storage") == true)
+        #expect(try installation.requestedStorageDirectory() == selected)
+        #expect(try await launchRefusal(for: target, installation: installation) == error?.localizedDescription)
         #expect(try installation.storage()?.directory == selected)
     }
 
@@ -380,9 +427,11 @@ struct HostStorageMigrationTests {
         let (root, installation, source) = try fixture()
         defer { try? FileManager.default.removeItem(at: root) }
         let registration = try runner("runner-one", installation: installation, storage: source)
-        try Data().write(to: registration.appending(path: ".service"))
         let target = try await choose(root.appending(path: "Second"), installation: installation)
-        await #expect(throws: (any Error).self) { try await installation.prepareStorageForLaunch() }
+        try Data().write(to: registration.appending(path: ".service"))
+        let saveError = await #expect(throws: (any Error).self) { try await installation.requestStorageDirectory(target) }
+        let launchError = await #expect(throws: (any Error).self) { try await installation.prepareStorageForLaunch() }
+        #expect(saveError?.localizedDescription == launchError?.localizedDescription)
         #expect(try installation.storage()?.directory == source.directory)
         try FileManager.default.removeItem(at: registration.appending(path: ".service"))
         let outside = HostInstallation.Storage(directory: root.appending(path: "Individual storage"))

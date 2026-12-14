@@ -502,6 +502,27 @@ private final class RunnerService {
     }
 }
 
+extension GitHubRunnerScaleSet {
+    @MainActor func runNativeJob(
+        name: String, workFolder: String, registered: (Int) -> Void,
+        beginActivity: RunActivity.Begin = RunActivity.begin, launch: (String) async throws -> Void
+    ) async throws {
+        let endActivity = beginActivity()
+        defer { endActivity() }
+        let configuration = try await configuration(name: name, workFolder: workFolder)
+        registered(configuration.runner.id)
+        do {
+            try await launch(configuration.encodedJITConfig)
+        } catch {
+            let original = error
+            do { try await Task { try await removeRunner(configuration.runner.id) }.value }
+            catch { throw HostSettingsError("\(original.localizedDescription) Could not remove the GitHub job runner: \(error.localizedDescription)") }
+            throw original
+        }
+        try await removeRunner(configuration.runner.id)
+    }
+}
+
 @MainActor
 private final class RunnerHost: NSObject, NSApplicationDelegate {
     /// The runner installations of the prepared storage. Runner monitoring starts after it is set.
@@ -1262,21 +1283,12 @@ private final class RunnerHost: NSObject, NSApplicationDelegate {
                         capacity?.finishedSession(name)
                         self.runners[directory.url]?.state = .listening
                     }, run: { slot, registered, launched in
-                        let configuration = try await set.configuration(name: name, workFolder: workFolder)
-                        registered(configuration.runner.id)
-                        do {
+                        try await set.runNativeJob(name: name, workFolder: workFolder, registered: registered) { configuration in
                             let runtime = try await Self.jobRuntime(in: directory.url, pinsXcode: pinnedDeveloperDirectory != nil, installation: self.installation)
                             if pinnedDeveloperDirectory != nil { try await validateXcode() }
-                            try await self.launchJob(runtime, name: directory.name, configuration: configuration.encodedJITConfig,
+                            try await self.launchJob(runtime, name: directory.name, configuration: configuration,
                                                      slot: slot, pinnedDeveloperDirectory: pinnedDeveloperDirectory, launched: launched)
                         }
-                        catch {
-                            let original = error
-                            do { try await Task { try await set.removeRunner(configuration.runner.id) }.value }
-                            catch { throw HostSettingsError("\(original.localizedDescription) Could not remove the GitHub job runner: \(error.localizedDescription)") }
-                            throw original
-                        }
-                        try await set.removeRunner(configuration.runner.id)
                     })
                 } catch {
                     let original = error

@@ -151,7 +151,9 @@ final class PublicRunnerControls {
     var problems: [Int: String] = [:]
     private(set) var serving: String?
     private(set) var claimed: Int?
-    private(set) var consumed = false
+    private let beginActivity: RunActivity.Begin
+    private var jobActivity: RunActivity?
+    var consumed: Bool { jobActivity != nil }
     var readyRepositories = Set<Int>()
     func isReady(for id: Int) -> Bool {
         !draining && !listenerEnded && !consumed && claimed == nil && state == .waitingForJob &&
@@ -199,7 +201,7 @@ final class PublicRunnerControls {
 
     func consume(_ id: Int) throws {
         guard claimed == id, !consumed else { throw PublicRunnerControls.Paused() }
-        consumed = true
+        jobActivity = RunActivity(beginActivity)
     }
 
     func release() {
@@ -209,17 +211,20 @@ final class PublicRunnerControls {
         state = consumed ? .preparingVM : .waitingForJob
     }
 
-    func freshGuest() {
+    func withFreshGuest(_ operation: () async throws -> Void) async rethrows {
         listenerEnded = false
-        consumed = false
         dispatchFailure = nil
         release()
         state = .preparingVM
+        // A job consumes the guest until the worker has stopped and discarded its files.
+        defer { jobActivity = nil }
+        try await operation()
     }
 
-    init(_ number: Int, controls: PublicRunnerControls) {
+    init(_ number: Int, controls: PublicRunnerControls, beginActivity: @escaping RunActivity.Begin = RunActivity.begin) {
         self.number = number
         self.controls = controls
+        self.beginActivity = beginActivity
     }
 
     var suffix: String { number == 1 ? "" : "-\(number)" }
@@ -614,25 +619,25 @@ extension VMImage {
                     }
                     let pool = HostExecutionPool(directory: installation.hostRoot.appending(path: "PublicVM/Pool" + slot.suffix))
                     _ = try await pool.configure(maximumConcurrentJobs: 1)
-                    slot.state = .preparingVM
-                    try await VMWorker.withGuest(image: image, slot: slot.number) { wire, listener in
-                        slot.freshGuest()
-                        slot.worker = listener
-                        slot.failure = nil
-                        defer {
-                            slot.state = .preparingVM
-                            slot.worker = nil
-                        }
-                        // One slot, one admission pool and one disposable guest, regardless of repository count.
-                        let selection = controls.repositoryIDs
-                        await withTaskGroup(of: Void.self) { group in
-                            for id in selection {
-                                group.addTask {
-                                    await listen(to: id, selection: selection, slot: slot, pool: pool, wire: wire, listener: listener)
+                    try await slot.withFreshGuest {
+                        try await VMWorker.withGuest(image: image, slot: slot.number) { wire, listener in
+                            slot.worker = listener
+                            slot.failure = nil
+                            defer {
+                                slot.state = .preparingVM
+                                slot.worker = nil
+                            }
+                            // One slot, one admission pool and one disposable guest, regardless of repository count.
+                            let selection = controls.repositoryIDs
+                            await withTaskGroup(of: Void.self) { group in
+                                for id in selection {
+                                    group.addTask {
+                                        await listen(to: id, selection: selection, slot: slot, pool: pool, wire: wire, listener: listener)
+                                    }
                                 }
                             }
+                            if let error = slot.dispatchFailure { throw error }
                         }
-                        if let error = slot.dispatchFailure { throw error }
                     }
                 } catch {
                     // A failed boot or listener must not cancel another slot's assigned job.

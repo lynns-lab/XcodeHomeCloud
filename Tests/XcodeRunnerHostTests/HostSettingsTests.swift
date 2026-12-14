@@ -631,6 +631,7 @@ struct HostSettingsTests {
         let settings = HostSettingsModel(installation: installation)
         settings.storageDidBecomeAvailable(active)
         settings.hostState = .running
+        #expect(HostSettingsReport(settings).storageMessage.contains("must not contain or be inside Work, CompilationCache, or Build."))
         let next = root.appending(path: "Next")
         try FileManager.default.createDirectory(at: next, withIntermediateDirectories: true)
         let alias = root.appending(path: "Chosen folder")
@@ -644,8 +645,34 @@ struct HostSettingsTests {
         #expect(settings.savedStorageDirectory == (try installation.requestedStorageDirectory()))
         #expect(settings.savedStorageDirectory == physicalNext)
         #expect(settings.runnerDraft.storageDirectory == physicalNext.path(percentEncoded: false))
-        #expect(HostSettingsReport(settings).storageMessage == "Saved for the next host launch. Finish work using runner storage before restarting to apply the saved folder.")
+        #expect(HostSettingsReport(settings).storageMessage ==
+            "Saved for the next host launch. For moves, the destination must not contain or be inside Work, CompilationCache, or Build. Finish work using runner storage before restarting.")
         #expect(settings.hostState == .running)
+    }
+
+    @Test func savingTheCurrentFolderAgainCancelsAPendingMove() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let settings = model(at: root)
+        let active = try settings.installation.initializeStorage(at: root.appending(path: "Active"))
+        settings.storageDidBecomeAvailable(active)
+        let alias = root.appending(path: "Current")
+        try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: active.directory)
+        let next = root.appending(path: "Next")
+        try FileManager.default.createDirectory(at: next, withIntermediateDirectories: true)
+
+        settings.runnerDraft.storageDirectory = next.path(percentEncoded: false)
+        await settings.saveStorageSelection()
+        #expect(HostSettingsReport(settings).storageChangeIsPending)
+        for folder in [alias, active.directory] {
+            settings.runnerDraft.storageDirectory = folder.path(percentEncoded: false)
+            await settings.saveStorageSelection()
+            #expect(settings.runnerDraft.errors[.storage] == nil)
+            #expect(!HostSettingsReport(settings).storageChangeIsPending)
+            #expect(try settings.installation.requestedStorageDirectory() == active.directory)
+        }
+        #expect(try await settings.installation.prepareStorageForLaunch().directory == active.directory)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: next.path).isEmpty)
     }
 
     @Test func storageSavePreservesSelectionsUntilCurrentConfigurationIsRepaired() async throws {
@@ -714,6 +741,7 @@ struct HostSettingsTests {
         settings.storagePreparationFailed(CocoaError(.fileWriteNoPermission))
         #expect(settings.hostState == .needsAttention)
         #expect(settings.storageError != nil)
+        #expect(HostSettingsReport(settings).storageMessage.contains("must not contain or be inside Work, CompilationCache, or Build."))
         settings.runnerDraft.storageDirectory = "relative/folder"
         await settings.saveStorageSelection()
         #expect(settings.runnerDraft.errors[.storage] != nil)
