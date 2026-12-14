@@ -58,14 +58,8 @@ final class Dashboard: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenuIt
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         if stopped { return .terminateNow }
-        if let confirmation = pairing.dashboardJobs.quitConfirmation {
-            let alert = NSAlert()
-            alert.messageText = "Quit XcodeHomeRunner?"
-            alert.informativeText = confirmation.message
-            alert.addButton(withTitle: "Cancel")
-            alert.addButton(withTitle: "Quit").hasDestructiveAction = true
-            sender.activate()
-            guard alert.runModal() == .alertSecondButtonReturn else { return .terminateCancel }
+        if let confirmation = pairing.dashboardJobs.quitConfirmation, !sender.confirmQuit(message: confirmation.message) {
+            return .terminateCancel
         }
         hostReading?.cancel()
         Task {

@@ -3184,6 +3184,48 @@ struct HostPairingTests {
         await host.management.shutDown()
     }
 
+    @Test func quittingAManagedMacCountsItsOwnForwardedRunOnce() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (host, _, shown, endpoint, directory) = try await hostAndCheckout(at: root)
+        host.setPaused(true)
+        let worker = managedMac(named: "Mini", at: root.appending(path: "Runner"), operationTool: try operationTool(at: root))
+        worker.storageDidBecomeAvailable(try worker.installation.initializeStorage())
+        try await worker.pool.configure(maximumConcurrentJobs: 1)
+        let runner = try await pair(host.managedMacs, with: worker.management)
+        try await waitUntil { worker.management.managementPort != nil }
+        await host.managedMacs.checkStatus(of: runner.id, at: try local(worker.management.managementPort))
+
+        let source = directory.appending(path: "App/Package.swift")
+        try Data().write(to: source)
+        let jobs = DashboardJobs()
+        let job = jobs.submit(RunPlan(action: .test, source: source, scheme: "App"), to: shown,
+                              installation: worker.installation, endpoint: { _ in endpoint })
+        defer { job.stop() }
+        try await waitUntil { job.output.contains("started") || job.task == nil }
+        try #require(job.output.contains("started"))
+        #expect(worker.management.stopManagementConsequence.hasPrefix("1 run will stop."))
+        #expect(worker.quitConsequence(githubJobs: 0, dashboardJobs: DashboardJobs()) ==
+            "1 run will stop. Quitting stops runner services and public VMs on this Mac.")
+        #expect(worker.quitConsequence(githubJobs: 0, dashboardJobs: jobs) == """
+            1 run you started will stop.
+
+            Quitting stops runner services and public VMs on this Mac.
+            """)
+        #expect(worker.quitConsequence(githubJobs: 1, dashboardJobs: jobs) == """
+            1 GitHub Actions job on this Mac will stop.
+
+            1 run you started will stop.
+
+            Quitting stops runner services and public VMs on this Mac.
+            """)
+        await jobs.shutDown()
+        await host.management.shutDown()
+        await host.managedMacs.shutDown()
+        await worker.management.shutDown()
+        #expect(worker.quitConsequence(githubJobs: 0, dashboardJobs: jobs) == nil)
+    }
+
     @Test func removingAHostWhileReceivingResultsCountsTheTransferOnce() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -3227,6 +3269,11 @@ struct HostPairingTests {
         defer { job.task?.cancel() }
         try await waitUntil { job.stage == .receiving || job.task == nil }
         try #require(job.stage == .receiving)
+        #expect(worker.quitConsequence(githubJobs: 0, dashboardJobs: dashboard.dashboardJobs) == """
+            Results for 1 run are still downloading. Incomplete downloads are discarded after \(RemoteOperation.keepaliveTimeout.components.seconds) seconds.
+
+            Quitting stops runner services and public VMs on this Mac.
+            """)
         #expect(dashboard.removalImpact(of: shown.listed) == "1 result transfer may stop.")
         _ = try await dashboard.dashboardReply(.runs, from: shown)
         #expect(dashboard.removalImpact(of: shown.listed) == "1 result transfer may stop.")

@@ -260,8 +260,8 @@ extension HostSettingsModel {
                     let output = try ArtifactStore.output(source)
                     try await reply(.archiveEvent(.accepted(supportsCancellation: true)))
                     accepted = true
-                    workFromManager.archives += 1
-                    defer { workFromManager.archives -= 1 }
+                    archivesFromManager += 1
+                    defer { archivesFromManager -= 1 }
                     while true {
                         let request = try await HostLink.within(.seconds(60), next)
                         if case .distribution(.cancel(let id)) = request, id == job.runID { throw CancellationError() }

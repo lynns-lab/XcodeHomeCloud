@@ -359,6 +359,14 @@ struct HostSettingsTests {
         await history.flush()
     }
 
+    @Test func quittingAHostConfirmsSavingResultsEvenWhenNothingWillStop() {
+        #expect(HostSettingsModel.quitMessage(hosted: nil, dashboard: .init(stages: [.unpacking])) == """
+            XcodeHomeRunner will finish saving results for 1 run before quitting.
+
+            Quitting stops runner services and public VMs on this Mac.
+            """)
+    }
+
     @Test func runnerActivityDescribesJobsWhileTheCLIReportsFreeSlots() {
         let idle = RunnerSlots(state: "available", available: 3, limit: 3, active: 0, waiting: 0)
         #expect(idle.activity == "Idle")

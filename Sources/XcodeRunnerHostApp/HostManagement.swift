@@ -456,7 +456,7 @@ final class HostManagement {
 
     var stopManagementConsequence: String {
         let pairing = "The host can no longer connect to this Mac, which becomes a host itself. To have that host manage it again, pair the Macs again."
-        return [settings?.workFromManager.message(), pairing].compactMap { $0 }.joined(separator: " ")
+        return [settings?.workFromManager().message(), pairing].compactMap { $0 }.joined(separator: " ")
     }
 
     func removalConsequence(of dashboard: HostPairing) -> String {

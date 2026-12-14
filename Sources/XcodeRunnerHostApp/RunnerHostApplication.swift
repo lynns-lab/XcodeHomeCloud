@@ -523,6 +523,18 @@ extension GitHubRunnerScaleSet {
     }
 }
 
+extension NSApplication {
+    func confirmQuit(message: String) -> Bool {
+        let alert = NSAlert()
+        alert.messageText = "Quit XcodeHomeRunner?"
+        alert.informativeText = message
+        alert.addButton(withTitle: "Cancel").keyEquivalent = "\r"
+        alert.addButton(withTitle: "Quit").hasDestructiveAction = true
+        activate()
+        return alert.runModal() == .alertSecondButtonReturn
+    }
+}
+
 @MainActor
 func hostQuitCommand() -> NSMenuItem {
     let item = NSMenuItem(title: "Quit XcodeHomeRunner", action: #selector(RunnerHost.requestQuit(_:)), keyEquivalent: "q")
@@ -966,13 +978,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate {
             githubJobs: runners.values.count { $0.state == .running }, dashboardJobs: dashboardPairing.dashboardJobs
         ) {
             quitRequested = false
-            let alert = NSAlert()
-            alert.messageText = "Quit XcodeHomeRunner?"
-            alert.informativeText = message
-            alert.addButton(withTitle: "Cancel").keyEquivalent = "\r"
-            alert.addButton(withTitle: "Quit").hasDestructiveAction = true
-            sender.activate()
-            guard alert.runModal() == .alertSecondButtonReturn else { return .terminateCancel }
+            guard sender.confirmQuit(message: message) else { return .terminateCancel }
         }
         terminationReplyPending = true
         beginShutdown()

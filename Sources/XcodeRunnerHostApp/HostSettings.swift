@@ -580,8 +580,9 @@ final class HostSettingsModel {
     /// Runs the builds and tests that dashboards send to this Mac.
     let operations: RemoteOperations
     let beginActivity: RunActivity.Begin
-    // Forwarded work has a history entry only on the managing host.
-    var workFromManager = InterruptedWork()
+    // Only the manager records the run in history. The submission ID survives forwarding back to this Mac.
+    var runsFromManager: Set<UUID> = []
+    var archivesFromManager = 0
     let repositoryStore: (Int) -> any SecretStore
     @ObservationIgnored lazy var distribution = DistributionManager(root: installation.hostRoot.appending(path: "Distribution"), service: LocalDistributionService(settings: self))
 
@@ -589,18 +590,28 @@ final class HostSettingsModel {
         RunReport(runs: operations.history.unfinishedRuns, distributions: distribution.ledger.runs.filter { $0.stage.inProgress })
     }
 
+    func workFromManager(excluding submissions: [UUID] = []) -> InterruptedWork {
+        InterruptedWork(runs: runsFromManager.subtracting(submissions).count, archives: archivesFromManager)
+    }
+
     func quitConsequence(githubJobs: Int, dashboardJobs: DashboardJobs) -> String? {
-        var work = workFromManager
+        var work = workFromManager(excluding: dashboardJobs.activeJobs.map(\.id.submission))
         let report = activeRuns
         for run in report.runs { work.include(run) }
         for run in report.distributions ?? [] { work.include(run) }
         work.archives += distribution.preparingArchiveCount()
-        work.runs += dashboardJobs.jobs.count(where: \.canStop)
         work.githubJobs = githubJobs
         work.vmJobs = vmControls?.activeSlots.count ?? 0
-        guard let message = work.message() else { return nil }
         let relay = report.runs.contains { $0.runnerID != nil } ? " This includes work on managed Macs." : ""
-        return message + relay + " Quitting stops runner services and public VMs on this Mac."
+        return Self.quitMessage(hosted: work.message().map { $0 + relay }, dashboard: dashboardJobs.quitConfirmation)
+    }
+
+    static func quitMessage(hosted: String?, dashboard: DashboardJobs.QuitConfirmation?) -> String? {
+        let services = "Quitting stops runner services and public VMs on this Mac."
+        if let dashboard {
+            return [hosted, dashboard.runMessage, services].compactMap { $0 }.joined(separator: "\n\n")
+        }
+        return hosted.map { $0 + " " + services }
     }
 
     private(set) var runnerEnvironment: RunnerEnvironment.Detection?
