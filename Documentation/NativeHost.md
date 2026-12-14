@@ -30,7 +30,11 @@ While the list is open, the dashboard refreshes the selected repositories togeth
 
 If results are older than the usual refresh interval, **Runs** shows when the host last checked GitHub and when the dashboard expects to check again. If a request fails, the dashboard keeps the previous runs and retries that repository on the next refresh. If all requests fail, it retries after 30 seconds. Older hosts that send no refresh interval require a manual refresh. Press **⌘R** to refresh right away, or expand **GitHub errors** for details and click **Try Again**.
 
-The host needs access to the repository with **Actions: Read**. Its GitHub token stays on the host. Jobs submitted through **New Run** use the current checkout and appear in **Runs**.
+When you open a run, the dashboard shows the status from the list until the host reports the status of that attempt. While the details are open, the dashboard checks for job and step updates on the host’s schedule, even if all visible jobs have finished. If the host hasn’t scheduled another check, the dashboard checks again when the list shows a new attempt or a change in status or conclusion. Press **⌘R** to check right away.
+
+If the jobs are older than the usual refresh interval, **Jobs** shows when the host last checked GitHub and when the dashboard expects to check again. If a check fails, the run summary and any previous jobs stay visible. The dashboard retries at the next scheduled check or after 30 seconds if the host hasn’t set a time. You can also choose **Try Again** or **Open run on GitHub**.
+
+The host needs access to the repository with **Actions: Read**. Its GitHub token stays on the host. Runs submitted through **New Run** use the current checkout and appear in **Runs**.
 
 Dashboards paired with the same host share GitHub results. When you refresh **Runs**, the host reuses each repository’s list for at least 30 seconds. With more than five selected repositories, it waits six seconds per repository between checks (one minute for ten repositories). The host checks an attempt and its jobs at most once every 10 seconds while the attempt runs and once every 30 seconds while it waits. An attempt can still be running after all visible jobs finish.
 
@@ -42,7 +46,9 @@ The host uses conditional requests to check for changes. If GitHub asks it to wa
 
 1. Select **Runs**. Click **+** in the toolbar or press **⌘N**, then choose **Build**, **Test** or **Workflow**.
 2. Choose a workspace, project, `Package.swift` or workflow YAML file in a Git checkout on this Mac. Confirm the shared scheme and destination, or choose a workflow event.
-3. Start the run. The dashboard sends uncommitted changes and unignored new files along with tracked sources. Closing the window keeps the job running. Quitting the app stops active dashboard jobs. It gives unfinished result transfers up to a minute and waits for downloaded archives to finish unpacking.
+3. Start the run. The dashboard sends uncommitted changes and unignored new files along with tracked sources. The run continues when you close the window.
+
+If runs you started in the dashboard are still active when you quit, XcodeHomeRunner asks for confirmation. **Cancel** is the default. Choose **Quit** to stop pending and active runs you started in the dashboard. The app gives downloads up to a minute to finish and waits for downloaded results to finish unpacking. Runs started from the command line, GitHub Actions jobs and archives the host has accepted keep going.
 
 XcodeHomeRunner prevents idle sleep on each Mac while it handles a dashboard or CLI run, including the wait for a runner. It also keeps the Mac running a GitHub Actions job awake. The display can still turn off. Closing the lid can put a Mac laptop to sleep and interrupt the run.
 
@@ -50,11 +56,15 @@ Press **⌘F** to search runs by project, scheme or Mac. Use the status filter n
 
 When you return to **Runs** on the same host, the dashboard keeps your search, filters and selection. If the selected run no longer matches, its details stay open. If the host stops responding, the dashboard shows when it last checked the run in place of the elapsed time.
 
-Open a run to follow its progress. On the Mac that started a dashboard job, choose **Stop** to cancel it or **Run Again…** to review the options and submit the current contents of the checkout. Once the command exits, **Cancel Transfer…** discards an incomplete download after confirmation. Other paired Macs can see the status and timing. Logs, test results and workflow artifacts stay on the submitting Mac.
+Open a run to follow its progress. On the Mac where you started the run in the dashboard, choose **Stop** to cancel it or **Run Again…** to review the options and submit the current contents of the checkout. Once the command exits, **Cancel Transfer…** discards an incomplete download after confirmation. Other paired Macs can see the status and timing. Logs, test results and workflow artifacts stay on the submitting Mac.
 
-A workflow in which every job was skipped appears as **Skipped**.
+If you started a run on another Mac, use that Mac to stop it. For a run you started outside the app on this Mac, cancel the CLI command or Swift task that started it. To rerun a CLI command, repeat it in Terminal.
 
-The dashboard saves files under `XcodeRunnerOutput` at the checkout root. The CLI uses the output folder you specify. Both index returned files in the submitting Mac’s caches. If the cache is cleared, use Finder to open the original output.
+For a local workflow, **Results** lists every job, including skipped jobs and allowed failures. A failed job shows the step and its last few lines of output when available. A workflow in which every job was skipped appears as **Skipped**.
+
+The dashboard saves files under `XcodeRunnerOutput` at the checkout root. The CLI uses the output folder you specify.
+
+The dashboard and CLI index returned files in the submitting Mac’s caches. If the cache is cleared, use Finder to open the original output. If the results folder is missing, **Results** shows its original path. After you restore the folder or fix its permissions, click **Check Again**.
 
 
 ## Repository secrets and variables
