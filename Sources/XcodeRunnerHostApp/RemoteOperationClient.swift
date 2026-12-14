@@ -229,9 +229,13 @@ final class RemoteOperationProgress: Sendable {
     private let write: @Sendable (String) -> Void
 
     enum ResultStage: Sendable { case receiving, unpacking }
+    let exited: @MainActor @Sendable (Int32, Bool?) -> Void
     let resultStage: @MainActor @Sendable (ResultStage) -> Void
 
-    init(resultStage: @escaping @MainActor @Sendable (RemoteOperationProgress.ResultStage) -> Void = { _ in }, write: @escaping @Sendable (String) -> Void) {
+    init(exited: @escaping @MainActor @Sendable (Int32, Bool?) -> Void,
+         resultStage: @escaping @MainActor @Sendable (ResultStage) -> Void,
+         write: @escaping @Sendable (String) -> Void) {
+        self.exited = exited
         self.resultStage = resultStage
         self.write = write
     }
@@ -692,8 +696,11 @@ enum RemoteOperationClient {
                     if workflow?.output == .json {
                         diagnostic = (diagnostic + bytes).suffix(2048)
                     } else { try output(bytes) }
-                case .operation(.exited(let code, _, _)):
-                    await progress?.resultStage(.receiving)
+                case .operation(.exited(let code, let skipped, _)):
+                    await MainActor.run {
+                        progress?.exited(code, skipped)
+                        progress?.resultStage(.receiving)
+                    }
                     let remaining = rewriter.finish()
                     if workflow?.output == .json { diagnostic = (diagnostic + remaining).suffix(2048) }
                     else { try output(remaining) }
@@ -786,6 +793,7 @@ enum RemoteOperationClient {
         endpoint: @Sendable (PairedMac) async throws -> NWEndpoint, dispatchRetryTimeout: Duration = RemoteOperation.keepaliveTimeout,
         submissionID: UUID = UUID(),
         beginActivity: RunActivity.Begin = RunActivity.begin,
+        exited: @escaping @MainActor @Sendable (Int32, Bool?) -> Void = { _, _ in },
         resultStage: @escaping @MainActor @Sendable (RemoteOperationProgress.ResultStage) -> Void = { _ in },
         received: @escaping @Sendable ([URL]) throws -> Void = { _ in },
         progress: @escaping @Sendable (String) -> Void = { _ in },
@@ -797,7 +805,7 @@ enum RemoteOperationClient {
             throw RemoteOperationFailure("The requested repository environment must match this checkout’s GitHub remote.")
         }
         try checkout.validateIncludedPaths(includePaths, excludingResultsIn: outputDirectory)
-        let reporter = RemoteOperationProgress(resultStage: resultStage, write: progress)
+        let reporter = RemoteOperationProgress(exited: exited, resultStage: resultStage, write: progress)
         reporter.show(.connecting(host.name))
         return try await withThrowingTaskGroup(of: Void.self) { group in
             group.addTask { await reporter.reportElapsedTime() }

@@ -270,13 +270,19 @@ final class RunBrowser {
                        selection: resolved, submissionMessage: submissionMessage)
     }
 
-    func show(_ report: RunReport, selectionAtRequest: Selection, at date: Date = .now) {
+    func show(_ report: RunReport, selectionAtRequest: Selection, jobs: [DashboardJob] = [], at date: Date = .now) {
         self.report = report
         lastUpdated = date
         failure = nil
-        if case .submitted(.distribution(let id)) = selectionAtRequest, selection == selectionAtRequest,
-           report.distributions?.contains(where: { $0.id == id }) != true {
-            selection = .none
+        guard selection == selectionAtRequest else { return }
+        switch selectionAtRequest {
+        case .submitted(.distribution(let id)):
+            if report.distributions?.contains(where: { $0.id == id }) != true { selection = .none }
+        case .submitted(.mac(let id)):
+            if !report.runs.contains(where: { $0.id == id }), !jobs.contains(where: { $0.id == id }) {
+                selection = .none
+            }
+        default: break
         }
     }
 
@@ -480,13 +486,14 @@ struct RunsView: View {
         }.padding(.horizontal).padding(.bottom)
     }
 
-    var selectedJob: DashboardJob? {
+    var selectedRunID: HostRun.ID? {
         if let selection {
             guard report?.runs.contains(where: { $0.id == selection }) == true else { return nil }
-            return jobs.jobs.first { $0.id == selection }
+            return selection
         }
         switch browser.selection {
-        case .run(.mac(let id)), .submitted(.mac(let id)): return jobs.jobs.first { $0.id == id }
+        case .run(.mac(let id)): return id
+        case .submitted(.mac(let id)): return jobs.jobs.first { $0.id == id }?.id
         default: return nil
         }
     }
@@ -523,7 +530,7 @@ struct RunsView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .background(Color(nsColor: .windowBackgroundColor))
-        .onChange(of: selectedJob?.id, initial: true) { detailChanged() }
+        .onChange(of: selectedRunID, initial: true) { detailChanged() }
         .task(id: model.isNavigating) {
             if refresh != nil { await pairing.watchSettings(of: host.id) }
         }
@@ -540,7 +547,7 @@ struct RunsView: View {
                         throw HostLinkError.unexpectedReply
                     }
                     try Task.checkCancellation()
-                    browser.show(response, selectionAtRequest: selectionAtRequest)
+                    browser.show(response, selectionAtRequest: selectionAtRequest, jobs: jobs.jobs)
                     jobs.trimCompleted(for: host, report: response)
                 } catch {
                     guard !Task.isCancelled else { return }

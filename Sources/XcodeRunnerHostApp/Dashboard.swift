@@ -116,6 +116,10 @@ final class Dashboard: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenuIt
         self.pairing = pairing
     }
 
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        RunNotifications.install(for: pairing)
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         setUpLoginItem()
         installMainMenu()
@@ -133,6 +137,7 @@ final class Dashboard: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenuIt
             }
         }
         showWindow(nil)
+        pairing.dashboardJobs.notifications?.didFinishLaunching { [weak self] in self?.openRun($0) }
         print("Dashboard started.")
     }
 
@@ -292,6 +297,7 @@ final class Dashboard: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenuIt
         }
         pairing.runMenu.addItems(to: statusMenu, target: self, action: #selector(showMenuRun(_:)))
         statusMenu.addItem(.separator())
+        pairing.dashboardJobs.notifications?.addMenu(to: statusMenu)
         statusMenu.addItem(withTitle: "Settings…", action: #selector(showSettings(_:)), keyEquivalent: ",").target = self
         statusMenu.addItem(.separator())
         statusMenu.addItem(
@@ -553,6 +559,7 @@ final class DashboardSplitViewController: PaneSplitViewController, NavigationSta
     private var navigation: NavigationStackController?
     private weak var displayedJob: DashboardJob? {
         didSet {
+            guard oldValue !== displayedJob else { return }
             oldValue?.isDetailVisible = false
             displayedJob?.isDetailVisible = true
         }
@@ -737,7 +744,12 @@ final class DashboardSplitViewController: PaneSplitViewController, NavigationSta
             displayedJob = nil
             return
         }
-        displayedJob = page.rootView.selectedJob
+        let id = page.rootView.selectedRunID
+        displayedJob = pairing.dashboardJobs.jobs.first { $0.id == id }
+        // A delivered notification can outlive the local job across launches.
+        if displayedJob == nil, let id, id.dashboard == pairing.dashboardHost?.id {
+            pairing.dashboardJobs.notifications?.remove(for: id)
+        }
     }
 
     private func button(_ id: String, _ label: String, _ symbol: String, _ action: Selector, navigation: Bool = false) -> NSToolbarItem {
