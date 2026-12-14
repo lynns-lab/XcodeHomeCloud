@@ -245,6 +245,8 @@ extension HostSettingsModel {
 
     func acceptArchive(_ job: ArchiveJob, xcodebuild: String = "/usr/bin/xcodebuild", next: @escaping @Sendable () async throws -> HostLinkRequest,
                        reply: @escaping @Sendable (HostLinkReply) async throws -> Void) async throws {
+        let endActivity = beginActivity()
+        defer { endActivity() }
         try await withThrowingTaskGroup(of: String?.self) { group in
             // Cancelling a pending receive closes the connection. Send the final reply first.
             defer { group.cancelAll() }
