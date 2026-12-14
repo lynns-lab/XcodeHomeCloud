@@ -84,7 +84,7 @@ private extension WorkflowJobDefinition {
             guard !reusable, let end = template.range(of: "}}", options: .backwards) else { return true }
             return other.hasSuffix(template[end.upperBound...])
         }
-        return other == template || other.hasPrefix(template + (reusable ? " / " : " ("))
+        return other == template || other.hasPrefix(template + " (") || (reusable && other.hasPrefix(template + " / "))
     }
 
     func names(matching observed: Set<String>, upTo limit: Int) -> Set<String>? {

@@ -576,7 +576,7 @@ struct GitHubClient: Sendable {
         case unavailable = "The host couldn’t read the workflow file from GitHub."
     }
 
-    func workflowJobs(in repository: GitHubRepository, file: WorkflowFile, accessToken: String,
+    func workflowJobs(in repository: Int, file: WorkflowFile, accessToken: String,
                       quota: QueueQuota) async throws -> [WorkflowJobDefinition] {
         struct Contents: Decodable {
             let type: String
@@ -584,9 +584,9 @@ struct GitHubClient: Sendable {
             let content: String?
             let size: Int?
         }
-        let url = URL(string: "https://api.github.com/")!.appending(path: "repos/\(repository.fullName)/contents/\(file.path)")
+        let url = URL(string: "https://api.github.com/")!.appending(path: "repositories/\(repository)/contents/\(file.path)")
             .appending(queryItems: [.init(name: "ref", value: file.sha)])
-        let source = ReadSource(quota: quota, repository: repository.id, timeline: nil)
+        let source = ReadSource(quota: quota, repository: repository, timeline: nil)
         do {
             let page = try await page(url, accessToken: accessToken, source: source, previous: nil) {
                 try JSONDecoder().decode(Contents.self, from: $0)

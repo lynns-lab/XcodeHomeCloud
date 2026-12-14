@@ -178,16 +178,15 @@ struct GitHubClientTests {
         let sha = String(repeating: "a", count: 40)
         let file = try #require(GitHubClient.WorkflowFile(attempt: .init(runAttempt: 2, status: "completed", conclusion: nil,
                                                                          path: ".github/workflows/CI mac.yaml", headSha: sha)))
-        let repository = GitHubRepository(id: 7, fullName: "owner/Project")
         let yaml = Data("jobs:\n  build:\n    runs-on: macos\n".utf8).base64EncodedString()
-        let path = "/repos/owner/Project/contents/.github/workflows/CI mac.yaml"
+        let path = "/repositories/7/contents/.github/workflows/CI mac.yaml"
         let transport = GitHubTestTransport([
             .init(path: path, body: #"{"type":"file","encoding":"base64","content":"\#(yaml)\n"}"#),
             .init(path: path, body: "", status: 429, headers: ["Retry-After": "120"])
         ])
         let client = await transport.client
         let quota = GitHubClient.QueueQuota()
-        let jobs = try await client.workflowJobs(in: repository, file: file, accessToken: "token", quota: quota)
+        let jobs = try await client.workflowJobs(in: 7, file: file, accessToken: "token", quota: quota)
         #expect(jobs.map(\.id) == ["build"])
         let first = try #require(await transport.requests.first)
         #expect(first.url?.query == "ref=\(sha)")
@@ -195,7 +194,7 @@ struct GitHubClientTests {
         #expect(first.value(forHTTPHeaderField: "Accept") == "application/vnd.github+json")
         #expect(first.value(forHTTPHeaderField: "Authorization") == "Bearer token")
         await #expect(throws: GitHubClient.QueueQuota.Pause.self) {
-            try await client.workflowJobs(in: repository, file: file, accessToken: "token", quota: quota)
+            try await client.workflowJobs(in: 7, file: file, accessToken: "token", quota: quota)
         }
         await #expect(throws: GitHubClient.QueueQuota.Pause.self) { try await quota.check() }
         #expect(await transport.requests.count == 2)
@@ -210,13 +209,12 @@ struct GitHubClientTests {
         (#"{"type":"file","encoding":"base64","content":"YWJj"}"#, .unsupported)
     ])
     func workflowFileFailuresExplainMissingOrUnreadableContent(body: String, reason: GitHubClient.WorkflowFailure) async throws {
-        let transport = GitHubTestTransport([.init(path: "/repos/owner/Project/contents/.github/workflows/ci.yml", body: body)])
+        let transport = GitHubTestTransport([.init(path: "/repositories/7/contents/.github/workflows/ci.yml", body: body)])
         let attempt = GitHubClient.AttemptState(runAttempt: 1, status: nil, conclusion: nil, path: ".github/workflows/ci.yml",
                                                 headSha: String(repeating: "1", count: 40))
         let file = try #require(GitHubClient.WorkflowFile(attempt: attempt))
         await #expect(throws: reason) {
-            try await transport.client.workflowJobs(in: .init(id: 7, fullName: "owner/Project"), file: file,
-                                                     accessToken: "token", quota: .init())
+            try await transport.client.workflowJobs(in: 7, file: file, accessToken: "token", quota: .init())
         }
     }
 

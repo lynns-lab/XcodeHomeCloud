@@ -937,8 +937,7 @@ final class GitHubHostSettings {
 
     private func dependencies(for jobs: [ActionJob], attempt: GitHubClient.AttemptState, in repositoryID: Int,
                               accessToken: String?, quota: GitHubClient.QueueQuota) async -> ActionJobGraph {
-        guard let account, let repository = selectableRepositories.first(where: { $0.id == repositoryID }),
-              Checkout.validRepository(repository.fullName), let file = GitHubClient.WorkflowFile(attempt: attempt) else {
+        guard let account, let file = GitHubClient.WorkflowFile(attempt: attempt) else {
             return .unavailable("The host couldn’t identify a workflow file in this repository at the run’s commit.")
         }
         let key = WorkflowKey(account: account.id, repository: repositoryID, file: file)
@@ -953,7 +952,7 @@ final class GitHubHostSettings {
                     try await quota.check()
                     let definitions = try await self.authenticated(using: accessToken) { token in
                         guard self.accountGeneration == generation else { throw GitHubError.authenticationChanged }
-                        return try await self.client.workflowJobs(in: repository, file: file, accessToken: token, quota: quota)
+                        return try await self.client.workflowJobs(in: repositoryID, file: file, accessToken: token, quota: quota)
                     }
                     return .success(definitions)
                 } catch let failure as GitHubClient.WorkflowFailure {

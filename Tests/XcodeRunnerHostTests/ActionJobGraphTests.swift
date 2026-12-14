@@ -230,6 +230,25 @@ struct ActionJobGraphTests {
         #expect(graph.reason != nil)
     }
 
+    @Test func omitsNamesThatCouldComeFromAReusableWorkflowMatrix() throws {
+        let definitions = try WorkflowJobDefinitions.read("""
+            jobs:
+              call:
+                strategy:
+                  matrix:
+                    os: [macOS, iOS]
+                uses: ./.github/workflows/reusable.yml
+              other:
+                name: call (macOS) / check
+                needs: callback
+              callback:
+                runs-on: macos
+            """)
+        let jobs = [job(1, "call (macOS) / check"), job(2, "callback")]
+        let graph = ActionJobGraph.resolve(definitions: definitions, jobs: jobs)
+        #expect(graph.jobs.map(\.jobIDs) == [nil, nil, [2]])
+    }
+
     @MainActor @Test func selectingDependenciesFollowsMatrixJobsAndKeepsSelectionAcrossRefreshes() async throws {
         let definitions = try WorkflowJobDefinitions.read(workflow)
         let first = job(7, "Apple device SDK builds (iOS tvOS, Xcode 27)")

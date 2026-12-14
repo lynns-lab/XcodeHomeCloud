@@ -936,7 +936,7 @@ struct GitHubHostSettingsTests {
         #expect(requests.map { $0.value(forHTTPHeaderField: "If-None-Match") } == [nil, nil, nil, "\"attempt\"", "\"build\"", "\"empty\""])
     }
 
-    private let workflowPath = "/repos/owner/Project1/contents/.github/workflows/ci.yml"
+    private let workflowPath = "/repositories/1/contents/.github/workflows/ci.yml"
 
     private func workflowAttempt(_ path: String, sha: String = String(repeating: "a", count: 40),
                                  file: String = ".github/workflows/ci.yml") -> GitHubTestTransport.Reply {
