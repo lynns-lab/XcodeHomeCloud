@@ -24,7 +24,7 @@ struct PairedMac: Codable, Equatable, Identifiable, Sendable {
 /// The settings that this Mac last read from a Mac paired with it, and the changes being edited for that Mac.
 @MainActor @Observable
 final class PairedMacSettings {
-    /// The last report from Runs or All Runners, available after the dashboard switches to a Mac's settings.
+    /// Active work from the last report, in case the host cannot answer before removal.
     var lastRuns = RunReport(runs: [])
     private(set) var resourceHistory = RunnerMetricHistory()
     // Keep the draft's comparison baseline while the public service hides native settings.
@@ -942,13 +942,41 @@ final class PairedMacs: MacList {
         guard case .unpaired = reply else { throw HostLinkError.unexpectedReply }
     }
 
-    func removalImpact(of mac: ListedMac) -> String? {
+    private func removalEndpoint(for mac: PairedMac) async throws -> NWEndpoint {
+        if let endpoint = endpoints[mac.id] { return endpoint }
+        if browses, hasLegacyHosts { return try await RemoteOperationClient.find(mac) }
+        throw HostLinkError.unreachable("\(mac.name) was not found on the local network.")
+    }
+
+    /// Refreshes the report used by both removal dialogs. If no count is available, show why.
+    func checkRuns(on id: HostPairing.ID, beforeRemoving mac: ListedMac) async -> String? {
+        do {
+            guard let host = self.mac(id) else { throw CancellationError() }
+            let reply: HostLinkReply
+            if hasLegacyHosts {
+                // There is no selected host. Include finding this pairing in the same deadline as the read.
+                reply = try await HostLink.within(HostLink.requestTimeout) {
+                    let endpoint = try await self.removalEndpoint(for: host)
+                    return try await self.dashboardReply(.runs, from: host, at: endpoint)
+                }
+            } else {
+                reply = try await dashboardReply(.runs, from: host)
+            }
+            guard case .runs = reply else { throw HostLinkError.unexpectedReply }
+            return nil
+        } catch {
+            return "Couldn’t check for runs in progress on \(mac.name)."
+        }
+    }
+
+    func removalImpact(of mac: ListedMac) async -> String? {
         switch role {
         case .manager:
             guard let managingHost else { return nil }
             return managingHost.activeRuns.work(on: mac, among: listedMacs, hostName: name)
                 .message(on: mac.name, uncertain: true)
         case .dashboard:
+            let warning = await checkRuns(on: mac.id, beforeRemoving: mac)
             let jobs = dashboardJobs.jobs.filter { $0.host.id == mac.id }
             let count = jobs.count(where: \.canStop)
             var sentences: [String] = []
@@ -959,9 +987,9 @@ final class PairedMacs: MacList {
             let transfers = jobs.count { $0.stage == .receiving && $0.task?.isCancelled == false }
             if let message = InterruptedWork(transfers: transfers).message(uncertain: true) { sentences.append(message) }
             // A command has its own process. Its connection ends only if the host gets the request.
+            var other = InterruptedWork()
             if let report = settings[mac.id]?.lastRuns, status(of: mac.id) != .rejected {
                 let local = Set(jobs.map(\.id))
-                var other = InterruptedWork()
                 for run in report.runs where run.id.dashboard == mac.id && !local.contains(run.id) {
                     other.include(run)
                 }
@@ -969,8 +997,8 @@ final class PairedMacs: MacList {
                 other.uploads = report.distributions?.count {
                     $0.needsUploadAuthorization && ($0.stage == .preparing || $0.operatorID == mac.id)
                 } ?? 0
-                if let message = other.message(on: mac.name, uncertain: true) { sentences.append(message) }
             }
+            if let message = other.message(on: mac.name, uncertain: true) ?? warning { sentences.append(message) }
             return sentences.isEmpty ? nil : sentences.joined(separator: " ")
         }
     }
@@ -986,10 +1014,7 @@ final class PairedMacs: MacList {
             notice = Self.missingKeyNotice(on: mac.name, role: role)
         } else if status(of: id) != .rejected {
             do {
-                let endpoint: NWEndpoint
-                if let found = endpoints[id] { endpoint = found }
-                else if browses, hasLegacyHosts { endpoint = try await RemoteOperationClient.find(mac) }
-                else { throw HostLinkError.unreachable("\(mac.name) was not found on the local network.") }
+                let endpoint = try await removalEndpoint(for: mac)
                 try await unpair(mac, at: endpoint)
             } catch {
                 notice = "\(mac.name) could not be told: \(error.localizedDescription) \(Self.remainingAccess(for: role))"
@@ -1293,6 +1318,10 @@ final class PairedMacs: MacList {
         guard dashboardHost?.id == host.id, let endpoint = endpoints[host.id] else {
             throw HostLinkError.unreachable("\(host.name) was not found on the local network.")
         }
+        return try await dashboardReply(request, from: host, at: endpoint)
+    }
+
+    private func dashboardReply(_ request: HostLinkRequest, from host: PairedMac, at endpoint: NWEndpoint) async throws -> HostLinkReply {
         let answer = try await send(request, to: host, at: endpoint, timeout: request.replyTimeout)
         if case .refused(let reason) = answer { throw HostSettingsError(reason) }
         if case .runs(let report) = answer, !Task.isCancelled {

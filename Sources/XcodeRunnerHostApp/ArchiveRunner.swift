@@ -252,6 +252,8 @@ extension HostSettingsModel {
             defer { group.cancelAll() }
             let response: HostLinkReply
             var accepted = false
+            // The manager needs the final digest even after the workspace has been cleaned up.
+            defer { if accepted { archivesFromManager -= 1 } }
             do {
                 let slot = try await archiveSlot()
                 let digest = try await operations.withArchiveWorkspace { folder, _ in
@@ -261,7 +263,6 @@ extension HostSettingsModel {
                     try await reply(.archiveEvent(.accepted(supportsCancellation: true)))
                     accepted = true
                     archivesFromManager += 1
-                    defer { archivesFromManager -= 1 }
                     while true {
                         let request = try await HostLink.within(.seconds(60), next)
                         if case .distribution(.cancel(let id)) = request, id == job.runID { throw CancellationError() }

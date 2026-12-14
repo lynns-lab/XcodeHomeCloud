@@ -201,35 +201,41 @@ struct DistributionTests {
         }
     }
 
-    @Test func removingAHostWarnsUntilTheTestFlightUploadStarts() throws {
-        var archive = run()
-        let host = PairedMac(pairing: HostPairing(id: archive.operatorID, name: "Studio", key: Data(count: 32)), hostID: UUID())
+    @Test func removingAHostWarnsUntilTheTestFlightUploadStarts() async throws {
+        var report = RunReport(runs: [])
+        let (host, endpoint, listener) = try await distributionListener { request, reply, _ in
+            guard case .runs = request else { throw HostLinkError.unexpectedReply }
+            try await reply(.runs(report))
+        }
+        defer { listener.cancel() }
+        var archive = DistributionRun(plan: run().plan, operatorID: host.id)
         let store = MemorySecretStore()
         try store.write(JSONEncoder().encode([host]))
         let dashboard = PairedMacs(store: store, name: "Laptop", role: .dashboard, browses: false)
-        let settings = try #require(dashboard.settings(of: host.id))
-        func impact(_ run: DistributionRun) -> String? {
-            settings.lastRuns.distributions = [run]
-            return dashboard.removalImpact(of: host.listed)
+        await dashboard.checkStatus(of: host.id, at: endpoint)
+        func impact(_ run: DistributionRun) async -> String? {
+            report.distributions = [run]
+            return await dashboard.removalImpact(of: host.listed)
         }
 
         let warning = "1 TestFlight upload may stop."
-        #expect(impact(archive) == nil)
+        #expect(await impact(archive) == nil)
         archive.plan.delivery = .standard
-        #expect(impact(archive) == warning)
+        #expect(await impact(archive) == warning)
         archive.stage = .preparing
-        #expect(impact(archive) == warning)
+        #expect(await impact(archive) == warning)
         archive.stage = .sending
-        #expect(impact(archive) == nil)
+        #expect(await impact(archive) == nil)
 
         var other = run()
         other.plan.delivery = .internalOnly
-        #expect(impact(other) == nil)
+        #expect(await impact(other) == nil)
         // This dashboard can request an upload of another dashboard's archive, even on the first attempt.
         other.stage = .preparing
-        #expect(impact(other) == warning)
+        #expect(await impact(other) == warning)
         other.attempts = 1
-        #expect(impact(other) == warning)
+        #expect(await impact(other) == warning)
+        await dashboard.shutDown()
     }
 
     @Test func archiveShowsWaitReasonsAndRunnerBeforeCompletion() async throws {
@@ -524,7 +530,36 @@ struct DistributionTests {
         }
     }
 
-    private func archiveRunner(at root: URL, activities: RunActivityCounter = RunActivityCounter(), script: String) async throws
+    @Test func aRunnerCountsAnArchiveUntilItRepliesWithTheDigest() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let activities = RunActivityCounter()
+        var confirmation: String?
+        let (runner, source, mac, endpoint, listener) = try await archiveRunner(at: root, activities: activities, script: """
+        app=App.xcarchive/Products/Applications/Project.app
+        mkdir -p "$app"
+        cat > "$app/Info.plist" <<'EOF'
+        {
+            CFBundleIdentifier = "app.test";
+            CFBundleShortVersionString = "1.0";
+            CFBundleVersion = "3";
+            DTPlatformName = "iphoneos";
+        }
+        EOF
+        """) { runner in
+            confirmation = runner.quitConsequence(githubJobs: 0, dashboardJobs: DashboardJobs())
+            #expect(runner.management.stopManagementConsequence.hasPrefix("1 archive will stop."))
+        }
+        defer { listener.cancel() }
+        _ = try await LocalDistributionService.remote(ArchiveJob(run().plan), source: source, to: root.appending(path: "result"),
+                                                      mac: mac, endpoint: endpoint) { _ in }
+        #expect(confirmation == "1 archive will stop. Quitting stops runner services and public VMs on this Mac.")
+        try await waitUntil { activities.active == 0 }
+        #expect(runner.quitConsequence(githubJobs: 0, dashboardJobs: DashboardJobs()) == nil)
+    }
+
+    private func archiveRunner(at root: URL, activities: RunActivityCounter = RunActivityCounter(), script: String,
+                               beforeFinish: @escaping @MainActor @Sendable (HostSettingsModel) -> Void = { _ in }) async throws
         -> (HostSettingsModel, URL, PairedMac, NWEndpoint, Task<Void, any Error>) {
         let installation = HostInstallation(homeDirectory: root)
         let runner = HostSettingsModel(installation: installation,
@@ -549,6 +584,7 @@ struct DistributionTests {
             guard case .buildArchive(let job) = request else { throw HostLinkError.unexpectedReply }
             try await runner.acceptArchive(job, xcodebuild: tool.path, next: next) { response in
                 #expect(activities.active == 1)
+                if case .archiveEvent(.finished) = response { await beforeFinish(runner) }
                 try await reply(response)
             }
         }

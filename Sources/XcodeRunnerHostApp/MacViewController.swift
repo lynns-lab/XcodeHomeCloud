@@ -48,7 +48,7 @@ struct MacPaneView: View {
                         StorageSection(model: model, report: report, draft: draft)
                     }
                 }
-                if model.canRemove, let mac = model.listedMac { RemovalSection(model: model, mac: mac) }
+                if let mac = model.removalCandidate { RemovalSection(model: model, mac: mac) }
             }
             .formStyle(.grouped)
         }
@@ -513,18 +513,32 @@ private struct VolumeUsageRow: View {
 private struct RemovalSection: View {
     let model: MacPaneModel
     let mac: ListedMac
+    @State private var checking = false
     @State private var consequence: String?
 
     var body: some View {
+        // A settings refresh can lose contact with the host while we check for runs.
+        if model.canRemove || checking || consequence != nil { section }
+    }
+
+    private var section: some View {
         Section {
             HStack {
                 Spacer()
-                Button(model.isRemoving ? "Removing…" : "Remove Mac…", role: .destructive) { consequence = model.removalConsequence }
-                    .disabled(model.isRemoving)
+                if checking { ProgressView("Checking runs…").controlSize(.small) }
+                Button(model.isRemoving ? "Removing…" : "Remove Mac…", role: .destructive) { checking = true }
+                    .disabled(checking || model.isRemoving)
                     .accessibilityIdentifier("remove-mac")
             }
         } footer: {
             Text("If \(mac.name) can’t be reached, finish disconnecting on that Mac. Runner services on \(mac.name) keep running.")
+        }
+        .task(id: checking) {
+            guard checking else { return }
+            let message = await model.removalConsequence()
+            guard !Task.isCancelled else { return }
+            checking = false
+            consequence = message
         }
         .confirmationDialog("Remove \(mac.name)?", isPresented: Binding(
             get: { consequence != nil }, set: { if !$0 { consequence = nil } }

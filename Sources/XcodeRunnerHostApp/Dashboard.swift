@@ -747,7 +747,8 @@ struct NoMacsView: View {
     let canPairHost: @MainActor () -> Bool
     let addMac: @MainActor () -> Void
 
-    @State private var confirming: PairedMac?
+    @State private var checking: PairedMac?
+    @State private var confirming: (mac: PairedMac, message: String)?
 
     var body: some View {
         ContentUnavailableView {
@@ -762,19 +763,27 @@ struct NoMacsView: View {
             if let message = pairing.paneMessage { ErrorText(message) }
         } actions: {
             if pairing.hasLegacyHosts {
-                Menu("Disconnect Host…") {
+                Menu(checking == nil ? "Disconnect Host…" : "Checking runs…") {
                     ForEach(pairing.macs) { mac in
-                        Button("\(mac.name) (\(mac.id.uuidString))") { confirming = mac }
+                        Button("\(mac.name) (\(mac.id.uuidString))") { checking = mac }
                     }
                 }
-                .disabled(pairing.isDisconnectingLegacyHost)
-                .confirmationDialog("Disconnect \(confirming?.name ?? "Host")?", isPresented: Binding(
-                    get: { confirming != nil }, set: { if !$0 { confirming = nil } }
-                ), presenting: confirming) { mac in
-                    Button("Disconnect", role: .destructive) { Task { await pairing.remove(mac.id) } }
-                } message: { mac in
+                .disabled(checking != nil || pairing.isDisconnectingLegacyHost)
+                .task(id: checking) {
+                    guard let mac = checking else { return }
+                    let impact = await pairing.removalImpact(of: mac.listed)
+                    guard !Task.isCancelled else { return }
+                    checking = nil
+                    guard pairing.macs.contains(mac) else { return }
                     let pairingAgain = "To connect to this host again, you will need to pair the Macs again."
-                    Text([pairing.removalImpact(of: mac.listed), pairingAgain].compactMap { $0 }.joined(separator: " "))
+                    confirming = (mac, [impact, pairingAgain].compactMap { $0 }.joined(separator: " "))
+                }
+                .confirmationDialog("Disconnect \(confirming?.mac.name ?? "Host")?", isPresented: Binding(
+                    get: { confirming != nil }, set: { if !$0 { confirming = nil } }
+                ), presenting: confirming) { confirmation in
+                    Button("Disconnect", role: .destructive) { Task { await pairing.remove(confirmation.mac.id) } }
+                } message: { confirmation in
+                    Text(confirmation.message)
                 }
             } else if canPairHost(), pairing.macs.isEmpty {
                 Button("Pair Host…", action: addMac).buttonStyle(.borderedProminent)

@@ -1572,6 +1572,14 @@ struct HostPairingTests {
         try store.write(JSONEncoder().encode([keep, disconnect]))
         dashboard.reload()
         #expect(dashboard.dashboardHost == nil)
+        let host = try await listener(key: keep.pairing.symmetricKey, identity: keep.id.uuidString) { request, reply, _ in
+            guard case .runs = request else { return try await reply(.refused("No settings.")) }
+            try await reply(.runs(RunReport(runs: [])))
+        }
+        defer { host.task.cancel() }
+        await dashboard.checkStatus(of: keep.id, at: host.endpoint)
+        #expect(await dashboard.removalImpact(of: keep.listed) == nil)
+        #expect(await dashboard.removalImpact(of: disconnect.listed) == "Couldn’t check for runs in progress on Former Host.")
         await dashboard.remove(disconnect.id)
         #expect(dashboard.dashboardHost == keep)
         let window = DashboardWindowModel(pairing: dashboard)
@@ -1646,6 +1654,57 @@ struct HostPairingTests {
         await second.shutDown()
     }
 
+    @Test func removalChecksRunsOnTheHostAndKeepsTheLastCountIfItStopsAnswering() async throws {
+        let host = PairedMac(pairing: HostPairing(id: UUID(), name: "Studio", key: Data(count: 32)), hostID: UUID())
+        let store = MemorySecretStore()
+        try store.write(JSONEncoder().encode([host]))
+        let dashboard = PairedMacs(store: store, name: "Laptop", role: .dashboard, browses: false)
+        let pane = MacPaneModel(macs: dashboard, id: host.id, removed: {})
+        let pairing = "This Mac will disconnect from Studio. To show it again, pair the Macs again."
+        let unknown = "Couldn’t check for runs in progress on Studio. " + pairing
+        #expect(await pane.removalConsequence() == unknown)
+
+        let operation = RemoteOperation(repository: "App", name: "App", directory: "", command: .xcode(.init(.test)))
+        var active = HostRun(operation: operation, dashboard: host.pairing)
+        active.state = .running
+        let reads = Mutex(0)
+        let resume = AsyncStream<Void>.makeStream()
+        let server = try await listener(key: host.pairing.symmetricKey, identity: host.id.uuidString) { [active] request, reply, _ in
+            guard case .runs = request else { return try await reply(.refused("No settings.")) }
+            let read = reads.withLock { count in count += 1; return count }
+            switch read {
+            case 1: try await reply(.runs(RunReport(runs: [])))
+            case 2:
+                for await _ in resume.stream {}
+                try await reply(.runs(RunReport(runs: [active])))
+            default: try await reply(.refused("Run history unavailable."))
+            }
+        }
+        defer { server.task.cancel() }
+        await dashboard.checkStatus(of: host.id, at: server.endpoint)
+        _ = try await dashboard.dashboardReply(.runs, from: host)
+        var shown = false
+        let checking = Task {
+            defer { shown = true }
+            return await pane.removalConsequence()
+        }
+        try await waitUntil { shown || reads.withLock { $0 } == 2 }
+        #expect(!shown)
+        resume.continuation.finish()
+        let warning = "1 run on Studio may stop. " + pairing
+        #expect(await checking.value == warning)
+        #expect(await pane.removalConsequence() == warning)
+        #expect(reads.withLock { $0 } == 3)
+
+        let manager = PairedMacs(store: store, name: "Manager", role: .manager, browses: false)
+        await manager.checkStatus(of: host.id, at: server.endpoint)
+        let runner = MacPaneModel(macs: manager, id: host.id, removed: {})
+        #expect(await runner.removalConsequence() == "This Mac will stop managing Studio. To manage it again, pair the Macs again.")
+        #expect(reads.withLock { $0 } == 3)
+        await manager.shutDown()
+        await dashboard.shutDown()
+    }
+
     @Test func removalCountsOnlyRunsUsingTheSelectedPairing() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -1655,14 +1714,16 @@ struct HostPairingTests {
         let dashboard = PairedMacs(store: MemorySecretStore(), name: "Laptop", role: .dashboard, browses: false)
         let shown = try await pair(dashboard, with: host.management)
         try await waitUntil { host.management.ports[shown.id] != nil }
-        await dashboard.checkStatus(of: shown.id, at: try local(host.management.ports[shown.id]))
+        let endpoint = try local(host.management.ports[shown.id])
+        await dashboard.checkStatus(of: shown.id, at: endpoint)
         let laptop = try #require(host.management.dashboards.first)
         let other = HostPairing(id: UUID(), name: "Laptop", key: Data())
         let operation = RemoteOperation(repository: "App", name: "App", directory: "", command: .xcode(.init(.test)))
         let history = host.operations.history
         let pane = MacPaneModel(macs: host.managedMacs, id: managed.id, removed: {})
         let pairing = "This Mac will stop managing Mini. To manage it again, pair the Macs again."
-        #expect(pane.removalConsequence == pairing)
+        #expect(await pane.removalConsequence() == pairing)
+        _ = try await dashboard.dashboardReply(.runs, from: shown)
         let queued = history.begin(HostRun(operation: operation, dashboard: laptop))
         var local = HostRun(operation: operation, dashboard: other)
         local.state = .running
@@ -1672,17 +1733,24 @@ struct HostPairingTests {
         forwarded.runnerID = managed.id
         forwarded.runner = "Before renaming"
         history.begin(forwarded)
-        #expect(pane.removalConsequence == "1 run on Mini may stop. " + pairing)
+        #expect(await pane.removalConsequence() == "1 run on Mini may stop. " + pairing)
         #expect(host.management.removalConsequence(of: laptop) ==
             "1 run will stop. 1 queued run will be cancelled. Laptop can no longer connect to this Mac. To show this Mac there again, pair the Macs again.")
-        _ = try await dashboard.dashboardReply(.runs, from: shown)
-        #expect(dashboard.removalImpact(of: shown.listed) == "1 run on Studio may stop. 1 queued run may be cancelled.")
         let relay = dashboard.macsManaged(by: shown.id)
         let throughHost = MacPaneModel(macs: relay, id: managed.id, relay: (dashboard, shown.id), removed: {})
-        #expect(throughHost.removalConsequence == "1 run on Mini may stop. Studio will stop managing Mini. To manage it again, pair the Macs again.")
+        let relayedPairing = "Studio will stop managing Mini. To manage it again, pair the Macs again."
+        #expect(await throughHost.removalConsequence() == "1 run on Mini may stop. " + relayedPairing)
+        #expect(await dashboard.removalImpact(of: shown.listed) == "1 run on Studio may stop. 1 queued run may be cancelled.")
         history.interrupt(queued)
         history.interrupt(forwarded.id)
-        #expect(pane.removalConsequence == pairing)
+        #expect(await throughHost.removalConsequence() == relayedPairing)
+        dashboard.browsingStateChanged(.waiting(.posix(.ENETDOWN)))
+        #expect(!throughHost.canRemove)
+        #expect(throughHost.removalCandidate == managed.listed)
+        #expect(await throughHost.removalConsequence() == "Couldn’t check for runs in progress on Mini. " + relayedPairing)
+        dashboard.browsingStateChanged(.ready)
+        await dashboard.checkStatus(of: shown.id, at: endpoint)
+        #expect(await pane.removalConsequence() == pairing)
         #expect(host.management.removalConsequence(of: laptop) ==
             "Laptop can no longer connect to this Mac. To show this Mac there again, pair the Macs again.")
         let second = HostManagement(store: MemorySecretStore(), name: "Worker", advertises: false)
@@ -2368,6 +2436,7 @@ struct HostPairingTests {
             #expect(pane.publicVM?.repository == repository.fullName)
             #expect(pane.publicVM?.state == state)
             #expect(pane.report == nil && !pane.showsSave && !pane.canRemove)
+            #expect(pane.removalCandidate == nil)
         }
         #expect(pane.publicVM?.details == nil)
         let first = sampler.sample()
@@ -3160,18 +3229,17 @@ struct HostPairingTests {
         let pairing = PairedMacs(store: store, name: "Dashboard", role: .dashboard, browses: false)
         let pane = MacPaneModel(macs: pairing, id: shown.id, removed: {})
         let disconnect = "This Mac will disconnect from \(shown.name). To show it again, pair the Macs again."
-        #expect(pane.removalConsequence == disconnect)
+        await pairing.checkStatus(of: shown.id, at: endpoint)
+        #expect(await pane.removalConsequence() == disconnect)
         let test = pairing.dashboardJobs.submit(again, to: shown, installation: installation, endpoint: { _ in endpoint })
         defer { test.stop() }
         try await waitUntil { test.output.contains("started") }
         #expect(test.output.contains("-only-testing:AppTests"))
-        await pairing.checkStatus(of: shown.id, at: endpoint)
-        _ = try await pairing.dashboardReply(.runs, from: shown)
-        #expect(pane.removalConsequence == "1 run you started on \(shown.name) will stop. " + disconnect)
+        #expect(await pane.removalConsequence() == "1 run you started on \(shown.name) will stop. " + disconnect)
         let second = pairing.dashboardJobs.submit(again, to: shown, installation: installation, endpoint: { _ in endpoint })
-        #expect(pane.removalConsequence == "2 runs you started on \(shown.name) will stop. " + disconnect)
+        #expect(await pane.removalConsequence() == "2 runs you started on \(shown.name) will stop. " + disconnect)
         second.stop()
-        #expect(pane.removalConsequence == "1 run you started on \(shown.name) will stop. " + disconnect)
+        #expect(await pane.removalConsequence() == "1 run you started on \(shown.name) will stop. " + disconnect)
         store.remove()
         pairing.reload()
         await pairing.shutDown()
@@ -3274,9 +3342,7 @@ struct HostPairingTests {
 
             Quitting stops runner services and public VMs on this Mac.
             """)
-        #expect(dashboard.removalImpact(of: shown.listed) == "1 result transfer may stop.")
-        _ = try await dashboard.dashboardReply(.runs, from: shown)
-        #expect(dashboard.removalImpact(of: shown.listed) == "1 result transfer may stop.")
+        #expect(await dashboard.removalImpact(of: shown.listed) == "1 result transfer may stop.")
         await dashboard.remove(shown.id)
         #expect(host.management.dashboards.isEmpty)
         try await waitUntil { job.task == nil }

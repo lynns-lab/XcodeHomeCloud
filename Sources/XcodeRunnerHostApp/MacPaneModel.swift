@@ -426,17 +426,23 @@ final class MacPaneModel: PaneSaving {
 
     // MARK: Removal
 
-    /// Whether the pairing with the Mac can be ended here.
-    var canRemove: Bool { listedMac != nil && relayAnswers && (publicVM == nil || publicVM?.state == .offline) }
+    /// A public runner must go offline before its pairing can be removed.
+    var removalCandidate: ListedMac? {
+        if let vm = paired?.publicVM, vm.state != .offline { return nil }
+        return listedMac
+    }
+
+    var canRemove: Bool { removalCandidate != nil && relayAnswers }
 
     /// What ending the pairing changes, for the question that confirms it.
-    var removalConsequence: String {
+    func removalConsequence() async -> String {
         guard case .listed(let macs, _) = source, let mac = listedMac else { return "" }
         let pairing = switch macs.role {
         case .manager: "\(macs.pairedWith.subject) will stop managing \(mac.name). To manage it again, pair the Macs again."
         case .dashboard: "This Mac will disconnect from \(mac.name). To show it again, pair the Macs again."
         }
-        return [macs.removalImpact(of: mac), pairing].compactMap { $0 }.joined(separator: " ")
+        let impact = await macs.removalImpact(of: mac)
+        return [impact, pairing].compactMap { $0 }.joined(separator: " ")
     }
 
     /// Ends the pairing with the Mac.
