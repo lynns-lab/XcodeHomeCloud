@@ -125,7 +125,7 @@ final class RunBrowser {
             guard !Task.isCancelled else { return }
             do {
                 let request = HostLinkRequest.actions(repository: source.repository.id, attempt: nil)
-                guard case .actionRuns(let list) = try await pairing.dashboardReply(request, from: host) else {
+                guard case .actionRuns(let list, _, _) = try await pairing.dashboardReply(request, from: host) else {
                     throw HostLinkError.unexpectedReply
                 }
                 try Task.checkCancellation()

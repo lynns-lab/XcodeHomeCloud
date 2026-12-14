@@ -113,13 +113,19 @@ struct GitHubClient: Sendable {
 
     /// One account's background pages. Authorization uses the normal transport directly.
     actor QueueQuota {
-        private var resumeAfter = Date.distantPast
+        struct Pause: Error { let until: Date }
+
+        private(set) var resumeAfter = Date.distantPast
         private var tail: Task<Void, Never>?
         private var accountDelay: TimeInterval = 0
         private var secondaryDelays: [Int: TimeInterval] = [:]
         private let now: @Sendable () -> Date
 
         init(now: @escaping @Sendable () -> Date = { Date() }) { self.now = now }
+
+        func check() throws {
+            guard now() >= resumeAfter else { throw Pause(until: resumeAfter) }
+        }
 
         func finishedRead(in repository: Int) {
             if now() >= resumeAfter {
@@ -130,19 +136,20 @@ struct GitHubClient: Sendable {
 
         func read(_ request: URLRequest, repository: Int, timeline: GitHubJobTimeline?,
                   transport: @escaping Transport) async throws -> (Data, HTTPURLResponse) {
+            try Task.checkCancellation()
             let previous = tail
             let page = Task {
                 await previous?.value
                 try Task.checkCancellation()
-                guard now() >= resumeAfter else { throw GitHubError.queueReadPaused(until: resumeAfter) }
-                var entry = GitHubJobTimeline.Entry(event: .queueRead, workload: "all", repositoryID: repository)
-                entry.queueReadResult = .failed
-                defer { timeline?.record(entry) }
+                try check()
+                var entry = timeline.map { _ in GitHubJobTimeline.Entry(event: .queueRead, workload: "all", repositoryID: repository) }
+                entry?.queueReadResult = .failed
+                defer { if let entry { timeline?.record(entry) } }
                 let (data, rawResponse) = try await transport(request)
                 guard let response = rawResponse as? HTTPURLResponse else { throw GitHubError.invalidResponse }
-                entry.httpStatus = response.statusCode
-                if response.statusCode == 304 { entry.queueReadResult = .unchanged }
-                else if (200..<300).contains(response.statusCode) { entry.queueReadResult = .fetched }
+                entry?.httpStatus = response.statusCode
+                if response.statusCode == 304 { entry?.queueReadResult = .unchanged }
+                else if (200..<300).contains(response.statusCode) { entry?.queueReadResult = .fetched }
                 try observe(response, data: data, repository: repository)
                 return (data, response)
             }
@@ -169,7 +176,7 @@ struct GitHubClient: Sendable {
                 accountDelay = min(3600, max(1, delay) * 2)
                 secondaryDelays[repository] = accountDelay
             }
-            throw GitHubError.queueReadPaused(until: resumeAfter)
+            throw Pause(until: resumeAfter)
         }
     }
 
@@ -211,8 +218,8 @@ struct GitHubClient: Sendable {
 
     struct QueueSnapshot: Sendable {
         var jobs: [GitHubQueuedJob] = []
-        fileprivate var runPages: [URL: Page<QueueRun>] = [:]
-        fileprivate var jobPages: [URL: Page<QueueJob>] = [:]
+        fileprivate var runPages: [URL: Page<[QueueRun]>] = [:]
+        fileprivate var jobPages: [URL: Page<[QueueJob]>] = [:]
     }
 
     fileprivate struct QueueRun: Decodable, Sendable {
@@ -231,6 +238,17 @@ struct GitHubClient: Sendable {
 
     func queuedJobs(repositoryID: Int, accessToken: String, quota: QueueQuota,
                     previous: QueueSnapshot = .init(), timeline: GitHubJobTimeline? = nil) async throws -> QueueSnapshot {
+        let source = ReadSource(quota: quota, repository: repositoryID, timeline: timeline)
+        do {
+            let snapshot = try await readQueue(source, accessToken: accessToken, previous: previous)
+            await quota.finishedRead(in: repositoryID)
+            return snapshot
+        } catch let pause as QueueQuota.Pause {
+            throw GitHubError.queueReadPaused(until: pause.until)
+        }
+    }
+
+    private func readQueue(_ source: ReadSource, accessToken: String, previous: QueueSnapshot) async throws -> QueueSnapshot {
         struct Runs: Decodable { let workflow_runs: [QueueRun] }
         struct Job: Decodable {
             let id: Int64
@@ -242,8 +260,7 @@ struct GitHubClient: Sendable {
         struct Jobs: Decodable { let jobs: [Job] }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
-        let path = "repositories/\(repositoryID)/actions/runs"
-        let source = QueueSource(quota: quota, repository: repositoryID, timeline: timeline)
+        let path = "repositories/\(source.repository)/actions/runs"
         var snapshot = QueueSnapshot()
         var runs: [Int64: QueueRun] = [:]
         // An active run can already have completed siblings, or jobs waiting on an environment or concurrency group.
@@ -279,7 +296,6 @@ struct GitHubClient: Sendable {
                                            queuedAt: job.createdAt, labels: job.labels, name: job.name))
             }
         }
-        await quota.finishedRead(in: repositoryID)
         snapshot.jobs.sort(by: GitHubQueuedJob.oldestFirst)
         return snapshot
     }
@@ -432,31 +448,28 @@ struct GitHubClient: Sendable {
         ])
     }
 
-    fileprivate struct Page<Element: Sendable>: Sendable {
-        let contents: [Element]
+    struct Page<Contents: Sendable>: Sendable {
+        let contents: Contents
         let next: Bool
         let etag: String?
     }
 
-    private struct QueueSource {
+    private struct ReadSource {
         let quota: QueueQuota
         let repository: Int
         let timeline: GitHubJobTimeline?
     }
 
     private func pages<Element: Sendable>(
-        path: String, accessToken: String, cachePolicy: URLRequest.CachePolicy = .useProtocolCachePolicy,
-        decode: (Data) throws -> [Element]
+        path: String, accessToken: String, decode: (Data) throws -> [Element]
     ) async throws -> [Element] {
-        var unused: [URL: Page<Element>] = [:]
-        return try await pages(path: path, accessToken: accessToken, source: nil, previous: [:], saving: &unused,
-                               cachePolicy: cachePolicy, decode: decode)
+        var unused: [URL: Page<[Element]>] = [:]
+        return try await pages(path: path, accessToken: accessToken, source: nil, previous: [:], saving: &unused, decode: decode)
     }
 
     private func pages<Element: Sendable>(
-        path: String, accessToken: String, query: [URLQueryItem] = [], source: QueueSource?,
-        previous: [URL: Page<Element>], saving: inout [URL: Page<Element>],
-        cachePolicy: URLRequest.CachePolicy = .useProtocolCachePolicy, decode: (Data) throws -> [Element]
+        path: String, accessToken: String, query: [URLQueryItem] = [], source: ReadSource?,
+        previous: [URL: Page<[Element]>], saving: inout [URL: Page<[Element]>], decode: (Data) throws -> [Element]
     ) async throws -> [Element] {
         var all: [Element] = []
         var page = 1
@@ -464,33 +477,35 @@ struct GitHubClient: Sendable {
             var components = URLComponents(url: URL(string: "https://api.github.com/")!.appending(path: path), resolvingAgainstBaseURL: false)!
             components.queryItems = query + [URLQueryItem(name: "per_page", value: "100"), URLQueryItem(name: "page", value: String(page))]
             let url = components.url!
-            var request = apiRequest(url: url, accessToken: accessToken)
-            let cached = previous[url]
-            let result: Page<Element>
-            let (data, response): (Data, HTTPURLResponse)
-            if let source {
-                request.cachePolicy = .reloadIgnoringLocalCacheData
-                request.setValue(cached?.etag, forHTTPHeaderField: "If-None-Match")
-                (data, response) = try await source.quota.read(request, repository: source.repository,
-                                                             timeline: source.timeline, transport: transport)
-            } else {
-                request.cachePolicy = cachePolicy
-                (data, response) = try await self.request(request)
-            }
-            let next = response.value(forHTTPHeaderField: "Link").map { $0.contains("rel=\"next\"") }
-            let etag = response.value(forHTTPHeaderField: "ETag")
-            if response.statusCode == 304, let cached {
-                // A 304 can update the pagination metadata or omit it entirely.
-                result = Page(contents: cached.contents, next: next ?? cached.next, etag: etag ?? cached.etag)
-            } else {
-                try checkStatus(response, data: data)
-                result = Page(contents: try decode(data), next: next ?? false, etag: etag)
-            }
+            let result = try await self.page(url, accessToken: accessToken, source: source, previous: previous[url], decode: decode)
             if source != nil, result.etag != nil { saving[url] = result }
             all.append(contentsOf: result.contents)
             guard result.next else { return all }
             page += 1
         }
+    }
+
+    private func page<Contents: Sendable>(
+        _ url: URL, accessToken: String, source: ReadSource?, previous: Page<Contents>?, decode: (Data) throws -> Contents
+    ) async throws -> Page<Contents> {
+        var request = apiRequest(url: url, accessToken: accessToken)
+        let (data, response): (Data, HTTPURLResponse)
+        if let source {
+            request.cachePolicy = .reloadIgnoringLocalCacheData
+            request.setValue(previous?.etag, forHTTPHeaderField: "If-None-Match")
+            (data, response) = try await source.quota.read(request, repository: source.repository,
+                                                         timeline: source.timeline, transport: transport)
+        } else {
+            (data, response) = try await self.request(request)
+        }
+        let next = response.value(forHTTPHeaderField: "Link").map { $0.contains("rel=\"next\"") }
+        let etag = response.value(forHTTPHeaderField: "ETag")
+        if response.statusCode == 304, let previous {
+            // A 304 can update the pagination metadata or omit it entirely.
+            return Page(contents: previous.contents, next: next ?? previous.next, etag: etag ?? previous.etag)
+        }
+        try checkStatus(response, data: data)
+        return Page(contents: try decode(data), next: next ?? false, etag: etag)
     }
 
     private func api<Result: Decodable>(
@@ -526,27 +541,61 @@ struct GitHubClient: Sendable {
         return branch.commit.sha
     }
 
-    func actionRuns(in repository: Int, accessToken: String) async throws -> [ActionRun] {
-        struct Listing: Decodable { let workflowRuns: [ActionRun] }
-        let url = URL(string: "https://api.github.com/")!.appending(path: "repositories/\(repository)/actions/runs")
-            .appending(queryItems: [.init(name: "per_page", value: "30")])
-        var request = apiRequest(url: url, accessToken: accessToken)
-        request.cachePolicy = .reloadIgnoringLocalCacheData
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
-        decoder.keyDecodingStrategy = .convertFromSnakeCase
-        return try decoder.decode(Listing.self, from: await self.request(request).0).workflowRuns
+    struct AttemptState: Decodable, Sendable {
+        let runAttempt: Int?
+        let status: String?
+        let conclusion: String?
     }
 
-    func actionJobs(in repository: Int, run: Int64, attempt: Int?, accessToken: String) async throws -> [ActionJob] {
-        struct Listing: Decodable { let jobs: [ActionJob] }
-        let suffix = attempt.map { "/attempts/\($0)" } ?? ""
-        let path = "repositories/\(repository)/actions/runs/\(run)\(suffix)/jobs"
+    enum ActionSnapshot: Sendable {
+        case runs(Page<[ActionRun]>)
+        case jobs([ActionJob], attempt: Page<AttemptState>, pages: [URL: Page<[ActionJob]>])
+    }
+
+    func actions(in repository: Int, attempt: ActionAttempt?, accessToken: String, quota: QueueQuota,
+                 previous: ActionSnapshot?) async throws -> ActionSnapshot {
+        let path = "repositories/\(repository)/actions/runs"
+        let base = URL(string: "https://api.github.com/")!
+        let source = ReadSource(quota: quota, repository: repository, timeline: nil)
         let decoder = JSONDecoder()
         decoder.keyDecodingStrategy = .convertFromSnakeCase
-        return try await pages(path: path, accessToken: accessToken, cachePolicy: .reloadIgnoringLocalCacheData) {
-            try decoder.decode(Listing.self, from: $0).jobs
+        decoder.dateDecodingStrategy = .custom { decoder in
+            let value = try decoder.singleValueContainer().decode(String.self)
+            if let date = try? Date(value, strategy: Date.ISO8601FormatStyle(includingFractionalSeconds: true)) { return date }
+            return try Date(value, strategy: .iso8601)
         }
+        let snapshot: ActionSnapshot
+        if let attempt {
+            struct Listing: Decodable { let jobs: [ActionJob] }
+            var lastState: Page<AttemptState>?
+            var lastPages: [URL: Page<[ActionJob]>] = [:]
+            if case .jobs(_, let state, let pages) = previous {
+                lastState = state
+                lastPages = pages
+            }
+            func runPath(_ number: Int?) -> String {
+                path + "/\(attempt.run)" + (number.map { "/attempts/\($0)" } ?? "")
+            }
+            // Read the attempt first. All visible jobs can finish before GitHub creates their dependents.
+            let state = try await page(base.appending(path: runPath(attempt.number)), accessToken: accessToken,
+                                       source: source, previous: lastState) { try decoder.decode(AttemptState.self, from: $0) }
+            // Pin a request for the latest attempt to the one we just read, even if a rerun starts mid-read.
+            let jobsPath = runPath(attempt.number ?? state.contents.runAttempt) + "/jobs"
+            var jobPages: [URL: Page<[ActionJob]>] = [:]
+            let jobs = try await pages(path: jobsPath, accessToken: accessToken, source: source,
+                                       previous: lastPages, saving: &jobPages) { try decoder.decode(Listing.self, from: $0).jobs }
+            snapshot = .jobs(jobs, attempt: state, pages: jobPages)
+        } else {
+            struct Listing: Decodable { let workflowRuns: [ActionRun] }
+            var lastPage: Page<[ActionRun]>?
+            if case .runs(let runs) = previous { lastPage = runs }
+            let url = base.appending(path: path).appending(queryItems: [.init(name: "per_page", value: "30")])
+            snapshot = .runs(try await page(url, accessToken: accessToken, source: source, previous: lastPage) {
+                try decoder.decode(Listing.self, from: $0).workflowRuns
+            })
+        }
+        await quota.finishedRead(in: repository)
+        return snapshot
     }
 
     private func apiRequest(url: URL, accessToken: String?) -> URLRequest {

@@ -124,6 +124,31 @@ struct GitHubClientTests {
         if case .queuedJobs(let jobs) = decoded { #expect(jobs.isEmpty) }
     }
 
+    @Test func actionsRepliesRemainCompatibleWithPeersWithoutRefreshTiming() throws {
+        enum PreviousReply: Codable {
+            case actionRuns([ActionRun])
+            case actionJobs([ActionJob])
+        }
+        let encoder = JSONEncoder()
+        let decoder = JSONDecoder()
+        let runs = try decoder.decode(HostLinkReply.self, from: encoder.encode(PreviousReply.actionRuns([])))
+        let jobs = try decoder.decode(HostLinkReply.self, from: encoder.encode(PreviousReply.actionJobs([])))
+        guard case .actionRuns(let list, let refresh, let readAt) = runs,
+              case .actionJobs(let details, let status, let conclusion, let next, let checked) = jobs else {
+            throw HostLinkError.unexpectedReply
+        }
+        #expect(list.isEmpty && refresh == nil && readAt == nil)
+        #expect(details.isEmpty && status == nil && conclusion == nil && next == nil && checked == nil)
+
+        let newRuns = HostLinkReply.actionRuns([], refreshAfter: 30, readAt: Date())
+        let newJobs = HostLinkReply.actionJobs([], status: "in_progress", refreshAfter: 10, readAt: Date())
+        guard case .actionRuns(let oldRuns) = try decoder.decode(PreviousReply.self, from: encoder.encode(newRuns)),
+              case .actionJobs(let oldJobs) = try decoder.decode(PreviousReply.self, from: encoder.encode(newJobs)) else {
+            throw HostLinkError.unexpectedReply
+        }
+        #expect(oldRuns.isEmpty && oldJobs.isEmpty)
+    }
+
     @Test func backgroundQueueReadsLeaveQuotaForRunnerRegistration() async throws {
         let reset = String(Int(Date().timeIntervalSince1970) + 3600)
         let path = "/repositories/7/actions/runs"

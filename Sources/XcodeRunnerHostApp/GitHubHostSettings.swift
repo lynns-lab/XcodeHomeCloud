@@ -56,6 +56,46 @@ final class GitHubHostSettings {
     @ObservationIgnored private var queueReads: [Int: QueueRead] = [:]
     @ObservationIgnored private var queueSnapshots: [Int: GitHubClient.QueueSnapshot] = [:]
     private var queueAccessDenied: Set<Int> = []
+
+    private struct ActionKey: Hashable {
+        let repository: Int
+        let attempt: ActionAttempt?
+    }
+
+    private struct CachedActions {
+        let snapshot: GitHubClient.ActionSnapshot
+        let checked: ContinuousClock.Instant
+        let readAt = Date()
+
+        func remaining(at now: ContinuousClock.Instant, repositories: Int) -> TimeInterval {
+            let interval: Int
+            switch snapshot {
+            case .runs:
+                // One page per repository, at most 600 scheduled checks per hour across the selection.
+                interval = max(30, repositories * 6)
+            case .jobs(_, let attempt, _):
+                interval = attempt.contents.status == "in_progress" ? 10 : 30
+            }
+            return now.duration(to: checked.advanced(by: .seconds(interval))) / .seconds(1)
+        }
+
+        func reply(refreshAfter: TimeInterval) -> HostLinkReply {
+            switch snapshot {
+            case .runs(let page):
+                return .actionRuns(page.contents, refreshAfter: refreshAfter, readAt: readAt)
+            case .jobs(let jobs, let attempt, _):
+                let state = attempt.contents
+                return .actionJobs(jobs, status: state.status, conclusion: state.conclusion,
+                                   refreshAfter: state.status == "completed" ? nil : refreshAfter, readAt: readAt)
+            }
+        }
+    }
+
+    private final class ActionRead {
+        var cached: CachedActions?
+        var task: Task<HostLinkReply, Never>?
+    }
+    @ObservationIgnored private var actionReads: [ActionKey: ActionRead] = [:]
     private let client: GitHubClient
     private let provisioner: RunnerProvisioner
     private let pool: HostExecutionPool
@@ -67,7 +107,10 @@ final class GitHubHostSettings {
     private var pairedProvisioners: [HostPairing.ID: RunnerProvisioner] = [:]
     private var configuration = GitHubHostConfiguration() {
         didSet {
-            if oldValue.repositories != configuration.repositories { updateRepositoryChoices() }
+            if oldValue.repositories != configuration.repositories {
+                clearActionReads(except: savedRepositoryIDs)
+                updateRepositoryChoices()
+            }
         }
     }
     private var connectionTask: Task<Void, Never>?
@@ -77,6 +120,7 @@ final class GitHubHostSettings {
     private(set) var account: GitHubAccount? {
         didSet {
             accountGeneration += 1
+            clearActionReads()
             if oldValue?.id != account?.id {
                 clearQueueReads()
                 selectedRepositoryIDs = savedRepositoryIDs
@@ -759,32 +803,87 @@ final class GitHubHostSettings {
     }
 
     func actions(in repository: Int, attempt: ActionAttempt?) async -> HostLinkReply {
-        guard management?.manager == nil, !isShuttingDown, account != nil else {
+        guard management?.manager == nil, !isShuttingDown, let accountID = account?.id else {
             return .refused("Connect GitHub in Settings on the managing host.")
         }
         guard configuration.repositories.contains(where: { $0.id == repository }) else {
             return .refused("The repository is no longer selected on the managing host.")
         }
+        let key = ActionKey(repository: repository, attempt: attempt)
+        let read = actionReads[key] ?? ActionRead()
+        actionReads[key] = read
         let generation = accountGeneration
-        func current() -> Bool {
-            management?.manager == nil && !isShuttingDown && accountGeneration == generation &&
-                configuration.repositories.contains { $0.id == repository }
+        let task = read.task ?? Task {
+            await self.readActions(key, read: read, quota: self.quota(for: accountID), generation: generation)
         }
+        read.task = task
+        let reply = await task.value
+        if read.task == task, actionReads[key] === read {
+            read.task = nil
+            if read.cached == nil { actionReads[key] = nil }
+            else if key.attempt != nil { trimActionJobs(keeping: key) }
+        }
+        if case .refused = reply { return reply }
+        guard management?.manager == nil, actionReads[key] === read else {
+            return .refused(GitHubError.authenticationChanged.localizedDescription)
+        }
+        return reply
+    }
+
+    private func readActions(_ key: ActionKey, read: ActionRead, quota: GitHubClient.QueueQuota, generation: Int) async -> HostLinkReply {
+        func current() -> Bool {
+            management?.manager == nil && !isShuttingDown && accountGeneration == generation && actionReads[key] === read
+        }
+        func remaining(_ cached: CachedActions) -> TimeInterval {
+            cached.remaining(at: queueNow(), repositories: configuration.repositories.count)
+        }
+        let result: CachedActions
+        let resumeAfter: Date
         do {
-            let result: HostLinkReply = try await authenticated { token in
+            // Check before authentication as well as before each page. A paused read needs no token refresh.
+            try await quota.check()
+            guard current() else { throw GitHubError.authenticationChanged }
+            if let cached = read.cached {
+                let delay = remaining(cached)
+                if delay > 0 { return cached.reply(refreshAfter: delay) }
+            }
+            let snapshot = try await authenticated { token in
                 guard current() else { throw GitHubError.authenticationChanged }
-                if let attempt {
-                    return .actionJobs(try await client.actionJobs(in: repository, run: attempt.run, attempt: attempt.number, accessToken: token))
-                }
-                return .actionRuns(try await client.actionRuns(in: repository, accessToken: token))
+                return try await client.actions(in: key.repository, attempt: key.attempt, accessToken: token,
+                                                quota: quota, previous: read.cached?.snapshot)
             }
             guard current() else { throw GitHubError.authenticationChanged }
-            return result
+            result = CachedActions(snapshot: snapshot, checked: queueNow())
+            read.cached = result
+            resumeAfter = await quota.resumeAfter
+        } catch let pause as GitHubClient.QueueQuota.Pause {
+            guard let cached = read.cached else {
+                return .refused("GitHub Actions updates are paused to stay within the rate limit. Try again after \(pause.until.ISO8601Format()).")
+            }
+            result = cached
+            resumeAfter = pause.until
         } catch GitHubError.response(let status, let reason) where status == 403 || status == 404 {
+            read.cached = nil
             return .refused("GitHub returned \(status). \(reason) Check that the app can read Actions for this repository.")
         } catch {
             if current() { await clearInvalidAccount(after: error) }
             return .refused(error.localizedDescription)
+        }
+        return result.reply(refreshAfter: max(0, remaining(result), resumeAfter.timeIntervalSinceNow))
+    }
+
+    private func clearActionReads(except selected: Set<Int> = []) {
+        for key in Array(actionReads.keys) where !selected.contains(key.repository) {
+            actionReads.removeValue(forKey: key)?.task?.cancel()
+        }
+    }
+
+    private func trimActionJobs(keeping current: ActionKey) {
+        // Keep one run list per selected repository and at most 30 recently checked attempts across all dashboards.
+        let jobs = actionReads.filter { $0.key.attempt != nil && $0.key != current && $0.value.task == nil }
+            .compactMapValues { $0.cached?.checked }
+        if jobs.count >= 30, let oldest = jobs.min(by: { $0.value < $1.value }) {
+            actionReads[oldest.key] = nil
         }
     }
 
@@ -825,6 +924,7 @@ final class GitHubHostSettings {
 
     func shutDown() async {
         isShuttingDown = true
+        clearActionReads()
         clearQueueReads()
         await packageUpdate?.value
         await packageAccess?.stop()
@@ -900,6 +1000,12 @@ extension GitHubHostSettings {
         return grant.map(HostLinkReply.runnerGrant) ?? .completed
     }
 
+    private func quota(for accountID: Int) -> GitHubClient.QueueQuota {
+        let quota = queueQuotas[accountID] ?? GitHubClient.QueueQuota()
+        queueQuotas[accountID] = quota
+        return quota
+    }
+
     private func queueSnapshot(repositoryID: Int, accountID: Int) async throws -> HostLinkReply {
         // Both Macs and all workloads share one read and retry deadline per repository.
         let read: QueueRead
@@ -907,8 +1013,7 @@ extension GitHubHostSettings {
         if let cached = queueReads[repositoryID], cached.expires.map({ $0 > now }) ?? true {
             read = cached
         } else {
-            let quota = queueQuotas[accountID] ?? GitHubClient.QueueQuota()
-            queueQuotas[accountID] = quota
+            let quota = quota(for: accountID)
             let previous = queueSnapshots[repositoryID] ?? .init()
             let task = Task {
                 try await self.authenticated { token in
