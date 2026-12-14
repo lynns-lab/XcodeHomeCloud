@@ -629,7 +629,7 @@ struct DistributionTests {
             }
         }
         var iterator = ports.makeAsyncIterator()
-        let endpoint = NWEndpoint.hostPort(host: "127.0.0.1", port: try #require(await iterator.next()))
+        let endpoint = try local(await iterator.next())
         return (mac, endpoint, listener)
     }
 

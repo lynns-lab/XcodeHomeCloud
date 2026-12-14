@@ -21,11 +21,6 @@ import XcodeRunnerVM
 
 @MainActor @Suite(.timeLimit(.minutes(1)))
 struct HostPairingTests {
-    /// Connects to a listener directly, because the tests do not advertise with Bonjour.
-    private func local(_ port: NWEndpoint.Port?) throws -> NWEndpoint {
-        .hostPort(host: "127.0.0.1", port: try #require(port))
-    }
-
     private func waitToPair(_ management: HostManagement, as role: PairingRole = .manager) async throws -> NWEndpoint {
         switch role {
         case .manager: management.allowManagement()
@@ -1338,7 +1333,7 @@ struct HostPairingTests {
         // The code that the dashboard shows pairs the Macs once the dashboard confirmed too.
         _ = try host.answer(.allow(.dashboard))
         try await waitUntil { host.management.pairingWindow?.port != nil }
-        let pairing = Task { try await dashboard.pair(at: try self.local(host.management.pairingWindow?.port)) }
+        let pairing = Task { try await dashboard.pair(at: try local(host.management.pairingWindow?.port)) }
         try await waitUntil { dashboard.codeConfirmation != nil && host.management.pairingWindow?.request?.code != nil }
         let code = try #require(dashboard.codeConfirmation?.code)
         let confirmed = try host.answer(.confirm(code: code)).window

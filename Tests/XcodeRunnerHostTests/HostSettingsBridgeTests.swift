@@ -446,16 +446,14 @@ struct HostSettingsBridgeTests {
         managed.management.allowManagement()
         try await waitUntil { managed.management.pairingWindow?.port != nil }
         let pairing = Task {
-            try await host.managedMacs.pair(at: .hostPort(host: "127.0.0.1", port: try #require(managed.management.pairingWindow?.port)))
+            try await host.managedMacs.pair(at: local(managed.management.pairingWindow?.port))
         }
         try await waitUntil { host.managedMacs.codeConfirmation != nil && managed.management.pairingWindow?.request?.code != nil }
         host.managedMacs.confirmCode()
         managed.management.allowPairing()
         let mac = try await pairing.value
         try await waitUntil { managed.management.managementPort != nil }
-        await host.managedMacs.checkStatus(
-            of: mac.id, at: .hostPort(host: "127.0.0.1", port: try #require(managed.management.managementPort))
-        )
+        await host.managedMacs.checkStatus(of: mac.id, at: try local(managed.management.managementPort))
         let (server, bridge) = serve(host)
         defer { server.stop() }
 
@@ -564,8 +562,7 @@ struct HostSettingsBridgeTests {
             _ = try managed.answer(.allow(.manager))
             try await waitUntil { managed.management.pairingWindow?.port != nil && host.managedMacs.isDiscovering }
             host.managedMacs.pairableMacsChanged([.init(
-                id: UUID().uuidString, name: "Managed",
-                endpoint: .hostPort(host: "127.0.0.1", port: try #require(managed.management.pairingWindow?.port))
+                id: UUID().uuidString, name: "Managed", endpoint: try local(managed.management.pairingWindow?.port)
             )])
         }
 
