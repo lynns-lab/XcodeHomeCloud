@@ -608,6 +608,7 @@ final class HostSettingsModel {
         installedXcodes: @escaping @Sendable () -> [InstalledXcode] = InstalledXcode.installed,
         operationTool: URL = Bundle.main.bundleURL.appending(path: "Contents/Helpers/xcode-runner"),
         operationKeepaliveTimeout: Duration = RemoteOperation.keepaliveTimeout,
+        beginActivity: @escaping RunActivity.Begin = RunActivity.begin,
         repositoryStore: ((Int) -> any SecretStore)? = nil
     ) {
         self.repositoryStore = repositoryStore ?? { id in
@@ -623,7 +624,7 @@ final class HostSettingsModel {
         )
         self.management = hostManagement
         self.operations = RemoteOperations(installation: installation, tool: operationTool, runnerName: hostManagement.name,
-                                           keepaliveTimeout: operationKeepaliveTimeout)
+                                           keepaliveTimeout: operationKeepaliveTimeout, beginActivity: beginActivity)
         self.github = github ?? GitHubHostSettings(detectEnvironment: { installation in
             let owner = await hostManagement.manager?.id
             let defaults = try installation.parameters.read().options(managedBy: owner)

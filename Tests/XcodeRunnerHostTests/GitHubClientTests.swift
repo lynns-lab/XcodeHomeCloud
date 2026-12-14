@@ -633,9 +633,57 @@ struct GitHubClientTests {
         #expect(await transport.requests.count == 6)
     }
 
+    enum NativeJobResult: CaseIterable { case success, failure, cancelled }
+
+    @MainActor @Test(arguments: NativeJobResult.allCases)
+    func nativeJobKeepsTheMacAwakeThroughRunnerRemoval(_ result: NativeJobResult) async throws {
+        let activities = RunActivityCounter()
+        let sets = "/_apis/runtime/runnerscalesets"
+        let transport = GitHubTestTransport([
+            .init(path: "/actions/runner-registration", body: #"{"url":"https://example.com","token":"admin"}"#),
+            .init(path: sets, body: #"{"value":[{"id":1,"labels":[]}]}"#),
+            .init(path: sets + "/1/sessions",
+                  body: #"{"sessionId":"00000000-0000-0000-0000-000000000001","messageQueueUrl":"https://example.com/queue","messageQueueAccessToken":"queue"}"#),
+            .init(path: sets + "/1/generatejitconfig", body: #"{"encodedJITConfig":"one-job","runner":{"id":9}}"#,
+                  beforeReply: { #expect(activities.active == 1) }),
+            .init(path: "/_apis/distributedtask/pools/0/agents/9", body: "", beforeReply: { #expect(activities.active == 1) }),
+        ])
+        let file = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let grant = GitHubRunnerScaleSet.Grant(repository: "example/project", registrationToken: "test")
+        let set = try await GitHubRunnerScaleSet.connect(grant: grant, name: "runner", labels: [], owner: "runner",
+            sessionFile: file, renewGrant: { grant }, transport: { try await transport.send($0) })
+        let (launches, launch) = AsyncStream<Void>.makeStream()
+        let job = Task {
+            defer { launch.finish() }
+            try await set.runNativeJob(name: "runner", workFolder: "_work", registered: { #expect($0 == 9) },
+                                       beginActivity: activities.begin) { configuration in
+                #expect(configuration == "one-job")
+                #expect(activities.active == 1)
+                launch.yield(())
+                switch result {
+                case .success: return
+                case .failure: throw HostLinkError.unexpectedReply
+                case .cancelled: try await Task.sleep(for: .seconds(30))
+                }
+            }
+        }
+        switch result {
+        case .success: try await job.value
+        case .failure: await #expect(throws: HostLinkError.unexpectedReply) { try await job.value }
+        case .cancelled:
+            for await _ in launches { break }
+            job.cancel()
+            await #expect(throws: CancellationError.self) { try await job.value }
+        }
+        #expect(await transport.requests.last?.httpMethod == "DELETE")
+        #expect(activities.started == 1 && activities.active == 0)
+    }
+
     #if arch(arm64)
     @available(macOS 27, *)
     @MainActor @Test(arguments: [false, true]) func onlyTheSingleJobConfigurationCrossesTheGuestSocket(startupFailure: Bool) async throws {
+        let activities = RunActivityCounter()
         let sets = "/_apis/runtime/runnerscalesets"
         let transport = GitHubTestTransport([
             .init(path: "/actions/runner-registration", body: #"{"url":"https://example.com","token":"admin"}"#),
@@ -643,7 +691,7 @@ struct GitHubClientTests {
             .init(path: sets + "/1/sessions",
                   body: #"{"sessionId":"00000000-0000-0000-0000-000000000001","messageQueueUrl":"https://example.com/queue","messageQueueAccessToken":"queue"}"#),
             .init(path: sets + "/1/generatejitconfig", body: #"{"encodedJITConfig":"one-job","runner":{"id":9}}"#),
-            .init(path: "/_apis/distributedtask/pools/0/agents/9", body: ""),
+            .init(path: "/_apis/distributedtask/pools/0/agents/9", body: "", beforeReply: { #expect(activities.active == 1) }),
             .init(path: sets + "/1/generatejitconfig", body: #"{"encodedJITConfig":"unused","runner":{"id":10}}"#),
             .init(path: "/_apis/distributedtask/pools/0/agents/10", body: ""),
         ])
@@ -664,18 +712,28 @@ struct GitHubClientTests {
         }
         defer { agent.cancel() }
         var retired = false
+        let controls = PublicRunnerControls(installation: .init(homeDirectory: .temporaryDirectory), pinnedRepositoryID: 1)
+        let slot = PublicVMSlot(1, controls: controls, beginActivity: activities.begin)
         do {
-            try await VMImage.dispatchJob(on: host, set: set, name: "runner", registered: { #expect($0 == 9) }, launched: {},
-                                          retire: {
-                #expect(await transport.requests.last?.url?.path.hasSuffix("generatejitconfig") == true)
-                retired = true
-            }, authorize: {})
+            try await slot.withFreshGuest {
+                try slot.claim(1, name: "example/project")
+                defer { slot.release() }
+                try slot.consume(1)
+                try await VMImage.dispatchJob(on: host, set: set, name: "runner", registered: { #expect($0 == 9) }, launched: {
+                    #expect(activities.active == 1)
+                }, retire: {
+                    #expect(activities.active == 1)
+                    #expect(await transport.requests.last?.url?.path.hasSuffix("generatejitconfig") == true)
+                    retired = true
+                }, authorize: {})
+            }
             #expect(!startupFailure)
         } catch let error as HostSettingsError where startupFailure {
             #expect(error.message.contains("Proxy unavailable"))
         }
         try await agent.value
         #expect(retired)
+        #expect(activities.started == 1 && activities.active == 0)
         await #expect(throws: HostLinkError.self) {
             try await VMImage.dispatchJob(on: host, set: set, name: "runner", registered: { _ in },
                                               launched: { Issue.record("Unauthorized handoff") }, retire: {}) {

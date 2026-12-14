@@ -785,11 +785,14 @@ enum RemoteOperationClient {
         repositoryEnvironment: RepositoryEnvironmentSelection? = nil,
         endpoint: @Sendable (PairedMac) async throws -> NWEndpoint, dispatchRetryTimeout: Duration = RemoteOperation.keepaliveTimeout,
         submissionID: UUID = UUID(),
+        beginActivity: RunActivity.Begin = RunActivity.begin,
         resultStage: @escaping @MainActor @Sendable (RemoteOperationProgress.ResultStage) -> Void = { _ in },
         received: @escaping @Sendable ([URL]) throws -> Void = { _ in },
         progress: @escaping @Sendable (String) -> Void = { _ in },
         output: @escaping @Sendable (Data) throws -> Void
     ) async throws -> Int32 {
+        let endActivity = beginActivity()
+        defer { endActivity() }
         if let repositoryEnvironment, repositoryEnvironment.name.lowercased() != checkout.githubRepository?.lowercased() {
             throw RemoteOperationFailure("The requested repository environment must match this checkout’s GitHub remote.")
         }
