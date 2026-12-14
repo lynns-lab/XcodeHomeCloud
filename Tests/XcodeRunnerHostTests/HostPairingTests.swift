@@ -694,6 +694,41 @@ struct HostPairingTests {
         #expect(!pane.canSave)
     }
 
+    @Test func labelSeparatorsDoNotReplaceUnreadLabelsAfterRestart() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = MemorySecretStore()
+        let runner = managedMac(store: store, at: root)
+        let macs = PairedMacs(store: MemorySecretStore(), name: "Manager", role: .manager, browses: false)
+        let (pane, _) = try await runnerPane(for: runner, paired: true, macs: macs)
+        let mac = try #require(pane.listedMac)
+        let draft = try #require(pane.draft)
+        draft.runnerLabels = " , , "
+        #expect(!pane.hasEdits && !pane.canSave)
+
+        await runner.management.shutDown()
+        let labels = runner.installation.hostRoot.appending(path: "runner-labels")
+        let unreadable = Data([0xff])
+        try unreadable.write(to: labels)
+        let restarted = managedMac(store: store, at: root)
+        defer {
+            await restarted.management.shutDown()
+            await macs.shutDown()
+        }
+        await restarted.refreshPoolStatus()
+        restarted.management.start()
+        try await waitUntil { restarted.management.managementPort != nil }
+        await macs.checkStatus(of: mac.id, at: try local(restarted.management.managementPort))
+        #expect(pane.report?.runnerLabelsReadError != nil)
+        #expect(!pane.hasEdits && !pane.canSave)
+
+        draft.pool.capacityInput = "2"
+        pane.save()
+        try await waitUntil { !pane.isSaving }
+        #expect(try restarted.pool.configuration()?.maximumConcurrentJobs == 2)
+        #expect(try Data(contentsOf: labels) == unreadable)
+    }
+
     @Test(arguments: [RunnerSetting.xcode, .runnerLabels])
     func clearingASettingSurvivesAnUnreadableReportAfterRestart(_ field: RunnerSetting) async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)

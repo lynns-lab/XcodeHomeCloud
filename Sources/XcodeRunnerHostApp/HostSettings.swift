@@ -482,7 +482,7 @@ final class RunnerSettingsDraft {
     }
 
     func updateLabels(from previous: [String], to saved: [String], wasUnreadable: Bool) {
-        let matches = labelsText == RunnerLabels.text(previous)
+        let matches = RunnerLabels.parse(labelsText) == previous
         if keepsEdit(.runnerLabels, wasUnreadable: wasUnreadable, matchesPrevious: matches) { return }
         resetLabels(to: saved)
     }
