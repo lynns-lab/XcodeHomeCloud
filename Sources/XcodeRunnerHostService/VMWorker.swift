@@ -125,8 +125,11 @@ import XcodeRunnerVM
                 guard let ready = worker.guest?.preflight, ready.hits > 0 else { throw HostSettingsError("Xcode did not reuse the trusted cache.") }
                 try await worker.resumeForJob()
                 try await wire.send(task)
-                let usage = try await wire.result(simulatorCount: worker.guest?.iOSRuntimes?.count ?? 0)
-                if case .checkIsolation = task, let runtimes = worker.guest?.iOSRuntimes, !runtimes.isEmpty {
+                let runtimes: [String]
+                if case .checkIsolation = task { runtimes = worker.guest?.iOSRuntimes ?? [] }
+                else { runtimes = [] }
+                let usage = try await wire.result(simulatorCount: runtimes.count)
+                if !runtimes.isEmpty {
                     print("Simulator tests passed on iOS \(runtimes.joined(separator: ", ")).")
                 }
                 print("\(task) passed with \(usage.summary) cache hits.")
