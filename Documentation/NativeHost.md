@@ -188,6 +188,10 @@ xcode-runner host repositories add PUBLIC_OWNER/PROJECT --visibility public
 xcode-runner host repositories remove PUBLIC_OWNER/PROJECT --visibility public
 ~~~
 
+`list` prints a JSON array. `add` and `remove` print one object with the same fields as a list entry (`id`, `fullName`, `selected` and `requiresReauthorization`). Check `selected` for the host’s saved selection. If the host refuses the change, the command prints the reason to standard error and exits with a nonzero status.
+
+The host registers or removes runners after it replies. Use `xcode-runner host github status` to check `runnerStatuses` and `errorMessage`.
+
 If a repository changes visibility, deselect it and save, then select it again in its new group. A change in another group does not authorize it.
 
 ### Private SwiftPM dependencies
