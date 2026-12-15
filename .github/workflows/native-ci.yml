@@ -38,21 +38,28 @@ jobs:
         id: cache
         with:
           path: ${{ runner.temp }}/PackageCAS
+          # Start each new main cache from the VM seed so PRs don't download
+          # compiler outputs accumulated across previous revisions.
+          lookup-only: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' }}
           key: package-cas-v1-${{ steps.compiler.outputs.version }}-${{ hashFiles('Package.resolved') }}-${{ github.sha }}
           restore-keys: |
             package-cas-v1-${{ steps.compiler.outputs.version }}-${{ hashFiles('Package.resolved') }}-
       - name: Build the host and standalone CLI from this checkout
         id: build
         run: |
-          bash Scripts/build-runner-host.sh - "$RUNNER_TEMP/RunnerHost"
+          if [[ ! -d "$RUNNER_TEMP/PackageCAS" && -d "${XCODE_RUNNER_PUBLIC_CACHE:-}" ]]; then
+            ditto "$XCODE_RUNNER_PUBLIC_CACHE" "$RUNNER_TEMP/PackageCAS"
+          fi
+          cat > "$RUNNER_TEMP/Cache.xcconfig" <<CONFIG
+          COMPILATION_CACHE_ENABLE_CACHING = YES
+          COMPILATION_CACHE_CAS_PATH = $RUNNER_TEMP/PackageCAS
+          CONFIG
+          XCODE_XCCONFIG_FILE="$RUNNER_TEMP/Cache.xcconfig" bash Scripts/build-runner-host.sh - "$RUNNER_TEMP/RunnerHost"
           mkdir -p "$RUNNER_TEMP/bin"
           cp "$RUNNER_TEMP/RunnerHost/XcodeHomeRunner.app/Contents/Helpers/xcode-runner" "$RUNNER_TEMP/bin/xcode-runner"
       - name: Test macOS library and CLI
         id: tests
         run: |
-          if [[ ! -d "$RUNNER_TEMP/PackageCAS" && -d "${XCODE_RUNNER_PUBLIC_CACHE:-}" ]]; then
-            ditto "$XCODE_RUNNER_PUBLIC_CACHE" "$RUNNER_TEMP/PackageCAS"
-          fi
           cli="$RUNNER_TEMP/bin/xcode-runner"
           "$cli" pool configure --pool-directory "$RUNNER_TEMP/Pool" --maximum-concurrent-jobs 2
           "$cli" test --local \
