@@ -414,6 +414,8 @@ enum HostLinkError: LocalizedError, Equatable {
     case rejected
     /// The Macs use different protocol versions.
     case incompatible(VersionMismatch)
+    /// macOS denied local network access. A retry would only replace this reason with a timeout.
+    case localNetworkDenied
     case unreachable(String)
     case timedOut
     case refused(String)
@@ -436,6 +438,7 @@ enum HostLinkError: LocalizedError, Equatable {
         case .rejected: "Could not verify the pairing. Disconnect the Macs and pair them again."
         case .incompatible(.older): "The Mac runs an older version of XcodeHomeRunner. Update it."
         case .incompatible(.newer): "The Mac runs a newer version of XcodeHomeRunner. Update this Mac."
+        case .localNetworkDenied: HostLink.localNetworkDenialMessage
         case .unreachable(let message): "The Mac could not be reached: \(message)"
         case .timedOut: "The Mac did not answer."
         case .refused(let message): message
@@ -515,6 +518,21 @@ enum HostLink {
 
     /// Bound the handshake even when the peer never answers.
     static let requestTimeout = Duration.seconds(10)
+
+    static let localNetworkDenialMessage = "macOS denied local network access. Allow XcodeHomeRunner, or the app that ran xcode-runner, "
+        + "in System Settings > Privacy & Security > Local Network."
+
+    static func isLocalNetworkDenial(_ error: any Error) -> Bool {
+        if case .dns(let code) = error as? NWError { code == kDNSServiceErr_PolicyDenied } else { false }
+    }
+
+    static func localNetworkDenial(
+        in state: NetworkConnection<TLS>.State, unsatisfiedReason: NWPath.UnsatisfiedReason?
+    ) -> HostLinkError? {
+        guard case .waiting(let error) = state,
+              unsatisfiedReason == .localNetworkDenied || isLocalNetworkDenial(error) else { return nil }
+        return .localNetworkDenied
+    }
 
     /// A run lasting a full retry interval ends the previous streak of short-lived attempts.
     static func serviceRetryDelay(afterRunningFor uptime: Duration, previousDelay: Duration?) -> Duration {
@@ -975,24 +993,31 @@ enum HostLink {
         _ connection: NetworkConnection<TLS>, waitForPath: Bool = false,
         _ body: @escaping @Sendable (NetworkConnection<TLS>) async throws -> Result
     ) async throws -> Result {
-        let failures = AsyncStream<NWError>.makeStream()
+        let failures = AsyncStream<HostLinkError>.makeStream()
         let connected = Mutex(false)
-        connection.onStateUpdate { _, state in
+        connection.onStateUpdate { connection, state in
             switch state {
             case .ready: connected.withLock { $0 = true }
-            case .waiting(let error) where !waitForPath || !connected.withLock({ $0 }):
-                failures.continuation.yield(error)
-            case .failed(let error): failures.continuation.yield(error)
+            case .waiting(let error):
+                if let denial = localNetworkDenial(in: state, unsatisfiedReason: connection.currentPath?.unsatisfiedReason) {
+                    failures.continuation.yield(denial)
+                } else if !waitForPath || !connected.withLock({ $0 }) {
+                    failures.continuation.yield(HostLinkError(error))
+                }
+            case .failed(let error): failures.continuation.yield(HostLinkError(error))
             default: break
             }
         }
         return try await withThrowingTaskGroup { group in
             group.addTask {
                 // A send or receive can throw the connection's failure before its state reports it.
-                do { return try await body(connection) } catch let error as NWError { throw HostLinkError(error) }
+                do { return try await body(connection) } catch let error as NWError {
+                    throw localNetworkDenial(in: connection.state, unsatisfiedReason: connection.currentPath?.unsatisfiedReason)
+                        ?? HostLinkError(error)
+                }
             }
             group.addTask {
-                for await error in failures.stream { throw HostLinkError(error) }
+                for await error in failures.stream { throw error }
                 throw CancellationError()
             }
             defer { group.cancelAll() }

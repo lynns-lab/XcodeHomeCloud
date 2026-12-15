@@ -524,21 +524,42 @@ enum RemoteOperationClient {
     /// Throws `HostLinkError.incompatible` when the host runs a version of the app whose messages this Mac does not
     /// read.
     static func find(_ host: PairedMac) async throws -> NWEndpoint {
-        guard !host.pairing.needsPairing else { throw HostLinkError.rejected }
         let identifier = host.id.uuidString
-        let browser = NetworkBrowser(for: .bonjour(HostLink.managementService, includeTxtRecord: true))
+        return try await find(host, timeout: HostLink.requestTimeout) { stateChanged in
+            let browser = NetworkBrowser(for: .bonjour(HostLink.managementService, includeTxtRecord: true))
+                .onStateUpdate { _, state in stateChanged(state) }
+            return try await browser.run { services in
+                guard let service = services.first(where: { $0.txtRecord[HostLink.pairingKeyName] == identifier }) else {
+                    return .continue
+                }
+                // A Mac that advertises no version runs one from before messages carried a version.
+                return .finish((service.nwEndpoint, service.txtRecord[HostLink.versionKeyName].flatMap { Int($0) } ?? 0))
+            }
+        }
+    }
+
+    static func find(
+        _ host: PairedMac, timeout: Duration,
+        browse: @escaping @Sendable (
+            _ stateChanged: @escaping @Sendable (NetworkBrowser<Bonjour>.State) -> Void
+        ) async throws -> (endpoint: NWEndpoint, version: Int)
+    ) async throws -> NWEndpoint {
+        guard !host.pairing.needsPairing else { throw HostLinkError.rejected }
+        let denied = Mutex(false)
         let found: (endpoint: NWEndpoint, version: Int)
         do {
-            found = try await HostLink.within(HostLink.requestTimeout) {
-                try await browser.run { services in
-                    guard let service = services.first(where: { $0.txtRecord[HostLink.pairingKeyName] == identifier }) else {
-                        return .continue
+            found = try await HostLink.within(timeout) {
+                try await browse { state in
+                    // Cancelling the browser at the deadline must preserve the reason it was waiting.
+                    switch state {
+                    case .waiting(let error): denied.withLock { $0 = HostLink.isLocalNetworkDenial(error) }
+                    case .ready: denied.withLock { $0 = false }
+                    default: break
                     }
-                    // A Mac that advertises no version runs one from before messages carried a version.
-                    return .finish((service.nwEndpoint, service.txtRecord[HostLink.versionKeyName].flatMap { Int($0) } ?? 0))
                 }
             }
         } catch HostLinkError.timedOut {
+            if denied.withLock({ $0 }) { throw HostLinkError.localNetworkDenied }
             throw HostLinkError.unreachable("\(host.name) was not found on the local network.")
         }
         if let mismatch = VersionMismatch(theirs: found.version, own: HostLink.version) { throw HostLinkError.incompatible(mismatch) }
