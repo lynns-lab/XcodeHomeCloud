@@ -225,7 +225,9 @@ struct GitHubClient: Sendable {
 
     func listRunners(repository: GitHubRepository, accessToken: String) async throws -> [GitHubRunner] {
         struct Runners: Decodable { let runners: [GitHubRunner] }
-        return try await pages(path: "repos/\(repository.fullName)/actions/runners", accessToken: accessToken) {
+        // The installer registers outside this session. Reusing the pre-install listing delays listeners until the next sync.
+        return try await pages(path: "repos/\(repository.fullName)/actions/runners", accessToken: accessToken,
+                               cachePolicy: .reloadIgnoringLocalCacheData) {
             try JSONDecoder().decode(Runners.self, from: $0).runners
         }
     }
@@ -475,14 +477,17 @@ struct GitHubClient: Sendable {
     }
 
     private func pages<Element: Sendable>(
-        path: String, accessToken: String, decode: (Data) throws -> [Element]
+        path: String, accessToken: String, cachePolicy: URLRequest.CachePolicy = .useProtocolCachePolicy,
+        decode: (Data) throws -> [Element]
     ) async throws -> [Element] {
         var unused: [URL: Page<[Element]>] = [:]
-        return try await pages(path: path, accessToken: accessToken, source: nil, previous: [:], saving: &unused, decode: decode)
+        return try await pages(path: path, accessToken: accessToken, source: nil, cachePolicy: cachePolicy,
+                               previous: [:], saving: &unused, decode: decode)
     }
 
     private func pages<Element: Sendable>(
         path: String, accessToken: String, query: [URLQueryItem] = [], source: ReadSource?,
+        cachePolicy: URLRequest.CachePolicy = .reloadIgnoringLocalCacheData,
         previous: [URL: Page<[Element]>], saving: inout [URL: Page<[Element]>], decode: (Data) throws -> [Element]
     ) async throws -> [Element] {
         var all: [Element] = []
@@ -491,7 +496,8 @@ struct GitHubClient: Sendable {
             var components = URLComponents(url: URL(string: "https://api.github.com/")!.appending(path: path), resolvingAgainstBaseURL: false)!
             components.queryItems = query + [URLQueryItem(name: "per_page", value: "100"), URLQueryItem(name: "page", value: String(page))]
             let url = components.url!
-            let result = try await self.page(url, accessToken: accessToken, source: source, previous: previous[url], decode: decode)
+            let result = try await self.page(url, accessToken: accessToken, source: source, cachePolicy: cachePolicy,
+                                             previous: previous[url], decode: decode)
             if source != nil, result.etag != nil { saving[url] = result }
             all.append(contentsOf: result.contents)
             guard result.next else { return all }
@@ -500,12 +506,13 @@ struct GitHubClient: Sendable {
     }
 
     private func page<Contents: Sendable>(
-        _ url: URL, accessToken: String, source: ReadSource?, previous: Page<Contents>?, decode: (Data) throws -> Contents
+        _ url: URL, accessToken: String, source: ReadSource?, cachePolicy: URLRequest.CachePolicy = .reloadIgnoringLocalCacheData,
+        previous: Page<Contents>?, decode: (Data) throws -> Contents
     ) async throws -> Page<Contents> {
         var request = apiRequest(url: url, accessToken: accessToken)
+        request.cachePolicy = cachePolicy
         let (data, response): (Data, HTTPURLResponse)
         if let source {
-            request.cachePolicy = .reloadIgnoringLocalCacheData
             request.setValue(previous?.etag, forHTTPHeaderField: "If-None-Match")
             (data, response) = try await source.quota.read(request, repository: source.repository,
                                                          timeline: source.timeline, transport: transport)
