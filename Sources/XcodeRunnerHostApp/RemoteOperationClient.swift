@@ -60,6 +60,27 @@ extension Checkout {
                 register(node, node.value)
               end
             end
+            def parse_workflow(text, file)
+              Psych.parse(text, filename: file)
+            rescue Psych::SyntaxError => error
+              if error.problem == "found unexpected ':'" && error.context == "while scanning a plain scalar"
+                # macOS libyaml reports the start of the offending plain scalar. Quote only
+                # that value in the parse copy, never text inside a quoted or block scalar.
+                start = 0
+                (error.line - 1).times { start = text.match(/\r\n?|[\n\u0085\u2028\u2029]/, start).end(0) }
+                start += error.column - 1
+                stop = text.index(/[\[\]{},]|\s#|:(?=[\s\[\]{},])/, start)
+                value = text[start...stop].rstrip
+                # The engine also treats '?' as a flow indicator inside plain values.
+                if value.include?(":") && !value.include?("?")
+                  text[start, value.length] = "'#{value.gsub("'", "''")}'"
+                  retry
+                end
+              elsif !error.context.to_s.start_with?("while parsing a flow")
+                raise
+              end
+              abort "#{error.message}. Enclose values containing ':' or '?' in quotes, for example \"postgres:16\"."
+            end
             # Planning assumes success. A positive success() operand can only disable a
             # job later. Keep a reservation if it is negated, compared or passed to a function.
             def may_recover(condition)
@@ -89,9 +110,10 @@ extension Checkout {
               file, inherited_defer = queue.pop
               next if seen[[file, inherited_defer]]
               seen[[file, inherited_defer]] = true
-              text = File.read(File.join(root, file))
+              text = File.read(File.join(root, file), encoding: "UTF-8")
               definitions[File.basename(file)] = text unless file == entry
-              workflow = WorkflowStrings.new(Psych::ScalarScanner.new(loader), loader).accept(Psych.parse(text))
+              document = parse_workflow(text.dup, file)
+              workflow = WorkflowStrings.new(Psych::ScalarScanner.new(loader), loader).accept(document)
               (workflow.fetch("jobs", {}) || {}).each_value do |job|
                 routing = [job["if"], job["runs-on"], job.dig("strategy", "matrix")]
                 outcome_dependent = job.key?("needs") && routing.any? { |field| may_recover(field) }
