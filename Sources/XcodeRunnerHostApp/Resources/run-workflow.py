@@ -12,6 +12,13 @@ import tempfile
 import uuid
 
 
+# act checks Docker before selecting native jobs. Only the socket warning uses its JSON logger.
+DOCKER_SOCKET_WARNING = ("Couldn't get a valid docker connection: DOCKER_HOST was not set, couldn't be found "
+                         "in the usual locations, and the container daemon socket ('-') is invalid")
+DOCKER_ARCH_WARNING = ('level=warning msg= ⚠ You are using Apple M-series chip and you have not specified '
+                       'container architecture,')
+
+
 def run(engine, checkout, output, file, event, repository, sha, ref, base, presentation, runner,
         slot_name, *custom_labels, plan=False, planning_variables=None, repository_context=None):
     checkout = Path(checkout).resolve()
@@ -137,13 +144,24 @@ def run(engine, checkout, output, file, event, repository, sha, ref, base, prese
             failure = None
             teardown_failed = False
             log_line = 1
+            arch_warning = False
             for line in child.stdout:
-                message = line
                 try:
                     record = json.loads(line)
                 except ValueError:
-                    pass
-                else:
+                    record = None
+                socket_warning = (record is not None and record.get('level') == 'warning'
+                                  and 'job' not in record and not record.get('raw_output')
+                                  and record.get('msg') == DOCKER_SOCKET_WARNING)
+                trailing_blank = arch_warning and line == '\n'
+                arch_warning = line.startswith(DOCKER_ARCH_WARNING)
+                if socket_warning or arch_warning or trailing_blank:
+                    # Preserve failure line numbers in summary.json and the downloaded log.
+                    print(file=log, flush=True)
+                    log_line += 1
+                    continue
+                message = line
+                if record is not None:
                     raw_name = record.get('job', '')
                     name = raw_name.strip()
                     body = str(record.get('msg', ''))
