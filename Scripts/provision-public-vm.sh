@@ -16,7 +16,8 @@ def simctl(*args):
 available = {item["buildversion"] for item in simctl("list", "runtimes")["runtimes"]
              if item["isAvailable"] and item["platform"] == "iOS"}
 images = simctl("runtime", "list").values()
-for build in dict.fromkeys(sys.argv[1:]):
+size = 0
+for build in dict.fromkeys(sys.argv[2:]):
     if build not in available:
         sys.exit(f"iOS Simulator build {build} is unavailable with the selected Xcode.")
     for image in images:
@@ -30,14 +31,17 @@ for build in dict.fromkeys(sys.argv[1:]):
                 continue
             path = candidates[0]
         if path.is_file() and path.suffix == ".dmg":
-            print(build, path, sep="\t")
+            size += path.stat().st_size
+            if sys.argv[1] == "--paths":
+                print(build, path, sep="\t")
             break
     else:
         sys.exit(f"CoreSimulator has no readable disk image for iOS build {build}.")
+if sys.argv[1] == "--check-runtimes":
+    print(size)
 PYTHON
 }
 if [[ ${1:-} == --check-runtimes ]]; then
-    shift
     runtime_images "$@"
     exit
 fi
@@ -63,7 +67,7 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 143' TERM
 shift 5
-if (( $# )); then runtime_images "$@" >"$temporary/runtimes"; fi
+if (( $# )); then runtime_images --paths "$@" >"$temporary/runtimes"; fi
 # The checksum is from the actions/runner v2.339.0 release for macOS arm64.
 matches_release() {
     [[ $(shasum -a 256 <"$1") == "663c02b9a236af59c56083952e19e0e8a92db6118f6dd6bb57f65bb40085d1a0  -" ]]
@@ -133,7 +137,7 @@ guest 'sudo -k -S -p "" /bin/bash setup-public-guest.sh' <"$temporary/password"
 if [[ -s "$temporary/runtimes" ]]; then
     while IFS=$'\t' read -r build dmg; do
         echo "Installing iOS Simulator build $build"
-        guest 'set -e; cat > runtime.dmg; xcrun simctl runtime add "$HOME/runtime.dmg" --move' <"$dmg"
+        guest 'set -e; cat > runtime.dmg; xcrun simctl runtime add /Users/builder/runtime.dmg --move' <"$dmg"
     done <"$temporary/runtimes"
     cut -f1 "$temporary/runtimes" | guest 'cat > ios-runtime-builds'
 fi

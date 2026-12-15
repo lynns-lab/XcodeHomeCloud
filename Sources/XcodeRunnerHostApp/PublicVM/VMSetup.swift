@@ -10,7 +10,7 @@ struct VMSetupStatus: Codable, Equatable, Sendable {
 }
 
 enum VMSetupRequest: Codable, Sendable {
-    case create(directory: String?, xcode: String, restoreImage: String?, acceptGuestXcodeLicense: Bool, iOSRuntimeBuilds: [String]? = nil)
+    case create(directory: String?, xcode: String, restoreImage: String?, acceptGuestXcodeLicense: Bool, iOSRuntimeBuilds: [String] = [])
     case existing(directory: String)
 
     func validated(xcodes: [InstalledXcode]) throws -> Self {
@@ -91,7 +91,7 @@ extension VMDeployment {
                     throw HostSettingsError("This image already has a storage move. Check its saved location.")
                 }
                 if case .create(_, let xcode, let restore, _, let builds) = request {
-                    try await createImage(storage, xcode: xcode, restore: restore, builds: builds ?? [], settings: settings)
+                    try await createImage(storage, xcode: xcode, restore: restore, builds: builds, settings: settings)
                 }
                 settings.vmSetup?.step = "Checking isolation and cache reuse in two fresh VMs"
                 try storage.checkActive()
@@ -121,7 +121,8 @@ extension VMDeployment {
         let tools = directory.appending(path: "Tools.asif")
         let app = Bundle.main.bundleURL
         let scripts = app.appending(path: "Contents/Resources/HostSetup")
-        func run(_ tool: Subprocess.Executable, _ arguments: [String]) async throws {
+        @discardableResult
+        func run(_ tool: Subprocess.Executable, _ arguments: [String]) async throws -> String {
             try Task.checkCancellation()
             try storage.checkActive()
             // Allow the scripts to eject the tools volume and remove temporary guest credentials before host shutdown.
@@ -133,17 +134,19 @@ extension VMDeployment {
             let result = try await Subprocess.run(
                 tool, arguments: .init(arguments),
                 environment: .custom(["PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "HOME": settings.installation.homeDirectory.path]),
-                platformOptions: options, output: .discarded, error: .string(limit: 8192)
+                platformOptions: options, output: .string(limit: 8192), error: .string(limit: 8192)
             )
             guard result.terminationStatus.isSuccess else {
                 let reason = result.standardError.trimmingCharacters(in: .whitespacesAndNewlines)
                 throw HostSettingsError(reason.isEmpty ? "Command failed (\(result.terminationStatus))." : reason)
             }
+            return result.standardOutput
         }
+        let runtimeBytes: Int
         func install(_ url: URL) async throws {
             try storage.checkActive()
             settings.vmSetup?.step = "Installing macOS"
-            try await VMImage(root: directory).install(from: url)
+            try await VMImage(root: directory).install(from: url, runtimeBytes: runtimeBytes)
         }
         try await run(.path("/usr/bin/codesign"), ["--verify", "--strict", "-R=anchor apple and identifier \"com.apple.dt.Xcode\"", xcode])
         try await run(.path("/usr/bin/env"), [
@@ -153,10 +156,16 @@ extension VMDeployment {
         ])
         if !builds.isEmpty {
             settings.vmSetup?.step = "Checking the selected iOS Simulator runtimes"
-            try await run(.path("/usr/bin/env"), [
+            let output = try await run(.path("/usr/bin/env"), [
                 "DEVELOPER_DIR=\(xcode)/Contents/Developer", "/bin/bash", scripts.appending(path: "provision-public-vm.sh").path,
                 "--check-runtimes"
             ] + builds)
+            guard let bytes = Int(output.trimmingCharacters(in: .whitespacesAndNewlines)) else {
+                throw HostSettingsError("Could not measure the selected iOS Simulator images.")
+            }
+            runtimeBytes = bytes
+        } else {
+            runtimeBytes = 0
         }
         if let restore {
             try await install(URL(filePath: restore))

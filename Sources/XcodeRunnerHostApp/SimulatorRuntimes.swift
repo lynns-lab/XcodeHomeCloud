@@ -6,7 +6,7 @@ import XcodeRunnerHostSupport
 import XcodeRunnerKit
 
 enum SimulatorRuntimeRequest: Codable, Sendable {
-    case list(available: Bool)
+    case list(available: Bool, xcode: String? = nil)
     case install(SimulatorRuntimeVersion, developerDirectory: String? = nil)
     case status(UUID)
     case installations
@@ -101,8 +101,16 @@ final class SimulatorRuntimeManager {
                 if completed.count > 32 { completed.removeFirst() }
             }
             return .installation(installation)
-        case .list(let available):
-            let xcode = try await selectedXcode(settings)
+        case .list(let available, let application):
+            let xcode: RunnerEnvironment.Xcode
+            if let application {
+                guard let selected = settings.installedXcodes.first(where: { $0.applicationPath == application }) else {
+                    throw HostSettingsError("Choose an installed Xcode app on the runner Mac.")
+                }
+                xcode = .init(developerDirectory: selected.developerDirectory.path, version: selected.version, runtimes: [])
+            } else {
+                xcode = try await selectedXcode(settings)
+            }
             let tool = SimulatorTool(managingRuntimesAt: URL(filePath: xcode.developerDirectory))
             let initialOperations = installations
             let installed = try await tool.installedRuntimes()

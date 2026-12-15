@@ -128,7 +128,7 @@ package enum VMGuest {
             let productFamily: String
             let identifier: String
         }
-        let identifier: String
+        let bundlePath: String
         let version: String
         let buildversion: String
         let isAvailable: Bool
@@ -162,7 +162,8 @@ package enum VMGuest {
             try execute(runner, [
                 "test", "--local", "--package", home.appending(path: "BuildProbe").path, "--scheme", "BuildProbe",
                 "--pool-directory", home.appending(path: "pool").path, "--fresh-simulator",
-                "--simulator-runtime", runtime.identifier, "--simulator-device-type", device.identifier,
+                // Several builds can share one runtime identifier. simctl accepts the exact bundle path.
+                "--simulator-runtime", runtime.bundlePath, "--simulator-device-type", device.identifier,
                 "--output-directory", home.appending(path: "SimulatorResults").path,
                 "--", "-parallel-testing-enabled", "NO", "-jobs", "3"
             ])

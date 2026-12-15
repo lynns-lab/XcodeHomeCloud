@@ -68,7 +68,11 @@ private struct VMSetupSheet: View {
                                     Text(item.name).tag(item.applicationPath).help(item.applicationPath)
                                 }
                             }
-                            .onChange(of: xcode) { accepted = false }
+                            .onChange(of: xcode) {
+                                accepted = false
+                                runtimes = nil
+                                selectedBuilds.removeAll()
+                            }
                         }
                         pathField("Restore image", path: $restore, prompt: "Download from Apple", folder: false)
                     }
@@ -95,7 +99,7 @@ private struct VMSetupSheet: View {
                             }
                         } else if let runtimeError {
                             ErrorText(runtimeError)
-                            Button("Retry") { Task { await loadRuntimes() } }
+                            Button("Retry") { Task { await loadRuntimes(for: xcode) } }
                         } else {
                             ProgressView("Reading installed runtimes…")
                         }
@@ -124,7 +128,7 @@ private struct VMSetupSheet: View {
         }
         .padding(20)
         .frame(width: 540, height: 590)
-        .task { await loadRuntimes() }
+        .task(id: xcode) { if !xcode.isEmpty { await loadRuntimes(for: xcode) } }
         .disabled(starting)
         .interactiveDismissDisabled(starting)
         .onAppear {
@@ -152,15 +156,18 @@ private struct VMSetupSheet: View {
         }
     }
 
-    private func loadRuntimes() async {
+    private func loadRuntimes(for application: String) async {
         runtimeError = nil
         do {
-            guard case .list(let inventory) = try await model.runtimes(.list(available: false)) else {
+            guard case .list(let inventory) = try await model.runtimes(.list(available: false, xcode: application)) else {
                 runtimeError = "The runner did not return its installed runtimes."
                 return
             }
+            guard application == xcode else { return }
             runtimes = inventory.installed.filter { $0.isAvailable && $0.platform == "iOS" }
-        } catch { runtimeError = error.localizedDescription }
+        } catch {
+            if application == xcode && !Task.isCancelled { runtimeError = error.localizedDescription }
+        }
     }
 
     private func start() {
