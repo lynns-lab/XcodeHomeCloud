@@ -147,7 +147,13 @@ Each Mac that runs workflows needs the [matching workflow engine](Development.md
   .github/workflows/ci.yml --event pull_request --base main --json
 ```
 
-Jobs run serially on one Mac against the submitted checkout. For local workflow inputs, see [Repository secrets and variables](#repository-secrets-and-variables). Use GitHub Actions for GitHub-stored secrets, a full GitHub webhook payload or cross-run concurrency. Results are in `XcodeRunnerOutput/<run ID>/`, including `summary.json`, `workflow.log` and uploaded artifacts.
+The managing Mac looks up the checkout in the latest repository list from its GitHub App. Job conditions and steps can use `github.repository_id` and `github.repository_owner_id` as strings. Steps also receive `GITHUB_REPOSITORY_ID` and `GITHUB_REPOSITORY_OWNER_ID`. This lookup requires no `--repository-environment` option.
+
+The simulated `github.event.repository` includes `full_name`, `name`, `owner.login` and `default_branch`. The host adds numeric `id` and `owner.id` and the boolean `private` flag when available. For `pull_request`, the head and base refer to the same repository. The simulation has no PR number.
+
+If the host cannot find an ID, the corresponding context value is empty. Other jobs can still run. If all jobs skip, the command exits with status 0 and reports `skipped`. The text result and the `message` field in `--json` and `summary.json` identify any missing IDs. Check the app’s access and [reload the repository list](#connect-github) on the managing Mac. Update the manager and runners together and install the matching engine on each runner. Older runners can skip jobs without this message.
+
+Jobs run serially on one Mac against the submitted checkout. For local workflow inputs, see [Repository secrets and variables](#repository-secrets-and-variables). Use GitHub Actions for the `xcode-runnerkit-public` VM label, GitHub-stored secrets, a full GitHub webhook payload or cross-run concurrency. Results are in `XcodeRunnerOutput/<run ID>/`, including `summary.json`, `workflow.log` and uploaded artifacts.
 
 ## Connect GitHub
 

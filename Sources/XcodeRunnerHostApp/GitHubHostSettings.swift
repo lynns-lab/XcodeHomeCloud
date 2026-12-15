@@ -146,12 +146,13 @@ final class GitHubHostSettings {
             }
         }
     }
-    private(set) var repositories: [GitHubRepository] = [] {
-        didSet { if oldValue != repositories { updateRepositoryChoices() } }
+    private var listingGeneration: Int?
+    private var appAccess = GitHubAppAccess() {
+        didSet { if oldValue.repositories != repositories { updateRepositoryChoices() } }
     }
+    var repositories: [GitHubRepository] { appAccess.repositories }
     private(set) var selectableRepositories: [GitHubRepository] = []
-    /// The installations of the app that GitHub listed with the repositories.
-    private var installations: [GitHubInstallation] = []
+    private var installations: [GitHubInstallation] { appAccess.installations }
     private(set) var runnerStatuses: [RepositoryRunnerStatus] = []
     private(set) var deviceAuthorization: GitHubDeviceAuthorization?
     private var packageAccessError: String?
@@ -222,6 +223,14 @@ final class GitHubHostSettings {
         var combined: [Int: GitHubRepository] = [:]
         for repository in configuration.repositories + repositories { combined[repository.id] = repository }
         selectableRepositories = combined.values.sorted { $0.fullName.localizedStandardCompare($1.fullName) == .orderedAscending }
+    }
+
+    func workflowRepository(for name: String) -> WorkflowInvocation.RepositoryContext? {
+        // Saved selections and runner registrations can outlive a transfer or a rename.
+        guard account != nil, listingGeneration == accountGeneration, let repository = repositories.first(where: {
+            $0.fullName.caseInsensitiveCompare(name) == .orderedSame
+        }) else { return nil }
+        return .init(id: repository.id, ownerID: appAccess.repositoryOwnerIDs[repository.id], isPrivate: repository.isPrivate)
     }
 
     func compilationCacheRepositoryID(for name: String?) async -> Int? {
@@ -403,8 +412,7 @@ final class GitHubHostSettings {
             try await authentication.signOut(confirmedLogin: confirmedLogin)
             account = nil
             await stopLocalPackageAccess()
-            repositories = []
-            installations = []
+            appAccess = GitHubAppAccess()
             runnerStatuses = []
             errorMessage = nil
         } catch { errorMessage = "Could not disconnect GitHub: \(error.localizedDescription)" }
@@ -428,19 +436,21 @@ final class GitHubHostSettings {
         defer { isLoadingRepositories = false }
         await preparePackageAccess()
         do {
-            show(try await authenticated { token in
+            let generation = accountGeneration
+            let access = try await authenticated { token in
                 try await client.listInstallations(accessToken: token)
-            })
+            }
+            show(access, generation: generation)
             errorMessage = packageAccessError
         } catch is CancellationError {
         } catch { await handleGitHubFailure(error, operation: "load repositories") }
     }
 
     /// Shows what GitHub listed for the app's installations.
-    private func show(_ access: GitHubAppAccess) {
+    private func show(_ access: GitHubAppAccess, generation: Int) {
         let previous = report
-        installations = access.installations
-        repositories = access.repositories
+        listingGeneration = generation
+        appAccess = access
         let listed = Set(access.repositories.map(\.id))
         clearActionReads { !listed.contains($0) }
         selectedRepositoryIDs = report.updating(selectedRepositoryIDs, from: previous)
@@ -635,10 +645,11 @@ final class GitHubHostSettings {
             let pairedMacs = self.pairedMacs
             let paired = pairedMacs?.macs ?? []
             pairedProvisioners = pairedProvisioners.filter { id, _ in paired.contains { $0.id == id } }
+            let generation = accountGeneration
             let statuses = try await authenticated { token in
                 let access = try await client.listInstallations(accessToken: token)
                 try Task.checkCancellation()
-                show(access)
+                show(access, generation: generation)
                 let available = access.repositories
                 let current = Dictionary(uniqueKeysWithValues: available.map { ($0.id, $0) })
                 let inaccessible = selected.filter { current[$0.id] == nil }.map { repository in

@@ -13,7 +13,7 @@ import uuid
 
 
 def run(engine, checkout, output, file, event, repository, sha, ref, base, presentation, runner,
-        slot_name, *custom_labels, plan=False, planning_variables=None):
+        slot_name, *custom_labels, plan=False, planning_variables=None, repository_context=None):
     checkout = Path(checkout).resolve()
     workflow = (checkout / file).resolve()
     if not workflow.is_relative_to(checkout) or not workflow.is_file():
@@ -46,12 +46,18 @@ def run(engine, checkout, output, file, event, repository, sha, ref, base, prese
         if 'XCODE_RUNNER_HOST_ROOT' in env:
             env['XCODE_RUNNER_WORKFLOW_DIRECTORY'] = str(scratch)
         head = ref.removeprefix('refs/heads/')
-        payload = {'repository': {'full_name': repository, 'default_branch': base}, 'ref': ref, 'after': sha}
+        owner, name = repository.split('/', 1)
+        repo = {'full_name': repository, 'name': name, 'owner': {'login': owner}}
+        if repository_context:
+            repo['id'] = repository_context['id']
+            if 'ownerID' in repository_context:
+                repo['owner']['id'] = repository_context['ownerID']
+            if 'isPrivate' in repository_context:
+                repo['private'] = repository_context['isPrivate']
+        payload = {'repository': dict(repo, default_branch=base), 'ref': ref, 'after': sha}
         if event.startswith('pull_request'):
             payload['pull_request'] = {'head': {'ref': head, 'sha': sha}, 'base': {'ref': base}}
         if event == 'pull_request':
-            owner, name = repository.split('/', 1)
-            repo = {'full_name': repository, 'name': name, 'owner': {'login': owner}}
             pull_request = payload['pull_request']
             pull_request['head']['repo'] = repo
             pull_request['base']['repo'] = repo
@@ -69,6 +75,8 @@ def run(engine, checkout, output, file, event, repository, sha, ref, base, prese
             args.extend(['--artifact-server-path', str(job / 'artifacts'), '--artifact-server-addr', '127.0.0.1',
                          '--artifact-server-port', '0'])
         for key, value in {'GITHUB_REPOSITORY': repository, 'SHA_REF': sha, 'GITHUB_REF': ref,
+                           'GITHUB_REPOSITORY_ID': str(repo.get('id', '')),
+                           'GITHUB_REPOSITORY_OWNER_ID': str(repo['owner'].get('id', '')),
                            'GITHUB_BASE_REF': base if event.startswith('pull_request') else '',
                            'GITHUB_HEAD_REF': head if event.startswith('pull_request') else ''}.items():
             args.extend(['--env', key + '=' + value])
@@ -211,6 +219,10 @@ def run(engine, checkout, output, file, event, repository, sha, ref, base, prese
         if not status and jobs and all(j['status'] == 'skipped' for j in jobs.values()):
             outcome = 'skipped'
         summary = {'status': outcome, 'runner': runner, 'jobs': list(jobs.values())}
+        if outcome == 'skipped' and 'id' not in repo['owner']:
+            missing = 'github.repository_owner_id' if 'id' in repo else 'github.repository_id and github.repository_owner_id'
+            summary['message'] = (f'The host could not determine {missing} for {repository}. '
+                                  'Check job conditions and reload the GitHub App repository list on the managing Mac.')
         if failure and not any(j['status'] == 'failure' for j in jobs.values()):
             summary['message'] = failure
         (job / 'summary.json').write_text(json.dumps(summary, ensure_ascii=False) + '\n')
@@ -231,7 +243,8 @@ def check_plan(engine, *labels):
         file = checkout / 'workflow.yml'
         file.write_text(spec['definition'])
         return run(engine, checkout, Path(temp) / 'output', file.name, spec['event'], spec['repository'],
-                   spec['sha'], spec['ref'], spec['base'], 'concise', '', '', *labels, plan=True, planning_variables=spec.get('planningVariables'))
+                   spec['sha'], spec['ref'], spec['base'], 'concise', '', '', *labels, plan=True,
+                   planning_variables=spec.get('planningVariables'), repository_context=spec.get('repositoryContext'))
 
 
 def snapshot_git(source, destination, sha, ref, repository):
@@ -296,6 +309,7 @@ if __name__ == '__main__':
         if sys.argv[1] == 'snapshot-git':
             snapshot_git(*sys.argv[2:])
         else:
-            sys.exit(run(*sys.argv[1:]))
+            context = os.environ.get('XCODE_RUNNER_WORKFLOW_REPOSITORY')
+            sys.exit(run(*sys.argv[1:], repository_context=json.loads(context) if context else None))
     except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as error:
         sys.exit(str(error))
