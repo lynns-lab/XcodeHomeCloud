@@ -95,7 +95,7 @@ package enum VMGuest {
             let warm = try build(changed: false)
             let version = ProcessInfo.processInfo.operatingSystemVersion
             let xcode = Bundle(url: URL(filePath: "/Applications/Xcode.app"))?.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
-            let simulators = try installedSimulators()
+            let simulators = try await installedSimulators()
             try await wire.send(VMReport(usage: warm, macOS: "\(version.majorVersion).\(version.minorVersion).\(version.patchVersion)", xcode: xcode,
                                          iOSRuntimes: simulators.map { "\($0.version) (\($0.buildversion))" }, supportsClockResync: true))
             let job = try await wire.receive(VMTask.self, timeout: nil)
@@ -135,7 +135,7 @@ package enum VMGuest {
         let supportedDeviceTypes: [Device]
     }
 
-    private static func installedSimulators() throws -> [Runtime] {
+    private static func installedSimulators() async throws -> [Runtime] {
         let builds: [Substring]
         do {
             builds = try String(contentsOf: home.appending(path: "ios-runtime-builds"), encoding: .utf8)
@@ -143,13 +143,20 @@ package enum VMGuest {
         } catch CocoaError.fileReadNoSuchFile { return [] }
 
         struct Listing: Decodable { let runtimes: [Runtime] }
-        let data = try execute("/usr/bin/xcrun", ["simctl", "list", "runtimes", "--json"])
-        let listing = try JSONDecoder().decode(Listing.self, from: data)
-        return try builds.map { build in
-            guard let runtime = listing.runtimes.first(where: { $0.buildversion == build && $0.isAvailable }) else {
-                throw HostSettingsError("iOS Simulator build \(build) is unavailable in the guest.")
+        // A cold boot can report a ready disk before CoreSimulator finishes mounting its runtime.
+        let deadline = ContinuousClock.now + .seconds(300)
+        while true {
+            let data = try execute("/usr/bin/xcrun", ["simctl", "list", "runtimes", "--json"])
+            let listing = try JSONDecoder().decode(Listing.self, from: data)
+            let installed = builds.compactMap { build in
+                listing.runtimes.first { $0.buildversion == build && $0.isAvailable }
             }
-            return runtime
+            if installed.count == builds.count { return installed }
+            guard ContinuousClock.now < deadline else {
+                let missing = builds.filter { build in !installed.contains { $0.buildversion == build } }
+                throw HostSettingsError("Timed out waiting for iOS Simulator builds \(missing.joined(separator: ", ")) to mount in the guest.")
+            }
+            try await Task.sleep(for: .seconds(2))
         }
     }
 
