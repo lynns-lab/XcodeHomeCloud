@@ -81,10 +81,10 @@ private struct VMSetupSheet: View {
                 } footer: {
                     Text("Paths are on \(model.mac.object). Use a private APFS folder with ownership enabled.")
                 }
-                if !existing {
+                if !existing && !xcode.isEmpty {
                     Section("iOS Simulator Runtimes") {
                         if let runtimes {
-                            if runtimes.isEmpty { Text("No iOS runtimes installed on this Mac.") }
+                            if runtimes.isEmpty { Text("No available iOS 18 or later runtimes for this Xcode.") }
                             ForEach(runtimes) { runtime in
                                 Toggle(isOn: Binding(
                                     get: { selectedBuilds.contains(runtime.buildVersion) },
@@ -164,7 +164,10 @@ private struct VMSetupSheet: View {
                 return
             }
             guard application == xcode else { return }
-            runtimes = inventory.installed.filter { $0.isAvailable && $0.platform == "iOS" }
+            // The guest verifies each selection with BuildProbe, which targets iOS 18.
+            runtimes = inventory.installed.filter {
+                $0.isAvailable && $0.platform == "iOS" && $0.version.compare("18", options: .numeric) != .orderedAscending
+            }
         } catch {
             if application == xcode && !Task.isCancelled { runtimeError = error.localizedDescription }
         }

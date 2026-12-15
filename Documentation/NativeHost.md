@@ -208,7 +208,7 @@ For each enabled VM slot, the host starts a sandboxed helper and gives it a book
 
 In **Runners**, select the Mac and choose **Concurrency → Public VMs → Set Up**. Choose **Create New** and select Xcode on that Mac. Setup checks that its Swift toolchain can load the verification package before downloading macOS. Leave the restore image blank to download macOS from Apple. Leave the new image folder blank for managed storage, or name a new folder on a private APFS volume with ownership enabled. Use **Use Existing** to verify a trusted template you already prepared.
 
-To run iOS tests, select the installed builds under **iOS Simulator Runtimes**. The list comes from the runner Mac. Match the build number as well as the OS version if the Mac has more than one build. Leave the list empty for macOS-only jobs.
+To run iOS tests, select the installed builds under **iOS Simulator Runtimes**. The list shows iOS 18 and later builds available to the selected Xcode on the runner Mac. The verification package requires iOS 18. Match the build number as well as the OS version if the Mac has more than one build. Leave the list empty for macOS-only jobs.
 
 The CLI can start the same setup on the paired host. Use `--mac NAME` for a Mac it manages or `--local` for this Mac’s running service. All paths refer to the target Mac. Creating an image downloads the Actions runner and **accepts the Xcode license in the guest**. Only proceed if authorized.
 

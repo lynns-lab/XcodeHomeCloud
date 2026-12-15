@@ -13,13 +13,15 @@ import sys
 def simctl(*args):
     return json.loads(subprocess.check_output(["/usr/bin/xcrun", "simctl", *args, "--json"]))
 
-available = {item["buildversion"] for item in simctl("list", "runtimes")["runtimes"]
+available = {item["buildversion"]: item["version"] for item in simctl("list", "runtimes")["runtimes"]
              if item["isAvailable"] and item["platform"] == "iOS"}
 images = simctl("runtime", "list").values()
 size = 0
 for build in dict.fromkeys(sys.argv[2:]):
     if build not in available:
         sys.exit(f"iOS Simulator build {build} is unavailable with the selected Xcode.")
+    if int(available[build].split(".")[0]) < 18:
+        sys.exit(f"BuildProbe requires iOS 18 or later. Build {build} is iOS {available[build]}.")
     for image in images:
         if image.get("state") != "Ready" or image.get("build") != build:
             continue
