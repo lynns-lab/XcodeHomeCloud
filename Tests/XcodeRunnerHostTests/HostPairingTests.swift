@@ -2319,6 +2319,10 @@ struct HostPairingTests {
             .init(path: "/user/installations/10/repositories", body: #"{"repositories":[{"id":1,"full_name":"owner/Project","private":true,"visibility":"private"}]}"#),
         ]
         let noRunners = GitHubTestTransport.Reply(path: "/repos/owner/Project/actions/runners", body: #"{"runners":[]}"#)
+        let names = (1...2).map { RunnerProvisioner.runnerName(hostName: "Host", repository: repository, slot: $0) }
+        let registered = names.enumerated().map { index, name in
+            #"{"id":\#(index + 1),"name":"\#(name)","status":"offline","busy":false,"labels":[{"name":"xcode-runnerkit"}]}"#
+        }
         // Restoring the sign-in lists the repositories, and the limit change synchronizes once.
         let transport = GitHubTestTransport(listing + listing + [
             noRunners,
@@ -2330,9 +2334,16 @@ struct HostPairingTests {
             .init(path: "/repositories/1", body: #"{"id":1,"full_name":"owner/Project","private":true,"visibility":"private"}"#),
             .init(path: "/repositories/1/actions/permissions/fork-pr-workflows-private-repos", body: #"{"run_workflows_from_fork_pull_requests":false}"#),
             .init(path: "/repositories/1/actions/runners/registration-token", body: #"{"token":"registration-token"}"#),
-            noRunners,
+            .init(path: noRunners.path, body: #"{"runners":[\#(registered.joined(separator: ","))]}"#),
         ])
-        let client = await transport.client
+        let client = GitHubClient { request in
+            let (data, response) = try await transport.send(request)
+            // The installer's registrations do not invalidate the session's cached empty listing.
+            if request.url?.path == noRunners.path, request.cachePolicy == .useProtocolCachePolicy {
+                return (Data(noRunners.body.utf8), response)
+            }
+            return (data, response)
+        }
         let credentials = MemorySecretStore()
         try credentials.write(JSONEncoder().encode(GitHubCredentials(
             clientID: "app", account: GitHubAccount(id: 1, login: "owner"), accessToken: "token",
@@ -2347,7 +2358,10 @@ struct HostPairingTests {
                 provisioner: RunnerProvisioner(
                     installation: installation, installerURL: root.appending(path: "unused-installer.sh"), client: client,
                     hostName: "Host", prepareArchive: { _ in installation.homeDirectory.appending(path: "runner.tar.gz") },
-                    installRunner: { request in try await installs.install(request, in: installation, agentID: 1) }
+                    installRunner: { request in
+                        let index = try #require(names.firstIndex(of: request.runnerName))
+                        try await installs.install(request, in: installation, agentID: index + 1)
+                    }
                 )
             )
         }
@@ -2372,6 +2386,11 @@ struct HostPairingTests {
         try await waitUntil { await installs.requests.count == 2 }
         try await waitUntil { !host.github.isSynchronizing }
         #expect(await installs.requests.allSatisfy { $0.registrationToken == "registration-token" })
+        #expect(host.github.report.runnerStatuses.first?.registeredCount == 2)
+        for name in names {
+            let folder = RunnerDirectory(url: try host.installation.runnersRoot().appending(path: name))
+            #expect(try folder.jobRegistration()?.repositoryID == repository.id)
+        }
         #expect(await transport.requests.count == 14)
         await #expect(throws: HostLinkError.refused("Managed changes its runners only for its managing Mac.")) {
             _ = try await dashboard.requestRunners(.inventory, from: shown.id)
