@@ -4306,6 +4306,70 @@ struct HostPairingTests {
         await host.management.shutDown()
     }
 
+    @Test func workflowOutputOmitsOnlyDockerStartupWarnings() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (host, _, shown, endpoint, directory) = try await hostAndCheckout(at: root)
+        host.hostState = .running
+        try await host.pool.configure(maximumConcurrentJobs: 1)
+        try git("remote", "add", "origin", "https://github.com/owner/project.git", in: directory)
+        try Data("""
+        on: push
+        jobs:
+          check:
+            runs-on: self-hosted
+            steps:
+              - uses: docker://alpine
+        """.utf8).write(to: directory.appending(path: "ci.yml"))
+
+        let engine = host.installation.hostRoot.appending(path: "WorkflowEngine/act-0.2.98-xrk9/xrk-act")
+        try FileManager.default.createDirectory(at: engine.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let warning = "Couldn't get a valid docker connection: DOCKER_HOST was not set, couldn't be found "
+            + "in the usual locations, and the container daemon socket ('-') is invalid"
+        try Data("""
+        #!/usr/bin/python3
+        import json, os, sys
+        print(json.dumps({'level': 'warning', 'msg': "\(warning)"}))
+        print("level=warning msg= ⚠ You are using Apple M-series chip and you have not specified container architecture, "
+              "you might encounter issues while running act. If so, try running it with '--container-architecture linux/amd64'. ⚠ \\n")
+        if 'XCODE_RUNNER_PLAN' in os.environ:
+            sys.exit(0)
+        print(json.dumps({'level': 'warning', 'msg': 'Another warning'}))
+        print(json.dumps({'level': 'info', 'msg': 'Start server on http://127.0.0.1:1234'}))
+        print(json.dumps({'job': 'check', 'raw_output': True, 'msg': "\(warning)"}))
+        print(json.dumps({'job': 'check', 'step': 'docker://alpine', 'stepResult': 'failure', 'msg': 'Failure'}))
+        print(json.dumps({'job': 'check', 'level': 'error', 'msg': 'failed to connect to the docker API'}))
+        print(json.dumps({'job': 'check', 'jobResult': 'failure', 'msg': 'Job failed'}))
+        sys.exit(1)
+        """.utf8).write(to: engine)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: engine.path)
+
+        let checkout = try await Checkout.containing(directory)
+        let output = Output()
+        let transcript = """
+        Another warning
+        Start server on http://127.0.0.1:1234
+        [check] \(warning)
+        [check] Failure
+        [check] failed to connect to the docker API
+        [check] Job failed
+        """
+        let status = try await RemoteOperationClient.run(
+            ["workflow", "ci.yml", "push", "main", "verbose"], in: checkout, host: shown,
+            outputDirectory: root.appending(path: "Output"), endpoint: { _ in endpoint }, received: { folders in
+                let folder = try #require(folders.first)
+                let log = try String(contentsOf: folder.appending(path: "workflow.log"), encoding: .utf8)
+                #expect(log == transcript + "\n")
+                let data = try Data(contentsOf: folder.appending(path: "summary.json"))
+                let summary = try JSONDecoder().decode(WorkflowSummary.self, from: data)
+                #expect(summary.jobs.first?.logLine == 4)
+            }, output: { output.append($0) }
+        )
+        #expect(status == 1)
+        #expect(output.text.hasPrefix(transcript))
+        await host.management.shutDown()
+    }
+
     @Test func dashboardWorkflowNamesFollowTheReservedSlot() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
