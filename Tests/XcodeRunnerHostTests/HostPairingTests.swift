@@ -4359,10 +4359,10 @@ struct HostPairingTests {
             outputDirectory: root.appending(path: "Output"), endpoint: { _ in endpoint }, received: { folders in
                 let folder = try #require(folders.first)
                 let log = try String(contentsOf: folder.appending(path: "workflow.log"), encoding: .utf8)
-                #expect(log == "\n\n\n" + transcript + "\n")
+                #expect(log == transcript + "\n")
                 let data = try Data(contentsOf: folder.appending(path: "summary.json"))
                 let summary = try JSONDecoder().decode(WorkflowSummary.self, from: data)
-                #expect(summary.jobs.first?.logLine == 7)
+                #expect(summary.jobs.first?.logLine == 4)
             }, output: { output.append($0) }
         )
         #expect(status == 1)

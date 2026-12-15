@@ -156,9 +156,6 @@ def run(engine, checkout, output, file, event, repository, sha, ref, base, prese
                 trailing_blank = arch_warning and line == '\n'
                 arch_warning = line.startswith(DOCKER_ARCH_WARNING)
                 if socket_warning or arch_warning or trailing_blank:
-                    # Preserve failure line numbers in summary.json and the downloaded log.
-                    print(file=log, flush=True)
-                    log_line += 1
                     continue
                 message = line
                 if record is not None:
