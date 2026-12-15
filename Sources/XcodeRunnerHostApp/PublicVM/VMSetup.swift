@@ -116,13 +116,28 @@ extension VMDeployment {
         }
     }
 
+    static func runtimeBytes(for builds: [String], developerDirectory: String?) async throws -> Int {
+        guard !builds.isEmpty else { return 0 }
+        let script = Bundle.main.bundleURL.appending(path: "Contents/Resources/HostSetup/provision-public-vm.sh")
+        var environment: [Subprocess.Environment.Key: String] = ["PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "HOME": URL.homeDirectory.path]
+        environment["DEVELOPER_DIR"] = developerDirectory
+        let result = try await Subprocess.run(
+            .path("/bin/bash"), arguments: .init([script.path, "--check-runtimes"] + builds),
+            environment: .custom(environment), output: .string(limit: 128), error: .string(limit: 8192)
+        )
+        guard result.terminationStatus.isSuccess else { throw HostSettingsError(result.standardError) }
+        guard let bytes = Int(result.standardOutput.trimmingCharacters(in: .whitespacesAndNewlines)) else {
+            throw HostSettingsError("Could not measure the selected iOS Simulator images.")
+        }
+        return bytes
+    }
+
     private static func createImage(_ storage: VMStorage, xcode: String, restore: String?, builds: [String], settings: HostSettingsModel) async throws {
         let directory = storage.directory
         let tools = directory.appending(path: "Tools.asif")
         let app = Bundle.main.bundleURL
         let scripts = app.appending(path: "Contents/Resources/HostSetup")
-        @discardableResult
-        func run(_ tool: Subprocess.Executable, _ arguments: [String]) async throws -> String {
+        func run(_ tool: Subprocess.Executable, _ arguments: [String]) async throws {
             try Task.checkCancellation()
             try storage.checkActive()
             // Allow the scripts to eject the tools volume and remove temporary guest credentials before host shutdown.
@@ -134,16 +149,14 @@ extension VMDeployment {
             let result = try await Subprocess.run(
                 tool, arguments: .init(arguments),
                 environment: .custom(["PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "HOME": settings.installation.homeDirectory.path]),
-                platformOptions: options, output: .string(limit: 8192), error: .string(limit: 8192)
+                platformOptions: options, output: .discarded, error: .string(limit: 8192)
             )
             guard result.terminationStatus.isSuccess else {
                 let reason = result.standardError.trimmingCharacters(in: .whitespacesAndNewlines)
                 throw HostSettingsError(reason.isEmpty ? "Command failed (\(result.terminationStatus))." : reason)
             }
-            return result.standardOutput
         }
-        let runtimeBytes: Int
-        func install(_ url: URL) async throws {
+        func install(_ url: URL, runtimeBytes: Int) async throws {
             try storage.checkActive()
             settings.vmSetup?.step = "Installing macOS"
             try await VMImage(root: directory).install(from: url, runtimeBytes: runtimeBytes)
@@ -154,21 +167,10 @@ extension VMDeployment {
             "--package-path", scripts.appending(path: "BuildProbe").path,
             "--scratch-path", directory.appending(path: "Probe").path, "dump-package"
         ])
-        if !builds.isEmpty {
-            settings.vmSetup?.step = "Checking the selected iOS Simulator runtimes"
-            let output = try await run(.path("/usr/bin/env"), [
-                "DEVELOPER_DIR=\(xcode)/Contents/Developer", "/bin/bash", scripts.appending(path: "provision-public-vm.sh").path,
-                "--check-runtimes"
-            ] + builds)
-            guard let bytes = Int(output.trimmingCharacters(in: .whitespacesAndNewlines)) else {
-                throw HostSettingsError("Could not measure the selected iOS Simulator images.")
-            }
-            runtimeBytes = bytes
-        } else {
-            runtimeBytes = 0
-        }
+        if !builds.isEmpty { settings.vmSetup?.step = "Checking the selected iOS Simulator runtimes" }
+        let bytes = try await runtimeBytes(for: builds, developerDirectory: "\(xcode)/Contents/Developer")
         if let restore {
-            try await install(URL(filePath: restore))
+            try await install(URL(filePath: restore), runtimeBytes: bytes)
         } else {
             settings.vmSetup?.step = "Downloading macOS from Apple"
             let latest = try await VZMacOSRestoreImage.latestSupported
@@ -177,7 +179,7 @@ extension VMDeployment {
                 guard (response as? HTTPURLResponse)?.statusCode == 200 else {
                     throw HostSettingsError("Could not download the macOS restore image.")
                 }
-                try await install(url)
+                try await install(url, runtimeBytes: bytes)
             } cleanup: { try FileManager.default.removeItem(at: url) }
         }
         try Task.checkCancellation()

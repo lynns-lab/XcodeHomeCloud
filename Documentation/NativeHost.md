@@ -241,6 +241,7 @@ runner="$app/Contents/Helpers/xcode-runner"
 image="$HOME/PublicRunner"
 tools="$HOME/Tools.asif"
 mkdir "$image"
+export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
 "$runner" host vm install --image "$image" --restore-image "$HOME/Downloads/Restore.ipsw"
 Scripts/make-public-tools.sh /Applications/Xcode.app "$tools"
 ```
@@ -254,7 +255,7 @@ Scripts/provision-public-vm.sh "$image" "$tools" "$app" \
 "$runner" host vm verify --image "$image"
 ```
 
-For a manual installation, set `DEVELOPER_DIR` to the Xcode you copied and append the iOS build numbers after `--accept-guest-xcode-license` in the provisioning command. The second verification guest runs the bundled test package on an iPhone Simulator for each selected runtime. Check the reported builds before enabling jobs.
+To include iOS runtimes, pass `--ios-runtime-build` for each installed build to `host vm install`. This adds space to the sparse disk for the selected images. Append the same build numbers as positional arguments after `--accept-guest-xcode-license` in the provisioning command, for example `22G86 23F77 24C64`. The second verification guest runs the bundled test package on an iPhone Simulator for each selected runtime. Check the reported builds before enabling jobs.
 
 `seed` tests the bundled Swift and C package offline and checks reuse from a second clean guest before publishing the cache. `verify` runs two guests. The first writes to the home and cache directories and edits a source file. The second checks for those markers before building the original source. Each test uses a different checkout and DerivedData directory. Compare the preflight and job hit counts. The denominator includes only tasks that Xcode reports as cacheable.
 

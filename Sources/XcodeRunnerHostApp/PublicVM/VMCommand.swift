@@ -67,8 +67,14 @@ extension VMCommand {
         static let configuration = CommandConfiguration(abstract: "Install macOS from an Apple restore image.")
         @OptionGroup var options: Options
         @Option var restoreImage: String
+        @Option(name: .customLong("ios-runtime-build"), help: "Reserve space for an installed iOS Simulator build. Repeat for multiple builds.")
+        var iOSRuntimeBuilds: [String] = []
+
         @MainActor func run() async throws {
-            try await options.perform { image in try await image.install(from: URL(filePath: restoreImage)) }
+            let bytes = try await VMDeployment.runtimeBytes(
+                for: iOSRuntimeBuilds, developerDirectory: ProcessInfo.processInfo.environment["DEVELOPER_DIR"]
+            )
+            try await options.perform { image in try await image.install(from: URL(filePath: restoreImage), runtimeBytes: bytes) }
         }
     }
 

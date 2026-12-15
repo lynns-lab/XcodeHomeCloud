@@ -40,7 +40,7 @@ import XcodeRunnerHostProtocol
         if let failure { throw failure }
     }
 
-    package func install(from restore: URL, runtimeBytes: Int = 0) async throws {
+    package func install(from restore: URL, runtimeBytes: Int) async throws {
         let image = try await VZMacOSRestoreImage.image(from: restore)
         guard let requirements = image.mostFeaturefulSupportedConfiguration else {
             throw HostSettingsError("The restore image does not support this Mac.")
