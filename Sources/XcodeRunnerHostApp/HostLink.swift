@@ -414,7 +414,7 @@ enum HostLinkError: LocalizedError, Equatable {
     case rejected
     /// The Macs use different protocol versions.
     case incompatible(VersionMismatch)
-    /// Retrying dispatch would replace the permission error with a timeout.
+    /// macOS denied local network access. A retry would only replace this reason with a timeout.
     case localNetworkDenied
     case unreachable(String)
     case timedOut
@@ -519,8 +519,8 @@ enum HostLink {
     /// Bound the handshake even when the peer never answers.
     static let requestTimeout = Duration.seconds(10)
 
-    static let localNetworkDenialMessage = "macOS denied local network access. In System Settings > Privacy & Security > Local Network, "
-        + "allow the app shown for this request (XcodeHomeRunner or the app that launched xcode-runner)."
+    static let localNetworkDenialMessage = "macOS denied local network access. Allow XcodeHomeRunner, or the app that ran xcode-runner, "
+        + "in System Settings > Privacy & Security > Local Network."
 
     static func isLocalNetworkDenial(_ error: any Error) -> Bool {
         if case .dns(let code) = error as? NWError { code == kDNSServiceErr_PolicyDenied } else { false }

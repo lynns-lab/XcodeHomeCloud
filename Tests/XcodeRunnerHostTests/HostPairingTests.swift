@@ -228,8 +228,8 @@ struct HostPairingTests {
         #expect(HostLink.serviceRetryDelay(afterRunningFor: .seconds(60), previousDelay: previous) == .seconds(1))
     }
 
-    private let localNetworkDenial = "macOS denied local network access. In System Settings > Privacy & Security > Local Network, "
-        + "allow the app shown for this request (XcodeHomeRunner or the app that launched xcode-runner)."
+    private let localNetworkDenial = "macOS denied local network access. Allow XcodeHomeRunner, or the app that ran xcode-runner, "
+        + "in System Settings > Privacy & Security > Local Network."
 
     @Test func findingAPairedMacReportsLocalNetworkDenialAtTimeout() async {
         let host = PairedMac(pairing: HostPairing(id: UUID(), name: "Host", key: Data(count: 32)), hostID: UUID())
