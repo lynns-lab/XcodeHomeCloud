@@ -25,11 +25,13 @@ struct VMCommand: AsyncParsableCommand {
         @Flag(help: "Verify and register a prepared template instead of creating one.") var existing = false
         @Option(help: "Path to the installed Xcode app on the runner Mac.") var xcode: String?
         @Option(help: "Path to a macOS IPSW on the runner. By default the runner downloads macOS from Apple.") var restoreImage: String?
+        @Option(name: .customLong("ios-runtime-build"), help: "Include an installed iOS Simulator build (for example, 24C64). Repeat for multiple builds.")
+        var iOSRuntimeBuilds: [String] = []
         @Flag(help: "Authorize Xcode license acceptance inside the new guest.") var acceptGuestXcodeLicense = false
 
         func request() throws -> VMSetupRequest {
             if existing {
-                guard let image, xcode == nil, restoreImage == nil, !acceptGuestXcodeLicense else {
+                guard let image, xcode == nil, restoreImage == nil, iOSRuntimeBuilds.isEmpty, !acceptGuestXcodeLicense else {
                     throw ValidationError("Use --existing with --image and no installation options.")
                 }
                 return .existing(directory: image)
@@ -37,7 +39,8 @@ struct VMCommand: AsyncParsableCommand {
             guard let xcode, acceptGuestXcodeLicense else {
                 throw ValidationError("To create a template, specify --xcode and --accept-guest-xcode-license.")
             }
-            return .create(directory: image, xcode: xcode, restoreImage: restoreImage, acceptGuestXcodeLicense: acceptGuestXcodeLicense)
+            return .create(directory: image, xcode: xcode, restoreImage: restoreImage,
+                           acceptGuestXcodeLicense: acceptGuestXcodeLicense, iOSRuntimeBuilds: iOSRuntimeBuilds)
         }
 
         @MainActor func run() async throws {

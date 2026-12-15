@@ -2,8 +2,47 @@
 # Provision a fresh macOS installation. No account, source checkout or host credential is copied.
 set -euo pipefail
 umask 077
-if [[ $# != 5 || $5 != --accept-guest-xcode-license ]]; then
-    echo "Usage: $0 IMAGE_DIR TOOLS.asif XcodeHomeRunner.app RUNNER.tar.gz|--download-runner --accept-guest-xcode-license" >&2
+# Resolve only CoreSimulator's installed images on this Mac. The dashboard supplies build IDs, never file paths.
+runtime_images() {
+    python3 - "$@" <<'PYTHON'
+import json
+from pathlib import Path
+import subprocess
+import sys
+
+def simctl(*args):
+    return json.loads(subprocess.check_output(["/usr/bin/xcrun", "simctl", *args, "--json"]))
+
+available = {item["buildversion"] for item in simctl("list", "runtimes")["runtimes"]
+             if item["isAvailable"] and item["platform"] == "iOS"}
+images = simctl("runtime", "list").values()
+for build in dict.fromkeys(sys.argv[1:]):
+    if build not in available:
+        sys.exit(f"iOS Simulator build {build} is unavailable with the selected Xcode.")
+    for image in images:
+        if image.get("state") != "Ready" or image.get("build") != build:
+            continue
+        path = Path(image["path"])
+        # Patchable runtimes can point at the asset directory rather than its disk image.
+        if path.is_dir():
+            candidates = list((path / "Restore").glob("*.dmg"))
+            if len(candidates) != 1:
+                continue
+            path = candidates[0]
+        if path.is_file() and path.suffix == ".dmg":
+            print(build, path, sep="\t")
+            break
+    else:
+        sys.exit(f"CoreSimulator has no readable disk image for iOS build {build}.")
+PYTHON
+}
+if [[ ${1:-} == --check-runtimes ]]; then
+    shift
+    runtime_images "$@"
+    exit
+fi
+if [[ $# -lt 5 || $5 != --accept-guest-xcode-license ]]; then
+    echo "Usage: $0 IMAGE_DIR TOOLS.asif XcodeHomeRunner.app RUNNER.tar.gz|--download-runner --accept-guest-xcode-license [IOS_BUILD ...]" >&2
     exit 2
 fi
 scripts=$(cd "$(dirname "$0")" && pwd)
@@ -23,6 +62,8 @@ cleanup() {
 }
 trap cleanup EXIT
 trap 'exit 143' TERM
+shift 5
+if (( $# )); then runtime_images "$@" >"$temporary/runtimes"; fi
 # The checksum is from the actions/runner v2.339.0 release for macOS arm64.
 matches_release() {
     [[ $(shasum -a 256 <"$1") == "663c02b9a236af59c56083952e19e0e8a92db6118f6dd6bb57f65bb40085d1a0  -" ]]
@@ -89,6 +130,13 @@ COPYFILE_DISABLE=1 tar -cf - -C "$temporary" agent.plist clock.plist \
     -C "$fixtures" BuildProbe/Package.swift BuildProbe/Sources BuildProbe/Tests \
     -C "$temporary" XcodeHomeRunner.app | guest 'tar -xf -'
 guest 'sudo -k -S -p "" /bin/bash setup-public-guest.sh' <"$temporary/password"
+if [[ -s "$temporary/runtimes" ]]; then
+    while IFS=$'\t' read -r build dmg; do
+        echo "Installing iOS Simulator build $build"
+        guest 'set -e; cat > runtime.dmg; xcrun simctl runtime add "$HOME/runtime.dmg" --move' <"$dmg"
+    done <"$temporary/runtimes"
+    cut -f1 "$temporary/runtimes" | guest 'cat > ios-runtime-builds'
+fi
 guest 'rm -rf XcodeHomeRunner.app agent.plist clock.plist setup-public-guest.sh' </dev/null
 guest 'sudo -k -S -p "" /sbin/shutdown -h now' <"$temporary/password" || { code=$?; [[ $code == 255 ]] || exit "$code"; }
 # SSH can also return 255 if the connection drops before shutdown reaches the guest.

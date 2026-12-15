@@ -190,6 +190,9 @@ private struct PublicRunnerSections: View {
                 if let guest = details.guest {
                     if let os = guest.macOS { LabeledContent("macOS", value: os) }
                     if let version = guest.xcode { LabeledContent("Xcode", value: version) }
+                    if let runtimes = guest.iOSRuntimes {
+                        LabeledContent("iOS Simulators", value: runtimes.isEmpty ? "None" : runtimes.joined(separator: ", "))
+                    }
                 }
                 LabeledContent("Virtual CPUs", value: details.cpuCount.formatted())
                 LabeledContent("Allocated memory") { Text(Int64(clamping: details.memoryBytes), format: .byteCount(style: .binary)) }
