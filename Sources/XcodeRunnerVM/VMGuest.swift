@@ -95,7 +95,9 @@ package enum VMGuest {
             let warm = try build(changed: false)
             let version = ProcessInfo.processInfo.operatingSystemVersion
             let xcode = Bundle(url: URL(filePath: "/Applications/Xcode.app"))?.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
-            try await wire.send(VMReport(usage: warm, macOS: "\(version.majorVersion).\(version.minorVersion).\(version.patchVersion)", xcode: xcode, supportsClockResync: true))
+            let simulators = try await installedSimulators()
+            try await wire.send(VMReport(usage: warm, macOS: "\(version.majorVersion).\(version.minorVersion).\(version.patchVersion)", xcode: xcode,
+                                         iOSRuntimes: simulators.map { "\($0.version) (\($0.buildversion))" }, supportsClockResync: true))
             let job = try await wire.receive(VMTask.self, timeout: nil)
             switch job {
             case .sealCache:
@@ -112,11 +114,70 @@ package enum VMGuest {
                     for marker in markers { try Data("changed".utf8).write(to: marker) }
                     try await wire.send(VMReport(usage: try build(changed: true)))
                 } else {
+                    for runtime in simulators { try verifySimulator(runtime) }
                     try await wire.send(VMReport(usage: try build(changed: false)))
                 }
             }
         } catch {
             try await wire.send(VMReport(error: String(error.localizedDescription.prefix(1024))))
+        }
+    }
+
+    private struct Runtime: Decodable {
+        struct Device: Decodable {
+            let productFamily: String
+            let identifier: String
+        }
+        let bundlePath: String
+        let version: String
+        let buildversion: String
+        let isAvailable: Bool
+        let supportedDeviceTypes: [Device]
+    }
+
+    private static func installedSimulators() async throws -> [Runtime] {
+        let builds: [Substring]
+        do {
+            builds = try String(contentsOf: home.appending(path: "ios-runtime-builds"), encoding: .utf8)
+                .split(whereSeparator: \.isNewline)
+        } catch CocoaError.fileReadNoSuchFile { return [] }
+
+        struct Listing: Decodable { let runtimes: [Runtime] }
+        // Keep JSON separate from any diagnostics on the command's combined output pipe.
+        let output = URL.temporaryDirectory.appending(path: "ios-runtimes.json")
+        // A cold boot can report a ready disk before CoreSimulator finishes mounting its runtime.
+        let deadline = ContinuousClock.now + .seconds(300)
+        while true {
+            try execute("/usr/bin/xcrun", ["simctl", "list", "runtimes", "--json", "--json-output=\(output.path)"])
+            let listing = try JSONDecoder().decode(Listing.self, from: Data(contentsOf: output))
+            let installed = builds.compactMap { build in
+                listing.runtimes.first { $0.buildversion == build && $0.isAvailable }
+            }
+            if installed.count == builds.count { return installed }
+            guard ContinuousClock.now < deadline else {
+                let missing = builds.filter { build in !installed.contains { $0.buildversion == build } }
+                throw HostSettingsError("Timed out waiting for iOS Simulator builds \(missing.joined(separator: ", ")) to mount in the guest.")
+            }
+            try await Task.sleep(for: .seconds(2))
+        }
+    }
+
+    // Test on a fresh machine identity after the provisioning network has been removed.
+    private static func verifySimulator(_ runtime: Runtime) throws {
+        guard let device = runtime.supportedDeviceTypes.first(where: { $0.productFamily == "iPhone" }) else {
+            throw HostSettingsError("No iPhone is available for iOS build \(runtime.buildversion).")
+        }
+        do {
+            try execute(runner, [
+                "test", "--local", "--package", home.appending(path: "BuildProbe").path, "--scheme", "BuildProbe",
+                "--pool-directory", home.appending(path: "pool").path, "--fresh-simulator",
+                // Several builds can share one runtime identifier. simctl accepts the exact bundle path.
+                "--simulator-runtime", runtime.bundlePath, "--simulator-device-type", device.identifier,
+                "--output-directory", home.appending(path: "SimulatorResults").path,
+                "--", "-parallel-testing-enabled", "NO", "-jobs", "3"
+            ])
+        } catch {
+            throw HostSettingsError("iOS build \(runtime.buildversion) failed in the guest. \(error.localizedDescription)")
         }
     }
 

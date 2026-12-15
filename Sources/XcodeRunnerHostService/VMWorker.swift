@@ -71,7 +71,7 @@ import XcodeRunnerVM
         guard let usage = report.usage, usage.cacheableTasks > 0, (0...usage.cacheableTasks).contains(usage.hits) else {
             throw HostSettingsError("Missing VM cache diagnostics.")
         }
-        guest = VMGuestInfo(macOS: report.macOS, xcode: report.xcode, preflight: usage)
+        guest = VMGuestInfo(macOS: report.macOS, xcode: report.xcode, iOSRuntimes: report.iOSRuntimes, preflight: usage)
         waiting = true
     }
 
@@ -125,7 +125,13 @@ import XcodeRunnerVM
                 guard let ready = worker.guest?.preflight, ready.hits > 0 else { throw HostSettingsError("Xcode did not reuse the trusted cache.") }
                 try await worker.resumeForJob()
                 try await wire.send(task)
-                let usage = try await wire.result()
+                let runtimes: [String]
+                if case .checkIsolation = task { runtimes = worker.guest?.iOSRuntimes ?? [] }
+                else { runtimes = [] }
+                let usage = try await wire.result(simulatorCount: runtimes.count)
+                if !runtimes.isEmpty {
+                    print("Simulator tests passed on iOS \(runtimes.joined(separator: ", ")).")
+                }
                 print("\(task) passed with \(usage.summary) cache hits.")
             }
         }

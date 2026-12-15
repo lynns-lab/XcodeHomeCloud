@@ -10,11 +10,12 @@ package enum VMTask: Codable, Sendable {
 }
 
 package struct VMReport: Codable, Sendable {
-    package init(usage: CompilationCacheUsage? = nil, macOS: String? = nil, xcode: String? = nil,
+    package init(usage: CompilationCacheUsage? = nil, macOS: String? = nil, xcode: String? = nil, iOSRuntimes: [String]? = nil,
                  error: String? = nil, exitStatus: Int32? = nil, supportsClockResync: Bool? = nil) {
         self.usage = usage
         self.macOS = macOS
         self.xcode = xcode
+        self.iOSRuntimes = iOSRuntimes
         self.supportsClockResync = supportsClockResync
         self.error = error
         self.exitStatus = exitStatus
@@ -22,6 +23,7 @@ package struct VMReport: Codable, Sendable {
     package var usage: CompilationCacheUsage?
     package var macOS: String?
     package var xcode: String?
+    package var iOSRuntimes: [String]?
     package var error: String?
     package var exitStatus: Int32?
     package var supportsClockResync: Bool?
@@ -181,7 +183,7 @@ package struct VMWire: Sendable {
             guard let clock else { throw HostSettingsError("The guest clock is unavailable.") }
             resumeClock = try VMWire(clock.fileDescriptor)
         }
-        guest = .init(macOS: report.macOS, xcode: report.xcode, preflight: usage)
+        guest = .init(macOS: report.macOS, xcode: report.xcode, iOSRuntimes: report.iOSRuntimes, preflight: usage)
 
         return wire
     }

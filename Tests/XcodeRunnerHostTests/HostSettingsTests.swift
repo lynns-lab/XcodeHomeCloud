@@ -77,7 +77,9 @@ struct HostSettingsTests {
         #expect(throws: HostSettingsError.self) {
             try settings.prepareVM(.create(directory: nil, xcode: "/Other.app", restoreImage: nil, acceptGuestXcodeLicense: true))
         }
-        let command = try VMCommand.Setup.parse(args + ["--accept-guest-xcode-license"])
+        let command = try VMCommand.Setup.parse(args + [
+            "--accept-guest-xcode-license", "--ios-runtime-build", "22G86", "--ios-runtime-build", "24C64"
+        ])
         let request = try command.request()
         guard case .settings(let report) = await settings.answer(.prepareVM(request)) else {
             Issue.record("The host refused a new image with an installed Xcode.")
@@ -94,11 +96,12 @@ struct HostSettingsTests {
         #expect(reason.contains("Prepare and verify a public VM image"))
         continuation.finish()
         var iterator = stream.makeAsyncIterator()
-        guard case .create(_, let selected, _, true) = await iterator.next() else {
+        guard case .create(_, let selected, _, true, let builds) = await iterator.next() else {
             Issue.record("The VM installer never received the request.")
             return
         }
         #expect(selected == path)
+        #expect(builds == ["22G86", "24C64"])
         #expect(await iterator.next() == nil)
         #expect(try settings.pool.configuration() == before)
     }

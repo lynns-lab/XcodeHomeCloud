@@ -208,12 +208,23 @@ For each enabled VM slot, the host starts a sandboxed helper and gives it a book
 
 In **Runners**, select the Mac and choose **Concurrency → Public VMs → Set Up**. Choose **Create New** and select Xcode on that Mac. Setup checks that its Swift toolchain can load the verification package before downloading macOS. Leave the restore image blank to download macOS from Apple. Leave the new image folder blank for managed storage, or name a new folder on a private APFS volume with ownership enabled. Use **Use Existing** to verify a trusted template you already prepared.
 
+To run iOS tests, select the installed builds under **iOS Simulator Runtimes**. The list shows iOS 18 and later builds available to the selected Xcode on the runner Mac. The verification package requires iOS 18. Match the build number as well as the OS version if the Mac has more than one build. Leave the list empty for macOS-only jobs.
+
 The CLI can start the same setup on the paired host. Use `--mac NAME` for a Mac it manages or `--local` for this Mac’s running service. All paths refer to the target Mac. Creating an image downloads the Actions runner and **accepts the Xcode license in the guest**. Only proceed if authorized.
 
 ```sh
 xcode-runner host vm setup --xcode /Applications/Xcode.app --accept-guest-xcode-license
 xcode-runner host status
 ```
+
+Use `xcode-runner host runtimes list` to find build numbers on the same Mac. Repeat `--ios-runtime-build` for each build you want in the image. For example, to include iOS 18.6, 26.5 and 27.3 on a Mac with those builds installed, run
+
+```sh
+xcode-runner host vm setup --xcode /Applications/Xcode_27.3.app --accept-guest-xcode-license \
+    --ios-runtime-build 22G86 --ios-runtime-build 23F77 --ios-runtime-build 24C64
+```
+
+Setup copies the selected Xcode and streams the installed runtime images into the trusted guest once. Allow space for one copy of each in the template. The VMs share the template's blocks and write to separate overlays. Public jobs have no access to the host's developer directories or Simulator data. Later changes on the Mac require a new image.
 
 For a local IPSW, pass `--restore-image /path/to/Restore.ipsw`. To register an existing template, run `xcode-runner host vm setup --existing --image /path/to/template`.
 
@@ -230,6 +241,7 @@ runner="$app/Contents/Helpers/xcode-runner"
 image="$HOME/PublicRunner"
 tools="$HOME/Tools.asif"
 mkdir "$image"
+export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
 "$runner" host vm install --image "$image" --restore-image "$HOME/Downloads/Restore.ipsw"
 Scripts/make-public-tools.sh /Applications/Xcode.app "$tools"
 ```
@@ -242,6 +254,8 @@ Scripts/provision-public-vm.sh "$image" "$tools" "$app" \
 "$runner" host vm seed --image "$image"
 "$runner" host vm verify --image "$image"
 ```
+
+To include iOS runtimes, pass `--ios-runtime-build` for each installed build to `host vm install`. This adds space to the sparse disk for the selected images. Append the same build numbers as positional arguments after `--accept-guest-xcode-license` in the provisioning command, for example `22G86 23F77 24C64`. The second verification guest runs the bundled test package on an iPhone Simulator for each selected runtime. Check the reported builds before enabling jobs.
 
 `seed` tests the bundled Swift and C package offline and checks reuse from a second clean guest before publishing the cache. `verify` runs two guests. The first writes to the home and cache directories and edits a source file. The second checks for those markers before building the original source. Each test uses a different checkout and DerivedData directory. Compare the preflight and job hit counts. The denominator includes only tasks that Xcode reports as cacheable.
 
@@ -277,7 +291,7 @@ For a build inside a public workflow, pass `--compilation-cache "$XCODE_RUNNER_P
 
 Open **Runners** on the dashboard. Turn off **Take new jobs** to let current work finish. Queued dashboard runs can use another eligible Mac. If none can take the run, it fails. The runner confirms the change on its next status update and remembers it across restarts. Turn the switch on to resume.
 
-**All Runners** shows the repository and VM status alongside native capacity for each Mac. Select a Mac to see CPU load, memory pressure and available storage on the physical Mac. The VM settings show the guest OS, Xcode version, virtual CPUs and allocated memory. Preflight cache hits measure the trusted build that runs before the VM accepts a job. Workflow builds have their own cache results. If the host stops receiving updates from a Mac, the Mac stays in the list. On Macs with public VMs, the VM status changes to **Offline**. Macs waiting for a service report stay in the same list.
+**All Runners** shows the repository and VM status alongside native capacity for each Mac. Select a Mac to see CPU load, memory pressure and available storage on the physical Mac. The VM settings show the guest OS, Xcode version, iOS Simulator builds, virtual CPUs and allocated memory. Preflight cache hits measure the trusted build that runs before the VM accepts a job. Workflow builds have their own cache results. If the host stops receiving updates from a Mac, the Mac stays in the list. On Macs with public VMs, the VM status changes to **Offline**. Macs waiting for a service report stay in the same list.
 
 New hosts start with **Public VMs** off. Choose **2** to run two public jobs together, or use `xcode-runner host configure --mac "Runner" --vm-count 2`. Each VM has its own runner identity, GitHub session and writable disks. Both use the same read-only template and compiler cache. Check **Host Activity** under build load. Reducing the count lets the second guest finish its job. Pausing or moving storage drains both.
 

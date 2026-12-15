@@ -40,7 +40,7 @@ import XcodeRunnerHostProtocol
         if let failure { throw failure }
     }
 
-    package func install(from restore: URL) async throws {
+    package func install(from restore: URL, runtimeBytes: Int) async throws {
         let image = try await VZMacOSRestoreImage.image(from: restore)
         guard let requirements = image.mostFeaturefulSupportedConfiguration else {
             throw HostSettingsError("The restore image does not support this Mac.")
@@ -54,7 +54,9 @@ import XcodeRunnerHostProtocol
         platform.auxiliaryStorage = try VZMacAuxiliaryStorage(creatingStorageAt: auxiliary, hardwareModel: requirements.hardwareModel, options: [])
         try requirements.hardwareModel.dataRepresentation.write(to: root.appending(path: "HardwareModel"), options: .withoutOverwriting)
         try platform.machineIdentifier.dataRepresentation.write(to: root.appending(path: "MachineID"), options: .withoutOverwriting)
-        let disk = try DiskImage(creating: .asif(url: system, blockCount: 128 * 1024 * 1024 * 1024 / 4096, blockSize: .bytes4096))
+        // Keep the space for builds independent of the selected runtimes. ASIF allocates blocks on write.
+        let blocks = 128 * 1024 * 1024 * 1024 / 4096 + (runtimeBytes + 4095) / 4096
+        let disk = try DiskImage(creating: .asif(url: system, blockCount: blocks, blockSize: .bytes4096))
         let machine = try makeMachine(platform: platform, disks: [disk], bootstrap: true)
         let installer = VZMacOSInstaller(virtualMachine: machine, restoringFromImageAt: restore)
         try await installer.install()
@@ -248,8 +250,8 @@ import XcodeRunnerHostProtocol
 }
 
 extension VMWire {
-    package func result() async throws -> CompilationCacheUsage {
-        let report = try await receive(VMReport.self, timeout: .seconds(600))
+    package func result(simulatorCount: Int = 0) async throws -> CompilationCacheUsage {
+        let report = try await receive(VMReport.self, timeout: .seconds(600 * (1 + simulatorCount)))
         if let error = report.error { throw HostSettingsError(error) }
         guard let usage = report.usage else { throw HostSettingsError("Missing guest test results.") }
         return usage

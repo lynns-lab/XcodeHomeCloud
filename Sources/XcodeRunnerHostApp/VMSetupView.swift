@@ -1,6 +1,7 @@
 import AppKit
 import SwiftUI
 import XcodeRunnerHostSupport
+import XcodeRunnerKit
 
 struct VMSetupRow: View {
     let model: MacPaneModel
@@ -37,6 +38,9 @@ private struct VMSetupSheet: View {
     @State private var image = ""
     @State private var restore = ""
     @State private var xcode = ""
+    @State private var runtimes: [InstalledSimulatorRuntime]?
+    @State private var selectedBuilds: Set<String> = []
+    @State private var runtimeError: String?
     @State private var accepted = false
     @State private var starting = false
     @State private var failure: String?
@@ -64,7 +68,11 @@ private struct VMSetupSheet: View {
                                     Text(item.name).tag(item.applicationPath).help(item.applicationPath)
                                 }
                             }
-                            .onChange(of: xcode) { accepted = false }
+                            .onChange(of: xcode) {
+                                accepted = false
+                                runtimes = nil
+                                selectedBuilds.removeAll()
+                            }
                         }
                         pathField("Restore image", path: $restore, prompt: "Download from Apple", folder: false)
                     }
@@ -72,6 +80,30 @@ private struct VMSetupSheet: View {
                               prompt: existing ? "Required" : "Managed by XcodeHomeRunner", folder: true)
                 } footer: {
                     Text("Paths are on \(model.mac.object). Use a private APFS folder with ownership enabled.")
+                }
+                if !existing && !xcode.isEmpty {
+                    Section("iOS Simulator Runtimes") {
+                        if let runtimes {
+                            if runtimes.isEmpty { Text("No available iOS 18 or later runtimes for this Xcode.") }
+                            ForEach(runtimes) { runtime in
+                                Toggle(isOn: Binding(
+                                    get: { selectedBuilds.contains(runtime.buildVersion) },
+                                    set: { include in
+                                        if include { selectedBuilds.insert(runtime.buildVersion) }
+                                        else { selectedBuilds.remove(runtime.buildVersion) }
+                                    }
+                                )) {
+                                    Text(runtime.displayName)
+                                    Text(runtime.buildVersion)
+                                }
+                            }
+                        } else if let runtimeError {
+                            ErrorText(runtimeError)
+                            Button("Retry") { Task { await loadRuntimes(for: xcode) } }
+                        } else {
+                            ProgressView("Reading installed runtimes…")
+                        }
+                    }
                 }
                 Section {
                     if existing {
@@ -95,7 +127,8 @@ private struct VMSetupSheet: View {
             }
         }
         .padding(20)
-        .frame(width: 540, height: 460)
+        .frame(width: 540, height: 590)
+        .task(id: xcode) { if !xcode.isEmpty { await loadRuntimes(for: xcode) } }
         .disabled(starting)
         .interactiveDismissDisabled(starting)
         .onAppear {
@@ -123,10 +156,28 @@ private struct VMSetupSheet: View {
         }
     }
 
+    private func loadRuntimes(for application: String) async {
+        runtimeError = nil
+        do {
+            guard case .list(let inventory) = try await model.runtimes(.list(available: false, xcode: application)) else {
+                runtimeError = "The runner did not return its installed runtimes."
+                return
+            }
+            guard application == xcode else { return }
+            // The guest verifies each selection with BuildProbe, which targets iOS 18.
+            runtimes = inventory.installed.filter {
+                $0.isAvailable && $0.platform == "iOS" && $0.version.compare("18", options: .numeric) != .orderedAscending
+            }
+        } catch {
+            if application == xcode && !Task.isCancelled { runtimeError = error.localizedDescription }
+        }
+    }
+
     private func start() {
         let request: VMSetupRequest = existing ? .existing(directory: image) : .create(
             directory: image.isEmpty ? nil : image, xcode: xcode,
-            restoreImage: restore.isEmpty ? nil : restore, acceptGuestXcodeLicense: accepted
+            restoreImage: restore.isEmpty ? nil : restore, acceptGuestXcodeLicense: accepted,
+            iOSRuntimeBuilds: selectedBuilds.sorted()
         )
         starting = true
         Task {

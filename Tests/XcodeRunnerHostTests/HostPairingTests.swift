@@ -2982,7 +2982,7 @@ struct HostPairingTests {
         let usage = try #require(CompilationCacheUsage(hits: 19, cacheableTasks: 21))
         var details = PublicRunnerStatus.Details(
             cpuCount: 6, memoryBytes: 12 * 1024 * 1024 * 1024, volumeFreeBytes: 50_000_000_000,
-            guest: .init(macOS: "27.2.1", xcode: "27.3", preflight: usage), hostSample: latest, isPaused: false
+            guest: .init(macOS: "27.2.1", xcode: "27.3", iOSRuntimes: ["18.6 (22G86)", "27.3 (24C64)"], preflight: usage), hostSample: latest, isPaused: false
         )
         let poolReport = HostLinkRequest.publicRunnerReport(repositoryID: nil, state: .waitingForJob, details: details, activity: [first, latest])
         let plan = try await HostLink.send(poolReport, to: endpoint, key: mac.pairing.managerKey, identity: mac.id.uuidString)
