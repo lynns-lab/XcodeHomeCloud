@@ -67,7 +67,8 @@ extension Checkout {
               # macOS libyaml rejects colons in plain flow scalars. Locate the scalars
               # in a same-width copy. Keep the separator in {"key":value}, but mask
               # colons after quotes inside a plain value such as echo 'tag':latest.
-              quoted_key = /(?<=[\[,{])(?:\s|#[^\r\n]*+)*(?:"(?:[^"\\]|\\.)*"|'(?:[^']|'')*'):/
+              key_prefix = /(?<=[\[,{])(?:\s|#[^\r\n]*+|\?(?=\s)|[&!]\S++)*/
+              quoted_key = /#{key_prefix}(?:"(?:[^"\\]|\\.)*"|'(?:[^']|'')*')[ \t]*:/
               probe = text.gsub(/#{quoted_key}|:(?=[^\s\[\]{},])|\?(?=\S)/) { |part| part.size == 1 ? "_" : part }
               lines = [0]
               text.scan(/\r\n?|[\n\u0085\u2028\u2029]/) { lines << Regexp.last_match.end(0) }

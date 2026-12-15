@@ -4466,7 +4466,7 @@ struct HostPairingTests {
         on:
           workflow_call:
             inputs:
-              image: {"type":"string", "required":true}
+              image: {"type":"string", "required" :true}
         jobs:
           test:
             runs-on: ${{ matrix.a }}
