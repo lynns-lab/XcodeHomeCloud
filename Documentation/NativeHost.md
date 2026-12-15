@@ -175,7 +175,7 @@ Set **Simulator jobs**, **macOS builds and tests**, and **Short checks** in each
 | Native macOS build or test | `xcode-runnerkit-macos` |
 | Short macOS check | `xcode-runnerkit-checks` |
 
-For example, use `runs-on: [self-hosted, macOS, ARM64, xcode-runnerkit-simulator, ios-simulator-27.3]`. Use `xcode-27.3` to require the selected Xcode, or `xcode-installed-27.3` for a job that selects its own developer directory. Labels update when the managing host synchronizes. In workflow steps, invoke `exec "$XCODE_RUNNER_HOST_ROOT/bin/xcode-runner" …` to use the reserved slot and forward cancellation.
+For example, use `runs-on: [xcode-runnerkit-simulator, ios-simulator-27.3]`. Use `xcode-27.3` to require the selected Xcode, or `xcode-installed-27.3` for a job that selects its own developer directory. Labels update when the managing host synchronizes. In workflow steps, invoke `exec "$XCODE_RUNNER_HOST_ROOT/bin/xcode-runner" …` to use the reserved slot and forward cancellation.
 
 ### Select repositories from the CLI
 
@@ -253,7 +253,7 @@ With an updated guest agent, the host pauses each guest after preflight and resu
 2. [Set up the image](#prepare-the-guest) if you have not registered one yet. To replace a registered template, drain jobs, stop the host and run `"$runner" host vm attach --image "$image"` on that Mac. Restart the host.
 3. Under **Runners**, select the Mac and set **Concurrency → Public VMs** to 1 or 2. Choose **Save** to enable public jobs. The CLI equivalent for one guest is `xcode-runner host configure --vm-count 1`. Set the three native limits to zero for a public-only Mac. Keep the manager running. Selecting **Off** keeps the image and lets running jobs finish.
 
-Use `runs-on: [self-hosted, macOS, ARM64, xcode-runnerkit-public]`. The manager checks visibility and fork approval before registration and dispatch. All selected public repositories share the VM slots. The worker receives only the single-job configuration and retires its guest after one job.
+Use `runs-on: xcode-runnerkit-public`. The manager checks visibility and fork approval before registration and dispatch. All selected public repositories share the VM slots. The worker receives only the single-job configuration and retires its guest after one job.
 
 The host listens for jobs while the guest is paused. Once a repository claims the guest, the host resumes it and waits for the guest to synchronize its clock before sending job credentials. Images with older agents stay running while idle. Update the app in the trusted image to enable idle suspension.
 
