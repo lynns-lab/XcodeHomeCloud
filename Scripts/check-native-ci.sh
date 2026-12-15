@@ -1,19 +1,36 @@
 #!/bin/bash
 set -euo pipefail
 
+# Actions signals the step shell. Run the commands asynchronously so wait
+# can be interrupted, and stop the producer of each pipeline before exiting.
+# shellcheck disable=SC2329 # Called by the signal traps in both shells.
+cancel_jobs() {
+    trap '' INT TERM
+    local pid
+    for pid in $(jobs -pr); do
+        kill -TERM "$pid" || true
+    done
+    wait
+    exit 130
+}
+trap cancel_jobs INT TERM
+
 app="$RUNNER_TEMP/RunnerHost/XcodeHomeRunner.app"
 cli="$RUNNER_TEMP/bin/xcode-runner"
 
 # The package tests have their own pool and DerivedData.
 (
-    "$cli" pool configure --pool-directory "$RUNNER_TEMP/Pool" --maximum-concurrent-jobs 2
+    trap cancel_jobs TERM
+    "$cli" pool configure --pool-directory "$RUNNER_TEMP/Pool" --maximum-concurrent-jobs 2 &
+    wait "$!"
     "$cli" test --local \
         --package "$GITHUB_WORKSPACE" --scheme XcodeRunnerKit-Package \
         --destination 'platform=macOS,arch=arm64' \
         --pool-directory "$RUNNER_TEMP/Pool" \
         --compilation-cache "$RUNNER_TEMP/PackageCAS" --map-source-directory --cache-diagnostics \
         --output-directory "$RUNNER_TEMP/XcodeRunnerKit-macos" \
-        -- -parallel-testing-enabled NO -jobs 3 2>&1 | tee "$RUNNER_TEMP/test.log"
+        -- -parallel-testing-enabled NO -jobs 3 2>&1 | tee "$RUNNER_TEMP/test.log" &
+    wait "$!"
     echo "- macOS library and CLI tests passed in ${SECONDS}s" >> "$GITHUB_STEP_SUMMARY"
     grep -Eo '[0-9]+ hits? / [0-9]+ cacheable tasks? \([0-9]+%\)' "$RUNNER_TEMP/test.log" >> "$GITHUB_STEP_SUMMARY" || true
 ) &
@@ -24,7 +41,8 @@ check() {
     local script=$1 start=$SECONDS result=passed
     shift
     echo "Running $script"
-    if ! python3 "Scripts/$script" "$@" 2>&1 | LC_ALL=C sed -u "s/^/[$script] /"; then
+    python3 "Scripts/$script" "$@" 2>&1 | LC_ALL=C sed -u "s/^/[$script] /" &
+    if ! wait "$!"; then
         echo "::error::$script failed"
         result=failed
         failed=1
