@@ -421,6 +421,9 @@ final class PairedMacs: MacList {
 
     /// How often paired Macs are checked while they are found on the network.
     static let statusInterval = Duration.seconds(60)
+    /// How often the browser for paired Macs is checked for a denial of local network access. A browser that ran
+    /// this long is replaced after the shortest retry delay.
+    static let accessCheckInterval = Duration.seconds(60)
     /// How often a Mac's settings are read while its pane is shown, so that its job counts stay current.
     static let settingsInterval = Duration.seconds(5)
     /// How long a Mac has to apply a change. A lower job limit removes idle Simulators before the Mac replies, and
@@ -492,6 +495,8 @@ final class PairedMacs: MacList {
     func dismissRemovalNotice() { _ = removalNotices.popLast() }
 
     private var browsingError: (any Error)?
+    /// The error of the browser for paired Macs while macOS denies it local network access.
+    private var localNetworkDenial: (any Error)? { browsingError.flatMap { Self.isLocalNetworkDenial($0) ? $0 : nil } }
     var message: String? { message(including: pairingMessage ?? removalReport) }
     var paneMessage: String? { message(including: pairingMessage) }
 
@@ -617,16 +622,49 @@ final class PairedMacs: MacList {
                         await self.checkFoundMacs()
                     }
                 }
-                await HostLink.maintainService(onFailure: { error in
-                    currentBrowser = nil
-                    browsingError = error
-                    managementServicesChanged([])
-                }) {
-                    try await browsePairedMacs()
-                }
+                await maintainBrowsing { try await self.browsePairedMacs() }
                 group.cancelAll()
             }
         }
+    }
+
+    /// Keeps a browser for the paired Macs running, and starts another when one ends.
+    ///
+    /// A browser that macOS denies local network access waits with `kDNSServiceErr_PolicyDenied`. At login after an
+    /// update to macOS 27.3, macOS denied the browser of an app that the Local Network setting allowed, and that
+    /// browser kept waiting while browsers that started later were allowed. A browser that is still denied at a
+    /// check is therefore replaced. Remove the checks once such a browser browses again by itself.
+    ///
+    /// - Parameters:
+    ///   - interval: How often the running browser is checked.
+    ///   - browse: Runs one browser until it fails, and reports its states to `browsingStateChanged(_:)`.
+    func maintainBrowsing(
+        checkingAccessEvery interval: Duration = accessCheckInterval, _ browse: @escaping @MainActor () async throws -> Void
+    ) async {
+        await HostLink.maintainService(onFailure: { error in
+            currentBrowser = nil
+            browsingError = error
+            managementServicesChanged([])
+        }) {
+            try await withThrowingTaskGroup { group in
+                group.addTask { try await self.startBrowser(browse) }
+                group.addTask {
+                    while true {
+                        try await Task.sleep(for: interval)
+                        if let denial = await self.localNetworkDenial { throw denial }
+                    }
+                }
+                defer { group.cancelAll() }
+                _ = try await group.next()
+            }
+        }
+    }
+
+    /// Browsing that was stopped before the task for its browser ran starts no browser. The browser would replace
+    /// the one of the browsing that started since.
+    private func startBrowser(_ browse: @MainActor () async throws -> Void) async throws {
+        try Task.checkCancellation()
+        try await browse()
     }
 
     private func browsePairedMacs() async throws {
@@ -996,10 +1034,15 @@ final class PairedMacs: MacList {
         guard case .unpaired = reply else { throw HostLinkError.unexpectedReply }
     }
 
+    /// The failure of a request to a Mac whose service is not known, with the reason when this Mac cannot browse.
+    private func notFound(_ mac: PairedMac) -> HostLinkError {
+        .unreachable(browsingError.map(Self.browsingProblem) ?? "\(mac.name) was not found on the local network.")
+    }
+
     private func removalEndpoint(for mac: PairedMac) async throws -> NWEndpoint {
         if let endpoint = endpoints[mac.id] { return endpoint }
         if browses, hasLegacyHosts { return try await RemoteOperationClient.find(mac) }
-        throw HostLinkError.unreachable("\(mac.name) was not found on the local network.")
+        throw notFound(mac)
     }
 
     /// Refreshes the report used by both removal dialogs. If no count is available, show why.
@@ -1369,9 +1412,7 @@ final class PairedMacs: MacList {
     }
 
     func dashboardReply(_ request: HostLinkRequest, from host: PairedMac) async throws -> HostLinkReply {
-        guard dashboardHost?.id == host.id, let endpoint = endpoints[host.id] else {
-            throw HostLinkError.unreachable("\(host.name) was not found on the local network.")
-        }
+        guard dashboardHost?.id == host.id, let endpoint = endpoints[host.id] else { throw notFound(host) }
         return try await dashboardReply(request, from: host, at: endpoint)
     }
 
@@ -1390,9 +1431,7 @@ final class PairedMacs: MacList {
     private func requestSettings(
         _ request: HostSettingsRequest, from mac: PairedMac, at endpoint: NWEndpoint? = nil
     ) async throws -> HostSettingsReport {
-        guard let endpoint = endpoint ?? endpoints[mac.id] else {
-            throw HostLinkError.unreachable("\(mac.name) was not found on the local network.")
-        }
+        guard let endpoint = endpoint ?? endpoints[mac.id] else { throw notFound(mac) }
         let request = HostLinkRequest.settings(request)
         return try await send(request, to: mac, at: endpoint, timeout: request.replyTimeout).settingsReport()
     }
@@ -1461,9 +1500,7 @@ final class PairedMacs: MacList {
     }
 
     private func requestGitHub(_ request: GitHubRequest, from mac: PairedMac) async throws -> GitHubReport {
-        guard let endpoint = endpoints[mac.id] else {
-            throw HostLinkError.unreachable("\(mac.name) was not found on the local network.")
-        }
+        guard let endpoint = endpoints[mac.id] else { throw notFound(mac) }
         let request = HostLinkRequest.github(request)
         return try await send(request, to: mac, at: endpoint, timeout: request.replyTimeout).githubReport()
     }
@@ -1471,9 +1508,7 @@ final class PairedMacs: MacList {
     /// Sends a request about the Macs that a host manages, for the dashboard that shows the host.
     func requestManagedMacs(_ request: ManagedMacsRequest, from id: HostPairing.ID) async throws -> ManagedMacsReport {
         guard let mac = mac(id) else { throw HostLinkError.unreachable("The Mac is no longer paired.") }
-        guard let endpoint = endpoints[id] else {
-            throw HostLinkError.unreachable("\(mac.name) was not found on the local network.")
-        }
+        guard let endpoint = endpoints[id] else { throw notFound(mac) }
         let request = HostLinkRequest.macs(request)
         return try await send(request, to: mac, at: endpoint, timeout: request.replyTimeout).managedMacsReport()
     }
@@ -1516,9 +1551,7 @@ final class PairedMacs: MacList {
     /// Sends a request about a Mac's runner folders, and throws the Mac's refusal.
     func requestRunners(_ request: RunnerRequest, from id: HostPairing.ID) async throws -> HostLinkReply {
         guard let mac = mac(id) else { throw HostLinkError.unreachable("The Mac is no longer paired.") }
-        guard let endpoint = endpoints[mac.id] else {
-            throw HostLinkError.unreachable("\(mac.name) was not found on the local network.")
-        }
+        guard let endpoint = endpoints[mac.id] else { throw notFound(mac) }
         let request = HostLinkRequest.runners(request)
         let reply = try await send(request, to: mac, at: endpoint, timeout: request.replyTimeout)
         if case .refused(let message) = reply { throw HostLinkError.refused(message) }
@@ -1645,8 +1678,12 @@ final class PairedMacs: MacList {
         discoveryMessage = Self.browsingProblem(error)
     }
 
+    private static func isLocalNetworkDenial(_ error: any Error) -> Bool {
+        if case .dns(let code) = error as? NWError { code == kDNSServiceErr_PolicyDenied } else { false }
+    }
+
     private static func browsingProblem(_ error: any Error) -> String {
-        if case .dns(let code) = error as? NWError, code == kDNSServiceErr_PolicyDenied {
+        if isLocalNetworkDenial(error) {
             return "Allow XcodeHomeRunner in System Settings > Privacy & Security > Local Network to find other Macs."
         }
         return "Could not look for Macs on the local network: \(error.localizedDescription)"
