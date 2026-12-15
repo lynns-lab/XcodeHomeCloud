@@ -286,9 +286,9 @@ struct HostPairingTests {
         let macs = PairedMacs(store: MemorySecretStore(), name: "Manager", role: .manager, browses: false)
         let started = Mutex(false)
         let browsing = Task { await macs.maintainBrowsing { started.withLock { $0 = true } } }
-        // The browsing has started the task for its browser, which runs after this test stops the browsing.
-        await Task.yield()
-        browsing.cancel()
+        // The main actor runs this after the browsing has created the task for its browser, and before that task.
+        let stopping = Task { browsing.cancel() }
+        await stopping.value
         await browsing.value
         #expect(!started.withLock { $0 })
         await macs.shutDown()
