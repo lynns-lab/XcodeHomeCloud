@@ -45,7 +45,6 @@ jobs:
           restore-keys: |
             package-cas-v1-${{ steps.compiler.outputs.version }}-${{ hashFiles('Package.resolved') }}-
       - name: Build the host and standalone CLI from this checkout
-        id: build
         run: |
           if [[ ! -d "$RUNNER_TEMP/PackageCAS" && -d "${XCODE_RUNNER_PUBLIC_CACHE:-}" ]]; then
             ditto "$XCODE_RUNNER_PUBLIC_CACHE" "$RUNNER_TEMP/PackageCAS"
@@ -57,21 +56,11 @@ jobs:
           XCODE_XCCONFIG_FILE="$RUNNER_TEMP/Cache.xcconfig" bash Scripts/build-runner-host.sh - "$RUNNER_TEMP/RunnerHost"
           mkdir -p "$RUNNER_TEMP/bin"
           cp "$RUNNER_TEMP/RunnerHost/XcodeHomeRunner.app/Contents/Helpers/xcode-runner" "$RUNNER_TEMP/bin/xcode-runner"
-      - name: Test macOS library and CLI
-        id: tests
-        run: |
-          cli="$RUNNER_TEMP/bin/xcode-runner"
-          "$cli" pool configure --pool-directory "$RUNNER_TEMP/Pool" --maximum-concurrent-jobs 2
-          "$cli" test --local \
-            --package "$GITHUB_WORKSPACE" --scheme XcodeRunnerKit-Package \
-            --destination 'platform=macOS,arch=arm64' \
-            --pool-directory "$RUNNER_TEMP/Pool" \
-            --compilation-cache "$RUNNER_TEMP/PackageCAS" --map-source-directory --cache-diagnostics \
-            --output-directory "$RUNNER_TEMP/XcodeRunnerKit-macos" \
-            -- -parallel-testing-enabled NO -jobs 3 2>&1 | tee "$RUNNER_TEMP/test.log"
-          grep -Eo '[0-9]+ hits? / [0-9]+ cacheable tasks? \([0-9]+%\)' "$RUNNER_TEMP/test.log" >> "$GITHUB_STEP_SUMMARY" || true
+      - name: Run macOS tests alongside CLI and host checks
+        id: checks
+        run: exec bash Scripts/check-native-ci.sh
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: failure() && steps.tests.outcome == 'failure'
+        if: failure() && steps.checks.outputs.tests_failed == 'true'
         with:
           name: xcode-results
           path: |
@@ -79,26 +68,6 @@ jobs:
             ${{ runner.temp }}/XcodeRunnerKit-macos/*/Results.xcresult
           retention-days: 7
           if-no-files-found: ignore
-      - name: Check host storage setup and cleanup
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: python3 Scripts/check-host-setup.py "$RUNNER_TEMP/bin/xcode-runner"
-      - name: Check separate-process capacity
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: python3 Scripts/check-execution-pool.py
-      - name: Check pool administration and Xcode CLI commands
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: exec python3 Scripts/check-pool-cli.py "$RUNNER_TEMP/bin/xcode-runner"
-      - name: Check MCP settings discovery and updates
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: python3 Scripts/check-settings-mcp.py "$RUNNER_TEMP/bin/xcode-runner"
-      - name: Check cancellation through shell wrappers
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: python3 Scripts/check-cancellation.py "$RUNNER_TEMP/bin/xcode-runner"
-      - name: Check common runner host processes
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: |
-          python3 Scripts/check-runner-host.py "$RUNNER_TEMP/RunnerHost/XcodeHomeRunner.app" \
-            "$RUNNER_TEMP/RunnerHost/XcodeHomeRunner.app/Contents/Helpers/xcode-runner"
       - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: success() && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true'
         with:
