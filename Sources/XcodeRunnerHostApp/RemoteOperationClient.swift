@@ -63,23 +63,44 @@ extension Checkout {
             def parse_workflow(text, file)
               Psych.parse(text, filename: file)
             rescue Psych::SyntaxError => error
-              if error.problem == "found unexpected ':'" && error.context == "while scanning a plain scalar"
-                # macOS libyaml reports the start of the offending plain scalar. Quote only
-                # that value in the parse copy, never text inside a quoted or block scalar.
-                start = 0
-                (error.line - 1).times { start = text.match(/\r\n?|[\n\u0085\u2028\u2029]/, start).end(0) }
-                start += error.column - 1
-                stop = text.index(/[\[\]{},]|\s#|:(?=[\s\[\]{},])/, start)
-                value = text[start...stop].rstrip
-                # The engine also treats '?' as a flow indicator inside plain values.
-                if value.include?(":") && !value.include?("?")
-                  text[start, value.length] = "'#{value.gsub("'", "''")}'"
-                  retry
-                end
-              elsif !error.context.to_s.start_with?("while parsing a flow")
-                raise
+              raise unless error.problem == "found unexpected ':'" || error.context.to_s.start_with?("while parsing a flow")
+              # macOS libyaml rejects colons in plain flow scalars. Use a same-width
+              # copy only to locate those scalars, preserving JSON-style "key":value.
+              probe = text.gsub(/(?<!["']):(?=[^\s\[\]{},])|\?(?=\S)/, "_")
+              lines = [0]
+              text.scan(/\r\n?|[\n\u0085\u2028\u2029]/) { lines << Regexp.last_match.end(0) }
+              begin
+                document = Psych.parse(probe, filename: file)
+              rescue Psych::SyntaxError => problem
+                raise unless problem.problem == "found unexpected ':'"
+                # A quote inside a plain scalar can also precede a colon.
+                start = lines[problem.line - 1] + problem.column - 1
+                colon = probe.index(":", start)
+                raise unless colon && probe[colon - 1].match?(/['"]/)
+                probe[colon] = "_"
+                retry
               end
-              abort "#{error.message}. Enclose values containing ':' or '?' in quotes, for example \"postgres:16\"."
+              scalars = document.flat_map do |group|
+                next [] unless (group.mapping? || group.sequence?) && group.style == group.class::FLOW
+                group.children.select { |node| node.scalar? && node.style == Psych::Nodes::Scalar::PLAIN }
+              end
+              # Copy quoted and block scalars verbatim. A scalar's range can include
+              # an anchor or tag and intervening comments before the value.
+              quoted = +""
+              cursor = 0
+              scalars.sort_by { |n| [n.start_line, n.start_column] }.each do |node|
+                start = lines[node.start_line] + node.start_column
+                stop = lines[node.end_line] + node.end_column
+                value = text[start...stop].sub(/\A(?:(?:[&!]\S+|#[^\r\n]*)\s+)*/, "")
+                next unless value.include?(":") || value.include?("?")
+                if value.include?("?") || value.start_with?(":")
+                  location = "#{file}:#{node.start_line + 1}:#{node.start_column + 1}"
+                  abort "#{location}: Enclose this value in quotes. The workflow engine cannot read an unquoted '?' or leading ':' here."
+                end
+                quoted << text[cursor...(stop - value.length)] << "'#{value.gsub("'", "''")}'"
+                cursor = stop
+              end
+              Psych.parse(quoted << text[cursor..], filename: file)
             end
             # Planning assumes success. A positive success() operand can only disable a
             # job later. Keep a reservation if it is negated, compared or passed to a function.
@@ -112,7 +133,7 @@ extension Checkout {
               seen[[file, inherited_defer]] = true
               text = File.read(File.join(root, file), encoding: "UTF-8")
               definitions[File.basename(file)] = text unless file == entry
-              document = parse_workflow(text.dup, file)
+              document = parse_workflow(text, file)
               workflow = WorkflowStrings.new(Psych::ScalarScanner.new(loader), loader).accept(document)
               (workflow.fetch("jobs", {}) || {}).each_value do |job|
                 routing = [job["if"], job["runs-on"], job.dig("strategy", "matrix")]

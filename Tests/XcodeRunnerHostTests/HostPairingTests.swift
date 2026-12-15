@@ -4466,7 +4466,7 @@ struct HostPairingTests {
         on:
           workflow_call:
             inputs:
-              image: {type: string, required: true}
+              image: {"type":"string", "required":true}
         jobs:
           test:
             runs-on: ${{ matrix.a }}
@@ -4498,6 +4498,12 @@ struct HostPairingTests {
         }
         #expect(error?.message.contains("ci.yml") == true)
         #expect(error?.message.contains("in quotes") == true)
+
+        try Data("on: [push,, workflow_dispatch]".utf8).write(to: workflows.appending(path: "ci.yml"))
+        let malformed = await #expect(throws: RemoteOperationFailure.self) {
+            try await checkout.workflow(file: ".github/workflows/ci.yml", event: "workflow_dispatch")
+        }
+        #expect(malformed?.message.contains("in quotes") == false)
     }
 
     @Test func workflowUsesTheDashboardRefAndRepositoryFromASubdirectory() async throws {
