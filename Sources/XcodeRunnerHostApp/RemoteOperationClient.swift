@@ -60,6 +60,46 @@ extension Checkout {
                 register(node, node.value)
               end
             end
+            def parse_workflow(text, file)
+              Psych.parse(text, filename: file)
+            rescue Psych::SyntaxError => error
+              raise unless error.problem == "found unexpected ':'" || error.context.to_s.start_with?("while parsing a flow")
+              # macOS libyaml rejects colons in plain flow scalars. Locate the scalars
+              # in a same-width copy. Keep the separator in {"key":value}, but mask
+              # colons after quotes inside a plain value such as echo 'tag':latest.
+              key_prefix = /(?<=[\[,{])(?:\s|#[^\r\n]*+|\?(?=\s)|[&!]\S++)*/
+              quoted_key = /#{key_prefix}(?:"(?:[^"\\]|\\.)*"|'(?:[^']|'')*')[ \t]*:/
+              probe = text.gsub(/#{quoted_key}|:(?=[^\s\[\]{},])|\?(?=\S)/) { |part| part.size == 1 ? "_" : part }
+              lines = [0]
+              text.scan(/\r\n?|[\n\u0085\u2028\u2029]/) { lines << Regexp.last_match.end(0) }
+              begin
+                document = Psych.parse(probe, filename: file)
+              rescue Psych::SyntaxError => problem
+                raise unless problem.problem == "found unexpected ':'"
+                abort "#{problem.message}. If the colon is part of a string, enclose that string in quotes."
+              end
+              scalars = document.flat_map do |group|
+                next [] unless (group.mapping? || group.sequence?) && group.style == group.class::FLOW
+                group.children.select { |node| node.scalar? && node.style == Psych::Nodes::Scalar::PLAIN }
+              end
+              # Copy quoted and block scalars verbatim. A scalar's range can include
+              # an anchor or tag and intervening comments before the value.
+              quoted = +""
+              cursor = 0
+              scalars.sort_by { |n| [n.start_line, n.start_column] }.each do |node|
+                start = lines[node.start_line] + node.start_column
+                stop = lines[node.end_line] + node.end_column
+                value = text[start...stop].sub(/\A(?:(?:[&!]\S+|#[^\r\n]*)\s+)*/, "")
+                next unless value.include?(":") || value.include?("?")
+                if value.include?("?") || value.start_with?(":")
+                  location = "#{file}:#{node.start_line + 1}:#{node.start_column + 1}"
+                  abort "#{location}: Enclose this value in quotes. The workflow engine cannot read an unquoted '?' or leading ':' here."
+                end
+                quoted << text[cursor...(stop - value.length)] << "'#{value.gsub("'", "''")}'"
+                cursor = stop
+              end
+              Psych.parse(quoted << text[cursor..], filename: file)
+            end
             # Planning assumes success. A positive success() operand can only disable a
             # job later. Keep a reservation if it is negated, compared or passed to a function.
             def may_recover(condition)
@@ -89,9 +129,10 @@ extension Checkout {
               file, inherited_defer = queue.pop
               next if seen[[file, inherited_defer]]
               seen[[file, inherited_defer]] = true
-              text = File.read(File.join(root, file))
+              text = File.read(File.join(root, file), encoding: "UTF-8")
               definitions[File.basename(file)] = text unless file == entry
-              workflow = WorkflowStrings.new(Psych::ScalarScanner.new(loader), loader).accept(Psych.parse(text))
+              document = parse_workflow(text, file)
+              workflow = WorkflowStrings.new(Psych::ScalarScanner.new(loader), loader).accept(document)
               (workflow.fetch("jobs", {}) || {}).each_value do |job|
                 routing = [job["if"], job["runs-on"], job.dig("strategy", "matrix")]
                 outcome_dependent = job.key?("needs") && routing.any? { |field| may_recover(field) }

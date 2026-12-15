@@ -4325,7 +4325,7 @@ struct HostPairingTests {
         await host.management.shutDown()
     }
 
-    @Test func workflowOutputOmitsOnlyDockerStartupWarnings() async throws {
+    @Test func workflowDisablesVersionChecksAndOmitsOnlyDockerStartupWarnings() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let (host, _, shown, endpoint, directory) = try await hostAndCheckout(at: root)
@@ -4348,6 +4348,7 @@ struct HostPairingTests {
         try Data("""
         #!/usr/bin/python3
         import json, os, sys
+        assert os.environ.get('ACT_DISABLE_VERSION_CHECK') == '1'
         print(json.dumps({'level': 'warning', 'msg': "\(warning)"}))
         print("level=warning msg= ⚠ You are using Apple M-series chip and you have not specified container architecture, "
               "you might encounter issues while running act. If so, try running it with '--container-architecture linux/amd64'. ⚠ \\n")
@@ -4455,6 +4456,74 @@ struct HostPairingTests {
         #expect(try await run("push") == name + "-1")
         #expect(try await run("pull_request") == name + "-1")
         await host.management.shutDown()
+    }
+
+    @Test func workflowPreservesColonsInFlowCollections() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        let workflows = root.appending(path: ".github/workflows")
+        try FileManager.default.createDirectory(at: workflows, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try git("init", "--quiet", "-b", "main", in: root)
+        try git("commit", "--quiet", "--allow-empty", "-m", "Initial", in: root)
+        try git("remote", "add", "origin", "https://github.com/owner/project.git", in: root)
+        let caller = """
+        on: [push, workflow_dispatch]
+        env: {URL: https://example.com}
+        jobs:
+          check:
+            uses: ./.github/workflows/shared.yml
+            with: {image: ghcr.io/owner/app:1.2}
+          database:
+            if: github.event_name == 'push'
+            runs-on: ubuntu-latest
+            services: {db: {image: postgres:16}}
+            steps:
+              - uses: actions/checkout@v4
+                with: {persist-credentials: false}
+        """
+        let shared = """
+        on:
+          workflow_call:
+            inputs:
+              image: {"type":"string", "required" :true}
+        jobs:
+          test:
+            runs-on: ${{ matrix.a }}
+            env: {URL: "https://example.com"}
+            strategy:
+              matrix:
+                a: [refs/heads/main, x:y]
+                include:
+                  - a: '{image: postgres:16}'
+                  - a: "[x:y]"
+                  - a: |-
+                      {URL: https://example.com}
+            steps:
+              - run: echo "$URL"
+              - {run: echo 'tag':latest}
+        """
+        try Data(caller.utf8).write(to: workflows.appending(path: "ci.yml"))
+        try Data(shared.utf8).write(to: workflows.appending(path: "shared.yml"))
+        let checkout = try await Checkout.containing(root)
+        let workflow = try await checkout.workflow(file: ".github/workflows/ci.yml", event: "workflow_dispatch")
+        #expect(workflow.definition == caller)
+        #expect(workflow.localWorkflows == ["shared.yml": shared])
+        let labels = ["refs/heads/main", "x:y", "{image: postgres:16}", "[x:y]", "{URL: https://example.com}"]
+        #expect(workflow.routingLabels.contains(.init(axes: [labels], deferred: false)))
+
+        let query = caller.replacingOccurrences(of: "https://example.com", with: "https://example.com?q=1")
+        try Data(query.utf8).write(to: workflows.appending(path: "ci.yml"))
+        let error = await #expect(throws: RemoteOperationFailure.self) {
+            try await checkout.workflow(file: ".github/workflows/ci.yml", event: "workflow_dispatch")
+        }
+        #expect(error?.message.contains("ci.yml") == true)
+        #expect(error?.message.contains("in quotes") == true)
+
+        try Data("on: [push,, workflow_dispatch]".utf8).write(to: workflows.appending(path: "ci.yml"))
+        let malformed = await #expect(throws: RemoteOperationFailure.self) {
+            try await checkout.workflow(file: ".github/workflows/ci.yml", event: "workflow_dispatch")
+        }
+        #expect(malformed?.message.contains("in quotes") == false)
     }
 
     @Test func workflowUsesTheDashboardRefAndRepositoryFromASubdirectory() async throws {
