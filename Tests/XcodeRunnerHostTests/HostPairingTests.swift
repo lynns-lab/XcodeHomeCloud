@@ -4481,6 +4481,7 @@ struct HostPairingTests {
                       {URL: https://example.com}
             steps:
               - run: echo "$URL"
+              - {run: echo 'tag':latest}
         """
         try Data(caller.utf8).write(to: workflows.appending(path: "ci.yml"))
         try Data(shared.utf8).write(to: workflows.appending(path: "shared.yml"))

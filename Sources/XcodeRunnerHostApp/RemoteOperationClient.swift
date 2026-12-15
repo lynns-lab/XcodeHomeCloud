@@ -64,21 +64,18 @@ extension Checkout {
               Psych.parse(text, filename: file)
             rescue Psych::SyntaxError => error
               raise unless error.problem == "found unexpected ':'" || error.context.to_s.start_with?("while parsing a flow")
-              # macOS libyaml rejects colons in plain flow scalars. Use a same-width
-              # copy only to locate those scalars, preserving JSON-style "key":value.
-              probe = text.gsub(/(?<!["']):(?=[^\s\[\]{},])|\?(?=\S)/, "_")
+              # macOS libyaml rejects colons in plain flow scalars. Locate the scalars
+              # in a same-width copy. Keep the separator in {"key":value}, but mask
+              # colons after quotes inside a plain value such as echo 'tag':latest.
+              quoted_key = /(?<=[\[,{])(?:\s|#[^\r\n]*+)*(?:"(?:[^"\\]|\\.)*"|'(?:[^']|'')*'):/
+              probe = text.gsub(/#{quoted_key}|:(?=[^\s\[\]{},])|\?(?=\S)/) { |part| part.size == 1 ? "_" : part }
               lines = [0]
               text.scan(/\r\n?|[\n\u0085\u2028\u2029]/) { lines << Regexp.last_match.end(0) }
               begin
                 document = Psych.parse(probe, filename: file)
               rescue Psych::SyntaxError => problem
                 raise unless problem.problem == "found unexpected ':'"
-                # A quote inside a plain scalar can also precede a colon.
-                start = lines[problem.line - 1] + problem.column - 1
-                colon = probe.index(":", start)
-                raise unless colon && probe[colon - 1].match?(/['"]/)
-                probe[colon] = "_"
-                retry
+                abort "#{problem.message}. If the colon is part of a string, enclose that string in quotes."
               end
               scalars = document.flat_map do |group|
                 next [] unless (group.mapping? || group.sequence?) && group.style == group.class::FLOW
