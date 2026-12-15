@@ -238,15 +238,47 @@ struct HostPairingTests {
         await macs.checkStatus(of: mac.id, at: try local(managed.management.managementPort))
         #expect(macs.status(of: mac.id) == .online)
 
+        let denial = "Allow XcodeHomeRunner in System Settings > Privacy & Security > Local Network to find other Macs."
         macs.browsingStateChanged(.waiting(.dns(DNSServiceErrorType(kDNSServiceErr_PolicyDenied))))
         #expect(macs.status(of: mac.id) == .checking)
         #expect(macs.endpoint(for: mac) == nil)
-        #expect(macs.message == "Allow XcodeHomeRunner in System Settings > Privacy & Security > Local Network to find other Macs.")
+        #expect(macs.message == denial)
+        await #expect(throws: HostLinkError.unreachable(denial)) {
+            _ = try await macs.requestRunners(.hostName, from: mac.id)
+        }
         macs.browsingStateChanged(.ready)
         #expect(macs.message == nil)
         #expect(macs.status(of: mac.id) == .notFound)
+        await #expect(throws: HostLinkError.unreachable("\(mac.name) was not found on the local network.")) {
+            _ = try await macs.requestRunners(.hostName, from: mac.id)
+        }
 
         await managed.management.shutDown()
+        await macs.shutDown()
+    }
+
+    @Test func browserDeniedLocalNetworkAccessIsReplaced() async throws {
+        let macs = PairedMacs(store: MemorySecretStore(), name: "Manager", role: .manager, browses: false)
+        let started = Mutex(0)
+        let ended = Mutex(0)
+        let browsing = Task {
+            await macs.maintainBrowsing(checkingAccessEvery: .milliseconds(20)) {
+                // macOS denies the first browser. The second one waits for a network, and resumes by itself.
+                let isFirst = started.withLock { $0 += 1; return $0 == 1 }
+                defer { ended.withLock { $0 += 1 } }
+                let denial = NWError.dns(DNSServiceErrorType(kDNSServiceErr_PolicyDenied))
+                macs.browsingStateChanged(.waiting(isFirst ? denial : .posix(.ENETDOWN)))
+                try await Task.sleep(for: .seconds(60))
+            }
+        }
+        try await waitUntil { started.withLock { $0 } == 2 }
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(ended.withLock { $0 } == 1)
+        macs.browsingStateChanged(.ready)
+        #expect(macs.message == nil)
+
+        browsing.cancel()
+        await browsing.value
         await macs.shutDown()
     }
 
