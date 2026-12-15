@@ -496,7 +496,7 @@ final class PairedMacs: MacList {
 
     private var browsingError: (any Error)?
     /// The error of the browser for paired Macs while macOS denies it local network access.
-    private var localNetworkDenial: (any Error)? { browsingError.flatMap { Self.isLocalNetworkDenial($0) ? $0 : nil } }
+    private var localNetworkDenial: (any Error)? { browsingError.flatMap { HostLink.isLocalNetworkDenial($0) ? $0 : nil } }
     var message: String? { message(including: pairingMessage ?? removalReport) }
     var paneMessage: String? { message(including: pairingMessage) }
 
@@ -1678,14 +1678,8 @@ final class PairedMacs: MacList {
         discoveryMessage = Self.browsingProblem(error)
     }
 
-    private static func isLocalNetworkDenial(_ error: any Error) -> Bool {
-        if case .dns(let code) = error as? NWError { code == kDNSServiceErr_PolicyDenied } else { false }
-    }
-
     private static func browsingProblem(_ error: any Error) -> String {
-        if isLocalNetworkDenial(error) {
-            return "Allow XcodeHomeRunner in System Settings > Privacy & Security > Local Network to find other Macs."
-        }
+        if HostLink.isLocalNetworkDenial(error) { return HostLink.localNetworkDenialMessage }
         return "Could not look for Macs on the local network: \(error.localizedDescription)"
     }
 }

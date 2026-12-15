@@ -228,6 +228,40 @@ struct HostPairingTests {
         #expect(HostLink.serviceRetryDelay(afterRunningFor: .seconds(60), previousDelay: previous) == .seconds(1))
     }
 
+    private let localNetworkDenial = "macOS denied local network access. In System Settings > Privacy & Security > Local Network, "
+        + "allow the app shown for this request (XcodeHomeRunner or the app that launched xcode-runner)."
+
+    @Test func findingAPairedMacReportsLocalNetworkDenialAtTimeout() async {
+        let host = PairedMac(pairing: HostPairing(id: UUID(), name: "Host", key: Data(count: 32)), hostID: UUID())
+        func find(_ states: NetworkBrowser<Bonjour>.State...) async throws -> NWEndpoint {
+            try await RemoteOperationClient.find(host, timeout: .milliseconds(100)) { stateChanged in
+                for state in states { stateChanged(state) }
+                defer { stateChanged(.cancelled) }
+                try await Task.sleep(for: .seconds(60))
+                throw HostLinkError.unexpectedReply
+            }
+        }
+
+        let denied = NetworkBrowser<Bonjour>.State.waiting(.dns(DNSServiceErrorType(kDNSServiceErr_PolicyDenied)))
+        let error = await #expect(throws: HostLinkError.self) { try await find(denied) }
+        #expect(error == .localNetworkDenied)
+        #expect(error?.localizedDescription == localNetworkDenial)
+        let notFound = HostLinkError.unreachable("Host was not found on the local network.")
+        let offline = NetworkBrowser<Bonjour>.State.waiting(.posix(.ENETDOWN))
+        await #expect(throws: notFound) { try await find(offline) }
+        await #expect(throws: notFound) { try await find(denied, offline) }
+        await #expect(throws: notFound) { try await find(denied, .ready) }
+    }
+
+    @Test func connectionReportsLocalNetworkDenialOnlyWhileWaiting() {
+        let waiting = NetworkConnection<TLS>.State.waiting(.posix(.ENETDOWN))
+        #expect(HostLink.localNetworkDenial(in: waiting, unsatisfiedReason: .localNetworkDenied) == .localNetworkDenied)
+        #expect(HostLink.localNetworkDenial(in: waiting, unsatisfiedReason: .notAvailable) == nil)
+        #expect(HostLink.localNetworkDenial(in: .ready, unsatisfiedReason: .localNetworkDenied) == nil)
+        let policy = NWError.dns(DNSServiceErrorType(kDNSServiceErr_PolicyDenied))
+        #expect(HostLink.localNetworkDenial(in: .waiting(policy), unsatisfiedReason: nil) == .localNetworkDenied)
+    }
+
     @Test func pairedMacStatusWhileBrowsingWaitsForLocalNetworkAccess() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -238,12 +272,11 @@ struct HostPairingTests {
         await macs.checkStatus(of: mac.id, at: try local(managed.management.managementPort))
         #expect(macs.status(of: mac.id) == .online)
 
-        let denial = "Allow XcodeHomeRunner in System Settings > Privacy & Security > Local Network to find other Macs."
         macs.browsingStateChanged(.waiting(.dns(DNSServiceErrorType(kDNSServiceErr_PolicyDenied))))
         #expect(macs.status(of: mac.id) == .checking)
         #expect(macs.endpoint(for: mac) == nil)
-        #expect(macs.message == denial)
-        await #expect(throws: HostLinkError.unreachable(denial)) {
+        #expect(macs.message == localNetworkDenial)
+        await #expect(throws: HostLinkError.unreachable(localNetworkDenial)) {
             _ = try await macs.requestRunners(.hostName, from: mac.id)
         }
         macs.browsingStateChanged(.ready)
@@ -5064,29 +5097,34 @@ struct HostPairingTests {
         let (host, _, shown, endpoint, directory) = try await hostAndCheckout(at: root, activities: managerActivity)
         try await host.pool.configure(maximumConcurrentJobs: 1)
         let checkout = try await Checkout.containing(directory)
-        let failure = HostLinkError.unreachable("The endpoint is unavailable.")
         let attempts = Mutex(0)
+        @Sendable func submit(failingWith failure: HostLinkError) async throws -> Int32 {
+            try await RemoteOperationClient.run(
+                ["build"], in: checkout, host: shown, outputDirectory: root.appending(path: "Output"),
+                endpoint: { _ in
+                    #expect(dashboardActivity.active == 1)
+                    if try await host.pool.status()?.waitingJobCount == 1 {
+                        #expect(managerActivity.active == 1)
+                        attempts.withLock { $0 += 1 }
+                        throw failure
+                    }
+                    return endpoint
+                }, dispatchRetryTimeout: .milliseconds(1500), beginActivity: dashboardActivity.begin
+            ) { _ in }
+        }
         try await host.pool.withSlot {
             try await HostLink.within(.seconds(10)) {
                 let error = await #expect(throws: RemoteOperationFailure.self) {
-                    try await RemoteOperationClient.run(
-                        ["build"], in: checkout, host: shown, outputDirectory: root.appending(path: "Output"),
-                        endpoint: { _ in
-                            #expect(dashboardActivity.active == 1)
-                            if try await host.pool.status()?.waitingJobCount == 1 {
-                                #expect(managerActivity.active == 1)
-                                attempts.withLock { $0 += 1 }
-                                throw failure
-                            }
-                            return endpoint
-                        }, dispatchRetryTimeout: .milliseconds(1500), beginActivity: dashboardActivity.begin
-                    ) { _ in }
+                    try await submit(failingWith: .unreachable("The endpoint is unavailable."))
                 }
                 #expect(error?.localizedDescription == "Could not reach a runner to continue waiting for an execution slot.")
                 #expect(attempts.withLock { $0 } >= 2)
                 #expect(dashboardActivity.started == 1 && dashboardActivity.active == 0)
                 try await waitUntil { try await host.pool.status()?.waitingJobCount == 0 }
                 try await waitUntil { managerActivity.active == 0 }
+
+                await #expect(throws: HostLinkError.localNetworkDenied) { try await submit(failingWith: .localNetworkDenied) }
+                try await waitUntil { try await host.pool.status()?.waitingJobCount == 0 }
             }
         }
         await host.management.shutDown()
