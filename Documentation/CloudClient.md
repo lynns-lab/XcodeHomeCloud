@@ -9,7 +9,7 @@ Use XcodeHomeCloudKit in a macOS tool to read runner capacity, submit builds and
 Use Swift 6.4 or later and macOS 26 or later. Add this dependency to `Package.swift`.
 
 ```swift
-.package(url: "https://github.com/lynnswap/XcodeHomeCloud.git", branch: "main")
+.package(url: "https://github.com/lynns-lab/XcodeHomeCloud.git", branch: "main")
 ```
 
 Add the library product to your target.
