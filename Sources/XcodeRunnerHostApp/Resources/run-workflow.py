@@ -32,7 +32,8 @@ def run(engine, checkout, output, file, event, repository, sha, ref, base, prese
         home = scratch / 'home'
         home.mkdir()
         env = {'PATH': str(Path(engine).parent) + ':/usr/bin:/bin:/usr/sbin:/sbin',
-               'HOME': str(home), 'LANG': 'en_US.UTF-8', 'TMPDIR': tempfile.gettempdir()}
+               'HOME': str(home), 'LANG': 'en_US.UTF-8', 'TMPDIR': tempfile.gettempdir(),
+               'ACT_DISABLE_VERSION_CHECK': '1'}
         for key in ('DEVELOPER_DIR', 'XCODE_RUNNER_HOST_ROOT', 'XCODE_RUNNER_HOST_STORAGE_DIRECTORY', 'XCODE_RUNNER_HOST_EXECUTABLE'):
             if key in os.environ:
                 env[key] = os.environ[key]

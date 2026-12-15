@@ -4306,7 +4306,7 @@ struct HostPairingTests {
         await host.management.shutDown()
     }
 
-    @Test func workflowOutputOmitsOnlyDockerStartupWarnings() async throws {
+    @Test func workflowDisablesVersionChecksAndOmitsOnlyDockerStartupWarnings() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let (host, _, shown, endpoint, directory) = try await hostAndCheckout(at: root)
@@ -4329,6 +4329,7 @@ struct HostPairingTests {
         try Data("""
         #!/usr/bin/python3
         import json, os, sys
+        assert os.environ.get('ACT_DISABLE_VERSION_CHECK') == '1'
         print(json.dumps({'level': 'warning', 'msg': "\(warning)"}))
         print("level=warning msg= ⚠ You are using Apple M-series chip and you have not specified container architecture, "
               "you might encounter issues while running act. If so, try running it with '--container-architecture linux/amd64'. ⚠ \\n")
