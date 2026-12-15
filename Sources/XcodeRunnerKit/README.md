@@ -12,7 +12,7 @@ Use a Swift 6.4 or later toolchain and a macOS 26 or later deployment target.
 Add the repository to your package's `dependencies`.
 
 ```swift
-.package(url: "https://github.com/lynnswap/XcodeHomeCloud.git", branch: "main")
+.package(url: "https://github.com/lynns-lab/XcodeHomeCloud.git", branch: "main")
 ```
 
 In the target that will run Xcode, add the library product.
