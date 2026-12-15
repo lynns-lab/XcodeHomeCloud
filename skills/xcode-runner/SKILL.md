@@ -94,6 +94,11 @@ such as `.hostState` and `.runners` at the top level. For a managed Mac, use
 `.runners` means the host has no report. Older CLI versions put managed Macs'
 reports under `.settings`.
 
+`xcode-runner host repositories add` and `remove` return a single JSON object
+with the same fields as an entry in `host repositories list`. Read `.selected`
+to confirm the saved selection. The host updates runners after it replies.
+Check `xcode-runner host github status` for registration errors.
+
 If a private GitHub dependency fails to resolve, check the managing host's
 GitHub sign-in and the GitHub App installation's **Contents: read** permission
 on the dependency.

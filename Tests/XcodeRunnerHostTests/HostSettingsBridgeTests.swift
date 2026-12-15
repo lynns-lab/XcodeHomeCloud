@@ -347,6 +347,73 @@ struct HostSettingsBridgeTests {
         #expect(github.errorMessage == nil)
     }
 
+    @Test func repositoryCommandsReportTheSavedSelection() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let installation = HostInstallation(homeDirectory: root)
+        let record = installation.hostRoot.appending(path: "github-host.json")
+        let saved = GitHubRepository(id: 1, fullName: "owner/Old", isPrivate: true, visibility: "private")
+        try GitHubHostConfiguration(repositories: [saved]).save(to: record)
+        let store = MemorySecretStore()
+        try store.write(JSONEncoder().encode(GitHubCredentials(
+            clientID: "app", account: GitHubAccount(id: 1, login: "owner"), accessToken: "token",
+            refreshToken: nil, expiresAt: nil, refreshExpiresAt: nil
+        )))
+        let transport = GitHubTestTransport([
+            .init(path: "/user/installations", body: #"{"installations":[{"id":10}]}"#),
+            .init(path: "/user/installations/10/repositories", body: #"{"repositories":[{"id":2,"full_name":"team/Project","private":true,"visibility":"private"}]}"#),
+            .init(path: "/user/installations", body: #"{"message":"Network unavailable"}"#, status: 503),
+        ])
+        let client = await transport.client
+        let github = GitHubHostSettings(
+            installation: installation, pool: HostExecutionPool(directory: installation.poolDirectory),
+            client: client, authentication: GitHubAuthentication(clientID: "app", client: client, store: store)
+        )
+        await github.restore()
+        let (server, bridge) = serve(host(installation, github: github))
+        defer { server.stop() }
+
+        func output(_ arguments: String...) async throws -> Any {
+            let command = try HostControl.Repositories.parse(arguments + ["--visibility", "private"])
+            let result = try await command.output(on: nil, over: bridge)
+            return try JSONSerialization.jsonObject(with: JSONEncoder().encode(result))
+        }
+
+        github.storageIsReady = true
+        let added = try #require(try await output("add", "team/project") as? [String: Any])
+        #expect(Set(added.keys) == ["id", "fullName", "selected", "requiresReauthorization"])
+        #expect(added["id"] as? Int == 2)
+        #expect(added["fullName"] as? String == "team/Project")
+        #expect(added["selected"] as? Bool == true)
+        #expect(added["requiresReauthorization"] as? Bool == false)
+        try await waitUntil { !github.isSavingSelection }
+
+        // The error from synchronizing after the add is still in the reply to the next successful save.
+        #expect(github.errorMessage?.contains("Network unavailable") == true)
+        github.storageIsReady = false
+        let removed = try #require(try await output("remove", saved.fullName) as? [String: Any])
+        #expect(Set(removed.keys) == Set(added.keys))
+        #expect(removed["id"] as? Int == saved.id)
+        #expect(removed["fullName"] as? String == saved.fullName)
+        #expect(removed["selected"] as? Bool == false)
+        #expect(removed["requiresReauthorization"] as? Bool == false)
+        try await waitUntil { !github.isSavingSelection }
+        // GitHub no longer lists the removed repository, so only the newly selected one remains.
+        let listed = try #require(try await output("list") as? [NSDictionary])
+        #expect(listed == [added as NSDictionary])
+
+        // A directory at the settings path prevents the host from saving the next edit.
+        try FileManager.default.removeItem(at: record)
+        try FileManager.default.createDirectory(at: record, withIntermediateDirectories: false)
+        let error = try await #require(throws: HostSettingsError.self) {
+            _ = try await output("remove", "team/Project")
+        }
+        #expect(HostControl.exitCode(for: error).rawValue != 0)
+        #expect(HostControl.fullMessage(for: error).contains("github-host.json"))
+        #expect(github.savedRepositoryIDs == [2])
+        await github.shutDown()
+    }
+
     @Test func githubReloadFailsUntilTheHostCanReadItsSettings() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

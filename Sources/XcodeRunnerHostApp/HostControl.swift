@@ -450,6 +450,20 @@ struct HostControl: AsyncParsableCommand {
         @Argument(help: "Repository name in owner/name form.") var repository: String?
         @Option(help: "Repository visibility: private or public.") var visibility: Visibility
 
+        private struct Entry: Encodable {
+            let id: Int
+            let fullName: String
+            let selected: Bool
+            let requiresReauthorization: Bool
+
+            init(_ repository: GitHubRepository, in report: GitHubReport) {
+                id = repository.id
+                fullName = repository.fullName
+                selected = report.savedRepositoryIDs.contains(id)
+                requiresReauthorization = report.changedVisibility.contains(id)
+            }
+        }
+
         func validate() throws {
             guard (action == .list) == (repository == nil) else {
                 throw ValidationError("Specify owner/name for add or remove only.")
@@ -457,23 +471,16 @@ struct HostControl: AsyncParsableCommand {
         }
 
         @MainActor func run() async throws {
-            let host = try HostControl.destination()
-            let report = try await HostControl.github(on: host)
+            try await HostControl.write(output(on: HostControl.destination()))
+        }
+
+        @MainActor func output(on host: PairedMac?, over bridge: HostSettingsBridge = .init()) async throws -> any Encodable {
+            let report = try await HostControl.github(on: host, over: bridge)
             guard let login = report.accountLogin else { throw GitHubError.notSignedIn }
             let scope: RepositoryScope = visibility == .private ? .privateRunners : .publicRunners
             let choices = report.repositories(in: scope)
             guard let repository else {
-                struct Entry: Encodable {
-                    let id: Int
-                    let fullName: String
-                    let selected: Bool
-                    let requiresReauthorization: Bool?
-                }
-                try HostControl.write(choices.map {
-                    Entry(id: $0.id, fullName: $0.fullName, selected: report.savedRepositoryIDs.contains($0.id),
-                          requiresReauthorization: report.changedVisibility.contains($0.id))
-                })
-                return
+                return choices.map { Entry($0, in: report) }
             }
             let matches = choices.filter { $0.fullName.caseInsensitiveCompare(repository) == .orderedSame }
             guard matches.count == 1, let choice = matches.first else {
@@ -484,7 +491,11 @@ struct HostControl: AsyncParsableCommand {
             }
             let edits = RepositoryEdits(scope: scope, login: login, added: action == .add ? [choice.id] : [],
                                         removed: action == .remove ? [choice.id] : [])
-            try await HostControl.perform(.github(.editRepositories(edits)), on: host)
+            // The host refuses failed saves. Registration starts after this reply, which can still show an earlier error.
+            let updated = try await HostControl.github(.editRepositories(edits), on: host, over: bridge)
+            // Removing a repository GitHub no longer lists also removes it from the choices.
+            let current = updated.selectableRepositories.first { $0.id == choice.id } ?? choice
+            return Entry(current, in: updated)
         }
     }
 
@@ -1084,7 +1095,7 @@ struct HostControl: AsyncParsableCommand {
         _ request: GitHubRequest, on host: PairedMac?,
         over bridge: HostSettingsBridge = .init()
     ) async throws {
-        guard case .github(let report) = try await reply(to: .github(request), on: host, over: bridge) else { throw unexpectedAnswer }
+        let report = try await github(request, on: host, over: bridge)
         try write(report)
         if case .reloadRepositories = request, let error = report.configurationReadError {
             throw HostSettingsError("\(error) You can also retry with `xcode-runner host github reload`.")
@@ -1092,9 +1103,11 @@ struct HostControl: AsyncParsableCommand {
         if let error = report.errorMessage { throw HostSettingsError(error) }
     }
 
-    /// Reads the host's GitHub sign-in, repositories, and runners.
-    @MainActor static func github(on host: PairedMac?) async throws -> GitHubReport {
-        guard case .github(let report) = try await reply(to: .github(.read), on: host) else { throw unexpectedAnswer }
+    @MainActor static func github(
+        _ request: GitHubRequest = .read, on host: PairedMac?,
+        over bridge: HostSettingsBridge = .init()
+    ) async throws -> GitHubReport {
+        guard case .github(let report) = try await reply(to: .github(request), on: host, over: bridge) else { throw unexpectedAnswer }
         return report
     }
 
