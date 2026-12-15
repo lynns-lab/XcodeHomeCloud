@@ -282,6 +282,18 @@ struct HostPairingTests {
         await macs.shutDown()
     }
 
+    @Test func browsingStoppedBeforeItsBrowserStartsStartsNone() async {
+        let macs = PairedMacs(store: MemorySecretStore(), name: "Manager", role: .manager, browses: false)
+        let started = Mutex(false)
+        let browsing = Task { await macs.maintainBrowsing { started.withLock { $0 = true } } }
+        // The browsing has started the task for its browser, which runs after this test stops the browsing.
+        await Task.yield()
+        browsing.cancel()
+        await browsing.value
+        #expect(!started.withLock { $0 })
+        await macs.shutDown()
+    }
+
     @Test func dashboardRefreshKeepsEarlierRepliesWhenTheLastReadFails() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

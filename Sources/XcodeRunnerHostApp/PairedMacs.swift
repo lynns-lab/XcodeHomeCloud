@@ -647,7 +647,7 @@ final class PairedMacs: MacList {
             managementServicesChanged([])
         }) {
             try await withThrowingTaskGroup { group in
-                group.addTask { try await browse() }
+                group.addTask { try await self.startBrowser(browse) }
                 group.addTask {
                     while true {
                         try await Task.sleep(for: interval)
@@ -658,6 +658,13 @@ final class PairedMacs: MacList {
                 _ = try await group.next()
             }
         }
+    }
+
+    /// Browsing that was stopped before the task for its browser ran starts no browser. The browser would replace
+    /// the one of the browsing that started since.
+    private func startBrowser(_ browse: @MainActor () async throws -> Void) async throws {
+        try Task.checkCancellation()
+        try await browse()
     }
 
     private func browsePairedMacs() async throws {
