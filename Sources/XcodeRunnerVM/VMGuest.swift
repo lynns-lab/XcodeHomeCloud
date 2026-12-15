@@ -143,11 +143,13 @@ package enum VMGuest {
         } catch CocoaError.fileReadNoSuchFile { return [] }
 
         struct Listing: Decodable { let runtimes: [Runtime] }
+        // Keep JSON separate from any diagnostics on the command's combined output pipe.
+        let output = URL.temporaryDirectory.appending(path: "ios-runtimes.json")
         // A cold boot can report a ready disk before CoreSimulator finishes mounting its runtime.
         let deadline = ContinuousClock.now + .seconds(300)
         while true {
-            let data = try execute("/usr/bin/xcrun", ["simctl", "list", "runtimes", "--json"])
-            let listing = try JSONDecoder().decode(Listing.self, from: data)
+            try execute("/usr/bin/xcrun", ["simctl", "list", "runtimes", "--json", "--json-output=\(output.path)"])
+            let listing = try JSONDecoder().decode(Listing.self, from: Data(contentsOf: output))
             let installed = builds.compactMap { build in
                 listing.runtimes.first { $0.buildversion == build && $0.isAvailable }
             }
