@@ -359,6 +359,9 @@ final class RemoteOperations {
                 arguments = [script.path, workflowEngine.path, checkout.path, folders.output.url.path, workflow.file,
                              workflow.event, workflow.repository, workflow.sha, workflow.ref, workflow.base,
                              workflow.output.rawValue, runnerName, name] + labels
+                if let context = workflow.repositoryContext {
+                    hostEnvironment["XCODE_RUNNER_WORKFLOW_REPOSITORY"] = String(decoding: try JSONEncoder().encode(context), as: UTF8.self)
+                }
                 hostEnvironment["XCODE_RUNNER_REMOTE_OPERATION_FD"] = String(folders.lease.fileDescriptor)
                 hostEnvironment["XCODE_RUNNER_WORKFLOW_SLOT_FD"] = String(slot.descriptor)
             case .xcode(let build):
@@ -640,7 +643,7 @@ final class RemoteOperations {
         return name
     }
 
-    private var workflowEngine: URL { installation.hostRoot.appending(path: "WorkflowEngine/act-0.2.98-xrk8/xrk-act") }
+    private var workflowEngine: URL { installation.hostRoot.appending(path: "WorkflowEngine/act-0.2.98-xrk9/xrk-act") }
 
     func route(for workflow: WorkflowInvocation, jobXcode: String? = nil) async throws -> (labels: [String], workload: RunnerWorkload) {
         guard FileManager.default.isExecutableFile(atPath: workflowEngine.path) else {

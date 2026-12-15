@@ -32,6 +32,7 @@ struct GitHubAppAccess: Equatable, Sendable {
     var installations: [GitHubInstallation] = []
     /// The repositories of every installation, in the order of their names.
     var repositories: [GitHubRepository] = []
+    var repositoryOwnerIDs: [Int: Int] = [:]
 }
 
 struct GitHubAccount: Codable, Equatable, Sendable {
@@ -191,22 +192,34 @@ struct GitHubClient: Sendable {
 
     func listInstallations(accessToken: String) async throws -> GitHubAppAccess {
         struct Installations: Decodable { let installations: [GitHubInstallation] }
-        struct Repositories: Decodable { let repositories: [GitHubRepository] }
+        // Keep workflow metadata out of saved selections and repository environment comparisons.
+        struct ListedRepository: Decodable {
+            let repository: GitHubRepository
+            let ownerID: Int?
+
+            init(from decoder: any Decoder) throws {
+                struct Details: Decodable { let owner: GitHubInstallation.Account? }
+                repository = try GitHubRepository(from: decoder)
+                ownerID = try Details(from: decoder).owner?.id
+            }
+        }
+        struct Repositories: Decodable { let repositories: [ListedRepository] }
         let installations: [GitHubInstallation] = try await pages(path: "user/installations", accessToken: accessToken) {
             try JSONDecoder().decode(Installations.self, from: $0).installations
         }
-        var repositories: [Int: GitHubRepository] = [:]
+        var repositories: [Int: ListedRepository] = [:]
         for installation in installations {
-            let installed: [GitHubRepository] = try await pages(
+            let installed: [ListedRepository] = try await pages(
                 path: "user/installations/\(installation.id)/repositories", accessToken: accessToken
             ) { try JSONDecoder().decode(Repositories.self, from: $0).repositories }
-            for repository in installed { repositories[repository.id] = repository }
+            for entry in installed { repositories[entry.repository.id] = entry }
         }
         return GitHubAppAccess(
             installations: installations,
-            repositories: repositories.values.sorted {
+            repositories: repositories.values.map(\.repository).sorted {
                 $0.fullName.localizedStandardCompare($1.fullName) == .orderedAscending
-            }
+            },
+            repositoryOwnerIDs: repositories.compactMapValues(\.ownerID)
         )
     }
 

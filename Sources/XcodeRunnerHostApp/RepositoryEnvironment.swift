@@ -27,6 +27,8 @@ extension HostSettingsModel {
         var prepared = operation
         prepared.repositoryEnvironment = selected.map(RepositoryEnvironmentSelection.init)
         guard var workflow = operation.workflow else { return prepared }
+        workflow.repositoryContext = operation.githubRepository?.caseInsensitiveCompare(workflow.repository) == .orderedSame
+            ? github.workflowRepository(for: workflow.repository) : nil
         workflow.planningVariables = [:]
         if let repository = selected {
             do { workflow.planningVariables = try RepositoryEnvironment(store: repositoryStore(repository.id)).planningVariables() }

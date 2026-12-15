@@ -1414,6 +1414,27 @@ struct GitHubHostSettingsTests {
         #expect(await transport.requests.filter { $0.url?.path.contains("/actions/") == true }.count == 4)
     }
 
+    @Test func workflowConditionsDoNotUseAnotherAccountsRepositoryList() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (model, _) = try await actionsHost(at: root, replies: [
+            .init(path: "/login/device/code", body: #"{"device_code":"device","user_code":"CODE","verification_uri":"https://github.com/login/device","expires_in":900,"interval":5}"#),
+            .init(path: "/login/oauth/access_token", body: #"{"access_token":"next"}"#),
+            .init(path: "/user", body: #"{"id":2,"login":"other"}"#),
+            .init(path: "/user/installations", body: "{}", status: 503),
+            .init(path: "/user/installations", body: #"{"installations":[{"id":20}]}"#),
+            .init(path: "/user/installations/20/repositories", body: #"{"repositories":[{"id":2,"full_name":"owner/Project1","owner":{"id":42}}]}"#)
+        ])
+        #expect(model.workflowRepository(for: "owner/Project1")?.id == 1)
+        model.signIn(opensBrowser: false)
+        try await waitUntil { !model.isConnecting }
+        #expect(model.account?.id == 2)
+        #expect(model.workflowRepository(for: "owner/Project1") == nil)
+        #expect(await model.compilationCacheRepositoryID(for: "owner/Project1") == 1)
+        await model.reloadRepositories()
+        #expect(model.workflowRepository(for: "owner/Project1") == .init(id: 2, ownerID: 42, isPrivate: nil))
+    }
+
     @Test func reloadingRepositoriesDiscardsActionsOnlyForRepositoriesGitHubNoLongerLists() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

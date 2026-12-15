@@ -264,6 +264,13 @@ struct WorkflowInvocation: Codable, Equatable, Sendable {
     let definition: String
     let localWorkflows: [String: String]
     var output: WorkflowOutput = .concise
+    struct RepositoryContext: Codable, Equatable, Sendable {
+        let id: Int
+        let ownerID: Int?
+        let isPrivate: Bool?
+    }
+    /// The managing host supplies the same GitHub metadata to every candidate runner.
+    var repositoryContext: RepositoryContext?
     struct Routing: Codable, Equatable, Sendable {
         let axes: [[String]]
         let deferred: Bool

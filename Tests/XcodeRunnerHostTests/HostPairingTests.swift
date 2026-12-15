@@ -3410,7 +3410,7 @@ struct HostPairingTests {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let repository = GitHubRepository(id: 101, fullName: "Owner/Project", isPrivate: true, visibility: "private")
-        let record = #"{"id":101,"full_name":"Owner/Project","private":true,"visibility":"private"}"#
+        let record = #"{"id":101,"full_name":"Owner/Project","owner":{"id":42},"private":true,"visibility":"private"}"#
         let transport = GitHubTestTransport([
             .init(path: "/user/installations", body: #"{"installations":[{"id":10}]}"#),
             .init(path: "/user/installations/10/repositories", body: "{\"repositories\":[\(record)]}"),
@@ -3519,11 +3519,14 @@ struct HostPairingTests {
         """.utf8).write(to: directory.appending(path: "ci.yml"))
         for mac in [host, worker] {
             try await mac.pool.configureHosted(.init(maximumConcurrentJobs: 0, macOSJobs: 1, checkJobs: 1))
-            let engine = mac.installation.hostRoot.appending(path: "WorkflowEngine/act-0.2.98-xrk8/xrk-act")
+            let engine = mac.installation.hostRoot.appending(path: "WorkflowEngine/act-0.2.98-xrk9/xrk-act")
             try FileManager.default.createDirectory(at: engine.deletingLastPathComponent(), withIntermediateDirectories: true)
             try Data("""
             #!/usr/bin/python3
             import os, sys, json
+            with open(sys.argv[sys.argv.index('--eventpath') + 1]) as file:
+                repository = json.load(file)['repository']
+            assert repository['id'] == 101 and repository['owner']['id'] == 42 and repository['private'] is True
             with open(sys.argv[sys.argv.index('--var-file') + 1]) as file:
                 assert json.load(file)['RUNNER_LABEL'] == 'xcode-runnerkit-checks'
             assert 'API_KEY' not in os.environ and 'first-id ' not in sys.argv
@@ -3548,6 +3551,7 @@ struct HostPairingTests {
             endpoint: { _ in endpoint }, output: { report.append($0) })
         #expect(code == 0)
         let summary = try JSONDecoder().decode(WorkflowSummary.self, from: Data(report.text.utf8))
+        #expect(summary.runner == "Runner")
         #expect(summary.jobs.map(\.name) == ["***", "***"])
         let log = try String(contentsOfFile: #require(summary.log), encoding: .utf8)
         #expect(!log.contains("first-id") && !log.contains("last-id"))
@@ -4214,14 +4218,32 @@ struct HostPairingTests {
         }
     }
 
-    @Test func aDashboardRunsAJobRestrictedToSameRepositoryPullRequests() async throws {
+    @Test(arguments: [true, false])
+    func aDashboardRunsAJobRestrictedToSameRepositoryPullRequests(listed: Bool) async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
-        let (host, _, shown, endpoint, directory) = try await hostAndCheckout(at: root)
+        let transport = GitHubTestTransport([
+            .init(path: "/user/installations", body: #"{"installations":[{"id":10}]}"#),
+            .init(path: "/user/installations/10/repositories", body: listed
+                ? #"{"repositories":[{"id":101,"full_name":"Owner/Project","owner":{"id":42},"private":false}]}"#
+                : #"{"repositories":[]}"#)
+        ])
+        let client = await transport.client
+        let credentials = MemorySecretStore()
+        try credentials.write(JSONEncoder().encode(GitHubCredentials(
+            clientID: "app", account: GitHubAccount(id: 1, login: "Developer"), accessToken: "token",
+            refreshToken: nil, expiresAt: nil, refreshExpiresAt: nil
+        )))
+        // The saved selection still names the compiler cache when the app loses access.
+        let saved = GitHubRepository(id: 202, fullName: "Owner/Project")
+        let (host, _, shown, endpoint, directory) = try await hostAndCheckout(at: root, githubRepository: saved, github: { installation in
+            GitHubHostSettings(installation: installation, pool: HostExecutionPool(directory: installation.poolDirectory),
+                               client: client, authentication: GitHubAuthentication(clientID: "app", client: client, store: credentials))
+        })
+        await host.github.restore()
         host.hostState = .running
         try await host.pool.configureHosted(.init(maximumConcurrentJobs: 1, checkJobs: 1))
         try git("switch", "-c", "feature", in: directory)
-        try git("remote", "add", "origin", "https://github.com/owner/project.git", in: directory)
         try Data("""
         name: CI
         on: pull_request
@@ -4229,6 +4251,7 @@ struct HostPairingTests {
           check:
             if: >-
               github.repository == 'owner/project' &&
+              github.repository_id == '101' && github.repository_owner_id == '42' &&
               (github.event_name != 'pull_request' ||
                github.event.pull_request.head.repo.full_name == github.repository)
             runs-on: [self-hosted, xcode-runnerkit-checks]
@@ -4236,22 +4259,31 @@ struct HostPairingTests {
               - run: echo verified
         """.utf8).write(to: directory.appending(path: "ci.yml"))
 
-        let engine = host.installation.hostRoot.appending(path: "WorkflowEngine/act-0.2.98-xrk8/xrk-act")
+        let engine = host.installation.hostRoot.appending(path: "WorkflowEngine/act-0.2.98-xrk9/xrk-act")
         try FileManager.default.createDirectory(at: engine.deletingLastPathComponent(), withIntermediateDirectories: true)
         // Verify what the workflow helper actually passes to the engine in both planning and execution.
         try Data("""
         #!/usr/bin/python3
         import json
+        import os
         from pathlib import Path
         import sys
         event = json.loads(Path(sys.argv[sys.argv.index('--eventpath') + 1]).read_text())
         repository = {'full_name': 'owner/project', 'name': 'project', 'owner': {'login': 'owner'}}
-        assert event['repository']['full_name'] == repository['full_name'], event
+        listed = \(listed ? "True" : "False")
+        if listed:
+            repository.update(id=101, private=False)
+            repository['owner']['id'] = 42
+        assert event['repository'] == dict(repository, default_branch='main'), event
+        assert 'GITHUB_REPOSITORY_ID=' + ('101' if listed else '') in sys.argv
+        assert 'GITHUB_REPOSITORY_OWNER_ID=' + ('42' if listed else '') in sys.argv
+        if 'XCODE_RUNNER_PLAN' not in os.environ:
+            assert 'XCODE_RUNNER_DASHBOARD_CACHE_NAMESPACE=' + ('101' if listed else '202') in sys.argv
         pull_request = event['pull_request']
         for side, branch in [('head', 'feature'), ('base', 'main')]:
             assert pull_request[side].get('repo') == repository, pull_request
             assert pull_request[side].get('label') == 'owner:' + branch, pull_request
-        print(json.dumps({'jobID': 'check', 'job': 'Same repository', 'jobResult': 'success'}))
+        print(json.dumps({'jobID': 'check', 'job': 'Same repository', 'jobResult': 'success' if listed else 'skipped'}))
         """.utf8).write(to: engine)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: engine.path)
 
@@ -4264,7 +4296,13 @@ struct HostPairingTests {
         #expect(status == 0)
         let report = try JSONDecoder().decode(WorkflowSummary.self, from: Data(output.text.utf8))
         #expect(report.jobs.first?.id == "check")
-        #expect(report.status == "passed")
+        #expect(report.status == (listed ? "passed" : "skipped"))
+        if listed {
+            #expect(report.message == nil)
+        } else {
+            #expect(report.message?.contains("github.repository_id") == true)
+            #expect(report.message?.contains("github.repository_owner_id") == true)
+        }
         await host.management.shutDown()
     }
 
@@ -4291,7 +4329,7 @@ struct HostPairingTests {
         try FileManager.default.createDirectory(at: registration, withIntermediateDirectories: true)
         try JSONEncoder().encode(["agentName": name.uppercased()]).write(to: registration.appending(path: ".runner"))
 
-        let engine = host.installation.hostRoot.appending(path: "WorkflowEngine/act-0.2.98-xrk8/xrk-act")
+        let engine = host.installation.hostRoot.appending(path: "WorkflowEngine/act-0.2.98-xrk9/xrk-act")
         try FileManager.default.createDirectory(at: engine.deletingLastPathComponent(), withIntermediateDirectories: true)
         try Data("""
         #!/usr/bin/python3
