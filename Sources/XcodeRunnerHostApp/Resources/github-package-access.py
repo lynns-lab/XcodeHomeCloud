@@ -211,18 +211,23 @@ def install_transport(config, native_dir):
         out.write(f'''#!/bin/sh
 helpers={shlex.quote(str(helpers))}
 front={shlex.quote(str(config.parent / "package-git-bin"))}
-path=:$PATH:
-while :; do
-    case "$path" in
-        *":$front:"*) path=${{path%%":$front:"*}}:${{path#*":$front:"}} ;;
-        *":$helpers:"*) path=${{path%%":$helpers:"*}}:${{path#*":$helpers:"}} ;;
-        *) break ;;
-    esac
+remaining=$PATH:
+path=
+git=
+while [ -n "$remaining" ]; do
+    dir=${{remaining%%:*}}
+    remaining=${{remaining#*:}}
+    case "$dir" in "$front"|"$helpers") continue ;; esac
+    path=$path$dir:
+    # A job can link this launcher into a directory it needs for other commands.
+    candidate=${{dir:-.}}/git
+    if [ -z "$git" ] && [ -f "$candidate" ] && [ -x "$candidate" ] && ! [ "$candidate" -ef "$0" ]; then
+        git=$candidate
+    fi
 done
-path=${{path#:}}
 export PATH=${{path%:}}
+git=${{git:-/usr/bin/git}}
 tool=${{0##*/}}
-git=$(command -v git) || git=/usr/bin/git
 if [ "$tool" = git ] && [ "$GIT_EXEC_PATH" != "$helpers" ]; then exec "$git" "$@"; fi
 native=$(unset GIT_EXEC_PATH; "$git" --exec-path) || exit
 export PATH="$native:$PATH"

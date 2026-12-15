@@ -360,6 +360,13 @@ let package = Package(name: "{name}", products: [.library(name: "{name}", target
         (installed / "git-remote-https").symlink_to("/usr/bin/false")
         (installed / "git").symlink_to("/usr/bin/false")
         relay["install_transport"](config, installed)
+        linked_bin = root / "linked-bin"
+        linked_bin.mkdir()
+        (linked_bin / "git").symlink_to(root / "package-git-bin/git")
+        linked_only = {"PATH": str(linked_bin)}
+        version = subprocess.check_output(["git", "--version"], cwd=root, env=linked_only, timeout=HANG_LIMIT)
+        assert version == subprocess.check_output(["/usr/bin/git", "--version"], cwd=root, env=linked_only)
+
         bin_dir = root / "bin"
         bin_dir.mkdir()
         git = bin_dir / "git"
@@ -374,6 +381,10 @@ let package = Package(name: "{name}", products: [.library(name: "{name}", target
                            "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1", "GIT_TERMINAL_PROMPT": "0",
                            "NATIVE_HTTP": str(system_helpers / "git-remote-http"),
                            "DIRECT_ORIGIN": f"http://127.0.0.1:{origins.server_port}/direct"}
+        linked_environment = {**git_environment, "PATH": f"{linked_bin}:{bin_dir}"}
+        selected = subprocess.check_output(["git", "--exec-path"], cwd=root, env=linked_environment,
+                                           text=True, timeout=HANG_LIMIT)
+        assert Path(selected.strip()) == native
         expected = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=dependency).strip()
         for name, path in [("Other/Public", "direct/Other/Public"), ("OwNeR/NewPackage", "OwNeR/NewPackage")]:
             repo = origin_root / (path + ".git")
