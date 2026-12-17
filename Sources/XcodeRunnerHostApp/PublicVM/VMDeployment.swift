@@ -98,7 +98,7 @@ import XcodeRunnerVM
         // Publish the verified identity while VM admission is off. The pool write is the only enable step.
         try JSONEncoder().encode(deployment).write(to: file, options: .atomic)
         if adopt {
-            try await commit(.init(maximumConcurrentJobs: 0, macOSJobs: 0, checkJobs: 0, vmCount: count))
+            try await commit(.init(maximumConcurrentJobs: 0, macOSJobs: 0, checkJobs: 0, vmCount: count, shareSimulatorSlots: false))
         }
         print("Attached \(storage.directory.path). Public VM limit: \(count).")
     }

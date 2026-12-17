@@ -102,6 +102,8 @@ enum HostLinkRequest: Codable, Sendable {
 enum HostSettingsRequest: Codable, Sendable {
     case read
     case configureRunner(HostExecutionPool.ConfigurationUpdate)
+    // XPC commands have no version handshake. Older hosts must reject the whole update.
+    case configureSharedRunner(HostExecutionPool.ConfigurationUpdate)
     case prepareVM(VMSetupRequest)
     case changeVM(PublicRunnerChange.Operation, target: PublicRunnerChange.Target)
     case saveStorage(directory: String)
@@ -510,7 +512,7 @@ enum HostLink {
     /// The TXT record key of both services holding `version`, so a Mac can tell before it connects.
     static let versionKeyName = "version"
     /// Increment whenever the protocol changes. Each connection requires an exact match.
-    static let version = 49
+    static let version = 50
 
     private struct Greeting: Codable, Sendable {
         let version: Int

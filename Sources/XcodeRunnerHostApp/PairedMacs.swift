@@ -1733,7 +1733,7 @@ extension HostLinkRequest {
             switch request {
             case .read(refreshing: nil), .discover, .pair, .confirmCode, .cancelPairing: HostLink.requestTimeout
             case .read, .listRunners: HostLink.requestTimeout * 3
-            case .prepareVM, .changePublic, .changeHostedVM, .configureRunner, .saveStorage, .saveXcode, .saveBuildService, .saveRunnerLabels, .setPaused, .restart, .restartStoppingVMs,
+            case .prepareVM, .changePublic, .changeHostedVM, .configureRunner, .configureSharedRunner, .saveStorage, .saveXcode, .saveBuildService, .saveRunnerLabels, .setPaused, .restart, .restartStoppingVMs,
                  .remove:
                 PairedMacs.changeTimeout
             }

@@ -572,8 +572,16 @@ struct DistributionTests {
             #expect(runner.management.stopManagementConsequence.hasPrefix("1 archive will stop."))
         }
         defer { listener.cancel() }
+        try await runner.pool.configureHosted(.init(vmCount: 1, shareSimulatorSlots: true))
+        var guest = try await runner.pool.reserveVM(1, forJob: false)
+        try #require(guest != nil)
         _ = try await LocalDistributionService.remote(ArchiveJob(run().plan), source: source, to: root.appending(path: "result"),
-                                                      mac: mac, endpoint: endpoint) { _ in }
+                                                      mac: mac, endpoint: endpoint) { _ in
+            // The runner must accept before waiting for the VM to finish closing its sessions.
+            #expect(guest != nil)
+            guest = nil
+        }
+        #expect(guest == nil)
         #expect(confirmation == "1 archive will stop. Quitting stops runner services and public VMs on this Mac.")
         try await waitUntil { activities.active == 0 }
         #expect(runner.quitConsequence(githubJobs: 0, dashboardJobs: DashboardJobs()) == nil)

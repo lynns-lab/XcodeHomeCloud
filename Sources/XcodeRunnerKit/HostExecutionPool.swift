@@ -94,7 +94,7 @@ public struct HostExecutionPool: Sendable {
     /// A partial update. A missing limit keeps the saved value, including when another client just changed it.
     package struct ConfigurationUpdate: Codable, Equatable, Sendable {
         package enum CodingKeys: String, CodingKey, CaseIterable {
-            case maximumConcurrentJobs, simulatorRetention, macOSJobs, checkJobs, vmCount, expected
+            case maximumConcurrentJobs, simulatorRetention, macOSJobs, checkJobs, vmCount, shareSimulatorSlots, expected
         }
 
         package let maximumConcurrentJobs: Int?
@@ -102,22 +102,25 @@ public struct HostExecutionPool: Sendable {
         package let macOSJobs: Int?
         package let checkJobs: Int?
         package let vmCount: Int?
+        package let shareSimulatorSlots: Bool?
         package let expected: Configuration?
 
         package init(
             maximumConcurrentJobs: Int? = nil, simulatorRetention: SimulatorRetention? = nil,
-            macOSJobs: Int? = nil, checkJobs: Int? = nil, vmCount: Int? = nil, expected: Configuration? = nil
+            macOSJobs: Int? = nil, checkJobs: Int? = nil, vmCount: Int? = nil, shareSimulatorSlots: Bool? = nil,
+            expected: Configuration? = nil
         ) {
             self.maximumConcurrentJobs = maximumConcurrentJobs
             self.simulatorRetention = simulatorRetention
             self.macOSJobs = macOSJobs
             self.checkJobs = checkJobs
             self.vmCount = vmCount
+            self.shareSimulatorSlots = shareSimulatorSlots
             self.expected = expected
         }
 
         package var changesLimits: Bool { maximumConcurrentJobs != nil || macOSJobs != nil || checkJobs != nil }
-        package var isEmpty: Bool { !changesLimits && simulatorRetention == nil && vmCount == nil }
+        package var isEmpty: Bool { !changesLimits && simulatorRetention == nil && vmCount == nil && shareSimulatorSlots == nil }
 
         func checkForConflicts(with current: Configuration?) throws {
             guard let expected else { return }
@@ -126,7 +129,8 @@ public struct HostExecutionPool: Sendable {
                   macOSJobs == nil || expected.macOSJobs == current.macOSJobs,
                   checkJobs == nil || expected.checkJobs == current.checkJobs,
                   simulatorRetention == nil || expected.simulatorRetention == current.simulatorRetention,
-                  vmCount == nil || (expected.vmCount ?? 0) == (current.vmCount ?? 0) else {
+                  vmCount == nil || (expected.vmCount ?? 0) == (current.vmCount ?? 0),
+                  shareSimulatorSlots == nil || (expected.shareSimulatorSlots ?? false) == (current.shareSimulatorSlots ?? false) else {
                 throw ConfigurationError.changed
             }
         }
@@ -139,8 +143,8 @@ public struct HostExecutionPool: Sendable {
         // Absent in older pool files and in standalone execution pools.
         package var macOSJobs: Int?
         package var checkJobs: Int?
-        // VM capacity shares an atomic save with the native limits, never their leases.
         package var vmCount: Int?
+        package var shareSimulatorSlots: Bool?
         package static let supportedVMCounts = 0...2
 
         package func limit(for workload: RunnerWorkload) -> Int {
@@ -176,6 +180,9 @@ public struct HostExecutionPool: Sendable {
         public let configuration: Configuration
         public let activeJobCount: Int
         public let waitingJobCount: Int
+        package var sharedVMJobs: Int?
+        package var usedSlots: Int { activeJobCount + (sharedVMJobs ?? 0) }
+        package var freeSlots: Int { max(0, configuration.maximumConcurrentJobs - usedSlots) }
     }
 
     /// Reads the pool without initializing an unconfigured directory.
@@ -225,7 +232,8 @@ public struct HostExecutionPool: Sendable {
         // Observe waiters first. A job that takes a slot during the sample can
         // be counted twice, but does not disappear from both counts.
         let slots = try inspectSlots(in: entryNames())
-        return Status(configuration: configuration, activeJobCount: slots.activeJobCount, waitingJobCount: waitingJobCount)
+        return Status(configuration: configuration, activeJobCount: slots.activeJobCount, waitingJobCount: waitingJobCount,
+                      sharedVMJobs: try sharedVMJobs(configuration)?.count)
     }
 
     /// Darwin can query a flock without acquiring a conflicting lock, including
@@ -323,6 +331,7 @@ public struct HostExecutionPool: Sendable {
             saved.macOSJobs = update.macOSJobs ?? current?.macOSJobs ?? (hosted ? 0 : nil)
             saved.checkJobs = update.checkJobs ?? current?.checkJobs ?? (hosted ? 0 : nil)
             saved.vmCount = update.vmCount ?? current?.vmCount
+            saved.shareSimulatorSlots = update.shareSimulatorSlots ?? current?.shareSimulatorSlots
             try saved.validate()
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.sortedKeys]
@@ -446,10 +455,11 @@ public struct HostExecutionPool: Sendable {
             }
             guard let slot else { continue }
             var outcome: CleanupOutcome<Value>
-            if Task.isCancelled {
-                outcome = CleanupOutcome(value: .failure(CancellationError()))
-            } else {
+            do {
+                try await slot.waitUntilReady()
                 outcome = CleanupOutcome(value: .success(await operation(slot.handle.fileDescriptor)))
+            } catch {
+                outcome = CleanupOutcome(value: .failure(error))
             }
             do { try slot.handle.close() } catch { outcome.cleanupErrors.append(error) }
             return outcome
@@ -462,6 +472,15 @@ public struct HostExecutionPool: Sendable {
         fileprivate let handle: FileHandle
         package let workload: RunnerWorkload
         package let index: Int
+        fileprivate let sharedPool: HostExecutionPool?
+
+        /// Accept a remote checkout as soon as its slot is reserved. Only execution needs
+        /// to wait for the displaced guests to finish closing their sessions and stop.
+        package func waitUntilReady() async throws {
+            try Task.checkCancellation()
+            guard let sharedPool else { return }
+            while try await !sharedPool.excessVMs().isEmpty { try await Task.sleep(for: .milliseconds(100)) }
+        }
 
         package func withDescriptor(_ operation: @Sendable (Int32) async throws -> Void) async throws {
             try await HostExecutionPool.withHandle(handle) { try await operation(handle.fileDescriptor) }
@@ -488,7 +507,7 @@ public struct HostExecutionPool: Sendable {
         try await withCoordinator {
             guard let configuration = try configuration() else { return [] }
             let entries = try entryNames()
-            let free = try configuration.maximumConcurrentJobs - inspectSlots(in: entries).activeJobCount
+            let free = try configuration.maximumConcurrentJobs - inspectSlots(in: entries).activeJobCount - (sharedVMJobs(configuration)?.count ?? 0)
             guard free > 0 else { return [] }
             return try Set(inspectWaiters(in: entries, removingAbandoned: true).prefix(free).map { $0.url.lastPathComponent })
         }
@@ -567,6 +586,51 @@ public struct HostExecutionPool: Sendable {
         }
     }
 
+    // The host owns the guest lock through teardown, including boot and idle time. The job
+    // lock protects a GitHub handoff from preemption. Both survive a live change of sharing mode.
+    package struct VMReservation: Sendable {
+        fileprivate let handle: FileHandle
+    }
+
+    private func sharedVMJobs(_ configuration: Configuration) throws -> [Int]? {
+        guard workload == .simulator, configuration.shareSimulatorSlots == true else { return nil }
+        return try Configuration.supportedVMCounts.dropFirst().filter {
+            try Self.isLocked(directory.appending(path: "vm-job-\($0).lock"))
+        }
+    }
+
+    private func guestNumbers() throws -> [Int] {
+        try Configuration.supportedVMCounts.dropFirst().filter {
+            try Self.isLocked(directory.appending(path: "vm-guest-\($0).lock"))
+        }
+    }
+
+    package func reserveVM(_ number: Int, forJob: Bool) async throws -> VMReservation? {
+        try await withCoordinator {
+            guard let configuration = try configuration(), number <= (configuration.vmCount ?? 0) else { return nil }
+            if let jobs = try sharedVMJobs(configuration) {
+                let native = try inspectSlots(in: entryNames()).activeJobCount
+                let occupied = try forJob ? jobs.count : guestNumbers().count
+                guard native + occupied < configuration.maximumConcurrentJobs else { return nil }
+            }
+            let name = forJob ? "vm-job-\(number).lock" : "vm-guest-\(number).lock"
+            let handle = try Self.open(directory.appending(path: name))
+            guard try Self.tryLock(handle) else { return nil }
+            return VMReservation(handle: handle)
+        }
+    }
+
+    // Prefer keeping the lowest-numbered idle guests. An actual Simulator reservation,
+    // not a speculative GitHub discovery waiter, requests the handoff.
+    package func excessVMs() async throws -> [Int] {
+        try await withCoordinator {
+            guard let configuration = try configuration(), let jobs = try sharedVMJobs(configuration) else { return [] }
+            let native = try inspectSlots(in: entryNames()).activeJobCount
+            let keep = max(0, configuration.maximumConcurrentJobs - native - jobs.count)
+            return try Array(guestNumbers().filter { !jobs.contains($0) }.dropFirst(keep))
+        }
+    }
+
     private func claimSlot(for waiter: Waiter?) async throws -> Reservation? {
         // A full pool or an earlier waiter does not need another turn at the
         // coordinator. Repeat the admission decision under the lock before claiming.
@@ -585,9 +649,9 @@ public struct HostExecutionPool: Sendable {
             if workload != .simulator { try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true) }
             let entries = try entryNames()
             let slots = try inspectSlots(in: entries)
-            guard slots.activeJobCount < configuration.maximumConcurrentJobs else { return nil }
+            let free = try configuration.maximumConcurrentJobs - slots.activeJobCount - (sharedVMJobs(configuration)?.count ?? 0)
+            guard free > 0 else { return nil }
             let waiters = try inspectWaiters(in: entries, removingAbandoned: true)
-            let free = configuration.maximumConcurrentJobs - slots.activeJobCount
             if let waiter {
                 guard waiters.prefix(free).contains(where: { $0.url.lastPathComponent == waiter.url.lastPathComponent }) else { return nil }
             } else if waiters.count >= free { return nil }
@@ -598,7 +662,8 @@ public struct HostExecutionPool: Sendable {
                         try Self.removeWaiter(waiter.url)
                         recordSlot(for: waiter, index: slots.availableIndex)
                     }
-                    return Reservation(handle: handle, workload: workload, index: slots.availableIndex)
+                    let shared = workload == .simulator && configuration.shareSimulatorSlots == true
+                    return Reservation(handle: handle, workload: workload, index: slots.availableIndex, sharedPool: shared ? self : nil)
                 }
             } catch {
                 return try Self.withHandle(handle) { throw error }
@@ -609,7 +674,8 @@ public struct HostExecutionPool: Sendable {
     }
 
     private func mayClaimSlot(for waiter: Waiter) throws -> Bool {
-        guard let limit = try configuration()?.maximumConcurrentJobs, limit > 0 else { return true }
+        guard let configuration = try configuration(), configuration.maximumConcurrentJobs > 0 else { return true }
+        let limit = configuration.maximumConcurrentJobs
         // Slots are allocated from the lowest index. In the common full case,
         // polling these locks avoids listing a directory full of waiting jobs.
         if try (0..<limit).allSatisfy({ index in
@@ -618,7 +684,7 @@ public struct HostExecutionPool: Sendable {
 
         let entries = try entryNames()
         // After a limit reduction, jobs may still hold slots above the new limit.
-        let free = try limit - inspectSlots(in: entries).activeJobCount
+        let free = try limit - inspectSlots(in: entries).activeJobCount - (sharedVMJobs(configuration)?.count ?? 0)
         guard free > 0 else { return false }
         return try inspectWaiters(in: entries, removingAbandoned: false).prefix(free).contains {
             $0.url.lastPathComponent == waiter.url.lastPathComponent

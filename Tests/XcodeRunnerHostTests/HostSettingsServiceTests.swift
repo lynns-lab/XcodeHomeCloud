@@ -18,7 +18,7 @@ struct HostSettingsServiceTests {
         defer { try? FileManager.default.removeItem(at: root) }
         let service = service(at: root)
         let empty = await service.getSettings(scope: .pool)
-        #expect(empty.settings.count == 5)
+        #expect(empty.settings.count == 6)
         #expect(empty.settings.allSatisfy { $0.value == .null && $0.readError == nil })
         #expect(!FileManager.default.fileExists(atPath: service.pool.directory.path()))
         try FileManager.default.createDirectory(at: service.pool.directory, withIntermediateDirectories: true)

@@ -227,8 +227,11 @@ package struct HostSettingsService: Sendable {
         try update.validate()
         var errors: [String] = []
         switch update {
-        case .pool(let changes) where changes.vmCount != nil:
-            if case .cleanupFailed(let error) = try await hostRequest(.updateRunnerLimits(changes, root: installation.hostRoot)) { errors.append(error) }
+        case .pool(let changes) where changes.vmCount != nil || changes.shareSimulatorSlots != nil:
+            let request: HostSettingsBridgeRequest = changes.shareSimulatorSlots == nil
+                ? .updateRunnerLimits(changes, root: installation.hostRoot)
+                : .updateSharedRunnerLimits(changes, root: installation.hostRoot)
+            if case .cleanupFailed(let error) = try await hostRequest(request) { errors.append(error) }
         case .pool(let changes):
             do { try await pool.configureHosted(changes) }
             catch let failure as HostExecutionPool.ConfigurationCleanupFailure { errors.append(failure.localizedDescription) }
@@ -280,6 +283,12 @@ package struct HostSettingsService: Sendable {
             vms.editable = false
             vms.unavailableReason = capacity == nil ? "Start or update XcodeHomeRunner." : "Prepare a verified VM image on this Mac."
         }
+        var sharing = HostSetting(key: "shareSimulatorSlots", scope: .pool, type: "boolean", defaultValue: .bool(false),
+                                  constraints: [:], choices: [], appliesAt: "nextSlotAcquisition")
+        if capacity == nil {
+            sharing.editable = false
+            sharing.unavailableReason = vms.unavailableReason
+        }
         let defaultTimeout = HostSettingValue.retention(.idleTimeout(minutes: 20))
         var retention = HostSetting(
             key: "simulatorRetention", scope: .pool, type: "object", defaultValue: defaultTimeout,
@@ -289,6 +298,7 @@ package struct HostSettingsService: Sendable {
         do {
             let configuration = try pool.configuration()
             macOS.value = configuration.map { .integer($0.macOSJobs ?? 0) } ?? .null
+            sharing.value = configuration.map { .bool($0.shareSimulatorSlots ?? false) } ?? .null
             vms.value = configuration.map { .integer($0.vmCount ?? 0) } ?? .null
             if capacity == 0, (configuration?.vmCount ?? 0) > 0 {
                 vms.editable = true
@@ -304,6 +314,7 @@ package struct HostSettingsService: Sendable {
             maximum.readError = error.localizedDescription
             macOS.readError = error.localizedDescription
             vms.readError = error.localizedDescription
+            sharing.readError = error.localizedDescription
             checks.readError = error.localizedDescription
             retention.readError = error.localizedDescription
         }
@@ -311,7 +322,7 @@ package struct HostSettingsService: Sendable {
             .init(value: .retention(.forever), label: "Keep idle Simulators indefinitely"),
             .init(value: timeout, label: "Delete after idle minutes"),
         ]
-        return [maximum, macOS, checks, vms, retention]
+        return [maximum, macOS, checks, vms, sharing, retention]
     }
 
     private func buildServiceSetting() -> HostSetting {

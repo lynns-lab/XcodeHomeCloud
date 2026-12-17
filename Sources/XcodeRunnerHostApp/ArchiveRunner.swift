@@ -234,6 +234,7 @@ extension HostSettingsModel {
         try await operations.withArchiveWorkspace { root, lease in
             do {
                 try await slot.withDescriptor { descriptor in
+                    try await slot.waitUntilReady()
                     try await ArchiveTools(root: root, developer: developer, lease: lease)
                         .archive(job, source: source, zip: result, slot: descriptor, xcodebuild: xcodebuild)
                 }

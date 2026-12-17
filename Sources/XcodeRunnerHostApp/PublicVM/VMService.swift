@@ -153,6 +153,7 @@ final class PublicRunnerControls {
     private(set) var claimed: Int?
     private let beginActivity: RunActivity.Begin
     private var jobActivity: RunActivity?
+    private var jobReservation: HostExecutionPool.VMReservation?
     var consumed: Bool { jobActivity != nil }
     var readyRepositories = Set<Int>()
     func isReady(for id: Int) -> Bool {
@@ -190,9 +191,15 @@ final class PublicRunnerControls {
     }
 
     /// All listeners for this slot compete for one preflighted guest. A withdrawn offer leaves it reusable.
-    func claim(_ id: Int, name: String) throws {
+    func claim(_ id: Int, name: String) async throws {
+        let reservation: HostExecutionPool.VMReservation?
+        if let pool = controls.host?.pool {
+            guard let job = try await pool.reserveVM(number, forJob: true) else { throw PublicRunnerControls.Paused() }
+            reservation = job
+        } else { reservation = nil }
         try controls.checkAdmission(slot: number)
         guard !listenerEnded, !consumed, claimed == nil, controls.repositoryIDs.contains(id) else { throw PublicRunnerControls.Paused() }
+        jobReservation = reservation
         claimed = id
         controls.activeSlots.insert(number)
         serving = name
@@ -205,6 +212,7 @@ final class PublicRunnerControls {
     }
 
     func release() {
+        if !consumed { jobReservation = nil }
         claimed = nil
         controls.activeSlots.remove(number)
         serving = nil
@@ -217,8 +225,48 @@ final class PublicRunnerControls {
         release()
         state = .preparingVM
         // A job consumes the guest until the worker has stopped and discarded its files.
-        defer { jobActivity = nil }
+        defer { jobActivity = nil; jobReservation = nil }
         try await operation()
+    }
+
+    /// Hold the guest reservation until the worker has stopped, including a cancelled preflight.
+    func runIfAvailable(_ operation: @escaping @MainActor @Sendable () async throws -> Void) async throws {
+        guard let pool = controls.host?.pool else { return try await withFreshGuest(operation) }
+        guard let guest = try await pool.reserveVM(number, forJob: false) else {
+            state = .waitingForSlot
+            try await Task.sleep(for: .seconds(1))
+            return
+        }
+        defer { withExtendedLifetime(guest) {} }
+        try await withFreshGuest {
+            try await withThrowingTaskGroup(of: Void.self) { group in
+                group.addTask { try await operation() }
+                group.addTask { try await self.waitForSimulator(in: pool) }
+                defer { group.cancelAll() }
+                _ = try await group.next()
+                group.cancelAll()
+                do { try await group.waitForAll() }
+                catch is CancellationError { try Task.checkCancellation() }
+            }
+        }
+    }
+
+    private func waitForSimulator(in pool: HostExecutionPool) async throws {
+        while true {
+            try await Task.sleep(for: .milliseconds(250))
+            guard claimed == nil, !consumed else { continue }
+            do {
+                guard try await pool.excessVMs().contains(number) else { continue }
+            } catch {
+                guard claimed == nil, !consumed else { continue }
+                listenerEnded = true
+                throw error
+            }
+            // A claim may have won the coordinator while the check was suspended.
+            guard claimed == nil, !consumed else { continue }
+            listenerEnded = true
+            return
+        }
     }
 
     init(_ number: Int, controls: PublicRunnerControls, beginActivity: @escaping RunActivity.Begin = RunActivity.begin) {
@@ -373,7 +421,7 @@ extension VMImage {
                 let disk = usage?.disk?.recent
                 let reports = slots.compactMap(\.report)
                 let states = reports.map(\.state)
-                let priority: [RunnerServiceState] = [.running, .startingJob, .finishing, .init(rawValue: "Needs attention"), .waitingForJob, .waitingForMemory]
+                let priority: [RunnerServiceState] = [.running, .startingJob, .finishing, .init(rawValue: "Needs attention"), .waitingForJob, .waitingForMemory, .waitingForSlot]
                 let current = priority.first(where: states.contains) ?? (controls.vmCount == 0 ? RunnerServiceState(rawValue: "Off") : controls.repositoryIDs.isEmpty
                     ? RunnerServiceState(rawValue: "Waiting for repositories") : .preparingVM)
                 let repositories: [PublicRunnerStatus.Repository]? = repositoryID == nil ? controls.repositories.map { repository in
@@ -551,7 +599,7 @@ extension VMImage {
                             },
                             begin: {
                                 guard !stopped() else { throw PublicRunnerControls.Paused() }
-                                try slot.claim(id, name: registration.repository)
+                                try await slot.claim(id, name: registration.repository)
                             },
                             finish: { slot.release() },
                             run: { _, registered, launched in
@@ -571,7 +619,7 @@ extension VMImage {
                 } catch is PublicRunnerControls.Paused {
                     return
                 } catch {
-                    if Task.isCancelled && error is CancellationError { return }
+                    if Task.isCancelled && (error is CancellationError || (error as? URLError)?.code == .cancelled) { return }
                     if handedOff { slot.dispatchFailure = error }
                     slot.problems[id] = error.localizedDescription
                     FileHandle.standardError.write(Data("VM \(slot.number), repository \(id): \(error.localizedDescription)\n".utf8))
@@ -619,9 +667,9 @@ extension VMImage {
                         try await Task.sleep(for: .seconds(5))
                         continue
                     }
-                    let pool = HostExecutionPool(directory: installation.hostRoot.appending(path: "PublicVM/Pool" + slot.suffix))
-                    _ = try await pool.configure(maximumConcurrentJobs: 1)
-                    try await slot.withFreshGuest {
+                    try await slot.runIfAvailable {
+                        let pool = HostExecutionPool(directory: installation.hostRoot.appending(path: "PublicVM/Pool" + slot.suffix))
+                        _ = try await pool.configure(maximumConcurrentJobs: 1)
                         try await VMWorker.withGuest(image: image, slot: slot.number) { wire, listener in
                             slot.worker = listener
                             slot.failure = nil

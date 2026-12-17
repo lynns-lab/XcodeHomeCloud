@@ -17,11 +17,13 @@ If a host fails to start, check `launchctl print "gui/$(id -u)/lynnpd.xcodehomer
 
 ## Set job limits
 
-On hosts with combined limits, the four counts save together. Zero stops new work of that kind. Native availability excludes guest capacity. A host without a verified guest image rejects a positive VM count before changing any limits.
+On hosts with combined limits, the four counts save together. By default, zero stops new work of that kind and native availability excludes guest capacity. A host without a verified guest image rejects a positive VM count before changing any limits.
 
 ~~~sh
 xcode-runner host configure --mac "Runner" --simulator-jobs 3 --macos-jobs 2 --check-jobs 3 --vm-count 0
 ~~~
+
+To share three slots between Simulator jobs and up to two public VMs, run `xcode-runner host configure --mac "Runner" --simulator-jobs 3 --vm-count 2 --share-simulator-slots true`. Use `--share-simulator-slots false` to restore independent limits. The pool setting for the settings CLI and MCP is `shareSimulatorSlots`. While sharing is on, available slots exclude VM jobs and include idle VMs that can yield to a Simulator. A Simulator limit of zero pauses both queues.
 
 Older dedicated VM services accept only a separate VM count of one or two. In the host settings MCP, use the pool scope and vmCount. VM changes require the running host.
 

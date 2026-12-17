@@ -37,6 +37,8 @@ struct HostControl: AsyncParsableCommand {
         var maximumJobs: Int?
         @Option(name: .customLong("vm-count"), help: "Concurrent public VMs (0, 1 or 2). Zero drains public jobs.")
         var vmCount: Int?
+        @Option(help: "Count public VM jobs against --simulator-jobs and let Simulators reclaim idle VMs (true or false).")
+        var shareSimulatorSlots: Bool?
         @Option(name: .customLong("macos-jobs"), help: "Maximum concurrent native macOS builds and tests.")
         var macOSJobs: Int?
         @Option(help: "Maximum concurrent jobs explicitly routed to the short-check queue.")
@@ -91,9 +93,12 @@ struct HostControl: AsyncParsableCommand {
                 $0 == "forever" ? .forever : .idleTimeout(minutes: Int($0) ?? 0)
             }
             let update = HostExecutionPool.ConfigurationUpdate(
-                maximumConcurrentJobs: maximumJobs, simulatorRetention: retention, macOSJobs: macOSJobs, checkJobs: checkJobs, vmCount: vmCount
+                maximumConcurrentJobs: maximumJobs, simulatorRetention: retention, macOSJobs: macOSJobs, checkJobs: checkJobs,
+                vmCount: vmCount, shareSimulatorSlots: shareSimulatorSlots
             )
-            if !update.isEmpty { requests.append(.configureRunner(update)) }
+            if !update.isEmpty {
+                requests.append(shareSimulatorSlots == nil ? .configureRunner(update) : .configureSharedRunner(update))
+            }
             if let xcode { requests.append(.saveXcode(developerDirectory: xcode == "system" ? nil : xcode)) }
             if let buildService { requests.append(.saveBuildService(path: buildService == "none" ? nil : buildService)) }
             if let storage = nativeStorage ?? storage { requests.append(.saveStorage(directory: storage)) }
@@ -121,7 +126,7 @@ struct HostControl: AsyncParsableCommand {
             if let vmCount, let name = mac.mac,
                let dedicated = try await HostControl.managedRunner(name, on: host, over: .init()).1 {
                 guard settingsRequests.count == 1, maximumJobs == nil, macOSJobs == nil, checkJobs == nil,
-                      simulatorRetention == nil, PublicRunnerStatus.supportedVMCounts.contains(vmCount),
+                      simulatorRetention == nil, shareSimulatorSlots == nil, PublicRunnerStatus.supportedVMCounts.contains(vmCount),
                       dedicated.target != nil else {
                     throw HostSettingsError("Update the dedicated VM service to change native limits or disable public VMs.")
                 }
@@ -910,6 +915,7 @@ struct HostControl: AsyncParsableCommand {
             case .saveJobOptions: throw HostSettingsError("Job defaults belong to the managing host.")
             case .read: .read(refreshing: id)
             case .configureRunner(let changes): .configureRunner(changes, mac: id)
+            case .configureSharedRunner(let changes): .configureSharedRunner(changes, mac: id)
             case .saveStorage(let directory): .saveStorage(directory: directory, mac: id)
             case .saveXcode(let developerDirectory): .saveXcode(developerDirectory: developerDirectory, mac: id)
             case .saveBuildService(let path): .saveBuildService(path: path, mac: id)

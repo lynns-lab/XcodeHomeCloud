@@ -49,6 +49,30 @@ struct HostExecutionPoolTests {
         #expect(status.waitingJobCount == 0)
     }
 
+    @Test func sharingTracksExistingVMJobsAndOnlyDisplacesIdleGuests() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let pool = HostExecutionPool(directory: root)
+        try await pool.configureHosted(.init(maximumConcurrentJobs: 2, vmCount: 2))
+        let first = try #require(try await pool.reserveVM(1, forJob: false))
+        let second = try #require(try await pool.reserveVM(2, forJob: false))
+        let job = try #require(try await pool.reserveVM(2, forJob: true))
+        defer { withExtendedLifetime((first, second, job)) {} }
+        #expect(try await pool.status()?.freeSlots == 2)
+        try await pool.configureHosted(.init(shareSimulatorSlots: true))
+        #expect(try await pool.status()?.freeSlots == 1)
+        try await pool.configure(maximumConcurrentJobs: 1)
+        #expect(try await pool.excessVMs() == [1])
+        #expect(try await pool.reserveVM(1, forJob: true) == nil)
+        #expect(try await pool.reserveAvailableSlot() == nil)
+        let waiter = try await pool.enqueue(requestedAt: Date())
+        #expect(try await pool.eligibleWaitingJobs().isEmpty)
+        try await pool.configureHosted(.init(shareSimulatorSlots: false))
+        #expect(try await pool.eligibleWaitingJobs() == [waiter.identifier])
+        #expect(try await pool.excessVMs().isEmpty)
+        try waiter.withdraw()
+    }
+
     @Test func concurrentPartialUpdatesPreserveBothSettings() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

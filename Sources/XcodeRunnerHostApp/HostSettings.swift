@@ -108,6 +108,7 @@ struct PoolSettingsDraft: Equatable {
     var macOSInput = "0"
     var checksInput = "0"
     var vmCount = 0
+    var shareSimulatorSlots = false
     var keepsSimulatorsForever = false
     var simulatorIdleRetentionInput = "20"
 
@@ -120,6 +121,10 @@ struct PoolSettingsDraft: Equatable {
         if macOSInput == String(base.macOSJobs ?? 0) { origin.macOSJobs = next.macOSJobs }
         if checksInput == String(base.checkJobs ?? 0) { origin.checkJobs = next.checkJobs }
         if vmCount == (base.vmCount ?? 0) { origin.vmCount = next.vmCount }
+        if shareSimulatorSlots == (base.shareSimulatorSlots ?? false) {
+            origin.shareSimulatorSlots = next.shareSimulatorSlots
+            shareSimulatorSlots = next.shareSimulatorSlots ?? false
+        }
         if shows(base.simulatorRetention) { origin.simulatorRetention = next.simulatorRetention }
         expected = origin
         if saved != nil, capacityInput == String(base.maximumConcurrentJobs) {
@@ -135,7 +140,8 @@ struct PoolSettingsDraft: Equatable {
     /// Whether an input differs from the saved settings.
     var isEdited: Bool {
         capacityInput != String(base.maximumConcurrentJobs) || macOSInput != String(base.macOSJobs ?? 0)
-            || checksInput != String(base.checkJobs ?? 0) || vmCount != (base.vmCount ?? 0) || !shows(base.simulatorRetention)
+            || checksInput != String(base.checkJobs ?? 0) || vmCount != (base.vmCount ?? 0)
+            || shareSimulatorSlots != (base.shareSimulatorSlots ?? false) || !shows(base.simulatorRetention)
     }
 
     /// Shows the saved settings in every input again, which drops the edits.
@@ -147,6 +153,7 @@ struct PoolSettingsDraft: Equatable {
         macOSInput = String(saved.macOSJobs ?? 0)
         checksInput = String(saved.checkJobs ?? 0)
         vmCount = saved.vmCount ?? 0
+        shareSimulatorSlots = saved.shareSimulatorSlots ?? false
         show(saved.simulatorRetention)
         base = saved
         expected = saved
@@ -175,6 +182,7 @@ struct PoolSettingsDraft: Equatable {
             macOSJobs: macOS != (base.macOSJobs ?? 0) ? macOS : nil,
             checkJobs: checks != (base.checkJobs ?? 0) ? checks : nil,
             vmCount: vmCount != (base.vmCount ?? 0) ? vmCount : nil,
+            shareSimulatorSlots: shareSimulatorSlots != (base.shareSimulatorSlots ?? false) ? shareSimulatorSlots : nil,
             expected: isNewPool ? nil : (expected ?? base)
         )
     }
@@ -198,7 +206,7 @@ struct PoolSettingsDraft: Equatable {
 
 extension HostExecutionPool.Status {
     func jobCounts(including other: [String: Self]) -> (active: Int, waiting: Int, limit: Int) {
-        var counts = (active: activeJobCount, waiting: waitingJobCount, limit: configuration.maximumConcurrentJobs)
+        var counts = (active: usedSlots, waiting: waitingJobCount, limit: configuration.maximumConcurrentJobs)
         for status in other.values {
             counts.active += status.activeJobCount
             counts.waiting += status.waitingJobCount
@@ -222,7 +230,8 @@ extension HostSettingsReport {
 
     /// VM reservations and native execution leases are separate, but restarting ends both.
     var activeJobsForRestart: Int? {
-        guard let native = jobCounts?.active else { return nil }
+        guard let poolStatus else { return nil }
+        let native = workloadStatuses.values.reduce(poolStatus.activeJobCount) { $0 + $1.activeJobCount }
         return native + (activeVMJobs ?? 0)
     }
 
@@ -245,16 +254,21 @@ extension HostSettingsReport {
         if poolError != nil { return nil }
         guard let poolStatus else { return Self.poolSetupMessage }
         let queues = [poolStatus] + workloadStatuses.values
-        if queues.contains(where: { $0.configuration.maximumConcurrentJobs == 0 && $0.activeJobCount > 0 }) {
+        if queues.contains(where: { $0.configuration.maximumConcurrentJobs == 0 && $0.usedSlots > 0 }) {
             return "Existing jobs will finish. Disabled workloads accept no new jobs until you raise their limits."
         }
-        if queues.contains(where: { $0.activeJobCount > $0.configuration.maximumConcurrentJobs }) {
+        if queues.contains(where: { $0.usedSlots > $0.configuration.maximumConcurrentJobs }) {
             return "Existing jobs will finish. New jobs for an over-limit workload wait until it has a free slot."
         }
         if !workloadStatuses.isEmpty {
             if jobCounts?.limit == 0 {
-                if (poolStatus.configuration.vmCount ?? 0) > 0 { return "Only public VM jobs are enabled." }
+                if (poolStatus.configuration.vmCount ?? 0) > 0, poolStatus.configuration.shareSimulatorSlots != true {
+                    return "Only public VM jobs are enabled."
+                }
                 return "Set a limit above zero to accept jobs."
+            }
+            if poolStatus.configuration.shareSimulatorSlots == true {
+                return "Public VM jobs use Simulator slots. Idle VMs stop when a Simulator needs a slot."
             }
             return "Each job uses a slot for its workload. A limit of zero disables new jobs for that workload."
         }
@@ -1214,7 +1228,7 @@ final class HostSettingsModel {
             case .read: break
             case .prepareVM(let setup): try prepareVM(setup)
             case .changeVM(let operation, let target): try await changeVM(operation, target: target)
-            case .configureRunner(let changes): try await applyPairedMacChanges(changes)
+            case .configureRunner(let changes), .configureSharedRunner(let changes): try await applyPairedMacChanges(changes)
             case .saveStorage(let directory): try await savePairedMacStorage(directory)
             case .saveXcode(let developerDirectory): try saveDeveloperDirectory(developerDirectory)
             case .saveBuildService(let path): try saveBuildService(path)
@@ -1274,7 +1288,7 @@ final class HostSettingsModel {
     func finish(_ request: HostSettingsRequest, answeredWith answer: HostLinkReply, registersRunners: Bool) async {
         guard case .settings = answer else { return }
         let registrationsChanged = switch request {
-        case .configureRunner(let changes): changes.changesLimits
+        case .configureRunner(let changes), .configureSharedRunner(let changes): changes.changesLimits
         case .saveRunnerLabels, .saveXcode, .saveJobOptions: true
         default: false
         }

@@ -762,7 +762,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
                     let status = kind == .simulator ? settings.poolStatus : settings.additionalPoolStatus[kind.rawValue]
                     let freeSlots: Int
                     if let status, !settings.isPaused {
-                        freeSlots = status.configuration.maximumConcurrentJobs - status.activeJobCount
+                        freeSlots = status.freeSlots
                     } else { freeSlots = 0 }
                     for repo in Set(listening.keys).union(occupied.keys) { refreshQueue(repo) }
                     var unreadable = settings.poolError != nil
@@ -805,8 +805,8 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
                     } else { state = .unconfigured }
                     let sample = GitHubJobTimeline.PoolSample(
                         state: state, maximumSlots: status?.configuration.maximumConcurrentJobs,
-                        activeSlots: status?.activeJobCount, waitingJobs: status?.waitingJobCount,
-                        freeSlots: status.map { max(0, $0.configuration.maximumConcurrentJobs - $0.activeJobCount) },
+                        activeSlots: status?.usedSlots, waitingJobs: status?.waitingJobCount,
+                        freeSlots: status?.freeSlots,
                         eligibleSlots: offers.eligibleSlots, listeningScaleSets: listening.values.reduce(0) { $0 + $1.count },
                         selectedScaleSets: offers.offered.count
                     )

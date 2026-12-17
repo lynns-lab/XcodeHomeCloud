@@ -289,6 +289,14 @@ private struct OverviewSection: View {
                     }
                     .disabled(model.isSaving(.pool) || (maximum == 0 && draft.pool.vmCount == 0))
                     .accessibilityIdentifier("public-vm-count")
+                    if maximum > 0 || draft.pool.shareSimulatorSlots || draft.pool.base.shareSimulatorSlots == true {
+                        Toggle("Share Simulator slots with public VMs", isOn: $draft.pool.shareSimulatorSlots)
+                            .disabled(model.isSaving(.pool))
+                        if draft.pool.shareSimulatorSlots {
+                            Text("The Simulator job limit applies to both queues. Idle VMs stop when a Simulator needs a slot and restart when one is free.")
+                                .font(.callout).foregroundStyle(.secondary)
+                        }
+                    }
                     if let error = report.vmError { ErrorText(error) }
                     else if report.vmSetup != nil {
                         Text("Set Public VMs to Off and save before setting up a new image.")
