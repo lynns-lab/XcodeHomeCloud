@@ -13,23 +13,14 @@ public enum XcodeBuildSource: Sendable, Equatable {
         }
     }
 
-    /// xcodebuild can discover a project or workspace next to a standalone Package.swift.
-    var resolvedVersionsFile: URL? {
+    var resolvedVersionsFile: URL {
         switch self {
         case .workspace(let workspace):
-            return workspace.appending(path: "xcshareddata/swiftpm/Package.resolved")
+            workspace.appending(path: "xcshareddata/swiftpm/Package.resolved")
         case .project(let project):
-            return Self.workspace(project.appending(path: "project.xcworkspace")).resolvedVersionsFile
+            Self.workspace(project.appending(path: "project.xcworkspace")).resolvedVersionsFile
         case .package(let root):
-            guard let items = try? FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil) else { return nil }
-            for ext in ["xcworkspace", "xcodeproj"] {
-                let candidates = items.filter { $0.pathExtension == ext }
-                if let first = candidates.first {
-                    guard candidates.count == 1 else { return nil }
-                    return (ext == "xcworkspace" ? Self.workspace(first) : .project(first)).resolvedVersionsFile
-                }
-            }
-            return root.appending(path: "Package.resolved")
+            root.appending(path: "Package.resolved")
         }
     }
 
@@ -43,9 +34,9 @@ public enum XcodeBuildSource: Sendable, Equatable {
 
     var arguments: [String] {
         switch self {
-        case .workspace(let url): ["-workspace", url.path(percentEncoded: false)]
+        // Passing the package root prevents xcodebuild from discovering a sibling workspace or project.
+        case .workspace(let url), .package(let url): ["-workspace", url.path(percentEncoded: false)]
         case .project(let url): ["-project", url.path(percentEncoded: false)]
-        case .package: []
         }
     }
 }

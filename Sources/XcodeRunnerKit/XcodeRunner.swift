@@ -182,7 +182,7 @@ public struct XcodeRunner: Sendable {
             if let packageWorkspacesDirectory, request.derivedDataDirectory == nil, !request.arguments.contains(where: {
                 $0 == "-clonedSourcePackagesDirPath" || $0.hasPrefix("-clonedSourcePackagesDirPath=")
                     || $0 == "-derivedDataPath" || $0.hasPrefix("-derivedDataPath=")
-            }), let file = request.source.resolvedVersionsFile, let pins = try? Data(contentsOf: file),
+            }), let pins = try? Data(contentsOf: request.source.resolvedVersionsFile),
                let graph = try? JSONDecoder().decode(PackageWorkspace.Pins.self, from: pins) {
                 let key = SHA256.hash(data: pins).map { String(format: "%02x", $0) }.joined()
                 if graph.pins.allSatisfy({ $0.state.revision != nil }) {
