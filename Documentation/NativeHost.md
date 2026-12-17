@@ -265,9 +265,17 @@ With an updated guest agent, the host pauses each guest after preflight and resu
 
 1. Update the manager and dashboard first. Pair additional Macs before attaching their images. In **Repositories → Public**, select the repositories and choose **Save**. Require approval for all external contributors on GitHub. Review the workflow and code before approval. Use read-only tokens and avoid privileged triggers that check out untrusted code.
 2. [Set up the image](#prepare-the-guest) if you have not registered one yet. To replace a registered template, drain jobs, stop the host and run `"$runner" host vm attach --image "$image"` on that Mac. Restart the host.
-3. Under **Runners**, select the Mac and set **Concurrency → Public VMs** to 1 or 2. Choose **Save** to enable public jobs. The CLI equivalent for one guest is `xcode-runner host configure --vm-count 1`. Set the three native limits to zero for a public-only Mac. Keep the manager running. Selecting **Off** keeps the image and lets running jobs finish.
+3. Under **Runners**, select the Mac and set **Concurrency → Public VMs** to 1 or 2. Choose **Save** to enable public jobs. The CLI equivalent for one guest is `xcode-runner host configure --vm-count 1`. For a public-only Mac, leave slot sharing off and set the three native limits to zero. Keep the manager running. Selecting **Off** keeps the image and lets running jobs finish.
 
 Use `runs-on: xcode-runnerkit-public`. The manager checks visibility and fork approval before registration and dispatch. All selected public repositories share the VM slots. The worker receives only the single-job configuration and retires its guest after one job.
+
+### Share Simulator slots with public VMs
+
+In **Runners**, select the Mac, turn on **Concurrency → Share Simulator slots with public VMs** and choose **Save**. With **Simulator jobs** set to 3 and **Public VMs** set to 2, the Mac can run three Simulator jobs, two Simulator jobs and one VM job, or one Simulator job and two VM jobs. The macOS and short check limits stay independent.
+
+The host prepares VMs in spare slots. If a Simulator job or iOS archive needs a slot, the host stops an idle or starting VM before starting the native job. A VM that has claimed a job keeps its slot through cleanup. The host prepares a fresh VM when a slot opens.
+
+Sharing is off by default. While sharing is on, setting **Simulator jobs** to zero stops both queues from taking new jobs. Set **Public VMs** to **Off** to stop only VM jobs.
 
 The host listens for jobs while the guest is paused. Once a repository claims the guest, the host resumes it and waits for the guest to synchronize its clock before sending job credentials. Images with older agents stay running while idle. Update the app in the trusted image to enable idle suspension.
 
@@ -279,7 +287,7 @@ Pause the old service, let active jobs finish and stop its launch agent. Keep it
 "$runner" host vm attach --adopt --image "$image"
 ```
 
-The command verifies the active template, imports the VM limit and sets all three native limits to zero. Start the normal XcodeHomeRunner login service. Check the pairing, **VM Storage**, repositories and VM count before resuming. The Mac keeps its pause flag. To roll back, stop the host, restore the previous app and settings, and restart only the previous service.
+The command verifies the active template, imports the VM limit, turns off slot sharing and sets all three native limits to zero. Start the normal XcodeHomeRunner login service. Check the pairing, **VM Storage**, repositories and VM count before resuming. The Mac keeps its pause flag. To roll back, stop the host, restore the previous app and settings, and restart only the previous service.
 
 ### Network and caching
 

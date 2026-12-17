@@ -171,7 +171,7 @@ struct GitHubClientTests {
             throw HostLinkError.unexpectedReply
         }
         #expect(previous.map(\.id) == [12])
-        #expect(HostLink.version == 49)
+        #expect(HostLink.version == 50)
     }
 
     @Test func workflowFileUsesTheAttemptCommitAndTheSharedQuota() async throws {
@@ -896,7 +896,7 @@ struct GitHubClientTests {
         let slot = PublicVMSlot(1, controls: controls, beginActivity: activities.begin)
         do {
             try await slot.withFreshGuest {
-                try slot.claim(1, name: "example/project")
+                try await slot.claim(1, name: "example/project")
                 defer { slot.release() }
                 try slot.consume(1)
                 try await VMImage.dispatchJob(on: host, set: set, name: "runner", registered: { #expect($0 == 9) }, launched: {

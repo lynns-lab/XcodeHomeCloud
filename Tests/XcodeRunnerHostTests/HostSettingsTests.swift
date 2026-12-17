@@ -147,9 +147,11 @@ struct HostSettingsTests {
             .write(to: pool.directory.appending(path: "configuration.json"))
         let legacy = try #require(try pool.configuration())
         #expect(legacy.vmCount == nil)
+        #expect(legacy.shareSimulatorSlots == nil)
         var draft = PoolSettingsDraft()
         draft.reset(to: legacy)
         draft.vmCount = 2
+        draft.shareSimulatorSlots = true
         var external = legacy
         external.vmCount = 1
         external.macOSJobs = 5
@@ -157,9 +159,11 @@ struct HostSettingsTests {
         draft.update(from: external)
         let pending = try draft.changes(isNewPool: false)
         #expect(pending.expected?.vmCount == nil)
+        #expect(pending.shareSimulatorSlots == true)
         #expect(pending.expected?.macOSJobs == 5)
         draft.revert()
         #expect(draft.vmCount == 1)
+        #expect(!draft.shareSimulatorSlots)
         await settings.refreshPoolStatus()
         let change = HostExecutionPool.ConfigurationUpdate(maximumConcurrentJobs: 1, vmCount: 2, expected: legacy)
         guard case .refused = await settings.answer(.configureRunner(change)) else {
@@ -195,6 +199,93 @@ struct HostSettingsTests {
         #expect(try pool.configuration()?.vmCount == 0)
         #expect(try pool.configuration()?.simulatorRetention == .forever)
     }
+
+    #if arch(arm64)
+    @available(macOS 27, *)
+    @Test(arguments: [RunnerServiceState.preparingVM, .waitingForJob])
+    func simulatorReclaimsAnUnassignedGuestBeforeStartingAndAllowsRewarming(_ phase: RunnerServiceState) async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let host = model(at: root)
+        host.maximumVMCount = 1
+        try await host.pool.configureHosted(.init(maximumConcurrentJobs: 1, vmCount: 1, shareSimulatorSlots: true))
+        let controls = PublicRunnerControls(installation: host.installation)
+        controls.attach(to: host, count: 1)
+        let slot = PublicVMSlot(1, controls: controls)
+        let started = AsyncStream<Void>.makeStream()
+        var stopped = false
+        let guest = Task {
+            try await slot.runIfAvailable {
+                slot.state = phase
+                started.continuation.yield()
+                defer { stopped = true }
+                try await Task.sleep(for: .seconds(30))
+            }
+        }
+        defer { guest.cancel() }
+        for await _ in started.stream { break }
+        let pool = HostExecutionPool(directory: host.pool.directory)
+        let waiter = try await pool.enqueue(requestedAt: Date())
+        #expect(try await pool.eligibleWaitingJobs() == [waiter.identifier])
+        #expect(try await pool.excessVMs().isEmpty)
+        let reservation = try #require(try await pool.reserve(waiter))
+        try await reservation.waitUntilReady()
+        #expect(stopped)
+        try await guest.value
+        try await reservation.withDescriptor { _ in
+            let replacement = try await pool.reserveVM(1, forJob: false)
+            #expect(replacement == nil)
+        }
+        var warmed = false
+        try await slot.runIfAvailable { warmed = true }
+        #expect(warmed)
+    }
+
+    @available(macOS 27, *)
+    @Test func publicVMClaimKeepsTheSharedSlotUntilGuestCleanup() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let host = model(at: root)
+        host.maximumVMCount = 1
+        host.hostState = .running
+        host.storageDidBecomeAvailable(try host.installation.initializeStorage(at: root.appending(path: "Active")))
+        let pool = host.pool
+        try await pool.configureHosted(.init(maximumConcurrentJobs: 1, macOSJobs: 1, checkJobs: 1, vmCount: 1, shareSimulatorSlots: true))
+        let controls = PublicRunnerControls(installation: host.installation)
+        controls.attach(to: host, count: 1)
+        controls.updateRepositories([.init(id: 7, fullName: "owner/App", isPrivate: false, visibility: "public")])
+        host.vmControls = controls
+        let slot = PublicVMSlot(1, controls: controls)
+        try await slot.runIfAvailable {
+            try await slot.claim(7, name: "owner/App")
+            slot.release()
+            #expect(try await pool.status()?.freeSlots == 1)
+            try await slot.claim(7, name: "owner/App")
+            #expect(try await pool.reserveAvailableSlot() == nil)
+            await host.refreshPoolStatus()
+            let report = HostSettingsReport(host)
+            let slots = await host.readRunnerSlots()
+            #expect(slots.available == 2)
+            #expect(slots.activity == "1 running")
+            #expect(report.jobCounts?.active == 1)
+            #expect(slots.workloads?.first?.summary == "1 of 1 in use · 1 used by VMs · 0 waiting")
+            #expect(report.activeJobsForRestart == 1)
+            var sampler = RunnerMetricSampler()
+            let draining = PublicRunnerStatus(repositoryID: 0, repository: nil, state: .finishing,
+                details: .init(cpuCount: 6, memoryBytes: 1024, volumeFreeBytes: nil, guest: nil,
+                               hostSample: sampler.sample(), isPaused: true, vmCount: 1, hosted: true))
+            let mac = RunnerMacStatus(name: "Mini", slots: slots, publicVM: draining)
+            #expect(RunnerActivity(sample: mac, report: report).title == "Idle · 1 VM job finishing")
+            try await RunnerWorkload.macOS.pool(in: pool).withSlot {}
+            try await RunnerWorkload.checks.pool(in: pool).withSlot {}
+            try slot.consume(7)
+            slot.release()
+            #expect(try await pool.reserveAvailableSlot() == nil)
+            #expect(try await pool.excessVMs().isEmpty)
+        }
+        #expect(try await pool.reserveAvailableSlot() != nil)
+    }
+    #endif
 
     @Test func publicPauseAndCapacityAreIndependentOfNativeAdmission() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
@@ -240,7 +331,7 @@ struct HostSettingsTests {
             controls.updateRepositories([.init(id: 7, fullName: "owner/App", isPrivate: false, visibility: "public")])
             let slot = PublicVMSlot(1, controls: controls)
             settings.restartHost = {}
-            try slot.claim(7, name: "owner/App")
+            try await slot.claim(7, name: "owner/App")
             #expect(HostSettingsReport(settings).jobCounts?.active == 0)
             #expect(HostSettingsReport(settings).activeJobsForRestart == 1)
             settings.setPaused(true)

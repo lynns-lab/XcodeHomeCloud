@@ -13,6 +13,7 @@ enum ManagedMacsRequest: Codable, Sendable {
     case prepareVM(VMSetupRequest, mac: HostPairing.ID)
     case changeHostedVM(PublicRunnerChange.Operation, target: PublicRunnerChange.Target, mac: HostPairing.ID)
     case configureRunner(HostExecutionPool.ConfigurationUpdate, mac: HostPairing.ID)
+    case configureSharedRunner(HostExecutionPool.ConfigurationUpdate, mac: HostPairing.ID)
     case saveStorage(directory: String, mac: HostPairing.ID)
     case saveXcode(developerDirectory: String?, mac: HostPairing.ID)
     case saveBuildService(path: String?, mac: HostPairing.ID)
@@ -154,6 +155,7 @@ struct PublicRunnerStatus: Codable, Equatable, Sendable {
 
 extension RunnerServiceState {
     static let preparingVM = Self(rawValue: "Preparing VM")
+    static let waitingForSlot = Self(rawValue: "Waiting for a shared slot")
     static let waitingForMemory = Self(rawValue: "Waiting for memory")
     static let waitingForJob = Self(rawValue: "Waiting for a job")
     static let startingJob = Self(rawValue: "Starting job")
@@ -306,7 +308,7 @@ final class ManagedMacsRelay {
                 return (.macs(inventory), false)
             case .read(let refreshing):
                 if let refreshing { await macs.refresh(refreshing) }
-            case .configureRunner(let changes, let mac):
+            case .configureRunner(let changes, let mac), .configureSharedRunner(let changes, let mac):
                 try await relay(.configureRunner(changes), to: mac)
                 // The dashboard sends a limit only when it was edited. This host's last read of the Mac may be older
                 // than the limit that the edit replaced, so it does not decide whether the limit changed.

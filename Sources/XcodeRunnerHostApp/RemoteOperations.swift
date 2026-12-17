@@ -322,7 +322,7 @@ final class RemoteOperations {
     ///   - reply: Sends an event or a refusal to the dashboard.
     func run(
         _ operation: RemoteOperation, for dashboard: HostPairing.ID, workload: RunnerWorkload,
-        slot: (descriptor: Int32, workload: RunnerWorkload, index: Int)? = nil,
+        slot: (descriptor: Int32, reservation: HostExecutionPool.Reservation)? = nil,
         labels: [String] = [], workflowXcode: String? = nil, cacheRepositoryID: Int? = nil,
         localValues: RepositoryValues? = nil, activity: RunActivity? = nil,
         next: @escaping @Sendable () async throws -> HostLinkRequest,
@@ -349,7 +349,7 @@ final class RemoteOperations {
                 guard let slot, let script = Bundle.module.url(forResource: "run-workflow", withExtension: "py") else {
                     throw RemoteOperationFailure("This host could not start the workflow.")
                 }
-                let name = try workflowRunnerName(pool: slot.workload, index: slot.index)
+                let name = try workflowRunnerName(pool: slot.reservation.workload, index: slot.reservation.index)
                 if let developer = try workflowXcode ?? installation.developerDirectory()?.path {
                     hostEnvironment["DEVELOPER_DIR"] = developer
                 }
@@ -437,6 +437,7 @@ final class RemoteOperations {
             }
             group.addTask {
                 do {
+                    try await slot?.reservation.waitUntilReady()
                     try await Self.unpackCheckout(at: checkout, archive: archive, lease: descriptor)
                     if folders.isWorkflow {
                         try await self.operationStorage.recordWorkflowStart(folders)
@@ -1537,7 +1538,7 @@ extension HostSettingsModel {
                         try await request?.checkWaiting()
                         guard await !self.isPaused else { throw HostAvailability.unavailable("Paused.") }
                         try await self.operations.run(operation, for: dashboard, workload: selected.workload,
-                                                       slot: (descriptor, reservation.workload, reservation.index),
+                                                       slot: (descriptor, reservation),
                                                        labels: selected.labels, workflowXcode: selected.xcode,
                                                        cacheRepositoryID: cacheRepositoryID, localValues: values, activity: activity,
                                                        next: next, reply: { answer in

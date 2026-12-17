@@ -342,7 +342,7 @@ package struct GitHubRunnerScaleSet: Sendable {
         stopWhenIdle: @escaping @MainActor @Sendable () -> Bool = { false },
         workerIsRunning: @escaping @MainActor @Sendable () throws -> Bool,
         whileAuthorized: @escaping @MainActor @Sendable (GitHubRunnerAccess) async throws -> Void,
-        begin: @escaping @MainActor @Sendable () throws -> Void, finish: @escaping @MainActor @Sendable () -> Void,
+        begin: @escaping @MainActor @Sendable () async throws -> Void, finish: @escaping @MainActor @Sendable () -> Void,
         run: @escaping @MainActor @Sendable (Int32, @MainActor @Sendable (Int) -> Void, @MainActor @Sendable () -> Void) async throws -> Void
     ) async throws {
         var trace = context
@@ -453,7 +453,7 @@ package struct GitHubRunnerScaleSet: Sendable {
         let isolatedGuest: Bool
         let workerIsRunning: @MainActor @Sendable () throws -> Bool
         let authorize: @MainActor @Sendable () async throws -> Void
-        let begin: @MainActor @Sendable () throws -> Void
+        let begin: @MainActor @Sendable () async throws -> Void
         let finish: @MainActor @Sendable () -> Void
         let run: @MainActor @Sendable (Int32, @MainActor @Sendable (Int) -> Void, @MainActor @Sendable () -> Void) async throws -> Void
         weak var capacity: GitHubJobCapacity?
@@ -571,7 +571,7 @@ package struct GitHubRunnerScaleSet: Sendable {
         init(pool: HostExecutionPool, set: GitHubRunnerScaleSet, trace: GitHubJobTimeline.Context, isolatedGuest: Bool,
              workerIsRunning: @escaping @MainActor @Sendable () throws -> Bool,
              authorize: @escaping @MainActor @Sendable () async throws -> Void,
-             begin: @escaping @MainActor @Sendable () throws -> Void, finish: @escaping @MainActor @Sendable () -> Void,
+             begin: @escaping @MainActor @Sendable () async throws -> Void, finish: @escaping @MainActor @Sendable () -> Void,
              run: @escaping @MainActor @Sendable (Int32, @MainActor @Sendable (Int) -> Void, @MainActor @Sendable () -> Void) async throws -> Void) {
             self.pool = pool
             self.set = set
@@ -741,7 +741,7 @@ package struct GitHubRunnerScaleSet: Sendable {
             trace.record(.slotAcquired) { identify(&$0) }
             try await authorize()
             try Task.checkCancellation()
-            try begin()
+            try await begin()
             holdsSlot = true
             defer { holdsSlot = false; finish() }
             if !assigned, let id {

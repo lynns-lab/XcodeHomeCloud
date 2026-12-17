@@ -120,17 +120,27 @@ struct HostSettingsBridgeTests {
         let savedPool = try #require(try settings.pool.configuration())
         #expect(savedPool.maximumConcurrentJobs == 2 && savedPool.simulatorRetention == .forever)
         #expect(savedPool.macOSJobs == 1 && savedPool.checkJobs == 3)
-        let combined = try HostControl.Configure.parse(["--macos-jobs", "0", "--vm-count", "1"])
+        let combined = try HostControl.Configure.parse(["--macos-jobs", "0", "--vm-count", "1", "--share-simulator-slots", "true"])
         #expect(combined.settingsRequests.count == 1)
         let request = try #require(combined.settingsRequests.first)
-        guard case .configureRunner = request else {
+        guard case .configureSharedRunner = request else {
             Issue.record("A legacy peer could ignore the requested VM limit.")
             return
         }
         settings.maximumVMCount = 2
         let combinedReport = try await perform(.settings(request))
         #expect(combinedReport.poolStatus?.configuration.vmCount == 1)
+        #expect(combinedReport.poolStatus?.configuration.shareSimulatorSlots == true)
         #expect(combinedReport.poolStatus?.configuration.macOSJobs == 0)
+        let service = HostSettingsService(installation: installation, hostRequest: { request in
+            if case .updateRunnerLimits = request {
+                Issue.record("An older XPC host could ignore the sharing setting.")
+            }
+            return try await bridge.request(request)
+        })
+        let separate = try await service.update(.pool(.init(maximumConcurrentJobs: 3, shareSimulatorSlots: false)))
+        #expect(separate.settings.first { $0.key == "shareSimulatorSlots" }?.value == .bool(false))
+        #expect(try settings.pool.configuration()?.maximumConcurrentJobs == 3)
         #expect(throws: (any Error).self) { try HostControl.Configure.parse(["--vm-count", "3"]) }
         _ = try HostControl.Repositories.parse(["list", "--visibility", "public"])
         _ = try HostControl.Repositories.parse(["add", "owner/Project", "--visibility", "private"])

@@ -107,6 +107,7 @@ private func report(_ status: HostExecutionPool.Status?, json: Bool) throws {
     case .forever: print("Simulator retention: forever")
     case .idleTimeout(let minutes): print("Simulator retention: \(minutes) idle minutes")
     }
-    print("Active jobs: \(status.activeJobCount)")
+    print("Active jobs: \(status.usedSlots)")
+    if let count = status.sharedVMJobs { print("Public VM jobs: \(count)") }
     print("Waiting jobs: \(status.waitingJobCount)")
 }

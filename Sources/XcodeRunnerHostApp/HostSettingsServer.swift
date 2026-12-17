@@ -126,7 +126,7 @@ final class HostSettingsRequestHandler: NSObject, HostSettingsBridgeProtocol {
         case .getVMCapacity(let root):
             guard root == settings.installation.hostRoot else { throw HostSettingsError("The running host uses a different installation.") }
             return (.vmCapacity(settings.maximumVMCount), nil)
-        case .updateRunnerLimits(let changes, let root):
+        case .updateRunnerLimits(let changes, let root), .updateSharedRunnerLimits(let changes, let root):
             guard root == settings.installation.hostRoot else { throw HostSettingsError("The running host uses a different installation.") }
             return try await change(.configureRunner(changes))
         case .getRepositories:

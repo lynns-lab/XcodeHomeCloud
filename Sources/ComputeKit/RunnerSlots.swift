@@ -7,6 +7,7 @@ public struct RunnerSlots: Codable, Equatable, Sendable {
         public let limit: Int
         public let active: Int
         public let waiting: Int
+        package var sharedVMJobs: Int?
 
         public var name: String {
             switch RunnerWorkload(rawValue: id) {
@@ -17,21 +18,28 @@ public struct RunnerSlots: Codable, Equatable, Sendable {
             }
         }
 
-        public var summary: String { Self.summary(limit: limit, active: active, waiting: waiting) }
+        public var summary: String {
+            Self.summary(limit: limit, active: active, waiting: waiting, sharedVMJobs: sharedVMJobs)
+        }
 
-        package static func summary(limit: Int, active: Int, waiting: Int) -> String {
-            let capacity = limit == 0 ? "Disabled" : "\(active) of \(limit) in use"
-            let running = limit == 0 && active > 0 ? " · \(active) running" : ""
-            return "\(capacity)\(running) · \(waiting) waiting"
+        package static func summary(limit: Int, active: Int, waiting: Int, sharedVMJobs: Int? = nil) -> String {
+            let used = active + (sharedVMJobs ?? 0)
+            let capacity = limit == 0 ? "Disabled" : "\(used) of \(limit) in use"
+            let running = limit == 0 && used > 0 ? " · \(used) running" : ""
+            let shared = sharedVMJobs.map { " · \($0) used by VMs" } ?? ""
+            return "\(capacity)\(running)\(shared) · \(waiting) waiting"
         }
     }
     public private(set) var workloads: [Workload]?
 
-    public var activity: String {
+    public var activity: String { activity(includingSharedVMs: true) }
+
+    package func activity(includingSharedVMs: Bool) -> String {
         guard state == "available" || state == "busy" || state == "paused" else { return summary }
         var parts: [String] = []
         if state == "paused" { parts.append("Paused") }
-        if let active, active > 0 || (waiting ?? 0) > 0 {
+        let shared = workloads?.first(where: { $0.id == RunnerWorkload.simulator.rawValue })?.sharedVMJobs ?? 0
+        if let active = active.map({ $0 + (includingSharedVMs ? shared : 0) }), active > 0 || (waiting ?? 0) > 0 {
             parts.append("\(active) running")
             if let limit, active > limit { parts.append("Limit \(limit)") }
         }
@@ -80,7 +88,7 @@ public struct RunnerSlots: Codable, Equatable, Sendable {
             self.init(state: "unavailable", limit: limit, active: active, waiting: waiting, reason: storageError)
         } else if let workloads {
             let free = workloads.reduce(0) { count, status in
-                count + max(0, max(0, status.configuration.maximumConcurrentJobs - status.activeJobCount) - status.waitingJobCount)
+                count + max(0, status.freeSlots - status.waitingJobCount)
             }
             self.init(state: free > 0 ? "available" : "busy", available: free, limit: limit, active: active, waiting: waiting)
         } else {
@@ -90,7 +98,7 @@ public struct RunnerSlots: Codable, Equatable, Sendable {
             self.workloads = RunnerWorkload.allCases.compactMap { kind in
                 guard let status = kind == .simulator ? pool : additional[kind] else { return nil }
                 return Workload(id: kind.rawValue, limit: status.configuration.maximumConcurrentJobs,
-                                active: status.activeJobCount, waiting: status.waitingJobCount)
+                                active: status.activeJobCount, waiting: status.waitingJobCount, sharedVMJobs: status.sharedVMJobs)
             }
         }
     }

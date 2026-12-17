@@ -99,8 +99,8 @@ struct SettingsMCP: AsyncParsableCommand {
                 {
                   "type":"object",
                   "oneOf":[
-                    {"type":"object","additionalProperties":false,"required":["scope"],"anyOf":[{"required":["maximumConcurrentJobs"]},{"required":["macOSJobs"]},{"required":["checkJobs"]},{"required":["vmCount"]},{"required":["simulatorRetention"]}],"properties":{
-                      "scope":{"const":"pool"},"maximumConcurrentJobs":{"type":"integer","minimum":0},"macOSJobs":{"type":"integer","minimum":0},"checkJobs":{"type":"integer","minimum":0},"vmCount":{"type":"integer","minimum":0,"maximum":2},
+                    {"type":"object","additionalProperties":false,"required":["scope"],"anyOf":[{"required":["maximumConcurrentJobs"]},{"required":["macOSJobs"]},{"required":["checkJobs"]},{"required":["vmCount"]},{"required":["shareSimulatorSlots"]},{"required":["simulatorRetention"]}],"properties":{
+                      "scope":{"const":"pool"},"maximumConcurrentJobs":{"type":"integer","minimum":0},"macOSJobs":{"type":"integer","minimum":0},"checkJobs":{"type":"integer","minimum":0},"vmCount":{"type":"integer","minimum":0,"maximum":2},"shareSimulatorSlots":{"type":"boolean"},
                       "simulatorRetention":{"oneOf":[
                         {"type":"object","additionalProperties":false,"required":["mode"],"properties":{"mode":{"const":"forever"}}},
                         {"type":"object","additionalProperties":false,"required":["mode","minutes"],"properties":{"mode":{"const":"idleTimeout"},"minutes":{"type":"integer","minimum":1}}}

@@ -2653,22 +2653,22 @@ struct HostPairingTests {
                                      .init(id: 4, fullName: "o/Private", isPrivate: true, visibility: "private")])
         #expect(controls.repositoryIDs == [1, 2])
         try await slot.withFreshGuest {
-            try slot.claim(first.id, name: first.fullName)
-            #expect(throws: PublicRunnerControls.Paused.self) { try slot.claim(second.id, name: second.fullName) }
+            try await slot.claim(first.id, name: first.fullName)
+            await #expect(throws: PublicRunnerControls.Paused.self) { try await slot.claim(second.id, name: second.fullName) }
             slot.release() // GitHub withdrew the first offer before dispatch.
-            try slot.claim(second.id, name: second.fullName)
+            try await slot.claim(second.id, name: second.fullName)
             #expect(activities.started == 0)
             try slot.consume(second.id)
             controls.updateRepositories([first])
             #expect(slot.report?.repository == second.fullName)
             slot.release()
             #expect(activities.active == 1)
-            #expect(throws: PublicRunnerControls.Paused.self) { try slot.claim(first.id, name: first.fullName) }
+            await #expect(throws: PublicRunnerControls.Paused.self) { try await slot.claim(first.id, name: first.fullName) }
         }
         #expect(activities.active == 0)
         try await slot.withFreshGuest {
-            #expect(throws: PublicRunnerControls.Paused.self) { try slot.claim(second.id, name: second.fullName) }
-            try slot.claim(first.id, name: first.fullName)
+            await #expect(throws: PublicRunnerControls.Paused.self) { try await slot.claim(second.id, name: second.fullName) }
+            try await slot.claim(first.id, name: first.fullName)
             try slot.consume(first.id)
             #expect(slot.report?.repository == first.fullName)
         }
@@ -2704,8 +2704,8 @@ struct HostPairingTests {
         #expect(restored.report?.error?.contains("Permission denied") == true)
         controls.updateRepositories([first])
         restored.listenerEnded = true
-        #expect(throws: PublicRunnerControls.Paused.self) { try restored.claim(1, name: first.fullName) }
-        try await restored.withFreshGuest { try restored.claim(1, name: first.fullName) }
+        await #expect(throws: PublicRunnerControls.Paused.self) { try await restored.claim(1, name: first.fullName) }
+        try await restored.withFreshGuest { try await restored.claim(1, name: first.fullName) }
         let fixed = PublicRunnerControls(installation: installation, pinnedRepositoryID: second.id)
         fixed.updateRepositories([first])
         #expect(fixed.repositoryIDs == [second.id])
@@ -2771,7 +2771,7 @@ struct HostPairingTests {
         first.state = .running
         await #expect(throws: CancellationError.self) {
             try await second.withFreshGuest {
-                try second.claim(7, name: "owner/Project")
+                try await second.claim(7, name: "owner/Project")
                 await controls.apply(.init(id: UUID(), operation: .setVMCount(1)))
                 #expect(first.report?.state == .running)
                 #expect(second.report?.state == .finishing)

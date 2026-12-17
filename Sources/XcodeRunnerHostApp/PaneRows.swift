@@ -47,7 +47,8 @@ struct HostStatusRows: View {
     private func count(_ label: LocalizedStringKey, _ status: HostExecutionPool.Status) -> some View {
         LabeledContent(label) {
             Text(RunnerSlots.Workload.summary(limit: status.configuration.maximumConcurrentJobs,
-                                              active: status.activeJobCount, waiting: status.waitingJobCount))
+                                              active: status.activeJobCount, waiting: status.waitingJobCount,
+                                              sharedVMJobs: status.sharedVMJobs))
                 .monospacedDigit()
         }
     }
@@ -165,23 +166,26 @@ struct RunnerActivity {
     private var slots: RunnerSlots? { sample?.slots ?? report?.runnerSlots }
     private var vm: PublicRunnerStatus? { sample?.publicVM ?? report?.publicVM }
 
+    private var draining: Bool {
+        slots?.state == "paused" || vm?.details?.isPaused == true || vm?.details?.vmCount == 0
+    }
+
+    private var finishing: Int { draining ? report?.activeVMJobs ?? 0 : 0 }
+
     private var nativeTitle: String {
         guard let slots else { return connection.title }
         if slots.state == "paused", let report, report.hostState != .running { return report.stateTitle }
         if slots.isChecking(in: report) { return PairedMacs.Status.checking.title }
         if slots.poolNeedsSetup { return "Execution pool not configured" }
         if let error = report?.poolError, slots.repeatsPoolError(error) { return error }
-        return slots.activity
+        return slots.activity(includingSharedVMs: finishing == 0)
     }
 
     var title: String {
         let dedicated = sample?.isDedicatedVM == true
         guard let vm else { return nativeTitle }
         if vm.state == .offline { return dedicated ? vm.state.rawValue : nativeTitle }
-        let paused = slots?.state == "paused"
-        let draining = paused || vm.details?.isPaused == true || vm.details?.vmCount == 0
-        let finishing = draining ? report?.activeVMJobs ?? 0 : 0
-        let showsCapacity = finishing == 0 && !paused && (vm.details?.vmCount ?? 0) > 0
+        let showsCapacity = finishing == 0 && slots?.state != "paused" && (vm.details?.vmCount ?? 0) > 0
         let nativeDisabled = showsCapacity && slots?.state == "busy" && slots?.limit == 0
             && slots?.active == 0 && slots?.waiting == 0
         let showsVMState = dedicated || nativeDisabled
