@@ -272,6 +272,8 @@ exec "$(xcrun --find clang)" "$@"
                 else:
                     assert (root / "FixtureDerivedData/Build/Products").is_dir()
 
+        # Without an explicit package root, xcodebuild opens the adjacent workspace instead.
+        (package / "Example.xcworkspace").mkdir()
         filtered = command("-package", package, "-scheme", "BuildProbe", "-destination", "platform=macOS",
                            "-configuration", "Debug", "CLI_PROBE_SETTING=accepted", "test",
                            "-only-testing:BuildProbeTests/controlledPayload()", "--output-directory", root / "Filtered",

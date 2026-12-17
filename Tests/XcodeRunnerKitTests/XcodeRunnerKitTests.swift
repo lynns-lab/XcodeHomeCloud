@@ -96,6 +96,7 @@ struct XcodeRunnerKitTests {
         let firstValue = try await first
         #expect(firstValue == "original")
         #expect(second == "original")
+        try FileManager.default.createDirectory(at: root.appending(path: "Example.xcworkspace"), withIntermediateDirectories: false)
         #expect(try await build("next change") == "first change")
         try Data(#"{"pins":[],"version":3,"originHash":"new"}"#.utf8).write(to: root.appending(path: "Package.resolved"))
         #expect(try await build("changed pins").isEmpty)
