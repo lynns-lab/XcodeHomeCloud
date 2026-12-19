@@ -128,7 +128,11 @@ extension ManagerSource {
 
     func history() async throws -> RunReport {
         switch self {
-        case .local(let settings): return await settings.runReport()
+        case .local(let settings):
+            var report = await settings.runReport()
+            let running = settings.runsFromManager.values.sorted { $0.requestedAt > $1.requestedAt }
+            report.runs.insert(contentsOf: running, at: 0)
+            return report
         case .remote(let hosts, let host):
             guard case .runs(let report) = try await hosts.dashboardReply(.runs, from: host) else {
                 throw HostLinkError.unexpectedReply

@@ -843,6 +843,75 @@ struct HostPairingTests {
         #expect(pairing.macsManaged(by: shown.id).paneMessage == nil)
     }
 
+    @Test func aRunnerKeepsItsOwnPaneBeforeAndAfterTheManagersReply() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let host = managedMac(named: "Studio", at: root)
+        let other = managedMac(named: "Mini", at: root.appending(path: "Other"))
+        let runner = managedMac(named: "Mini", at: root.appending(path: "Runner"))
+        await runner.configureDefaultPool()
+        await runner.refreshPoolStatus()
+        let sibling = try await pair(host.managedMacs, with: other.management)
+        let original = try await pair(host.managedMacs, with: runner.management)
+        let dashboard = PairedMacs(store: MemorySecretStore(), name: "Mini", role: .dashboard, browses: false)
+        let shown = try await pair(dashboard, with: host.management)
+        defer {
+            await dashboard.shutDown()
+            await host.management.shutDown()
+            await host.managedMacs.shutDown()
+            await runner.management.shutDown()
+            await other.management.shutDown()
+        }
+        let model = DashboardWindowModel(pairing: dashboard, service: runner, pane: .mac)
+        model.start()
+        defer { model.stop() }
+        let pane = try #require(model.panes?.mac)
+        #expect(pane.isOnline && pane.canChooseFiles)
+        pane.setPaused(true)
+        #expect(runner.isPaused && !other.isPaused)
+        let draft = try #require(pane.draft)
+        draft.pool.capacityInput = "2"
+        #expect(pane.canSave)
+        try await waitUntil { host.management.ports[shown.id] != nil }
+        let endpoint = try local(host.management.ports[shown.id])
+        await dashboard.checkStatus(of: shown.id, at: endpoint)
+        try await waitUntil { model.panes?.localRunner == original.id && model.browser.report != nil }
+        let panes = try #require(model.panes)
+        #expect(panes.runner(original.id) === pane)
+        #expect(panes.runner(sibling.id) !== pane && !panes.runner(sibling.id).canChooseFiles)
+        #expect(model.sidebarGroups.last?.rows.map(\.title) == ["All Runners", "Studio", "Mini", "Mini"])
+        #expect(model.shownPane == .settings(.managedMac(original.id)))
+        dashboard.browsingStateChanged(.waiting(.posix(.ENETDOWN)))
+        try await waitUntil { model.browser.failure != nil }
+        #expect(model.browser.report != nil && !panes.mac.isOnline)
+        #expect(pane.canSave && pane.connection == nil)
+        runner.sampleResources()
+        #expect(pane.resourceHistory.samples.last?.clock == runner.resourceHistory.samples.last?.clock)
+        pane.setPaused(false)
+        #expect(!runner.isPaused)
+        pane.save()
+        try await waitUntil { !pane.isSaving }
+        #expect(try runner.pool.configuration()?.maximumConcurrentJobs == 2)
+        dashboard.browsingStateChanged(.ready)
+        await dashboard.checkStatus(of: shown.id, at: endpoint)
+        try await waitUntil { model.browser.failure == nil && panes.mac.isOnline }
+        #expect(model.panes?.runner(original.id) === pane)
+        #expect(!pane.hasEdits)
+
+        runner.management.stopManagement()
+        try await waitUntil { model.panes?.mac === pane }
+        await host.managedMacs.remove(original.id)
+        let replacement = try await pair(host.managedMacs, with: runner.management)
+        #expect(replacement.id != original.id)
+        #expect(!model.showingPairedHost)
+        await dashboard.refresh(shown.id)
+        try await waitUntil { model.panes?.localRunner == replacement.id }
+        #expect(model.panes?.runner(replacement.id) === pane)
+        #expect(model.panes?.runner(sibling.id) !== pane)
+        #expect(model.shownPane == .settings(.managedMac(replacement.id)))
+        #expect(model.sidebarGroups.last?.rows.count == 4)
+    }
+
     @Test func managerWindowRefreshesRunnersWhileEditingEnvironments() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -2398,6 +2467,52 @@ struct HostPairingTests {
         jobs.dismiss(job)
         #expect(jobs.jobs.isEmpty)
         #expect(center.removed == [job.id.notificationIdentifier])
+    }
+
+    @Test func aNotificationReturnsToTheSubmittingMacAfterSwitchingGroups() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (host, _, shown, endpoint, directory) = try await hostAndCheckout(at: root)
+        try await host.pool.configure(maximumConcurrentJobs: 1)
+        let service = managedMac(named: host.management.name, at: root.appending(path: "Local"))
+        let pairing = try pairedDashboard(host: shown)
+        defer {
+            await pairing.shutDown()
+            await host.management.shutDown()
+        }
+        await pairing.checkStatus(of: shown.id, at: endpoint)
+        let model = DashboardWindowModel(pairing: pairing, service: service)
+        _ = NSApplication.shared
+        let content = DashboardSplitViewController(model: model)
+        let center = NotificationRecorder()
+        let notifications = try center.install(on: pairing)
+        await notifications.select(.failures)
+        notifications.didFinishLaunching { [weak content] in content?.openRun($0) }
+        #expect(model.manager?.localSettings === service)
+        model.showPairedHost()
+        let source = directory.appending(path: "Package.swift")
+        try Data().write(to: source)
+        let jobs = pairing.dashboardJobs
+        let remote = jobs.submit(RunPlan(source: source, scheme: "App"), to: shown,
+                                 installation: service.installation, endpoint: { _ in endpoint })
+        model.showThisMac()
+        #expect(model.manager?.localSettings === service)
+        await remote.task?.value
+        #expect(remote.exitCode == 3)
+        let remoteNotice = try #require(center.posted.first)
+        let local = try jobs.submit(RunPlan(scheme: "Missing checkout"), on: service)
+        model.showPairedHost()
+        await local.task?.value
+        let localNotice = try #require(center.posted.first { $0.id == local.id })
+        await notifications.respond(to: UNNotificationDefaultActionIdentifier, userInfo: localNotice.id.notificationInfo)
+        #expect(model.manager?.localSettings === service)
+        #expect(model.shownPane == .runs && model.browser.selection == .submitted(.mac(local.id)))
+        await notifications.respond(to: UNNotificationDefaultActionIdentifier, userInfo: remoteNotice.id.notificationInfo)
+        #expect(model.manager?.remoteHost == shown)
+        #expect(model.shownPane == .runs && model.browser.selection == .submitted(.mac(remote.id)))
+        await pairing.remove(shown.id)
+        try await waitUntil { model.manager?.localSettings === service }
+        #expect(jobs.jobs.map(\.id) == [local.id])
     }
 
     @Test func anUnavailableRunStillOpensFromItsNotificationAfterQuit() async throws {
@@ -4681,7 +4796,9 @@ struct HostPairingTests {
         let store = MemorySecretStore()
         let host = managedMac(named: "Manager", store: store, at: root, operationTool: tool)
         let runner = managedMac(named: "Mini", at: root.appending(path: "Runner"), operationTool: tool)
-        let jobs = DashboardJobs()
+        let window = serviceWindow(host)
+        let manager = try #require(window.manager)
+        let jobs = window.pairing.dashboardJobs
         defer {
             await jobs.shutDown()
             await host.managedMacs.shutDown()
@@ -4698,23 +4815,32 @@ struct HostPairingTests {
         }
         let source = directory.appending(path: "App/Package.swift")
         try Data().write(to: source)
-        let job = try jobs.submit(RunPlan(source: source, scheme: "App"), on: host)
+        let job = try manager.submit(RunPlan(source: source, scheme: "App"), jobs: jobs)
         await job.task?.value
         #expect(job.exitCode == 3)
         let record = try JSONDecoder().decode(HostManagement.Record.self, from: #require(store.read()))
         #expect(record.manager == nil && record.dashboards.isEmpty)
         #expect(record.hostID == job.id.dashboard)
-        let run = try #require(await host.operations.history.report().runs.first)
+        window.browser.showSubmission(.mac(job.id))
+        window.start()
+        defer { window.stop() }
+        try await waitUntil { window.browser.results[job.id]?.local?.folders != nil && window.browser.report != nil }
+        let run = try #require(window.browser.report?.runs.first)
         #expect(run.id == job.id && run.runner == worker.management.name)
         #expect(run.runnerID == runner.management.manager?.id)
-        let index = try #require(try LocalRun.read(from: LocalRun.file(for: job.id, in: host.installation)))
+        let index = try #require(window.browser.results[job.id]?.local)
         let folder = try #require(index.folders?.first)
         let result = try await ResultFolderView.contents(of: folder, failed: true)
         #expect(result.files.map(\.lastPathComponent).sorted() == ["Results.xcresult", "xcodebuild.log"])
 
-        let test = try jobs.submit(RunPlan(action: .test, source: source, scheme: "App"), on: host)
+        let test = try manager.submit(RunPlan(action: .test, source: source, scheme: "App"), jobs: jobs)
         try await waitUntil { test.output.contains("started") || test.task == nil }
         try #require(test.output.contains("started"))
+        if forward {
+            let running = try #require(try await ManagerSource.local(runner).history().runs.first)
+            #expect(running.id.submission == test.id.submission && running.state == .running)
+            #expect(await runner.operations.history.report().runs.isEmpty)
+        }
         #expect(host.quitConsequence(githubJobs: 0, dashboardJobs: jobs) == """
             1 run you started will stop.
 

@@ -600,7 +600,7 @@ final class HostSettingsModel {
     let operations: RemoteOperations
     let beginActivity: RunActivity.Begin
     // Only the manager records the run in history. The submission ID survives forwarding back to this Mac.
-    var runsFromManager: Set<UUID> = []
+    var runsFromManager: [UUID: HostRun] = [:]
     var archivesFromManager = 0
     let repositoryStore: (Int) -> any SecretStore
     @ObservationIgnored lazy var distribution = DistributionManager(root: installation.hostRoot.appending(path: "Distribution"), service: LocalDistributionService(settings: self))
@@ -610,7 +610,7 @@ final class HostSettingsModel {
     }
 
     func workFromManager(excluding submissions: [UUID] = []) -> InterruptedWork {
-        InterruptedWork(runs: runsFromManager.subtracting(submissions).count, archives: archivesFromManager)
+        InterruptedWork(runs: runsFromManager.keys.count { !submissions.contains($0) }, archives: archivesFromManager)
     }
 
     func quitConsequence(githubJobs: Int, dashboardJobs: DashboardJobs) -> String? {

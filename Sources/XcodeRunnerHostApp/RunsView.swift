@@ -916,14 +916,15 @@ struct RunsView: View {
     }
 
     private func detail(_ run: HostRun) -> some View {
-        Form {
+        let forwarded = manager.managedBy != nil && run.finishedAt == nil && run.id.dashboard != manager.submitterID
+        return Form {
             Section {
                 LabeledContent {
                     Label(run.outcome.capitalized, systemImage: run.skipped ? "forward.end.circle" : run.state.symbol).foregroundStyle(run.skipped ? Color.secondary : run.state.tint)
                 } label: {
                     Text(run.project).font(.headline)
                 }
-                LabeledContent("Submitted by", value: run.submittingMac(for: manager.submitterID))
+                LabeledContent(forwarded ? "Received from" : "Submitted by", value: run.submittingMac(for: manager.submitterID))
                 if let runner = run.runner { LabeledContent("Runner", value: runner) }
                 if let cache = run.compilationCache {
                     LabeledContent("Compilation cache hits", value: cache.summary).monospacedDigit()
@@ -951,9 +952,11 @@ struct RunsView: View {
                     LabeledContent("Finished", value: end.formatted(date: .abbreviated, time: .standard))
                 }
             }
-            let job = jobs.jobs.first { $0.id == run.id }
-            RunResultsView(run: run, submitter: manager.submitterID, job: job, result: browser.results[run.id],
-                           rerun: manager.managedBy == nil ? present : nil)
+            if !forwarded {
+                let job = jobs.jobs.first { $0.id == run.id }
+                RunResultsView(run: run, submitter: manager.submitterID, job: job, result: browser.results[run.id],
+                               rerun: manager.managedBy == nil ? present : nil)
+            }
         }.formStyle(.grouped).textSelection(.enabled)
     }
 }
