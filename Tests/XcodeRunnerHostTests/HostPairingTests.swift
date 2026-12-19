@@ -1238,6 +1238,9 @@ struct HostPairingTests {
         #expect(window.connectionFailure != nil && window.panes?.mac.isOnline == false)
         let failure = try #require(window.connectionFailure)
         #expect(window.issues == [failure])
+        #expect(window.waitingForManager)
+        #expect(window.panes?.environments.waitingForSettings == true)
+        #expect(window.panes?.repositories(.privateRunners).waitingForSettings == true)
         #expect(window.sidebarGroups.last?.rows.map(\.title) == ["All Runners", "Studio", "Mini"])
         #expect(window.sidebarGroups.last?.rows.first { $0.title == "Studio" }?.status?.warning != nil)
         #expect(window.inventory(for: granted.id)?.map(\.name) == ["Studio", "Mini"])
@@ -1252,6 +1255,8 @@ struct HostPairingTests {
         try await waitUntil { window.browser.report != nil }
         #expect(window.panes?.mac.isOnline == true && window.panes?.runner(mac.id) === localPane)
         try await waitUntil { window.issues.isEmpty }
+        #expect(!window.waitingForManager)
+        #expect(window.panes?.environments.waitingForSettings == false)
         #expect(window.sidebarGroups.last?.rows.filter { $0.title == "Mini" }.count == 1)
         await runner.management.stopManagement()
         try await waitUntil { window.panes?.mac === localPane }

@@ -564,7 +564,11 @@ final class DashboardWindowModel {
         runnerSamples = nil
         inventorySession = nil
         inventoryFailure = nil
+        let previous = browser
         browser = RunBrowser()
+        if case .automatic = destination, manager?.localSettings != nil, let localRunner, localRunner == managementID {
+            browser.scrollAnchor = previous.scrollAnchor
+        }
         panes = source.map { source in
             WindowPanes(manager: source, localPane: localPane, localRunner: localRunner,
                         addRunner: { [weak self] in self?.addRunner() }, select: { [weak self] in self?.pane = $0 })
@@ -653,7 +657,10 @@ final class DashboardWindowModel {
 
     private var hasManagerEndpoint: Bool { manager?.location != nil }
 
-    var waitingForManager: Bool { manager != nil && !hasManagerEndpoint && connectionFailure == nil }
+    var waitingForManager: Bool {
+        guard let manager, !hasManagerEndpoint else { return false }
+        return connectionFailure == nil || (browser.report == nil && manager.awaitingFirstGroupReport)
+    }
 
     func jobReadFailure(for page: RunBrowser.ActionPage) -> String? {
         browser.jobReadFailure(for: page, excluding: connectionFailure)
@@ -711,9 +718,11 @@ final class DashboardWindowModel {
     func refresh() {
         (pairing.dashboardUpdates ?? managerSettings).refresh()
         localSlots.refresh()
-        capacity.refresh()
-        panes?.refreshRunners()
-        history.refresh()
+        if hasManagerEndpoint {
+            capacity.refresh()
+            panes?.refreshRunners()
+            history.refresh()
+        }
         browser.refresh()
     }
 

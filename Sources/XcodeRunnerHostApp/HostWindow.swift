@@ -73,6 +73,12 @@ extension ManagerSource {
         }
     }
 
+    /// The runner knows its group before discovery, even when the manager is offline at launch.
+    var awaitingFirstGroupReport: Bool {
+        guard case .remote(let hosts, let host) = self, hosts.grantedHost?.hostID == host.hostID else { return false }
+        return hosts.settings(of: host.id)?.report == nil
+    }
+
     var connectionFailure: String? {
         guard case .remote(let hosts, let host) = self else { return nil }
         let status = hosts.status(of: host.id)

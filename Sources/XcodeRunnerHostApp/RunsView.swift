@@ -38,6 +38,8 @@ private extension DistributionRun {
 @MainActor @Observable
 final class RunBrowser {
     private(set) var report: RunReport?
+    // Only the scroll position crosses from a pending runner's history to the group's.
+    @ObservationIgnored var scrollAnchor: (submission: UUID, date: Date)?
     private let lists = RefreshTask()
     private let jobs = RefreshTask()
     @ObservationIgnored private var observation: WindowObservation?
@@ -465,6 +467,10 @@ final class RunBrowser {
         items.allSatisfy { staleSince(for: $0) != nil } ? "Previously in Progress" : "In Progress"
     }
 
+    func canRestoreScroll(in sources: [ActionsView.Source]) -> Bool {
+        scrollAnchor != nil && report != nil && sources.allSatisfy { actions[$0.id] != nil }
+    }
+
     func loadingActions(in sources: [ActionsView.Source]) -> Bool {
         guard let actionUpdates else { return false }
         return sources.contains { actionUpdates.ids.contains($0.id) && actions[$0.id] == nil }
@@ -625,13 +631,18 @@ struct RunsList: View {
     let browser: RunBrowser
     let showRun: (HostRun.ID, String) -> Void
     let showAction: (ActionsView.Selection) -> Void
+    @State private var scrolledHeight: CGFloat = 0
 
     var body: some View {
+        ScrollViewReader { proxy in list(proxy) }
+    }
+
+    private func list(_ proxy: ScrollViewProxy) -> some View {
         let sources = ActionsView.Source.selected(in: manager.github)
         let history = browser.history(in: sources, jobs: model.pairing.dashboardJobs.jobs, submitter: manager.submitterID)
         let rows = history.rows
         let visibleID = history.visibleID
-        VStack(spacing: 0) {
+        return VStack(spacing: 0) {
             List(selection: Binding(get: { visibleID }, set: { id in
                 if let id { browser.selection = .run(id) }
             })) {
@@ -658,6 +669,26 @@ struct RunsList: View {
                 }
             }
             .listStyle(.inset)
+            .coordinateSpace(name: "RunsList")
+            .onScrollGeometryChange(for: CGFloat.self) { geometry in
+                geometry.contentOffset.y + geometry.contentInsets.top > 0 ? geometry.containerSize.height : 0
+            } action: { _, height in
+                guard manager.waitingForGroup != nil else { return }
+                scrolledHeight = height
+                if height == 0 { browser.scrollAnchor = nil }
+            }
+            .onChange(of: manager.remoteHost != nil && manager.github != nil && browser.canRestoreScroll(in: sources),
+                      initial: true) { _, ready in
+                guard ready, let anchor = browser.scrollAnchor else { return }
+                browser.scrollAnchor = nil
+                // Forwarded runs keep their submission ID. If the group doesn't have this
+                // run, stay near the same time without selecting a different run.
+                let target = rows.first { item in
+                    if case .mac(let run, _) = item { return run.id.submission == anchor.submission }
+                    return false
+                } ?? rows.min { abs($0.date.timeIntervalSince(anchor.date)) < abs($1.date.timeIntervalSince(anchor.date)) }
+                if let target { proxy.scrollTo(target.id, anchor: .bottom) }
+            }
             .contextMenu(forSelectionType: RunBrowser.ID.self) { ids in
                 Button("Open Run") { open(ids, in: rows) }
             } primaryAction: { ids in open(ids, in: rows) }
@@ -750,6 +781,15 @@ struct RunsList: View {
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(description.joined(separator: ", "))
         .tag(item.id)
+        .onGeometryChange(for: Bool.self) { [scrolledHeight] geometry in
+            guard scrolledHeight > 0 else { return false }
+            let frame = geometry.frame(in: .named("RunsList"))
+            return frame.midY <= scrolledHeight && scrolledHeight < frame.midY + frame.height
+        } action: { atBottom in
+            if atBottom, case .mac(let run, _) = item {
+                browser.scrollAnchor = (run.id.submission, run.requestedAt)
+            }
+        }
     }
 }
 

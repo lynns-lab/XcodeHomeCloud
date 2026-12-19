@@ -267,6 +267,7 @@ final class OverviewModel: PaneSaving {
     var github: GitHubReport? { manager.github }
     var connection: MacConnection? { manager.connection }
     var waitingForSettings: Bool {
+        if manager.awaitingFirstGroupReport { return true }
         guard github == nil, connection?.status == .checking, manager.connectionFailure == nil else { return false }
         return !editsEnvironment || (jobOptions == nil && jobOptionsError == nil)
     }
