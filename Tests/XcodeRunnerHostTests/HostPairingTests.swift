@@ -4091,6 +4091,11 @@ struct HostPairingTests {
         try await save.value
         #expect(entries.entries.first?.value == "saved")
         #expect(requests.withLock { $0.lists == 3 })
+
+        // An editor opened before the list stopped can still send its save.
+        environment.stop()
+        try await entries.change(.set("REGION", "updated", replacing: true), using: model)
+        #expect(entries.entries.first?.value == "updated")
     }
 
     @Test func repositoryEnvironmentStaysOnTheManagerUntilAnOptedInRun() async throws {
@@ -4317,7 +4322,10 @@ struct HostPairingTests {
             if Path(__file__).with_name("fail-list").exists():
                 sys.exit(1)
             print('[{"name":"REGION","value":"test"}]')
-        elif args != ['variable', 'delete', 'REGION', '--repo', 'github.com/Owner/App']:
+        elif args == ['variable', 'delete', 'REGION', '--repo', 'github.com/Owner/App']:
+            if Path(__file__).with_name("fail-delete").exists():
+                sys.exit(1)
+        else:
             sys.exit(1)
         """#.utf8).write(to: tool)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: tool.path)
@@ -4343,16 +4351,26 @@ struct HostPairingTests {
         try await waitUntil { entries.error != nil }
         #expect(entries.entries.first?.value == "test" && entries.selection == "REGION")
         #expect(!entries.canEditEntries)
-        await #expect(throws: HostSettingsError.self) { try await entries.change(.remove("REGION"), using: model) }
 
         try FileManager.default.removeItem(at: directory.appending(path: "fail-list"))
         entries.refresh(using: model)
         try await waitUntil { entries.canEditEntries }
         #expect(entries.selection == "REGION")
+
+        let failure = directory.appending(path: "fail-delete")
+        try Data().write(to: failure)
+        do {
+            try await entries.change(.remove("REGION"), using: model)
+            Issue.record("GitHub CLI accepted the delete despite the simulated failure.")
+        } catch { entries.error = error.localizedDescription }
+        #expect(entries.canEditEntries && entries.selection == "REGION")
+        try FileManager.default.removeItem(at: failure)
+
         try Data().write(to: directory.appending(path: "fail-list"))
         try await entries.change(.remove("REGION"), using: model)
         #expect(entries.error?.hasPrefix("Saved. Refresh failed. ") == true)
         #expect(entries.entries.isEmpty && entries.selection == nil)
+        #expect(!entries.canEditEntries)
 
         let stale = GitHubActionsEnvironment(repository: GitHubRepository(id: 202, fullName: "Owner/App",
             isPrivate: true, visibility: "private"), executable: tool.path)

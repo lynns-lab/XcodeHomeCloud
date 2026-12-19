@@ -122,7 +122,7 @@ final class RepositoryEntriesModel {
     var busy: Bool { read.isRunning || saving }
     var isLoading: Bool { read.isRunning && !loaded && entries.isEmpty && error == nil }
     private(set) var loaded = false
-    var canEditEntries: Bool { loaded && !busy && error == nil }
+    var canEditEntries: Bool { loaded && !busy }
     var error: String?
     private let read = RefreshTask()
 
@@ -153,22 +153,19 @@ final class RepositoryEntriesModel {
             if afterChange || !list.contains(where: { $0.name == selection }) { selection = nil }
             error = nil
         } catch {
+            guard afterChange || !Task.isCancelled else { return }
+            loaded = false
             if afterChange {
                 entries = []
                 selection = nil
                 self.error = "Saved. Refresh failed. " + error.localizedDescription
-            } else if !Task.isCancelled {
+            } else {
                 self.error = error.localizedDescription
             }
         }
     }
 
     func change(_ action: RepositoryEnvironmentRequest.Action, using model: OverviewModel) async throws {
-        switch action {
-        case .set(_, _, replacing: true), .remove:
-            guard canEditEntries else { throw HostSettingsError("Refresh the list before changing an entry.") }
-        case .list, .set: break
-        }
         saving = true
         defer { saving = false }
         await read.stopAndWait()
