@@ -135,6 +135,7 @@ final class PairedMacSettings {
     private(set) var isRestarting = false
     /// Why the Mac refused to restart, or why it did not confirm that it restarts.
     private(set) var restartError: String?
+    var removalError: String?
     /// The host's GitHub settings, which a dashboard reads with the settings above.
     private(set) var github: GitHubReport?
     /// The repository selection being edited.
@@ -459,7 +460,7 @@ final class PairedMacs: MacList {
     var hasDiscoveryTask: Bool { pairableBrowsing != nil }
     /// The dashboard reaches the runner Macs through its paired host.
     private var relayed: [HostPairing.ID: RelayedMacs] = [:]
-    private var pairingMessage: String? {
+    private(set) var pairingMessage: String? {
         didSet { removalReport = nil }
     }
     // Commands and relayed replies include the latest outcome even after the window dismisses it.
@@ -498,11 +499,9 @@ final class PairedMacs: MacList {
     private var browsingError: (any Error)?
     /// The error of the browser for paired Macs while macOS denies it local network access.
     private var localNetworkDenial: (any Error)? { browsingError.flatMap { HostLink.isLocalNetworkDenial($0) ? $0 : nil } }
-    var message: String? { message(including: pairingMessage ?? removalReport) }
-    var paneMessage: String? { message(including: pairingMessage) }
-
-    private func message(including pairing: String?) -> String? {
-        let messages = [pairing, browsingError.map(Self.browsingProblem)].compactMap { $0 }
+    var paneMessage: String? { browsingError.map(Self.browsingProblem) }
+    var message: String? {
+        let messages = [pairingMessage ?? removalReport, paneMessage].compactMap { $0 }
         return messages.isEmpty ? nil : messages.joined(separator: "\n")
     }
     private(set) var discoveryMessage: String?
@@ -1169,6 +1168,7 @@ final class PairedMacs: MacList {
             }
         } catch {
             pairingMessage = ["Could not remove \(mac.name): \(error.localizedDescription)", notice].compactMap { $0 }.joined(separator: " ")
+            settings[id]?.removalError = pairingMessage
         }
     }
 

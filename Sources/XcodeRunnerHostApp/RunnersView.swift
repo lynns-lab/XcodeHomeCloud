@@ -7,19 +7,14 @@ struct RunnersView: View {
     let manager: ManagerSource
 
     var body: some View {
-        let notice = model.inventoryFailure ?? manager.runnerNotice
-        VStack(spacing: 0) {
-            if let notice {
-                Label(notice, systemImage: "exclamationmark.triangle")
-                    .frame(maxWidth: .infinity, alignment: .leading).padding()
-            }
+        Group {
             if let inventory = model.inventory(for: manager.pairingID) {
                 RunnerList(inventory: inventory, history: model.runnerHistory,
                            host: manager.activity(sample: inventory.first),
                            model: model, managed: manager.managedMacs, lastChecked: model.browser.staleSince) { model.pane = .settings($0) }
-            } else if notice == nil && model.waitingForManager {
+            } else if model.waitingForManager {
                 ContentUnavailableView("Waiting for \(manager.name)", systemImage: "network")
-            } else if notice == nil && model.loadingInventory {
+            } else if model.loadingInventory {
                 ProgressView("Reading runner capacity…").frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 ContentUnavailableView("Runner status unavailable", systemImage: "network.slash")
@@ -80,9 +75,6 @@ private struct RunnerList: View {
     var body: some View {
         let active = RunsByRunner(history, inventory: inventory)
         Form {
-            if let warning = history.warning {
-                Label(warning, systemImage: "exclamationmark.triangle")
-            }
             if !active.waiting.isEmpty {
                 Section("Waiting for a Runner") {
                     ForEach(active.waiting) { runRow($0) }
@@ -114,13 +106,14 @@ private struct RunnerList: View {
     @ViewBuilder private func runnerRows(_ mac: RunnerMacStatus, runs: [RunsByRunner.Row]) -> some View {
         let activity = mac.id.map { model.runnerActivity($0, sample: mac, managed: managed) } ?? host
         let status = activity.status
+        let warning = mac.id == nil && model.connectionFailure != nil ? nil : status.warning
         LabeledContent {
-            Text(activity.title).foregroundStyle(.secondary)
+            HStack {
+                Text(activity.title).foregroundStyle(.secondary)
+                if let warning { RunnerWarning(status: status, warning: warning) }
+            }
         } label: {
             Label(mac.name, systemImage: "desktopcomputer").font(.headline)
-        }
-        if let warning = status.warning {
-            Label(warning, systemImage: status.symbol).foregroundStyle(Color(nsColor: status.color))
         }
         ForEach(runs) { runRow($0) }
         if let vm = mac.publicVM {
@@ -150,5 +143,23 @@ private struct RunnerList: View {
             open(mac.id.map(HostPane.managedMac) ?? .mac)
         }
         .accessibilityLabel("Runner Settings for \(mac.name)")
+    }
+}
+
+private struct RunnerWarning: View {
+    let status: RunnerStatus
+    let warning: String
+    @State private var showing = false
+
+    var body: some View {
+        Button { showing.toggle() } label: {
+            Image(systemName: status.symbol).foregroundStyle(Color(nsColor: status.color))
+        }
+        .buttonStyle(.plain)
+        .help(warning)
+        .accessibilityLabel(warning)
+        .popover(isPresented: $showing) {
+            Text(warning).textSelection(.enabled).frame(width: 300).padding()
+        }
     }
 }

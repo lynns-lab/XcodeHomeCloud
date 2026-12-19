@@ -69,13 +69,29 @@ final class HostManagement {
     /// not answer them.
     private(set) var versionMismatches: [HostPairing.ID: VersionMismatch] = [:]
     /// Why the last pairing window closed without pairing.
-    private(set) var pairingMessage: String?
-    private var pairingError: String?
+    var pairingMessage: String? { pairingOutcome?.message }
+    private var pairingOutcome: (role: PairingRole, message: String)?
+    private var pairingError: (role: PairingRole, message: String)?
     private var listeningErrors: [HostPairing.ID: String] = [:]
-    var errorMessage: String? {
-        let errors = [pairingError].compactMap { $0 } + listeningErrors.values.sorted()
+
+    func pairingMessage(for role: PairingRole) -> String? {
+        guard pairingOutcome?.role == role, pairingMessage != pairingError?.message else { return nil }
+        return pairingMessage
+    }
+
+    var errorMessage: String? { errorMessage(for: nil) }
+
+    /// Commands ask for all errors. Settings shows each error in the section for that pairing.
+    func errorMessage(for role: PairingRole?) -> String? {
+        var errors: [String] = []
+        if let pairingError, role == nil || role == pairingError.role { errors.append(pairingError.message) }
+        errors += listeningErrors.compactMap { id, message in
+            let listenerRole: PairingRole = id == manager?.id ? .manager : .dashboard
+            return role == nil || role == listenerRole ? message : nil
+        }.sorted()
         return errors.isEmpty ? nil : errors.joined(separator: "\n")
     }
+
     /// Answers the paired Macs' requests to read and change this Mac's settings and runners.
     @ObservationIgnored weak var settings: HostSettingsModel?
     /// Outlives a window that closed when the Macs paired, until the asking Mac gets the reply.
@@ -99,7 +115,7 @@ final class HostManagement {
         self.listeningEndpoint = listeningEndpoint
         self.version = version
         do { try readPairings() }
-        catch { pairingError = "Could not read this Mac's pairing: \(error.localizedDescription)" }
+        catch { pairingError = (.manager, "Could not read this Mac's pairing: \(error.localizedDescription)") }
     }
 
     private func readPairings() throws {
@@ -391,7 +407,7 @@ final class HostManagement {
 
     private func allow(_ role: PairingRole) {
         do { try waitToPair(as: role) }
-        catch { pairingMessage = error.localizedDescription }
+        catch { pairingOutcome = (role, error.localizedDescription) }
     }
 
     func waitToPair(as role: PairingRole) throws(HostSettingsError) {
@@ -407,7 +423,7 @@ final class HostManagement {
         pairingTask?.task.cancel()
         let window = PairingWindow(role: role, expiresAt: .now.addingTimeInterval(Self.pairingDuration))
         pairingWindow = window
-        pairingMessage = nil
+        pairingOutcome = nil
         let txtRecord = NWTXTRecord([HostLink.roleKeyName: role.rawValue, HostLink.versionKeyName: String(version)])
         let task = Task {
             do {
@@ -462,9 +478,10 @@ final class HostManagement {
         // The listener stops once the asking Mac gets the refusal.
         pairingWindow = nil
         endedPairing = EndedPairing(window: window.id, paired: nil)
-        pairingMessage = window.role == .manager
+        let message = window.role == .manager
             ? "You did not allow \(request.requesterName) to manage this Mac."
             : "You did not allow \(request.requesterName) to show this Mac."
+        pairingOutcome = (window.role, message)
         decide(request.id, .failure(PairingRefusal("\(name) did not allow the pairing.")))
     }
 
@@ -544,7 +561,7 @@ final class HostManagement {
             try store.write(JSONEncoder().encode(record))
             hasStoredIdentity = true
         } catch {
-            pairingError = "Could not save the pairing: \(error.localizedDescription)"
+            pairingError = (open.role, "Could not save the pairing: \(error.localizedDescription)")
             throw PairingRefusal("\(name) could not save the pairing.")
         }
         pairingWindow = nil
@@ -577,7 +594,7 @@ final class HostManagement {
             try store.write(JSONEncoder().encode(record))
             hasStoredIdentity = true
         } catch {
-            pairingError = "Could not remove the pairing: \(error.localizedDescription)"
+            pairingError = (id == manager?.id ? .manager : .dashboard, "Could not remove the pairing: \(error.localizedDescription)")
             return .failure(error)
         }
         let managerChanged = manager?.id != record.manager?.id
@@ -605,10 +622,10 @@ final class HostManagement {
         guard pairingTask?.window == window else { return }
         pairingTask?.task.cancel()
         pairingTask = nil
-        guard pairingWindow?.id == window else { return }
+        guard let open = pairingWindow, open.id == window else { return }
         pairingWindow = nil
         endedPairing = EndedPairing(window: window, paired: nil)
-        pairingMessage = message
+        pairingOutcome = message.map { (open.role, $0) }
     }
 
     private func pairingListenerIsReady(_ port: NWEndpoint.Port, window: UUID) {

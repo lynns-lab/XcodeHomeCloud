@@ -71,7 +71,7 @@ extension ManagerSource {
         case .online: return nil
         case .checking: return hosts.paneMessage
         case .unreachable(let reason): return reason
-        default: return hosts.paneMessage ?? status.title
+        default: return connection?.explanation ?? status.title
         }
     }
 
@@ -193,11 +193,6 @@ extension ManagerSource {
         // The local window checks the host's role again before opening the sheet.
         if let localSettings, !localSettings.canAddMacs { return nil }
         return managedMacs
-    }
-
-    var runnerNotice: String? {
-        guard case .remote = self else { return nil }
-        return managedMacs.paneMessage
     }
 }
 

@@ -28,11 +28,11 @@ Open **Runs** to see dashboard and CLI submissions alongside the 30 most recent 
 
 While the list is open, the dashboard refreshes the selected repositories together. The host sets a check time for each repository. The dashboard schedules the next refresh for the latest of those times. Results appear together unless a reply takes more than two seconds longer than the first. Late results appear as they arrive. If a request is still pending when the next refresh starts, the dashboard skips that repository for that round.
 
-If results are older than the usual refresh interval, **Runs** shows when the host last checked GitHub and when the dashboard expects to check again. If a request fails, the dashboard keeps the previous runs and retries that repository on the next refresh. If all requests fail, it retries after 30 seconds. Older hosts that send no refresh interval require a manual refresh. Press **⌘R** to refresh right away, or expand **GitHub errors** for details and click **Try Again**.
+The bottom of the run list shows the time of the oldest GitHub results and the next scheduled check, when available. The last check time stays visible if the manager goes offline. If a request fails, the dashboard keeps the previous runs and retries that repository on the next refresh. If all requests fail, it retries after 30 seconds. Older hosts that send no refresh interval require a manual refresh. Click **GitHub errors** below the list for details. Choose **Try Again** or **View → Refresh** (**⌘R**) to check now.
 
 When you open a run, the dashboard shows the status from the list until the host reports the status of that attempt. While the details are open, the dashboard checks for job and step updates on the host’s schedule, even if all visible jobs have finished. If the host hasn’t scheduled another check, the dashboard checks again when the list shows a new attempt or a change in status or conclusion. Press **⌘R** to check right away.
 
-If the jobs are older than the usual refresh interval, **Jobs** shows when the host last checked GitHub and when the dashboard expects to check again. If a check fails, the run summary and any previous jobs stay visible. The dashboard retries at the next scheduled check or after 30 seconds if the host hasn’t set a time. You can also choose **Try Again** or **Open run on GitHub**.
+If the jobs are older than the usual refresh interval, the bottom of the detail column shows when the host last checked GitHub and when the dashboard expects to check again. If a check fails, the run summary and any previous jobs stay visible. The dashboard retries at the next scheduled check or after 30 seconds if the host hasn’t set a time. You can also choose **Try Again** or **Open run on GitHub**.
 
 The host needs access to the repository with **Actions: Read**. Its GitHub token stays on the host. Runs submitted through **New Run** use the current checkout and appear in **Runs**.
 
@@ -44,7 +44,7 @@ The host uses conditional requests to check for changes. If GitHub asks it to wa
 
 ## Start a run from the dashboard
 
-1. Select **Runs**. Click **+** in the toolbar or press **⌘N**, then choose **Build**, **Test** or **Workflow**.
+1. Select **Runs**. Click **+** above the run list or press **⌘N**, then choose **Build**, **Test** or **Workflow**.
 2. Choose a workspace, project, `Package.swift` or workflow YAML file in a Git checkout on this Mac. Confirm the shared scheme and destination, or choose a workflow event.
 3. Start the run. The dashboard sends uncommitted changes and unignored new files along with tracked sources. The run continues when you close the window.
 
@@ -52,9 +52,11 @@ If runs you started in the dashboard are still active when you quit, XcodeHomeRu
 
 XcodeHomeRunner prevents idle sleep on each Mac while it handles a dashboard or CLI run, including the wait for a runner. It also keeps the Mac running a GitHub Actions job awake. The display can still turn off. Closing the lid can put a Mac laptop to sleep and interrupt the run.
 
-Press **⌘F** to search runs by project, scheme or Mac. Use the status filter next to the search field to narrow the list. Double-click a run to open its details across the window. Use the toolbar arrows or **⌘[** and **⌘]** to move between the list and a run. Press **⌘R** to refresh the current page.
+A run you submit from this Mac appears at the top of the list until the manager reports it. Select a run in the middle column to see its details on the right. Use the filter beside **+** to narrow the list by status or source. Press **⌘F** to search by project, scheme or Mac in the field at the right end of the toolbar.
 
-When you return to **Runs** on the same host, the dashboard keeps your search, filters and selection. If the selected run no longer matches, its details stay open. If the host stops responding, the dashboard shows when it last checked the run in place of the elapsed time.
+To give a Mac run or GitHub Actions workflow more room, double-click it, press Return or choose **Open Run** from its shortcut menu. Use the toolbar arrows or **⌘[** and **⌘]** to go back and forward.
+
+When you return to **Runs** on the same host, the dashboard keeps your search, filters and selection. If the selected run no longer matches, its details stay open and a message appears below the list. If the manager stops responding, the window keeps the last results. Click the warning at the bottom of the sidebar to read the full error, or choose **Try Again**. If the sidebar is hidden, click the warning in the toolbar to show it.
 
 Open a run to follow its progress. On the Mac where you started the run in the dashboard, choose **Stop** to cancel it or **Run Again…** to review the options and submit the current contents of the checkout. Once the command exits, **Cancel Transfer…** discards an incomplete download after confirmation. Other paired Macs can see the status and timing. Logs, test results and workflow artifacts stay on the submitting Mac.
 
@@ -69,7 +71,7 @@ The dashboard and CLI index returned files in the submitting Mac’s caches. If 
 
 ## Repository secrets and variables
 
-In **Environments**, select a saved repository. Choose the storage destination, then **Secrets** or **Variables**. You can replace a secret without displaying its previous value. Variables are visible. Signing is optional and separate.
+In **Environments**, select a saved repository in the middle column. Choose the storage destination, then **Secrets** or **Variables**. You can replace a secret without displaying its previous value. Variables are visible. Signing is optional and separate.
 
 - **GitHub Actions** uses the GitHub CLI signed in on the Mac where you edit the value. Install `gh` in `/opt/homebrew/bin` or `/usr/local/bin` and run `gh auth login` with access to the repository. Select **Repository** or an existing GitHub environment. Public repositories offer this destination only.
 - **XcodeHomeRunner** stores a private repository’s values in the managing Mac’s Keychain. All paired dashboards can edit and use them. The stores are independent. Enter a value in each store if both need it.
