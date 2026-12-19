@@ -1092,7 +1092,9 @@ final class PairedMacs: MacList {
                     return try await self.dashboardReply(.runs, from: host, at: endpoint)
                 }
             } else {
-                reply = try await dashboardReply(.runs, from: host)
+                // A background read may have started before the work this dialog must count.
+                let endpoint = try await removalEndpoint(for: host)
+                reply = try await dashboardReply(.runs, from: host, at: endpoint)
             }
             guard case .runs = reply else { throw HostLinkError.unexpectedReply }
             return nil

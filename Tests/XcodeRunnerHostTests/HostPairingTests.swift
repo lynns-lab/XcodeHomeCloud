@@ -484,15 +484,18 @@ struct HostPairingTests {
         #expect(window.connectionFailure == nil)
     }
 
-    @Test func dashboardWindowSharesSlowReadsWithRefreshAndRemoval() async throws {
+    @Test func dashboardWindowSharesBackgroundReadsButChecksRunsAgainBeforeRemoval() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let manager = managedMac(named: "Manager", at: root)
         let shown = PairedMac(pairing: HostPairing(id: UUID(), name: "Manager", key: Data(count: 32)), hostID: UUID())
         let pairing = try pairedDashboard(host: shown)
+        let operation = RemoteOperation(repository: "App", name: "App", directory: "", command: .xcode(.init(.test)))
+        var active = HostRun(operation: operation, dashboard: shown.pairing)
+        active.state = .running
         let reads = Mutex((runs: 0, capacity: 0))
         let held = Mutex(true)
-        let server = try await listener(key: shown.pairing.symmetricKey, identity: shown.id.uuidString) { request, reply, next in
+        let server = try await listener(key: shown.pairing.symmetricKey, identity: shown.id.uuidString) { [active] request, reply, next in
             switch request {
             case .settings(.read):
                 try await reply(await manager.answer(.read))
@@ -501,9 +504,9 @@ struct HostPairingTests {
                 guard case .macs(.read) = try await next() else { throw HostLinkError.unexpectedReply }
                 try await reply(.macs(await manager.managedMacsRelay.report(for: shown.id, on: manager)))
             case .runs:
-                reads.withLock { $0.runs += 1 }
-                try await waitUntil { held.withLock { !$0 } }
-                try await reply(.runs(RunReport(runs: [])))
+                let first = reads.withLock { $0.runs += 1; return $0.runs == 1 }
+                if first { try await waitUntil { held.withLock { !$0 } } }
+                try await reply(.runs(RunReport(runs: first ? [] : [active])))
             case .macs(.listRunners):
                 reads.withLock { $0.capacity += 1 }
                 try await waitUntil { held.withLock { !$0 } }
@@ -520,13 +523,16 @@ struct HostPairingTests {
         window.pane = .settings(.runners)
         window.refresh()
         window.refresh()
+        #expect(await pairing.removalImpact(of: shown.listed) == "1 run on Manager may stop.")
         let release = Task { held.withLock { $0 = false } }
-        #expect(await pairing.checkRuns(on: shown.id, beforeRemoving: shown.listed) == nil)
+        let background = try await pairing.dashboardReply(.runs, from: shown)
         await release.value
+        guard case .runs(let report) = background else { throw HostLinkError.unexpectedReply }
+        #expect(report.runs.isEmpty)
         try await waitUntil { window.browser.report != nil && window.inventory(for: shown.id) != nil }
-        #expect(reads.withLock { $0.runs == 1 && $0.capacity == 1 })
+        #expect(reads.withLock { $0.runs == 2 && $0.capacity == 1 })
         window.refresh()
-        try await waitUntil { reads.withLock { $0.runs == 2 && $0.capacity == 2 } }
+        try await waitUntil { reads.withLock { $0.runs == 3 && $0.capacity == 2 } }
         window.stop()
         await pairing.shutDown()
     }
