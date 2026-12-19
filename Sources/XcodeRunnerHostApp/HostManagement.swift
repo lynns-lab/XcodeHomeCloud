@@ -58,6 +58,7 @@ final class HostManagement {
     private let version: Int
     private(set) var hostID = UUID()
     private(set) var manager: HostPairing?
+    private(set) var isStoppingManagement = false
     @ObservationIgnored private weak var dashboardClient: PairedMacs?
     private(set) var dashboardGrant: DashboardGrant?
     private var nativeGeneration: UUID?
@@ -161,7 +162,7 @@ final class HostManagement {
     }
 
     private func install(_ grant: DashboardGrant, from pairing: HostPairing) throws {
-        guard manager == pairing, grant.managementID == pairing.id, grant.generation == nativeGeneration,
+        guard !isStoppingManagement, manager == pairing, grant.managementID == pairing.id, grant.generation == nativeGeneration,
               grant.id != pairing.id, grant.key.count == 32, grant.key != pairing.key else {
             throw HostSettingsError("This grant does not belong to the current management pairing.")
         }
@@ -242,7 +243,7 @@ final class HostManagement {
     private func accepts(_ pairing: HostPairing, as role: PairingRole) -> Bool {
         guard listeners[pairing.id] != nil else { return false }
         switch role {
-        case .manager: return manager == pairing
+        case .manager: return manager == pairing && !isStoppingManagement
         case .dashboard: return dashboard(pairing.id) == pairing
         }
     }
@@ -467,7 +468,7 @@ final class HostManagement {
                         try await reply(.refused("\(self.name) has no operation that this message belongs to."))
                     case .unpair:
                         if role == .dashboard, await !self.dashboards.contains(pairing) {
-                            return try await reply(.refused("Stop management on the runner to end this access."))
+                            return try await self.revokeGrant(authenticatedBy: pairing, reply: reply)
                         }
                         // Replying after the pairing is removed keeps the other Mac from forgetting a Mac that still
                         // accepts it.
@@ -482,6 +483,18 @@ final class HostManagement {
                 }
             }
         }
+    }
+
+    private func revokeGrant(
+        authenticatedBy pairing: HostPairing, reply: @Sendable (HostLinkReply) async throws -> Void
+    ) async throws {
+        guard let settings, grantedListeners[pairing.id] == pairing else { throw HostLinkError.rejected }
+        // Stop accepting requests now, but keep the connection long enough to acknowledge the save.
+        let listener = listeners.removeValue(forKey: pairing.id)
+        defer { listener?.cancel() }
+        do { try settings.managedMacs.revokeGrant(authenticatedBy: pairing) }
+        catch { return try await reply(.refused(error.localizedDescription)) }
+        try await reply(.unpaired)
     }
 
     func shutDown() async {
@@ -600,9 +613,20 @@ final class HostManagement {
     }
 
     /// Forgets the managing host. It can no longer connect until the Macs pair again.
-    func stopManagement() {
-        guard let manager, case .success = forget(manager.id) else { return }
+    func stopManagement() async {
+        guard let manager, !isStoppingManagement else { return }
+        isStoppingManagement = true
+        defer { isStoppingManagement = false }
+        var notice: String?
+        if let grant = grantedHost, let dashboardClient {
+            do { try await dashboardClient.unpair(grant) }
+            catch {
+                notice = "Couldn’t confirm the end of dashboard access on \(manager.name). Remove this runner there. \(error.localizedDescription)"
+            }
+        }
+        guard self.manager == manager, case .success = forget(manager.id) else { return }
         stopListening(to: manager.id)
+        pairingMessage = notice
     }
 
     /// Forgets a dashboard. It can no longer connect until the Macs pair again.

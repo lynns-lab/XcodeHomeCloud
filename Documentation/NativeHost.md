@@ -16,7 +16,9 @@ The installer places the app in `~/Applications` and starts the host at login. J
 
 On a managed native runner, open XcodeHomeRunner to see the managing host and its runners. The group appears the first time the host connects after both Macs update. You don't need to pair again or approve another dashboard. You can still change **Take new jobs** on the runner while the host is offline.
 
-If the runner already had a dashboard pairing with that host, the window uses it so you can still open your previous results. Disconnecting it in **Settings** leaves the group available through management. Removing the runner from the host or choosing **Stop Management** ends that automatic access. A separate dashboard pairing stays in effect until you disconnect it. The CLI continues to use its existing destination.
+If the runner already had a dashboard pairing with that host, the window uses it so you can still open your previous results. Disconnecting it in **Settings** leaves the group available through management. A separate dashboard pairing stays in effect until you disconnect it. The CLI continues to use its existing destination.
+
+Removing the runner on the managing host revokes automatic dashboard access. If you choose **Stop Management** on the runner, it asks the host to revoke that access and deletes its local pairing even if the host is offline. The runner stays in the host’s list until you remove it there. If the host was unreachable, it still accepts the old credential until you remove the runner.
 
 For a separate dashboard Mac, put XcodeHomeRunner.app in `/Applications` and open it. Both Macs need local network access for Bonjour.
 

@@ -1137,6 +1137,10 @@ final class PairedMacs: MacList {
         }
     }
 
+    func unpair(_ mac: PairedMac) async throws {
+        try await unpair(mac, at: removalEndpoint(for: mac))
+    }
+
     private func unpair(_ mac: PairedMac, at endpoint: NWEndpoint) async throws {
         let reply = try await send(.unpair, to: mac, at: endpoint)
         if case .refused(let message) = reply { throw HostLinkError.refused(message) }
@@ -1150,7 +1154,7 @@ final class PairedMacs: MacList {
 
     private func removalEndpoint(for mac: PairedMac) async throws -> NWEndpoint {
         if let endpoint = endpoints[mac.id] { return endpoint }
-        if browses, hasLegacyHosts { return try await RemoteOperationClient.find(mac) }
+        if browses, hasLegacyHosts || mac.id == grantedHost?.id { return try await RemoteOperationClient.find(mac) }
         throw notFound(mac)
     }
 
@@ -1221,8 +1225,7 @@ final class PairedMacs: MacList {
             notice = Self.missingKeyNotice(on: mac.name, role: role)
         } else if status(of: id) != .rejected {
             do {
-                let endpoint = try await removalEndpoint(for: mac)
-                try await unpair(mac, at: endpoint)
+                try await unpair(mac)
             } catch {
                 notice = "\(mac.name) could not be told: \(error.localizedDescription) \(Self.remainingAccess(for: role))"
             }
@@ -1253,6 +1256,15 @@ final class PairedMacs: MacList {
         let update = try await updateSettings(of: mac, at: endpoint)
         if let error = update.syncError { throw error }
         return update.report
+    }
+
+    func revokeGrant(authenticatedBy pairing: HostPairing) throws {
+        guard let mac = macs.first(where: { activeGrant(for: $0)?.pairing(named: $0.name) == pairing }) else {
+            throw HostLinkError.rejected
+        }
+        // An answer sent before Stop Management must not cause a replacement grant.
+        updates[mac.id]?.task.cancel()
+        try replaceGrant(on: mac, with: nil)
     }
 
     private func replaceGrant(on mac: PairedMac, with grant: DashboardGrant?) throws {

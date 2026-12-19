@@ -19,7 +19,7 @@ struct MacRolesSection: View {
                 Text("Signs in to GitHub and registers runners, for this Mac and for the Macs that it manages.")
             }
             // A host that manages Macs stays one until they are removed.
-            .disabled(isHost && !canStopHosting)
+            .disabled(management.isStoppingManagement || (isHost && !canStopHosting))
             .accessibilityIdentifier("host-role")
             if let manager = management.manager {
                 LabeledContent("Managed by", value: manager.name)
@@ -58,7 +58,7 @@ struct MacRolesSection: View {
         .confirmationDialog(
             "Stop management by \(management.manager?.name ?? "the host")?", isPresented: $isConfirmingStop
         ) {
-            Button("Stop Management", role: .destructive) { management.stopManagement() }
+            Button("Stop Management", role: .destructive) { Task { await management.stopManagement() } }
         } message: {
             Text(management.stopManagementConsequence)
         }

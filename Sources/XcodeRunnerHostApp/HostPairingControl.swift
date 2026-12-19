@@ -87,7 +87,7 @@ struct DashboardPairingReport: Codable, Equatable, Sendable {
 
 extension HostSettingsModel {
     /// Does what a command asks of this Mac's pairings, under the conditions of the window's buttons.
-    func answer(_ request: HostPairingRequest) throws(HostSettingsError) -> HostPairingReport {
+    func answer(pairing request: HostPairingRequest) async throws(HostSettingsError) -> HostPairingReport {
         switch request {
         case .read:
             break
@@ -128,7 +128,7 @@ extension HostSettingsModel {
             guard management.manager != nil else {
                 throw HostSettingsError("\(HostPane.macName) is not managed by another Mac.")
             }
-            management.stopManagement()
+            await management.stopManagement()
             guard management.manager == nil else {
                 throw HostSettingsError(management.errorMessage ?? "Could not remove the pairing.")
             }

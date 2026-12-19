@@ -40,7 +40,7 @@ final class HostSettingsRequestHandler: NSObject, HostSettingsBridgeProtocol {
     }
 
     nonisolated func pairing(_ request: Data, withReply reply: @escaping HostServiceReply) {
-        respond(to: request, with: reply) { (request: HostPairingRequest) in (try self.settings.answer(request), nil) }
+        respond(to: request, with: reply) { (request: HostPairingRequest) in (try await self.settings.answer(pairing: request), nil) }
     }
 
     nonisolated func settings(_ request: Data, withReply reply: @escaping HostServiceReply) {
