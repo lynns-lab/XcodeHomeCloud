@@ -2131,6 +2131,8 @@ struct HostPairingTests {
         await #expect(throws: (any Error).self) { try await refused.value }
         let afterRefusal: HostPairingReport = try host.answer(.read)
         #expect(afterRefusal.dashboards.isEmpty && afterRefusal.ended?.paired == nil)
+        #expect(host.management.pairingMessage(for: .dashboard) != nil)
+        #expect(host.management.pairingMessage(for: .manager) == nil)
 
         // The code that the dashboard shows pairs the Macs once the dashboard confirmed too.
         _ = try host.answer(.allow(.dashboard))
@@ -7011,7 +7013,8 @@ struct HostPairingTests {
         management.refusePairing()
         await #expect(throws: HostLinkError.refused("Managed did not allow the pairing.")) { try await pairing.value }
         #expect(management.pairingWindow == nil)
-        #expect(management.pairingMessage == "You did not allow Manager to manage this Mac.")
+        #expect(management.pairingMessage(for: .manager) == "You did not allow Manager to manage this Mac.")
+        #expect(management.pairingMessage(for: .dashboard) == nil)
         #expect(management.manager == nil)
         #expect(macs.macs.isEmpty)
 
@@ -7169,6 +7172,8 @@ struct HostPairingTests {
         await #expect(throws: HostLinkError.refused("Studio could not save the pairing.")) { try await unsaved.value }
         #expect(host.dashboards.map(\.id) == kept + [replacement.id, added.id])
         #expect(host.ports[replacement.id] != nil)
+        #expect(host.errorMessage(for: .dashboard)?.contains("Could not save the pairing") == true)
+        #expect(host.errorMessage(for: .manager) == nil)
 
         await host.shutDown()
         for paired in [laptop, namesake, older, alsoOlder] { await paired.shutDown() }

@@ -82,13 +82,9 @@ enum ManagerSource {
         return MacConnection(of: host.listed, in: hosts)
     }
 
-    /// Problems reading or changing the host and its runners.
-    var notices: [String] {
-        switch self {
-        case .local(let settings): settings.managedMacs.settingsSyncErrors()
-        case .remote(let hosts, let host):
-            [hosts.settings(of: host.id)?.githubError].compactMap { $0 }
-        }
+    var githubActionError: String? {
+        guard case .remote(let hosts, let host) = self else { return nil }
+        return hosts.settings(of: host.id)?.githubError
     }
 
     var selectedRepositoryIDs: Set<Int> {

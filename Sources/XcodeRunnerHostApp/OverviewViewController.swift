@@ -40,7 +40,8 @@ struct OverviewView: View {
             }
             Group {
                 if let github = model.github {
-                    if model.scope == .other || github.managerName != nil || github.accountLogin == nil {
+                    let showsAccount = model.scope == .other || github.managerName != nil || github.accountLogin == nil
+                    if showsAccount {
                         account(github).disabled(model.manager.isWaitingForGitHub)
                     }
                     if let error = github.configurationReadError {
@@ -49,6 +50,7 @@ struct OverviewView: View {
                             Button("Reload", systemImage: "arrow.clockwise") { model.manager.reloadRepositories() }
                                 .disabled(!github.canReloadRepositories || model.manager.isWaitingForGitHub)
                                 .accessibilityIdentifier("reload-repositories")
+                            if !showsAccount { githubActionError }
                         }
                     }
                     if github.managerName == nil {
@@ -72,8 +74,8 @@ struct OverviewView: View {
                 }
             }
             .disabled(model.connection != nil)
-            if !model.manager.notices.isEmpty {
-                Section { ForEach(model.manager.notices, id: \.self) { ErrorText($0) } }
+            if let errors = model.manager.localSettings?.managedMacs.settingsSyncErrors(), !errors.isEmpty {
+                Section { ForEach(errors, id: \.self) { ErrorText($0) } }
             }
         }
         .formStyle(.grouped)
@@ -119,6 +121,10 @@ struct OverviewView: View {
                 ThisMacSection(setup: setup, window: window)
             }
         }
+    }
+
+    @ViewBuilder private var githubActionError: some View {
+        if let error = model.manager.githubActionError, error != model.github?.errorMessage { ErrorText(error) }
     }
 
     /// The Mac's sign-in. A managed Mac needs none, so it is offered none, and it can end the one that it has from
@@ -174,6 +180,7 @@ struct OverviewView: View {
                     .disabled(github.isBusy)
                     .accessibilityIdentifier("github-sign-in")
             }
+            githubActionError
             // The repositories' section shows this on a Mac that is signed in and selects its repositories.
             if github.accountLogin == nil || github.managerName != nil, let error = github.errorMessage { ErrorText(error) }
         } header: {
@@ -208,6 +215,7 @@ struct OverviewView: View {
                     }
                     Text("\(selection.count) of \(choices.count) selected").foregroundStyle(.secondary)
                 }
+                if model.scope != .other { githubActionError }
                 if !choices.isEmpty {
                     TextField("Search repositories", text: $model.query, prompt: Text("Owner or repository name"))
                         .accessibilityIdentifier("repository-search")

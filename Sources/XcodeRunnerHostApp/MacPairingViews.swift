@@ -38,10 +38,7 @@ struct MacRolesSection: View {
                         .font(.callout).foregroundStyle(.secondary)
                 }
             }
-            if management.pairingWindow == nil, let message = management.pairingMessage, message != management.errorMessage {
-                Text(message).font(.callout).foregroundStyle(.secondary)
-            }
-            if let error = management.errorMessage { ErrorText(error) }
+            PairingMessages(management: management, role: .manager)
             if let message = service.managedMacs.pairingMessage { ErrorText(message) }
             Toggle(isOn: Binding(get: { isRunner }, set: { service.setPaused(!$0) })) {
                 Text("Runner")
@@ -109,6 +106,7 @@ struct HostDashboardsSection: View {
                     Text(management.dashboards.isEmpty ? "Not shown on another Mac" : "Add another dashboard")
                 }
             }
+            PairingMessages(management: management, role: .dashboard)
         } header: {
             Text("Dashboards")
         } footer: {
@@ -122,6 +120,18 @@ struct HostDashboardsSection: View {
         } message: { dashboard in
             Text(management.removalConsequence(of: dashboard))
         }
+    }
+}
+
+private struct PairingMessages: View {
+    let management: HostManagement
+    let role: PairingRole
+
+    var body: some View {
+        if let message = management.pairingMessage(for: role) {
+            Text(message).font(.callout).foregroundStyle(.secondary)
+        }
+        if let error = management.errorMessage(for: role) { ErrorText(error) }
     }
 }
 
