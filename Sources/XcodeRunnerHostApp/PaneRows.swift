@@ -257,14 +257,16 @@ struct RunnerActivity {
     }
 
     /// The sidebar shows only the Mac's name, so it needs reasons that All Runners includes in the activity title.
-    var sidebarWarning: String? {
+    var sidebarStatus: RunnerStatus? {
         guard connection != .checking else { return nil }
         var messages = warnings
+        let needsAttention = !messages.isEmpty
         if let report, report.hostState == .waitingForStorage || report.hostState == .needsAttention {
             let reason = report.storageError ?? report.stateTitle
             if !messages.contains(reason) { messages.append(reason) }
         }
-        return messages.isEmpty ? nil : messages.joined(separator: " ")
+        guard !messages.isEmpty else { return nil }
+        return status(needsAttention: needsAttention, warning: messages.joined(separator: " "))
     }
 
     var status: RunnerStatus {
@@ -278,6 +280,10 @@ struct RunnerActivity {
         }
         messages.removeAll { $0 == title }
         let warning = messages.isEmpty ? nil : messages.joined(separator: " ")
+        return status(needsAttention: needsAttention, warning: warning)
+    }
+
+    private func status(needsAttention: Bool, warning: String?) -> RunnerStatus {
         if disconnected { return .init(symbol: connection.systemImage, color: connection.tint, warning: warning) }
         if needsAttention { return .needsAttention(warning) }
         if let report, report.hostState != .running {

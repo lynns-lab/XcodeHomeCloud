@@ -1,3 +1,4 @@
+import AppKit
 import ComputeKit
 import Foundation
 import Testing
@@ -482,13 +483,19 @@ struct HostSettingsTests {
         let host = HostSettingsModel(installation: installation)
         let window = HostWindowModel(settings: host)
 
+        for state in [HostState.starting, .preparingStorage, .stillPreparingStorage, .stopping] {
+            host.hostState = state
+            #expect(window.sidebarGroups.last?.rows.last?.status == nil)
+        }
         host.storageDidBecomeUnavailable(CocoaError(.fileReadNoSuchFile))
         let waiting = RunnerActivity(sample: nil, report: HostSettingsReport(host))
         #expect(waiting.title == "Waiting for storage")
         #expect(waiting.status.symbol == "clock")
         #expect(waiting.status.warning == nil)
-        #expect(window.sidebarGroups.last?.rows.last?.warning == host.storageError)
-        #expect(window.sidebarGroups.first?.rows.last?.warning == nil)
+        #expect(window.sidebarGroups.last?.rows.last?.status == RunnerStatus(
+            symbol: "clock", color: .systemOrange, warning: host.storageError
+        ))
+        #expect(window.sidebarGroups.first?.rows.last?.status == nil)
 
         host.storagePreparationFailed(CocoaError(.fileWriteNoPermission))
         let report = HostSettingsReport(host)
@@ -508,7 +515,9 @@ struct HostSettingsTests {
         let unpaused = RunnerActivity(sample: nil, report: HostSettingsReport(host))
         #expect(unpaused.title == host.storageError)
         #expect(unpaused.status.warning == nil)
-        #expect(window.sidebarGroups.last?.rows.last?.warning == host.storageError)
+        #expect(window.sidebarGroups.last?.rows.last?.status == RunnerStatus(
+            symbol: "exclamationmark.triangle.fill", color: .systemRed, warning: host.storageError
+        ))
     }
 
     @Test func aFailedSettingsReadLeavesLiveRunnerActivityVisible() {
@@ -518,8 +527,8 @@ struct HostSettingsTests {
         let sample = RunnerMacStatus(id: mac.id, name: mac.name, slots: slots)
         let checking = RunnerActivity(sample: sample, report: nil, connection: .checking)
         #expect(checking.status.warning == nil)
-        #expect(checking.sidebarWarning == nil)
-        #expect(RunnerActivity(sample: sample, report: nil).sidebarWarning == nil)
+        #expect(checking.sidebarStatus == nil)
+        #expect(RunnerActivity(sample: sample, report: nil).sidebarStatus == nil)
         let timeout = RunnerActivity(sample: sample, report: nil, connection: .unreachable("The request timed out."))
         #expect(timeout.title == "2 running · 1 waiting")
         #expect(timeout.status.symbol == "exclamationmark.triangle.fill")
@@ -530,14 +539,14 @@ struct HostSettingsTests {
                                     connection: timeout.connection)
         #expect(failed.title == "The request timed out.")
         #expect(failed.status.warning == nil)
-        #expect(failed.sidebarWarning == "The request timed out.")
+        #expect(failed.sidebarStatus?.warning == "The request timed out.")
 
         for fallback in [nil, macs.runnerStatus(of: mac)] {
             let activity = macs.runnerActivity(of: mac.id, sample: fallback)
             #expect(activity.title == "Not found on the local network")
             #expect(activity.status.symbol == "questionmark.circle")
             #expect(activity.status.warning == nil)
-            #expect(activity.sidebarWarning == "Not found on the local network")
+            #expect(activity.sidebarStatus?.warning == "Not found on the local network")
         }
     }
 
@@ -560,8 +569,8 @@ struct HostSettingsTests {
         #expect(initial.title == "Checking…")
         #expect(initial.status.symbol == "circle.dotted")
         #expect(initial.status.warning == nil)
-        #expect(HostWindowModel(settings: host).sidebarGroups.last?.rows.last?.warning == nil)
-        #expect(activity.sidebarWarning == "Could not check runner capacity.")
+        #expect(HostWindowModel(settings: host).sidebarGroups.last?.rows.last?.status == nil)
+        #expect(activity.sidebarStatus == activity.status)
         #expect(RunnerActivity(sample: activity.sample, report: report).status == activity.status)
 
         let unavailable = RunnerMacStatus(name: "Host", slots: RunnerSlots(state: "unavailable", reason: "Storage unavailable."))
@@ -569,7 +578,7 @@ struct HostSettingsTests {
         #expect(missingStorage.title == "Storage unavailable.")
         #expect(missingStorage.status.symbol == "exclamationmark.triangle.fill")
         #expect(missingStorage.status.warning == nil)
-        #expect(missingStorage.sidebarWarning == "Storage unavailable.")
+        #expect(missingStorage.sidebarStatus?.warning == "Storage unavailable.")
     }
 
     @Test func onlyCriticalMemoryPressureFlagsAnIdleMac() throws {
@@ -628,7 +637,7 @@ struct HostSettingsTests {
             details: .init(cpuCount: 6, memoryBytes: 1024, volumeFreeBytes: 2_000_000_000, volumeUUID: volume,
                            guest: nil, hostSample: .init(time: .now, clock: nil, cpu: nil, memory: nil), hosted: true))
         let window = HostWindowModel(settings: host)
-        func warning() -> String? { window.sidebarGroups.last?.rows.last?.warning }
+        func warning() -> String? { window.sidebarGroups.last?.rows.last?.status?.warning }
         let jobs = Int64(4_000_000_000).formatted(.byteCount(style: .decimal))
         let vm = Int64(2_000_000_000).formatted(.byteCount(style: .decimal))
         let jobWarning = "Job storage is low on space (\(jobs) free). Remove unused files."
@@ -727,7 +736,7 @@ struct HostSettingsTests {
         let combined = RunnerActivity(sample: sample, report: HostSettingsReport(host))
         #expect(combined.title == "Idle · VM needs attention · 1 VM ready")
         #expect(combined.status.warning == "Could not check GitHub runners. A public VM needs attention.")
-        #expect(combined.sidebarWarning == combined.status.warning)
+        #expect(combined.sidebarStatus == combined.status)
     }
 
     @Test func publicRunnerReadinessRequiresIndividualVMReports() {
@@ -847,10 +856,10 @@ struct HostSettingsTests {
         let idle = RunnerActivity(sample: nil, report: healthy)
         #expect(idle.status.symbol == healthy.stateSymbol)
         #expect(idle.title == "Idle")
-        #expect(window.sidebarGroups.flatMap(\.rows).allSatisfy { $0.warning == nil })
+        #expect(window.sidebarGroups.flatMap(\.rows).allSatisfy { $0.status == nil })
         host.setPaused(true)
         #expect(RunnerActivity(sample: nil, report: HostSettingsReport(host)).status.symbol == "pause.circle.fill")
-        #expect(window.sidebarGroups.last?.rows.last?.warning == nil)
+        #expect(window.sidebarGroups.last?.rows.last?.status == nil)
         #expect(HostSettingsReport(host).admissionMessage == "Runner services stop after the jobs that they run, and no new jobs start.")
         host.setPaused(false)
         host.runners += [runner("E", .failed), runner("F", .stopped), runner("G", .starting, error: "Invalid settings."),
@@ -860,12 +869,12 @@ struct HostSettingsTests {
         #expect(report.runnerServiceWarning == "4 GitHub runners need attention.")
         #expect(activity.title == "Idle")
         #expect(activity.status.symbol == "exclamationmark.triangle.fill")
-        #expect(window.sidebarGroups.last?.rows.last?.warning == report.runnerServiceWarning)
-        #expect(window.sidebarGroups.first?.rows.last?.warning == nil)
+        #expect(window.sidebarGroups.last?.rows.last?.status?.warning == report.runnerServiceWarning)
+        #expect(window.sidebarGroups.first?.rows.last?.status == nil)
         host.runners = []
         host.runnerScanError = "Could not read the folder."
         #expect(HostSettingsReport(host).runnerServiceWarning == "Could not check GitHub runners.")
-        #expect(window.sidebarGroups.last?.rows.last?.warning == "Could not check GitHub runners.")
+        #expect(window.sidebarGroups.last?.rows.last?.status?.warning == "Could not check GitHub runners.")
         let offline = RunnerActivity(sample: sample, report: nil, connection: .notFound)
         #expect(offline.title == "Idle")
         #expect(offline.status.symbol == "questionmark.circle")
@@ -1272,7 +1281,7 @@ struct HostSettingsTests {
         #expect(failed.title == unavailable.poolError)
         #expect(failed.status.warning == nil)
         #expect(failed.status.symbol == "exclamationmark.triangle.fill")
-        #expect(failed.sidebarWarning == unavailable.poolError)
+        #expect(failed.sidebarStatus?.warning == unavailable.poolError)
         try FileManager.default.removeItem(at: root)
     }
 

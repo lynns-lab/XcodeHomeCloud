@@ -13,7 +13,7 @@ struct SidebarRow: Equatable {
     let pane: AnyHashable
     let title: String
     let icon: Icon
-    var warning: String?
+    var status: RunnerStatus?
 }
 
 /// Rows of a sidebar under one heading, or at its top without one.
@@ -30,10 +30,10 @@ struct SidebarGroup: Equatable {
             SidebarRow(pane: pane(.repositories(.publicRunners)), title: "Public", icon: .symbol("globe")),
         ])
         let overview = SidebarRow(pane: pane(.runners), title: "All Runners", icon: HostPane.runners.icon)
-        let first = SidebarRow(pane: pane(.mac), title: name, icon: HostPane.mac.icon, warning: activity.sidebarWarning)
+        let first = SidebarRow(pane: pane(.mac), title: name, icon: HostPane.mac.icon, status: activity.sidebarStatus)
         let runners = managed.listedMacs.map { mac in
             SidebarRow(pane: pane(.managedMac(mac.id)), title: mac.name, icon: HostPane.mac.icon,
-                       warning: runner(mac).sidebarWarning)
+                       status: runner(mac).sidebarStatus)
         }
         return [repositories, SidebarGroup(title: "Runners", rows: [overview, first] + runners)]
     }
@@ -217,8 +217,6 @@ private final class SidebarCellView: NSTableCellView {
         icon.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 17, weight: .regular)
         icon.imageScaling = .scaleProportionallyDown
         title.lineBreakMode = .byTruncatingTail
-        warning.image = NSImage(systemSymbolName: "exclamationmark.triangle.fill", accessibilityDescription: nil)
-        warning.contentTintColor = .systemRed
         warning.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 11, weight: .regular)
         warning.setContentHuggingPriority(.required, for: .horizontal)
         warning.setContentCompressionResistancePriority(.required, for: .horizontal)
@@ -252,8 +250,10 @@ private final class SidebarCellView: NSTableCellView {
             image?.size = NSSize(width: 18, height: 18)
             icon.image = image
         }
-        warning.isHidden = row.warning == nil
-        toolTip = row.warning
-        setAccessibilityLabel([row.title, row.warning].compactMap { $0 }.joined(separator: ", "))
+        warning.image = row.status.flatMap { NSImage(systemSymbolName: $0.symbol, accessibilityDescription: nil) }
+        warning.contentTintColor = row.status?.color
+        warning.isHidden = row.status == nil
+        toolTip = row.status?.warning
+        setAccessibilityLabel([row.title, row.status?.warning].compactMap { $0 }.joined(separator: ", "))
     }
 }
