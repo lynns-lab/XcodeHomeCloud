@@ -274,12 +274,22 @@ final class ManagedMacsRelay {
         )
     }
 
-    /// - Parameter dashboard: The pairing of the dashboard that sent the request.
+    func stopPairing(from dashboard: UUID) {
+        if pairingAttempt?.dashboard == dashboard { pairing?.cancel() }
+    }
+
+    private let commands = UUID()
+
+    /// - Parameter requester: The authenticated dashboard, or nil for the local settings service.
     /// - Returns: The reply, and whether a Mac saved an edited job limit or runner labels, so that this host updates
     ///   its runners as it does after the change in its own pane for the Mac.
     func answer(
-        _ request: ManagedMacsRequest, from dashboard: HostPairing.ID, on host: HostSettingsModel
+        _ request: ManagedMacsRequest, from requester: HostPairing.ID?, on host: HostSettingsModel
     ) async -> (reply: HostLinkReply, registrationsChanged: Bool) {
+        if let requester, host.management.dashboard(requester) == nil {
+            return (.refused("The dashboard pairing changed."), false)
+        }
+        let dashboard = requester ?? commands
         let macs = host.managedMacs
 
         /// Changes a Mac's settings. When the Mac does not confirm the change, the dashboard shows what this host's own

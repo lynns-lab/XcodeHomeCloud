@@ -91,22 +91,24 @@ struct OverviewView: View {
             MacRolesSection(service: service)
             HostDashboardsSection(management: service.management)
             let pairing = window.pairing
-            if !pairing.macs.isEmpty || window.canPairHost || pairing.pairingMessage != nil {
+            if !pairing.macs.isEmpty || pairing.pairingMessage != nil || (pairing.grantedHost != nil && !window.showingPairedHost) {
                 Section("Dashboard on This Mac") {
+                    if let grant = pairing.grantedHost, window.manager?.remoteHost?.hostID != grant.hostID {
+                        LabeledContent(grant.name) { Button("Show Group") { window.showGroup() } }
+                    }
                     if let host = pairing.dashboardHost {
                         LabeledContent(host.name) {
-                            if window.showingPairedHost {
-                                Button("Show This Mac Only") { window.showThisMac() }
-                            } else {
+                            if window.manager?.pairingID != host.id {
                                 Button("Show Group") { window.showPairedHost() }
+                            } else if pairing.grantedHost == nil {
+                                Button("Show This Mac Only") { window.showThisMac() }
                             }
                         }
                     }
                     if let recovery = pairing.legacyHostMessage { Text(recovery) }
+                    if let message = pairing.managedHostPairingMessage { Text(message) }
                     if !pairing.macs.isEmpty {
                         DisconnectHostMenu(pairing: pairing)
-                    } else if window.canPairHost {
-                        Button("Pair Host…", action: window.pairHost)
                     }
                     if let message = pairing.pairingMessage { ErrorText(message) }
                 }

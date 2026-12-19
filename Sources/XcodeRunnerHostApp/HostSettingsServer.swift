@@ -40,7 +40,7 @@ final class HostSettingsRequestHandler: NSObject, HostSettingsBridgeProtocol {
     }
 
     nonisolated func pairing(_ request: Data, withReply reply: @escaping HostServiceReply) {
-        respond(to: request, with: reply) { (request: HostPairingRequest) in (try self.settings.answer(request), nil) }
+        respond(to: request, with: reply) { (request: HostPairingRequest) in (try await self.settings.answer(pairing: request), nil) }
     }
 
     nonisolated func settings(_ request: Data, withReply reply: @escaping HostServiceReply) {
@@ -70,9 +70,6 @@ final class HostSettingsRequestHandler: NSObject, HostSettingsBridgeProtocol {
             await followUp()
         }
     }
-
-    /// Names the commands on this Mac where a host tells its dashboards apart, as for the pairing that one starts.
-    private static let commands = UUID(uuidString: "00000000-0000-0000-0000-00000000C0DE")!
 
     /// Changes a setting for `xcode-runner host settings`, which reads the saved value afterwards.
     private func change(_ request: HostSettingsRequest) async throws -> (HostSettingsBridgeResponse, FollowUp?) {
@@ -107,7 +104,7 @@ final class HostSettingsRequestHandler: NSObject, HostSettingsBridgeProtocol {
         case .runs:
             return (.runs(await settings.operations.history.report()), nil)
         case .macs(let request):
-            let answer = await settings.managedMacsRelay.answer(request, from: Self.commands, on: settings)
+            let answer = await settings.managedMacsRelay.answer(request, from: nil, on: settings)
             // The limit is saved, and runners are registered for it after the answer.
             guard answer.registrationsChanged else { return (answer.reply, nil) }
             let followUp: FollowUp = { await settings.github.synchronize() }

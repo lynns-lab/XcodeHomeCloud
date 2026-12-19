@@ -32,12 +32,23 @@ final class RelayedMacs: MacList {
     let role = PairingRole.manager
     var pairedWith: MacReference { MacReference(name: hostName) }
     var relayIsOnline: Bool { hosts?.status(of: host) == .online }
-    var listedMacs: [ListedMac] { report?.macs.map { ListedMac(id: $0.id, name: $0.name) } ?? [] }
-    /// The dashboard pairing and the management pairing have unrelated IDs. Only the manager's
-    /// authenticated list identifies this service as one of its runners.
+    var listedMacs: [ListedMac] {
+        var macs = report?.macs.map { ListedMac(id: $0.id, name: $0.name) } ?? []
+        if let service = hosts?.dashboardJobs.localService, let id = localRunner(service),
+           !macs.contains(where: { $0.id == id }) {
+            macs.append(ListedMac(id: id, name: service.name))
+        }
+        return macs
+    }
+
+    /// A grant binds the manager to this pairing even before the first inventory reply.
+    /// Older dashboard pairings alone can only establish membership through that reply.
     func localRunner(_ service: HostManagement) -> UUID? {
-        guard let id = service.manager?.id, let mac = report?.macs.first(where: { $0.id == id }),
-              mac.hostID == nil || mac.hostID == service.hostID else { return nil }
+        guard let id = service.manager?.id else { return nil }
+        if let grant = service.grantedHost {
+            guard hosts?.mac(host)?.hostID == grant.hostID else { return nil }
+        } else if report?.macs.contains(where: { $0.id == id }) != true { return nil }
+        if let reported = report?.macs.first(where: { $0.id == id })?.hostID, reported != service.hostID { return nil }
         return id
     }
 

@@ -804,8 +804,7 @@ private struct WorkflowSetup: View {
     var body: some View {
         let report = model.workflowSettings
         if let manager = report?.managerName {
-            ContentUnavailableView("Managed by \(manager)", systemImage: "desktopcomputer",
-                description: Text("Pair your dashboard with \(manager) to view GitHub Actions."))
+            ContentUnavailableView("Managed by \(manager)", systemImage: "desktopcomputer")
         } else if report == nil {
             if model.connectionFailure != nil {
                 ContentUnavailableView("GitHub Actions unavailable", systemImage: "network.slash")
@@ -873,10 +872,6 @@ struct RunsView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            if let host = manager.managedBy {
-                Text("To see all runs in the group or start a new one, open XcodeHomeRunner on \(host).")
-                    .foregroundStyle(.secondary).padding()
-            }
             if let selection {
                 if let run = report?.runs.first(where: { $0.id == selection }) {
                     detail(run)

@@ -636,7 +636,7 @@ struct HostSettingsBridgeTests {
         defer { server.stop() }
         /// Lists the Mac as found on the network once the host looks for Macs, while it waits for a managing host.
         func find() async throws {
-            _ = try managed.answer(.allow(.manager))
+            _ = try await managed.answer(pairing: .allow(.manager))
             try await waitUntil { managed.management.pairingWindow?.port != nil && host.managedMacs.isDiscovering }
             host.managedMacs.pairableMacsChanged([.init(
                 id: UUID().uuidString, name: "Managed", endpoint: try local(managed.management.pairingWindow?.port)
@@ -654,7 +654,7 @@ struct HostSettingsBridgeTests {
         await #expect(throws: HostSettingsError.self) { _ = try await refused.value }
         #expect(host.managedMacs.macs.isEmpty)
         try await waitUntil { !host.managedMacs.isPairing }
-        _ = try managed.answer(.cancel)
+        _ = try await managed.answer(pairing: .cancel)
         // The Mac no longer advertises the wait that ended.
         host.managedMacs.pairableMacsChanged([])
 
@@ -665,7 +665,7 @@ struct HostSettingsBridgeTests {
             } otherCode: {
                 try await waitUntil { managed.management.pairingWindow?.request?.code != nil }
                 let macCode = try #require(managed.management.pairingWindow?.request?.code)
-                _ = try managed.answer(.confirm(code: try #require(shown.last)))
+                _ = try await managed.answer(pairing: .confirm(code: try #require(shown.last)))
                 return macCode
             }
         }

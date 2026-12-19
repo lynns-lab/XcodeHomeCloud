@@ -1317,7 +1317,7 @@ struct GitHubHostSettingsTests {
         let management = HostManagement(store: store, name: "Runner", advertises: false)
         model.management = management
         model.managementChanged()
-        management.stopManagement()
+        await management.stopManagement()
         guard case .refused(let reason) = await model.actions(in: 1, attempt: attempt) else { throw HostLinkError.unexpectedReply }
         #expect(reason.contains("rate limit"))
         #expect(await transport.requests.filter { $0.url?.path.hasPrefix(path) == true }.count == 2)

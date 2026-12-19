@@ -33,9 +33,12 @@ struct HostPairing: Codable, Equatable, Identifiable, Sendable {
     /// On a host, the dashboard that asked for this pairing, as `HostInstallation.dashboardID` identifies it. `nil`
     /// for a dashboard that sent none, as one that has not updated, and for every other pairing.
     var dashboardID: UUID?
+    // A rewrite of a different pairing must preserve the old PSK without accepting it.
+    private(set) var legacyKey: Data? = nil
     private enum CodingKeys: String, CodingKey {
         case id, name, dashboardID
         case key = "xWingKey"
+        case legacyKey = "key"
     }
 
     var needsPairing: Bool { key?.count != 32 }
@@ -61,6 +64,19 @@ struct HostPairing: Codable, Equatable, Identifiable, Sendable {
     }
 }
 
+/// Stored alongside one management pairing. Neither direction of that pairing uses this key.
+struct DashboardGrant: Codable, Equatable, Sendable {
+    let managementID: UUID
+    let managerID: UUID
+    let generation: UUID?
+    let id: UUID
+    let key: Data
+
+    func pairing(named name: String) -> HostPairing {
+        HostPairing(id: id, name: name, key: key)
+    }
+}
+
 /// A request from a managing host or a dashboard to a Mac paired with it.
 enum HostLinkRequest: Codable, Sendable {
     case fetchPackage(PackageFetch)
@@ -83,6 +99,7 @@ enum HostLinkRequest: Codable, Sendable {
     case simulatorRuntimes(SimulatorRuntimeRequest, mac: HostPairing.ID?)
     case settings(HostSettingsRequest)
     case syncJobOptions(HostJobOptions)
+    case installDashboardGrant(DashboardGrant)
     case github(GitHubRequest)
     case macs(ManagedMacsRequest)
     case runners(RunnerRequest)
@@ -351,6 +368,8 @@ enum HostLinkReply: Codable, Sendable {
     case packageData(Data)
     case packageEnd
     case settings(HostSettingsReport)
+    /// Only a native host answers its manager with this receipt. It is not part of a settings report.
+    case nativeSettings(HostSettingsReport, hostID: UUID, generation: UUID?, installed: UUID?)
     case github(GitHubReport)
     case macs(ManagedMacsReport)
     case operation(RemoteOperationEvent)
@@ -513,7 +532,7 @@ enum HostLink {
     /// The TXT record key of both services holding `version`, so a Mac can tell before it connects.
     static let versionKeyName = "version"
     /// Increment whenever the protocol changes. Each connection requires an exact match.
-    static let version = 51
+    static let version = 52
 
     private struct Greeting: Codable, Sendable {
         let version: Int

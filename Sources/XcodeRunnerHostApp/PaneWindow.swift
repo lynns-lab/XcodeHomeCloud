@@ -254,7 +254,9 @@ private struct WindowStatus: View {
         let removal = pairing.removalNotice
         let issues = model.issues
         VStack(alignment: .leading, spacing: 4) {
-            if let message = removal ?? issues.first {
+            if removal == nil, let waiting = model.manager?.waitingForGroup, issues == [waiting] {
+                Text(waiting).lineLimit(3).foregroundStyle(.secondary).help(waiting)
+            } else if let message = removal ?? issues.first {
                 HStack(spacing: 4) {
                     Image(systemName: "exclamationmark.triangle").foregroundStyle(.orange)
                     let title = if removal != nil { "Check disconnection" }

@@ -606,7 +606,9 @@ final class HostSettingsModel {
     @ObservationIgnored lazy var distribution = DistributionManager(root: installation.hostRoot.appending(path: "Distribution"), service: LocalDistributionService(settings: self))
 
     var activeRuns: RunReport {
-        RunReport(runs: operations.history.unfinishedRuns, distributions: distribution.ledger.runs.filter { $0.stage.inProgress })
+        var report = RunReport(runs: operations.history.unfinishedRuns, distributions: distribution.ledger.runs.filter { $0.stage.inProgress })
+        managedMacs.identifySubmitters(in: &report)
+        return report
     }
 
     func workFromManager(excluding submissions: [UUID] = []) -> InterruptedWork {

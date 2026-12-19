@@ -342,7 +342,11 @@ extension MacConnection {
         case .notFound:
             "\(macName) appears here while XcodeHomeRunner runs on it and \(sameNetwork). \(endedElsewhere)"
         case .rejected:
-            "\(macName) no longer accepts \(pairedWith.object). Remove it, then pair again."
+            if viaManagement {
+                "\(macName) no longer accepts this Mac. \(endedElsewhere)"
+            } else {
+                "\(macName) no longer accepts \(pairedWith.object). Remove it, then pair again."
+            }
         case .incompatible(let mismatch):
             "\(mismatch.explanation(of: macName, for: pairedWith)) The pairing is kept, and the Macs connect again after the update."
         case .unreachable(let message): message
@@ -359,6 +363,8 @@ extension MacConnection {
     private var endedElsewhere: String {
         switch role {
         case .manager: "If you chose Stop Management on \(macName), remove it here."
+        case .dashboard where viaManagement:
+            "If you removed this runner on \(macName), choose Stop Management in Settings on this Mac."
         case .dashboard: "If you removed this Mac under Dashboards on \(macName), remove it here."
         }
     }

@@ -595,19 +595,6 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
         let logs = installation.logsDirectory
         self.logs = logs
         self.installation = installation
-        let settings = HostSettingsModel(installation: installation)
-        githubTimeline = settings.operations.timeline
-        self.settings = settings
-        self.transport = transport
-        self.authorization = authorization ?? { id, access in
-            switch try await settings.github.runnerAdmission(repositoryID: id, access: access) {
-            case .runnerGrant(let grant): return grant
-            case .completed where access != .connect: return nil
-            default: throw HostLinkError.unexpectedReply
-            }
-        }
-        dashboardPairing = PairedMacs(dashboardOf: installation)
-        dashboardPairing.dashboardJobs.localService = settings.management
         guard let executable = Bundle.main.executableURL else {
             throw ValidationError("Cannot locate the runner host executable.")
         }
@@ -625,6 +612,19 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
                 NSLocalizedDescriptionKey: "Another runner host already uses \(installation.hostRoot.path(percentEncoded: false))."
             ])
         }
+        let settings = HostSettingsModel(installation: installation)
+        githubTimeline = settings.operations.timeline
+        self.settings = settings
+        self.transport = transport
+        self.authorization = authorization ?? { id, access in
+            switch try await settings.github.runnerAdmission(repositoryID: id, access: access) {
+            case .runnerGrant(let grant): return grant
+            case .completed where access != .connect: return nil
+            default: throw HostLinkError.unexpectedReply
+            }
+        }
+        dashboardPairing = PairedMacs(dashboardOf: installation)
+        settings.management.attachDashboard(dashboardPairing)
         super.init()
         // Recover unfinished submissions as soon as this process owns the host.
         _ = settings.operations.history

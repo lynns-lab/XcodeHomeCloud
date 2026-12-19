@@ -22,6 +22,8 @@ struct HostRun: Codable, Identifiable, Sendable {
     var runner: String?
     /// The host's pairing with the managed runner. Local runs and older records have no pairing ID.
     var runnerID: HostPairing.ID?
+    /// Set on live reports only, while this runner's grant still owns the submission.
+    var submittingRunnerID: HostPairing.ID?
     var state: State = .queued
     var startedAt: Date?
     var finishedAt: Date?
@@ -94,7 +96,10 @@ struct RunReport: Codable, Sendable {
         // Archives and older runs record only the runner's name. Warn for every possible match.
         for run in runs {
             let matches = run.runnerID.map { $0 == runner.id } ?? (run.runner == runner.name)
-            if matches { work.include(run) }
+            if matches || run.submittingRunnerID == runner.id {
+                work.include(run)
+                if !matches { work.includesOtherRunners = true }
+            }
         }
         for run in distributions ?? [] where run.stage == .building && run.runner == runner.name {
             work.include(run)
@@ -112,6 +117,7 @@ struct InterruptedWork {
     var uploads = 0
     var githubJobs = 0
     var vmJobs = 0
+    var includesOtherRunners = false
 
     mutating func include(_ run: HostRun) {
         guard run.finishedAt == nil else { return }
@@ -139,9 +145,9 @@ struct InterruptedWork {
             let suffix = location.map { " on \($0)" } ?? ""
             sentences.append("\(count) \(name)\(count == 1 ? "" : "s")\(suffix) \(verb) stop.")
         }
-        stop(runs, "run", location: mac)
+        stop(runs, "run", location: includesOtherRunners ? nil : mac)
         if queued > 0 { sentences.append("\(queued) queued \(queued == 1 ? "run" : "runs") \(verb) be cancelled.") }
-        stop(transfers, "result transfer", location: mac)
+        stop(transfers, "result transfer", location: includesOtherRunners ? nil : mac)
         stop(archives, "archive", location: mac)
         stop(uploads, "TestFlight upload")
         stop(githubJobs, "GitHub Actions job", location: "this Mac")
@@ -153,6 +159,7 @@ struct InterruptedWork {
 extension HostSettingsModel {
     func runReport() async -> RunReport {
         var report = await operations.history.report()
+        managedMacs.identifySubmitters(in: &report)
         let deliveries = distribution.history(settings: self)
         if !deliveries.isEmpty { report.distributions = deliveries }
         if let warning = distribution.issue {

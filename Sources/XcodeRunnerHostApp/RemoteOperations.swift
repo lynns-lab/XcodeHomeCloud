@@ -1337,6 +1337,9 @@ extension HostSettingsModel {
         reply: @escaping @Sendable (HostLinkReply) async throws -> Void
     ) async throws {
         do {
+            if includingManagedMacs, management.dashboard(dashboard) == nil {
+                throw HostSettingsError("The dashboard pairing changed.")
+            }
             let (request, activity) = try operations.resumeDispatch(operation, from: dashboard)
             defer { withExtendedLifetime(activity) {} }
             if request?.dispatching == true {

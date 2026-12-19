@@ -358,10 +358,7 @@ extension VMImage {
             throw HostSettingsError("Stop the native host before serving public VMs on this Mac.")
         }
         let store = KeychainSecretStore.managingHost(hostRoot: installation.hostRoot)
-        guard let data = try store.read(),
-              let manager = try JSONDecoder().decode(HostManagement.Record.self, from: data).manager else {
-            throw HostSettingsError("Pair this Mac with a managing host first.")
-        }
+        let manager = try HostManagement.dedicatedManager(in: store)
         let path = VMDeployment.storageRecord(initial, repositoryID: repositoryID, pairing: manager.id, installation: installation)
         let storage = try VMStorage(initial: initial, record: path)
         try await serve(storage: storage, repositoryID: repositoryID, manager: manager, pairing: manager.id, settings: nil)
