@@ -87,7 +87,7 @@ enum ManagerSource {
         switch self {
         case .local(let settings): settings.managedMacs.settingsSyncErrors()
         case .remote(let hosts, let host):
-            [hosts.answer(of: host.id)?.settings.githubError].compactMap { $0 }
+            [hosts.settings(of: host.id)?.githubError].compactMap { $0 }
         }
     }
 

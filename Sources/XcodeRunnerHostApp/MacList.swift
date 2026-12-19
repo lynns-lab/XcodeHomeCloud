@@ -40,6 +40,7 @@ protocol MacList: AnyObject, Observable {
     var pairedWith: MacReference { get }
     var relayIsOnline: Bool { get }
     var listedMacs: [ListedMac] { get }
+    /// A problem reading the list or its reports. Changes report their errors at the affected control.
     var paneMessage: String? { get }
     func nativeStatus(of id: HostPairing.ID) -> PairedMacs.Status
     func settings(of id: HostPairing.ID) -> PairedMacSettings?
@@ -78,7 +79,7 @@ protocol MacList: AnyObject, Observable {
     /// Pairs with a waiting Mac. The pairing finishes after the person confirms `codeConfirmation` with
     /// `confirmCode()` and allows the pairing on the Mac.
     func pair(with id: WaitingMac.ID) async throws -> ListedMac
-    func confirmCode()
+    func confirmCode() async throws
 }
 
 extension MacList {

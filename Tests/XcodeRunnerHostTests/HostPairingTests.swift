@@ -440,6 +440,7 @@ struct HostPairingTests {
                 try await reply(await manager.github.answer(.read))
                 guard case .macs(.read) = try await next() else { throw HostLinkError.unexpectedReply }
             case .macs(.read): break
+            case .macs(.remove): return try await reply(.refused("Could not remove Runner"))
             case .macs(.listRunners):
                 if fails.withLock({ $0 }) { return try await reply(.refused("Capacity unavailable")) }
                 slots = RunnerSlots(state: "unknown", reason: "Timed out")
@@ -457,6 +458,11 @@ struct HostPairingTests {
         window.start()
         defer { window.stop() }
         try await waitUntil { window.sidebarGroups.last?.rows.last?.status?.warning == "Could not check runner capacity." }
+        let pane = try #require(window.panes?.runner(runner))
+        pane.remove()
+        try await waitUntil { !pane.isRemoving }
+        #expect(pane.removalError == "Could not remove Runner")
+        #expect(window.issues.isEmpty)
         fails.withLock { $0 = true }
         window.refresh()
         try await waitUntil { window.inventoryFailure != nil }
@@ -994,6 +1000,20 @@ struct HostPairingTests {
         #expect(window.runnerSamples?.isEmpty == true)
     }
 
+    @Test func failedPauseStaysWithTheRunnerControl() throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let manager = managedMac(at: root)
+        let window = serviceWindow(manager, pane: .overview)
+        manager.hostState = .stopping
+        manager.setPaused(true)
+        let error = try #require(manager.pauseError)
+        #expect(window.issues.isEmpty)
+        window.pane = .settings(.mac)
+        #expect(window.panes?.mac.pauseError == error)
+        #expect(window.issues.isEmpty)
+    }
+
     @Test func dashboardRefreshKeepsEarlierRepliesWhenTheLastReadFails() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -1001,7 +1021,13 @@ struct HostPairingTests {
         let dashboard = PairedMacs(store: MemorySecretStore(), name: "Dashboard", role: .dashboard, browses: false)
         let shown = try await pair(dashboard, with: host.management)
         let (server, endpoint) = try await listener(key: shown.pairing.symmetricKey, identity: shown.id.uuidString) { request, reply, next in
-            guard case .settings(.read) = request else { throw HostLinkError.unexpectedReply }
+            switch request {
+            case .runs: return try await reply(.refused("No history on this manager"))
+            case .macs(.listRunners): return try await reply(.refused("Capacity unavailable"))
+            case .macs(.read): return try await reply(.refused("Runner settings unavailable"))
+            case .settings(.read): break
+            default: throw HostLinkError.unexpectedReply
+            }
             try await reply(await host.answer(.read))
             guard case .github(.read) = try await next() else { throw HostLinkError.unexpectedReply }
             try await reply(await host.github.answer(.read))
@@ -1018,6 +1044,12 @@ struct HostPairingTests {
         window.start()
         #expect(window.loadingRuns(in: []))
         #expect(!window.waitingForManager)
+        await dashboard.macsManaged(by: shown.id).refresh(UUID())
+        try await waitUntil { window.inventoryFailure != nil && window.browser.failure != nil }
+        #expect(window.issues == ["Inventory unavailable", "Capacity unavailable", "No history on this manager", "Runner settings unavailable"])
+        dashboard.browsingStateChanged(.waiting(.posix(.ENETDOWN)))
+        #expect(window.manager?.location == nil)
+        #expect(window.issues.contains("No history on this manager"))
         window.stop()
         await host.management.shutDown()
         await dashboard.shutDown()
@@ -3170,7 +3202,7 @@ struct HostPairingTests {
             try await waitUntil { relay.waitingMacs.first?.id == id }
             let pairing = Task { try await relay.pair(with: id) }
             try await waitUntil { relay.codeConfirmation != nil && mac.management.pairingWindow?.request?.code != nil }
-            relay.confirmCode()
+            try await relay.confirmCode()
             mac.management.allowPairing()
             let added = try await pairing.value
             #expect(added.id != original.id)
@@ -4187,7 +4219,7 @@ struct HostPairingTests {
         #expect(host.managedMacsRelay.report(for: anotherDashboard, on: host).codeConfirmation == nil)
         _ = await host.managedMacsRelay.answer(.confirmCode(attempt: attempt), from: anotherDashboard, on: host)
         #expect(host.managedMacs.codeConfirmation?.isConfirmed == false)
-        macs.confirmCode()
+        sheet.confirmCode()
         other.allowPairing()
         let added = try await adding.value
         #expect(added.name == "Other")

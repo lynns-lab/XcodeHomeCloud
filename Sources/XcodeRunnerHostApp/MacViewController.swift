@@ -517,7 +517,7 @@ private struct RemovalSection: View {
 
     var body: some View {
         // A settings refresh can lose contact with the host while we check for runs.
-        if model.canRemove || model.checkingRemoval || model.removalMessage != nil { section }
+        if model.canRemove || model.checkingRemoval || model.removalMessage != nil || model.removalError != nil { section }
     }
 
     private var section: some View {
@@ -526,9 +526,10 @@ private struct RemovalSection: View {
                 Spacer()
                 if model.checkingRemoval { ProgressView("Checking runs…").controlSize(.small) }
                 Button(model.isRemoving ? "Removing…" : "Remove Mac…", role: .destructive) { model.checkRemoval() }
-                    .disabled(model.checkingRemoval || model.isRemoving)
+                    .disabled(!model.canRemove || model.checkingRemoval || model.isRemoving)
                     .accessibilityIdentifier("remove-mac")
             }
+            if let error = model.removalError { ErrorText(error) }
         } footer: {
             Text("If \(mac.name) can’t be reached, finish disconnecting on that Mac. Runner services on \(mac.name) keep running.")
         }

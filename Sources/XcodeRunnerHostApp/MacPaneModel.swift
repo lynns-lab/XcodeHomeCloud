@@ -11,8 +11,6 @@ struct MacConnection {
     let role: PairingRole
     /// The Mac that is paired with it: this Mac, or the host that a dashboard reaches it through.
     let pairedWith: MacReference
-    /// A refused change or pairings that could not be read.
-    let message: String?
 
     @MainActor
     init(of mac: ListedMac, in macs: any MacList) {
@@ -21,7 +19,6 @@ struct MacConnection {
         settingsReadAt = status == .online ? nil : macs.settings(of: mac.id)?.readAt
         role = macs.role
         pairedWith = macs.pairedWith
-        message = macs.paneMessage
     }
 }
 
@@ -446,6 +443,8 @@ final class MacPaneModel: PaneSaving {
         if let vm = paired?.publicVM, vm.state != .offline { return nil }
         return listedMac
     }
+
+    var removalError: String? { paired?.removalError }
 
     var canRemove: Bool { removalCandidate != nil && relayAnswers }
 

@@ -624,32 +624,16 @@ final class DashboardWindowModel {
     }
 
     var issues: [String] {
-        guard let manager, let panes else { return [pairing.paneMessage].compactMap { $0 } }
-        var messages: [String?] = []
-        if let failure = connectionFailure {
-            messages += [manager.connection?.explanation ?? failure, manager.connection?.message]
-        } else {
-            messages += [inventoryFailure, browser.failure, manager.managedMacs.paneMessage]
-            if showingPairedHost { messages.append(pairing.paneMessage) }
-        }
+        guard let manager, let panes else { return [] }
+        var messages: [String?] = [connectionFailure, inventoryFailure, browser.failure, manager.managedMacs.paneMessage]
         switch shownPane {
         case .runs, .settings(.runners):
             messages.append(browser.report?.warning)
-        case .settings(.overview), .settings(.repositories):
-            messages += manager.notices
-            if shownPane == .settings(.overview), let service {
-                let management = service.management
-                messages += [management.errorMessage, service.managedMacs.paneMessage, service.pauseError]
-                if management.manager == nil, management.pairingWindow == nil { messages.append(management.pairingMessage) }
-                if !showingPairedHost { messages.append(pairing.paneMessage) }
-            }
         case .settings(.mac):
-            if connectionFailure == nil { messages.append(panes.mac.activityError) }
+            messages.append(panes.mac.activityError)
         case .settings(.managedMac(let id)):
             let runner = panes.runner(id)
-            if connectionFailure == nil || id == panes.localRunner {
-                messages += [runner.connection?.explanation, runner.activityError]
-            }
+            messages += [runner.connection?.explanation, runner.activityError]
         default: break
         }
         var seen = Set<String>()
@@ -688,8 +672,9 @@ final class DashboardWindowModel {
         guard let address = manager.location else {
             if location != nil { stopReads() }
             if let message = connectionFailure {
-                inventoryFailure = message
-                browser.failure = message
+                // Keep independent failures until the corresponding read succeeds.
+                if inventoryFailure == nil { inventoryFailure = message }
+                if browser.failure == nil { browser.failure = message }
             }
             return
         }
@@ -1221,6 +1206,7 @@ struct NoMacsView: View {
                 Text("On the host Mac, open XcodeHomeRunner → Settings → Dashboards and choose Allow Dashboard…")
                 Text("Within five minutes, choose Pair Host here. Check the code on both Macs, then select Runs and click + in the toolbar.")
             }
+            if let message = pairing.pairingMessage { ErrorText(message) }
         } actions: {
             if pairing.hasLegacyHosts {
                 DisconnectHostMenu(pairing: pairing)

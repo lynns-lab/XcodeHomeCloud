@@ -38,6 +38,11 @@ struct MacRolesSection: View {
                         .font(.callout).foregroundStyle(.secondary)
                 }
             }
+            if management.pairingWindow == nil, let message = management.pairingMessage, message != management.errorMessage {
+                Text(message).font(.callout).foregroundStyle(.secondary)
+            }
+            if let error = management.errorMessage { ErrorText(error) }
+            if let message = service.managedMacs.pairingMessage { ErrorText(message) }
             Toggle(isOn: Binding(get: { isRunner }, set: { service.setPaused(!$0) })) {
                 Text("Runner")
                 Text("Runs jobs on this Mac.")
@@ -47,6 +52,7 @@ struct MacRolesSection: View {
                 Text("This Mac is paused. Its runner services stop after the jobs that they run, and its runners stay registered and appear offline on GitHub.")
                     .font(.callout).foregroundStyle(.secondary)
             }
+            if let error = service.pauseError { ErrorText(error) }
         } header: {
             Text("This Mac · Roles")
         } footer: {

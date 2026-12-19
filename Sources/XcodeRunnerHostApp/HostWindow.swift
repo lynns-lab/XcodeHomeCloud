@@ -71,7 +71,7 @@ extension ManagerSource {
         case .online: return nil
         case .checking: return hosts.paneMessage
         case .unreachable(let reason): return reason
-        default: return hosts.paneMessage ?? status.title
+        default: return connection?.explanation ?? status.title
         }
     }
 

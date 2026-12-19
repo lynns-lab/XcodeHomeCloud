@@ -64,6 +64,9 @@ struct OverviewView: View {
                 }
             }
             .disabled(model.connection != nil)
+            if !model.manager.notices.isEmpty {
+                Section { ForEach(model.manager.notices, id: \.self) { ErrorText($0) } }
+            }
         }
         .formStyle(.grouped)
         .onChange(of: model.github?.accountLogin) {
@@ -78,7 +81,7 @@ struct OverviewView: View {
             MacRolesSection(service: service)
             HostDashboardsSection(management: service.management)
             let pairing = window.pairing
-            if !pairing.macs.isEmpty || window.canPairHost {
+            if !pairing.macs.isEmpty || window.canPairHost || pairing.pairingMessage != nil {
                 Section("Dashboard on This Mac") {
                     if let host = pairing.dashboardHost {
                         LabeledContent(host.name) {
@@ -95,11 +98,15 @@ struct OverviewView: View {
                     } else if window.canPairHost {
                         Button("Pair Host…", action: window.pairHost)
                     }
+                    if let message = pairing.pairingMessage { ErrorText(message) }
                 }
             }
         }
         if let login = window.login {
-            Section("This Mac") { DashboardLoginToggle(login: login) }
+            Section("This Mac") {
+                DashboardLoginToggle(login: login)
+                if let message = window.pairing.pairingMessage { ErrorText(message) }
+            }
             if let setup = login.setup {
                 ThisMacSection(setup: setup, window: window)
             }
