@@ -123,7 +123,7 @@ struct ActionStatus: View {
     }
 }
 
-struct ActionNotice {
+private struct ActionNotice {
     private var staleRead: Date?
 
     mutating func update(readAt: Date?, interval: TimeInterval, at date: Date) -> Date? {
@@ -136,10 +136,10 @@ struct ActionNotice {
         return Date(timeIntervalSinceReferenceDate: freshThrough.timeIntervalSinceReferenceDate.nextUp)
     }
 
-    func message(nextCheck: Date?, multiple: Bool = false) -> String? {
+    func message(nextCheck: Date?) -> String? {
         guard let staleRead else { return nil }
         let time = staleRead.formatted(date: .omitted, time: .shortened)
-        var message = multiple ? "The oldest GitHub Actions results are from \(time)." : "GitHub Actions last checked at \(time)."
+        var message = "GitHub Actions last checked at \(time)."
         if let nextCheck {
             message += " Next check at \(nextCheck.formatted(date: .omitted, time: .shortened))."
         }
@@ -402,7 +402,6 @@ private struct ActionRunDetails: View {
                 ActionJobGraphView(layout: layout, details: details) {
                     runHeader
                     Text("Jobs").font(.headline).foregroundStyle(.secondary).padding(.top, 6)
-                    notices
                 }
             } else {
                 ScrollViewReader { proxy in
@@ -418,6 +417,11 @@ private struct ActionRunDetails: View {
                     .frame(minHeight: 110, idealHeight: layout == nil ? nil : 200, maxHeight: .infinity)
             }
         }
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            notices
+                .font(.callout).controlSize(.small)
+                .frame(maxWidth: .infinity).frame(height: 32)
+        }
     }
 
     private var runHeader: some View {
@@ -432,21 +436,17 @@ private struct ActionRunDetails: View {
         }
     }
 
-    @ViewBuilder private var notices: some View {
-        if let notice = details.actionNotice {
-            Text(notice).font(.callout).foregroundStyle(.secondary)
-        }
-        if let notice = details.dependencies?.notice {
-            Text(notice).font(.callout).foregroundStyle(.secondary)
-        }
-        if let failure {
-            Label("Couldn’t load jobs", systemImage: "exclamationmark.triangle")
-            Text(failure).textSelection(.enabled)
-            Button("Try Again", action: retry)
-        } else if details.jobs == nil && details.isWatching {
-            ProgressView("Reading GitHub Actions…")
-        } else if details.jobs?.isEmpty == true {
-            Text("No jobs for this attempt yet.").foregroundStyle(.secondary)
+    private var notices: some View {
+        let messages = [failure, details.actionNotice, details.dependencies?.notice].compactMap { $0 }
+        return HStack {
+            if let message = messages.first {
+                StatusDetails(title: failure == nil ? message : "Couldn’t load jobs", messages: messages)
+                if failure != nil { Button("Try Again", action: retry) }
+            } else if details.jobs == nil && details.isWatching {
+                ProgressView("Reading GitHub Actions…")
+            } else if details.jobs?.isEmpty == true {
+                Text("No jobs for this attempt yet.").foregroundStyle(.secondary)
+            }
         }
     }
 
@@ -456,7 +456,6 @@ private struct ActionRunDetails: View {
         })) {
             runHeader.selectionDisabled()
             Section("Jobs") {
-                notices.selectionDisabled()
                 ForEach(details.jobs ?? []) { job in
                     ActionJobRow(job: job).tag(job.id)
                 }
@@ -600,6 +599,6 @@ private struct ActionRunPreview: View {
     ActionRunPreview().frame(width: 1040, height: 680)
 }
 #Preview("Workflow Jobs at Minimum Width") {
-    ActionRunPreview().frame(width: 290, height: 680)
+    ActionRunPreview().frame(width: 320, height: 680)
 }
 #endif

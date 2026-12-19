@@ -12,8 +12,6 @@ struct MacConnection {
     let viaManagement: Bool
     /// The Mac that is paired with it: this Mac, or the host that a dashboard reaches it through.
     let pairedWith: MacReference
-    /// A refused change or pairings that could not be read.
-    let message: String?
 
     @MainActor
     init(of mac: ListedMac, in macs: any MacList) {
@@ -23,8 +21,6 @@ struct MacConnection {
         role = macs.role
         pairedWith = macs.pairedWith
         viaManagement = (macs as? PairedMacs)?.grantedHost?.id == mac.id
-        let problem = macs.paneMessage
-        message = if case .unreachable(let reason) = status, reason == problem { nil } else { problem }
     }
 }
 
@@ -450,6 +446,8 @@ final class MacPaneModel: PaneSaving {
         if case .listed(let macs as PairedMacs, let id) = source, macs.grantedHost?.id == id { return nil }
         return listedMac
     }
+
+    var removalError: String? { paired?.removalError }
 
     var canRemove: Bool { removalCandidate != nil && relayAnswers }
 

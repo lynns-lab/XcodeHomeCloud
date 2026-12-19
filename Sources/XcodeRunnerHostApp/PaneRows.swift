@@ -320,7 +320,7 @@ private extension HostState {
     }
 }
 
-/// Whether a paired Mac answers and, while it does not, when its settings were last read.
+/// The connection row keeps its place when a paired Mac stops responding.
 @MainActor
 struct MacConnectionRows: View {
     let connection: MacConnection
@@ -333,42 +333,39 @@ struct MacConnectionRows: View {
                 Image(systemName: connection.status.systemImage).foregroundStyle(Color(nsColor: connection.status.tint))
             }
         }
-        switch connection.status {
+    }
+}
+
+extension MacConnection {
+    var explanation: String? {
+        switch status {
         case .notFound:
-            Text("\(connection.macName) appears here while XcodeHomeRunner runs on it and \(sameNetwork). \(endedElsewhere)")
-                .font(.callout).foregroundStyle(.secondary)
+            "\(macName) appears here while XcodeHomeRunner runs on it and \(sameNetwork). \(endedElsewhere)"
         case .rejected:
-            if connection.viaManagement {
-                Text("\(connection.macName) no longer accepts this Mac. \(endedElsewhere)")
-                    .font(.callout).foregroundStyle(.secondary)
+            if viaManagement {
+                "\(macName) no longer accepts this Mac. \(endedElsewhere)"
             } else {
-                Text("\(connection.macName) no longer accepts \(connection.pairedWith.object). Remove it, then pair again.")
-                    .font(.callout).foregroundStyle(.secondary)
+                "\(macName) no longer accepts \(pairedWith.object). Remove it, then pair again."
             }
         case .incompatible(let mismatch):
-            Text("\(mismatch.explanation(of: connection.macName, for: connection.pairedWith)) The pairing is kept, and the Macs connect again after the update.")
-                .font(.callout).foregroundStyle(.secondary)
-        case .unreachable(let message): ErrorText(message)
-        case .checking, .online: EmptyView()
+            "\(mismatch.explanation(of: macName, for: pairedWith)) The pairing is kept, and the Macs connect again after the update."
+        case .unreachable(let message): message
+        case .checking, .online: nil
         }
-        if let readAt = connection.settingsReadAt {
-            LabeledContent("Settings last read") { Text(readAt, format: .dateTime) }
-        }
-        if let message = connection.message { ErrorText(message) }
     }
 
     /// Where the Mac has to be for the Mac that is paired with it to find it.
     private var sameNetwork: String {
-        connection.pairedWith.name.map { "it is on the same local network as \($0)" } ?? "both Macs are on the same local network"
+        pairedWith.name.map { "it is on the same local network as \($0)" } ?? "both Macs are on the same local network"
     }
 
     /// What to do here when the pairing was ended on the other Mac.
     private var endedElsewhere: String {
-        switch connection.role {
-        case .manager: "If you chose Stop Management on \(connection.macName), remove it here."
-        case .dashboard where connection.viaManagement:
-            "If you removed this runner on \(connection.macName), choose Stop Management in Settings on this Mac."
-        case .dashboard: "If you removed this Mac under Dashboards on \(connection.macName), remove it here."
+        switch role {
+        case .manager: "If you chose Stop Management on \(macName), remove it here."
+        case .dashboard where viaManagement:
+            "If you removed this runner on \(macName), choose Stop Management in Settings on this Mac."
+        case .dashboard: "If you removed this Mac under Dashboards on \(macName), remove it here."
         }
     }
 }

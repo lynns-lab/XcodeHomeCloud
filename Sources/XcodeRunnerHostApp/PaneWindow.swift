@@ -210,28 +210,77 @@ extension PaneSaving {
     var isSaving: Bool { saveProgress != nil }
 }
 
-private struct PaneStatus: View {
+private struct SaveProgress: View {
     let saving: (any PaneSaving)?
-    let window: DashboardWindowModel?
 
     var body: some View {
-        VStack(spacing: 0) {
-            if let progress = saving?.saveProgress {
-                ProgressView(value: progress.total > 1 ? Double(progress.completed) : nil, total: Double(progress.total))
-                    .progressViewStyle(.linear)
-                    .controlSize(.mini)
-                    .accessibilityLabel("Saving")
-            }
-            if let pairing = window?.noticePairing, let notice = pairing.removalNotice {
-                HStack {
-                    ErrorText(notice)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    Button("Dismiss") { pairing.dismissRemovalNotice() }
+        if let progress = saving?.saveProgress {
+            ProgressView(value: progress.total > 1 ? Double(progress.completed) : nil, total: Double(progress.total))
+                .progressViewStyle(.linear)
+                .controlSize(.mini)
+                .accessibilityLabel("Saving")
+        }
+    }
+}
+
+struct StatusDetails: View {
+    let title: String
+    let messages: [String]
+    @State private var showing = false
+
+    var body: some View {
+        let text = Text(messages.joined(separator: "\n\n"))
+            .font(.body).foregroundStyle(.primary).lineLimit(nil).textSelection(.enabled)
+        Button(title) { showing.toggle() }
+            .lineLimit(1)
+            .buttonStyle(.link)
+            .help(messages.joined(separator: "\n"))
+            .popover(isPresented: $showing) {
+                ViewThatFits(in: .vertical) {
+                    text.fixedSize(horizontal: false, vertical: true)
+                    ScrollView { text }
                 }
+                .frame(width: 320).frame(maxHeight: 220)
                 .padding()
             }
+    }
+}
+
+private struct WindowStatus: View {
+    let model: DashboardWindowModel
+
+    var body: some View {
+        let pairing = model.noticePairing
+        let removal = pairing.removalNotice
+        let issues = model.issues
+        VStack(alignment: .leading, spacing: 4) {
+            if removal == nil, let waiting = model.manager?.waitingForGroup, issues == [waiting] {
+                Text(waiting).lineLimit(3).foregroundStyle(.secondary).help(waiting)
+            } else if let message = removal ?? issues.first {
+                HStack(spacing: 4) {
+                    Image(systemName: "exclamationmark.triangle").foregroundStyle(.orange)
+                    let title = if removal != nil { "Check disconnection" }
+                        else if model.connectionFailure != nil { "Manager unavailable" }
+                        else { message }
+                    StatusDetails(title: title, messages: [removal].compactMap { $0 } + issues)
+                }
+                HStack {
+                    if removal == nil, let date = model.lastUpdate {
+                        Text("As of \(date.formatted(date: .omitted, time: .shortened))")
+                            .font(.caption).foregroundStyle(.secondary)
+                            .help(date.formatted())
+                    }
+                    Spacer(minLength: 0)
+                    if removal != nil {
+                        Button("Dismiss") { pairing.dismissRemovalNotice() }
+                    } else {
+                        Button("Try Again") { model.refresh() }
+                    }
+                }
+            }
         }
+        .lineLimit(1).controlSize(.small).font(.callout)
+        .frame(maxWidth: .infinity).frame(height: 46)
     }
 }
 
@@ -244,9 +293,7 @@ protocol SavingPaneViewController: NSViewController {
 /// The detail side of a window: the view controller of the pane that is selected in the sidebar.
 @MainActor
 final class PaneContainerViewController: NSViewController {
-    private let status = NSHostingView(rootView: PaneStatus(saving: nil, window: nil))
-    private var paneTop: NSLayoutConstraint?
-    private var showsNotice = false
+    private let status = NSHostingView(rootView: SaveProgress(saving: nil))
 
     override func loadView() {
         view = NSView()
@@ -261,9 +308,8 @@ final class PaneContainerViewController: NSViewController {
     }
 
     /// Shows a pane in place of the one shown before, with the progress of its saves under the toolbar.
-    func show(_ pane: NSViewController, window: DashboardWindowModel) {
-        status.rootView = PaneStatus(saving: (pane as? any SavingPaneViewController)?.saving, window: window)
-        paneTop?.isActive = false
+    func show(_ pane: NSViewController) {
+        status.rootView = SaveProgress(saving: (pane as? any SavingPaneViewController)?.saving)
         for child in children {
             child.view.removeFromSuperview()
             child.removeFromParent()
@@ -272,18 +318,11 @@ final class PaneContainerViewController: NSViewController {
         pane.view.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(pane.view, positioned: .below, relativeTo: status)
         NSLayoutConstraint.activate([
+            pane.view.topAnchor.constraint(equalTo: view.topAnchor),
             pane.view.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             pane.view.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             pane.view.bottomAnchor.constraint(equalTo: view.bottomAnchor),
         ])
-    }
-
-    func makeRoomForNotice(_ visible: Bool) {
-        guard paneTop?.isActive != true || visible != showsNotice else { return }
-        showsNotice = visible
-        paneTop?.isActive = false
-        paneTop = children.first?.view.topAnchor.constraint(equalTo: visible ? status.bottomAnchor : view.topAnchor)
-        paneTop?.isActive = true
     }
 }
 
@@ -297,7 +336,22 @@ class PaneSplitViewController: NSSplitViewController, NSToolbarDelegate, NSMenuI
     private let detail = PaneContainerViewController()
     /// The pane that `detail` shows. Nothing is shown before the view loads.
     private var shownPane: DashboardPane??
-    private var controllers: [DashboardPane: NSViewController] = [:]
+    private var controllers: [DashboardPane: (detail: NSViewController, list: NSSplitViewItem?)] = [:]
+    private var listItem: NSSplitViewItem?
+    private let status = NSSplitViewItemAccessoryViewController()
+    private lazy var showIssue: NSToolbarItem = {
+        let item = NSToolbarItem(itemIdentifier: .init("show-window-status"))
+        item.label = "Show Issue in Sidebar"
+        item.visibilityPriority = .high
+        item.image = NSImage(systemSymbolName: "exclamationmark.triangle", accessibilityDescription: item.label)
+        item.target = self
+        item.action = #selector(toggleSidebar)
+        item.autovalidates = false
+        item.isBordered = true
+        return item
+    }()
+    private let listSeparator = NSToolbarItem.Identifier("list-tracking-separator")
+    private var sidebarObservation: NSKeyValueObservation?
     private var paneObservation: WindowObservation?
     private var saveObservation: WindowObservation?
     /// What the toolbar's Save button saves: the shown pane's values, when it has any.
@@ -312,10 +366,18 @@ class PaneSplitViewController: NSSplitViewController, NSToolbarDelegate, NSMenuI
         let sidebarItem = NSSplitViewItem(sidebarWithViewController: SidebarViewController(model: model))
         sidebarItem.minimumThickness = 180
         sidebarItem.maximumThickness = 320
+        sidebarItem.preferredThicknessFraction = 0.21
         let detailItem = NSSplitViewItem(viewController: detail)
-        detailItem.minimumThickness = 560
+        detailItem.minimumThickness = 320
+        let accessory = NSHostingView(rootView: WindowStatus(model: model))
+        accessory.sizingOptions = [.intrinsicContentSize]
+        status.view = accessory
+        sidebarItem.addBottomAlignedAccessoryViewController(status)
         addSplitViewItem(sidebarItem)
         addSplitViewItem(detailItem)
+        sidebarObservation = sidebarItem.observe(\.isCollapsed, options: [.new]) { [weak self] _, _ in
+            MainActor.assumeIsolated { self?.updateSidebarItems() }
+        }
     }
 
     required init?(coder: NSCoder) { nil }
@@ -323,8 +385,11 @@ class PaneSplitViewController: NSSplitViewController, NSToolbarDelegate, NSMenuI
     /// Makes the view controller of the pane that the window's model has selected.
     func makePaneViewController() -> NSViewController { NSViewController() }
 
+    func makeListViewController() -> NSViewController? { nil }
+
     var detailTitle: String? { nil }
     var navigationItems: [NSToolbarItem] { [] }
+    var listItems: [NSToolbarItem] { [] }
     var actionItems: [NSToolbarItem] { [] }
 
     func didSelect(_ controller: NSViewController) {}
@@ -334,18 +399,67 @@ class PaneSplitViewController: NSSplitViewController, NSToolbarDelegate, NSMenuI
         for id in controllers.keys where !model.containsPane(id) { controllers[id] = nil }
         if pane != shownPane {
             shownPane = pane
-            let controller = pane.flatMap { controllers[$0] } ?? makePaneViewController()
-            if let pane { controllers[pane] = controller }
-            detail.show(controller, window: model)
-            saving = (controller as? any SavingPaneViewController)?.saving
+            let pair = pane.flatMap { controllers[$0] } ?? (detail: makePaneViewController(), list: makeListItem())
+            if let pane { controllers[pane] = pair }
+            listItem = pair.list
+            detail.show(pair.detail)
+            saving = (pair.detail as? any SavingPaneViewController)?.saving
             saveObservation = nil
-            didSelect(controller)
+            didSelect(pair.detail)
         }
         if saveObservation == nil {
             saveObservation = WindowObservation { [weak self] in self?.updateSaveItemStyle() }
         }
-        detail.makeRoomForNotice(model.noticePairing.removalNotice != nil)
+        let hidden = model.noticePairing.removalNotice == nil && model.issues.isEmpty
+        if status.isHidden != hidden { status.isHidden = hidden }
+        updateSidebarItems()
         title = detailTitle ?? model.title
+    }
+
+    private func makeListItem() -> NSSplitViewItem? {
+        guard let controller = makeListViewController() else { return nil }
+        let item = NSSplitViewItem(contentListWithViewController: controller)
+        item.minimumThickness = 250
+        item.maximumThickness = 460
+        item.preferredThicknessFraction = 0.3
+        return item
+    }
+
+    private func updateSidebarItems() {
+        // When the sidebar is closed the window controls share the list's toolbar section.
+        let collapsed = splitViewItems[0].isCollapsed
+        viewIfLoaded?.window?.titleVisibility = splitViewItems.count == 3 && collapsed ? .hidden : .visible
+        showIssue.isHidden = !collapsed || status.isHidden
+        showIssue.toolTip = model.noticePairing.removalNotice ?? model.issues.first
+    }
+
+    func updateColumns(showList: Bool) {
+        let list = showList ? listItem : nil
+        let current = splitViewItems.count == 3 ? splitViewItems[1] : nil
+        guard current !== list else { return }
+        // Two- and three-column layouts have different sets of dividers.
+        let sidebar = splitViewItems[0]
+        let collapsed = sidebar.isCollapsed
+        let width = sidebar.viewController.viewIfLoaded?.frame.width
+        splitView.autosaveName = nil
+        if let current {
+            view.window?.toolbar?.removeItem(identifier: listSeparator)
+            removeSplitViewItem(current)
+        }
+        if let list { insertSplitViewItem(list, at: 1) }
+        splitView.autosaveName = model.autosaveName + (list == nil ? "" : "Columns")
+        guard let window = view.window else { return }
+        // Keep the visible sidebar when changing layouts, including after a user resize.
+        sidebar.isCollapsed = collapsed
+        if !collapsed, let width, width > 0 {
+            splitView.layoutSubtreeIfNeeded()
+            splitView.setPosition(width, ofDividerAt: 0)
+        }
+        updateSidebarItems()
+        if let toolbar = window.toolbar {
+            let identifiers = toolbarDefaultItemIdentifiers(toolbar)
+            if identifiers != toolbar.itemIdentifiers { toolbar.itemIdentifiers = identifiers }
+        }
     }
 
     private func updateSaveItemStyle() {
@@ -407,7 +521,7 @@ class PaneSplitViewController: NSSplitViewController, NSToolbarDelegate, NSMenuI
         super.viewDidLoad()
         // The size of a window that opens for the first time, and of a preview's window. A preferred content size
         // would keep the window at that size.
-        view.setFrameSize(NSSize(width: 760, height: 620))
+        view.setFrameSize(NSSize(width: 1060, height: 680))
         splitView.autosaveName = model.autosaveName
         observePane()
     }
@@ -435,17 +549,27 @@ class PaneSplitViewController: NSSplitViewController, NSToolbarDelegate, NSMenuI
         window.styleMask.insert(.fullSizeContentView)
         window.toolbarStyle = .unified
         window.toolbar = toolbar
+        updateSidebarItems()
     }
 
     func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        [.toggleSidebar, .sidebarTrackingSeparator] + navigationItems.map(\.itemIdentifier)
-            + [.flexibleSpace] + actionItems.map(\.itemIdentifier) + [revertItem.itemIdentifier, saveItem.itemIdentifier]
+        var items: [NSToolbarItem.Identifier] = [.toggleSidebar, .sidebarTrackingSeparator]
+        if splitViewItems.count == 3 {
+            items += [.flexibleSpace] + listItems.map(\.itemIdentifier) + [listSeparator]
+        }
+        items += navigationItems.map(\.itemIdentifier)
+        return items + [.flexibleSpace, showIssue.itemIdentifier] + actionItems.map(\.itemIdentifier)
+            + [revertItem.itemIdentifier, saveItem.itemIdentifier]
     }
 
     func toolbar(
         _ toolbar: NSToolbar, itemForItemIdentifier itemIdentifier: NSToolbarItem.Identifier,
         willBeInsertedIntoToolbar flag: Bool
     ) -> NSToolbarItem? {
+        if itemIdentifier == showIssue.itemIdentifier { return showIssue }
+        if itemIdentifier == listSeparator {
+            return NSTrackingSeparatorToolbarItem(identifier: itemIdentifier, splitView: splitView, dividerIndex: 1)
+        }
         if itemIdentifier == revertItem.itemIdentifier {
             revertItem.label = "Revert"
             revertItem.title = "Revert"
@@ -458,7 +582,7 @@ class PaneSplitViewController: NSSplitViewController, NSToolbarDelegate, NSMenuI
             return revertItem
         }
         guard itemIdentifier == saveItem.itemIdentifier else {
-            return (navigationItems + actionItems).first { $0.itemIdentifier == itemIdentifier }
+            return (navigationItems + listItems + actionItems).first { $0.itemIdentifier == itemIdentifier }
         }
         saveItem.label = "Save"
         saveItem.title = "Save"

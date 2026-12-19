@@ -79,15 +79,23 @@ final class AddMacModel {
     /// allows the pairing only if it shows the same one, and the pairing is confirmed here only then. A Mac that
     /// merely has this Mac's name shows another code to its own host, so this Mac's host refuses and the pairing ends.
     func confirmCode() {
-        guard let thisMac, thisMac.phase == .waiting, let confirmation = macs.codeConfirmation,
-              confirmation.macName == HostPane.macName else { return macs.confirmCode() }
+        guard let confirmation = macs.codeConfirmation else { return }
+        errorMessage = nil
         Task {
-            do {
-                try await thisMac.allowPairing(showing: confirmation.code)
-                macs.confirmCode()
-            } catch {
-                pairing?.cancel()
-                errorMessage = "This Mac's host did not allow the pairing: \(error.localizedDescription)"
+            if let thisMac, thisMac.phase == .waiting, confirmation.macName == HostPane.macName {
+                do { try await thisMac.allowPairing(showing: confirmation.code) }
+                catch {
+                    pairing?.cancel()
+                    errorMessage = "This Mac's host did not allow the pairing: \(error.localizedDescription)"
+                    return
+                }
+            }
+            guard macs.codeConfirmation == confirmation else { return }
+            do { try await macs.confirmCode() }
+            catch {
+                if macs.codeConfirmation == confirmation {
+                    errorMessage = PairedMacSettings.changeFailure(error, on: macs.pairedWith.subject)
+                }
             }
         }
     }

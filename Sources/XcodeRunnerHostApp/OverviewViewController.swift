@@ -26,16 +26,22 @@ struct OverviewView: View {
     @State private var loginToDisconnect: String?
 
     var body: some View {
+        if window == nil, model.waitingForSettings {
+            ContentUnavailableView("Waiting for \(model.manager.name)", systemImage: "network")
+        } else {
+            settings
+        }
+    }
+
+    private var settings: some View {
         Form {
-            if let connection = model.connection {
-                Section { MacConnectionRows(connection: connection) }
-            }
             if let window {
                 thisMac(window)
             }
             Group {
                 if let github = model.github {
-                    if model.scope == .other || github.managerName != nil || github.accountLogin == nil {
+                    let showsAccount = model.scope == .other || github.managerName != nil || github.accountLogin == nil
+                    if showsAccount {
                         account(github).disabled(model.manager.isWaitingForGitHub)
                     }
                     if let error = github.configurationReadError {
@@ -44,6 +50,7 @@ struct OverviewView: View {
                             Button("Reload", systemImage: "arrow.clockwise") { model.manager.reloadRepositories() }
                                 .disabled(!github.canReloadRepositories || model.manager.isWaitingForGitHub)
                                 .accessibilityIdentifier("reload-repositories")
+                            if !showsAccount { githubActionError }
                         }
                     }
                     if github.managerName == nil {
@@ -67,8 +74,8 @@ struct OverviewView: View {
                 }
             }
             .disabled(model.connection != nil)
-            if !model.manager.notices.isEmpty {
-                Section { ForEach(model.manager.notices, id: \.self) { ErrorText($0) } }
+            if let errors = model.manager.localSettings?.managedMacs.settingsSyncErrors(), !errors.isEmpty {
+                Section { ForEach(errors, id: \.self) { ErrorText($0) } }
             }
         }
         .formStyle(.grouped)
@@ -84,9 +91,8 @@ struct OverviewView: View {
             MacRolesSection(service: service)
             HostDashboardsSection(management: service.management)
             let pairing = window.pairing
-            if !pairing.macs.isEmpty || pairing.paneMessage != nil || window.manager?.waitingForGroup != nil || (pairing.grantedHost != nil && !window.showingPairedHost) {
+            if !pairing.macs.isEmpty || pairing.pairingMessage != nil || (pairing.grantedHost != nil && !window.showingPairedHost) {
                 Section("Dashboard on This Mac") {
-                    if let waiting = window.manager?.waitingForGroup { Text(waiting) }
                     if let grant = pairing.grantedHost, window.manager?.remoteHost?.hostID != grant.hostID {
                         LabeledContent(grant.name) { Button("Show Group") { window.showGroup() } }
                     }
@@ -104,16 +110,23 @@ struct OverviewView: View {
                     if !pairing.macs.isEmpty {
                         DisconnectHostMenu(pairing: pairing)
                     }
-                    if let message = pairing.paneMessage { ErrorText(message) }
+                    if let message = pairing.pairingMessage { ErrorText(message) }
                 }
             }
         }
         if let login = window.login {
-            Section("This Mac") { DashboardLoginToggle(login: login) }
+            Section("This Mac") {
+                DashboardLoginToggle(login: login)
+                if let message = window.pairing.pairingMessage { ErrorText(message) }
+            }
             if let setup = login.setup {
                 ThisMacSection(setup: setup, window: window)
             }
         }
+    }
+
+    @ViewBuilder private var githubActionError: some View {
+        if let error = model.manager.githubActionError, error != model.github?.errorMessage { ErrorText(error) }
     }
 
     /// The Mac's sign-in. A managed Mac needs none, so it is offered none, and it can end the one that it has from
@@ -169,6 +182,7 @@ struct OverviewView: View {
                     .disabled(github.isBusy)
                     .accessibilityIdentifier("github-sign-in")
             }
+            githubActionError
             // The repositories' section shows this on a Mac that is signed in and selects its repositories.
             if github.accountLogin == nil || github.managerName != nil, let error = github.errorMessage { ErrorText(error) }
         } header: {
@@ -203,6 +217,7 @@ struct OverviewView: View {
                     }
                     Text("\(selection.count) of \(choices.count) selected").foregroundStyle(.secondary)
                 }
+                if model.scope != .other { githubActionError }
                 if !choices.isEmpty {
                     TextField("Search repositories", text: $model.query, prompt: Text("Owner or repository name"))
                         .accessibilityIdentifier("repository-search")
@@ -318,7 +333,7 @@ extension GitHubRepository {
 final class EnvironmentsController: NSHostingController<EnvironmentsView>, SavingPaneViewController {
     let saving: any PaneSaving
 
-    init(model: OverviewModel, window: DashboardWindowModel? = nil) {
+    init(model: OverviewModel) {
         saving = model
         super.init(rootView: EnvironmentsView(model: model))
         sizingOptions = []
@@ -327,7 +342,7 @@ final class EnvironmentsController: NSHostingController<EnvironmentsView>, Savin
     required init?(coder: NSCoder) { nil }
 }
 
-struct EnvironmentsView: View {
+struct EnvironmentsList: View {
     let model: OverviewModel
     private typealias Selection = OverviewModel.EnvironmentSelection
 
@@ -343,41 +358,44 @@ struct EnvironmentsView: View {
     }
 
     var body: some View {
-        HSplitView {
-            @Bindable var model = model
-            List(selection: $model.selectedEnvironment) {
-                Section("Shared · xcodebuild") {
-                    Label("Build Settings", systemImage: "hammer").tag(Selection.shared(.buildSettings))
-                    Label("Environment Variables", systemImage: "terminal").tag(Selection.shared(.environment))
-                }
-                repositorySection(isPrivate: true)
-                repositorySection(isPrivate: false)
+        @Bindable var model = model
+        List(selection: $model.selectedEnvironment) {
+            Section("Shared · xcodebuild") {
+                Label("Build Settings", systemImage: "hammer").tag(Selection.shared(.buildSettings))
+                Label("Environment Variables", systemImage: "terminal").tag(Selection.shared(.environment))
             }
-            .listStyle(.inset)
-            .frame(minWidth: 180, idealWidth: 210, maxWidth: 300)
-            VStack(alignment: .leading) {
-                if let connection = model.connection {
-                    Form { MacConnectionRows(connection: connection) }.formStyle(.grouped)
-                }
-                if let manager = model.github?.managerName {
-                    ContentUnavailableView("Managed by \(manager)", systemImage: "desktopcomputer",
-                        description: Text("Edit shared settings on \(manager)."))
-                } else if case .repository(let id) = model.selectedEnvironment, let environment = model.repositoryEnvironment,
-                          environment.login == model.github?.accountLogin, environment.repository.id == id,
-                          model.environmentRepositories.contains(environment.repository) {
-                    RepositoryEnvironmentView(model: model, environment: environment)
-                        .id(ObjectIdentifier(environment))
-                } else if case .shared(let kind) = model.selectedEnvironment, model.jobOptions != nil {
-                    JobOptionsSection(model: model, kind: kind).id(kind)
-                } else if model.connection == nil && model.jobOptionsError == nil {
-                    ContentUnavailableView("No shared settings", systemImage: "key",
-                        description: Text("Choose a category on the managing host."))
-                }
-                if let error = model.jobOptionsError { ErrorText(error) }
-            }
-            .disabled(model.connection != nil)
-            .padding().frame(minWidth: 300, maxWidth: .infinity, maxHeight: .infinity)
+            repositorySection(isPrivate: true)
+            repositorySection(isPrivate: false)
         }
+        .listStyle(.inset)
+    }
+}
+
+struct EnvironmentsView: View {
+    let model: OverviewModel
+
+    var body: some View {
+        VStack(alignment: .leading) {
+            if model.waitingForSettings {
+                ContentUnavailableView("Waiting for \(model.manager.name)", systemImage: "network")
+            } else if let manager = model.github?.managerName {
+                ContentUnavailableView("Managed by \(manager)", systemImage: "desktopcomputer",
+                    description: Text("Edit shared settings on \(manager)."))
+            } else if case .repository(let id) = model.selectedEnvironment, let environment = model.repositoryEnvironment,
+                      environment.login == model.github?.accountLogin, environment.repository.id == id,
+                      model.environmentRepositories.contains(environment.repository) {
+                RepositoryEnvironmentView(model: model, environment: environment)
+                    .id(ObjectIdentifier(environment))
+            } else if case .shared(let kind) = model.selectedEnvironment, model.jobOptions != nil {
+                JobOptionsSection(model: model, kind: kind).id(kind)
+            } else if model.connection == nil && model.jobOptionsError == nil {
+                ContentUnavailableView("No shared settings", systemImage: "key",
+                    description: Text("Choose a category on the managing host."))
+            }
+            if let error = model.jobOptionsError { ErrorText(error) }
+        }
+        .disabled(model.connection != nil)
+        .padding().frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }
 

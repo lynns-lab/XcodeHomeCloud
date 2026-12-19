@@ -25,7 +25,6 @@ struct MacPaneView: View {
             ContentUnavailableView("This Mac was removed", systemImage: "desktopcomputer")
         } else {
             Form {
-                if let error = model.activityError { ErrorText(error) }
                 Group {
                     if let vm = model.publicVM {
                         PublicRunnerSections(model: model, vm: vm)
@@ -66,13 +65,7 @@ private struct PublicRunnerSections: View {
         }
         Section(hosted ? "Public VMs" : "Public Runner") {
             LabeledContent("Status", value: vm.state.rawValue)
-            if let connection = model.connection {
-                if !model.isOnline || (vm.state == .offline && connection.status != .notFound) {
-                    MacConnectionRows(connection: connection)
-                } else if let message = connection.message {
-                    ErrorText(message)
-                }
-            }
+            if !hosted, let connection = model.connection { MacConnectionRows(connection: connection) }
             if let paused = vm.details?.isPaused, let target = vm.target {
                 Toggle(hosted ? "Take new public jobs" : "Take new jobs", isOn: Binding(get: { !paused }, set: { model.setPublicPaused(!$0, target: target) }))
                     .disabled(model.isChangingPause || model.savingPublicStorage || model.changingVMCount || vm.state == .offline)
@@ -524,7 +517,7 @@ private struct RemovalSection: View {
 
     var body: some View {
         // A settings refresh can lose contact with the host while we check for runs.
-        if model.canRemove || model.checkingRemoval || model.removalMessage != nil { section }
+        if model.canRemove || model.checkingRemoval || model.removalMessage != nil || model.removalError != nil { section }
     }
 
     private var section: some View {
@@ -533,9 +526,10 @@ private struct RemovalSection: View {
                 Spacer()
                 if model.checkingRemoval { ProgressView("Checking runs…").controlSize(.small) }
                 Button(model.isRemoving ? "Removing…" : "Remove Mac…", role: .destructive) { model.checkRemoval() }
-                    .disabled(model.checkingRemoval || model.isRemoving)
+                    .disabled(!model.canRemove || model.checkingRemoval || model.isRemoving)
                     .accessibilityIdentifier("remove-mac")
             }
+            if let error = model.removalError { ErrorText(error) }
         } footer: {
             Text("If \(mac.name) can’t be reached, finish disconnecting on that Mac. Runner services on \(mac.name) keep running.")
         }

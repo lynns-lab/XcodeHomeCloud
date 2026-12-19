@@ -15,8 +15,6 @@ final class RelayedMacs: MacList {
     var session: UUID? { report?.session }
     var runnerMacs: [RunnerMacStatus]? { report?.runnerMacs }
     private var settings: [HostPairing.ID: PairedMacSettings] = [:]
-    /// Why the host refused the last change, or why it did not confirm it.
-    private var requestError: String?
     private var refreshError: String?
     private var discoveryError: String?
     private var discovering: Task<Void, Never>?
@@ -55,8 +53,8 @@ final class RelayedMacs: MacList {
     }
 
     private var removalReport: String?
-    var paneMessage: String? { requestError ?? refreshError ?? reportMessage }
-    var reportMessage: String? {
+    var paneMessage: String? { refreshError ?? reportMessage }
+    private var reportMessage: String? {
         guard let removalReport, let message = report?.message, message.hasPrefix(removalReport) else { return report?.message }
         let rest = message.dropFirst(removalReport.count).drop(while: { $0 == "\n" })
         return rest.isEmpty ? nil : String(rest)
@@ -186,8 +184,21 @@ final class RelayedMacs: MacList {
 
     func remove(_ id: HostPairing.ID) async {
         let runner = report?.macs.first { $0.id == id }
-        guard let response = await send(.remove(mac: id)), !response.macs.contains(where: { $0.id == id }),
-              let runner, let message = response.message,
+        let response: ManagedMacsReport
+        do {
+            response = try await request(.remove(mac: id))
+        } catch {
+            settings[id]?.removalError = PairedMacSettings.changeFailure(error, on: pairedWith.subject)
+            return
+        }
+        guard let runner else { return }
+        if response.macs.contains(where: { $0.id == id }) {
+            // The manager sends the removal outcome before any unrelated settings errors.
+            removalReport = response.message?.components(separatedBy: "\n").first
+            settings[id]?.removalError = removalReport ?? "Could not remove \(runner.name)."
+            return
+        }
+        guard let message = response.message,
               let notice = PairedMacs.removalNotice(for: runner.name, in: message) else { return }
         removalReport = notice
         hosts?.showRemovalNotice(for: .runner(hostID: runner.hostID), named: runner.name)
@@ -250,9 +261,9 @@ final class RelayedMacs: MacList {
         }
     }
 
-    func confirmCode() {
+    func confirmCode() async throws {
         guard let pairingAttempt else { return }
-        Task { await send(.confirmCode(attempt: pairingAttempt)) }
+        try await request(.confirmCode(attempt: pairingAttempt))
     }
 
     private var hostName: String? { hosts?.mac(host)?.name }
@@ -264,19 +275,6 @@ final class RelayedMacs: MacList {
         let report = try await hosts.requestManagedMacs(request, from: host)
         show(report)
         return report
-    }
-
-    /// Sends a change and shows what the host answered, or why it did not confirm the change.
-    @discardableResult
-    private func send(_ change: ManagedMacsRequest) async -> ManagedMacsReport? {
-        do {
-            let response = try await request(change)
-            requestError = nil
-            return response
-        } catch {
-            requestError = PairedMacSettings.changeFailure(error, on: hostName ?? "The host")
-            return nil
-        }
     }
 
     /// Sends a change to one Mac's settings and returns the settings that the Mac answered the host with.

@@ -33,12 +33,12 @@ struct AddMacView: View {
                         ThisMacSection(setup: setup)
                     }
                 }
-                if let error = model.errorMessage {
-                    Section { ErrorText(error) }
-                }
             }
             .formStyle(.grouped)
             HStack {
+                if let error = model.errorMessage {
+                    StatusDetails(title: "Pairing failed", messages: [error])
+                }
                 Spacer()
                 Button("Cancel", role: .cancel) { model.cancel() }
                     .keyboardShortcut(.cancelAction)
@@ -64,7 +64,7 @@ struct AddMacView: View {
         Section {
             if model.pairableMacs.isEmpty {
                 if let message = model.discoveryMessage {
-                    ErrorText(message)
+                    StatusDetails(title: "Couldn’t list Macs", messages: [message])
                 } else if model.isLookingForMacs {
                     HStack {
                         ProgressView().controlSize(.small)
@@ -122,10 +122,12 @@ struct ThisMacSection: View {
             switch setup.phase {
             case .offered, .failed:
                 LabeledContent(HostPane.macName) {
+                    if case .failed(let message) = setup.phase {
+                        StatusDetails(title: "Setup failed", messages: [message])
+                    }
                     Button("Set Up as a Runner…") { isConfirming = true }
                         .accessibilityIdentifier("set-up-this-mac")
                 }
-                if case .failed(let message) = setup.phase { ErrorText(message) }
             case .installing:
                 HStack {
                     ProgressView().controlSize(.small)

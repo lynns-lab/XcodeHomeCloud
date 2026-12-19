@@ -22,10 +22,13 @@ struct MacRolesSection: View {
             .disabled(management.isStoppingManagement || (isHost && !canStopHosting))
             .accessibilityIdentifier("host-role")
             if let manager = management.manager {
-                LabeledContent("Managed by", value: manager.name)
-                if let mismatch = management.versionMismatches[manager.id] {
-                    Text("\(mismatch.explanation(of: manager.name, for: .thisMac)) Until then, \(manager.name) cannot manage this Mac.")
-                        .font(.callout).foregroundStyle(.secondary)
+                LabeledContent("Managed by") {
+                    Text(manager.name)
+                    if let mismatch = management.versionMismatches[manager.id] {
+                        StatusDetails(title: "Update required", messages: [
+                            "\(mismatch.explanation(of: manager.name, for: .thisMac)) Until then, \(manager.name) cannot manage this Mac."
+                        ])
+                    }
                 }
             } else if let window = management.pairingWindow, window.role == .manager {
                 PairingWindowRows(management: management, window: window)
@@ -34,12 +37,9 @@ struct MacRolesSection: View {
                     Text("This Mac manages \(managedMacCount == 1 ? "1 Mac" : "\(managedMacCount) Macs"). Remove them to turn this off.")
                         .font(.callout).foregroundStyle(.secondary)
                 }
-                if management.pairingWindow == nil, let message = management.pairingMessage {
-                    Text(message).font(.callout).foregroundStyle(.secondary)
-                }
             }
-            if let error = management.errorMessage { ErrorText(error) }
-            if let message = service.managedMacs.paneMessage { ErrorText(message) }
+            PairingMessages(management: management, role: .manager)
+            if let message = service.managedMacs.pairingMessage { ErrorText(message) }
             Toggle(isOn: Binding(get: { isRunner }, set: { service.setPaused(!$0) })) {
                 Text("Runner")
                 Text("Runs jobs on this Mac.")
@@ -86,12 +86,13 @@ struct HostDashboardsSection: View {
         Section {
             ForEach(management.dashboards) { dashboard in
                 LabeledContent(dashboard.name) {
+                    if let mismatch = management.versionMismatches[dashboard.id] {
+                        StatusDetails(title: "Update required", messages: [
+                            "\(mismatch.explanation(of: dashboard.name, for: .thisMac)) Until then, \(dashboard.name) cannot show this Mac."
+                        ])
+                    }
                     Button("Remove…", role: .destructive) { removing = dashboard }
                         .accessibilityIdentifier("remove-dashboard")
-                }
-                if let mismatch = management.versionMismatches[dashboard.id] {
-                    Text("\(mismatch.explanation(of: dashboard.name, for: .thisMac)) Until then, \(dashboard.name) cannot show this Mac.")
-                        .font(.callout).foregroundStyle(.secondary)
                 }
             }
             if let window = management.pairingWindow, window.role == .dashboard {
@@ -105,6 +106,7 @@ struct HostDashboardsSection: View {
                     Text(management.dashboardLabel)
                 }
             }
+            PairingMessages(management: management, role: .dashboard)
         } header: {
             Text("Dashboards")
         } footer: {
@@ -118,6 +120,18 @@ struct HostDashboardsSection: View {
         } message: { dashboard in
             Text(management.removalConsequence(of: dashboard))
         }
+    }
+}
+
+private struct PairingMessages: View {
+    let management: HostManagement
+    let role: PairingRole
+
+    var body: some View {
+        if let message = management.pairingMessage(for: role) {
+            Text(message).font(.callout).foregroundStyle(.secondary)
+        }
+        if let error = management.errorMessage(for: role) { ErrorText(error) }
     }
 }
 
