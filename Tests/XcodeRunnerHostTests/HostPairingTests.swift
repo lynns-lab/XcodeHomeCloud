@@ -3913,6 +3913,46 @@ struct HostPairingTests {
     }
 
 
+    @Test func archivePreparationRequiresARepositoryAndEndsWhenTheSheetCloses() async throws {
+        let shown = PairedMac(pairing: HostPairing(id: UUID(), name: "Manager", key: Data(count: 32)), hostID: UUID())
+        let pairing = try pairedDashboard(host: shown)
+        defer { await pairing.shutDown() }
+        let archive = ArchiveModel(host: shown, pairing: pairing)
+        archive.refresh()
+        archive.stop()
+        #expect(!archive.fetching)
+        archive.repository = 1
+        #expect(archive.fetching)
+        archive.stop()
+        #expect(!archive.fetching)
+        #expect(archive.repository == nil)
+    }
+
+    @Test func runtimeProgressEndsOnCancellationAndWhenTheRunnerOmitsTheCatalog() async throws {
+        let shown = PairedMac(pairing: HostPairing(id: UUID(), name: "Manager", key: Data(count: 32)), hostID: UUID())
+        let pairing = try pairedDashboard(host: shown)
+        let server = try await listener(key: shown.pairing.symmetricKey, identity: shown.id.uuidString) { request, reply, _ in
+            guard case .simulatorRuntimes(.list, _) = request else { return try await reply(.refused("No settings")) }
+            let report = RuntimeInventory(mac: "Manager", xcode: "26", developerDirectory: "/Xcode", installed: [], installations: [])
+            try await reply(.simulatorRuntimes(.list(report)))
+        }
+        defer { server.task.cancel(); await pairing.shutDown() }
+        await pairing.checkStatus(of: shown.id, at: server.endpoint)
+        let model = SimulatorRuntimesModel(pane: MacPaneModel(macs: pairing, id: shown.id, removed: {}))
+        defer { model.stop() }
+        model.refresh()
+        #expect(model.isLoading)
+        model.stop()
+        #expect(!model.isLoading)
+        model.refresh()
+        try await waitUntil { model.inventory != nil }
+        #expect(!model.isLoading)
+        model.showsDownloads = true
+        #expect(model.isLoading)
+        try await waitUntil { model.inventory?.catalogError != nil }
+        #expect(!model.isLoading)
+    }
+
     @Test func returningToRepositoryEntriesRestartsACancelledReadAndLeavesASaveAlone() async throws {
         let shown = PairedMac(pairing: HostPairing(id: UUID(), name: "Manager", key: Data(count: 32)), hostID: UUID())
         let pairing = try pairedDashboard(host: shown)
@@ -3942,10 +3982,14 @@ struct HostPairingTests {
         environment.update(using: model)
         let entries = try #require(environment.entries)
         try await waitUntil { requests.withLock { $0.lists == 1 } }
+        #expect(entries.isLoading)
         environment.stop()
+        #expect(!entries.isLoading)
         environment.update(using: model)
+        #expect(entries.isLoading)
         requests.withLock { $0.held = false }
         try await waitUntil { entries.loaded }
+        #expect(!entries.isLoading)
         #expect(entries.entries.first?.value == "listed")
 
         requests.withLock { $0.held = true }
@@ -4189,9 +4233,15 @@ struct HostPairingTests {
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: tool.path)
         let repository = GitHubRepository(id: 101, fullName: "Owner/App", isPrivate: true, visibility: "private")
         var api = GitHubActionsEnvironment(repository: repository, environment: "Staging", executable: tool.path)
-        try await api.change(.secret, .set("TOKEN", "fake $token\nsecond line", replacing: true))
-        api.environment = nil
         let model = OverviewModel(settings: managedMac(at: directory), addMac: {})
+        let secrets = RepositoryEntriesModel(repository: repository, kind: .secret, github: api)
+        secrets.refresh(using: model)
+        try await waitUntil { secrets.loaded || secrets.error != nil }
+        secrets.selection = try #require(secrets.entries.first?.name)
+        try await secrets.change(.set("TOKEN", "fake $token\nsecond line", replacing: true), using: model)
+        #expect(secrets.entries.first?.name == "TOKEN" && secrets.selection == nil)
+
+        api.environment = nil
         let entries = RepositoryEntriesModel(repository: repository, kind: .variable, github: api)
         entries.refresh(using: model)
         try await waitUntil { entries.loaded || entries.error != nil }

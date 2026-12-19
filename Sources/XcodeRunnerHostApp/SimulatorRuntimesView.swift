@@ -43,7 +43,7 @@ struct SimulatorRuntimesView: View {
                                     Text("From \(item.minimumBytes, format: .byteCount(style: .file))")
                                 }
                             }
-                        } else if model.loadError == nil { ProgressView("Loading downloads…") }
+                        } else if model.isLoading { ProgressView("Loading downloads…") }
                     } else {
                         if inventory.installed.isEmpty { Text("No installed runtimes.") }
                         ForEach(inventory.installed) { runtime in
@@ -55,7 +55,7 @@ struct SimulatorRuntimesView: View {
                             }
                         }
                     }
-                } else if model.loadError == nil { ProgressView("Reading runtimes…") }
+                } else if model.isLoading { ProgressView("Reading runtimes…") }
             }
             if let loadError = model.loadError { ErrorText(loadError) }
             if let installError = model.installError { ErrorText(installError) }
@@ -84,6 +84,11 @@ final class SimulatorRuntimesModel: Identifiable {
     private(set) var installError: String?
     private(set) var starting: Set<SimulatorRuntimeVersion> = []
     private let updates = RefreshTask()
+    var isLoading: Bool {
+        guard updates.isRunning, loadError == nil else { return false }
+        guard let inventory else { return true }
+        return showsDownloads && inventory.available == nil && inventory.catalogError == nil
+    }
 
     init(pane: MacPaneModel) { self.pane = pane }
 
@@ -134,10 +139,13 @@ final class SimulatorRuntimesModel: Identifiable {
     }
 
     private func readInventory() async throws {
-        guard case .list(let report) = try await pane.runtimes(.list(available: showsDownloads)) else {
+        guard case .list(var report) = try await pane.runtimes(.list(available: showsDownloads)) else {
             throw HostLinkError.unexpectedReply
         }
         try Task.checkCancellation()
+        if showsDownloads, report.available == nil, report.catalogError == nil {
+            report.catalogError = "The runner did not return the runtime catalog."
+        }
         inventory = report
         operations = report.installations
     }

@@ -120,7 +120,7 @@ struct OverviewView: View {
                     Text("Enter this code on the GitHub page that opened, then authorize the app. Enter it only on a page you opened from these settings.")
                         .font(.callout).foregroundStyle(.secondary)
                     Link("Open GitHub", destination: code.verificationURI)
-                } else {
+                } else if model.connection == nil {
                     ProgressView("Contacting GitHub…")
                 }
                 Button("Cancel") { model.cancelSignIn() }
@@ -160,7 +160,7 @@ struct OverviewView: View {
                     Button("Add Repositories on GitHub…") { model.addRepositories() }
                         .disabled(github.isBusy)
                     Spacer()
-                    if github.isSavingSelection || github.isSynchronizing {
+                    if model.connection == nil, github.isSavingSelection || github.isSynchronizing {
                         ProgressView().controlSize(.small).accessibilityLabel("Synchronizing runner registrations")
                     }
                     Text("\(selection.count) of \(choices.count) selected").foregroundStyle(.secondary)
@@ -200,7 +200,7 @@ struct OverviewView: View {
                 Text(model.scope == .other ? model.scope.title : "GitHub Actions")
                 Spacer()
                 // The list reloads in place, so its progress takes the button's place.
-                if github.isLoadingRepositories {
+                if github.isLoadingRepositories && model.connection == nil {
                     ProgressView()
                         .controlSize(.mini)
                         .accessibilityLabel("Loading repositories")

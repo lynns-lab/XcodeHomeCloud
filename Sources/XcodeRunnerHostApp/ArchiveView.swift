@@ -14,7 +14,6 @@ final class ArchiveModel {
             isPrepared = false
             if repository == nil {
                 read.stop()
-                fetching = false
                 issue = nil
             } else {
                 refresh()
@@ -26,7 +25,7 @@ final class ArchiveModel {
     var upload = false
     var internalOnly = false
     var issue: String?
-    private(set) var fetching = false
+    var fetching: Bool { read.isRunning }
     private(set) var environment: SigningEnvironment?
     private let read = RefreshTask()
 
@@ -36,15 +35,12 @@ final class ArchiveModel {
     }
 
     func refresh() {
+        guard let repository else { return }
         isPrepared = false
-        fetching = true
-        read.start { [weak self] in await self?.prepare() }
+        read.start { [weak self] in await self?.prepare(repository) }
     }
 
-    func stop() {
-        read.stop()
-        repository = nil
-    }
+    func stop() { repository = nil }
 
     private func preference(_ repository: Int) -> String { "distribution.\(host.id).\(repository)" }
 
@@ -58,13 +54,11 @@ final class ArchiveModel {
         UserDefaults.standard.set(proposal.delivery.rawValue, forKey: preference(proposal.environment.id))
     }
 
-    private func prepare() async {
+    private func prepare(_ repository: Int) async {
         issue = nil
-        guard let repository else { fetching = false; return }
         let mode = UserDefaults.standard.string(forKey: preference(repository))
         upload = mode == Delivery.internalOnly.rawValue || mode == Delivery.standard.rawValue
         internalOnly = mode == Delivery.internalOnly.rawValue
-        defer { if !Task.isCancelled { fetching = false } }
         do {
             let report = try await pairing.distribution(.list, on: host)
             try Task.checkCancellation()

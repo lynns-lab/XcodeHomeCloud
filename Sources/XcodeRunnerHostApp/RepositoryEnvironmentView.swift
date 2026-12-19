@@ -112,9 +112,9 @@ final class RepositoryEntriesModel {
     var scope: String? { github?.environment }
     var selection: String?
     private(set) var entries: [RepositoryEntry] = []
-    private var reading = false
     private var saving = false
-    var busy: Bool { reading || saving }
+    var busy: Bool { read.isRunning || saving }
+    var isLoading: Bool { read.isRunning && !loaded && error == nil }
     private(set) var loaded = false
     var error: String?
     private let read = RefreshTask()
@@ -129,12 +129,7 @@ final class RepositoryEntriesModel {
 
     func refresh(using model: OverviewModel) {
         guard !saving else { return }
-        read.start { [weak self] in
-            guard let self else { return }
-            reading = true
-            defer { reading = false }
-            await reload(using: model)
-        }
+        read.start { [weak self] in await self?.reload(using: model) }
     }
 
     private func reload(using model: OverviewModel, afterChange: Bool = false) async {
@@ -145,7 +140,7 @@ final class RepositoryEntriesModel {
             try Task.checkCancellation()
             entries = list
             loaded = true
-            if !list.contains(where: { $0.name == selection }) { selection = nil }
+            if afterChange || !list.contains(where: { $0.name == selection }) { selection = nil }
             error = nil
         } catch {
             if afterChange {
@@ -201,8 +196,8 @@ private struct RepositoryEntriesView: View {
                 }
             }
             .overlay {
-                if !data.loaded && data.error == nil { ProgressView().controlSize(.small) }
-                else if data.entries.isEmpty && data.error == nil {
+                if data.isLoading { ProgressView().controlSize(.small) }
+                else if data.loaded && data.entries.isEmpty && data.error == nil {
                     ContentUnavailableView("No \(kind.title)", systemImage: kind == .secret ? "key" : "textformat",
                                            description: Text(destination))
                 }
@@ -301,12 +296,16 @@ private struct RepositoryEntryEditor: View {
 private final class SigningModel: Identifiable {
     var remote: DistributionReport?
     var error: String?
-    private let read = RefreshTask()
+    let read = RefreshTask()
 
     func start(_ model: OverviewModel) {
         read.start { [weak self] in
-            do { self?.remote = try await model.distributionReport() }
-            catch { if !Task.isCancelled { self?.error = error.localizedDescription } }
+            do {
+                let report = try await model.distributionReport()
+                try Task.checkCancellation()
+                self?.remote = report
+                self?.error = nil
+            } catch { if !Task.isCancelled { self?.error = error.localizedDescription } }
         }
     }
 }
@@ -321,12 +320,13 @@ private struct RepositorySigningView: View {
         VStack(alignment: .leading) {
             Text("Signing & TestFlight").font(.title2.bold())
             if let error = signing.error { ErrorText(error) }
-            else if model.localManager == nil && signing.remote == nil { ProgressView() }
-            else {
+            else if model.localManager != nil || signing.remote != nil {
                 SigningView(repository: repository, settings: model.localManager,
                             remote: signing.remote?.environments.first { $0.id == repository.id }) { request in
                     signing.remote = try await model.distributionReport(request)
                 }
+            } else if signing.read.isRunning {
+                ProgressView()
             }
             Spacer()
             HStack {
@@ -336,5 +336,6 @@ private struct RepositorySigningView: View {
         }
         .padding().frame(width: 500, height: 470)
         .onAppear { signing.start(model) }
+        .onDisappear { signing.read.stop() }
     }
 }

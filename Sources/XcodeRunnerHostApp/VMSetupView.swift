@@ -11,7 +11,7 @@ struct VMSetupRow: View {
     var body: some View {
         LabeledContent("Public VMs") {
             if let step = status.step {
-                ProgressView().controlSize(.small)
+                if model.isOnline { ProgressView().controlSize(.small) }
                 Text(step).foregroundStyle(.secondary)
             } else {
                 Button("Set Up…") { inventory = GuestRuntimes() }
@@ -40,17 +40,18 @@ private final class GuestRuntimes: Identifiable {
     func load(_ application: String, on model: MacPaneModel) {
         runtimes = nil
         runtimeError = nil
+        guard !application.isEmpty else { read.stop(); return }
         read.start { [weak self] in await self?.loadRuntimes(for: application, on: model) }
     }
 
     private func loadRuntimes(for application: String, on model: MacPaneModel) async {
-        runtimeError = nil
         do {
-            guard case .list(let inventory) = try await model.runtimes(.list(available: false, xcode: application)) else {
+            let reply = try await model.runtimes(.list(available: false, xcode: application))
+            try Task.checkCancellation()
+            guard case .list(let inventory) = reply else {
                 runtimeError = "The runner did not return its installed runtimes."
                 return
             }
-            guard !Task.isCancelled else { return }
             // The guest verifies each selection with BuildProbe, which targets iOS 18.
             runtimes = inventory.installed.filter {
                 $0.isAvailable && $0.platform == "iOS" && $0.version.compare("18", options: .numeric) != .orderedAscending
@@ -128,7 +129,7 @@ private struct VMSetupSheet: View {
                         } else if let runtimeError = inventory.runtimeError {
                             ErrorText(runtimeError)
                             Button("Retry") { inventory.load(xcode, on: model) }
-                        } else {
+                        } else if inventory.read.isRunning {
                             ProgressView("Reading installed runtimes…")
                         }
                     }
@@ -156,7 +157,7 @@ private struct VMSetupSheet: View {
         }
         .padding(20)
         .frame(width: 540, height: 590)
-        .onChange(of: xcode) { if !xcode.isEmpty { inventory.load(xcode, on: model) } }
+        .onChange(of: xcode, initial: true) { inventory.load(xcode, on: model) }
         .onDisappear { inventory.read.stop() }
         .disabled(starting)
         .interactiveDismissDisabled(starting)
