@@ -54,6 +54,56 @@ package enum VMGuest {
         let resumed = try await wire.receive(Int.self, timeout: nil)
         try setClock(resumed)
         try await wire.send(resumed)
+        // Only the VM supervisor can request native Apple connections. No paths,
+        // addresses or commands come from the workflow.
+        guard try await wire.receive(Bool.self, timeout: nil) else { return }
+        var hosts = "\n"
+        var addresses = [String: String]()
+        for (index, service) in VMEgress.appleServices.enumerated() {
+            let address: String
+            if let existing = addresses[service.host] {
+                address = existing
+            } else {
+                address = "127.0.0.\(index + 2)"
+                try execute("/sbin/ifconfig", ["lo0", "alias", address, "netmask", "255.255.255.255"])
+                addresses[service.host] = address
+                hosts += "\(address) \(service.host)\n"
+            }
+            try VMEgress.startProxy(address: address, localPort: service.port, destination: VMWire.appleBase + UInt32(index))
+        }
+        let file = try FileHandle(forWritingTo: URL(filePath: "/etc/hosts"))
+        try file.seekToEnd()
+        try file.write(contentsOf: Data(hosts.utf8))
+        try file.close()
+        try await wire.send(true)
+        // Keep the loopback listeners alive until this guest is retired.
+        _ = try await wire.receive(Bool.self, timeout: nil)
+    }
+
+    package static func authorizeRelease(signing: Bool) async throws {
+        let environment = ProcessInfo.processInfo.environment
+        guard isGuest, let url = environment["ACTIONS_ID_TOKEN_REQUEST_URL"].flatMap(URL.init(string:)),
+              url.scheme == "https", url.host?.hasSuffix(".actions.githubusercontent.com") == true,
+              let bearer = environment["ACTIONS_ID_TOKEN_REQUEST_TOKEN"] else {
+            throw HostSettingsError("Run in a release VM with id-token: write.")
+        }
+        let handle = try connect(to: VMWire.authorization)
+        defer { try? handle.close() }
+        let wire = try VMWire(handle.fileDescriptor)
+        let audience = try await wire.receive(String.self, timeout: .seconds(10))
+        var request = URLRequest(url: url.appending(queryItems: [.init(name: "audience", value: audience)]))
+        request.setValue("Bearer " + bearer, forHTTPHeaderField: "Authorization")
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.connectionProxyDictionary = ["HTTPSEnable": 1, "HTTPSProxy": "127.0.0.1", "HTTPSPort": 8744]
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+        let (data, response) = try await session.data(for: request)
+        struct Token: Decodable { let value: String }
+        guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw HostSettingsError("GitHub declined the OIDC request.") }
+        try await wire.send(JSONDecoder().decode(Token.self, from: data).value)
+        guard try await wire.receive(String.self, timeout: .seconds(90)) == (signing ? "sign" : "publish") else {
+            throw HostSettingsError("The job does not match the requested release role.")
+        }
     }
     package static var isGuest: Bool {
         var value: Int32 = 0
@@ -96,13 +146,16 @@ package enum VMGuest {
             let version = ProcessInfo.processInfo.operatingSystemVersion
             let xcode = Bundle(url: URL(filePath: "/Applications/Xcode.app"))?.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
             let simulators = try await installedSimulators()
-            try await wire.send(VMReport(usage: warm, macOS: "\(version.majorVersion).\(version.minorVersion).\(version.patchVersion)", xcode: xcode,
-                                         iOSRuntimes: simulators.map { "\($0.version) (\($0.buildversion))" }, supportsClockResync: true))
+            var report = VMReport(usage: warm, macOS: "\(version.majorVersion).\(version.minorVersion).\(version.patchVersion)", xcode: xcode,
+                                         iOSRuntimes: simulators.map { "\($0.version) (\($0.buildversion))" }, supportsClockResync: true)
+            report.supportsRelease = true
+            try await wire.send(report)
             let job = try await wire.receive(VMTask.self, timeout: nil)
             switch job {
             case .sealCache:
                 try execute("/usr/sbin/diskutil", ["unmount", cache.path])
                 try await wire.send(VMReport(usage: warm))
+            case .networkJob: throw HostSettingsError("Network settings are host-only.")
             case .run(let jit):
                 try VMEgress.startProxy()
                 let status = try runListener(jit: jit)

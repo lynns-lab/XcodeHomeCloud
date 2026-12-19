@@ -7,6 +7,7 @@ import XcodeRunnerHostProtocol
 package enum VMTask: Codable, Sendable {
     case sealCache, writeMarkers, checkIsolation
     case run(jit: String)
+    case networkJob(jit: String, repositoryID: Int, policy: VMNetworkPolicy)
 }
 
 package struct VMReport: Codable, Sendable {
@@ -27,6 +28,7 @@ package struct VMReport: Codable, Sendable {
     package var error: String?
     package var exitStatus: Int32?
     package var supportsClockResync: Bool?
+    package var supportsRelease: Bool?
 }
 
 /// The guest gets one job after preflight. No path, executable or host operation is selected by the guest.
@@ -34,6 +36,8 @@ package struct VMWire: Sendable {
     package static let clock: UInt32 = 7402
     package static let control: UInt32 = 7403
     package static let worker: UInt32 = 7405
+    static let authorization: UInt32 = 7406
+    static let appleBase: UInt32 = 7410
     package let fd: Int32
 
     package init(_ fd: Int32) throws {
@@ -89,12 +93,51 @@ package struct VMWire: Sendable {
 
     var onStart: (() -> Void)?
     package private(set) var workerStarted = false
+    private var access = VMEgress.Access.github
+    private var release: (repository: Int, policy: VMNetworkPolicy)?
+    private(set) var supportsRelease = false
+
+    func configure(repository: Int, policy: VMNetworkPolicy) {
+        if policy.pypi { access = .pypi }
+        if supportsRelease && policy.release != nil { release = (repository, policy) }
+    }
+
+    // A GitHub label routes a job but grants no release access. Each disposable
+    // worker challenges the running job once, using its own unpredictable audience.
+    private func authorize(_ connection: VZVirtioSocketConnection, repository: Int, policy: VMNetworkPolicy) async {
+        defer { connection.close() }
+        do {
+            let wire = try VMWire(connection.fileDescriptor)
+            let audience = "urn:xcodehomerunner:release:" + UUID().uuidString
+            try await wire.send(audience)
+            let token = try await wire.receive(String.self, timeout: .seconds(60))
+            let keysURL = URL(string: "https://token.actions.githubusercontent.com/.well-known/jwks")!
+            let (keys, response) = try await URLSession.shared.data(from: keysURL)
+            guard (response as? HTTPURLResponse)?.statusCode == 200, response.url == keysURL else { return }
+            let granted = try policy.authorize(token, repositoryID: repository, audience: audience, keys: keys, now: Date())
+            if granted == .sign {
+                guard let resumeClock else { return }
+                try await resumeClock.send(true)
+                guard try await resumeClock.receive(Bool.self, timeout: .seconds(15)) else { return }
+            }
+            access = granted
+            try await wire.send(granted == .sign ? "sign" : "publish")
+        } catch {
+            // Never send token data or network diagnostics back across the VM boundary.
+            return
+        }
+    }
+
     private var tunnels: [UUID: VZVirtioSocketConnection] = [:]
 
     package func attach(to device: VZVirtioSocketDevice, allowsHTTPS: Bool) {
         if allowsHTTPS {
             device.setSocketListener(listener, forPort: VMEgress.port)
             device.setSocketListener(listener, forPort: VMWire.worker)
+            device.setSocketListener(listener, forPort: VMWire.authorization)
+            for index in VMEgress.appleServices.indices {
+                device.setSocketListener(listener, forPort: VMWire.appleBase + UInt32(index))
+            }
         }
         listener.delegate = self
         device.setSocketListener(listener, forPort: VMWire.clock)
@@ -121,7 +164,16 @@ package struct VMWire: Sendable {
             workerStarted = true
             onStart?()
             Task { @MainActor in connection.close() }
-        case VMEgress.port where tunnels.count < 32:
+        case VMWire.authorization:
+            guard let release else { return false }
+            self.release = nil
+            Task { await authorize(connection, repository: release.repository, policy: release.policy) }
+        default:
+            guard tunnels.count < 32 else { return false }
+            let access = self.access
+            let service = Int(connection.destinationPort) - Int(VMWire.appleBase)
+            guard connection.destinationPort == VMEgress.port ||
+                  (access == .sign && VMEgress.appleServices.indices.contains(service)) else { return false }
             let id = UUID()
             tunnels[id] = connection
             Task { @MainActor [self] in
@@ -130,13 +182,12 @@ package struct VMWire: Sendable {
                 await withCheckedContinuation { continuation in
                     DispatchQueue.global().async {
                         // A malformed or interrupted tunnel fails only that client connection.
-                        try? VMEgress.serve(fd)
+                        try? VMEgress.serve(fd, access: access, appleService: service >= 0 ? service : nil)
                         continuation.resume()
                     }
                 }
                 connection.close()
             }
-        default: return false
         }
         return true
     }
@@ -182,6 +233,7 @@ package struct VMWire: Sendable {
         if report.supportsClockResync == true {
             guard let clock else { throw HostSettingsError("The guest clock is unavailable.") }
             resumeClock = try VMWire(clock.fileDescriptor)
+            supportsRelease = report.supportsRelease == true
         }
         guest = .init(macOS: report.macOS, xcode: report.xcode, iOSRuntimes: report.iOSRuntimes, preflight: usage)
 

@@ -1,3 +1,4 @@
+import CryptoExtras
 import Foundation
 import Synchronization
 import Testing
@@ -922,6 +923,65 @@ struct GitHubClientTests {
         }
         #expect(guest.isWaiting)
         #expect(await transport.requests.last?.httpMethod == "DELETE")
+    }
+
+    @Test func releaseAccessRequiresGitHubClaimsBoundToThisGuest() throws {
+        let policy = try JSONDecoder().decode(VMNetworkPolicy.self, from: Data("""
+        {"ownerID":42,"pypi":true,"release":{"workflow":"release.yml","branch":"main","environment":"release-signing"}}
+        """.utf8))
+        #expect(policy.labels(releaseCapable: false) == ["xcode-runnerkit-pypi"])
+        #expect(policy.labels(releaseCapable: true) == ["xcode-runnerkit-pypi", "xcode-runnerkit-release"])
+        let key = try _RSA.Signing.PrivateKey(keySize: .bits2048)
+        let publicKey = try key.publicKey.getKeyPrimitives()
+        func encoded(_ data: Data) -> String {
+            data.base64EncodedString().replacingOccurrences(of: "+", with: "-")
+                .replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
+        }
+        let keys = Data("""
+        {"keys":[{"kty":"RSA","kid":"test","alg":"RS256","n":"\(encoded(publicKey.modulus))","e":"\(encoded(publicKey.publicExponent))"}]}
+        """.utf8)
+        let claims: [String: Any] = [
+            "iss": "https://token.actions.githubusercontent.com", "aud": "guest", "nbf": 100, "exp": 200,
+            "repository": "owner/repo", "repository_id": "12", "repository_owner_id": "42", "repository_visibility": "public",
+            "runner_environment": "self-hosted", "event_name": "workflow_dispatch", "ref": "refs/heads/main",
+            "workflow_ref": "owner/repo/.github/workflows/release.yml@refs/heads/main", "workflow_sha": "abc", "sha": "abc"
+        ]
+        func token(_ updates: [String: Any]) throws -> String {
+            let header = encoded(Data(#"{"alg":"RS256","kid":"test"}"#.utf8))
+            let payload = try JSONSerialization.data(withJSONObject: claims.merging(updates) { _, new in new })
+            let message = header + "." + encoded(payload)
+            let signature = try key.signature(for: Data(message.utf8), padding: .insecurePKCS1v1_5)
+            return message + "." + encoded(signature.rawRepresentation)
+        }
+        func access(_ token: String) throws -> VMEgress.Access {
+            try policy.authorize(token, repositoryID: 12, audience: "guest", keys: keys, now: Date(timeIntervalSince1970: 150))
+        }
+        #expect(try access(token([:])) == .publish)
+        let signing = try token(["environment": "release-signing"])
+        #expect(try access(signing) == .sign)
+        #expect(throws: HostSettingsError.self) { try access(signing + "AAAA") }
+        for change: [String: Any] in [
+            ["aud": "another-guest"], ["exp": 149], ["nbf": 151], ["repository_id": "13"], ["repository_owner_id": "43"],
+            ["event_name": "pull_request_target"], ["ref": "refs/tags/main"], ["workflow_ref": "other"],
+            ["job_workflow_ref": "untrusted/repo"], ["environment": "preview"], ["workflow_sha": "xyz"]
+        ] {
+            let jwt = try token(change)
+            #expect(throws: HostSettingsError.self) { try access(jwt) }
+        }
+    }
+
+    @Test func onlyTheSelectedServiceCanBeReachedFromEachJob() {
+        for (host, role): (String, VMEgress.Access) in [
+            ("pypi.org", .pypi), ("files.pythonhosted.org", .pypi), ("uploads.github.com", .publish),
+            ("appstoreconnect.apple.com", .sign), ("notary-submissions-prod.s3.us-west-2.amazonaws.com", .sign),
+            ("api.apple-cloudkit.com", .sign)
+        ] {
+            for access: VMEgress.Access in [.github, .pypi, .sign, .publish] {
+                let result = VMEgress.destination("CONNECT \(host):443 HTTP/1.1", access: access)
+                #expect(result == (access == role ? host : nil))
+                #expect(VMEgress.destination("CONNECT \(host).example.org:443 HTTP/1.1", access: access) == nil)
+            }
+        }
     }
 
     @Test func anIsolatedRunnerCanOnlyRequestGitHubHTTPSTunnelsToPublicAddresses() {

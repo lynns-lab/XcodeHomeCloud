@@ -577,8 +577,10 @@ extension VMImage {
                     guard !stopped() else { break }
                     try slot.markRegistration(id, at: file)
                     slot.activeSets[id] = nil
+                    let policy = try VMNetworkPolicy.load(at: installation.hostRoot.appending(path: "PublicVM/Network/\(id).json"))
+                    let labels = policy?.labels(releaseCapable: listener.supportsRelease) ?? []
                     let set = try await GitHubRunnerScaleSet.connect(
-                        grant: registration, name: name, labels: ["self-hosted", "macOS", "ARM64", PublicRunnerStatus.label],
+                        grant: registration, name: name, labels: ["self-hosted", "macOS", "ARM64", PublicRunnerStatus.label] + labels,
                         owner: name, sessionFile: file, renewGrant: { try await grant(for: id) }, serviceOwned: true
                     )
                     slot.activeSets[id] = set
@@ -607,7 +609,8 @@ extension VMImage {
                                 try slot.consume(id)
                                 handedOff = true
                                 try await listener.resumeForJob()
-                                try await Self.dispatchJob(on: wire, set: set, name: name, registered: registered, launched: launched,
+                                try await Self.dispatchJob(on: wire, set: set, name: name,
+                                                           network: policy.map { (id, $0) }, registered: registered, launched: launched,
                                                            retire: { try await listener.retire() }) {
                                     try await check(.acceptPublicVMJob)
                                 }
@@ -741,7 +744,7 @@ extension VMImage {
     }
 
     static func dispatchJob(
-        on wire: VMWire, set: GitHubRunnerScaleSet, name: String,
+        on wire: VMWire, set: GitHubRunnerScaleSet, name: String, network: (Int, VMNetworkPolicy)? = nil,
         registered: (Int) -> Void, launched: () -> Void,
         retire: @escaping @MainActor @Sendable () async throws -> Void, authorize: () async throws -> Void
     ) async throws {
@@ -749,7 +752,11 @@ extension VMImage {
         registered(configuration.runner.id)
         try await withCleanup {
             try await authorize()
-            try await wire.send(VMTask.run(jit: configuration.encodedJITConfig))
+            if let (id, policy) = network {
+                try await wire.send(VMTask.networkJob(jit: configuration.encodedJITConfig, repositoryID: id, policy: policy))
+            } else {
+                try await wire.send(VMTask.run(jit: configuration.encodedJITConfig))
+            }
             launched()
             // GitHub permits five days of execution in addition to listener startup and pickup.
             let outcome = try await wire.receive(VMReport.self, timeout: .seconds(6 * 24 * 3600))

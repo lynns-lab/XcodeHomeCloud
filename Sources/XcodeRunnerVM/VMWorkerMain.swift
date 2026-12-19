@@ -25,7 +25,9 @@ import XcodeRunnerHostProtocol
                     guard let guest = listener.guest else { throw HostSettingsError("Missing VM preflight.") }
                     listener.onStart = { FileHandle.standardOutput.write(Data([1])) }
                     try await listener.pauseWhileWaiting()
-                    try await control.send(VMReport(usage: guest.preflight, macOS: guest.macOS, xcode: guest.xcode, iOSRuntimes: guest.iOSRuntimes))
+                    var report = VMReport(usage: guest.preflight, macOS: guest.macOS, xcode: guest.xcode, iOSRuntimes: guest.iOSRuntimes)
+                    report.supportsRelease = listener.supportsRelease
+                    try await control.send(report)
                     while control.isWaiting {
                         guard wire.isWaiting else { throw HostSettingsError("The idle VM disconnected.") }
                         try await Task.sleep(for: .milliseconds(250))
@@ -36,7 +38,12 @@ import XcodeRunnerHostProtocol
                     try await control.send(VMReport(exitStatus: 0))
                     let task = try await control.receive(VMTask.self, timeout: .seconds(180))
                     if case .sealCache = task { throw HostSettingsError("Cache authoring is unavailable in a worker.") }
-                    try await wire.send(task)
+                    if case .networkJob(let jit, let repository, let policy) = task {
+                        listener.configure(repository: repository, policy: policy)
+                        try await wire.send(VMTask.run(jit: jit))
+                    } else {
+                        try await wire.send(task)
+                    }
                     let result = try await wire.receive(VMReport.self, timeout: .seconds(6 * 24 * 3600))
                     try await control.send(result)
                 }

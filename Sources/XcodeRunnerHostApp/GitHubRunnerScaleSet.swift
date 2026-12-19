@@ -213,7 +213,7 @@ package struct GitHubRunnerScaleSet: Sendable {
         if let found = existing, found.routingLabels != desiredLabels {
             let url = versioned(sets.appending(path: String(found.id)))
             let requiresNewQueue = found.routingLabels.subtracting(desiredLabels).contains {
-                $0 == PublicRunnerStatus.label || RunnerEnvironment.requiresSelectedXcode($0)
+                PublicRunnerStatus.reservedLabels.contains($0) || RunnerEnvironment.requiresSelectedXcode($0)
             }
             let needsReplacement: Bool
             if requiresNewQueue {

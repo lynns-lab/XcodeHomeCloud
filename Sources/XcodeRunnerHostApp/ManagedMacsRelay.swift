@@ -2,6 +2,7 @@ import ComputeKit
 import Foundation
 import XcodeRunnerHostProtocol
 import XcodeRunnerKit
+import XcodeRunnerVM
 
 /// Reads or changes the Macs that a host manages, for a dashboard. The host answers with those Macs afterwards. The
 /// dashboard has no pairing with them, so each request reaches them through the host's own pairing.
@@ -73,6 +74,7 @@ struct PublicRunnerChange: Codable, Sendable {
 /// A dedicated public service reports over its pairing. It has no native job slots or editable host settings.
 struct PublicRunnerStatus: Codable, Equatable, Sendable {
     static let label = "xcode-runnerkit-public"
+    static let reservedLabels = [label, VMNetworkPolicy.packagesLabel, VMNetworkPolicy.releaseLabel]
     static let supportedVMCounts = 1...2
 
     // Older dashboards require a numeric target on every Mac. Zero is reserved for a pool,

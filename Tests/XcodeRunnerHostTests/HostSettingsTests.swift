@@ -423,7 +423,9 @@ struct HostSettingsTests {
         _ = await settings.answer(.configureRunner(.init(vmCount: 0)))
         #expect(throws: PublicRunnerControls.Paused.self) { try controls.checkAdmission() }
         #expect(try settings.pool.configuration()?.macOSJobs == 3)
-        #expect(throws: HostSettingsError.self) { try RunnerLabels.validated([PublicRunnerStatus.label.uppercased()]) }
+        for label in PublicRunnerStatus.reservedLabels {
+            #expect(throws: HostSettingsError.self) { try RunnerLabels.validated([label.uppercased()]) }
+        }
     }
 
     @Test func defaultPoolIsSavedOnlyOnANewHost() async throws {

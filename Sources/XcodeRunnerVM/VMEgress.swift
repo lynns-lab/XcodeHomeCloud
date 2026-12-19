@@ -1,18 +1,108 @@
-#if arch(arm64)
+import CryptoExtras
 import Darwin
 import Foundation
 import XcodeRunnerHostProtocol
 
+
+/// The runner account opts in per repository. The checkout never supplies the policy.
+package struct VMNetworkPolicy: Codable, Sendable {
+    package struct Release: Codable, Sendable {
+        let workflow: String
+        let branch: String
+        let environment: String
+    }
+    let ownerID: Int
+    let pypi: Bool
+    let release: Release?
+
+    package static func load(at file: URL) throws -> Self? {
+        do { return try JSONDecoder().decode(Self.self, from: Data(contentsOf: file)) }
+        catch CocoaError.fileReadNoSuchFile { return nil }
+    }
+
+    package static let packagesLabel = "xcode-runnerkit-pypi"
+    package static let releaseLabel = "xcode-runnerkit-release"
+
+    package func labels(releaseCapable: Bool) -> [String] {
+        var labels: [String] = []
+        if pypi { labels.append(Self.packagesLabel) }
+        if releaseCapable && release != nil { labels.append(Self.releaseLabel) }
+        return labels
+    }
+
+    #if arch(arm64)
+    package func authorize(_ token: String, repositoryID: Int, audience: String, keys: Data, now: Date) throws -> VMEgress.Access {
+        struct Header: Decodable { let alg, kid: String }
+        struct Keys: Decodable {
+            struct Key: Decodable { let kty, kid, alg, n, e: String }
+            let keys: [Key]
+        }
+        struct Claims: Decodable {
+            let iss, aud, repository, repository_id, repository_owner_id, repository_visibility: String
+            let event_name, ref, workflow_ref, workflow_sha, sha, runner_environment: String
+            let job_workflow_ref, environment: String?
+            let exp, nbf: Double
+        }
+        let denied = HostSettingsError("GitHub did not attest the configured release workflow for this VM.")
+        func decode(_ value: some StringProtocol) throws -> Data {
+            var base64 = value.replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
+            base64 += String(repeating: "=", count: (4 - base64.utf8.count % 4) % 4)
+            guard let bytes = Data(base64Encoded: base64) else { throw denied }
+            return bytes
+        }
+        let parts = token.split(separator: ".", omittingEmptySubsequences: false)
+        guard let release, parts.count == 3 else { throw denied }
+        let decoder = JSONDecoder()
+        let header = try decoder.decode(Header.self, from: decode(parts[0]))
+        guard header.alg == "RS256", let key = try decoder.decode(Keys.self, from: keys).keys.first(where: {
+            $0.kty == "RSA" && $0.alg == "RS256" && $0.kid == header.kid
+        }) else { throw denied }
+        let verifier = try _RSA.Signing.PublicKey(n: decode(key.n), e: decode(key.e))
+        let signature = try _RSA.Signing.RSASignature(rawRepresentation: decode(parts[2]))
+        guard verifier.isValidSignature(signature, for: Data(parts.prefix(2).joined(separator: ".").utf8),
+                                        padding: .insecurePKCS1v1_5) else { throw denied }
+        let claims = try decoder.decode(Claims.self, from: decode(parts[1]))
+        let ref = "refs/heads/" + release.branch
+        let workflow = "\(claims.repository)/.github/workflows/\(release.workflow)@\(ref)"
+        guard claims.iss == "https://token.actions.githubusercontent.com", claims.aud == audience,
+              claims.nbf <= now.timeIntervalSince1970, now.timeIntervalSince1970 < claims.exp,
+              claims.repository_id == String(repositoryID), claims.repository_owner_id == String(ownerID),
+              claims.repository_visibility == "public", claims.runner_environment == "self-hosted",
+              claims.event_name == "workflow_dispatch", claims.ref == ref, claims.workflow_ref == workflow,
+              claims.job_workflow_ref == nil || claims.job_workflow_ref == workflow,
+              claims.workflow_sha == claims.sha else { throw denied }
+        if claims.environment == nil { return .publish }
+        guard claims.environment == release.environment else { throw denied }
+        return .sign
+    }
+    #endif
+}
+
+#if arch(arm64)
 /// No network adapter is present in a job VM. Parse CONNECT on the host, even if a guest bypasses its proxy.
 package enum VMEgress {
     package static let port: UInt32 = 7404
     package static let proxy = "http://127.0.0.1:8744"
 
-    package static func destination(_ request: String) -> String? {
+    package enum Access: Sendable { case github, pypi, sign, publish }
+
+    // Fixed guest loopback endpoints for Apple tools which ignore the shell proxy.
+    static let appleServices: [(host: String, port: UInt16)] = [
+        ("timestamp.apple.com", 80), ("timestamp.apple.com", 443),
+        ("appstoreconnect.apple.com", 443), ("api.apple-cloudkit.com", 443),
+        ("notary-submissions-prod.s3.us-west-2.amazonaws.com", 443),
+        ("notary-submissions-prod.s3-accelerate.amazonaws.com", 443),
+        ("notary-submissions-prod.s3.amazonaws.com", 443)
+    ]
+
+    package static func destination(_ request: String, access: Access = .github) -> String? {
         let fields = request.split(separator: " ", omittingEmptySubsequences: false)
         guard fields.count == 3, fields[0] == "CONNECT", ["HTTP/1.1", "HTTP/1.0"].contains(fields[2]),
               fields[1].hasSuffix(":443"), fields[1].utf8.allSatisfy({ $0 < 128 }) else { return nil }
         let host = fields[1].dropLast(4).lowercased()
+        if access == .pypi && ["pypi.org", "files.pythonhosted.org"].contains(host) { return host }
+        if access == .publish && host == "uploads.github.com" { return host }
+        if access == .sign && appleServices.contains(where: { $0.host == host && $0.port == 443 }) { return host }
         if ["github.com", "api.github.com", "codeload.github.com", "objects.githubusercontent.com",
             "objects-origin.githubusercontent.com", "github-releases.githubusercontent.com",
             "github-registry-files.githubusercontent.com", "release-assets.githubusercontent.com",
@@ -40,12 +130,12 @@ package enum VMEgress {
         return ![0xc00000, 0xc00002, 0xc05863, 0xc63364, 0xcb0071].contains(ip >> 8)
     }
 
-    private static func dial(_ host: String) throws -> FileHandle {
+    private static func dial(_ host: String, port: UInt16 = 443) throws -> FileHandle {
         var result: UnsafeMutablePointer<addrinfo>?
         var hints = addrinfo()
         hints.ai_family = AF_INET
         hints.ai_socktype = SOCK_STREAM
-        guard getaddrinfo(host + ".", "443", &hints, &result) == 0, let result else {
+        guard getaddrinfo(host + ".", String(port), &hints, &result) == 0, let result else {
             throw HostSettingsError("Unknown HTTPS destination.")
         }
         defer { freeaddrinfo(result) }
@@ -71,8 +161,16 @@ package enum VMEgress {
         throw HostSettingsError("No permitted HTTPS destination was reachable.")
     }
 
-    package static func serve(_ fd: Int32) throws {
+    static func serve(_ fd: Int32, access: Access, appleService: Int?) throws {
         try prepare(fd)
+        if let appleService {
+            guard access == .sign else { return }
+            let service = appleServices[appleService]
+            let upstream = try dial(service.host, port: service.port)
+            defer { try? upstream.close() }
+            try forward(fd, upstream.fileDescriptor)
+            return
+        }
         var data = Data()
         let deadline = ContinuousClock.now + .seconds(10)
         while data.count < 8192, ContinuousClock.now < deadline {
@@ -87,7 +185,7 @@ package enum VMEgress {
         }
         guard data.suffix(4) == Data("\r\n\r\n".utf8),
               let line = String(data: data, encoding: .ascii)?.components(separatedBy: "\r\n").first,
-              let host = destination(line) else {
+              let host = destination(line, access: access) else {
             try writeAll(Data("HTTP/1.1 403 Forbidden\r\n\r\n".utf8), to: fd)
             return
         }
@@ -134,15 +232,15 @@ package enum VMEgress {
     }
 
     /// Bind inside the guest only. The OS tears this listener down with the agent.
-    package static func startProxy() throws {
+    package static func startProxy(address: String = "127.0.0.1", localPort: UInt16 = 8744, destination: UInt32 = port) throws {
         let fd = socket(AF_INET, SOCK_STREAM, 0)
         guard fd >= 0 else { throw POSIXError(.EIO) }
         let server = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         var local = sockaddr_in()
         local.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
         local.sin_family = sa_family_t(AF_INET)
-        local.sin_port = UInt16(8744).bigEndian
-        local.sin_addr = in_addr(s_addr: INADDR_LOOPBACK.bigEndian)
+        local.sin_port = localPort.bigEndian
+        local.sin_addr = in_addr(s_addr: inet_addr(address))
         let result = withUnsafePointer(to: &local) { ptr in
             ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
                 bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
@@ -158,7 +256,7 @@ package enum VMEgress {
                 DispatchQueue.global().async {
                     defer { close(client); slots.signal() }
                     do {
-                        let socket = try VMGuest.connect(to: port)
+                        let socket = try VMGuest.connect(to: destination)
                         defer { try? socket.close() }
                         try prepare(client)
                         try prepare(socket.fileDescriptor)
