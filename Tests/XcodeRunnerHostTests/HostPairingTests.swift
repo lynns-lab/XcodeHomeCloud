@@ -143,6 +143,13 @@ struct HostPairingTests {
         #expect(host.managedMacs.settingsSyncErrors().isEmpty)
         await host.managedMacs.refresh(id)
         #expect(writable.writeCount == 2 && peers.writeCount == 2)
+        let laptop = PairedMacs(store: MemorySecretStore(), name: "Laptop", role: .dashboard, browses: false)
+        let separate = try await pair(laptop, with: retry.management)
+        let updated = try JSONDecoder().decode(HostManagement.Record.self, from: #require(writable.read()))
+        #expect(updated.dashboardGrant == granted && updated.dashboards.first?.id == separate.id)
+        retry.management.removeDashboard(separate.id)
+        let removed = try JSONDecoder().decode(HostManagement.Record.self, from: #require(writable.read()))
+        #expect(removed.dashboardGrant == granted && removed.dashboards.isEmpty)
         await host.management.shutDown()
         await retry.management.shutDown()
 
@@ -206,7 +213,8 @@ struct HostPairingTests {
             .repositoryEntries(.init(repository: repository, kind: .secret, action: .set("TOKEN", "value", replacing: false))),
             .repositoryEntries(.init(repository: repository, kind: .variable, action: .list)),
             .settings(.saveJobOptions([:])), .macs(.read(refreshing: nil)), .activity(mac: mac.id, after: nil),
-            .runs, .operation(.start(build)), .operation(.dispatch(build, allowRuntimeDownload: false)),
+            .simulatorRuntimes(.list(available: false), mac: mac.id), .runs, .operation(.start(build)),
+            .operation(.dispatch(build, allowRuntimeDownload: false)),
             .operation(.workflow(workflow, dispatch: true)), .distribution(.list)
         ]
         let managementOnly: [HostLinkRequest] = [
@@ -282,10 +290,12 @@ struct HostPairingTests {
         }
     }
 
-    @Test func dedicatedServiceDropsNativeAccessAndTheNextNativeHostGetsANewKey() async throws {
+    @Test(arguments: [true, false])
+    func dedicatedServiceDropsNativeAccessAndTheNextNativeHostGetsANewKey(reportsToManager: Bool) async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
-        let host = managedMac(named: "Studio", at: root)
+        let peers = MemorySecretStore()
+        let host = managedMac(named: "Studio", at: root, managedStore: peers)
         let store = MemorySecretStore()
         let workerRoot = root.appending(path: "Mini")
         let worker = managedMac(store: store, at: workerRoot)
@@ -313,12 +323,29 @@ struct HostPairingTests {
         #expect(try HostManagement.dedicatedManager(in: store) == manager)
         let restored = managedMac(store: store, at: workerRoot)
         #expect(restored.management.manager == manager && restored.management.dashboardGrant == nil)
-        try await reportDedicated()
-        #expect(!host.authorizesDashboard(first.id) && host.managedMacs.mac(mac.id)?.dashboardGrant == nil)
+        let original = try #require(peers.read())
+        let unreadable = Data("bad record".utf8)
+        try peers.write(unreadable)
+        if reportsToManager {
+            try await reportDedicated()
+            #expect(!host.authorizesDashboard(first.id) && peers.read() == unreadable)
+            try peers.write(original)
+            try await reportDedicated()
+            #expect(host.managedMacs.mac(mac.id)?.dashboardGrant == nil)
+        }
         restored.management.start()
         defer { await restored.management.shutDown() }
         try await waitUntil { restored.management.managementPort != nil }
-        await host.managedMacs.checkStatus(of: mac.id, at: try local(restored.management.managementPort))
+        let endpoint = try local(restored.management.managementPort)
+        if !reportsToManager {
+            // The manager missed the dedicated service entirely. Even if it cannot save the
+            // replacement yet, the new native generation invalidates the original credential.
+            await host.managedMacs.checkStatus(of: mac.id, at: endpoint)
+            #expect(!host.authorizesDashboard(first.id) && peers.read() == unreadable)
+            #expect(restored.management.dashboardGrant == nil)
+            try peers.write(original)
+        }
+        await host.managedMacs.checkStatus(of: mac.id, at: endpoint)
         let replacement = try #require(restored.management.dashboardGrant)
         #expect(replacement.id != first.id && replacement.key != first.key)
         #expect(!host.authorizesDashboard(first.id) && host.authorizesDashboard(replacement.id))
@@ -1130,6 +1157,7 @@ struct HostPairingTests {
         window.start()
         #expect(window.connectionFailure != nil && window.panes?.mac.isOnline == false)
         #expect(window.sidebarGroups.last?.rows.map(\.title) == ["All Runners", "Studio", "Mini"])
+        #expect(window.sidebarGroups.last?.rows.first { $0.title == "Studio" }?.status?.warning != nil)
         #expect(window.inventory(for: granted.id)?.map(\.name) == ["Studio", "Mini"])
         #expect(window.shownPane == .settings(.managedMac(mac.id)))
         #expect(window.panes?.runner(mac.id) === localPane)

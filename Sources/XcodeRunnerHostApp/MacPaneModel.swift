@@ -9,6 +9,7 @@ struct MacConnection {
     let settingsReadAt: Date?
     /// What the Mac that is paired with it does with it.
     let role: PairingRole
+    let viaManagement: Bool
     /// The Mac that is paired with it: this Mac, or the host that a dashboard reaches it through.
     let pairedWith: MacReference
     /// A refused change or pairings that could not be read.
@@ -21,7 +22,9 @@ struct MacConnection {
         settingsReadAt = status == .online ? nil : macs.settings(of: mac.id)?.readAt
         role = macs.role
         pairedWith = macs.pairedWith
-        message = macs.paneMessage
+        viaManagement = (macs as? PairedMacs)?.grantedHost?.id == mac.id
+        let problem = macs.paneMessage
+        message = if case .unreachable(let reason) = status, reason == problem { nil } else { problem }
     }
 }
 

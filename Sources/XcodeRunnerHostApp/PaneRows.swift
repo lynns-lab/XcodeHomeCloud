@@ -338,8 +338,13 @@ struct MacConnectionRows: View {
             Text("\(connection.macName) appears here while XcodeHomeRunner runs on it and \(sameNetwork). \(endedElsewhere)")
                 .font(.callout).foregroundStyle(.secondary)
         case .rejected:
-            Text("\(connection.macName) no longer accepts \(connection.pairedWith.object). Remove it, then pair again.")
-                .font(.callout).foregroundStyle(.secondary)
+            if connection.viaManagement {
+                Text("\(connection.macName) no longer accepts this Mac. \(endedElsewhere)")
+                    .font(.callout).foregroundStyle(.secondary)
+            } else {
+                Text("\(connection.macName) no longer accepts \(connection.pairedWith.object). Remove it, then pair again.")
+                    .font(.callout).foregroundStyle(.secondary)
+            }
         case .incompatible(let mismatch):
             Text("\(mismatch.explanation(of: connection.macName, for: connection.pairedWith)) The pairing is kept, and the Macs connect again after the update.")
                 .font(.callout).foregroundStyle(.secondary)
@@ -361,6 +366,8 @@ struct MacConnectionRows: View {
     private var endedElsewhere: String {
         switch connection.role {
         case .manager: "If you chose Stop Management on \(connection.macName), remove it here."
+        case .dashboard where connection.viaManagement:
+            "If you removed this runner on \(connection.macName), choose Stop Management in Settings on this Mac."
         case .dashboard: "If you removed this Mac under Dashboards on \(connection.macName), remove it here."
         }
     }

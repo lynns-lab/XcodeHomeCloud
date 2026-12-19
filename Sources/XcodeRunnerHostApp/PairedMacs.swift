@@ -131,6 +131,8 @@ final class PairedMacSettings {
     var jobOptionsSyncError: String?
     var packageListenerError: String?
     var dashboardGrantError: String?
+    /// A failed write must not let a credential come back when the native service returns.
+    fileprivate var revokedGrant: UUID?
     private(set) var isSavingJobOptions = false
     private(set) var isChangingPause = false
     /// Why the Mac refused to pause or resume, or why it did not confirm the change.
@@ -622,22 +624,26 @@ final class PairedMacs: MacList {
     }
     func nativeStatus(of id: HostPairing.ID) -> Status {
         if mac(id)?.pairing.needsPairing == true { return .rejected }
-        if browsingError != nil { return .checking }
+        if let browsingError {
+            if let grantedHost, mac(id)?.hostID == grantedHost.hostID { return .unreachable(Self.browsingProblem(browsingError)) }
+            return .checking
+        }
         let status = statuses[id] ?? (searching && settings[id] != nil ? .checking : .notFound)
         if status == .online, settings[id]?.publicVM != nil { return .notFound }
         return status
     }
     func settings(of id: HostPairing.ID) -> PairedMacSettings? { settings[id] }
     var pairedWith: MacReference { .thisMac }
+    private func activeGrant(for mac: PairedMac) -> DashboardGrant? {
+        guard role == .manager, let grant = mac.dashboardGrant, grant.managementID == mac.id,
+              grant.managerID == managingHost?.management.hostID, !mac.pairing.needsPairing,
+              grant.key.count == 32, grant.key != mac.pairing.key,
+              settings[mac.id]?.publicVM == nil, settings[mac.id]?.revokedGrant != grant.id else { return nil }
+        return grant
+    }
+
     var runnerDashboards: [HostPairing] {
-        guard role == .manager, let management = managingHost?.management else { return [] }
-        return macs.compactMap { mac in
-            guard let grant = mac.dashboardGrant, grant.managementID == mac.id,
-                  grant.managerID == management.hostID, !mac.pairing.needsPairing,
-                  grant.key.count == 32, grant.key != mac.pairing.key,
-                  settings[mac.id]?.publicVM == nil else { return nil }
-            return grant.pairing(named: mac.name)
-        }
+        macs.compactMap { activeGrant(for: $0)?.pairing(named: $0.name) }
     }
 
     /// Dispatch and archive workers only need their management pairing.
@@ -813,10 +819,9 @@ final class PairedMacs: MacList {
             )
             // A dedicated service reports on the reverse connection. A native host that runs
             // VMs includes them in its own settings instead.
-            owner.management.updateGrantedListeners()
             if let mac = mac(pairing.id), mac.dashboardGrant != nil {
                 do {
-                    try saveGrant(nil, for: mac)
+                    try replaceGrant(on: mac, with: nil)
                     settings[pairing.id]?.dashboardGrantError = nil
                 } catch {
                     settings[pairing.id]?.dashboardGrantError = "Could not remove dashboard access: \(error.localizedDescription)"
@@ -1250,7 +1255,11 @@ final class PairedMacs: MacList {
         return update.report
     }
 
-    private func saveGrant(_ grant: DashboardGrant?, for mac: PairedMac) throws {
+    private func replaceGrant(on mac: PairedMac, with grant: DashboardGrant?) throws {
+        if let previous = mac.dashboardGrant {
+            settings[mac.id]?.revokedGrant = previous.id
+            managingHost?.management.updateGrantedListeners()
+        }
         var saved = try readPairings()
         guard let index = saved.firstIndex(where: { $0.id == mac.id }), saved[index] == mac else {
             throw HostSettingsError("The management pairing changed.")
@@ -1266,15 +1275,14 @@ final class PairedMacs: MacList {
                                 owner: HostSettingsModel, link: HostLink.Exchange) async throws {
         try owner.management.prepareLocalSubmission()
         let grant: DashboardGrant
-        if let saved = mac.dashboardGrant, saved.managementID == mac.id,
-           saved.managerID == owner.management.hostID, saved.generation == generation {
+        if let saved = activeGrant(for: mac), saved.generation == generation {
             grant = saved
             if installed == grant.id { return }
         } else {
             grant = DashboardGrant(managementID: mac.id, managerID: owner.management.hostID,
                                    generation: generation, id: UUID(),
                                    key: SymmetricKey(size: .bits256).withUnsafeBytes { Data($0) })
-            try saveGrant(grant, for: mac)
+            try replaceGrant(on: mac, with: grant)
         }
         let result = try await link.request(.installDashboardGrant(grant))
         if case .refused(let message) = result { throw HostSettingsError(message) }
@@ -1295,10 +1303,7 @@ final class PairedMacs: MacList {
                 guard hostID == mac.hostID, let current = self.mac(mac.id), current.pairing == mac.pairing,
                       endpoints[mac.id] == endpoint, let state = settings[mac.id],
                       state.changeCount == changes, !Task.isCancelled else { throw CancellationError() }
-                if state.publicVM != nil {
-                    state.show(publicVM: nil)
-                    owner.management.updateGrantedListeners()
-                }
+                if state.publicVM != nil { state.show(publicVM: nil) }
                 do {
                     try await grantDashboard(to: current, generation: generation, installed: installed, owner: owner, link: link)
                     state.dashboardGrantError = nil
