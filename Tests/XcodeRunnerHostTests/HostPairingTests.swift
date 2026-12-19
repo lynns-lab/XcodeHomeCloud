@@ -169,6 +169,119 @@ struct HostPairingTests {
         #expect(stopped.manager == nil && stopped.dashboardGrant == nil && stopped.hostID == runnerID)
     }
 
+    @Test func onlyTheGrantAuthenticatesARunnerAsADashboard() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let host = managedMac(named: "Studio", at: root)
+        let runner = managedMac(named: "Mini", at: root.appending(path: "Mini"))
+        let dashboard = PairedMacs(store: MemorySecretStore(), name: "Laptop", role: .dashboard, browses: false)
+        let regular = try await pair(dashboard, with: host.management)
+        let mac = try await pair(host.managedMacs, with: runner.management)
+        host.management.start()
+        defer {
+            await host.management.shutDown()
+            await host.managedMacs.shutDown()
+            await runner.management.shutDown()
+            await dashboard.shutDown()
+        }
+        try await waitUntil { runner.management.managementPort != nil }
+        let management = try local(runner.management.managementPort)
+        await host.managedMacs.checkStatus(of: mac.id, at: management)
+        let grant = try #require(runner.management.dashboardGrant)
+        let credential = try #require(runner.management.grantedHost)
+        try await waitUntil { host.management.ports[grant.id] != nil && host.management.ports[regular.id] != nil }
+        let address = try local(host.management.ports[grant.id])
+        let (server, reverse) = try await listener(key: mac.pairing.managerKey, identity: mac.id.uuidString) { request, reply, next in
+            try await host.managedMacs.answerPackageRequest(request, from: mac.pairing, reply: reply, next: next)
+        }
+        defer { server.cancel() }
+
+        let repository = GitHubRepository(id: 17, fullName: "owner/app", isPrivate: true, visibility: "private")
+        let build = RemoteOperation(repository: "Project", name: "App", directory: "", command: .xcode(.init(.build)))
+        var workflow = build
+        workflow.command = .workflow(.init(file: "ci.yml", event: "push", repository: "owner/app", sha: "abc",
+                                            ref: "main", base: "", definition: "", localWorkflows: [:], routingLabels: []))
+        let dashboardOnly: [HostLinkRequest] = [
+            .github(.read), .github(.selectRepositoriesWithPrivateRunners([])), .actions(repository: 17, attempt: nil),
+            .repositoryEntries(.init(repository: repository, kind: .secret, action: .set("TOKEN", "value", replacing: false))),
+            .repositoryEntries(.init(repository: repository, kind: .variable, action: .list)),
+            .settings(.saveJobOptions([:])), .macs(.read(refreshing: nil)), .activity(mac: mac.id, after: nil),
+            .runs, .operation(.start(build)), .operation(.dispatch(build, allowRuntimeDownload: false)),
+            .operation(.workflow(workflow, dispatch: true)), .distribution(.list)
+        ]
+        let managementOnly: [HostLinkRequest] = [
+            .installDashboardGrant(grant), .syncJobOptions(.init()), .runners(.inventory),
+            .operation(.startIfAvailable(build, allowRuntimeDownload: false)), .operation(.workflow(workflow, dispatch: false))
+        ]
+        func refused(_ requests: [HostLinkRequest], on endpoint: NWEndpoint, key: SymmetricKey, id: UUID) async throws {
+            try await HostLink.exchange(with: endpoint, key: key, identity: id.uuidString) { link in
+                for (index, request) in requests.enumerated() {
+                    try await link.send(request)
+                    guard case .refused = try await link.receive() else {
+                        Issue.record("Unexpected authorization for request \(index).")
+                        throw HostLinkError.unexpectedReply
+                    }
+                }
+            }
+        }
+        try await refused(dashboardOnly, on: management, key: mac.pairing.symmetricKey, id: mac.id)
+        // Package fetches, admission and dedicated VM reports share this one reverse listener.
+        try await refused(dashboardOnly + managementOnly + [.unpair], on: reverse, key: mac.pairing.managerKey, id: mac.id)
+        try await refused(managementOnly, on: local(host.management.ports[regular.id]), key: regular.pairing.symmetricKey, id: regular.id)
+        try await refused(managementOnly + [.unpair], on: address, key: credential.pairing.symmetricKey, id: grant.id)
+        for key in try [mac.pairing.symmetricKey, mac.pairing.managerKey] {
+            await #expect(throws: HostLinkError.rejected) {
+                try await HostLink.send(.runs, to: address, key: key, identity: grant.id.uuidString)
+            }
+        }
+        await #expect(throws: HostLinkError.rejected) {
+            try await HostLink.send(.runs, to: address, key: credential.pairing.symmetricKey, identity: regular.id.uuidString)
+        }
+        func request(_ request: HostLinkRequest) async throws -> HostLinkReply {
+            try await HostLink.send(request, to: address, key: credential.pairing.symmetricKey, identity: grant.id.uuidString)
+        }
+        guard case .github = try await request(.github(.read)),
+              case .distribution = try await request(.distribution(.list)),
+              case .macs(let inventory) = try await request(.macs(.read(refreshing: nil))) else {
+            throw HostLinkError.unexpectedReply
+        }
+        #expect(host.management.dashboards.map(\.id) == [regular.id])
+        #expect(host.authorizesDashboard(grant.id) && !host.authorizesDashboard(mac.id))
+
+        let storage = try runner.installation.initializeStorage()
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.withoutEscapingSlashes]
+        for payload in try [
+            encoder.encode(inventory), encoder.encode(HostPairingReport(runner.management)),
+            encoder.encode(HostPairingReport(host.management)), encoder.encode(HostSettingsReport(runner)),
+            encoder.encode(runner.installation.environment(for: storage)), encoder.encode(runner.optionsForJobs()),
+            encoder.encode(host.managedMacs.nativeMacs), encoder.encode(await host.runReport())
+        ] {
+            #expect(!String(decoding: payload, as: UTF8.self).contains(grant.key.base64EncodedString()))
+        }
+
+        // A connection already holding a submission must end even if the runner cannot receive .unpair.
+        try await HostLink.exchange(with: address, key: credential.pairing.symmetricKey, identity: grant.id.uuidString) { @MainActor link in
+            try await link.send(.operation(.monitorSubmission(UUID(), hold: UUID())))
+            guard case .completed = try await link.receive() else { throw HostLinkError.unexpectedReply }
+            host.managedMacs.browsingStateChanged(.waiting(.posix(.ENETDOWN)))
+            await host.managedMacs.remove(mac.id)
+            #expect(!host.authorizesDashboard(grant.id) && host.authorizesDashboard(regular.id))
+            do {
+                _ = try await HostLink.within(HostLink.requestTimeout, link.receive)
+                Issue.record("The revoked submission hold still answered.")
+            } catch HostLinkError.timedOut {
+                Issue.record("The revoked connection stayed open.")
+            } catch {}
+        }
+        guard case .refused = await host.managedMacsRelay.answer(.discover, from: grant.id, on: host).reply else {
+            throw HostLinkError.unexpectedReply
+        }
+        await #expect(throws: HostSettingsError.self) {
+            try await host.distribution.answer(.list, from: grant.id, settings: host)
+        }
+    }
+
     @Test func dedicatedServiceDropsNativeAccessAndTheNextNativeHostGetsANewKey() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -4727,9 +4840,14 @@ struct HostPairingTests {
         try await waitUntil { worker.management.managementPort != nil }
         await host.managedMacs.checkStatus(of: paired.id, at: try local(worker.management.managementPort))
 
+        host.management.start()
+        let granted = try #require(worker.management.grantedHost)
+        try await waitUntil { host.management.ports[granted.id] != nil }
+        let grantEndpoint = try local(host.management.ports[granted.id])
+
         func edit(_ kind: RepositoryKeyKind, _ action: RepositoryEnvironmentRequest.Action) async throws -> [RepositoryEntry] {
             let reply = try await HostLink.send(.repositoryEntries(.init(repository: repository, kind: kind, action: action)),
-                to: endpoint, key: shown.pairing.symmetricKey, identity: shown.id.uuidString)
+                to: grantEndpoint, key: granted.pairing.symmetricKey, identity: granted.id.uuidString)
             if case .refused(let reason) = reply { throw HostSettingsError(reason) }
             guard case .repositoryEntries(let entries) = reply else { throw HostLinkError.unexpectedReply }
             return entries
@@ -4777,8 +4895,8 @@ struct HostPairingTests {
             let log = Output()
             let output = root.appending(path: UUID().uuidString)
             _ = try await RemoteOperationClient.run(
-                ["build", "--scheme=App"], in: checkout, host: shown, outputDirectory: output, repositoryEnvironment: name,
-                endpoint: { _ in endpoint }
+                ["build", "--scheme=App"], in: checkout, host: granted, outputDirectory: output, repositoryEnvironment: name,
+                endpoint: { _ in grantEndpoint }
             ) { log.append($0) }
             #expect(FileManager.default.fileExists(atPath: output.appending(path: "Job/Results.xcresult").path) == (name == nil))
             return log.text
@@ -4804,6 +4922,7 @@ struct HostPairingTests {
         }
         let ordinary = try await run(nil)
         #expect(!ordinary.contains("test-region"))
+        #expect(await host.operations.history.report().runs.first?.id.dashboard == granted.id)
         _ = try await edit(.secret, .set("API_KEY", "first-id ", replacing: true))
         _ = try await edit(.secret, .set("OTHER_KEY", "last-id", replacing: false))
         _ = try await edit(.variable, .set("RUNNER_LABEL", "xcode-runnerkit-checks", replacing: false))
@@ -7069,6 +7188,7 @@ struct HostPairingTests {
         try await waitUntil { management.managementPort != nil }
         let endpoint = try local(management.managementPort)
 
+        let beforeUpdate = managerStore.read()
         let updated = PairedMacs(
             store: managerStore, name: "Manager", role: .manager, browses: false, version: HostLink.version + 1
         )
@@ -7084,6 +7204,10 @@ struct HostPairingTests {
         #expect(outdated.status(of: mac.id) == .incompatible(.newer))
         #expect(management.versionMismatches == [mac.id: .older])
         #expect(outdated.settings[mac.id]?.report == nil)
+        let window = serviceWindow(managed, pane: .mac)
+        #expect(window.manager?.waitingForGroup?.contains("Update") == true)
+        #expect(window.panes?.mac.isOnline == true && window.panes?.mac.canChooseFiles == true)
+        #expect(managerStore.read() == beforeUpdate && management.dashboardGrant == nil)
 
         // The pairing is kept, so the Macs connect again once the managing host is updated.
         await macs.checkStatus(of: mac.id, at: endpoint)
