@@ -113,7 +113,8 @@ enum HostPreview {
         let settings = settings(
             isSignedIn: isSignedIn, pairing: pairing, isPaused: isPaused, savedXcodeIsRemoved: savedXcodeIsRemoved
         )
-        return DashboardSplitViewController(model: DashboardWindowModel(settings: settings, pane: pane))
+        let hosts = PairedMacs(store: PreviewSecretStore(), name: HostPane.macName, role: .dashboard, browses: false)
+        return DashboardSplitViewController(model: DashboardWindowModel(pairing: hosts, service: settings, pane: pane))
     }
 
     /// A Mac's settings.

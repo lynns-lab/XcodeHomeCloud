@@ -56,6 +56,7 @@ final class HostManagement {
     private(set) var hostID = UUID()
     private(set) var manager: HostPairing?
     private var hasReadPairings = false
+    private var hasStoredIdentity = false
     /// The Macs that show this Mac in their window. They change its settings and leave its runners to this Mac or
     /// its managing host.
     private(set) var dashboards: [HostPairing] = []
@@ -104,10 +105,29 @@ final class HostManagement {
     private func readPairings() throws {
         let record = try store.read().map { try JSONDecoder().decode(Record.self, from: $0) }
         if let record { hostID = record.hostID }
+        hasStoredIdentity = record != nil
         manager = record?.manager
         dashboards = record?.dashboards ?? []
         hasReadPairings = true
         pairingError = nil
+    }
+
+    /// A local submission uses the same identity after relaunch even on a host that has never paired.
+    func prepareLocalSubmission() throws {
+        try restorePairingsIfNeeded()
+        guard manager == nil else { throw HostSettingsError("Start a run on the managing Mac.") }
+        if !hasStoredIdentity {
+            try store.insert(JSONEncoder().encode(Record(hostID: hostID)))
+            hasStoredIdentity = true
+        }
+    }
+
+    /// Only the private loopback listener and the local distribution UI submit as this Mac.
+    func dashboard(_ id: UUID) -> HostPairing? {
+        if id == hostID, manager == nil, hasStoredIdentity {
+            return HostPairing(id: hostID, name: name, key: nil)
+        }
+        return dashboards.first { $0.id == id }
     }
 
     /// Keychain may first become available after the host has launched.
@@ -274,13 +294,7 @@ final class HostManagement {
                             try await reply(.refused("Only paired dashboards can read run history."))
                             return
                         }
-                        var report = await settings.operations.history.report()
-                        let deliveries = await settings.distribution.history(settings: settings)
-                        if !deliveries.isEmpty { report.distributions = deliveries }
-                        if let warning = await settings.distribution.issue {
-                            report.warning = [report.warning, warning].compactMap { $0 }.joined(separator: " ")
-                        }
-                        try await reply(.runs(report))
+                        try await reply(.runs(settings.runReport()))
                     case .runners(let request):
                         guard role == .manager, let github = await self.settings?.github else {
                             try await reply(.refused(role == .manager
@@ -528,6 +542,7 @@ final class HostManagement {
         }
         do {
             try store.write(JSONEncoder().encode(record))
+            hasStoredIdentity = true
         } catch {
             pairingError = "Could not save the pairing: \(error.localizedDescription)"
             throw PairingRefusal("\(name) could not save the pairing.")
@@ -560,6 +575,7 @@ final class HostManagement {
         guard record.manager != manager || record.dashboards != dashboards else { return .success(()) }
         do {
             try store.write(JSONEncoder().encode(record))
+            hasStoredIdentity = true
         } catch {
             pairingError = "Could not remove the pairing: \(error.localizedDescription)"
             return .failure(error)

@@ -426,7 +426,7 @@ struct DistributionTests {
         let dashboard = PairedMacs(store: store, name: "Dashboard", role: .dashboard, browses: false)
         defer { listener.cancel(); await dashboard.shutDown() }
         await dashboard.checkStatus(of: mac.id, at: endpoint)
-        let model = ArchiveModel(host: mac, pairing: dashboard)
+        let model = ArchiveModel(manager: .remote(dashboard, mac))
         model.repository = proposal.environment.id
         try await waitUntil { model.isPrepared }
         #expect(model.plan == proposal)
@@ -451,6 +451,24 @@ struct DistributionTests {
         let environment = proposal.environment
         try await model.changeSigning(.remove(environment.id, environment.revision), for: environment.id)
         #expect(model.environment == nil && model.plan == nil && !model.isPrepared)
+    }
+
+    @Test func theLocalArchiveOperatorSurvivesRelaunchWithoutADashboardPairing() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = MemorySecretStore()
+        func settings() -> HostSettingsModel {
+            HostSettingsModel(installation: HostInstallation(homeDirectory: root),
+                management: HostManagement(store: store, name: "Manager", advertises: false),
+                managedMacs: PairedMacs(store: MemorySecretStore(), name: "Manager", role: .manager, browses: false),
+                installedXcodes: { [] })
+        }
+        let manager = ManagerSource.local(settings())
+        _ = try await manager.distribution(.list)
+        let reopened = settings()
+        #expect(reopened.management.dashboards.isEmpty)
+        #expect(reopened.authorizesDashboard(manager.submitterID))
+        #expect(!reopened.authorizesDashboard(UUID()))
     }
 
     @Test func archiveCountsOnceWhileTheHostChecksTheStartRequest() async throws {

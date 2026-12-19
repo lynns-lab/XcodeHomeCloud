@@ -4,20 +4,22 @@ import SwiftUI
 /// Mac, so turning the role off pairs this Mac with that host, and turning it on again ends the pairing.
 @MainActor
 struct MacRolesSection: View {
-    let model: OverviewModel
-    let management: HostManagement
+    let service: HostSettingsModel
+    private var management: HostManagement { service.management }
+    private var canStopHosting: Bool { service.canAllowManagement && management.pairingWindow == nil }
     @State private var isConfirmingStop = false
 
     var body: some View {
-        let isHost = model.isHost ?? true
-        let isRunner = model.isRunner ?? true
+        let isHost = management.manager == nil && management.pairingWindow?.role != .manager
+        let isRunner = !service.isPaused
+        let managedMacCount = service.managedMacs.macs.count
         Section {
             Toggle(isOn: Binding(get: { isHost }, set: setHost)) {
                 Text("Host")
                 Text("Signs in to GitHub and registers runners, for this Mac and for the Macs that it manages.")
             }
             // A host that manages Macs stays one until they are removed.
-            .disabled(isHost && !model.canStopHosting)
+            .disabled(isHost && !canStopHosting)
             .accessibilityIdentifier("host-role")
             if let manager = management.manager {
                 LabeledContent("Managed by", value: manager.name)
@@ -28,8 +30,8 @@ struct MacRolesSection: View {
             } else if let window = management.pairingWindow, window.role == .manager {
                 PairingWindowRows(management: management, window: window)
             } else {
-                if model.managedMacCount > 0 {
-                    Text("This Mac manages \(model.managedMacCount == 1 ? "1 Mac" : "\(model.managedMacCount) Macs"). Remove them to turn this off.")
+                if managedMacCount > 0 {
+                    Text("This Mac manages \(managedMacCount == 1 ? "1 Mac" : "\(managedMacCount) Macs"). Remove them to turn this off.")
                         .font(.callout).foregroundStyle(.secondary)
                 }
                 if management.pairingWindow == nil, let message = management.pairingMessage {
@@ -37,8 +39,8 @@ struct MacRolesSection: View {
                 }
             }
             if let error = management.errorMessage { ErrorText(error) }
-            if let message = model.managedMacsMessage { ErrorText(message) }
-            Toggle(isOn: Binding(get: { isRunner }, set: model.setRunner)) {
+            if let message = service.managedMacs.paneMessage { ErrorText(message) }
+            Toggle(isOn: Binding(get: { isRunner }, set: { service.setPaused(!$0) })) {
                 Text("Runner")
                 Text("Runs jobs on this Mac.")
             }
@@ -47,16 +49,16 @@ struct MacRolesSection: View {
                 Text("This Mac is paused. Its runner services stop after the jobs that they run, and its runners stay registered and appear offline on GitHub.")
                     .font(.callout).foregroundStyle(.secondary)
             }
-            if let error = model.runnerError { ErrorText(error) }
+            if let error = service.pauseError { ErrorText(error) }
         } header: {
-            Text("Roles")
+            Text("This Mac · Roles")
         } footer: {
             Text("A Mac can be both. One that is no host runs the jobs of a host on another Mac on the local network, which pairs with it here. Each Mac keeps the pairing in its Keychain.")
         }
         .confirmationDialog(
             "Stop management by \(management.manager?.name ?? "the host")?", isPresented: $isConfirmingStop
         ) {
-            Button("Stop Management", role: .destructive) { model.becomeHost() }
+            Button("Stop Management", role: .destructive) { management.stopManagement() }
         } message: {
             Text(management.stopManagementConsequence)
         }
@@ -64,12 +66,12 @@ struct MacRolesSection: View {
 
     private func setHost(_ isHost: Bool) {
         if !isHost {
-            model.stopHosting()
+            if canStopHosting { management.allowManagement() }
         } else if management.manager != nil {
             // Ending a host's management needs a confirmation, and ending a wait does not.
             isConfirmingStop = true
         } else {
-            model.becomeHost()
+            management.cancelPairing()
         }
     }
 }

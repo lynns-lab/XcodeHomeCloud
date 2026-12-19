@@ -1351,7 +1351,7 @@ extension HostSettingsModel {
                 if let request, request.ended { operations.history.interrupt(request.key, queuedOnly: true) }
             }
             try request?.checkWaiting()
-            let run = includingManagedMacs ? management.dashboards.first { $0.id == dashboard }.map {
+            let run = includingManagedMacs ? management.dashboard(dashboard).map {
                 HostRun(operation: operation, dashboard: $0)
             } : nil
             let send: RunHistory.DispatchReply
@@ -1373,6 +1373,10 @@ extension HostSettingsModel {
         } catch let error as RemoteOperations.SubmissionHoldEnded {
             try await reply(.refused(error.localizedDescription))
         }
+    }
+
+    private func recordForwarded(_ answer: HostLinkReply, submission: UUID) {
+        runsFromManager[submission]?.record(answer)
     }
 
     private func dispatch(
@@ -1405,7 +1409,7 @@ extension HostSettingsModel {
             guard includingManagedMacs, operation.repositoryEnvironment != nil else { return nil }
             do {
                 let values = try await self.repositoryValues(for: operation)
-                guard self.management.dashboards.contains(where: { $0.id == dashboard }) else {
+                guard self.management.dashboard(dashboard) != nil else {
                     throw HostSettingsError("The dashboard pairing changed.")
                 }
                 return values
@@ -1529,9 +1533,11 @@ extension HostSettingsModel {
             if let selected {
                 let reservation = selected.reservation
                 expectsRetry = true
-                let forwarded = includingManagedMacs ? nil : (operation.submission?.id ?? UUID())
-                if let forwarded { runsFromManager.insert(forwarded) }
-                defer { if let forwarded { runsFromManager.remove(forwarded) } }
+                // The runner knows which manager sent this job, but not the original dashboard.
+                let run = includingManagedMacs ? nil : management.manager.map { HostRun(operation: operation, dashboard: $0) }
+                let forwarded = run?.id.submission
+                if let forwarded { runsFromManager[forwarded] = run }
+                defer { if let forwarded { runsFromManager[forwarded] = nil } }
                 do {
                     try await reservation.withDescriptor { descriptor in
                         let values = try await loadValues()
@@ -1542,6 +1548,12 @@ extension HostSettingsModel {
                                                        labels: selected.labels, workflowXcode: selected.xcode,
                                                        cacheRepositoryID: cacheRepositoryID, localValues: values, activity: activity,
                                                        next: next, reply: { answer in
+                            if let forwarded {
+                                switch answer {
+                                case .operation(.results), .operation(.output(_, nil)): break
+                                default: await self.recordForwarded(answer, submission: forwarded)
+                                }
+                            }
                             if case .operation(.accepted) = answer {
                                 try await self.operations.sendAcceptance(answer, for: request, reply: reply)
                             } else {

@@ -536,7 +536,7 @@ struct HostPairingTests {
         let window = DashboardWindowModel(pairing: pairing)
         let browser = window.browser
         browser.source = .github
-        browser.start(pairing: pairing, manager: shown)
+        browser.start(manager: .remote(pairing, shown), jobs: pairing.dashboardJobs)
         defer { browser.stop() }
         let sources = ActionsView.Source.selected(in: pairing.settings(of: shown.id)?.github)
         let source = try #require(sources.first)
@@ -608,7 +608,7 @@ struct HostPairingTests {
         window.stop()
         pairing.browsingStateChanged(.ready)
         await pairing.checkStatus(of: shown.id, at: server.endpoint)
-        browser.start(pairing: pairing, manager: shown)
+        browser.start(manager: .remote(pairing, shown), jobs: pairing.dashboardJobs)
         defer { browser.stop() }
         let id = RunBrowser.ID.github(source.id, 42)
         try await waitUntil { browser.actionPages[id]?.details.jobs?.first?.id == 1 }
@@ -684,7 +684,7 @@ struct HostPairingTests {
         await browser.watchActions(sources) { _ in throw HostSettingsError("Unavailable") }
 
         pairing.browsingStateChanged(.waiting(.posix(.ENETDOWN)))
-        browser.start(pairing: pairing, manager: shown)
+        browser.start(manager: .remote(pairing, shown), jobs: pairing.dashboardJobs)
         defer { browser.stop() }
         #expect(browser.history(in: sources).rows.count == 2)
         #expect(browser.actionErrors(in: sources).count == 2)
@@ -843,6 +843,114 @@ struct HostPairingTests {
         #expect(pairing.macsManaged(by: shown.id).paneMessage == nil)
     }
 
+    @Test func aRunnerKeepsItsOwnPaneBeforeAndAfterTheManagersReply() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let host = managedMac(named: "Studio", at: root)
+        let other = managedMac(named: "Mini", at: root.appending(path: "Other"))
+        let runner = managedMac(named: "Mini", at: root.appending(path: "Runner"))
+        await runner.configureDefaultPool()
+        await runner.refreshPoolStatus()
+        let sibling = try await pair(host.managedMacs, with: other.management)
+        let original = try await pair(host.managedMacs, with: runner.management)
+        let dashboard = PairedMacs(store: MemorySecretStore(), name: "Mini", role: .dashboard, browses: false)
+        let shown = try await pair(dashboard, with: host.management)
+        defer {
+            await dashboard.shutDown()
+            await host.management.shutDown()
+            await host.managedMacs.shutDown()
+            await runner.management.shutDown()
+            await other.management.shutDown()
+        }
+        let model = DashboardWindowModel(pairing: dashboard, service: runner, pane: .mac)
+        model.start()
+        defer { model.stop() }
+        let pane = try #require(model.panes?.mac)
+        #expect(pane.isOnline && pane.canChooseFiles)
+        pane.setPaused(true)
+        #expect(runner.isPaused && !other.isPaused)
+        let draft = try #require(pane.draft)
+        draft.pool.capacityInput = "2"
+        #expect(pane.canSave)
+        try await waitUntil { host.management.ports[shown.id] != nil }
+        let endpoint = try local(host.management.ports[shown.id])
+        let opened = DashboardWindowModel(pairing: dashboard, service: runner)
+        let notification = HostRun.ID(dashboard: shown.id, submission: UUID())
+        _ = NSApplication.shared
+        DashboardSplitViewController(model: opened).openRun(notification)
+        await dashboard.checkStatus(of: shown.id, at: endpoint)
+        try await waitUntil { opened.panes?.localRunner == original.id }
+        #expect(opened.browser.selection == .submitted(.mac(notification)))
+        try await waitUntil { model.panes?.localRunner == original.id && model.browser.report != nil }
+        let panes = try #require(model.panes)
+        #expect(panes.runner(original.id) === pane)
+        #expect(panes.runner(sibling.id) !== pane && !panes.runner(sibling.id).canChooseFiles)
+        #expect(model.sidebarGroups.last?.rows.map(\.title) == ["All Runners", "Studio", "Mini", "Mini"])
+        #expect(model.shownPane == .settings(.managedMac(original.id)))
+        dashboard.browsingStateChanged(.waiting(.posix(.ENETDOWN)))
+        try await waitUntil { model.browser.failure != nil }
+        #expect(model.browser.report != nil && !panes.mac.isOnline)
+        #expect(pane.canSave && pane.connection == nil)
+        runner.sampleResources()
+        let clock = try #require(runner.resourceHistory.samples.last?.clock)
+        #expect(pane.resourceHistory.samples.last?.clock == clock)
+        pane.setPaused(false)
+        #expect(!runner.isPaused)
+        pane.save()
+        try await waitUntil { !pane.isSaving }
+        #expect(try runner.pool.configuration()?.maximumConcurrentJobs == 2)
+        dashboard.browsingStateChanged(.ready)
+        await dashboard.checkStatus(of: shown.id, at: endpoint)
+        try await waitUntil { model.browser.failure == nil && panes.mac.isOnline }
+        #expect(model.panes?.runner(original.id) === pane)
+        #expect(!pane.hasEdits)
+
+        runner.management.stopManagement()
+        try await waitUntil { model.panes?.mac === pane }
+        await host.managedMacs.remove(original.id)
+        let replacement = try await pair(host.managedMacs, with: runner.management)
+        #expect(replacement.id != original.id)
+        #expect(!model.showingPairedHost)
+        await dashboard.refresh(shown.id)
+        try await waitUntil { model.panes?.localRunner == replacement.id }
+        #expect(model.panes?.runner(replacement.id) === pane)
+        #expect(model.panes?.runner(sibling.id) !== pane)
+        #expect(model.shownPane == .settings(.managedMac(replacement.id)))
+        #expect(model.sidebarGroups.last?.rows.count == 4)
+    }
+
+    @Test func reopeningTheSameGroupAfterManagementEndsShowsTheNotifiedRun() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = MemorySecretStore()
+        let manager = HostPairing(id: UUID(), name: "Studio", key: Data(count: 32))
+        try store.write(JSONEncoder().encode(HostManagement.Record(hostID: UUID(), manager: manager)))
+        let runner = managedMac(named: "Mini", store: store, at: root)
+        let shown = PairedMac(pairing: HostPairing(id: UUID(), name: "Studio", key: Data(count: 32)), hostID: UUID())
+        let dashboard = try pairedDashboard(host: shown)
+        defer { await dashboard.shutDown() }
+        let model = DashboardWindowModel(pairing: dashboard, service: runner)
+        model.showPairedHost()
+        try #require(model.showingPairedHost)
+        _ = NSApplication.shared
+        let content = DashboardSplitViewController(model: model)
+        let window = DashboardWindow(contentViewController: content)
+        defer {
+            content.viewDidDisappear()
+            window.contentViewController = nil
+        }
+        content.viewDidDisappear()
+        runner.management.stopManagement()
+        try await waitUntil { model.manager?.localSettings === runner }
+
+        let job = dashboard.dashboardJobs.submit(RunPlan(scheme: "Reader"), to: shown)
+        await job.task?.value
+        content.openRun(job.id)
+        content.viewWillAppear()
+        content.viewDidAppear()
+        #expect(job.isDetailVisible)
+    }
+
     @Test func managerWindowRefreshesRunnersWhileEditingEnvironments() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -856,14 +964,19 @@ struct HostPairingTests {
         try await waitUntil { runner.management.managementPort != nil }
         await manager.managedMacs.checkStatus(of: mac.id, at: try local(runner.management.managementPort))
         runner.runnerScanError = "Unreadable"
-        let window = DashboardWindowModel(settings: manager, pane: .environments)
+        let window = serviceWindow(manager, pane: .environments)
         let panes = try #require(window.panes)
         #expect(panes.overview.localManager === manager)
-        #expect(window.sidebarGroups.first?.rows.map(\.title) == ["Environments", "Settings"])
+        #expect(window.sidebarGroups.first?.rows.map(\.title) == ["Runs", "Environments", "Settings"])
         _ = NSApplication.shared
         let content = DashboardSplitViewController(model: window)
-        #expect(content.windowCommands.map(\.title) == ["Save", "Show Sidebar"])
-        #expect(content.actionItems.isEmpty && content.navigationItems.isEmpty)
+        #expect(content.windowCommands.map(\.title).contains("New Run…"))
+        let settings = try #require(content.windowCommands.first { $0.keyEquivalent == "," })
+        let select = try #require(settings.action)
+        #expect(content.tryToPerform(select, with: settings))
+        #expect(window.shownPane == .settings(.overview))
+        window.pane = .settings(.environments)
+        #expect(content.actionItems.contains { $0.itemIdentifier.rawValue == "newRun" })
         panes.environments.selectedEnvironment = .shared(.environment)
         window.start()
         defer { window.stop() }
@@ -1934,8 +2047,20 @@ struct HostPairingTests {
         try await waitUntil { host.codeConfirmation != nil }
         try await setup.allowPairing(showing: try #require(host.codeConfirmation?.code))
         host.confirmCode()
-        _ = try await secondPairing.value
+        let runner = try await secondPairing.value
         #expect(thisMac.management.manager?.name == "Host")
+
+        // Settings stays open when the sheet closes and the host later removes this Mac.
+        setup.sectionAppeared()
+        defer { setup.sectionDisappeared() }
+        try await waitUntil { setup.phase == .managed && thisMac.management.managementPort != nil }
+        await host.checkStatus(of: runner.id, at: try local(thisMac.management.managementPort))
+        await host.remove(runner.id)
+        try #require(thisMac.management.manager == nil)
+        try await waitUntil { setup.phase == .ended }
+        setup.start()
+        try await waitUntil { setup.phase == .waiting }
+        #expect(thisMac.management.pairingWindow?.role == .manager)
 
         await thisMac.management.shutDown()
         await host.shutDown()
@@ -2400,6 +2525,52 @@ struct HostPairingTests {
         #expect(center.removed == [job.id.notificationIdentifier])
     }
 
+    @Test func aNotificationReturnsToTheSubmittingMacAfterSwitchingGroups() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (host, _, shown, endpoint, directory) = try await hostAndCheckout(at: root)
+        try await host.pool.configure(maximumConcurrentJobs: 1)
+        let service = managedMac(named: host.management.name, at: root.appending(path: "Local"))
+        let pairing = try pairedDashboard(host: shown)
+        defer {
+            await pairing.shutDown()
+            await host.management.shutDown()
+        }
+        await pairing.checkStatus(of: shown.id, at: endpoint)
+        let model = DashboardWindowModel(pairing: pairing, service: service)
+        _ = NSApplication.shared
+        let content = DashboardSplitViewController(model: model)
+        let center = NotificationRecorder()
+        let notifications = try center.install(on: pairing)
+        await notifications.select(.failures)
+        notifications.didFinishLaunching { [weak content] in content?.openRun($0) }
+        #expect(model.manager?.localSettings === service)
+        model.showPairedHost()
+        let source = directory.appending(path: "Package.swift")
+        try Data().write(to: source)
+        let jobs = pairing.dashboardJobs
+        let remote = jobs.submit(RunPlan(source: source, scheme: "App"), to: shown,
+                                 installation: service.installation, endpoint: { _ in endpoint })
+        model.showThisMac()
+        #expect(model.manager?.localSettings === service)
+        await remote.task?.value
+        #expect(remote.exitCode == 3)
+        let remoteNotice = try #require(center.posted.first)
+        let local = try jobs.submit(RunPlan(scheme: "Missing checkout"), on: service)
+        model.showPairedHost()
+        await local.task?.value
+        let localNotice = try #require(center.posted.first { $0.id == local.id })
+        await notifications.respond(to: UNNotificationDefaultActionIdentifier, userInfo: localNotice.id.notificationInfo)
+        #expect(model.manager?.localSettings === service)
+        #expect(model.shownPane == .runs && model.browser.selection == .submitted(.mac(local.id)))
+        await notifications.respond(to: UNNotificationDefaultActionIdentifier, userInfo: remoteNotice.id.notificationInfo)
+        #expect(model.manager?.remoteHost == shown)
+        #expect(model.shownPane == .runs && model.browser.selection == .submitted(.mac(remote.id)))
+        await pairing.remove(shown.id)
+        try await waitUntil { model.manager?.localSettings === service }
+        #expect(jobs.jobs.map(\.id) == [local.id])
+    }
+
     @Test func anUnavailableRunStillOpensFromItsNotificationAfterQuit() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -2499,7 +2670,7 @@ struct HostPairingTests {
         other.finishedAt = .now
         let external = RunReport(runs: [cli, other])
         browser.show(external, selectionAtRequest: .initial)
-        jobs.trimCompleted(for: host, report: external)
+        jobs.trimCompleted(for: host.id, report: external)
         #expect(dashboard.runMenu.icon == .idle)
         for item in browser.history(in: [], jobs: jobs.jobs).rows { #expect(!item.row.isUnopenedFailure) }
 
@@ -2515,7 +2686,7 @@ struct HostPairingTests {
         run.finishedAt = .now
         let report = RunReport(runs: [cli, other, run])
         await job.task?.value
-        jobs.trimCompleted(for: host, report: report)
+        jobs.trimCompleted(for: host.id, report: report)
         browser.show(report, selectionAtRequest: .initial)
         #expect(dashboard.runMenu.inProgress.isEmpty)
         #expect(dashboard.runMenu.icon == .failure)
@@ -2535,7 +2706,7 @@ struct HostPairingTests {
         #expect(history.current?.row.isUnopenedFailure == false)
         #expect(dashboard.runMenu.icon == .idle && dashboard.runMenu.failures.isEmpty)
         #expect(browser.history(in: [], jobs: jobs.jobs).current?.row.status == "Interrupted")
-        jobs.trimCompleted(for: host, report: external)
+        jobs.trimCompleted(for: host.id, report: external)
         #expect(jobs.jobs.isEmpty)
     }
 
@@ -2595,7 +2766,7 @@ struct HostPairingTests {
         if submission == .archive {
             sheet.rootView.archived(UUID())
         } else {
-            sheet.rootView.finish(submission.map { RunPlan(action: $0, scheme: "Next") })
+            try sheet.rootView.finish(submission.map { RunPlan(action: $0, scheme: "Next") })
         }
         try await waitUntil { window.attachedSheet == nil }
         if submission == .build {
@@ -2681,8 +2852,8 @@ struct HostPairingTests {
         #expect(dashboard.dashboardHost == keep)
         let window = DashboardWindowModel(pairing: dashboard)
         #expect(window.title == "Runs")
-        #expect(window.pairing.removalNotice?.contains("In Settings on Former Host, remove Dashboard under Dashboards.") == true)
-        window.pairing.dismissRemovalNotice()
+        #expect(window.noticePairing.removalNotice?.contains("In Settings on Former Host, remove Dashboard under Dashboards.") == true)
+        window.noticePairing.dismissRemovalNotice()
         #expect(dashboard.removalNotice == nil)
         #expect(try JSONDecoder().decode([PairedMac].self, from: #require(store.read())) == [keep])
     }
@@ -3542,7 +3713,7 @@ struct HostPairingTests {
         defer { try? FileManager.default.removeItem(at: root) }
         let settings = managedMac(at: root)
         settings.runnerScanError = "Could not read the folder."
-        let sidebar = SidebarViewController(model: DashboardWindowModel(settings: settings))
+        let sidebar = SidebarViewController(model: serviceWindow(settings))
         let window = NSWindow(contentViewController: sidebar)
         defer { window.contentViewController = nil }
         window.setContentSize(NSSize(width: 220, height: 400))
@@ -3783,7 +3954,7 @@ struct HostPairingTests {
         try await waitUntil { !pane.isSaving }
         #expect(pane.publicVM?.details?.storage?.pending?.path == newFolder)
         #expect(!pane.canEditPublicStorage && !pane.hasEdits)
-        let hostModel = DashboardWindowModel(settings: host)
+        let hostModel = serviceWindow(host)
         #expect(hostModel.sidebarGroups.last?.title == "Runners")
         #expect(hostModel.sidebarGroups.last?.rows.map(\.title) == ["All Runners", HostPane.macName, mac.name])
         #expect(host.managedMacs.nativeMacs.isEmpty)
@@ -4150,6 +4321,10 @@ struct HostPairingTests {
         let shown = try await pair(dashboard, with: host.management)
         try await waitUntil { host.management.ports[shown.id] != nil }
 
+        return (host, storage, shown, try local(host.management.ports[shown.id]), try makeCheckout(at: root, githubRepository: githubRepository))
+    }
+
+    private func makeCheckout(at root: URL, githubRepository: GitHubRepository? = nil) throws -> URL {
         let checkout = root.appending(path: "Project")
         try FileManager.default.createDirectory(at: checkout.appending(path: "App"), withIntermediateDirectories: true)
         try git("init", "--quiet", in: checkout)
@@ -4169,7 +4344,7 @@ struct HostPairingTests {
         try Data().write(to: checkout.appending(path: "App/ignored"))
         // Git lists no folder without files, and a command can run in one.
         try FileManager.default.createDirectory(at: checkout.appending(path: "App/Empty"), withIntermediateDirectories: true)
-        return (host, storage, shown, try local(host.management.ports[shown.id]), checkout)
+        return checkout
     }
 
     /// The folders that operations leave on a host.
@@ -4184,7 +4359,7 @@ struct HostPairingTests {
         let shown = PairedMac(pairing: HostPairing(id: UUID(), name: "Manager", key: Data(count: 32)), hostID: UUID())
         let pairing = try pairedDashboard(host: shown)
         defer { await pairing.shutDown() }
-        let archive = ArchiveModel(host: shown, pairing: pairing)
+        let archive = ArchiveModel(manager: .remote(pairing, shown))
         archive.refresh()
         archive.stop()
         #expect(!archive.fetching)
@@ -4341,14 +4516,14 @@ struct HostPairingTests {
         }
         let variables = try await edit(.variable, .set("REGION", "test-region", replacing: false))
         #expect(variables.first?.value == "test-region")
-        let closed = DashboardWindowModel(settings: host)
+        let closed = serviceWindow(host)
         let closedPanes = try #require(closed.panes)
         closedPanes.environments.selectedEnvironment = .repository(repository.id)
         closed.start()
         closed.pane = .settings(.environments)
         closed.stop()
 
-        let window = DashboardWindowModel(settings: host, pane: .environments)
+        let window = serviceWindow(host, pane: .environments)
         let environments = try #require(window.panes?.environments)
         environments.selectedEnvironment = .repository(repository.id)
         window.start()
@@ -4666,6 +4841,81 @@ struct HostPairingTests {
         let stopped = try Data(contentsOf: LocalRun.file(for: test.id, in: installation))
         #expect(try JSONDecoder().decode(LocalRun.self, from: stopped).plan?.onlyTesting == "AppTests")
         await host.management.shutDown()
+    }
+
+    @Test(arguments: [false, true])
+    func managerSubmitsWithoutPairingWithItself(forward: Bool) async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let directory = try makeCheckout(at: root)
+        let tool = try operationTool(at: root)
+        let store = MemorySecretStore()
+        let host = managedMac(named: "Manager", store: store, at: root, operationTool: tool)
+        let runner = managedMac(named: "Mini", at: root.appending(path: "Runner"), operationTool: tool)
+        let window = serviceWindow(host)
+        let manager = try #require(window.manager)
+        let jobs = window.pairing.dashboardJobs
+        defer {
+            await jobs.shutDown()
+            await host.managedMacs.shutDown()
+            await runner.management.shutDown()
+        }
+        let worker = forward ? runner : host
+        worker.storageDidBecomeAvailable(try worker.installation.initializeStorage())
+        try await worker.pool.configure(maximumConcurrentJobs: 1)
+        if forward {
+            host.setPaused(true)
+            let mac = try await pair(host.managedMacs, with: runner.management)
+            try await waitUntil { runner.management.managementPort != nil }
+            await host.managedMacs.checkStatus(of: mac.id, at: try local(runner.management.managementPort))
+        }
+        let source = directory.appending(path: "App/Package.swift")
+        try Data().write(to: source)
+        let job = try manager.submit(RunPlan(source: source, scheme: "App"), jobs: jobs)
+        await job.task?.value
+        #expect(job.exitCode == 3)
+        let record = try JSONDecoder().decode(HostManagement.Record.self, from: #require(store.read()))
+        #expect(record.manager == nil && record.dashboards.isEmpty)
+        #expect(record.hostID == job.id.dashboard)
+        window.browser.showSubmission(.mac(job.id))
+        window.start()
+        defer { window.stop() }
+        try await waitUntil { window.browser.results[job.id]?.local?.folders != nil && window.browser.report != nil }
+        let run = try #require(window.browser.report?.runs.first)
+        #expect(run.id == job.id && run.runner == worker.management.name)
+        #expect(run.runnerID == runner.management.manager?.id)
+        let index = try #require(window.browser.results[job.id]?.local)
+        let folder = try #require(index.folders?.first)
+        let result = try await ResultFolderView.contents(of: folder, failed: true)
+        #expect(result.files.map(\.lastPathComponent).sorted() == ["Results.xcresult", "xcodebuild.log"])
+
+        let test = try manager.submit(RunPlan(action: .test, source: source, scheme: "App"), jobs: jobs)
+        try await waitUntil { test.output.contains("started") || test.task == nil }
+        try #require(test.output.contains("started"))
+        if forward {
+            let running = try #require(try await ManagerSource.local(runner).history().runs.first)
+            #expect(running.id.submission == test.id.submission && running.state == .running)
+            #expect(await runner.operations.history.report().runs.isEmpty)
+        }
+        #expect(host.quitConsequence(githubJobs: 0, dashboardJobs: jobs) == """
+            1 run you started will stop.
+
+            Quitting stops runner services and public VMs on this Mac.
+            """)
+        test.stop()
+        await test.task?.value
+        #expect(test.status == "Stopped")
+        try await waitUntil { try await worker.pool.status()?.activeJobCount == 0 }
+        #expect(store.writeCount == 1)
+    }
+
+    @Test func localSubmissionPreservesAnUnreadablePairing() throws {
+        let store = MemorySecretStore()
+        let bytes = Data("unreadable".utf8)
+        try store.write(bytes)
+        let management = HostManagement(store: store, name: "Manager", advertises: false)
+        #expect(throws: DecodingError.self) { try management.prepareLocalSubmission() }
+        #expect(store.read() == bytes)
     }
 
     @Test func quittingAManagedMacCountsItsOwnForwardedRunOnce() async throws {
@@ -6282,7 +6532,7 @@ struct HostPairingTests {
         await job.task?.value
         let report = await host.operations.history.report()
         #expect(report.runs.first(where: { $0.id == job.id })?.state == .succeeded)
-        jobs.trimCompleted(for: shown, report: report)
+        jobs.trimCompleted(for: shown.id, report: report)
         let issue = try #require(job.issue)
         #expect(issue.contains("InfoAlias"))
         #expect(center.posted.map(\.id) == [job.id])
@@ -6347,7 +6597,7 @@ struct HostPairingTests {
         #expect(slots.reason?.contains(storage.directory.path(percentEncoded: false)) == true)
         #expect(HostSettingsReport(host).runnerSlots == slots)
         #expect(HostSettingsReport(host).runnerUnavailableReason == slots.reason)
-        #expect(DashboardWindowModel(settings: host).sidebarGroups.last?.rows.last?.status?.warning == slots.reason)
+        #expect(serviceWindow(host).sidebarGroups.last?.rows.last?.status?.warning == slots.reason)
         try await host.pool.configure(maximumConcurrentJobs: 1)
         try await host.pool.withSlot {
             let failure = await #expect(throws: HostAvailability.self) {
@@ -6662,7 +6912,7 @@ struct HostPairingTests {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let settings = HostSettingsModel(installation: HostInstallation(homeDirectory: root), managedMacs: macs, installedXcodes: { [] })
-        let window = DashboardWindowModel(settings: settings, pane: .managedMac(mac.id))
+        let window = serviceWindow(settings, pane: .managedMac(mac.id))
         let pane = try #require(window.panes?.runner(mac.id))
         pane.remove()
         try await waitUntil { !pane.isRemoving }
@@ -6671,9 +6921,9 @@ struct HostPairingTests {
         #expect(macs.message?.contains("Managed could not remove the pairing") == true)
         window.pane = .settings(.overview)
         macs.reload()
-        #expect(window.pairing.removalNotice?.contains("In Settings on Managed, turn on Host and choose Stop Management.") == true)
-        window.pairing.dismissRemovalNotice()
-        #expect(window.pairing.removalNotice == nil)
+        #expect(window.noticePairing.removalNotice?.contains("In Settings on Managed, turn on Host and choose Stop Management.") == true)
+        window.noticePairing.dismissRemovalNotice()
+        #expect(window.noticePairing.removalNotice == nil)
         #expect(macs.message?.contains("Managed could not remove the pairing") == true)
         #expect(management.manager?.id == mac.id)
 

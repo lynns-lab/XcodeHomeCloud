@@ -54,6 +54,34 @@ struct HostRun: Codable, Identifiable, Sendable {
             target = (workflow.file as NSString).lastPathComponent
         }
     }
+
+    @discardableResult
+    mutating func record(_ reply: HostLinkReply, runnerID: HostPairing.ID? = nil) -> Bool {
+        switch reply {
+        case .operation(.accepted(_, _, let name)):
+            runner = name
+            self.runnerID = runnerID
+            state = .transferring
+        case .operation(.output(_, .some(let name))):
+            runner = name
+            state = .running
+            startedAt = .now
+        case .operation(.exited(let code, let skipped, let cache)):
+            compilationCache = cache
+            workflowSkipped = skipped
+            exitCode = code
+            state = .collecting
+        case .operation(.finished(let warning)):
+            cleanupWarning = warning != nil
+            state = exitCode == 0 ? .succeeded : .failed
+            finishedAt = .now
+        case .operation(.unavailable), .refused:
+            state = .failed
+            finishedAt = .now
+        default: return false
+        }
+        return true
+    }
 }
 
 struct RunReport: Codable, Sendable {
@@ -119,6 +147,18 @@ struct InterruptedWork {
         stop(githubJobs, "GitHub Actions job", location: "this Mac")
         stop(vmJobs, "GitHub Actions job", location: "public VMs")
         return sentences.isEmpty ? nil : sentences.joined(separator: " ")
+    }
+}
+
+extension HostSettingsModel {
+    func runReport() async -> RunReport {
+        var report = await operations.history.report()
+        let deliveries = distribution.history(settings: self)
+        if !deliveries.isEmpty { report.distributions = deliveries }
+        if let warning = distribution.issue {
+            report.warning = [report.warning, warning].compactMap { $0 }.joined(separator: " ")
+        }
+        return report
     }
 }
 
@@ -203,29 +243,7 @@ final class RunHistory {
     func record(_ reply: HostLinkReply, for id: HostRun.ID, runnerID: HostPairing.ID? = nil) {
         guard let index = runs.firstIndex(where: { $0.id == id }), runs[index].finishedAt == nil else { return }
         var run = runs[index]
-        switch reply {
-        case .operation(.accepted(_, _, let name)):
-            run.runner = name
-            run.runnerID = runnerID
-            run.state = .transferring
-        case .operation(.output(_, .some(let name))):
-            run.runner = name
-            run.state = .running
-            run.startedAt = .now
-        case .operation(.exited(let code, let skipped, let cache)):
-            run.compilationCache = cache
-            run.workflowSkipped = skipped
-            run.exitCode = code
-            run.state = .collecting
-        case .operation(.finished(let warning)):
-            run.cleanupWarning = warning != nil
-            run.state = run.exitCode == 0 ? .succeeded : .failed
-            run.finishedAt = .now
-        case .operation(.unavailable), .refused:
-            run.state = .failed
-            run.finishedAt = .now
-        default: return
-        }
+        guard run.record(reply, runnerID: runnerID) else { return }
         runs[index] = run
         save()
     }

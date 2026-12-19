@@ -119,7 +119,12 @@ struct GitHubHostSettingsTests {
             .init(path: path, body: #"{"message":"Bad credentials"}"#, status: 401)
         ], now: { now })
         guard case .refused = await model.actions(in: 2, attempt: nil) else { throw HostLinkError.unexpectedReply }
-        let listing = await model.actions(in: 1, attempt: nil)
+        let settings = HostSettingsModel(installation: HostInstallation(homeDirectory: root), github: model,
+            management: HostManagement(store: MemorySecretStore(), name: "Manager", advertises: false),
+            managedMacs: PairedMacs(store: MemorySecretStore(), name: "Manager", role: .manager, browses: false),
+            installedXcodes: { [] })
+        let manager = try #require(serviceWindow(settings).manager)
+        let listing = try await manager.actions(in: 1, attempt: nil)
         guard case .actionRuns(let runs, _, _) = listing else { throw HostLinkError.unexpectedReply }
         #expect(runs.count == 2)
         #expect(runs.last?.runAttempt == nil)
@@ -155,7 +160,7 @@ struct GitHubHostSettingsTests {
         #expect(browser.history(in: [source]).rows.map(\.id) == [.mac(local.id)])
         now = now.advanced(by: .seconds(30))
         let selected = ActionAttempt(run: run.id, number: run.runAttempt)
-        let detail = await model.actions(in: 1, attempt: selected)
+        let detail = try await manager.actions(in: 1, attempt: selected)
         guard case .actionJobs(let result, "completed", "failure", nil, let readAt?, _) = detail else { throw HostLinkError.unexpectedReply }
         #expect(result.map(\.name) == ["Build", "Test"])
         #expect(result.last?.steps?.first?.name == "Unit tests")

@@ -2,6 +2,7 @@ import AppKit
 import Network
 import SwiftUI
 import XcodeRunnerGitHub
+import XcodeRunnerHostProtocol
 
 /// A settings pane in either window.
 enum HostPane: Hashable {
@@ -42,6 +43,8 @@ enum HostPane: Hashable {
 
 extension ManagerSource {
     var name: String { remoteHost?.name ?? HostPane.macName }
+    var managedBy: String? { localSettings?.management.manager?.name }
+    func receivedFromManager(_ run: HostRun) -> Bool { localSettings?.management.manager?.id == run.id.dashboard }
     var pairingID: HostPairing.ID? { remoteHost?.id }
 
     var remoteHost: PairedMac? {
@@ -72,9 +75,9 @@ extension ManagerSource {
         }
     }
 
-    func macPane(removed: @escaping @MainActor () -> Void) -> MacPaneModel {
+    func macPane(local: MacPaneModel?, removed: @escaping @MainActor () -> Void) -> MacPaneModel {
         switch self {
-        case .local(let settings): MacPaneModel(settings: settings)
+        case .local(let settings): local ?? MacPaneModel(settings: settings)
         case .remote(let hosts, let host): MacPaneModel(macs: hosts, id: host.id, removed: removed)
         }
     }
@@ -103,20 +106,64 @@ extension ManagerSource {
         }
     }
 
-    func pollHistory(_ reader: RefreshTask, browser: RunBrowser, showLocal: @escaping (RunReport) -> Void) {
+    var isCurrent: Bool {
+        switch self {
+        case .local: true
+        case .remote(let hosts, let host): hosts.dashboardHost == host
+        }
+    }
+
+    var submitterID: UUID {
+        switch self {
+        case .local(let settings): settings.management.hostID
+        case .remote(_, let host): host.id
+        }
+    }
+
+    var currentGitHub: GitHubReport? {
+        switch self {
+        case .local(let settings): settings.github.report
+        case .remote(let hosts, let host): hosts.answer(of: host.id)?.github
+        }
+    }
+
+    func history() async throws -> RunReport {
         switch self {
         case .local(let settings):
-            reader.poll {
-                var report = await settings.operations.history.report()
-                guard !Task.isCancelled else { return }
-                report.distributions = settings.distribution.history(settings: settings)
-                if let warning = settings.distribution.issue {
-                    report.warning = [report.warning, warning].compactMap { $0 }.joined(separator: " ")
-                }
-                showLocal(report)
-            }
+            var report = await settings.runReport()
+            let running = settings.runsFromManager.values.sorted { $0.requestedAt > $1.requestedAt }
+            report.runs.insert(contentsOf: running, at: 0)
+            return report
         case .remote(let hosts, let host):
-            reader.poll(every: .seconds(4)) { await browser.readHistory(from: host, pairing: hosts) }
+            guard case .runs(let report) = try await hosts.dashboardReply(.runs, from: host) else {
+                throw HostLinkError.unexpectedReply
+            }
+            return report
+        }
+    }
+
+    func actions(in repository: Int, attempt: ActionAttempt?) async throws -> HostLinkReply {
+        switch self {
+        case .local(let settings):
+            let answer = await settings.github.actions(in: repository, attempt: attempt)
+            if case .refused(let reason) = answer { throw HostSettingsError(reason) }
+            return answer
+        case .remote(let hosts, let host):
+            return try await hosts.dashboardReply(.actions(repository: repository, attempt: attempt), from: host)
+        }
+    }
+
+    func results(for id: HostRun.ID) -> RunResults {
+        switch self {
+        case .local(let settings): RunResults(id: id, installation: settings.installation)
+        case .remote: RunResults(id: id)
+        }
+    }
+
+    func submit(_ plan: RunPlan, jobs: DashboardJobs) throws -> DashboardJob {
+        switch self {
+        case .local(let settings): try jobs.submit(plan, on: settings)
+        case .remote(_, let host): jobs.submit(plan, to: host)
         }
     }
 
@@ -152,14 +199,6 @@ extension ManagerSource {
         guard case .remote = self else { return nil }
         return managedMacs.paneMessage
     }
-}
-
-@MainActor
-func makeHostWindowController(settings: HostSettingsModel) -> NSWindowController {
-    makePaneWindowController(
-        content: DashboardSplitViewController(model: DashboardWindowModel(settings: settings)),
-        autosaveName: "XcodeHomeRunnerSettings"
-    )
 }
 
 #if DEBUG

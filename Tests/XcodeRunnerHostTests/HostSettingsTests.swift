@@ -10,6 +10,12 @@ import XcodeRunnerHostSupport
 import XcodeRunnerKit
 @testable import XcodeRunnerHostApp
 
+@MainActor
+func serviceWindow(_ settings: HostSettingsModel, pane: HostPane? = nil) -> DashboardWindowModel {
+    let pairing = PairedMacs(store: MemorySecretStore(), name: settings.management.name, role: .dashboard, browses: false)
+    return DashboardWindowModel(pairing: pairing, service: settings, pane: pane)
+}
+
 @MainActor @Suite(.timeLimit(.minutes(1)))
 struct HostSettingsTests {
     private func model(at root: URL) -> HostSettingsModel {
@@ -547,7 +553,7 @@ struct HostSettingsTests {
         let installation = HostInstallation(homeDirectory: root)
         try installation.savePaused(true)
         let host = HostSettingsModel(installation: installation)
-        let window = DashboardWindowModel(settings: host)
+        let window = serviceWindow(host)
 
         for state in [HostState.starting, .preparingStorage, .stillPreparingStorage, .stopping] {
             host.hostState = state
@@ -635,7 +641,7 @@ struct HostSettingsTests {
         #expect(initial.title == "Checking…")
         #expect(initial.status.symbol == "circle.dotted")
         #expect(initial.status.warning == nil)
-        #expect(DashboardWindowModel(settings: host).sidebarGroups.last?.rows.last?.status == nil)
+        #expect(serviceWindow(host).sidebarGroups.last?.rows.last?.status == nil)
         #expect(activity.sidebarStatus == activity.status)
         #expect(RunnerActivity(sample: activity.sample, report: report).status == activity.status)
 
@@ -702,7 +708,7 @@ struct HostSettingsTests {
         host.publicVM = .init(repositoryID: 0, repository: nil, state: .running,
             details: .init(cpuCount: 6, memoryBytes: 1024, volumeFreeBytes: 2_000_000_000, volumeUUID: volume,
                            guest: nil, hostSample: .init(time: .now, clock: nil, cpu: nil, memory: nil), hosted: true))
-        let window = DashboardWindowModel(settings: host)
+        let window = serviceWindow(host)
         func warning() -> String? { window.sidebarGroups.last?.rows.last?.status?.warning }
         let jobs = Int64(4_000_000_000).formatted(.byteCount(style: .decimal))
         let vm = Int64(2_000_000_000).formatted(.byteCount(style: .decimal))
@@ -909,7 +915,7 @@ struct HostSettingsTests {
         await host.refreshPoolStatus()
         let slots = await host.readRunnerSlots()
         let sample = RunnerMacStatus(name: "Host", slots: slots)
-        let window = DashboardWindowModel(settings: host)
+        let window = serviceWindow(host)
         func runner(_ name: String, _ state: RunnerServiceState, error: String? = nil) -> RunnerSettingsRow {
             .init(directory: root.appending(path: name), name: name, state: state, configurationError: error)
         }

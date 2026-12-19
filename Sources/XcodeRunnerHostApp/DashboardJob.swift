@@ -1,4 +1,5 @@
 import AppKit
+import CryptoKit
 import Foundation
 import Network
 import RunnerBuildKit
@@ -73,6 +74,7 @@ final class DashboardJobs: NSObject {
     private(set) var jobs: [DashboardJob] = []
     private(set) var indexRevision = 0
     @ObservationIgnored var notifications: RunNotifications?
+    weak var localService: HostManagement?
 
     override init() {
         super.init()
@@ -92,9 +94,22 @@ final class DashboardJobs: NSObject {
         return job
     }
 
+    @discardableResult
+    func submit(_ plan: RunPlan, on settings: HostSettingsModel) throws -> DashboardJob {
+        try settings.management.prepareLocalSubmission()
+        let id = settings.management.hostID
+        let key = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0) }
+        let host = PairedMac(pairing: HostPairing(id: id, name: settings.management.name, key: key), hostID: id)
+        let job = DashboardJob(plan: plan, host: host, notifications: notifications)
+        jobs.insert(job, at: 0)
+        job.start(installation: settings.installation, local: settings)
+        return job
+    }
+
     func keepJobs(for host: PairedMac?) {
-        removeJobs { $0.host.id != host?.id && $0.task == nil }
-        for job in jobs where job.host.id != host?.id {
+        let local = localService?.hostID
+        removeJobs { $0.id.dashboard != local && $0.id.dashboard != host?.id && $0.task == nil }
+        for job in jobs where job.id.dashboard != local && job.id.dashboard != host?.id {
             job.stop()
             Task { [weak self] in
                 await job.finish()
@@ -143,10 +158,10 @@ final class DashboardJobs: NSObject {
         jobs.removeAll()
     }
 
-    func trimCompleted(for host: PairedMac, report: RunReport) {
+    func trimCompleted(for submitter: UUID, report: RunReport) {
         let ids = Set(report.runs.map(\.id))
         removeJobs { job in
-            guard job.host.id == host.id else { return false }
+            guard job.id.dashboard == submitter else { return false }
             if ids.contains(job.id) {
                 job.appeared = true
                 return false
@@ -234,11 +249,48 @@ final class DashboardJob: Identifiable {
         task?.cancel()
     }
 
-    func start(installation: HostInstallation = .init(),
+    /// The monitor and dispatch use separate connections, scoped to this submission and its ephemeral key.
+    private func listen(on settings: HostSettingsModel, ready: AsyncThrowingStream<NWEndpoint, any Error>.Continuation) async {
+        do {
+            try await HostLink.listen(
+                key: host.pairing.symmetricKey, identity: id.dashboard.uuidString, advertising: nil,
+                localEndpoint: .hostPort(host: "127.0.0.1", port: .any),
+                ready: { ready.yield(.hostPort(host: "127.0.0.1", port: $0)) },
+                waiting: { ready.finish(throwing: $0) }, connected: { _ in }
+            ) { [id] request, reply, next in
+                guard await settings.management.manager == nil, await settings.management.hostID == id.dashboard else {
+                    return try await reply(.refused("The managing Mac changed."))
+                }
+                let operation: RemoteOperation
+                let download: Bool
+                switch request {
+                case .operation(.monitorSubmission(let submission, let token)) where submission == id.submission:
+                    return try await settings.operations.holdSubmission(submission, from: id.dashboard, token: token, next: next, reply: reply)
+                case .operation(.dispatch(let build, let allowDownload)) where build.submission?.id == id.submission:
+                    guard case .xcode = build.command else { throw HostLinkError.unexpectedReply }
+                    operation = build
+                    download = allowDownload
+                case .operation(.workflow(let workflow, true)) where workflow.submission?.id == id.submission:
+                    guard case .workflow = workflow.command else { throw HostLinkError.unexpectedReply }
+                    operation = workflow
+                    download = false
+                default:
+                    return try await reply(.refused("This connection accepts only the local run."))
+                }
+                try await reply(.operation(.dispatching))
+                try await settings.dispatch(operation, from: id.dashboard, includingManagedMacs: true,
+                                            allowRuntimeDownload: download, next: next, reply: reply)
+            }
+            ready.finish()
+        } catch { ready.finish(throwing: error) }
+    }
+
+    func start(installation: HostInstallation = .init(), local: HostSettingsModel? = nil,
                endpoint: @escaping @Sendable (PairedMac) async throws -> NWEndpoint = RemoteOperationClient.find) {
         task = Task {
             // The command can succeed even when receiving or saving its results subsequently throws.
             var commandExit: (code: Int32, workflowSkipped: Bool?)?
+            var listener: Task<Void, Never>?
             do {
                 let input = try plan.invocation()
                 if let source = plan.source { _ = try source.checkResourceIsReachable() }
@@ -248,10 +300,23 @@ final class DashboardJob: Identifiable {
                 let file = LocalRun.file(for: id, in: installation)
                 do { try LocalRun(folders: nil, plan: plan).save(to: file) }
                 catch { warning = "Could not save the options for Run Again. " + error.localizedDescription }
+                let destination: @Sendable (PairedMac) async throws -> NWEndpoint
+                if let local {
+                    let (addresses, ready) = AsyncThrowingStream<NWEndpoint, any Error>.makeStream()
+                    listener = Task { await listen(on: local, ready: ready) }
+                    let address = try await HostLink.within(HostLink.requestTimeout) {
+                        var iterator = addresses.makeAsyncIterator()
+                        guard let address = try await iterator.next() else { throw CancellationError() }
+                        return address
+                    }
+                    destination = { _ in address }
+                } else {
+                    destination = endpoint
+                }
                 let code = try await RemoteOperationClient.run(
                     input.command, in: checkout, host: host,
                     outputDirectory: checkout.root.appending(path: "XcodeRunnerOutput"),
-                    repositoryEnvironment: plan.repositoryEnvironment, endpoint: endpoint,
+                    repositoryEnvironment: plan.repositoryEnvironment, endpoint: destination,
                     submissionID: id.submission,
                     exited: { commandExit = ($0, $1) },
                     resultStage: { stage in
@@ -276,6 +341,8 @@ final class DashboardJob: Identifiable {
                 status = Task.isCancelled ? "Stopped" : "Could not complete run"
                 if !Task.isCancelled { issue = error.localizedDescription }
             }
+            listener?.cancel()
+            await listener?.value
             task = nil
             let failed = issue != nil || (exitCode != nil && exitCode != 0)
             isUnopenedFailure = failed && !Task.isCancelled && !isDetailVisible && plan.action != .archive
@@ -291,17 +358,15 @@ final class DashboardJob: Identifiable {
 }
 
 struct NewRunView: View {
-    let host: PairedMac
     @State var plan: RunPlan
-    let pairing: PairedMacs
     let archive: ArchiveModel
     let archived: (UUID) -> Void
-    let finish: (RunPlan?) -> Void
+    let finish: (RunPlan?) throws -> Void
     @State private var busy = false
     @State private var error: String?
 
     private var environments: [RepositoryEnvironmentSelection] {
-        let repositories = pairing.answer(of: host.id)?.github.environmentRepositories(in: .privateRunners) ?? []
+        let repositories = archive.manager.currentGitHub?.environmentRepositories(in: .privateRunners) ?? []
         return repositories.map(RepositoryEnvironmentSelection.init)
     }
 
@@ -323,7 +388,7 @@ struct NewRunView: View {
             }
             if plan.action == .archive {
                 ArchiveComposer(model: archive, finish: { id in
-                    if let id { archived(id) } else { finish(nil) }
+                    if let id { archived(id) } else { cancel() }
                 }, busy: $busy, initial: plan.archiveRepository)
             } else {
                 Form {
@@ -364,21 +429,25 @@ struct NewRunView: View {
                     Text("Only use trusted code. The runner and checkout get this repository’s XcodeHomeRunner values. Runs with secrets return logs only, without result bundles or artifacts.")
                         .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
-                Text("This sends the current Git checkout, including uncommitted changes and unignored new files, to a runner managed by \(host.name).")
+                Text("This sends the current Git checkout, including uncommitted changes and unignored new files, to a runner managed by \(archive.manager.name).")
                     .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 if let error { Label(error, systemImage: "exclamationmark.triangle").foregroundStyle(.red) }
                 HStack {
                     Spacer()
-                    Button("Cancel", role: .cancel) { finish(nil) }.keyboardShortcut(.cancelAction)
+                    Button("Cancel", role: .cancel) { cancel() }.keyboardShortcut(.cancelAction)
                     Button("Start \(plan.action.rawValue.capitalized)") {
                         do {
                             _ = try plan.invocation()
-                            finish(plan)
+                            try finish(plan)
                         } catch { self.error = error.localizedDescription }
                     }.keyboardShortcut(.defaultAction).disabled(plan.source == nil || unavailable != nil)
                 }
             }
         }.padding(24).frame(width: 510)
+    }
+
+    private func cancel() {
+        do { try finish(nil) } catch { self.error = error.localizedDescription }
     }
 
     private func chooseSource() {
@@ -542,22 +611,22 @@ final class ResultFolder {
 
 struct RunResultsView: View {
     let run: HostRun
-    let host: PairedMac
+    let submitter: UUID
     let job: DashboardJob?
     let result: RunResults?
-    let rerun: (RunPlan) -> Void
+    let rerun: ((RunPlan) -> Void)?
     private var local: LocalRun? { result?.local }
     private var error: String? { result?.error }
 
     var body: some View {
         Section("Results") {
-            if error == nil, let instructions = run.stopInstructions(for: host.id, hasDashboardJob: job != nil, local: local) {
+            if error == nil, let instructions = run.stopInstructions(for: submitter, hasDashboardJob: job != nil, local: local) {
                 Text(instructions).foregroundStyle(.secondary)
             }
-            if run.id.dashboard != host.id {
-                Text("Logs and result files stay on \(run.submittingMac(for: host.id)).").foregroundStyle(.secondary)
+            if run.id.dashboard != submitter {
+                Text("Logs and result files stay on \(run.submittingMac(for: submitter)).").foregroundStyle(.secondary)
             } else {
-                if let plan = job?.plan ?? local?.plan, job?.task == nil {
+                if let rerun, let plan = job?.plan ?? local?.plan, job?.task == nil {
                     Button("Run Again…", systemImage: "arrow.clockwise") { rerun(plan) }
                 }
                 if let job {

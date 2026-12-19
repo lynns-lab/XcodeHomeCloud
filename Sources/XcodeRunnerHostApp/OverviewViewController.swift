@@ -9,9 +9,9 @@ import XcodeRunnerHostSupport
 final class OverviewViewController: NSHostingController<OverviewView>, SavingPaneViewController {
     let saving: any PaneSaving
 
-    init(model: OverviewModel) {
+    init(model: OverviewModel, window: DashboardWindowModel? = nil) {
         saving = model
-        super.init(rootView: OverviewView(model: model))
+        super.init(rootView: OverviewView(model: model, window: window))
         // The split view and the window decide the pane's size.
         sizingOptions = []
     }
@@ -22,6 +22,7 @@ final class OverviewViewController: NSHostingController<OverviewView>, SavingPan
 @MainActor
 struct OverviewView: View {
     @Bindable var model: OverviewModel
+    let window: DashboardWindowModel?
     @State private var loginToDisconnect: String?
 
     var body: some View {
@@ -29,52 +30,86 @@ struct OverviewView: View {
             if let connection = model.connection {
                 Section { MacConnectionRows(connection: connection) }
             }
-            if model.scope == .other, let management = model.management {
-                MacRolesSection(model: model, management: management)
+            if let window {
+                thisMac(window)
             }
-            if let github = model.github {
-                if model.scope == .other || github.managerName != nil || github.accountLogin == nil {
-                    account(github).disabled(model.manager.isWaitingForGitHub)
-                }
-                if let error = github.configurationReadError {
-                    Section {
-                        ErrorText("Cannot save your repository selection. \(error)")
-                        Button("Reload", systemImage: "arrow.clockwise") { model.manager.reloadRepositories() }
-                            .disabled(!github.canReloadRepositories || model.manager.isWaitingForGitHub)
-                            .accessibilityIdentifier("reload-repositories")
+            Group {
+                if let github = model.github {
+                    if model.scope == .other || github.managerName != nil || github.accountLogin == nil {
+                        account(github).disabled(model.manager.isWaitingForGitHub)
                     }
-                }
-                if github.managerName == nil {
-                    if github.configurationReadError == nil, github.accountLogin != nil || !github.runnerStatuses.isEmpty,
-                       model.scope != .other || !model.repositories.isEmpty || !unlisted(github).isEmpty {
-                        repositories(github).disabled(model.manager.isWaitingForGitHub)
-                    } else if let error = github.errorMessage, github.accountLogin != nil {
-                        ErrorText(error)
-                        if model.canRetryRegistration {
-                            Button("Retry Registration") { model.retryRegistration() }
+                    if let error = github.configurationReadError {
+                        Section {
+                            ErrorText("Cannot save your repository selection. \(error)")
+                            Button("Reload", systemImage: "arrow.clockwise") { model.manager.reloadRepositories() }
+                                .disabled(!github.canReloadRepositories || model.manager.isWaitingForGitHub)
+                                .accessibilityIdentifier("reload-repositories")
+                        }
+                    }
+                    if github.managerName == nil {
+                        if github.configurationReadError == nil, github.accountLogin != nil || !github.runnerStatuses.isEmpty,
+                           model.scope != .other || !model.repositories.isEmpty || !unlisted(github).isEmpty {
+                            repositories(github).disabled(model.manager.isWaitingForGitHub)
+                        } else if let error = github.errorMessage, github.accountLogin != nil {
+                            ErrorText(error)
+                            if model.canRetryRegistration {
+                                Button("Retry Registration") { model.retryRegistration() }
+                            }
+                        }
+                    }
+                    if model.scope == .other, github.managerName == nil {
+                        Section("Pairing") {
+                            Button("Add Mac…") { model.addManagedMac() }
+                                .disabled(!model.manager.canAddManagedMac)
+                                .accessibilityIdentifier("add-mac")
                         }
                     }
                 }
-                if model.scope == .other, github.managerName == nil {
-                    Section("Pairing") {
-                        Button("Add Mac…") { model.addManagedMac() }
-                            .disabled(!model.manager.canAddManagedMac)
-                            .accessibilityIdentifier("add-mac")
-                    }
-                }
-                if model.scope == .other, let management = model.management {
-                    HostDashboardsSection(management: management)
-                }
             }
+            .disabled(model.connection != nil)
             if !model.manager.notices.isEmpty {
                 Section { ForEach(model.manager.notices, id: \.self) { ErrorText($0) } }
             }
         }
         .formStyle(.grouped)
-        .disabled(model.connection != nil)
         .onChange(of: model.github?.accountLogin) {
             model.query = ""
             model.owner = ""
+        }
+    }
+
+    @ViewBuilder
+    private func thisMac(_ window: DashboardWindowModel) -> some View {
+        if let service = window.service {
+            MacRolesSection(service: service)
+            HostDashboardsSection(management: service.management)
+            let pairing = window.pairing
+            if !pairing.macs.isEmpty || window.canPairHost || pairing.paneMessage != nil {
+                Section("Dashboard on This Mac") {
+                    if let host = pairing.dashboardHost {
+                        LabeledContent(host.name) {
+                            if window.showingPairedHost {
+                                Button("Show This Mac Only") { window.showThisMac() }
+                            } else {
+                                Button("Show Group") { window.showPairedHost() }
+                            }
+                        }
+                    }
+                    if let recovery = pairing.legacyHostMessage { Text(recovery) }
+                    if !pairing.macs.isEmpty {
+                        DisconnectHostMenu(pairing: pairing)
+                    } else if window.canPairHost {
+                        Button("Pair Host…", action: window.pairHost)
+                    }
+                    if let message = pairing.paneMessage { ErrorText(message) }
+                }
+            }
+        }
+        if let login = window.login {
+            Section("This Mac") { DashboardLoginToggle(login: login) }
+            if let setup = login.setup {
+                ThisMacSection(setup: setup, window: window)
+            }
         }
     }
 
@@ -280,7 +315,7 @@ extension GitHubRepository {
 final class EnvironmentsController: NSHostingController<EnvironmentsView>, SavingPaneViewController {
     let saving: any PaneSaving
 
-    init(model: OverviewModel) {
+    init(model: OverviewModel, window: DashboardWindowModel? = nil) {
         saving = model
         super.init(rootView: EnvironmentsView(model: model))
         sizingOptions = []

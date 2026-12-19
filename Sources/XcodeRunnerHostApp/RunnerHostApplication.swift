@@ -207,11 +207,11 @@ public enum RunnerHostApplication {
                 // Leave AppKit launch and notification handling to the host process. If launchd cannot start
                 // its service, the host runs in this process without the settings service.
                 if startInstalledHost(label) {
-                    if options.homeDirectory == nil { Dashboard.retireLoginItemForHost() }
+                    if options.homeDirectory == nil { DashboardLogin.retireLoginItemForHost() }
                     return
                 }
             }
-            if options.settingsService, options.homeDirectory == nil { Dashboard.retireLoginItemForHost() }
+            if options.settingsService, options.homeDirectory == nil { DashboardLogin.retireLoginItemForHost() }
             let application = NSApplication.shared
             let host = try RunnerHost(installation: installation, settingsService: options.settingsService, authorization: authorization, transport: transport)
             application.setActivationPolicy(.accessory)
@@ -566,12 +566,9 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
     private var settingsServer: HostSettingsServer?
     private var statusItem: NSStatusItem?
     private let poolMenuItem = NSMenuItem(title: "Checking execution pool…", action: nil, keyEquivalent: "")
-    private var settingsWindow: NSWindowController?
-    /// A dashboard Mac can also be a managed runner. Its local runner settings are accessible in their own window.
+    private var windowController: NSWindowController?
     private var statusObservation: PortableObservationTracking.Token?
     private let dashboardPairing: PairedMacs
-    private var dashboardWindow: NSWindowController?
-    private var dashboardItem: NSMenuItem?
     private var monitoring: Task<Void, Never>?
     private var virtualMachines: Task<Void, Never>?
     private var vmShutdown: AsyncStream<Void>?
@@ -610,6 +607,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
             }
         }
         dashboardPairing = PairedMacs(dashboardOf: installation)
+        dashboardPairing.dashboardJobs.localService = settings.management
         guard let executable = Bundle.main.executableURL else {
             throw ValidationError("Cannot locate the runner host executable.")
         }
@@ -725,7 +723,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
                 guard !Task.isCancelled else { return }
                 settings.storagePreparationFailed(error)
                 print("Runner storage preparation failed: \(error)")
-                showSettings(nil)
+                showWindow { $0.model.showThisMac() }
             }
         }
         storagePreparation = (prepareStorage, storageCompletion)
@@ -906,7 +904,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        showSettings(nil)
+        showWindow()
         return true
     }
 
@@ -925,23 +923,12 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
         dashboardPairing.runMenu.addItems(to: menu, target: self, action: #selector(showMenuRun(_:)))
         menu.addItem(.separator())
         dashboardPairing.dashboardJobs.notifications?.addMenu(to: menu)
-        let settingsItem = NSMenuItem(title: "Settings…", action: #selector(showSettings(_:)), keyEquivalent: ",")
-        settingsItem.target = self
-        menu.addItem(settingsItem)
-        let dashboard = NSMenuItem(title: "Open Dashboard…", action: #selector(showDashboard(_:)), keyEquivalent: "")
-        dashboard.target = self
-        dashboard.isHidden = !canOpenDashboard
-        dashboardItem = dashboard
-        menu.addItem(dashboard)
+        menu.addItem(withTitle: "Open XcodeHomeRunner…", action: #selector(openWindow(_:)), keyEquivalent: "").target = self
         menu.addItem(.separator())
         menu.addItem(hostQuitCommand())
     }
 
-    // A Mac with an existing dashboard pairing can still use or disconnect it after upgrading.
-    private var canOpenDashboard: Bool { settings.management.manager != nil || !dashboardPairing.macs.isEmpty }
-
     private func updatePoolMenuItem() {
-        dashboardItem?.isHidden = !canOpenDashboard
         if let counts = settings.poolStatus?.jobCounts(including: settings.additionalPoolStatus) {
             poolMenuItem.title = "\(counts.active) running · Limit \(counts.limit)"
         } else {
@@ -949,32 +936,18 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
         }
     }
 
-    /// Shows settings for this Mac and its runners.
-    @objc private func showSettings(_ sender: Any?) {
-        if settingsWindow == nil { settingsWindow = makeHostWindowController(settings: settings) }
-        NSApplication.shared.activate()
-        settingsWindow?.showWindow(nil)
-    }
+    @objc private func openWindow(_ sender: Any?) { showWindow() }
 
-    @objc private func showDashboard(_ sender: Any?) {
-        showDashboardWindow(nil)
-    }
-
-    private func showDashboardWindow(_ select: ((DashboardSplitViewController) -> Void)?) {
-        guard canOpenDashboard else { return }
-        if dashboardWindow == nil {
+    private func showWindow(_ select: ((DashboardSplitViewController) -> Void)? = nil) {
+        if windowController == nil {
             dashboardPairing.reload()
             dashboardPairing.start()
-            dashboardWindow = makePaneWindowController(
-                content: DashboardSplitViewController(model: DashboardWindowModel(pairing: dashboardPairing)) { [settings] in
-                    settings.management.manager != nil
-                },
-                autosaveName: "XcodeHomeRunnerDashboard"
-            )
+            let model = DashboardWindowModel(pairing: dashboardPairing, service: settings)
+            windowController = makePaneWindowController(content: DashboardSplitViewController(model: model), autosaveName: model.autosaveName)
         }
-        if let content = dashboardWindow?.contentViewController as? DashboardSplitViewController { select?(content) }
+        if let content = windowController?.contentViewController as? DashboardSplitViewController { select?(content) }
         NSApplication.shared.activate()
-        dashboardWindow?.showWindow(nil)
+        windowController?.showWindow(nil)
     }
 
     @objc private func showMenuRun(_ sender: NSMenuItem) {
@@ -982,7 +955,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
     }
 
     func openRun(_ id: HostRun.ID?) {
-        showDashboardWindow { $0.openRun(id) }
+        showWindow { $0.openRun(id) }
     }
 
     @objc private func dashboardHostChanged(_ notification: Notification) {

@@ -365,11 +365,11 @@ struct ActionsView: View {
     }
 
     let model: DashboardWindowModel
-    let host: PairedMac
+    let manager: ManagerSource
     let page: RunBrowser.ActionPage
 
     var currentSource: Source? {
-        Source.selected(in: model.pairing.settings(of: host.id)?.github).first(where: page.selection.source.matches)
+        Source.selected(in: manager.github).first(where: page.selection.source.matches)
     }
 
     var body: some View {
