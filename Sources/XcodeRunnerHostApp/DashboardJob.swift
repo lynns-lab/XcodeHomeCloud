@@ -512,7 +512,6 @@ final class ResultFolder {
     let failed: Bool
     private(set) var result: Result<ResultFolderView.Contents, ResultFolderView.ReadFailure>?
     private(set) var openFailure: String?
-    private(set) var canOpenFiles = false
     private let read = RefreshTask()
     var isLoading: Bool { result == nil && read.isRunning }
 
@@ -521,25 +520,19 @@ final class ResultFolder {
         self.failed = failed
     }
 
-    func stop() {
-        read.stop()
-        canOpenFiles = false
-    }
+    func stop() { read.stop() }
 
     func open(_ file: URL, using openFile: (URL) -> Bool = NSWorkspace.shared.open) {
-        guard canOpenFiles else { return }
         if !openFile(file) { openFailure = "Could not open \(file.lastPathComponent)." }
     }
 
     func refresh() {
-        canOpenFiles = false
         read.start { [weak self, folder, failed] in
             do {
                 let contents = try await ResultFolderView.contents(of: folder, failed: failed)
                 try Task.checkCancellation()
                 self?.openFailure = nil
                 self?.result = .success(contents)
-                self?.canOpenFiles = true
             } catch {
                 if !Task.isCancelled { self?.result = .failure(.init(error)) }
             }
@@ -642,7 +635,6 @@ struct ResultFolderView: View {
                     if file.lastPathComponent == "artifacts" { NSWorkspace.shared.activateFileViewerSelecting([file]) }
                     else { model.open(file) }
                 }
-                .disabled(!model.canOpenFiles)
             }
         }
         VStack(alignment: .leading, spacing: 6) {

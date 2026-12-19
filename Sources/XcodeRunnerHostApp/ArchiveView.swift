@@ -253,19 +253,17 @@ struct DistributionDetail: View {
         let env = run.plan.environment
         Form {
             ArchiveDetails(run: run, signingMac: host.name) {
-                try await model.browser.changeDistribution(.cancel(run.id), on: host, pairing: model.pairing)
+                _ = try await model.pairing.distribution(.cancel(run.id), on: host)
                 model.refresh()
             } loadOutput: {
                 let report = try await model.pairing.distribution(.output(run.id), on: host)
                 guard let output = report.output else { throw HostLinkError.unexpectedReply }
                 return output
             }
-            .disabled(model.browser.failure != nil)
             if let issue { ErrorText(issue) }
             Section {
                 if run.canUpload && run.expires > Date() {
                     Button(run.stage == .failed ? "Retry Upload…" : "Upload to TestFlight…") { confirmation = run.plan }
-                        .disabled(model.browser.failure != nil)
                 }
                 if run.stage.checksApple {
                     Button("Check Status") { perform(.check(run.id)) }
@@ -276,9 +274,6 @@ struct DistributionDetail: View {
             }.disabled(busy)
         }
         .formStyle(.grouped).textSelection(.enabled)
-        .onChange(of: run.canUpload && model.browser.failure == nil) {
-            if !run.canUpload || model.browser.failure != nil { confirmation = nil }
-        }
         .sheet(item: $confirmation) { plan in
             UploadReview(plan: plan, existing: true, runner: host.name) { confirmation = nil } submit: { proposal in
                 confirmation = nil
@@ -293,7 +288,7 @@ struct DistributionDetail: View {
         Task {
             defer { busy = false }
             do {
-                try await model.browser.changeDistribution(request, on: host, pairing: model.pairing)
+                _ = try await model.pairing.distribution(request, on: host)
                 issue = nil
                 model.refresh()
             } catch { issue = error.localizedDescription }

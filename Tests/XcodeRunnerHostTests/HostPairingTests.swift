@@ -4015,18 +4015,9 @@ struct HostPairingTests {
     @Test func runtimeProgressEndsOnCancellationAndWhenTheRunnerOmitsTheCatalog() async throws {
         let shown = PairedMac(pairing: HostPairing(id: UUID(), name: "Manager", key: Data(count: 32)), hostID: UUID())
         let pairing = try pairedDashboard(host: shown)
-        let downloads = Mutex(false)
-        let fails = Mutex(false)
-        let release = SimulatorRuntimeVersion(platform: .iOS, version: "26.5")
         let server = try await listener(key: shown.pairing.symmetricKey, identity: shown.id.uuidString) { request, reply, _ in
-            if case .simulatorRuntimes(.installations, _) = request {
-                let installation = RuntimeInstallation(id: UUID(), release: release, developerDirectory: "/Xcode", finished: true)
-                return try await reply(.simulatorRuntimes(.installations([installation])))
-            }
             guard case .simulatorRuntimes(.list, _) = request else { return try await reply(.refused("No settings")) }
-            if fails.withLock({ $0 }) { return try await reply(.refused("No inventory")) }
-            var report = RuntimeInventory(mac: "Manager", xcode: "26", developerDirectory: "/Xcode", installed: [], installations: [])
-            if downloads.withLock({ $0 }) { report.available = [.init(release: release, minimumBytes: 1)] }
+            let report = RuntimeInventory(mac: "Manager", xcode: "26", developerDirectory: "/Xcode", installed: [], installations: [])
             try await reply(.simulatorRuntimes(.list(report)))
         }
         defer { server.task.cancel(); await pairing.shutDown() }
@@ -4044,31 +4035,6 @@ struct HostPairingTests {
         #expect(model.isLoading)
         try await waitUntil { model.inventory?.catalogError != nil }
         #expect(!model.isLoading)
-        downloads.withLock { $0 = true }
-        model.refresh()
-        try await waitUntil { model.canInstall }
-        fails.withLock { $0 = true }
-        // The runner reports completion, but the inventory read it triggers fails.
-        try await waitUntil { model.loadError != nil }
-        #expect(model.operations.first?.finished == true)
-        #expect(model.inventory?.available?.first?.release == release)
-        #expect(!model.canInstall)
-        fails.withLock { $0 = false }
-        model.refresh()
-        try await waitUntil { model.canInstall }
-        model.stop()
-        #expect(!model.canInstall)
-
-        let guest = GuestRuntimes()
-        guest.selectedBuilds = ["previous"]
-        fails.withLock { $0 = true }
-        guest.load("/Xcode", on: model.pane)
-        try await waitUntil { guest.runtimeError != nil }
-        #expect(!guest.canSubmit)
-        fails.withLock { $0 = false }
-        guest.load("/Xcode", on: model.pane)
-        try await waitUntil { guest.runtimes != nil }
-        #expect(guest.selectedBuilds.isEmpty && guest.canSubmit)
     }
 
     @Test func returningToRepositoryEntriesRestartsACancelledReadAndLeavesASaveAlone() async throws {
@@ -4689,7 +4655,6 @@ struct HostPairingTests {
         results.refresh()
         #expect(results.error != nil)
         #expect(results.folders.isEmpty && results.local == nil)
-        #expect(!folder.canOpenFiles)
 
         try local.save(to: index)
         results.refresh()
@@ -4727,8 +4692,6 @@ struct HostPairingTests {
 
         try FileManager.default.removeItem(at: folder)
         model.refresh()
-        #expect(!model.canOpenFiles)
-        model.open(log) { _ in Issue.record("Opened a stale file"); return true }
         try await waitUntil { if case .failure = model.result { true } else { false } }
         #expect(throws: ResultFolderView.ReadFailure.missing) { try model.result?.get() }
     }

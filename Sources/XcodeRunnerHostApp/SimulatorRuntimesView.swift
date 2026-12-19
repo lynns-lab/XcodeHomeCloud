@@ -37,7 +37,6 @@ struct SimulatorRuntimesView: View {
                                         Text("Installing…")
                                     } else {
                                         Button("Install") { model.install(item.release) }
-                                            .disabled(!model.canInstall)
                                     }
                                 } label: {
                                     Text(item.release.name)
@@ -85,8 +84,6 @@ final class SimulatorRuntimesModel: Identifiable {
     private(set) var installError: String?
     private(set) var starting: Set<SimulatorRuntimeVersion> = []
     private let updates = RefreshTask()
-    private var needsInventory = true
-    var canInstall: Bool { updates.isRunning && !needsInventory && inventory?.available != nil }
     var isLoading: Bool {
         guard updates.isRunning, loadError == nil else { return false }
         guard let inventory else { return true }
@@ -95,14 +92,11 @@ final class SimulatorRuntimesModel: Identifiable {
 
     init(pane: MacPaneModel) { self.pane = pane }
 
-    func refresh() {
-        needsInventory = true
-        updates.start { [weak self] in await self?.watch() }
-    }
+    func refresh() { updates.start { [weak self] in await self?.watch() } }
     func stop() { updates.stop() }
 
     func install(_ release: SimulatorRuntimeVersion) {
-        guard canInstall, let inventory else { return }
+        guard let inventory else { return }
         starting.insert(release)
         installError = nil
         Task {
@@ -117,6 +111,7 @@ final class SimulatorRuntimesModel: Identifiable {
     }
 
     private func watch() async {
+        var needsInventory = true
         while !Task.isCancelled {
             do {
                 if needsInventory {
@@ -129,11 +124,8 @@ final class SimulatorRuntimesModel: Identifiable {
                     let completed = current.contains { item in
                         item.finished && !operations.contains { $0.id == item.id && $0.finished }
                     }
-                    if current != operations { operations = current }
-                    if completed {
-                        needsInventory = true
-                        try await readInventory()
-                    }
+                    if completed { try await readInventory() }
+                    else if current != operations { operations = current }
                 }
                 needsInventory = false
                 loadError = nil

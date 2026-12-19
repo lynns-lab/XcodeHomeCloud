@@ -62,11 +62,6 @@ final class RunBrowser {
         }
     }
 
-    func changeDistribution(_ request: DistributionRequest, on manager: PairedMac, pairing: PairedMacs) async throws {
-        let update = try await pairing.distribution(request, on: manager)
-        report?.distributions = update.runs
-    }
-
     func runnerHistory(jobs: [DashboardJob]) -> RunReport {
         var history = report ?? RunReport(runs: [])
         if let failure {

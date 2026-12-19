@@ -141,28 +141,6 @@ struct DistributionTests {
         #expect(RunBrowser.Filter.failed.includes(.distribution(archive)))
     }
 
-    @Test func aConfirmedArchiveCancellationSurvivesAFailedHistoryRefresh() async throws {
-        let browser = RunBrowser()
-        var archive = run()
-        browser.show(RunReport(runs: [], distributions: [archive]), selectionAtRequest: .initial)
-        let (mac, endpoint, listener) = try await distributionListener { request, reply, _ in
-            guard case .distribution(.cancel(archive.id)) = request else { return try await reply(.refused("Unavailable")) }
-            archive.stage = .interrupted
-            archive.cancelled = true
-            try await reply(.distribution(DistributionReport(environments: [], runs: [archive])))
-        }
-        let store = MemorySecretStore()
-        try store.write(JSONEncoder().encode([mac]))
-        let dashboard = PairedMacs(store: store, name: "Dashboard", role: .dashboard, browses: false)
-        defer { listener.cancel(); await dashboard.shutDown() }
-        await dashboard.checkStatus(of: mac.id, at: endpoint)
-        try await browser.changeDistribution(.cancel(archive.id), on: mac, pairing: dashboard)
-        await browser.readHistory(from: mac, pairing: dashboard)
-        #expect(browser.failure != nil)
-        #expect(browser.report?.distributions?.first?.cancelled == true)
-        #expect(browser.history(in: []).rows.first?.row.status == "Archive cancelled")
-    }
-
     @Test func allRunnersIncludesOnlyTheArchiveStageOfDistribution() {
         let mac = RunnerMacStatus(name: "Mini", slots: .init(state: "busy"))
         func rows(for run: DistributionRun) -> RunsByRunner {
