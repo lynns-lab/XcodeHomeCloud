@@ -12,8 +12,10 @@ struct VMCommand: AsyncParsableCommand {
         if #available(macOS 27, *) {
             return [Install.self, Provision.self, Seed.self, Verify.self, Attach.self, Serve.self, Agent.self]
         }
-        #endif
+        return [Agent.self]
+        #else
         return []
+        #endif
     }
 
     struct Setup: AsyncParsableCommand {
@@ -28,10 +30,13 @@ struct VMCommand: AsyncParsableCommand {
         @Option(name: .customLong("ios-runtime-build"), help: "Include an installed iOS Simulator build (for example, 24C64). Repeat for multiple builds.")
         var iOSRuntimeBuilds: [String] = []
         @Flag(help: "Authorize Xcode license acceptance inside the new guest.") var acceptGuestXcodeLicense = false
+        @Flag(name: .customLong("accept-guest-macos-license"), help: "Authorize Setup Assistant to accept the macOS license in a macOS 26 guest.")
+        var acceptGuestMacOSLicense = false
 
         func request() throws -> VMSetupRequest {
             if existing {
-                guard let image, xcode == nil, restoreImage == nil, iOSRuntimeBuilds.isEmpty, !acceptGuestXcodeLicense else {
+                guard let image, xcode == nil, restoreImage == nil, iOSRuntimeBuilds.isEmpty,
+                      !acceptGuestXcodeLicense, !acceptGuestMacOSLicense else {
                     throw ValidationError("Use --existing with --image and no installation options.")
                 }
                 return .existing(directory: image)
@@ -40,7 +45,8 @@ struct VMCommand: AsyncParsableCommand {
                 throw ValidationError("To create a template, specify --xcode and --accept-guest-xcode-license.")
             }
             return .create(directory: image, xcode: xcode, restoreImage: restoreImage,
-                           acceptGuestXcodeLicense: acceptGuestXcodeLicense, iOSRuntimeBuilds: iOSRuntimeBuilds)
+                           acceptGuestXcodeLicense: acceptGuestXcodeLicense, acceptGuestMacOSLicense: acceptGuestMacOSLicense,
+                           iOSRuntimeBuilds: iOSRuntimeBuilds)
         }
 
         @MainActor func run() async throws {
@@ -50,6 +56,7 @@ struct VMCommand: AsyncParsableCommand {
 }
 
 #if arch(arm64)
+import Virtualization
 import XcodeRunnerHostService
 import XcodeRunnerVM
 
@@ -74,7 +81,8 @@ extension VMCommand {
             let bytes = try await VMDeployment.runtimeBytes(
                 for: iOSRuntimeBuilds, developerDirectory: ProcessInfo.processInfo.environment["DEVELOPER_DIR"]
             )
-            try await options.perform { image in try await image.install(from: URL(filePath: restoreImage), runtimeBytes: bytes) }
+            let restore = try await VZMacOSRestoreImage.image(from: URL(filePath: restoreImage))
+            try await options.perform { image in try await image.install(from: restore, runtimeBytes: bytes) }
         }
     }
 
@@ -82,10 +90,19 @@ extension VMCommand {
         static let configuration = CommandConfiguration(abstract: "Boot the trusted image for first-time setup.")
         @OptionGroup var options: Options
         @Option var tools: String
-        @Option var passwordFile: String
+        @Option(help: "File containing the builder password. macOS 26 Setup Assistant uses printable ASCII on a US keyboard.")
+        var passwordFile: String
+        @Flag(name: .customLong("accept-guest-macos-license"), help: "Authorize Setup Assistant to accept the macOS license in a macOS 26 guest.")
+        var acceptGuestMacOSLicense = false
+
         @MainActor func run() async throws {
             let password = try String(contentsOf: URL(filePath: passwordFile), encoding: .utf8).trimmingCharacters(in: .newlines)
-            try await options.perform { image in try await image.provision(tools: URL(filePath: tools), password: password) }
+            try await options.perform { image in
+                try await image.provision(tools: URL(filePath: tools), password: password) { machine in
+                    try VMSetupAssistant.requireConsent(acceptGuestMacOSLicense)
+                    try await VMSetupAssistant.run(machine, password: password)
+                }
+            }
         }
     }
 
@@ -132,7 +149,9 @@ extension VMCommand {
             try await VMImage.serve(initial: URL(filePath: options.image, directoryHint: .isDirectory), repositoryID: repositoryID)
         }
     }
+}
 
+extension VMCommand {
     struct Agent: AsyncParsableCommand {
         static let configuration = CommandConfiguration(shouldDisplay: false)
         @Flag var clock = false

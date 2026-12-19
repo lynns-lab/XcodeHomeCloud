@@ -208,6 +208,10 @@ For each enabled VM slot, the host starts a sandboxed helper and gives it a book
 
 In **Runners**, select the Mac and choose **Concurrency → Public VMs → Set Up**. Choose **Create New** and select Xcode on that Mac. Setup checks that its Swift toolchain can load the verification package before downloading macOS. Leave the restore image blank to download macOS from Apple. Leave the new image folder blank for managed storage, or name a new folder on a private APFS volume with ownership enabled. Use **Use Existing** to verify a trusted template you already prepared.
 
+To run a different macOS version, enter the path to an Apple IPSW on the runner Mac under **Restore image**. The guest needs macOS 26 or later, an image that supports the Mac, and a version of Xcode that runs on that guest. All public VM slots on one Mac use the same template.
+
+For macOS 26, also check the macOS license box if you are authorized to accept the agreement. The runner uses Vision and a temporary VNC console to complete Setup Assistant in English, create the builder account and turn on Remote Login. The console stops accepting connections before the runner attaches the VM and closes before SSH setup starts. This depends on private Virtualization APIs and the guest’s setup screens. If the runner cannot recognize a required screen, setup stops and reports the step. macOS 27 and later use Apple’s guest provisioning API.
+
 To run iOS tests, select the installed builds under **iOS Simulator Runtimes**. The list shows iOS 18 and later builds available to the selected Xcode on the runner Mac. The verification package requires iOS 18. Match the build number as well as the OS version if the Mac has more than one build. Leave the list empty for macOS-only jobs.
 
 The CLI can start the same setup on the paired host. Use `--mac NAME` for a Mac it manages or `--local` for this Mac’s running service. All paths refer to the target Mac. Creating an image downloads the Actions runner and **accepts the Xcode license in the guest**. Only proceed if authorized.
@@ -226,13 +230,21 @@ xcode-runner host vm setup --xcode /Applications/Xcode_27.3.app --accept-guest-x
 
 Setup copies the selected Xcode and streams the installed runtime images into the trusted guest once. Allow space for one copy of each in the template. The VMs share the template's blocks and write to separate overlays. Public jobs have no access to the host's developer directories or Simulator data. Later changes on the Mac require a new image.
 
-For a local IPSW, pass `--restore-image /path/to/Restore.ipsw`. To register an existing template, run `xcode-runner host vm setup --existing --image /path/to/template`.
+For example, to create a macOS 26.6 guest on a macOS 27.3 host, authorize both license agreements and supply the local IPSW.
+
+```sh
+xcode-runner host vm setup --xcode /Applications/Xcode_27.3.app \
+    --restore-image /Volumes/Images/UniversalMac_26.6_25G72_Restore.ipsw \
+    --accept-guest-macos-license --accept-guest-xcode-license
+```
+
+To register an existing template, run `xcode-runner host vm setup --existing --image /path/to/template`.
 
 Setup continues after you disconnect. Check the selected Mac’s pane or `vmSetup` in `host status` with the same destination options. The host verifies isolation and compiler cache reuse before it makes the VM count editable. It keeps public jobs off and native limits unchanged. If creation fails, check the reported folder before retrying with a new one. If only verification failed, retry with **Use Existing**. Keep the host running throughout setup.
 
 ### Prepare an image manually
 
-Run these commands from a trusted checkout. Use a macOS 27 or later restore image from Apple, an installed Xcode, the signed app and the [macOS arm64 runner archive](https://github.com/actions/runner/releases/tag/v2.339.0). The script checks the archive against the pinned release digest. The Xcode installation must include everything needed to run macOS tests offline.
+Run these commands from a trusted checkout. Use a macOS 26 or later restore image from Apple, an installed Xcode, the signed app and the [macOS arm64 runner archive](https://github.com/actions/runner/releases/tag/v2.339.0). The script checks the archive against the pinned release digest. The Xcode installation must include everything needed to run macOS tests offline.
 
 ```sh
 umask 077
@@ -246,7 +258,7 @@ export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
 Scripts/make-public-tools.sh /Applications/Xcode.app "$tools"
 ```
 
-The following step **accepts the Xcode license in the guest**. Run it only if you are authorized to do so. Provisioning uses temporary SSH access over a NAT adapter, copies Xcode from the read-only tools disk and installs the guest agent. Jobs have no network adapter or shared folders. If provisioning fails, start again with a new image directory. macOS processes the initial user settings only on first boot.
+The following step **accepts the Xcode license in the guest**. For macOS 26, add `--accept-guest-macos-license` immediately after `--accept-guest-xcode-license` to authorize Setup Assistant to accept the macOS license. Run the script only if you are authorized to accept the applicable agreements. Provisioning uses temporary SSH access over a NAT adapter, copies Xcode from the read-only tools disk and installs the guest agent. Jobs have no network adapter or shared folders. If provisioning fails, start again with a new image directory. macOS processes the initial user settings only on first boot.
 
 ```sh
 Scripts/provision-public-vm.sh "$image" "$tools" "$app" \
@@ -255,7 +267,7 @@ Scripts/provision-public-vm.sh "$image" "$tools" "$app" \
 "$runner" host vm verify --image "$image"
 ```
 
-To include iOS runtimes, pass `--ios-runtime-build` for each installed build to `host vm install`. This adds space to the sparse disk for the selected images. Append the same build numbers as positional arguments after `--accept-guest-xcode-license` in the provisioning command, for example `22G86 23F77 24C64`. The second verification guest runs the bundled test package on an iPhone Simulator for each selected runtime. Check the reported builds before enabling jobs.
+To include iOS runtimes, pass `--ios-runtime-build` for each installed build to `host vm install`. This adds space to the sparse disk for the selected images. Append the same build numbers as positional arguments after the license flags in the provisioning command, for example `22G86 23F77 24C64`. The second verification guest runs the bundled test package on an iPhone Simulator for each selected runtime. Check the reported builds before enabling jobs.
 
 `seed` tests the bundled Swift and C package offline and checks reuse from a second clean guest before publishing the cache. `verify` runs two guests. The first writes to the home and cache directories and edits a source file. The second checks for those markers before building the original source. Each test uses a different checkout and DerivedData directory. Compare the preflight and job hit counts. The denominator includes only tasks that Xcode reports as cacheable.
 

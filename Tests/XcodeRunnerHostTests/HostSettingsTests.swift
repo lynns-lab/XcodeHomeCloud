@@ -1,6 +1,9 @@
 import AppKit
 import ComputeKit
+import CoreGraphics
 import Foundation
+import Network
+import Synchronization
 import Testing
 import XcodeRunnerHostProtocol
 import XcodeRunnerHostSupport
@@ -78,10 +81,16 @@ struct HostSettingsTests {
         #expect(throws: HostSettingsError.self) {
             try settings.prepareVM(.create(directory: nil, xcode: "/Other.app", restoreImage: nil, acceptGuestXcodeLicense: true))
         }
+        let native = try VMCommand.Setup.parse(args + ["--accept-guest-xcode-license"])
+        #expect(!native.acceptGuestMacOSLicense)
+        _ = try native.request()
+        let existing = try VMCommand.Setup.parse(["--existing", "--image", "/Volumes/VM", "--accept-guest-macos-license"])
+        #expect(throws: (any Error).self) { try existing.request() }
         let command = try VMCommand.Setup.parse(args + [
-            "--accept-guest-xcode-license", "--ios-runtime-build", "22G86", "--ios-runtime-build", "24C64"
+            "--restore-image", "/Volumes/Tahoe.ipsw", "--accept-guest-xcode-license", "--accept-guest-macos-license",
+            "--ios-runtime-build", "22G86", "--ios-runtime-build", "24C64"
         ])
-        let request = try command.request()
+        let request = try JSONDecoder().decode(VMSetupRequest.self, from: JSONEncoder().encode(command.request()))
         guard case .settings(let report) = await settings.answer(.prepareVM(request)) else {
             Issue.record("The host refused a new image with an installed Xcode.")
             return
@@ -97,7 +106,7 @@ struct HostSettingsTests {
         #expect(reason.contains("Prepare and verify a public VM image"))
         continuation.finish()
         var iterator = stream.makeAsyncIterator()
-        guard case .create(_, let selected, _, true, let builds) = await iterator.next() else {
+        guard case .create(_, let selected, "/Volumes/Tahoe.ipsw", true, true, let builds) = await iterator.next() else {
             Issue.record("The VM installer never received the request.")
             return
         }
@@ -108,6 +117,61 @@ struct HostSettingsTests {
     }
 
     #if arch(arm64)
+    @Test func guestSetupTimesOutWhenTheConsoleAcceptsButDoesNotSendItsGreeting() async throws {
+        let parameters = NWParameters.tcp
+        parameters.requiredInterfaceType = .loopback
+        let listener = try NWListener(using: parameters)
+        let peer = Mutex<NWConnection?>(nil)
+        listener.newConnectionHandler = { connection in
+            peer.withLock { $0 = connection }
+            connection.start(queue: .global())
+        }
+        listener.start(queue: .global())
+        defer {
+            listener.cancel()
+            peer.withLock { $0 }?.cancel()
+        }
+        try await waitUntil { (listener.port?.rawValue ?? 0) != 0 }
+        let port = try #require(listener.port)
+        await #expect(throws: HostSettingsError.self) {
+            _ = try await VMSetupTransport(port: port.rawValue, deadline: .now + .seconds(1))
+        }
+        #expect(peer.withLock { $0 != nil })
+    }
+
+    @Test func guestSetupRecognizesOptionsAndChecksTheForegroundWindow() throws {
+        let context = try #require(CGContext(
+            data: nil, width: 1600, height: 1000, bitsPerComponent: 8, bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.noneSkipFirst.rawValue
+        ))
+        let checkbox = CGRect(x: 600, y: 490, width: 16, height: 16)
+        let option = CGRect(x: 600, y: 490, width: 225, height: 20)
+        context.setFillColor(red: 0, green: 0.4, blue: 1, alpha: 1)
+        context.fill(checkbox)
+        let image = try #require(context.makeImage())
+        let analytics = VMSetupScreen(image: image, labels: [("v Share Mac Analytics with Apple", option)])
+        #expect(try analytics.checked("Share Mac Analytics with Apple"))
+        let signIn = VMSetupScreen(image: image, labels: [("Other Sign-In Options v", option)])
+        #expect(try signIn.require("Other Sign-In Options", exact: false) == option)
+
+        let menu = CGRect(x: 48, y: 5, width: 75, height: 20)
+        let shell: [VMSetupScreen.Label] = [("builder - -zsh - 120x30", option), ("Last login: Sat Dec 19 on console", option)]
+        #expect(!VMSetupScreen(image: image, labels: shell + [("Terminal", option)]).hasTerminalPrompt)
+        #expect(VMSetupScreen(image: image, labels: shell + [("Terminal", menu)]).hasTerminalPrompt)
+
+        let agreement = CGRect(x: 1090, y: 750, width: 55, height: 24)
+        let confirmation = CGRect(x: 830, y: 564, width: 55, height: 24)
+        let sheet: [VMSetupScreen.Label] = [
+            ("macOS Software License", option), ("I have read and agree to the terms", option),
+            ("Agree", agreement), ("Disagree", confirmation)
+        ]
+        #expect(!VMSetupScreen(image: image, labels: sheet).confirmsMacOSLicense)
+        let license = VMSetupScreen(image: image, labels: sheet + [("Agree", confirmation)])
+        #expect(license.confirmsMacOSLicense)
+        #expect(try license.require("Agree", in: VMSetupScreen.sheet) == confirmation)
+    }
+
     @Test func failedVMSetupCanRetryWithoutOverwritingAnExistingDirectory() async throws {
         guard #available(macOS 27, *) else { return }
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
