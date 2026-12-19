@@ -564,11 +564,7 @@ final class DashboardWindowModel {
         runnerSamples = nil
         inventorySession = nil
         inventoryFailure = nil
-        let previous = browser
         browser = RunBrowser()
-        if case .automatic = destination, manager?.localSettings != nil, let localRunner, localRunner == managementID {
-            browser.scrollAnchor = previous.scrollAnchor
-        }
         panes = source.map { source in
             WindowPanes(manager: source, localPane: localPane, localRunner: localRunner,
                         addRunner: { [weak self] in self?.addRunner() }, select: { [weak self] in self?.pane = $0 })
