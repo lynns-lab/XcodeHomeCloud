@@ -21,14 +21,14 @@ final class ThisMacSetup {
         case failed(String)
     }
 
-    /// The setup that a sheet offered since the app opened. A sheet that opens later shows the same one, so that it
-    /// neither installs the host again nor asks a host that waits to wait.
+    /// Settings and the Add Mac sheet share the installation and the host's current pairing state.
     private static var started: ThisMacSetup?
     /// Whether the host is installed, by this setup.
     private var isInstalled = false
 
     private(set) var phase: Phase
-    @ObservationIgnored private var watching: Task<Void, Never>?
+    private let updates = RefreshTask()
+    @ObservationIgnored private var visibleSections = 0
     private let install: @MainActor () async throws -> Void
     private let pairing: @MainActor (HostPairingRequest) async throws -> HostPairingReport
     private let hasHost: @MainActor () -> Bool
@@ -72,6 +72,7 @@ final class ThisMacSetup {
         case .offered, .failed, .ended: break
         }
         phase = .installing
+        updates.stop()
         Task {
             do {
                 // Installing again would stop a host that runs, with its jobs.
@@ -79,48 +80,44 @@ final class ThisMacSetup {
                 isInstalled = true
                 try await waitForManager()
                 phase = .waiting
-                watchWait()
+                watchPairing()
             } catch {
                 phase = .failed(error.localizedDescription)
             }
         }
     }
 
-    /// Notices when the host stops waiting without a pairing, as after five minutes, so that the sheet offers to
-    /// have it wait again.
-    private func watchWait() {
-        watching?.cancel()
-        watching = Task { [weak self] in
-            while true {
-                do { try await Task.sleep(for: .seconds(2)) } catch { return }
-                guard let self, self.phase == .waiting else { return }
-                guard let report = try? await self.pairing(.read) else { continue }
-                if report.manager != nil {
-                    self.phase = .managed
-                    return
-                }
-                if report.window == nil {
-                    self.phase = .ended
-                    return
-                }
-            }
+    /// The sheet can open over Settings. Closing it must not stop updates to the section underneath.
+    func sectionAppeared() {
+        visibleSections += 1
+        if isInstalled, phase != .installing { watchPairing() }
+    }
+
+    func sectionDisappeared() {
+        visibleSections -= 1
+        stopIfHidden()
+    }
+
+    private func stopIfHidden() {
+        // The sheet hides the section while it confirms the code. Follow that wait to its end.
+        if visibleSections == 0, phase != .waiting { updates.stop() }
+    }
+
+    private func watchPairing() {
+        if updates.isRunning { return updates.refresh() }
+        updates.poll(every: .seconds(2)) { [weak self] in
+            await self?.refresh()
         }
     }
 
-    /// Shows what the host that this setup installed does now, for a sheet that opens after the pairing or after
-    /// the management ended.
-    func refresh() async {
-        guard isInstalled, phase != .installing, let report = try? await pairing(.read) else { return }
-        if report.manager != nil {
-            phase = .managed
-        } else if report.window?.role == .manager {
-            if phase != .waiting {
-                phase = .waiting
-                watchWait()
-            }
-        } else {
-            phase = .ended
-        }
+    private func refresh() async {
+        guard let report = try? await pairing(.read), !Task.isCancelled else { return }
+        let current: Phase
+        if report.manager != nil { current = .managed }
+        else if report.window?.role == .manager { current = .waiting }
+        else { current = .ended }
+        if phase != current { phase = current }
+        stopIfHidden()
     }
 
     /// Has the host wait for a managing host. The host that launchd just started takes a moment to answer.

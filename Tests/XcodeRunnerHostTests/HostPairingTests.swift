@@ -2052,8 +2052,20 @@ struct HostPairingTests {
         try await waitUntil { host.codeConfirmation != nil }
         try await setup.allowPairing(showing: try #require(host.codeConfirmation?.code))
         host.confirmCode()
-        _ = try await secondPairing.value
+        let runner = try await secondPairing.value
         #expect(thisMac.management.manager?.name == "Host")
+
+        // Settings stays open when the sheet closes and the host later removes this Mac.
+        setup.sectionAppeared()
+        defer { setup.sectionDisappeared() }
+        try await waitUntil { setup.phase == .managed && thisMac.management.managementPort != nil }
+        await host.checkStatus(of: runner.id, at: try local(thisMac.management.managementPort))
+        await host.remove(runner.id)
+        try #require(thisMac.management.manager == nil)
+        try await waitUntil { setup.phase == .ended }
+        setup.start()
+        try await waitUntil { setup.phase == .waiting }
+        #expect(thisMac.management.pairingWindow?.role == .manager)
 
         await thisMac.management.shutDown()
         await host.shutDown()
