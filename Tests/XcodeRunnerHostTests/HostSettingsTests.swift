@@ -545,7 +545,7 @@ struct HostSettingsTests {
         let installation = HostInstallation(homeDirectory: root)
         try installation.savePaused(true)
         let host = HostSettingsModel(installation: installation)
-        let window = HostWindowModel(settings: host)
+        let window = DashboardWindowModel(settings: host)
 
         for state in [HostState.starting, .preparingStorage, .stillPreparingStorage, .stopping] {
             host.hostState = state
@@ -633,7 +633,7 @@ struct HostSettingsTests {
         #expect(initial.title == "Checking…")
         #expect(initial.status.symbol == "circle.dotted")
         #expect(initial.status.warning == nil)
-        #expect(HostWindowModel(settings: host).sidebarGroups.last?.rows.last?.status == nil)
+        #expect(DashboardWindowModel(settings: host).sidebarGroups.last?.rows.last?.status == nil)
         #expect(activity.sidebarStatus == activity.status)
         #expect(RunnerActivity(sample: activity.sample, report: report).status == activity.status)
 
@@ -700,7 +700,7 @@ struct HostSettingsTests {
         host.publicVM = .init(repositoryID: 0, repository: nil, state: .running,
             details: .init(cpuCount: 6, memoryBytes: 1024, volumeFreeBytes: 2_000_000_000, volumeUUID: volume,
                            guest: nil, hostSample: .init(time: .now, clock: nil, cpu: nil, memory: nil), hosted: true))
-        let window = HostWindowModel(settings: host)
+        let window = DashboardWindowModel(settings: host)
         func warning() -> String? { window.sidebarGroups.last?.rows.last?.status?.warning }
         let jobs = Int64(4_000_000_000).formatted(.byteCount(style: .decimal))
         let vm = Int64(2_000_000_000).formatted(.byteCount(style: .decimal))
@@ -907,7 +907,7 @@ struct HostSettingsTests {
         await host.refreshPoolStatus()
         let slots = await host.readRunnerSlots()
         let sample = RunnerMacStatus(name: "Host", slots: slots)
-        let window = HostWindowModel(settings: host)
+        let window = DashboardWindowModel(settings: host)
         func runner(_ name: String, _ state: RunnerServiceState, error: String? = nil) -> RunnerSettingsRow {
             .init(directory: root.appending(path: name), name: name, state: state, configurationError: error)
         }

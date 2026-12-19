@@ -77,8 +77,8 @@ final class WindowPanes {
     let environments: OverviewModel
     let overview: OverviewModel
     let mac: MacPaneModel
-    private let makeOverview: (RepositoryScope) -> OverviewModel
-    private let makeRunner: (UUID) -> MacPaneModel
+    let manager: ManagerSource
+    private let selectPage: @MainActor (DashboardPage) -> Void
     private var repositories: [RepositoryScope: OverviewModel] = [:]
     private var runners: [UUID: MacPaneModel] = [:]
     private var activity: MacPaneModel?
@@ -89,7 +89,8 @@ final class WindowPanes {
 
     /// A slot sample omits storage warnings, configuration and connection status.
     /// A slow background read must not set the pace of the selected runner.
-    func startRotation(in managed: any MacList) {
+    func startRotation() {
+        let managed = manager.managedMacs
         rotation.poll { [weak self] in
             guard let self else { return }
             let others = managed.listedMacs.filter {
@@ -119,31 +120,33 @@ final class WindowPanes {
         await read.value
     }
 
-    init(mac: MacPaneModel, overview: OverviewModel, makeOverview: @escaping (RepositoryScope) -> OverviewModel,
-         makeRunner: @escaping (UUID) -> MacPaneModel) {
-        self.mac = mac
-        self.overview = overview
-        self.makeOverview = makeOverview
-        self.makeRunner = makeRunner
-        environments = makeOverview(.other)
+    init(manager: ManagerSource, addRunner: @escaping @MainActor () -> Void, select: @escaping @MainActor (DashboardPage) -> Void) {
+        self.manager = manager
+        selectPage = select
+        mac = manager.macPane { select(.runs) }
+        overview = OverviewModel(manager: manager, addMac: addRunner)
+        environments = OverviewModel(manager: manager, addMac: {})
         environments.editsEnvironment = true
+        environments.showRunners = { select(.settings(.runners)) }
     }
 
     func repositories(_ scope: RepositoryScope) -> OverviewModel {
         if let model = repositories[scope] { return model }
-        let model = makeOverview(scope)
+        let model = OverviewModel(manager: manager, scope: scope, addMac: {})
+        model.showRunners = { [selectPage] in selectPage(.settings(.runners)) }
         repositories[scope] = model
         return model
     }
 
     func runner(_ id: UUID) -> MacPaneModel {
         if let model = runners[id] { return model }
-        let model = makeRunner(id)
+        let model = manager.runnerPane(id, select: selectPage)
         runners[id] = model
         return model
     }
 
-    func select(_ pane: HostPane?, managed: any MacList) {
+    func select(_ pane: HostPane?) {
+        let managed = manager.managedMacs
         let ids = Set(managed.listedMacs.map(\.id))
         for id in reads.keys where !ids.contains(id) { reads.removeValue(forKey: id)?.cancel() }
         if case .managedMac(let id) = pane, ids.contains(id), managed.settings(of: id)?.publicVM == nil {
@@ -177,23 +180,6 @@ final class WindowPanes {
         activity?.stopActivity()
         activity = nil
     }
-}
-
-/// What a window of panes shows: the panes that its sidebar lists, the one that is selected, and the window's title.
-@MainActor
-protocol PaneWindowModel: AnyObject, Observable {
-    func start()
-    func stop()
-    var pairing: PairedMacs { get }
-    /// The panes that the sidebar lists, under their headings.
-    var sidebarGroups: [SidebarGroup] { get }
-    /// The pane that the window shows.
-    var selectedPane: AnyHashable? { get }
-    func containsPane(_ pane: AnyHashable) -> Bool
-    /// Shows the pane of the row that the person selected.
-    func select(_ pane: AnyHashable)
-    /// The name of the shown pane, which names the window.
-    var title: String { get }
 }
 
 /// What a pane saves when the person chooses Save in the window's toolbar: the values that were edited in it.
@@ -300,12 +286,11 @@ final class PaneContainerViewController: NSViewController {
 /// A subclass makes the view controllers of its window's panes and pairs with Macs.
 @MainActor
 class PaneSplitViewController: NSSplitViewController, NSToolbarDelegate, NSMenuItemValidation {
-    private let windowModel: any PaneWindowModel
+    let model: DashboardWindowModel
     private let detail = PaneContainerViewController()
-    private let autosaveName: String
     /// The pane that `detail` shows. Nothing is shown before the view loads.
-    private var shownPane: AnyHashable??
-    private var controllers: [AnyHashable: NSViewController] = [:]
+    private var shownPane: DashboardPane??
+    private var controllers: [DashboardPane: NSViewController] = [:]
     private var paneObservation: WindowObservation?
     private var saveObservation: WindowObservation?
     /// What the toolbar's Save button saves: the shown pane's values, when it has any.
@@ -314,10 +299,8 @@ class PaneSplitViewController: NSSplitViewController, NSToolbarDelegate, NSMenuI
     /// Drops the shown pane's edits. The toolbar shows it only while the pane has any.
     private let revertItem = NSToolbarItem(itemIdentifier: NSToolbarItem.Identifier("revert"))
 
-    /// - Parameter autosaveName: Names the saved sidebar width and the toolbar.
-    init(model: any PaneWindowModel, autosaveName: String) {
-        windowModel = model
-        self.autosaveName = autosaveName
+    init(model: DashboardWindowModel) {
+        self.model = model
         super.init(nibName: nil, bundle: nil)
         let sidebarItem = NSSplitViewItem(sidebarWithViewController: SidebarViewController(model: model))
         sidebarItem.minimumThickness = 180
@@ -340,13 +323,13 @@ class PaneSplitViewController: NSSplitViewController, NSToolbarDelegate, NSMenuI
     func didSelect(_ controller: NSViewController) {}
 
     private func update() {
-        let pane = windowModel.selectedPane
-        for id in controllers.keys where !windowModel.containsPane(id) { controllers[id] = nil }
+        let pane = model.selectedPane
+        for id in controllers.keys where !model.containsPane(id) { controllers[id] = nil }
         if pane != shownPane {
             shownPane = pane
             let controller = pane.flatMap { controllers[$0] } ?? makePaneViewController()
             if let pane { controllers[pane] = controller }
-            detail.show(controller, pairing: windowModel.pairing)
+            detail.show(controller, pairing: model.pairing)
             saving = (controller as? any SavingPaneViewController)?.saving
             saveObservation = nil
             didSelect(controller)
@@ -354,8 +337,8 @@ class PaneSplitViewController: NSSplitViewController, NSToolbarDelegate, NSMenuI
         if saveObservation == nil {
             saveObservation = WindowObservation { [weak self] in self?.updateSaveItemStyle() }
         }
-        detail.makeRoomForNotice(windowModel.pairing.removalNotice != nil)
-        title = detailTitle ?? windowModel.title
+        detail.makeRoomForNotice(model.pairing.removalNotice != nil)
+        title = detailTitle ?? model.title
     }
 
     private func updateSaveItemStyle() {
@@ -418,7 +401,7 @@ class PaneSplitViewController: NSSplitViewController, NSToolbarDelegate, NSMenuI
         // The size of a window that opens for the first time, and of a preview's window. A preferred content size
         // would keep the window at that size.
         view.setFrameSize(NSSize(width: 760, height: 620))
-        splitView.autosaveName = autosaveName
+        splitView.autosaveName = model.autosaveName
         observePane()
     }
 
@@ -431,15 +414,15 @@ class PaneSplitViewController: NSSplitViewController, NSToolbarDelegate, NSMenuI
         super.viewDidDisappear()
         paneObservation = nil
         saveObservation = nil
-        windowModel.stop()
+        model.stop()
     }
 
     override func viewWillAppear() {
         super.viewWillAppear()
-        windowModel.start()
+        model.start()
         observePane()
         guard let window = view.window, window.toolbar?.delegate !== self else { return }
-        let toolbar = NSToolbar(identifier: autosaveName)
+        let toolbar = NSToolbar(identifier: model.autosaveName)
         toolbar.delegate = self
         toolbar.displayMode = .iconOnly
         window.styleMask.insert(.fullSizeContentView)
