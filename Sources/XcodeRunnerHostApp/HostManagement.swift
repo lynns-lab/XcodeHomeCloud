@@ -603,6 +603,15 @@ final class HostManagement {
         return [work.message(), pairing].compactMap { $0 }.joined(separator: " ")
     }
 
+    private var hasRunnerDashboards: Bool {
+        manager == nil && settings?.managedMacs.runnerDashboards.isEmpty == false
+    }
+
+    var dashboardLabel: String {
+        if !dashboards.isEmpty { return "Add another dashboard" }
+        return hasRunnerDashboards ? "Shown on runners this Mac manages" : "Not shown on another Mac"
+    }
+
     func removalConsequence(of dashboard: HostPairing) -> String {
         var work = InterruptedWork()
         if let settings {
@@ -612,7 +621,11 @@ final class HostManagement {
             work.archives = settings.distribution.preparingArchiveCount(for: dashboard.id)
             if settings.distribution.pendingUploadDashboard == dashboard.id { work.uploads = 1 }
         }
-        let pairing = "\(dashboard.name) can no longer connect to this Mac. To show this Mac there again, pair the Macs again."
+        let pairing = if hasRunnerDashboards {
+            "If \(dashboard.name) is also a runner managed by this Mac, it can still show this group after you remove the pairing. To end that access, remove the runner."
+        } else {
+            "\(dashboard.name) can no longer connect to this Mac. To show this Mac there again, pair the Macs again."
+        }
         return [work.message(), pairing].compactMap { $0 }.joined(separator: " ")
     }
 

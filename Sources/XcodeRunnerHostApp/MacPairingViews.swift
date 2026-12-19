@@ -102,7 +102,7 @@ struct HostDashboardsSection: View {
                         .disabled(management.pairingWindow != nil)
                         .accessibilityIdentifier("allow-dashboard")
                 } label: {
-                    Text(management.dashboards.isEmpty ? "Not shown on another Mac" : "Add another dashboard")
+                    Text(management.dashboardLabel)
                 }
             }
         } header: {

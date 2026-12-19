@@ -309,6 +309,9 @@ struct HostPairingTests {
         }
         #expect(host.management.dashboards.map(\.id) == [regular.id])
         #expect(host.authorizesDashboard(grant.id) && !host.authorizesDashboard(mac.id))
+        let laptop = try #require(host.management.dashboards.first)
+        #expect(host.management.removalConsequence(of: laptop) ==
+            "If Laptop is also a runner managed by this Mac, it can still show this group after you remove the pairing. To end that access, remove the runner.")
 
         let storage = try runner.installation.initializeStorage()
         let encoder = JSONEncoder()
@@ -329,6 +332,7 @@ struct HostPairingTests {
             host.managedMacs.browsingStateChanged(.waiting(.posix(.ENETDOWN)))
             await host.managedMacs.remove(mac.id)
             #expect(!host.authorizesDashboard(grant.id) && host.authorizesDashboard(regular.id))
+            #expect(host.management.removalConsequence(of: laptop).hasPrefix("Laptop can no longer connect"))
             do {
                 _ = try await HostLink.within(HostLink.requestTimeout, link.receive)
                 Issue.record("The revoked submission hold still answered.")
@@ -1268,8 +1272,10 @@ struct HostPairingTests {
         window.showPairedHost()
         #expect(window.manager?.remoteHost == old)
         #expect((window.panes?.localRunner != nil) == sameManager)
+        #expect(pairedHost.management.dashboardLabel == "Add another dashboard")
         await dashboard.remove(old.id)
         try await waitUntil { window.manager?.remoteHost == grant }
+        #expect(pairedHost.management.dashboardLabel == (sameManager ? "Shown on runners this Mac manages" : "Not shown on another Mac"))
         #expect(runner.management.grantedHost == grant && dashboard.dashboardHost == nil)
         #expect(dashboard.managedHostPairingMessage == nil)
         #expect(host.authorizesDashboard(grant.id))
