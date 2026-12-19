@@ -23,10 +23,10 @@ final class RemoteOperations {
     private let keepaliveTimeout: Duration
     private let beginActivity: RunActivity.Begin
     private nonisolated static let logger = Logger(subsystem: "lynnpd.xcodehomerunner", category: "Dashboard operation")
-    /// The storage that jobs use, once the host prepared it.
+    /// The storage that jobs use, once the runner prepared it.
     var storage: HostInstallation.Storage?
     let timeline: GitHubJobTimeline
-    // The host creates its settings before acquiring the installation lock.
+    // The runner creates its settings before acquiring the installation lock.
     private(set) lazy var history = RunHistory(root: installation.hostRoot)
     fileprivate struct SubmissionHoldEnded: LocalizedError {
         var errorDescription: String? { "Lost contact while waiting for an execution slot." }
@@ -347,7 +347,7 @@ final class RemoteOperations {
             switch operation.command {
             case .workflow(let workflow):
                 guard let slot, let script = Bundle.module.url(forResource: "run-workflow", withExtension: "py") else {
-                    throw RemoteOperationFailure("This host could not start the workflow.")
+                    throw RemoteOperationFailure("This runner could not start the workflow.")
                 }
                 let name = try workflowRunnerName(pool: slot.reservation.workload, index: slot.reservation.index)
                 if let developer = try workflowXcode ?? installation.developerDirectory()?.path {
@@ -704,7 +704,7 @@ final class RemoteOperations {
         var options = PlatformOptions()
         // Asked to end, the tool stops its build, returns its Simulator, and frees its place in the job limit.
         options.teardownSequence = [.gracefulShutDown(allowedDurationToNextStep: .seconds(30))]
-        // The host's folders come first, so that they are options even when the operation passes arguments to
+        // The runner's folders come first, so that they are options even when the operation passes arguments to
         // xcodebuild after "--".
         options.inheritRemoteOperation(lease, slot: slot)
         let directory = operation.directory.isEmpty ? checkout : checkout.appending(path: operation.directory)
@@ -1041,10 +1041,10 @@ private actor RemoteOperationStorage {
                 try allocation.lease.close()
                 return ["\(HostPane.macName) deferred workflow cleanup until the Mac restarts because native steps may still be running."]
             }
-            // An engine and host killed during a workflow can leave native step groups behind.
+            // An engine and runner killed during a workflow can leave native step groups behind.
             // Only a completed operation can release this boot's recovery hold.
             try save(Receipt(folders: folders), in: allocation.record)
-            // A child that still has a copy of the lock can use the directories after the host has stopped waiting.
+            // A child that still has a copy of the lock can use the directories after the runner has stopped waiting.
             try allocation.lease.close()
             var lease = try lock(allocation.record)
             if lease == nil {
@@ -1423,7 +1423,7 @@ extension HostSettingsModel {
         for runner in operations.runnerOrder(for: request, peers: peers) {
             try request?.checkWaiting()
             if let mac = runner {
-                // The worker knows only its manager's pairing. Keep different dashboards' checkout folders distinct.
+                // The runner knows only its manager's pairing. Keep different dashboards' checkout folders distinct.
                 var routed = RemoteOperation(
                     repository: "\(dashboard.uuidString)/\(operation.repository)", name: operation.name,
                     directory: operation.directory, command: operation.command, submission: operation.submission,
@@ -1459,7 +1459,7 @@ extension HostSettingsModel {
                                 return values
                             }
                             catch {
-                                // This worker has already accepted. Retain the other waiters for the next attempt.
+                                // This runner has already accepted. Retain the other waiters for the next attempt.
                                 self.operations.releaseSubmission(request, on: mac.id)
                                 throw error
                             }
@@ -1583,8 +1583,8 @@ extension HostSettingsModel {
 }
 
 extension RemoteOperations {
-    /// Bridge the selected worker's connection for the lifetime of the job. After acceptance a failed
-    /// transfer or build is final, since the worker may have already started it.
+    /// Bridge the selected runner's connection for the lifetime of the job. After acceptance a failed
+    /// transfer or build is final, since the runner may have already started it.
     nonisolated static func forward(
         _ operation: RemoteOperation, to mac: PairedMac, at endpoint: NWEndpoint, allowRuntimeDownload: Bool,
         hold: RemoteOperationClient.SubmissionHold?,

@@ -38,7 +38,7 @@ package enum VMFiles {
         }
     }
 
-    /// Files cloned for each job. Setup-only files and host registrations stay in the trusted directory.
+    /// Files cloned for each job. Setup-only files and runner registrations stay in the trusted directory.
     package static func guestSources(in directory: URL) throws -> [URL] {
         try ["HardwareModel", "AuxiliaryStorage", "Cache.asif", "System.asif"].map { name in
             let source = directory.appending(path: name)

@@ -31,17 +31,17 @@ package struct HostSettingsBridge: Sendable {
         let pending = PendingBridgeReply(connection: connection)
         let response = try await withCheckedThrowingContinuation { continuation in
             pending.continuation.withLock { $0 = continuation }
-            connection.invalidationHandler = { pending.finish(.failure(HostSettingsError("The running host settings service is unavailable."))) }
-            connection.interruptionHandler = { pending.finish(.failure(HostSettingsError("The host settings connection was interrupted."))) }
+            connection.invalidationHandler = { pending.finish(.failure(HostSettingsError("The XcodeHomeRunner settings service is unavailable."))) }
+            connection.interruptionHandler = { pending.finish(.failure(HostSettingsError("The XcodeHomeRunner settings connection was interrupted."))) }
             connection.resume()
             let proxy = connection.remoteObjectProxyWithErrorHandler { error in pending.finish(.failure(error)) }
             guard let remote = proxy as? any HostSettingsBridgeProtocol else {
-                pending.finish(.failure(HostSettingsError("The host settings service has an incompatible interface.")))
+                pending.finish(.failure(HostSettingsError("The XcodeHomeRunner settings service has an incompatible interface.")))
                 return
             }
             perform(remote, data) { response, error in
                 if let response { pending.finish(.success(response)) }
-                else { pending.finish(.failure(HostSettingsError(error ?? "The host did not return a reply."))) }
+                else { pending.finish(.failure(HostSettingsError(error ?? "XcodeHomeRunner did not reply."))) }
             }
         }
         return try JSONDecoder().decode(Response.self, from: response)

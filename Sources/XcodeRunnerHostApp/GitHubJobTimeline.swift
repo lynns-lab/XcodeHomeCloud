@@ -4,7 +4,7 @@ import Foundation
 import OSLog
 import XcodeRunnerKit
 
-/// A local timeline of what the host could observe before a GitHub job started.
+/// A local timeline of what XcodeHomeRunner observed on this Mac before a GitHub job started.
 final class GitHubJobTimeline: Sendable {
     enum Event: String, Encodable, Sendable {
         case poolSample, queueObserved, queueRead, queueUnavailable, capacityOffered, availableJobsLookupFailed

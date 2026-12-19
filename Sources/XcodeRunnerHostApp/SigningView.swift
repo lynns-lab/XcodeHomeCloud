@@ -3,7 +3,7 @@ import DistributionKit
 import SwiftUI
 import XcodeRunnerHostProtocol
 
-/// Both host and dashboard use the same editor. Only uploaded replacements enter a write request.
+/// Both manager and dashboard use the same editor. Only uploaded replacements enter a write request.
 struct SigningView: View {
     let repository: GitHubRepository
     let settings: HostSettingsModel?
@@ -46,7 +46,7 @@ struct SigningView: View {
                 }
             }
             if let env = existing {
-                Section("Signing · Managing Mac") {
+                Section("Signing · Manager") {
                     LabeledContent("Team ID", value: env.teamID)
                     LabeledContent("Bundle ID", value: env.bundleID)
                     LabeledContent("App Store Connect ID", value: env.appID)
@@ -158,7 +158,7 @@ private struct SigningEditor: View {
                     }
                 }
                 Section {
-                    Text("Save installs the identity and profiles on the managing Mac and stores the API key in its Keychain. Every paired dashboard can update these settings and submit releases. Use only trusted Macs.")
+                    Text("Save installs the identity and profiles on the manager and stores the API key in its Keychain. Every paired dashboard can update these settings and submit releases. Use only trusted Macs.")
                 }
             }.formStyle(.grouped)
             if let error { ErrorText(error).lineLimit(4).help(error) }

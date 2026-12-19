@@ -5,7 +5,7 @@ description: Run Xcode tests or a GitHub Actions workflow file from the current 
 
 # Xcode Runner
 
-Run the app helper on the dashboard Mac. Its paired host schedules your working tree on an available runner. Staged, unstaged, and unignored untracked files are included without a commit or push.
+Run the app helper on the dashboard. The paired manager assigns the run to an available runner. Staged, unstaged, and unignored untracked files are included without a commit or push.
 
 The standalone CLI runs builds and tests locally. Use the app helper for paired execution. Adjust it if the app is installed elsewhere.
 
@@ -44,7 +44,7 @@ Direct builds and tests have no Git metadata on the runner. If a build script ne
 
 ## Run tests that open source files
 
-On a host that recognizes the checkout's GitHub remote, dashboard builds
+On a runner that recognizes the checkout's GitHub remote, dashboard builds
 and workflows share compiler results with GitHub Actions on that Mac. The
 checkout path in `#filePath` and `__FILE__` is mapped to a stable prefix.
 
@@ -65,7 +65,7 @@ mapping. Leave that flag out to use repository mapping and share with CI.
 
 The checkout needs an `origin` remote. The event defaults to `workflow_dispatch`. Add `--event pull_request --base <base>` when needed.
 
-The managing host uses its GitHub App repository list to supply `github.repository_id` and `github.repository_owner_id` for job conditions and steps. If the run is `skipped`, report any missing IDs listed in `message`. Check the app’s access and reload the repository list on the managing Mac before retrying.
+The manager uses its GitHub App repository list to supply `github.repository_id` and `github.repository_owner_id` for job conditions and steps. If the run is `skipped`, report any missing IDs listed in `message`. Check the app’s access and reload the repository list on the manager before retrying.
 
 Workflow steps get the same `RUNNER_NAME` and `runner.name`, such as
 `dashboard-xcode-runnerkit-checks-slot-0`. Names differ across concurrent
@@ -80,29 +80,29 @@ Report skipped jobs as skipped. If the run cannot start, report the error messag
 
 ## Keep the defaults
 
-- Leave out `--local`, Xcode version, and output directory options unless asked. The CLI sends the checkout to the paired host, which waits for a free runner.
+- Leave out `--local`, Xcode version, and output directory options unless asked. The CLI sends the checkout to the paired manager, which waits for a free runner.
 - Let queued runs finish. Report test failures with the failing test or step.
 - If the requested destination cannot run, say so instead of substituting another.
 - Follow the repository's test scope. Tests the repository runs directly on this Mac can stay there, and a full workflow is not needed after every edit.
 
 ## Read a Mac's status
 
-When asked to inspect status, run `xcode-runner host status` for the host or
-`xcode-runner host status --mac RUNNER_ID` for a managed Mac. Both return fields
-such as `.hostState` and `.runners` at the top level. For a managed Mac, use
+When asked to inspect status, run `xcode-runner host status` for the manager or
+`xcode-runner host status --mac RUNNER_ID` for a managed runner. Both return fields
+such as `.hostState` and `.runners` at the top level. For a managed runner, use
 `.status` and `.readAt` to check whether the report is current. Missing
-`.runners` means the host has no report. Older CLI versions put managed Macs'
+`.runners` means the manager has no report. Older CLI versions put managed runners'
 reports under `.settings`.
 
 `xcode-runner host repositories add` and `remove` return a single JSON object
 with the same fields as an entry in `host repositories list`. Read `.selected`
-to confirm the saved selection. The host updates runners after it replies.
+to confirm the saved selection. The manager updates runners after it replies.
 Check `xcode-runner host github status` for registration errors.
 
-If a private GitHub dependency fails to resolve, check the managing host's
+If a private GitHub dependency fails to resolve, check the manager's
 GitHub sign-in and the GitHub App installation's **Contents: read** permission
 on the dependency.
 
 ## Limits
 
-Workflows run directly on the runner Mac. GitHub-stored secrets and GitHub-generated pull request payloads are unavailable. When the user requests XcodeHomeRunner repository values for a trusted private checkout, pass `--repository-environment OWNER/REPO` to a remote build, test or workflow run. Runs with secrets return masked logs and omit result bundles and workflow artifacts. The runner's Mac is persistent, so trust a pull request's source before sending it.
+Workflows run directly on the runner. GitHub-stored secrets and GitHub-generated pull request payloads are unavailable. When the user requests XcodeHomeRunner repository values for a trusted private checkout, pass `--repository-environment OWNER/REPO` to a remote build, test or workflow run. Runs with secrets return masked logs and omit result bundles and workflow artifacts. The runner keeps its files between jobs, so trust a pull request's source before sending it.

@@ -212,7 +212,7 @@ exec "$(xcrun --find clang)" "$@"
         command("pool", "--help")
         command("pool", "status", "--help")
         command("pool", "configure", "--help")
-        # Without --pool-directory, pool commands use the installed host's pool under HOME.
+        # Without --pool-directory, pool commands use the local XcodeHomeRunner pool under HOME.
         host_home = root / "Host home"
         host_environment = {key: value for key, value in os.environ.items()
                             if not key.startswith("XCODE_RUNNER_HOST_")}

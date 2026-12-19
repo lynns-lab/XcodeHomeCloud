@@ -11,17 +11,17 @@ package struct RemoteOperationFailure: LocalizedError {
     package var errorDescription: String? { message }
 }
 
-/// A Git checkout on this Mac whose files a host builds.
+/// A Git checkout on this Mac whose files a runner builds.
 package struct Checkout: Equatable, Sendable {
     /// The checkout's top folder.
     package let root: URL
     /// The directory inside the checkout that the command ran in, or an empty string for `root`.
     package let directory: String
-    /// Identifies the local Git repository. Its worktrees share a workspace allocation key on the host.
+    /// Identifies the local Git repository. Its worktrees share a workspace allocation key on the runner.
     package let repository: String
     /// The repository's folder name.
     package let name: String
-    /// The GitHub name used to look up the compilation cache on the host.
+    /// The GitHub name used to look up the compilation cache on the runner.
     package let githubRepository: String?
 
     private static func githubRepository(at root: URL) async throws -> String? {

@@ -13,7 +13,7 @@ extension RepositoryScope {
     }
 }
 
-/// Apply only the switches changed in this pane, against the host's latest installation.
+/// Apply only the switches changed in this pane, against the manager's latest installation.
 struct RepositoryEdits: Codable, Sendable {
     let scope: RepositoryScope
     let login: String
@@ -33,7 +33,7 @@ struct RepositoryEdits: Codable, Sendable {
     }
 }
 
-/// One repository's runners on a host and the Macs it manages, as Settings shows them.
+/// One repository's runners on a manager and the Macs it manages, as Settings shows them.
 struct RepositoryRunnerReport: Codable, Equatable, Identifiable, Sendable {
     let id: Int
     let fullName: String
@@ -59,10 +59,10 @@ struct RepositoryRunnerReport: Codable, Equatable, Identifiable, Sendable {
     }
 }
 
-/// A host's GitHub sign-in, repository selection, and runner counts, as its own window shows them and as it sends
+/// A manager's GitHub sign-in, repository selection, and runner counts, as its own window shows them and as it sends
 /// them to a dashboard. It holds neither a token nor the device code that completes a sign-in.
 struct GitHubReport: Codable, Equatable, Sendable {
-    /// What the person enters on GitHub's page while the host waits for the sign-in.
+    /// What the person enters on GitHub's page while the manager waits for the sign-in.
     struct SignInCode: Codable, Equatable, Sendable {
         let userCode: String
         let verificationURI: URL
@@ -90,9 +90,9 @@ struct GitHubReport: Codable, Equatable, Sendable {
     /// The page where the person chooses the GitHub App's repositories: the settings of the app's installation for
     /// the person's account, or the page that installs the app.
     let installationURL: URL
-    /// The host app's installation picker.
+    /// The app's installation picker.
     let addOrganizationURL: URL
-    /// The Mac that manages the host and registers its runners in its place.
+    /// The manager responsible for registering runners on this Mac.
     let managerName: String?
     let managesMacs: Bool
 

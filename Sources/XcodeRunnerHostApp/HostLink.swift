@@ -20,8 +20,7 @@ enum PairingRole: String, Codable, Sendable {
     case dashboard
 }
 
-/// A pairing between two Macs, kept by both of them: a managing host and a Mac it manages, or a dashboard and a host
-/// it shows.
+/// Both Macs store the pairing, whether a manager adds a runner or a dashboard connects to a Mac.
 struct HostPairing: Codable, Equatable, Identifiable, Sendable {
     /// Identifies this pairing in Bonjour and in both connection proofs.
     let id: UUID
@@ -30,7 +29,7 @@ struct HostPairing: Codable, Equatable, Identifiable, Sendable {
     // Management and pending runner removals depend on the stored Mac identities. Keep them even
     // without a current credential, but never accept the former TLS PSK as an X-Wing pairing key.
     let key: Data?
-    /// On a host, the dashboard that asked for this pairing, as `HostInstallation.dashboardID` identifies it. `nil`
+    /// On a manager, the dashboard that asked for this pairing, as `HostInstallation.dashboardID` identifies it. `nil`
     /// for a dashboard that sent none, as one that has not updated, and for every other pairing.
     var dashboardID: UUID?
     // A rewrite of a different pairing must preserve the old PSK without accepting it.
@@ -50,7 +49,7 @@ struct HostPairing: Codable, Equatable, Identifiable, Sendable {
         }
     }
 
-    /// The reverse service on the managing Mac must not authenticate as the runner it manages.
+    /// The reverse service on the manager must not authenticate as the runner it manages.
     var managerKey: SymmetricKey {
         get throws {
             try HKDF<SHA256>.deriveKey(inputKeyMaterial: symmetricKey, info: Data("XcodeHomeRunner to manager".utf8), outputByteCount: 32)
@@ -77,7 +76,7 @@ struct DashboardGrant: Codable, Equatable, Sendable {
     }
 }
 
-/// A request from a managing host or a dashboard to a Mac paired with it.
+/// A request from a manager or a dashboard to a Mac paired with it.
 enum HostLinkRequest: Codable, Sendable {
     case fetchPackage(PackageFetch)
     case runnerAdmission(repositoryID: Int, access: GitHubRunnerAccess)
@@ -94,7 +93,7 @@ enum HostLinkRequest: Codable, Sendable {
     case buildArchive(ArchiveJob)
     case archiveChunk(Data)
     case runnerSlots
-    /// Reads this runner's activity, or a runner reached through its managing host.
+    /// Reads this runner's activity, or a runner reached through its manager.
     case activity(mac: HostPairing.ID?, after: RunnerMetricSample.SampleClock?)
     case simulatorRuntimes(SimulatorRuntimeRequest, mac: HostPairing.ID?)
     case settings(HostSettingsRequest)
@@ -119,7 +118,7 @@ enum HostLinkRequest: Codable, Sendable {
 enum HostSettingsRequest: Codable, Sendable {
     case read
     case configureRunner(HostExecutionPool.ConfigurationUpdate)
-    // XPC commands have no version handshake. Older hosts must reject the whole update.
+    // XPC commands have no version handshake. Older services must reject the whole update.
     case configureSharedRunner(HostExecutionPool.ConfigurationUpdate)
     case prepareVM(VMSetupRequest)
     case changeVM(PublicRunnerChange.Operation, target: PublicRunnerChange.Target)
@@ -137,17 +136,17 @@ enum HostSettingsRequest: Codable, Sendable {
     /// Pauses or resumes the Mac. While paused, it stops its runner services once their jobs finish, starts none,
     /// and refuses a dashboard's builds. Its runners stay registered.
     case setPaused(Bool)
-    /// Restarts the Mac's host after it answered, which applies a saved storage folder and stops its runner services
-    /// meanwhile.
+    /// Restarts XcodeHomeRunner after sending the reply. The restart applies a saved storage folder
+    /// and temporarily stops runner services.
     case restart
     case restartStoppingVMs
 }
 
-/// Reads or changes a host's GitHub sign-in and repository selection. The host answers with its GitHub state
+/// Reads or changes a manager's GitHub sign-in and repository selection. The manager answers with its GitHub state
 /// afterwards, and keeps its tokens.
 enum GitHubRequest: Codable, Sendable {
     case read
-    /// Starts the device flow on the host. A later read carries the code for the person to enter on GitHub's page.
+    /// Starts the device flow on the manager. A later read carries the code for the person to enter on GitHub's page.
     case signIn
     case cancelSignIn
     case signOut
@@ -155,7 +154,7 @@ enum GitHubRequest: Codable, Sendable {
     case reloadRepositories
     case selectRepositoriesWithPrivateRunners(Set<Int>)
     case editRepositories(RepositoryEdits)
-    /// Reconciles the host's current saved selection without writing repositories from a dashboard's last read.
+    /// Reconciles the manager's current saved selection without writing repositories from a dashboard's last read.
     case retryPrivateRunnerRegistration
 
     var updatesRunnerRegistrations: Bool {
@@ -166,7 +165,7 @@ enum GitHubRequest: Codable, Sendable {
     }
 }
 
-/// Reads or changes a managed Mac's runner folders. The managing host compares them with GitHub and makes the GitHub
+/// Reads or changes a managed runner's registration folders. The manager compares them with GitHub and makes the GitHub
 /// requests, so only registration tokens leave it. A Mac refuses these requests from a dashboard.
 enum RunnerRequest: Codable, Sendable {
     case hostName
@@ -180,16 +179,16 @@ enum RunnerRequest: Codable, Sendable {
     case markLabelsApplied([String])
 }
 
-/// Runs a build or test of a dashboard's checkout on a host. One operation's messages share a connection: the
-/// dashboard sends `start`, the checkout's files, and `filesEnd`, and the host answers with `RemoteOperationEvent`s
-/// until `finished`. The host stops the operation when the connection ends before the dashboard sends `received`.
+/// Submits the dashboard's checkout to the manager for a build or test. One operation's messages share a connection: the
+/// dashboard sends `start`, the checkout's files, and `filesEnd`, and the manager answers with `RemoteOperationEvent`s
+/// until `finished`. The manager stops the operation when the connection ends before the dashboard sends `received`.
 enum RemoteOperationRequest: Codable, Sendable {
     /// Hold a submission whose client sends keepalives until a runner accepts it.
     case monitorSubmission(UUID, hold: UUID)
     case start(RemoteOperation)
     /// Reserve a free execution slot before the dashboard sends its checkout.
     case startIfAvailable(RemoteOperation, allowRuntimeDownload: Bool)
-    /// Ask a paired host to choose among its own execution pool and its managed Macs.
+    /// Ask a paired manager to choose among its own execution pool and its managed runners.
     case dispatch(RemoteOperation, allowRuntimeDownload: Bool)
     /// A workflow reserves one slot for its jobs on the selected Mac.
     case workflow(RemoteOperation, dispatch: Bool)
@@ -201,7 +200,7 @@ enum RemoteOperationRequest: Codable, Sendable {
         }
     }
 
-    /// Only the manager sends this, after a worker accepts the job.
+    /// Only the manager sends this, after a runner accepts the job.
     case repositoryValues(RepositoryValues)
     /// A piece of a tar archive of the checkout's files.
     case files(Data)
@@ -228,14 +227,14 @@ struct RepositoryEnvironmentSelection: Codable, Hashable, Sendable {
     }
 }
 
-/// An operation that a dashboard asks a host to run with a snapshot of its checkout.
+/// An operation that a dashboard asks a manager to run with a snapshot of its checkout.
 struct RemoteOperation: Codable, Equatable, Sendable {
     static let keepaliveInterval = Duration.seconds(5)
     static let keepaliveTimeout = Duration.seconds(60)
 
-    /// Identifies the checkout's local Git repository for workspace allocation on the host.
+    /// Identifies the checkout's local Git repository for workspace allocation on the runner.
     let repository: String
-    /// The name of the folder that the host unpacks the checkout into.
+    /// The name of the folder that the runner unpacks the checkout into.
     let name: String
     /// The directory inside the checkout that the operation runs in, or an empty string for the checkout itself.
     let directory: String
@@ -258,13 +257,13 @@ struct RemoteOperation: Codable, Equatable, Sendable {
     var submissionHold: UUID? = nil
     var githubRepository: String? = nil
     var repositoryEnvironment: RepositoryEnvironmentSelection? = nil
-    /// Set only by the managing host when forwarding to a worker.
+    /// Set only by the manager when forwarding to a runner.
     var cacheRepositoryID: Int? = nil
 }
 
 struct XcodeInvocation: Codable, Equatable, Sendable {
     let action: XcodeBuildAction
-    /// Options for the hosted CLI, excluding the host's own folders.
+    /// CLI options for the job, excluding the runner's own folders.
     let arguments: [String]
 
     init(_ action: XcodeBuildAction, arguments: [String] = []) {
@@ -288,7 +287,7 @@ struct WorkflowInvocation: Codable, Equatable, Sendable {
         let ownerID: Int?
         let isPrivate: Bool?
     }
-    /// The managing host supplies the same GitHub metadata to every candidate runner.
+    /// The manager supplies the same GitHub metadata to every candidate runner.
     var repositoryContext: RepositoryContext?
     struct Routing: Codable, Equatable, Sendable {
         let axes: [[String]]
@@ -334,7 +333,7 @@ enum RemoteOperationEvent: Codable, Sendable {
     case needsRuntimeDownload
     case busy
     case unavailable(String)
-    /// The host takes the operation. Its output names the checkout and the operation's output by these folders.
+    /// The runner takes the operation. Its output names the checkout and the operation's output by these folders.
     case accepted(checkoutDirectory: String, outputDirectory: String, runner: String)
     /// A start announcement carries the runner separately so a dashboard can show it outside command output.
     case output(Data, startedOn: String? = nil)
@@ -342,7 +341,7 @@ enum RemoteOperationEvent: Codable, Sendable {
     case exited(Int32, workflowSkipped: Bool? = nil, compilationCache: CompilationCacheUsage? = nil)
     /// A piece of a tar archive of the log and result bundle.
     case results(Data)
-    /// A complete result can have a separate host cleanup warning.
+    /// A complete result can have a separate runner cleanup warning.
     case finished(cleanupWarning: String? = nil)
 }
 
@@ -368,7 +367,7 @@ enum HostLinkReply: Codable, Sendable {
     case packageData(Data)
     case packageEnd
     case settings(HostSettingsReport)
-    /// Only a native host answers its manager with this receipt. It is not part of a settings report.
+    /// Only a native runner answers its manager with this receipt. It is not part of a settings report.
     case nativeSettings(HostSettingsReport, hostID: UUID, generation: UUID?, installed: UUID?)
     case github(GitHubReport)
     case macs(ManagedMacsReport)
@@ -397,7 +396,7 @@ enum PairingRequest: Codable, Sendable {
     case reveal(nonce: Data)
     /// Sent after the person confirms on the asking Mac that both Macs show the same code.
     ///
-    /// `dashboardID` stays the same when a dashboard pairs again, so the host replaces the dashboard's earlier
+    /// `dashboardID` stays the same when a dashboard pairs again, so the manager replaces the dashboard's earlier
     /// pairing. It comes only now, so that a Mac learns it once the person confirmed that Mac's code. A Mac that has
     /// not updated sends none and ignores it, so it is no input to the proof.
     case confirm(Data, dashboardID: UUID? = nil)
@@ -518,7 +517,7 @@ struct PairingAgreement: Sendable {
     }
 }
 
-/// Connections between paired Macs: a managing host and the Macs it manages, or a dashboard and the hosts it shows.
+/// Connections between paired Macs: a manager and the Macs it manages, or a dashboard and the managers it shows.
 enum HostLink {
     /// Advertised by a Mac for each Mac paired with it. The app's `NSBonjourServices` lists both types.
     static let managementService = "_xcrunner._tcp"
@@ -832,7 +831,7 @@ enum HostLink {
     ///   - dashboardID: Identifies this Mac's dashboard to the Mac, which replaces the dashboard's earlier pairing. It
     ///     is sent once the person confirmed the Mac's code.
     ///   - confirm: Shows the code and returns once the person confirms that the Mac shows the same code.
-    /// - Returns: The pairing and the Mac's host ID.
+    /// - Returns: The pairing and the Mac's installation ID.
     static func requestPairing(
         at endpoint: NWEndpoint, pairingID: UUID, requesterName: String, role: PairingRole, version: Int = version,
         dashboardID: UUID? = nil,
@@ -949,8 +948,8 @@ enum HostLink {
                 // The person opened this Mac to one role, so a request cannot choose another.
                 guard requestedRole == role else {
                     throw PairingRefusal(role == .manager
-                        ? "\(name) is waiting for a managing Mac, not a dashboard."
-                        : "\(name) is waiting for a dashboard, not a managing Mac.")
+                        ? "\(name) is waiting for a manager. A dashboard can’t pair with it right now."
+                        : "\(name) is waiting for a dashboard. A manager can’t pair with it right now.")
                 }
                 // Each encapsulation gives an intermediary another chance at a matching code.
                 // Reserve the pairing window before sending it.

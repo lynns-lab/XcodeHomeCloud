@@ -2,11 +2,11 @@
 set -euo pipefail
 umask 077
 
-usage="Usage: install-runner-host.sh APP [STORAGE_DIRECTORY]; drain hosted jobs before updating"
+usage="Usage: install-runner-host.sh APP [STORAGE_DIRECTORY]; drain jobs before updating"
 source_app=${1:?$usage}
 if [[ $# -gt 2 ]]; then echo "$usage" >&2; exit 2; fi
 identifier=lynnpd.xcodehomerunner
-# Hosts installed before the XcodeHomeRunner rename used this label and app name.
+# Versions installed before the XcodeHomeRunner rename used this label and app name.
 legacy_identifier=dev.lynnswap.XcodeRunnerHost
 script_directory="$(cd "$(dirname "$0")" && pwd)"
 codesign --verify --strict "$source_app"
@@ -38,7 +38,7 @@ except subprocess.TimeoutExpired:
 PYTHON
 }
 source_cli="$source_app/Contents/Helpers/xcode-runner"
-# Read the saved layout without taking the lock that the old host may still hold.
+# Read the saved layout without taking the lock that the old service may still hold.
 layout=$("$source_cli" host storage status --json)
 has_saved_storage=$(python3 -c 'import json,sys; print(int(json.load(sys.stdin).get("storageDirectory") is not None))' <<< "$layout")
 configuration=(host storage configure --json)
@@ -50,7 +50,7 @@ elif [[ $# -eq 2 ]]; then
 fi
 host_root=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["hostRoot"])' <<< "$layout")
 applications=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["applicationsDirectory"])' <<< "$layout")
-# The host creates the runner folder in storage, which can be on a volume that is not mounted yet.
+# XcodeHomeRunner creates the runner folder in storage, which can be on a volume that is not mounted yet.
 mkdir -p "$applications" "$host_root/bin" "$host_root/logs/runners" "$HOME/Library/LaunchAgents"
 host_root="$(cd "$host_root" && pwd -P)"
 ownership_locks=(--ownership-lock "$host_root/runner-host.lock")
@@ -80,18 +80,18 @@ if launchctl print "$domain/$legacy_identifier" >/dev/null 2>&1; then
     reloaded_legacy=1
 fi
 if [[ "$has_saved_storage" -eq 1 && $# -eq 2 ]]; then
-    # A migration may have committed right before the old host stopped.
+    # A migration may have committed right before the old service stopped.
     if validate_storage "$2"; then
         :
     else
         status=$?
         if [[ "$reloaded" -eq 1 ]]; then
             bootstrap_host "$HOME/Library/LaunchAgents/$identifier.plist" 1 ||
-                echo "Storage validation failed and the previous host could not be restarted." >&2
+                echo "Storage validation failed and the previous service could not be restarted." >&2
         fi
         if [[ "$reloaded_legacy" -eq 1 ]]; then
             bootstrap_host "$HOME/Library/LaunchAgents/$legacy_identifier.plist" 1 ||
-                echo "Storage validation failed and the previous legacy host could not be restarted." >&2
+                echo "Storage validation failed and the legacy service could not be restarted." >&2
         fi
         exit "$status"
     fi

@@ -41,7 +41,7 @@ provenance_flags="XCODE_RUNNER_BUILD_PROVENANCE_LDFLAGS=-Xlinker -sectcreate -Xl
 
 mkdir -p "$output"
 if [[ "$team" == "-" ]]; then
-    # Xcode adds a debugging entitlement in plain builds; installed hosts do not need it.
+    # Xcode adds a debugging entitlement in plain builds; installed apps do not need it.
     xcodebuild build -quiet -workspace "$workspace" -scheme XcodeHomeRunner \
         -configuration Release -destination 'generic/platform=macOS' -derivedDataPath "$derived_data" \
         "$provenance_flags" CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY=- CODE_SIGN_INJECT_BASE_ENTITLEMENTS=NO

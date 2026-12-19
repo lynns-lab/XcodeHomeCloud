@@ -175,7 +175,7 @@ package enum HostSettingsUpdate: Decodable, Sendable {
             guard ids.allSatisfy({ $0 > 0 }), Set(ids).count == ids.count else {
                 throw HostSettingsError("Repository IDs must be distinct positive integers.")
             }
-        // The running host checks the labels as its window does, and takes any pause.
+        // The running service checks the labels as its window does, and takes any pause.
         case .runnerLabels, .paused: break
         }
     }
@@ -186,7 +186,7 @@ package struct HostSettingsService: Sendable {
     package let pool: HostExecutionPool
     /// Lists the Xcode apps on this Mac.
     package let installedXcodes: @Sendable () -> [InstalledXcode]
-    /// Asks the running host for what only it knows or applies: the GitHub repositories, the runner labels, and a
+    /// Asks the running service for what only it knows or applies: the GitHub repositories, the runner labels, and a
     /// pause.
     private let hostRequest: @Sendable (HostSettingsBridgeRequest) async throws -> HostSettingsBridgeResponse
 
@@ -207,7 +207,7 @@ package struct HostSettingsService: Sendable {
         if scope == nil || scope == .buildService { settings.append(buildServiceSetting()) }
         if scope == nil || scope == .xcode { settings.append(xcodeSetting()) }
         if scope == nil || scope == .storage { settings.append(storageSetting()) }
-        // The running host applies these three, so they can be edited only while it answers.
+        // The running service applies these three, so they can be edited only while it answers.
         let hostSettings: [HostSettingsScope] = [.githubRepositories, .runnerLabels, .paused]
         if scope.map(hostSettings.contains) ?? true {
             let repositories = await savedRepositories()
@@ -250,7 +250,7 @@ package struct HostSettingsService: Sendable {
                     settings: [Self.repositorySetting(saved, editable: true)], errors: errors
                 )
             case .rejectedSelection(_, let reason): throw HostSettingsError(reason)
-            case .saved, .cleanupFailed, .vmCapacity: throw HostSettingsError("The host did not return the saved repository selection.")
+            case .saved, .cleanupFailed, .vmCapacity: throw HostSettingsError("The service did not return the saved repository selection.")
             }
         case .runnerLabels(let labels):
             _ = try await hostRequest(.updateRunnerLabels(labels))
@@ -381,11 +381,11 @@ package struct HostSettingsService: Sendable {
         return item
     }
 
-    /// Asks the running host for its repository selection, which fails only when the host does not answer.
+    /// Asks the running service for its repository selection, which fails only when the service does not answer.
     private func savedRepositories() async -> Result<HostGitHubRepositorySettings, any Error> {
         do {
             guard case .repositories(let settings, _) = try await hostRequest(.getRepositories) else {
-                throw HostSettingsError("The host did not return repository settings.")
+                throw HostSettingsError("The service did not return repository settings.")
             }
             return .success(settings)
         } catch {

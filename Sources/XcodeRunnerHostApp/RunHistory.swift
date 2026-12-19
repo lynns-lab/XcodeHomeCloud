@@ -20,7 +20,7 @@ struct HostRun: Codable, Identifiable, Sendable {
     let target: String?
     let requestedAt: Date
     var runner: String?
-    /// The host's pairing with the managed runner. Local runs and older records have no pairing ID.
+    /// The manager's pairing with the managed runner. Local runs and older records have no pairing ID.
     var runnerID: HostPairing.ID?
     /// Set on live reports only, while this runner's grant still owns the submission.
     var submittingRunnerID: HostPairing.ID?
@@ -108,7 +108,7 @@ struct RunReport: Codable, Sendable {
     }
 }
 
-/// Work tied to a connection or to this host. A run stays in history while its results are in transit.
+/// Work tied to a connection or to this manager. A run stays in history while its results are in transit.
 struct InterruptedWork {
     var runs = 0
     var queued = 0
@@ -169,7 +169,7 @@ extension HostSettingsModel {
     }
 }
 
-/// Only the manager records a submission, including attempts that move between workers.
+/// Only the manager records a submission, including attempts that move between runners.
 @MainActor
 final class RunHistory {
     private let file: URL
@@ -191,7 +191,7 @@ final class RunHistory {
         } catch CocoaError.fileReadNoSuchFile {
         } catch {
             // Keep the previous file intact when it cannot be read.
-            readError = "The host could not load run history. New runs are available only until it restarts."
+            readError = "The manager could not load run history. New runs will be available only until XcodeHomeRunner restarts."
         }
     }
 
@@ -219,7 +219,7 @@ final class RunHistory {
                 try JSONEncoder().encode(runs).write(to: file, options: .atomic)
                 return nil
             } catch {
-                return "The host could not save run history. Check disk space and permissions on the host."
+                return "Could not save run history. Check disk space and permissions on the manager."
             }
         }
     }

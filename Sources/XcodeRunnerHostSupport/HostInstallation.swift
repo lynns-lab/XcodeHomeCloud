@@ -24,7 +24,7 @@ package struct HostInstallation: Sendable {
         self.homeDirectory = homeDirectory.standardizedFileURL.resolvingSymlinksInPath()
     }
 
-    /// The limit a host's pool starts with until its settings change it.
+    /// The limit a service's pool starts with until its settings change it.
     package static let defaultMaximumConcurrentJobs = 4
 
     package var hostRoot: URL { homeDirectory.appending(path: "Library/Application Support/XcodeRunnerKit") }
@@ -34,10 +34,10 @@ package struct HostInstallation: Sendable {
     package var poolDirectory: URL { Self.poolDirectory(hostRoot: hostRoot) }
     package var logsDirectory: URL { hostRoot.appending(path: "logs/runners") }
     package var applicationsDirectory: URL { homeDirectory.appending(path: "Applications") }
-    /// The running host and its runner service helpers hold this lock. It stays outside storage,
-    /// so that the host can own its runners while it waits for a storage volume.
+    /// The running service and its runner service helpers hold this lock. It stays outside storage,
+    /// so that the service can own its runners while it waits for a storage volume.
     package var ownershipLock: URL { hostRoot.appending(path: "runner-host.lock") }
-    /// The storage that the host uses when none was chosen.
+    /// The storage that the service uses when none was chosen.
     package var defaultStorageDirectory: URL { hostRoot.appending(path: "Storage") }
 
     /// Where the runner installations of a storage live.
@@ -69,7 +69,7 @@ package struct HostInstallation: Sendable {
     private var buildServiceRecord: URL { hostRoot.appending(path: "build-service-path") }
     private var developerDirectoryRecord: URL { Self.developerDirectoryRecord(hostRoot: hostRoot) }
 
-    /// The Xcode that hosted operations use when they name none, as its `Contents/Developer` directory.
+    /// The Xcode that jobs use when they name none, as its `Contents/Developer` directory.
     package func developerDirectory() throws -> URL? {
         try Self.developerDirectory(hostRoot: hostRoot)
     }
@@ -110,7 +110,7 @@ package struct HostInstallation: Sendable {
         try save(labels, at: hostRoot.appending(path: "runner-labels"))
     }
 
-    /// The labels of earlier lists that a host put on this Mac's runners. It removes those that left the list.
+    /// The labels of earlier lists that a service put on this Mac's runners. It removes those that left the list.
     package func appliedRunnerLabels() throws -> [String] { try labels(at: hostRoot.appending(path: "applied-runner-labels")) }
 
     package func saveAppliedRunnerLabels(_ labels: [String]) throws {
@@ -137,7 +137,7 @@ package struct HostInstallation: Sendable {
 
     private var pausedRecord: URL { hostRoot.appending(path: "paused") }
 
-    /// Whether the host takes no new jobs: it stops its runner services once their jobs finish, and starts none.
+    /// Whether the service takes no new jobs: it stops its runner services once their jobs finish, and starts none.
     package func isPaused() -> Bool {
         FileManager.default.fileExists(atPath: pausedRecord.path(percentEncoded: false))
     }
@@ -253,7 +253,7 @@ package struct HostInstallation: Sendable {
         return try commitStorageDirectory(directory ?? defaultStorageDirectory, creatingParent: creatingParent)
     }
 
-    // The host commits this active location only after its startup migration succeeds.
+    // The service commits this active location only after its startup migration succeeds.
     package func saveStorageDirectory(_ directory: URL) throws -> Storage {
         try withStorageLock { try commitStorageDirectory(directory, creatingParent: false) }
     }
@@ -342,7 +342,7 @@ package struct HostInstallation: Sendable {
         return values
     }
 
-    /// The pool a hosted job uses. Unlike hostedConfiguration, this reads no saved host settings.
+    /// The pool a job uses. Unlike hostedConfiguration, this reads no saved settings.
     package static func hostedPoolDirectory(
         environment: [String: String] = ProcessInfo.processInfo.environment
     ) throws -> URL? {
@@ -358,8 +358,8 @@ package struct HostInstallation: Sendable {
         }
         let storage = Storage(directory: URL(filePath: directory))
         let hostRoot = URL(filePath: root)
-        // A workflow already owns a slot. Nested builds use its reservation and the host’s persistent Simulator pool.
-        // Tools that start jobs for another storage must use that host's own pool and repository cache.
+        // A workflow already owns a slot. Nested builds use its reservation and the service’s persistent Simulator pool.
+        // Tools that start jobs for another storage must use that service's own pool and repository cache.
         if let path = environment["XCODE_RUNNER_WORKFLOW_DIRECTORY"] {
             let work = storage.workDirectory.resolvingSymlinksInPath().standardizedFileURL.pathComponents
             let workflow = URL(filePath: path).resolvingSymlinksInPath().standardizedFileURL
@@ -381,11 +381,11 @@ package struct HostInstallation: Sendable {
 
         package var errorDescription: String? {
             switch self {
-            case .invalidStorageRecord(let url): "Invalid host storage configuration at \(url.path(percentEncoded: false))."
-            case .invalidBuildServiceRecord(let url): "Invalid host build service configuration at \(url.path(percentEncoded: false))."
-            case .invalidDeveloperDirectoryRecord(let url): "Invalid host Xcode configuration at \(url.path(percentEncoded: false))."
-            case .alreadyConfigured(let url): "Host storage is already configured at \(url.path(percentEncoded: false)). Change existing storage through the host settings."
-            case .incompleteHostEnvironment: "The installed host must supply both its active storage directory and host root."
+            case .invalidStorageRecord(let url): "Invalid storage configuration at \(url.path(percentEncoded: false))."
+            case .invalidBuildServiceRecord(let url): "Invalid build service configuration at \(url.path(percentEncoded: false))."
+            case .invalidDeveloperDirectoryRecord(let url): "Invalid Xcode configuration at \(url.path(percentEncoded: false))."
+            case .alreadyConfigured(let url): "Storage is already configured at \(url.path(percentEncoded: false)). Change the storage folder in XcodeHomeRunner settings."
+            case .incompleteHostEnvironment: "XcodeHomeRunner must supply both its active storage directory and its installation root."
             }
         }
     }

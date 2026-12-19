@@ -1,4 +1,4 @@
-"""Execute one Actions workflow using a reserved slot on a paired Mac."""
+"""Execute one Actions workflow using a reserved slot on a runner."""
 from collections import deque
 import json
 import os
@@ -96,7 +96,7 @@ def run(engine, checkout, output, file, event, repository, sha, ref, base, prese
         if not plan and 'XCODE_RUNNER_DASHBOARD_CACHE_NAMESPACE' in os.environ:
             args.extend(['--env', 'XCODE_RUNNER_DASHBOARD_CACHE_NAMESPACE=' + os.environ['XCODE_RUNNER_DASHBOARD_CACHE_NAMESPACE']])
         # act searches for its user settings in HOME and its project settings in its launch directory.
-        # Keep the slot reserved until the engine finishes, even if the host stops first.
+        # Keep the slot reserved until the engine finishes, even if the service stops first.
         descriptors = (tuple(int(os.environ[key]) for key in
                              ('XCODE_RUNNER_REMOTE_OPERATION_FD', 'XCODE_RUNNER_WORKFLOW_SLOT_FD') if key in os.environ)
                        if not plan else ())
@@ -237,8 +237,8 @@ def run(engine, checkout, output, file, event, repository, sha, ref, base, prese
         summary = {'status': outcome, 'runner': runner, 'jobs': list(jobs.values())}
         if outcome == 'skipped' and 'id' not in repo['owner']:
             missing = 'github.repository_owner_id' if 'id' in repo else 'github.repository_id and github.repository_owner_id'
-            summary['message'] = (f'The host could not determine {missing} for {repository}. '
-                                  'Check job conditions and reload the GitHub App repository list on the managing Mac.')
+            summary['message'] = (f'The manager could not determine {missing} for {repository}. '
+                                  'Check job conditions and reload the GitHub App repository list on the manager.')
         if failure and not any(j['status'] == 'failure' for j in jobs.values()):
             summary['message'] = failure
         (job / 'summary.json').write_text(json.dumps(summary, ensure_ascii=False) + '\n')
@@ -279,7 +279,7 @@ def snapshot_git(source, destination, sha, ref, repository):
         git(destination, 'symbolic-ref', 'HEAD', ref)
     else:
         git(destination, 'update-ref', '--no-deref', 'HEAD', sha)
-    # The host copies files into each job, so keep a ref even for a detached HEAD with no branches.
+    # The runner copies files into each job, so keep a ref even for a detached HEAD with no branches.
     git(destination, 'update-ref', 'refs/xcode-runner/snapshot', sha)
     git(destination, 'remote', 'add', 'origin', 'https://github.com/' + repository + '.git')
     # Preserve intent-to-add and sparse/assume-unchanged bits. Expand a split index into a standalone file

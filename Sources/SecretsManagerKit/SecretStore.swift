@@ -2,7 +2,7 @@ import CryptoKit
 import Foundation
 import Security
 
-/// A secret that the host keeps for one installation, such as GitHub credentials or a pairing key.
+/// A secret that the service keeps for one installation, such as GitHub credentials or a pairing key.
 package protocol SecretStore: Sendable {
     func read() throws -> Data?
     func write(_ data: Data) throws
@@ -10,7 +10,7 @@ package protocol SecretStore: Sendable {
     func remove() throws
 }
 
-/// A generic password in the login keychain, scoped to one host installation.
+/// A generic password in the login keychain, scoped to one XcodeHomeRunner installation.
 package struct KeychainSecretStore: SecretStore {
     private let service: String
     private let account: String
@@ -33,17 +33,17 @@ package struct KeychainSecretStore: SecretStore {
         Self(service: "lynnpd.xcodehomerunner.github", hostRoot: hostRoot, name: "credentials")
     }
 
-    /// The host that manages this Mac.
+    /// This Mac's manager.
     package static func managingHost(hostRoot: URL) -> Self {
         Self(service: "lynnpd.xcodehomerunner.pairing", hostRoot: hostRoot, name: "managing-host")
     }
 
-    /// The Macs that this host manages.
+    /// The managed runners.
     package static func managedMacs(hostRoot: URL) -> Self {
         Self(service: "lynnpd.xcodehomerunner.pairing", hostRoot: hostRoot, name: "managed-macs")
     }
 
-    /// The dashboard’s host. Keep the Keychain account used by earlier versions.
+    /// The dashboard’s manager. Keep the Keychain account used by earlier versions.
     package static func dashboardHost(hostRoot: URL) -> Self {
         Self(service: "lynnpd.xcodehomerunner.pairing", hostRoot: hostRoot, name: "dashboard-hosts")
     }
@@ -87,7 +87,7 @@ package struct KeychainSecretStore: SecretStore {
     }
 
     private var baseQuery: [CFString: Any] {
-        // The host ships without a provisioning profile for data-protection keychain access groups.
+        // The app ships without a provisioning profile for data-protection keychain access groups.
         [kSecClass: kSecClassGenericPassword, kSecAttrService: service, kSecAttrAccount: account]
     }
 

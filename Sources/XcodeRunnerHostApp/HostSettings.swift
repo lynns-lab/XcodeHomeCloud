@@ -9,8 +9,7 @@ import XcodeRunnerHostProtocol
 import XcodeRunnerHostSupport
 import XcodeRunnerKit
 
-/// What a Mac's host does, by the name that its panes show. A Mac shows the state of a paired Mac that runs a newer
-/// version by that name when it does not know the state.
+/// The service state as shown in the app. Older clients display the name even for an unknown state.
 struct HostState: RawRepresentable, Codable, Hashable, Sendable {
     let rawValue: String
 
@@ -34,7 +33,7 @@ struct RunnerServiceState: RawRepresentable, Codable, Hashable, Sendable {
     static let stopped = Self(rawValue: "Stopped")
     static let failed = Self(rawValue: "Needs attention")
     static let individualService = Self(rawValue: "Individual service")
-    /// The Mac is paused, and the host stopped the runner's service or did not start it.
+    /// The Mac is paused, so XcodeHomeRunner stopped the runner service or left it stopped.
     static let paused = Self(rawValue: "Paused")
     /// The Mac is paused, and the runner's service stops after the job that it runs.
     static let finishing = Self(rawValue: "Finishing a job")
@@ -243,7 +242,7 @@ extension HostSettingsReport {
         return "\(counts.active) running · \(counts.waiting) waiting · Limit \(counts.limit)"
     }
 
-    /// Whether the host runs and takes no new jobs, which is not a problem to solve.
+    /// Whether the service runs and takes no new jobs, which is not a problem to solve.
     var showsPaused: Bool { isPaused && hostState == .running }
 
     static let poolSetupMessage = "Set a limit to configure the shared execution pool."
@@ -278,7 +277,7 @@ extension HostSettingsReport {
         return "New jobs can start while slots are available."
     }
 
-    /// Whether a saved storage folder waits for the next host launch.
+    /// Whether a saved storage folder waits for the next service launch.
     var storageChangeIsPending: Bool { savedStorageDirectory != nil && savedStorageDirectory != activeStorageDirectory }
 
     var storageMessage: String {
@@ -286,11 +285,11 @@ extension HostSettingsReport {
             return "Copying storage or waiting for a macOS file access prompt can delay startup. Runner services start after storage preparation finishes."
         }
         if hostState == .waitingForStorage {
-            return "Runner services start when storage becomes available. Folder changes apply on the next host launch. Finish work using runner storage before restarting."
+            return "Runner services start when storage becomes available. Folder changes take effect when XcodeHomeRunner restarts. Finish work using runner storage before restarting."
         }
         let requirement = "For moves, the destination must not contain or be inside Work, CompilationCache, or Build."
         if storageChangeIsPending {
-            return "Saved for the next host launch. \(requirement) Finish work using runner storage before restarting."
+            return "Saved. The folder will change when XcodeHomeRunner restarts. \(requirement) Finish work using runner storage before restarting."
         }
         if activeStorageDirectory != nil {
             return "Runner checkouts, build results, and the shared compiler cache use this folder. \(requirement)"
@@ -588,11 +587,11 @@ final class HostSettingsModel {
     let installation: HostInstallation
     let pool: HostExecutionPool
     let github: GitHubHostSettings
-    /// This Mac's pairings with the host that manages it and the dashboards that show it.
+    /// This Mac's pairings with its manager and the dashboards that show it.
     let management: HostManagement
-    /// The Macs that this host manages.
+    /// The managed runners.
     let managedMacs: PairedMacs
-    /// Answers a dashboard's requests about the Macs that this host manages.
+    /// Answers a dashboard's requests about the managed runners.
     let managedMacsRelay = ManagedMacsRelay()
     let simulatorRuntimes = SimulatorRuntimeManager()
     private let listInstalledXcodes: @Sendable () -> [InstalledXcode]
@@ -624,7 +623,7 @@ final class HostSettingsModel {
         work.archives += distribution.preparingArchiveCount()
         work.githubJobs = githubJobs
         work.vmJobs = vmControls?.activeSlots.count ?? 0
-        let relay = report.runs.contains { $0.runnerID != nil } ? " This includes work on managed Macs." : ""
+        let relay = report.runs.contains { $0.runnerID != nil } ? " This includes work on managed runners." : ""
         return Self.quitMessage(hosted: work.message().map { $0 + relay }, dashboard: dashboardJobs.quitConfirmation)
     }
 
@@ -746,13 +745,13 @@ final class HostSettingsModel {
     }
 
     func saveJobOptions(_ edits: HostJobOptions.Edits) throws {
-        guard management.manager == nil else { throw HostSettingsError("Edit job defaults on the managing host.") }
+        guard management.manager == nil else { throw HostSettingsError("Edit job defaults on the manager.") }
         jobOptions = try installation.parameters.update(edits)
         jobOptionsReadError = nil
     }
 
     func applyJobOptions(_ options: HostJobOptions, from manager: UUID) throws {
-        guard management.manager?.id == manager else { throw HostSettingsError("Only the managing host can supply job defaults.") }
+        guard management.manager?.id == manager else { throw HostSettingsError("Only the manager can supply job defaults.") }
         try installation.parameters.inherit(options, from: manager)
         jobOptions = options
         jobOptionsReadError = nil
@@ -761,10 +760,10 @@ final class HostSettingsModel {
     /// The installed Xcodes are listed again after this long, because listing them reads every Xcode's version.
     private static let xcodeListLifetime = Duration.seconds(30)
     private var xcodesListedAt: ContinuousClock.Instant?
-    /// Stops the host and has launchd start it again. `nil` for a host that launchd did not start.
+    /// Stops the service and has launchd start it again. `nil` for a service that launchd did not start.
     var restartHost: (@MainActor () -> Void)?
     /// Whether this Mac accepted a paired Mac's request to restart. It then takes no other change, whatever state the
-    /// host reaches before it stops.
+    /// service reaches before it stops.
     private(set) var hasAcceptedRestart = false
 
     /// - Parameters:
@@ -844,7 +843,7 @@ final class HostSettingsModel {
         hostState = .needsAttention
     }
 
-    /// Whether the storage folder can be edited and saved. It stays available while the host needs attention.
+    /// Whether the storage folder can be edited and saved. It stays available while the service needs attention.
     var canEditStorage: Bool { !writes.contains(.storage) && hostState != .stopping && !hasAcceptedRestart }
 
     /// A restart waits for a save in progress, whose folder or limit the next launch would otherwise not have.
@@ -852,7 +851,7 @@ final class HostSettingsModel {
         restartHost != nil && vmSetup?.isRunning != true && hostState != .stopping && !hasAcceptedRestart && writes.isDisjoint(with: [.pool, .storage])
     }
 
-    /// Restarts the host, which applies a saved storage folder. Runner services stop until it has started again.
+    /// Restarts the service, which applies a saved storage folder. Runner services stop until it has started again.
     func restart() {
         guard canRestart else { return }
         restartHost?()
@@ -915,7 +914,7 @@ final class HostSettingsModel {
         }
     }
 
-    /// Saves whether this Mac takes new jobs, from this Mac's window or from a Mac paired with it. The host stops
+    /// Saves whether this Mac takes new jobs, from this Mac's window or from a Mac paired with it. The service stops
     /// and starts its runner services at its next scan of them.
     private func savePaused(_ isPaused: Bool) throws(HostSettingsError) {
         guard hostState != .stopping, !hasAcceptedRestart else {
@@ -993,7 +992,7 @@ final class HostSettingsModel {
         }
     }
 
-    /// A Mac either manages other Macs or is managed by one, so that one host registers each Mac's runners.
+    /// A manager must remove its runners before another manager can take over its registrations.
     var canAllowManagement: Bool { managedMacs.macs.isEmpty }
     var canAddMacs: Bool { management.manager == nil && management.pairingWindow?.role != .manager }
 
@@ -1184,7 +1183,7 @@ final class HostSettingsModel {
         }
     }
 
-    /// Saves the default limit on a new host, so runners can register and jobs can start before the limit is edited.
+    /// Saves the default limit on a new installation, so runners can register and jobs can start before the limit is edited.
     func configureDefaultPool() async {
         do {
             let saved = try pool.configuration()
@@ -1253,7 +1252,7 @@ final class HostSettingsModel {
         }
     }
 
-    /// Applies a paired Mac's changes. Runners for a changed limit are registered afterwards: by the managing host, or
+    /// Applies a paired Mac's changes. Runners for a changed limit are registered afterwards: by the manager, or
     /// by this Mac after a dashboard's change.
     private func applyPairedMacChanges(_ changes: HostExecutionPool.ConfigurationUpdate) async throws(HostSettingsError) {
         guard canApplyPoolConfiguration else {
@@ -1282,12 +1281,12 @@ final class HostSettingsModel {
         hasAcceptedRestart = true
     }
 
-    /// Restarts the host once the paired Mac that asked has the reply.
+    /// Restarts the service once the paired Mac that asked has the reply.
     /// Does what follows a settings request that this Mac answered, once the reply is delivered or its connection is
     /// gone. The change is saved by then, so none of this depends on the reply arriving.
     ///
     /// - Parameter registersRunners: Whether this Mac registers its runners for a changed job limit or changed
-    ///   labels, as it does after its own change. A managing host registers them itself.
+    ///   labels, as it does after its own change. A manager registers them itself.
     func finish(_ request: HostSettingsRequest, answeredWith answer: HostLinkReply, registersRunners: Bool) async {
         guard case .settings = answer else { return }
         let registrationsChanged = switch request {

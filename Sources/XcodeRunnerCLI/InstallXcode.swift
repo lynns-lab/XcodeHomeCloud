@@ -9,7 +9,7 @@ extension Host {
     struct InstallXcode: AsyncParsableCommand {
         static let configuration = CommandConfiguration(
             commandName: "install-xcode",
-            abstract: "Copy a local Xcode app to runner Macs over SSH and select it for jobs.",
+            abstract: "Copy a local Xcode app to runners over SSH and select it for jobs.",
             discussion: "Connect as the runner account. Each Mac installs the app under its original name in /Applications."
         )
 

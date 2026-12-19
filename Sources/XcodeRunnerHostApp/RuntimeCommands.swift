@@ -6,7 +6,7 @@ import XcodeRunnerKit
 
 extension HostControl {
     struct Runtimes: AsyncParsableCommand {
-        static let configuration = CommandConfiguration(abstract: "Manage Simulator runtimes on a runner Mac.",
+        static let configuration = CommandConfiguration(abstract: "Manage Simulator runtimes on a runner.",
                                                        subcommands: [List.self, Install.self])
 
         struct List: AsyncParsableCommand {

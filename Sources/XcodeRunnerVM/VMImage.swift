@@ -169,13 +169,13 @@ extension VZMacOSRestoreImage {
         let staged = root.appending(path: "Pending-\(UUID()).asif")
         let mount = root.appending(path: "Empty-\(UUID())")
         do {
-            // Only the blank volume is mounted by the host. Jobs can never modify it.
+            // Only the blank volume is mounted by the physical Mac. Jobs can never modify it.
             try await Self.diskutil(["image", "create", "blank", "--format", "ASIF", "--size", "16G", "--volumeName", "XHRBuildSeed", staged.path])
             try await Task { try await Self.diskutil(["image", "attach", "--nobrowse", "--mountPoint", mount.path, staged.path]) }.value
             let cas = mount.appending(path: "CAS")
             try await Self.withCleanup {
                 try files.createDirectory(at: cas, withIntermediateDirectories: false)
-                // The enclosing disk is private. The builder's UID can differ from the host user's.
+                // The enclosing disk is private. The builder's UID can differ from the physical Mac user's.
                 try files.setAttributes([.posixPermissions: 0o777], ofItemAtPath: cas.path)
             } cleanup: {
                 try await Self.diskutil(["eject", mount.path])

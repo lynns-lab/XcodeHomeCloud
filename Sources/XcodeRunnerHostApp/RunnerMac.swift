@@ -19,7 +19,7 @@ enum RunnerEnvironment {
         }
 
         func changesRouting(since initial: Detection?, directory: String?, registered: Set<String>, advertised: Set<String>) -> Bool {
-            // The managing host updates the registration separately when it changes the selected Xcode.
+            // The manager updates the registration separately when it changes the selected Xcode.
             guard self !== initial, directory == nil || directory == developerDirectory else { return false }
             return registered.intersection(labels) != advertised
         }
@@ -128,9 +128,9 @@ enum RunnerEnvironment {
     }
 }
 
-/// The Mac whose runner folders a provisioner reads and changes: this Mac, or a Mac that this host manages.
+/// The Mac whose runner folders a provisioner reads and changes: this Mac, or a managed runner.
 protocol RunnerMac: Sendable {
-    /// The host name that names the Mac's new runners.
+    /// The network name used for new GitHub runner registrations.
     func hostName() async throws -> String
     func runners() async throws -> RunnerInventory
     /// Downloads the official runner archive to the Mac, or reuses a verified earlier download.
@@ -142,11 +142,11 @@ protocol RunnerMac: Sendable {
     func configureJobRunner(_ runner: String, repositoryID: Int, labels: [String], developerDirectory: String?) async throws
     func retainRegistration(_ runner: String) async throws
     func markRemoved(_ runner: String) async throws
-    /// Records the labels of the Mac's lists that its runners have, after the host put them on the runners.
+    /// Records the labels of the Mac's lists that its runners have, after the manager put them on the runners.
     func markLabelsApplied(_ labels: [String]) async throws
 }
 
-/// Owned by the executing host. Admission and the decision to remove a registration run on the same actor.
+/// Owned by the runner. Admission and the decision to remove a registration run on the same actor.
 @MainActor final class GitHubJobReservations {
     private var runners: Set<String> = []
 
@@ -161,7 +161,7 @@ protocol RunnerMac: Sendable {
     func finish(_ directory: URL) { runners.remove(directory.lastPathComponent) }
 }
 
-/// A Mac's runner folders, read at once so that a Mac can send them to its managing host.
+/// A Mac's runner folders, read at once so that a Mac can send them to its manager.
 struct RunnerInventory: Codable, Sendable {
     /// An entry in the runners root whose type could not be read.
     struct UnreadableEntry: Codable, Sendable {

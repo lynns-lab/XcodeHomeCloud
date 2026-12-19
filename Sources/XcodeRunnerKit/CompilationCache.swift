@@ -67,7 +67,7 @@ public struct CompilationCache: Sendable {
     /// Extra locations, such as a SwiftPM checkout directory outside the workspace.
     public var prefixMappings: [PrefixMapping] = []
     public var enablesDiagnosticRemarks = false
-    /// The hosted repository's checkout root, independent of which project or package the job builds.
+    /// The repository's checkout root, independent of which project or package the job builds.
     package var repositoryRoot: URL?
     package var keepsPackageSourcePaths = false
     let parentDirectory: URL?

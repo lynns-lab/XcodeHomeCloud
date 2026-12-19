@@ -10,7 +10,7 @@ struct MacConnection {
     /// What the Mac that is paired with it does with it.
     let role: PairingRole
     let viaManagement: Bool
-    /// The Mac that is paired with it: this Mac, or the host that a dashboard reaches it through.
+    /// The Mac that is paired with it: this Mac, or the manager that a dashboard reaches it through.
     let pairedWith: MacReference
 
     @MainActor
@@ -34,7 +34,7 @@ extension PairedMacs {
 }
 
 /// What a Mac's pane shows and does: this Mac in its own window, a Mac that this Mac paired with, or a Mac that a
-/// dashboard reaches through its host.
+/// dashboard reaches through its manager.
 @MainActor @Observable
 final class MacPaneModel: PaneSaving {
     private enum Source {
@@ -57,8 +57,8 @@ final class MacPaneModel: PaneSaving {
 
     /// - Parameters:
     ///   - macs: The list that the Mac is in.
-    ///   - relay: The host that a dashboard reaches the Mac through.
-    ///   - registrationsChanged: Called after the Mac saved a different job limit or different runner labels. A host
+    ///   - relay: The manager that relays dashboard requests to the runner.
+    ///   - registrationsChanged: Called after the Mac saved a different job limit or different runner labels. A manager
     ///     that manages the Mac registers its runners, and updates them then.
     ///   - removed: Called after the pairing ended and the Mac left the list.
     init(
@@ -80,8 +80,7 @@ final class MacPaneModel: PaneSaving {
         if case .listed(let macs, let id) = source { macs.settings(of: id) } else { nil }
     }
 
-    /// Whether the host that a dashboard reaches the Mac through answers. The host's list of Macs is as old as its
-    /// last answer.
+    /// The dashboard's runner list is only as current as the manager's last reply.
     private var relayAnswers: Bool { relay.map { $0.hosts.answer(of: $0.host) != nil } ?? true }
 
     /// The Mac in its list. `nil` for this Mac, and for a Mac that left the list.
@@ -97,8 +96,7 @@ final class MacPaneModel: PaneSaving {
     var publicVM: PublicRunnerStatus? { paired?.publicVM }
     var isOnline: Bool { thisMac != nil || (relayAnswers && connection?.status == .online) }
 
-    /// The connection to a paired Mac, or to the host that a dashboard reaches the Mac through while that host does
-    /// not answer.
+    /// Show the manager's connection when it stops answering requests for a runner.
     var connection: MacConnection? {
         guard case .listed(let macs, _) = source else { return nil }
         if let relay, !relayAnswers {
@@ -299,7 +297,7 @@ final class MacPaneModel: PaneSaving {
         Task { await thisMac.chooseStorageDirectory() }
     }
 
-    /// Restarts the Mac's host, which applies its saved storage folder.
+    /// Restarts the service on that Mac, which applies its saved storage folder.
     func restart() {
         switch source {
         case .thisMac(let settings): settings.restart()

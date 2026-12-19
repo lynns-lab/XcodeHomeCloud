@@ -1,5 +1,5 @@
 #!/bin/bash
-# Provision a fresh macOS installation. No account, source checkout or host credential is copied.
+# Provision a fresh macOS installation. No account, source checkout or credential from the physical Mac is copied.
 set -euo pipefail
 umask 077
 # Resolve only CoreSimulator's installed images on this Mac. The dashboard supplies build IDs, never file paths.

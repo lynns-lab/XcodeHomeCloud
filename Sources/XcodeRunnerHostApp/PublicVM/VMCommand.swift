@@ -20,12 +20,12 @@ struct VMCommand: AsyncParsableCommand {
 
     struct Setup: AsyncParsableCommand {
         static let configuration = CommandConfiguration(
-            abstract: "Start public VM setup on a running host. Follow progress with host status. Public jobs stay off."
+            abstract: "Set up public VMs on a runner. The XcodeHomeRunner service must be running. Follow progress with xcode-runner host status. Public jobs stay off."
         )
         @OptionGroup var mac: MacOption
         @Option(help: "New image folder on the runner, or the trusted template folder with --existing.") var image: String?
         @Flag(help: "Verify and register a prepared template instead of creating one.") var existing = false
-        @Option(help: "Path to the installed Xcode app on the runner Mac.") var xcode: String?
+        @Option(help: "Path to the installed Xcode app on the runner.") var xcode: String?
         @Option(help: "Path to a macOS IPSW on the runner. By default the runner downloads macOS from Apple.") var restoreImage: String?
         @Option(name: .customLong("ios-runtime-build"), help: "Include an installed iOS Simulator build (for example, 24C64). Repeat for multiple builds.")
         var iOSRuntimeBuilds: [String] = []
@@ -123,7 +123,7 @@ extension VMCommand {
     }
 
     struct Attach: AsyncParsableCommand {
-        static let configuration = CommandConfiguration(abstract: "Verify and attach a VM template to this Mac. New hosts start with public jobs off.")
+        static let configuration = CommandConfiguration(abstract: "Verify and attach a VM template to this Mac. New runners start with public jobs off.")
         @OptionGroup var options: Options
         @Option(help: "Keep a dedicated installation restricted to this repository ID.") var repositoryID: Int?
         @Flag(help: "Import a stopped VM-only service, keeping its VM count and disabling all native slots.") var adopt = false
@@ -134,10 +134,10 @@ extension VMCommand {
     }
 
     struct Serve: AsyncParsableCommand {
-        static let configuration = CommandConfiguration(abstract: "Accept public Actions jobs on a dedicated paired Mac until interrupted.")
+        static let configuration = CommandConfiguration(abstract: "Accept public Actions jobs on a dedicated runner paired with the manager until interrupted.")
         @OptionGroup var options: Options
         @Option(help: "Pin this service to one selected public repository.") var repositoryID: Int?
-        @Flag(help: "Serve the public repositories selected on the paired host.") var selectedRepositories = false
+        @Flag(help: "Serve the public repositories selected on the paired manager.") var selectedRepositories = false
 
         func validate() throws {
             guard (repositoryID != nil) != selectedRepositories else {

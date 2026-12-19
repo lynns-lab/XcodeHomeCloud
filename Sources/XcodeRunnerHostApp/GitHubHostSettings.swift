@@ -116,9 +116,9 @@ final class GitHubHostSettings {
     private let provisioner: RunnerProvisioner
     private let pool: HostExecutionPool
     private let openURL: @MainActor (URL) -> Bool
-    /// The Macs that this host manages. They register runners for the same repositories as this Mac.
+    /// The manager registers GitHub runners on these Macs for the same repositories as on this Mac.
     @ObservationIgnored weak var pairedMacs: PairedMacs?
-    /// This Mac's pairing with a managing host, which then registers this Mac's runners instead.
+    /// This Mac's pairing with a manager, which then registers this Mac's runners instead.
     @ObservationIgnored weak var management: HostManagement?
     private var pairedProvisioners: [HostPairing.ID: RunnerProvisioner] = [:]
     private var savedConfiguration: GitHubHostConfiguration? {
@@ -204,8 +204,8 @@ final class GitHubHostSettings {
             savedConfiguration = nil
         } catch {
             savedConfiguration = nil
-            configurationReadError = "The host could not read github-host.json. \(error.localizedDescription) "
-                + "Fix the file’s permissions or contents on the host, then choose Reload."
+            configurationReadError = "XcodeHomeRunner could not read github-host.json. \(error.localizedDescription) "
+                + "Check the file’s permissions and contents on that Mac, then choose Reload."
         }
         selectedRepositoryIDs = savedRepositoryIDs
     }
@@ -238,7 +238,7 @@ final class GitHubHostSettings {
         if let repository = (repositories + configuration.repositories).first(where: {
             $0.fullName.caseInsensitiveCompare(name) == .orderedSame
         }) { return repository.id }
-        // A dashboard can pair directly with a managed Mac. Such a Mac has
+        // A dashboard can pair directly with a managed runner. Such a Mac has
         // the manager's runner registrations but does not share its GitHub sign-in.
         guard management?.manager != nil else { return nil }
         return await Self.runnerRepositoryID(for: name, installation: installation)
@@ -528,9 +528,9 @@ final class GitHubHostSettings {
         return await finishSelectionUpdate()
     }
 
-    /// Reserves registration management. A retry uses the host's saved selection, including edits from another dashboard.
+    /// Reserves registration management. A retry uses the manager's saved selection, including edits from another dashboard.
     private func beginSelectionUpdate(_ selectedIDs: Set<Int>?) throws {
-        guard !isShuttingDown else { throw HostSettingsError("The runner host is stopping.") }
+        guard !isShuttingDown else { throw HostSettingsError("XcodeHomeRunner is stopping.") }
         guard !isBusy, !isLoadingRepositories else { throw Self.busy }
         if let selectedIDs { try saveSelection(selectedIDs) }
         isSavingSelection = true
@@ -545,7 +545,7 @@ final class GitHubHostSettings {
 
     /// Answers a dashboard's request to read or change this Mac's GitHub settings, the way this Mac's window does.
     ///
-    /// A successful registration request acknowledges the saved selection before the host reconciles its runners.
+    /// A successful registration request acknowledges the saved selection before the manager reconciles its runners.
     func answer(_ request: GitHubRequest) async -> HostLinkReply {
         do {
             switch request {
@@ -593,14 +593,14 @@ final class GitHubHostSettings {
             return nil
         }
         if let manager = management?.manager {
-            return "Repository selection was saved. \(manager.name) registers this Mac's runners while it manages this Mac."
+            return "Repository selection was saved. \(manager.name) registers this Mac's runners."
         }
         guard storageIsReady else {
-            return "Repository selection was saved. Runner registration changes are pending until host storage is ready."
+            return "Repository selection was saved. Runner registration changes are pending until storage is ready."
         }
         await synchronize()
         if isShuttingDown {
-            return "Repository selection was saved. Runner registration changes will resume at the next host launch."
+            return "Repository selection was saved. Runner registration changes will resume when XcodeHomeRunner restarts."
         }
         let problems = runnerStatuses.compactMap(\.errorMessage)
         let messages = [errorMessage].compactMap { $0 } + problems
@@ -724,7 +724,7 @@ final class GitHubHostSettings {
         return try await provisioner.reconcile(repositories: repositories, unlinked: unlinked, retained: retained, capacity: capacity, token: token)
     }
 
-    /// Reconciles the runners of a Mac that this host manages, with that Mac's job limit.
+    /// Reconciles GitHub registrations on a managed runner using its job limit.
     private func pairedStatuses(
         of mac: PairedMac, in pairedMacs: PairedMacs,
         repositories: [GitHubRepository], unlinked: [GitHubRepository], token: String
@@ -776,14 +776,14 @@ final class GitHubHostSettings {
         }
     }
 
-    /// Answers the managing host's request to read or change this Mac's runner folders, unless this Mac is
+    /// Answers the manager's request to read or change this Mac's runner folders, unless this Mac is
     /// reconciling them or cannot run new runners yet.
     func answer(_ request: RunnerRequest) async -> HostLinkReply {
         switch request {
         case .hostName, .inventory, .markLabelsApplied: break
         case .prepareArchive, .installPrivateRunner, .configureJobRunner, .markUnregistering, .retainRegistration, .markRemoved:
             guard storageIsReady, !isShuttingDown else {
-                return .refused("Runner changes wait until storage is ready and the runner host is running.")
+                return .refused("Runner changes wait until storage is ready and XcodeHomeRunner is running.")
             }
         }
         do {
@@ -817,7 +817,7 @@ final class GitHubHostSettings {
 
     func verifyPrivateRepository(_ repository: GitHubRepository) async throws {
         guard selectedPrivateRepository(repository.id) == repository else {
-            throw HostSettingsError("Select a verified private repository on this host.")
+            throw HostSettingsError("Select a verified private repository on the manager.")
         }
         let generation = accountGeneration
         try await authenticated { token in
@@ -833,7 +833,7 @@ final class GitHubHostSettings {
     }
 
     func downloadRelease(_ plan: ArchivePlan, to file: URL) async throws {
-        guard canDistribute(plan.environment) else { throw HostSettingsError("Select a verified private repository on this host.") }
+        guard canDistribute(plan.environment) else { throw HostSettingsError("Select a verified private repository on the manager.") }
         let generation = accountGeneration
         try await authenticated { token in
             var request = URLRequest(url: URL(string: "https://api.github.com/repositories/\(plan.environment.id)/tarball/\(plan.commit)")!)
@@ -854,7 +854,7 @@ final class GitHubHostSettings {
     }
 
     func releaseCommit(_ env: SigningEnvironment) async throws -> String {
-        guard canDistribute(env) else { throw HostSettingsError("Select a verified private repository on this host.") }
+        guard canDistribute(env) else { throw HostSettingsError("Select a verified private repository on the manager.") }
         let generation = accountGeneration
         let sha = try await authenticated { token in
             try await client.releaseCommit(env, accessToken: token)
@@ -865,10 +865,10 @@ final class GitHubHostSettings {
 
     func actions(in repository: Int, attempt: ActionAttempt?) async -> HostLinkReply {
         guard management?.manager == nil, !isShuttingDown, let accountID = account?.id else {
-            return .refused("Connect GitHub in Settings on the managing host.")
+            return .refused("Connect GitHub in Settings on the manager.")
         }
         guard configuration.repositories.contains(where: { $0.id == repository }) else {
-            return .refused("The repository is no longer selected on the managing host.")
+            return .refused("The repository is no longer selected on the manager.")
         }
         let key = ActionKey(repository: repository, attempt: attempt)
         let read = actionReads[key] ?? ActionRead()
@@ -949,7 +949,7 @@ final class GitHubHostSettings {
     private func dependencies(for jobs: [ActionJob], attempt: GitHubClient.AttemptState, in repositoryID: Int,
                               accessToken: String?, quota: GitHubClient.QueueQuota) async -> ActionJobGraph {
         guard let account, let file = GitHubClient.WorkflowFile(attempt: attempt) else {
-            return .unavailable("The host couldn’t identify a workflow file in this repository at the run’s commit.")
+            return .unavailable("The manager couldn’t identify a workflow file in this repository at the run’s commit.")
         }
         let key = WorkflowKey(account: account.id, repository: repositoryID, file: file)
         let started = queueNow()
@@ -1081,7 +1081,7 @@ final class GitHubHostSettings {
 }
 
 extension GitHubHostSettings {
-    /// Only the managing host uses its account token. Its runner receives a short-lived registration token.
+    /// Only the manager uses its account token. Its runner receives a short-lived registration token.
     func runnerAdmission(repositoryID: Int, access: GitHubRunnerAccess) async throws -> HostLinkReply {
         if let manager = management?.manager {
             return try await Self.requestAdmission(from: manager, repositoryID: repositoryID, access: access)
@@ -1115,7 +1115,7 @@ extension GitHubHostSettings {
     func authorizeRunner(repositoryID: Int, access: GitHubRunnerAccess) async throws -> HostLinkReply {
         guard management?.manager == nil, !isShuttingDown, let accountID = account?.id else { throw GitHubError.notSignedIn }
         guard let saved = configuration.repositories.first(where: { $0.id == repositoryID }) else {
-            throw HostSettingsError("The repository is no longer selected on the managing host.")
+            throw HostSettingsError("The repository is no longer selected on the manager.")
         }
         let scope = approvedScope(saved)
         let publicVM = access == .connectPublicVM || access == .acceptPublicVMJob || access == .acceptPublicVMNetworkJob
@@ -1207,14 +1207,14 @@ extension GitHubHostSettings {
         return max(startedAt.advanced(by: .seconds(interval)), queueNow().advanced(by: .seconds(10)))
     }
 
-    /// The paired runner receives only the Git response. GitHub authorizes the host on each request.
+    /// The paired runner receives only the Git response. GitHub authorizes the manager on each request.
     func servePackage(
         _ fetch: PackageFetch, reply: @escaping @Sendable (HostLinkReply) async throws -> Void,
         next: @escaping @Sendable () async throws -> HostLinkRequest
     ) async throws {
         if let packageAccess, !(await packageAccess.isRunning) { await preparePackageAccess() }
         guard management?.manager == nil, Checkout.validRepository(fetch.repository) else {
-            throw HostSettingsError("Invalid package fetch for this host.")
+            throw HostSettingsError("The manager cannot process this package request.")
         }
         struct Relay: Decodable { let port: UInt16; let authorization: String }
         let file = installation.packageGitConfiguration.deletingPathExtension().appendingPathExtension("json")

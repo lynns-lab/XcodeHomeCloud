@@ -5,7 +5,7 @@ import SecretsManagerKit
 import XcodeRunnerHostProtocol
 import XcodeRunnerHostSupport
 
-/// This Mac's pairings with the host that manages it and with the dashboards that show it, and the connections they
+/// This Mac's pairings with its manager and with the dashboards that show it, and the connections they
 /// make.
 @MainActor @Observable
 final class HostManagement {
@@ -47,7 +47,7 @@ final class HostManagement {
         var manager: HostPairing?
         var dashboards: [HostPairing] = []
         var dashboardGrant: DashboardGrant?
-        // A dedicated service can start and stop while the managing Mac is unreachable.
+        // A dedicated service can start and stop while the manager is unreachable.
         var nativeGeneration: UUID?
     }
 
@@ -65,7 +65,7 @@ final class HostManagement {
     private var hasReadPairings = false
     private var hasStoredIdentity = false
     /// The Macs that show this Mac in their window. They change its settings and leave its runners to this Mac or
-    /// its managing host.
+    /// its manager.
     private(set) var dashboards: [HostPairing] = []
     private(set) var pairingWindow: PairingWindow?
     /// How the last wait for a Mac to pair ended, for a command that follows the wait it started or confirmed.
@@ -106,7 +106,7 @@ final class HostManagement {
     private var decision: (request: UUID, continuation: CheckedContinuation<Void, any Error>)?
     private var listeners: [HostPairing.ID: Task<Void, Never>] = [:]
 
-    /// The managing host's listening port.
+    /// The manager's listening port.
     var managementPort: NWEndpoint.Port? { manager.flatMap { ports[$0.id] } }
 
     /// - Parameters:
@@ -151,11 +151,11 @@ final class HostManagement {
         return Record(hostID: hostID)
     }
 
-    /// The dedicated service owns the host lock before it touches the record or starts a guest.
+    /// The dedicated service owns the installation lock before it touches the record or starts a guest.
     static func dedicatedManager(in store: any SecretStore) throws -> HostPairing {
-        guard let data = try store.read() else { throw HostSettingsError("Pair this Mac with a managing host first.") }
+        guard let data = try store.read() else { throw HostSettingsError("Pair this Mac with a manager first.") }
         var record = try JSONDecoder().decode(Record.self, from: data)
-        guard let manager = record.manager else { throw HostSettingsError("Pair this Mac with a managing host first.") }
+        guard let manager = record.manager else { throw HostSettingsError("Pair this Mac with a manager first.") }
         if record.dashboardGrant != nil {
             record.dashboardGrant = nil
             record.nativeGeneration = UUID()
@@ -190,10 +190,10 @@ final class HostManagement {
         dashboardClient?.useGrant(grantedHost)
     }
 
-    /// A local submission uses the same identity after relaunch even on a host that has never paired.
+    /// A local submission uses the same identity after relaunch even on a manager that has never paired.
     func prepareLocalSubmission() throws {
         try restorePairingsIfNeeded()
-        guard manager == nil else { throw HostSettingsError("Start a run on the managing Mac.") }
+        guard manager == nil else { throw HostSettingsError("Start a run on the manager.") }
         if !hasStoredIdentity {
             try store.insert(JSONEncoder().encode(Record(hostID: hostID)))
             hasStoredIdentity = true
@@ -210,7 +210,7 @@ final class HostManagement {
         return settings?.managedMacs.runnerDashboards.first { $0.id == id }
     }
 
-    /// Keychain may first become available after the host has launched.
+    /// Keychain may first become available after the service starts.
     func restorePairingsIfNeeded() throws {
         guard !hasReadPairings else { return }
         try readPairings()
@@ -305,7 +305,7 @@ final class HostManagement {
                         }
                         if let mac {
                             guard role == .dashboard else {
-                                try await reply(.refused("\(self.name) shares its Macs only with a dashboard."))
+                                try await reply(.refused("You need dashboard access to view the runners on \(self.name)."))
                                 return
                             }
                             let answer: HostLinkReply
@@ -316,7 +316,7 @@ final class HostManagement {
                             try await reply(.activity(await settings.resourceHistory.samples(after: clock)))
                         }
                     case .runnerAdmission, .retirePublicRunner, .publicRepositories, .publicRunner, .publicRunnerReport, .fetchPackage, .packageData, .packageEnd:
-                        try await reply(.refused("Use the managing host’s package service."))
+                        try await reply(.refused("Use the manager’s package service."))
                     case .runnerSlots:
                         guard let settings = await self.settings else {
                             try await reply(.refused("\(self.name) cannot report runner slots."))
@@ -326,7 +326,7 @@ final class HostManagement {
                         try await reply(.runnerSlots(slots, publicVM: await settings.publicVM))
                     case .syncJobOptions(let options):
                         guard role == .manager, let settings = await self.settings else {
-                            try await reply(.refused("Only the managing host can supply job defaults."))
+                            try await reply(.refused("Only the manager can supply job defaults."))
                             return
                         }
                         do {
@@ -339,7 +339,7 @@ final class HostManagement {
                             return
                         }
                         if case .saveJobOptions = request, role != .dashboard {
-                            try await reply(.refused("Edit job defaults on the managing host."))
+                            try await reply(.refused("Edit job defaults on the manager."))
                             return
                         }
                         if role == .manager, case .read = request {
@@ -350,12 +350,12 @@ final class HostManagement {
                         // The change is saved, so what follows it does not depend on the reply arriving.
                         let delivery: Result<Void, any Error>
                         do { delivery = .success(try await reply(answer)) } catch { delivery = .failure(error) }
-                        // A managing host updates this Mac's runners for a changed job limit or changed labels itself.
-                        // After a dashboard's change this Mac does, as it does after its own.
+                        // The manager updates GitHub registrations after changing a runner’s limit or labels.
+                        // For dashboard requests, this Mac handles the update as it would for a local edit.
                         await settings.finish(request, answeredWith: answer, registersRunners: role == .dashboard)
                         try delivery.get()
                     case .github(let request):
-                        // A managing host registers this Mac's runners from its own sign-in and selection.
+                        // A manager registers this Mac's runners from its own sign-in and selection.
                         guard role == .dashboard, let github = await self.settings?.github else {
                             try await reply(.refused(role == .dashboard
                                 ? "\(self.name) cannot share its GitHub settings."
@@ -369,11 +369,11 @@ final class HostManagement {
                         if request.updatesRunnerRegistrations, case .github = answer { await github.synchronizeSavedSelection() }
                         try delivery.get()
                     case .macs(let request):
-                        // The Macs that this Mac manages accept it, and a dashboard reaches them through it.
+                        // The manager relays dashboard requests to its runners.
                         guard role == .dashboard, let settings = await self.settings else {
                             try await reply(.refused(role == .dashboard
-                                ? "\(self.name) cannot share its Macs."
-                                : "\(self.name) shares its Macs only with a dashboard."))
+                                ? "\(self.name) cannot share its runner list."
+                                : "You need dashboard access to view the runners on \(self.name)."))
                             return
                         }
                         let answer = await settings.managedMacsRelay.answer(request, from: pairing.id, on: settings)
@@ -384,7 +384,7 @@ final class HostManagement {
                         try delivery.get()
                     case .actions(let repository, let attempt):
                         guard role == .dashboard, let settings = await self.settings else {
-                            try await reply(.refused("Only paired dashboards can view GitHub Actions."))
+                            try await reply(.refused("You need dashboard access to view GitHub Actions."))
                             return
                         }
                         try await reply(settings.github.actions(in: repository, attempt: attempt))
@@ -392,13 +392,13 @@ final class HostManagement {
                         try await reply(.refused("Start an archive first."))
                     case .buildArchive(let job):
                         guard role == .manager, let settings = await self.settings, await settings.management.manager?.id == pairing.id else {
-                            try await reply(.refused("Only the managing Mac can schedule an archive."))
+                            try await reply(.refused("Only the manager can schedule an archive."))
                             return
                         }
                         try await settings.acceptArchive(job, next: next, reply: reply)
                     case .repositoryEntries(let request):
                         guard role == .dashboard, let settings = await self.settings else {
-                            try await reply(.refused("Only a paired dashboard can edit repository settings."))
+                            try await reply(.refused("You need dashboard access to edit repository settings."))
                             return
                         }
                         let answer: HostLinkReply
@@ -407,7 +407,7 @@ final class HostManagement {
                         try await reply(answer)
                     case .distribution(let request):
                         guard role == .dashboard, let settings = await self.settings, await settings.management.manager == nil else {
-                            try await reply(.refused("Only a dashboard paired to the managing host can request distribution."))
+                            try await reply(.refused("You need dashboard access to the manager to request distribution."))
                             return
                         }
                         let answer: HostLinkReply
@@ -416,7 +416,7 @@ final class HostManagement {
                         try await reply(answer)
                     case .runs:
                         guard role == .dashboard, let settings = await self.settings else {
-                            try await reply(.refused("Only paired dashboards can read run history."))
+                            try await reply(.refused("You need dashboard access to read run history."))
                             return
                         }
                         try await reply(.runs(settings.runReport()))
@@ -424,7 +424,7 @@ final class HostManagement {
                         guard role == .manager, let github = await self.settings?.github else {
                             try await reply(.refused(role == .manager
                                 ? "\(self.name) cannot share its runners."
-                                : "\(self.name) changes its runners only for its managing Mac."))
+                                : "\(self.name) changes its runners only for its manager."))
                             return
                         }
                         try await reply(await github.answer(request))
@@ -525,7 +525,7 @@ final class HostManagement {
         for task in tasks { await task.value }
     }
 
-    /// Waits for a managing host to ask to pair.
+    /// Waits for a manager to ask to pair.
     func allowManagement() { allow(.manager) }
 
     /// Waits for a dashboard to ask to pair.
@@ -571,7 +571,7 @@ final class HostManagement {
                     group.addTask {
                         try await Task.sleep(for: .seconds(Self.pairingDuration))
                         await self.closePairingWindow(
-                            window.id, message: role == .manager ? "No managing Mac paired in time." : "No dashboard paired in time."
+                            window.id, message: role == .manager ? "No manager paired in time." : "No dashboard paired in time."
                         )
                     }
                     try await group.next()
@@ -612,7 +612,7 @@ final class HostManagement {
     }
 
     var stopManagementConsequence: String {
-        let pairing = "The host can no longer connect to this Mac, which becomes a host itself. To have that host manage it again, pair the Macs again."
+        let pairing = "This Mac will become a manager. Its current manager won’t be able to reconnect until you pair the Macs again."
         let submitted = dashboardClient?.dashboardJobs.activeJobs.filter { $0.id.dashboard == dashboardGrant?.id } ?? []
         var work = settings?.workFromManager(excluding: submitted.map(\.id.submission)) ?? InterruptedWork()
         work.runs += submitted.count(where: \.canStop)
@@ -639,14 +639,14 @@ final class HostManagement {
             if settings.distribution.pendingUploadDashboard == dashboard.id { work.uploads = 1 }
         }
         let pairing = if hasRunnerDashboards {
-            "If \(dashboard.name) is also a runner managed by this Mac, it can still show this group after you remove the pairing. To end that access, remove the runner."
+            "This dashboard pairing will stop working. Pair the Macs again to show this Mac on \(dashboard.name). If \(dashboard.name) is also a runner managed by this Mac, it can still show this group until you remove the runner."
         } else {
             "\(dashboard.name) can no longer connect to this Mac. To show this Mac there again, pair the Macs again."
         }
         return [work.message(), pairing].compactMap { $0 }.joined(separator: " ")
     }
 
-    /// Forgets the managing host. It can no longer connect until the Macs pair again.
+    /// Forgets the manager. It can no longer connect until the Macs pair again.
     func stopManagement() async {
         guard let manager, !isStoppingManagement else { return }
         isStoppingManagement = true
@@ -702,7 +702,7 @@ final class HostManagement {
             throw PairingRefusal("This pairing ID is already in use.")
         }
         var record = try recordForChange()
-        // The pairings that this one replaces. A Mac has one managing host. A dashboard pairs only while it keeps no
+        // The pairings that this one replaces. A Mac has one manager. A dashboard pairs only while it keeps no
         // pairing, so its earlier one here is one that it removed without reaching this Mac, and whose key it deleted.
         let replaced: [HostPairing]
         switch open.role {

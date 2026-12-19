@@ -13,7 +13,7 @@ struct GitHubHostSettingsTests {
         await model.shutDown()
     }
 
-    @Test func hostedPackageRelayStartsWithoutRepositorySettings() async throws {
+    @Test func packageRelayStartsWithoutRepositorySettings() async throws {
         struct RelaySettings: Decodable {
             let origin: URL
             let authorization: String
@@ -417,7 +417,7 @@ struct GitHubHostSettingsTests {
         for (reply, status) in [(HostLinkReply.actionJobs([]), "queued"), (.actionJobs([job]), "in_progress"),
                                 (.actionJobs([], status: "waiting"), "waiting")] {
             await details.watch(sleepUntil: { _ in
-                Issue.record("The host did not schedule another check.")
+                Issue.record("The manager did not schedule another check.")
                 throw CancellationError()
             }) { _ in
                 requests += 1
@@ -638,7 +638,7 @@ struct GitHubHostSettingsTests {
                         return .actionRuns([cached.run], refreshAfter: remaining, readAt: cached.readAt)
                     }
                 } else {
-                    // The host fills the four caches one at a time.
+                    // The manager fills the four caches one at a time.
                     reads.advance(by: 0.25)
                 }
                 let run = action(Int64(reads.requests.count))
@@ -750,7 +750,7 @@ struct GitHubHostSettingsTests {
         #expect(browser.nextActionCheck == nil)
     }
 
-    @Test func aLateReplyFromAnOlderHostStopsAutomaticRetries() async throws {
+    @Test func aLateReplyFromAnOlderManagerStopsAutomaticRetries() async throws {
         let sources = actionSources
         let browser = RunBrowser()
         let reads = ActionReads()
@@ -1528,7 +1528,7 @@ struct GitHubHostSettingsTests {
     }
 
     @Test(arguments: [false, true])
-    func removingTheSelectionOrStoppingTheHostDiscardsCachedAndInFlightActions(shutDown: Bool) async throws {
+    func removingTheSelectionOrStoppingTheManagerDiscardsCachedAndInFlightActions(shutDown: Bool) async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let path = "/repositories/1/actions/runs"
@@ -1681,7 +1681,7 @@ struct GitHubHostSettingsTests {
             await model.signOut(confirmedLogin: "owner")
             do {
                 _ = try await model.authorizeRunner(repositoryID: status.repository.id, access: .checkConnection)
-                Issue.record("A disconnected host authorized a new job.")
+                Issue.record("A disconnected manager authorized a new job.")
             } catch GitHubError.notSignedIn { }
         }
     }

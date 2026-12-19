@@ -267,7 +267,7 @@ final class ActionDetails {
 
     func status(fallback: ActionStatus) -> ActionStatus {
         if let attemptStatus { return attemptStatus }
-        // Older hosts report only jobs. A running job can confirm that a queued attempt started.
+        // Older managers report only jobs. A running job can confirm that a queued attempt started.
         if fallback.status != "completed", jobs?.contains(where: { $0.status == "in_progress" }) == true {
             return ActionStatus(status: "in_progress", conclusion: nil)
         }
@@ -322,7 +322,7 @@ final class ActionDetails {
                 retryAt = date.addingTimeInterval(30)
             }
             guard let nextCheck = hostCheck ?? retryAt else { return }
-            // Match GitHubHostSettings.CachedActions even when the host defers the next check.
+            // Match GitHubHostSettings.CachedActions even when the manager defers the next check.
             let interval: TimeInterval = attemptStatus?.status == "in_progress" ? 10 : 30
             while !Task.isCancelled {
                 let date = now()

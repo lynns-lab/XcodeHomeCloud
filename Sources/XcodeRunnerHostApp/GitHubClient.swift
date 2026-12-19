@@ -464,7 +464,7 @@ struct GitHubClient: Sendable {
         ])
     }
 
-    /// Device-flow tokens refresh without a client secret, so the host never stores one.
+    /// Device-flow tokens refresh without a client secret, so the manager never stores one.
     func refreshToken(clientID: String, refreshToken: String) async throws -> GitHubTokenResponse {
         try await oauth(path: "login/oauth/access_token", values: [
             "client_id": clientID, "refresh_token": refreshToken, "grant_type": "refresh_token",

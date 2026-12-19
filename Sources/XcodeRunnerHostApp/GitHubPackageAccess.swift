@@ -5,7 +5,7 @@ import SecretsManagerKit
 import XcodeRunnerHostProtocol
 import XcodeRunnerHostSupport
 
-/// Keeps the GitHub user token inside the host and its bundled read-only Git relay.
+/// Keeps the GitHub user token inside the manager and its bundled read-only Git relay.
 actor GitHubPackageAccess {
     private let installation: HostInstallation
     private var config: URL { installation.packageGitConfiguration }
@@ -108,7 +108,7 @@ struct PackageFetch: Codable, Sendable {
         let store = KeychainSecretStore.managingHost(hostRoot: root)
         guard let data = try store.read(),
               let manager = try JSONDecoder().decode(HostManagement.Record.self, from: data).manager,
-              manager.id == id else { throw HostSettingsError("The package host no longer manages this Mac.") }
+              manager.id == id else { throw HostSettingsError("This Mac has lost its pairing with the manager providing package access.") }
         let endpoint = NWEndpoint.service(name: Self.serviceName(id), type: HostLink.managementService, domain: "local.", interface: nil)
         try await transfer(to: endpoint, manager: manager, input: input, output: output)
     }

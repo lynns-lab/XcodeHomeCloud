@@ -269,7 +269,7 @@ struct RunnerProvisionerTests {
         let (root, client, provisioner) = try fixture()
         defer { try? FileManager.default.removeItem(at: root) }
         try await client.addRunner(repository: firstRepository, identifier: 1, name: "existing")
-        // Provisioning reads only the runner ID, name, and repository URL, and a hosted runner's installation marker
+        // Provisioning reads only the runner ID, name, and repository URL, and a runner's installation marker
         // is not read.
         let folder = try HostInstallation(homeDirectory: root).runnersRoot().appending(path: "existing")
         let metadata = folder.appending(path: ".runner")
@@ -337,7 +337,7 @@ struct RunnerProvisionerTests {
         #expect(try Data(contentsOf: metadata) == malformed)
     }
 
-    @Test func hostLabelsAreInheritedAndSharedWithNewRepositories() async throws {
+    @Test func runnerLabelsAreInheritedAndSharedWithNewRepositories() async throws {
         let (root, client, provisioner) = try fixture()
         defer { try? FileManager.default.removeItem(at: root) }
         try await client.addRunner(
@@ -417,7 +417,7 @@ struct RunnerProvisionerTests {
         }
     }
 
-    @Test func remoteRunnersOnOtherHostsAndUnmatchedLocalIdentifiersDoNotReduceTheTarget() async throws {
+    @Test func remoteRunnersOnOtherMacsAndUnmatchedLocalIdentifiersDoNotReduceTheTarget() async throws {
         let (root, client, provisioner) = try fixture()
         defer { try? FileManager.default.removeItem(at: root) }
         await client.addRemoteRunner(repository: firstRepository, identifier: 1, name: "other-host")
@@ -1015,7 +1015,7 @@ struct RunnerProvisionerTests {
         #expect(try RunnerDirectory(url: runners.appending(path: registered)).isRemoved())
         #expect(statuses.first?.hasFinishedRemoval == true)
 
-        // Selecting the repository again before the host deletes the folder installs into another one.
+        // Selecting the repository again before the manager deletes the folder installs into another one.
         _ = try await provisioner.reconcile(repositories: [secondRepository], capacity: 1, token: "access-token")
         #expect(await client.installations.map(\.runnerName) == [
             RunnerProvisioner.runnerName(hostName: "CI Mac", repository: secondRepository, slot: 2),

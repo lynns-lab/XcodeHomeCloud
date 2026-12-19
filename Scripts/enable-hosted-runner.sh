@@ -14,12 +14,12 @@ with open('.runner', encoding='utf-8-sig') as file:
     registered = json.load(file).get('workFolder')
 expected = os.path.realpath(os.path.join(json.loads(sys.argv[1])['workDirectory'], os.path.basename(os.getcwd())))
 if not isinstance(registered, str) or not os.path.isabs(registered) or os.path.realpath(registered) != expected:
-    raise SystemExit(f"Runner work folder does not match the current host storage. Reconfigure this runner with --work '{expected}' before enabling it.")
+    raise SystemExit(f"Runner work folder does not match the current storage folder. Reconfigure this runner with --work '{expected}' before enabling it.")
 PY
-    # The host starts only the runners in its runners folder.
+    # XcodeHomeRunner starts only the runners in its runners folder.
     runners_root=$(python3 -c 'import json, os, sys; print(os.path.realpath(json.load(sys.stdin)["runnersRoot"]))' <<< "$layout")
     if [[ "$(cd .. && pwd -P)" != "$runners_root" ]]; then
-        echo "The host only starts runners in $runners_root. Install this runner there before enabling it." >&2
+        echo "XcodeHomeRunner only starts runners in $runners_root. Install this runner there before enabling it." >&2
         exit 1
     fi
     install -m 755 bin/runsvc.sh runsvc.sh.new
@@ -40,7 +40,7 @@ PY
     fi
     mv runsvc.sh.new runsvc.sh
     touch .xcode-runner-host
-    printf 'Opted in %s; the common host discovers it within two seconds.\n' "$PWD"
+    printf 'Opted in %s. XcodeHomeRunner discovers it within two seconds.\n' "$PWD"
 }
 
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then

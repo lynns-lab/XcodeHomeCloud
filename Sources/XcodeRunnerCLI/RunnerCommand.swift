@@ -15,12 +15,12 @@ public enum RunnerCommandLine {
 struct RunnerCommand: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "xcode-runner",
-        abstract: "Build and test a checkout on a paired Mac or locally.",
+        abstract: "Build and test a checkout on a runner or locally.",
         discussion: """
             xcode-runner -workspace App.xcworkspace -scheme App test
             xcode-runner test --package . -scheme MyLibrary -only-testing:MyLibraryTests
 
-            The bundled CLI sends the working tree, including uncommitted edits, to your paired host. \
+            The bundled CLI sends the working tree, including uncommitted edits, to the paired manager. \
             Use --local to stay on this Mac. Logs and result bundles go to XcodeRunnerOutput by default.
             """,
         version: version,
@@ -47,7 +47,7 @@ struct Workflow: AsyncParsableCommand {
         @Option(help: "Target branch for a pull request event (defaults to origin’s default branch).") var base: String?
         @Option(help: "Where this Mac receives the workflow log and artifacts.") var outputDirectory = "XcodeRunnerOutput"
 
-        @Option(help: "Use the managing Mac’s secrets and variables for this trusted private checkout (OWNER/REPO).")
+        @Option(help: "Use the manager’s secrets and variables for this trusted private checkout (OWNER/REPO).")
         var repositoryEnvironment: String?
         @Flag(help: "Print a compact JSON result with the job outcomes and local artifact paths.") var json = false
         @Flag(help: "Stream every workflow step to the terminal.") var verbose = false

@@ -37,17 +37,17 @@ final class PrivatePackageFailure: Sendable {
         guard let failures = try? await Self.failedRepositories(in: log, relayOrigins: relayOrigins) else { return }
         let repositories = failures.repositories.values.sorted { $0.repository < $1.repository }
         var messages = repositories.map { failure in
-            let source = failure.reportedRepositoryPath ? "" : "Git reported only the host. Verify Git reached that repository before changing access. "
+            let source = failure.reportedRepositoryPath ? "" : "Git reported only the server name. Verify Git reached that repository before changing access. "
             return "XcodeRunner: " + source + Self.accessGuidance(for: failure.repository)
         }
         if failures.unidentifiedAuthenticationFailure {
             messages.append("XcodeRunner: Git reported an authentication failure during package updates without identifying the repository. \(Self.accessGuidance(for: "the dependency"))")
         }
         if failures.unidentifiedServer {
-            messages.append("XcodeRunner: Git reported an access error without identifying the server that refused the request. Check which remote Git used. For a private GitHub dependency, check the managing host’s GitHub sign-in, the GitHub App installation, and its Contents: read permission.")
+            messages.append("XcodeRunner: Git reported an access error without identifying the server that refused the request. Check which remote Git used. For a private GitHub dependency, check the manager’s GitHub sign-in, the GitHub App installation, and its Contents: read permission.")
         }
         if failures.xcodeAuthenticationFailure {
-            messages.append("XcodeRunner: Xcode reported rejected GitHub credentials without identifying the repository. Retry with -scmProvider system to use the host relay. \(Self.accessGuidance(for: "the dependency"))")
+            messages.append("XcodeRunner: Xcode reported rejected GitHub credentials without identifying the repository. Retry with -scmProvider system to use the XcodeHomeRunner package relay. \(Self.accessGuidance(for: "the dependency"))")
         }
         if quiet, failures.omittedUpdateDetails, messages.isEmpty {
             messages.append("XcodeRunner: Xcode did not include enough detail to identify the package update error. Rerun without -quiet to see the Git error.")
@@ -70,7 +70,7 @@ final class PrivatePackageFailure: Sendable {
     }
 
     private static func accessGuidance(for repository: String) -> String {
-        "Check that the managing host is signed in to GitHub and that the GitHub App is installed on \(repository) with Contents: read permission."
+        "Check that the manager is signed in to GitHub and that the GitHub App is installed on \(repository) with Contents: read permission."
     }
 
     private struct Failure {

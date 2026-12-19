@@ -5,7 +5,7 @@ import XcodeRunnerKit
 
 struct Pool: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
-        abstract: "Manage a shared host execution pool and its idle Simulators.",
+        abstract: "Manage a shared execution pool and its idle Simulators.",
         subcommands: [Status.self, Configure.self, CleanSimulators.self]
     )
 
@@ -79,7 +79,7 @@ struct Pool: AsyncParsableCommand {
 }
 
 private struct PoolOptions: ParsableArguments {
-    @Option(help: "Local directory shared by every repository runner on this Mac. Defaults to the installed host's pool.")
+    @Option(help: "Local directory shared by every repository runner on this Mac. Defaults to the local XcodeHomeRunner pool.")
     var poolDirectory: String?
 
     func pool() throws -> HostExecutionPool {

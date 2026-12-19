@@ -99,7 +99,7 @@ final class DashboardLogin {
     // macOS uses notRegistered both on first launch and after the person removes the login item.
     private static let didSetUpLoginItem = "didSetUpDashboardLoginItem"
 
-    /// A Mac promoted to a host starts from its LaunchAgent. An old dashboard login item can still open this copy.
+    /// Once the service is installed, its LaunchAgent starts XcodeHomeRunner. An old dashboard login item can still open this copy.
     static func retireLoginItemForHost() {
         guard UserDefaults.standard.bool(forKey: didSetUpLoginItem) else { return }
         let service = SMAppService.mainApp
@@ -158,7 +158,7 @@ struct DashboardLoginToggle: View {
     }
 }
 
-/// The app opened without a host: a menu bar item and a window that show the host paired with this Mac.
+/// Without a local service, the dashboard shows the paired manager in the menu bar and window.
 ///
 /// It creates no runner folders or execution pool, registers no runners, and keeps only its pairing in the Keychain.
 /// It stays in the menu bar after its window closes, and is in the Dock only while the window is open.
@@ -303,7 +303,7 @@ final class Dashboard: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenuIt
     }
 
     /// The menus that people expect in the menu bar, in their usual order, with the commands that pair with Macs. The
-    /// menu bar host has no menu bar of its own.
+    /// service runs as a menu bar accessory without a main menu.
     private func installMainMenu() {
         let application = NSApplication.shared
         let main = NSMenu()
@@ -340,7 +340,7 @@ final class Dashboard: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenuIt
 
         let file = add(NSMenu(title: "File"))
         file.addItem(DashboardSplitViewController.newRunCommand())
-        let addMac = item("Add Mac", nil)
+        let addMac = item("Pairing", nil)
         addMac.submenu = makeAddMacMenu()
         file.addItem(addMac)
         file.addItem(.separator())
@@ -385,9 +385,9 @@ final class Dashboard: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenuIt
         application.mainMenu = main
     }
 
-    /// Rebuild the Add Mac menu for the current pairing when it opens.
+    /// Rebuild the Pairing menu for the current pairing when it opens.
     private func makeAddMacMenu() -> NSMenu {
-        let menu = NSMenu(title: "Add Mac")
+        let menu = NSMenu(title: "Pairing")
         menu.delegate = self
         return menu
     }
@@ -396,9 +396,9 @@ final class Dashboard: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenuIt
         guard menu !== statusMenu else { return updateStatusMenu() }
         menu.removeAllItems()
         if pairing.dashboardHost != nil {
-            menu.addItem(withTitle: "Add Runner Mac…", action: #selector(addManagedMac(_:)), keyEquivalent: "").target = self
+            menu.addItem(withTitle: "Add Runner…", action: #selector(addManagedMac(_:)), keyEquivalent: "").target = self
         } else {
-            menu.addItem(withTitle: "Pair Host…", action: #selector(showMacOnDashboard(_:)), keyEquivalent: "").target = self
+            menu.addItem(withTitle: "Pair Manager…", action: #selector(showMacOnDashboard(_:)), keyEquivalent: "").target = self
         }
     }
 
@@ -428,7 +428,7 @@ enum DashboardPage: Hashable {
     case settings(HostPane)
 }
 
-/// A closed window can switch away from a host and back to it before AppKit observes either change.
+/// A closed window can switch away from a manager and back to it before AppKit observes either change.
 struct DashboardPane: Hashable {
     let panesID: UUID
     let usesService: Bool
@@ -664,7 +664,7 @@ final class DashboardWindowModel {
 
     var workflowSettings: GitHubReport? {
         guard let manager, hasManagerEndpoint else { return nil }
-        // The GitHub reply precedes the managed Macs request, which can fail independently.
+        // The GitHub reply precedes the managed runners request, which can fail independently.
         return manager.github
     }
 
@@ -1185,7 +1185,7 @@ final class DashboardSplitViewController: PaneSplitViewController, NavigationSta
     }
 }
 
-/// The dashboard's pane while it shows no host.
+/// The dashboard's pane when no manager is selected.
 @MainActor
 final class NoMacsViewController: NSHostingController<NoMacsView> {
     init(model: DashboardWindowModel) {
@@ -1210,7 +1210,7 @@ final class PairingRemoval {
             checking = false
             guard pairing.macs.contains(mac) else { return }
             let pairingAgain = pairing.continuingAccess(afterRemoving: mac.id)
-                ?? "To connect to this host again, you will need to pair the Macs again."
+                ?? "To reconnect to this manager, pair the Macs again."
             confirmation = (mac, [impact, pairingAgain].compactMap { $0 }.joined(separator: " "))
         }
     }
@@ -1225,19 +1225,19 @@ struct NoMacsView: View {
 
     var body: some View {
         ContentUnavailableView {
-            Label(pairing.hasLegacyHosts ? "Choose Your Host" : "No Paired Host", systemImage: "desktopcomputer")
+            Label(pairing.hasLegacyHosts ? "Choose Your Manager" : "No Paired Manager", systemImage: "desktopcomputer")
         } description: {
             if let recovery = pairing.legacyHostMessage { Text(recovery) }
             else {
-                Text("On the host Mac, open XcodeHomeRunner → Settings → Dashboards and choose Allow Dashboard…")
-                Text("Within five minutes, choose Pair Host here. Check the code on both Macs, then select Runs and click + in the toolbar.")
+                Text("On the manager, open XcodeHomeRunner → Settings → Dashboards and choose Allow Dashboard…")
+                Text("Within five minutes, choose Pair Manager here. If the codes match, choose Pair here and Allow on the manager. To submit a run, select Runs and click + in the toolbar.")
             }
             if let message = pairing.pairingMessage { ErrorText(message) }
         } actions: {
             if pairing.hasLegacyHosts {
                 DisconnectHostMenu(pairing: pairing)
             } else if pairing.macs.isEmpty {
-                Button("Pair Host…", action: addMac).buttonStyle(.borderedProminent)
+                Button("Pair Manager…", action: addMac).buttonStyle(.borderedProminent)
             }
             if let login { DashboardLoginToggle(login: login) }
         }
@@ -1250,13 +1250,13 @@ struct DisconnectHostMenu: View {
     @State private var removal = PairingRemoval()
 
     var body: some View {
-        Menu(!removal.checking ? "Disconnect Host…" : "Checking runs…") {
+        Menu(!removal.checking ? "Disconnect Manager…" : "Checking runs…") {
             ForEach(pairing.macs) { mac in
                 Button("\(mac.name) (\(mac.id.uuidString))") { removal.check(mac, in: pairing) }
             }
         }
         .disabled(removal.checking || pairing.isDisconnectingLegacyHost)
-        .confirmationDialog("Disconnect \(removal.confirmation?.mac.name ?? "Host")?", isPresented: Binding(
+        .confirmationDialog("Disconnect \(removal.confirmation?.mac.name ?? "the manager")?", isPresented: Binding(
             get: { removal.confirmation != nil }, set: { if !$0 { removal.confirmation = nil } }
         ), presenting: removal.confirmation) { confirmation in
             Button("Disconnect", role: .destructive) { Task { await pairing.remove(confirmation.mac.id) } }
@@ -1269,13 +1269,13 @@ struct DisconnectHostMenu: View {
 #if DEBUG
 #Preview("Dashboard") { HostPreview.dashboard(hasHost: true) }
 #Preview("Dashboard Environments") { HostPreview.dashboard(hasHost: true, pane: .environments) }
-#Preview("Dashboard Mac") {
+#Preview("Dashboard Manager") {
     HostPreview.dashboard(hasHost: true, pane: .mac)
 }
-#Preview("Dashboard Managed Mac") {
+#Preview("Dashboard Managed Runner") {
     HostPreview.dashboard(hasHost: true, pane: .managedMac(HostPreview.hostManagedMac.id))
 }
-#Preview("Dashboard Host Not Found") {
+#Preview("Dashboard Manager Not Found") {
     HostPreview.dashboard(hasHost: true, notFound: true)
 }
 #Preview("Dashboard Without Macs") {

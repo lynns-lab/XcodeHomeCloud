@@ -21,7 +21,7 @@ enum RunnerProvisioningProblem: Sendable, Equatable {
         case .reconciliationInProgress: "Runner configuration is already being applied."
         case let .unreadableRegistration(path, reason): "Could not read the registration at \(path): \(reason)"
         case .individualServices(let count): "\(count) runner(s) use an individual service and were left unchanged."
-        case .unhostedRegistrations(let count): "\(count) registration(s) have not opted in to this host and were left unchanged."
+        case .unhostedRegistrations(let count): "\(count) registration(s) have not opted in to XcodeHomeRunner and were left unchanged."
         case .repositoryInaccessible:
             "This repository is no longer accessible to the GitHub App. Check its installation and permissions, then reload repositories."
         case .failed(let description): description
@@ -50,7 +50,7 @@ struct RepositoryRunnerStatus: Sendable, Identifiable {
 }
 
 extension RepositoryRunnerStatus {
-    /// Each repository's runners on every Mac. A problem on a Mac that this host manages starts with its name.
+    /// Each repository's runners on every Mac. A problem on a managed runner starts with its name.
     ///
     /// - Parameter macs: Each Mac's statuses, where a `nil` name is this Mac.
     static func combining(_ macs: [(name: String?, statuses: [RepositoryRunnerStatus])]) -> [RepositoryRunnerStatus] {
@@ -139,7 +139,7 @@ actor RunnerProvisioner {
     /// The Mac whose runners this provisioner reconciles.
     let mac: any RunnerMac
     private let client: any RunnerProvisioningClient
-    // Resolving the host name can wait on network name lookups, so host startup must not evaluate it.
+    // Look up the network name lazily so DNS cannot delay service startup.
     private var resolvedHostName: String?
     private var isReconciling = false
 
@@ -178,7 +178,7 @@ actor RunnerProvisioner {
         return name
     }
 
-    /// Runs a managing host's request on this Mac's runner folders, unless runners are being reconciled.
+    /// Runs a manager's request on this Mac's runner folders, unless runners are being reconciled.
     func perform<Value: Sendable>(_ operation: @Sendable (any RunnerMac) async throws -> Value) async throws -> Value {
         guard !isReconciling else { throw ProvisioningError(RunnerProvisioningProblem.reconciliationInProgress.message) }
         isReconciling = true
@@ -523,7 +523,7 @@ actor RunnerProvisioner {
                 }
                 if individual > 0 { problems.append(.individualServices(count: individual)) }
                 if manual > 0 { problems.append(.unhostedRegistrations(count: manual)) }
-                // An installation that stopped before opting in to the host is also this repository's runner.
+                // An installation that stopped before opting in to the service is also this repository's runner.
                 for folder in inventory.folders {
                     do {
                         guard try !folder.isHosted(), try !folder.hasIndividualService(), try !folder.isRemoved(),
@@ -631,7 +631,7 @@ actor RunnerProvisioner {
     private func canResumeInstallation(
         at runner: RunnerFolder, repository: GitHubRepository, remote: [GitHubRunner]
     ) throws -> Bool {
-        // A folder that the host is about to delete cannot hold a new registration.
+        // A folder that the service is about to delete cannot hold a new registration.
         guard try !runner.isHosted(), try !runner.hasIndividualService(), try !runner.isRemoved(),
               try runner.incompleteInstallationOwner() == String(repository.id) else { return false }
         if try runner.hasRegistration() {
@@ -657,7 +657,7 @@ actor RunnerProvisioner {
         }
         for runner in inventory.folders {
             do {
-                // A removed runner's folder stays until the host stops its service.
+                // Keep the folder until XcodeHomeRunner stops the runner service.
                 guard try runner.hasRegistration(), try !runner.isRemoved() else { continue }
                 let registration = try runner.registration()
                 runners.append(LocalRunner(

@@ -11,7 +11,7 @@ import XcodeRunnerHostProtocol
 import XcodeRunnerHostSupport
 import XcodeRunnerKit
 
-/// A Mac that this Mac paired with: one that this host manages, or a host that this dashboard shows.
+/// A paired runner or the manager shown on a dashboard.
 struct PairedMac: Codable, Equatable, Identifiable, Sendable {
     let pairing: HostPairing
     /// The Mac's identity across pairings.
@@ -25,12 +25,12 @@ struct PairedMac: Codable, Equatable, Identifiable, Sendable {
 }
 
 extension HostInstallation {
-    /// Identifies this installation's dashboard to the hosts that it pairs with. It stays the same when the dashboard
-    /// pairs again, so that a host replaces the dashboard's earlier pairing.
+    /// Identifies this installation's dashboard to the managers that it pairs with. It stays the same when the dashboard
+    /// pairs again, so that a manager replaces the dashboard's earlier pairing.
     ///
     /// It comes from the Mac and from where the home folder is, and is kept nowhere. A copy of this Mac's Keychain on
     /// another Mac is another dashboard, and so is another system or user on this Mac, which has a Keychain of its own.
-    /// `nil` when the Mac does not report its identifier in time. A host keeps every pairing of a dashboard that sends
+    /// `nil` when the Mac does not report its identifier in time. A manager keeps every pairing of a dashboard that sends
     /// no ID.
     var dashboardID: UUID? {
         var machine = [UInt8](repeating: 0, count: MemoryLayout<uuid_t>.size)
@@ -44,7 +44,7 @@ extension HostInstallation {
     ///   - machine: The bytes of the Mac's identifier.
     ///   - volume: The UUID of the home folder's volume, which not every file system has.
     static func dashboardID(machine: [UInt8], volume: String?, hostRoot: URL) -> UUID {
-        // Hosts get a hash in place of the Mac's identifier.
+        // Managers get a hash in place of the Mac's identifier.
         let installation = (volume ?? "") + hostRoot.standardizedFileURL.path(percentEncoded: false)
         let digest = SHA256.hash(data: Data("XcodeHomeRunner dashboard".utf8) + machine + Data(installation.utf8))
         return digest.withUnsafeBytes { UUID(uuid: $0.loadUnaligned(as: uuid_t.self)) }
@@ -54,7 +54,7 @@ extension HostInstallation {
 /// The settings that this Mac last read from a Mac paired with it, and the changes being edited for that Mac.
 @MainActor @Observable
 final class PairedMacSettings {
-    /// Active work from the last report, in case the host cannot answer before removal.
+    /// Active work from the last report, in case the manager cannot answer before removal.
     var lastRuns = RunReport(runs: [])
     private(set) var resourceHistory = RunnerMetricHistory()
     // Keep the draft's comparison baseline while the public service hides native settings.
@@ -141,12 +141,12 @@ final class PairedMacSettings {
     /// Why the Mac refused to restart, or why it did not confirm that it restarts.
     private(set) var restartError: String?
     var removalError: String?
-    /// The host's GitHub settings, which a dashboard reads with the settings above.
+    /// The manager's GitHub settings, which a dashboard reads with the settings above.
     private(set) var github: GitHubReport?
     /// The repository selection being edited.
     var selectedRepositoryIDs: Set<Int> = []
     fileprivate(set) var isChangingGitHub = false
-    /// Why the host refused the last GitHub request, or why it did not confirm it.
+    /// Why the manager refused the last GitHub request, or why it did not confirm it.
     fileprivate(set) var githubError: String?
     /// Changes when a change to the Mac starts or ends, so that a read that overlaps a change does not show the
     /// settings from before it.
@@ -315,7 +315,7 @@ final class PairedMacSettings {
         }
     }
 
-    /// Restarts the Mac's host, which applies its saved storage folder.
+    /// Restarts the service on that Mac, which applies its saved storage folder.
     ///
     /// - Parameter send: Asks the Mac named `macName` to restart and returns the settings it answers with first.
     func restart(on macName: String, send: () async throws -> HostSettingsReport) async {
@@ -341,7 +341,7 @@ final class PairedMacSettings {
     }
 }
 
-/// The runner folders of a Mac that this host manages, read and changed over the pairing connection.
+/// GitHub registration folders on a managed runner, accessed over the pairing connection.
 struct PairedRunnerMac: RunnerMac {
     let id: HostPairing.ID
     let macs: PairedMacs
@@ -393,8 +393,8 @@ struct PairedRunnerMac: RunnerMac {
     }
 }
 
-/// The Macs that this Mac paired with, and whether each one can be reached: the Macs that a host manages, or the
-/// host paired with a dashboard.
+/// The Macs that this Mac paired with, and whether each one can be reached: the managed runners, or the
+/// manager paired with a dashboard.
 @MainActor @Observable
 final class PairedMacs: MacList {
     enum Status: Codable, Equatable, Sendable {
@@ -437,7 +437,7 @@ final class PairedMacs: MacList {
     static let changeTimeout = Duration.seconds(300)
     /// How long a Mac has to download the official runner archive.
     static let downloadTimeout = Duration.seconds(900)
-    /// How often a host is asked for its sign-in code while GitHub has not issued it.
+    /// How often a manager is asked for its sign-in code while GitHub has not issued it.
     static let signInCodeInterval = Duration.milliseconds(500)
 
     private let store: any SecretStore
@@ -466,7 +466,7 @@ final class PairedMacs: MacList {
     /// Whether this Mac lists the Macs that wait to pair.
     var isDiscovering: Bool { discoveryUsers > 0 }
     var hasDiscoveryTask: Bool { pairableBrowsing != nil }
-    /// The dashboard reaches the runner Macs through its paired host.
+    /// The dashboard reaches the runners through its paired manager.
     private var relayed: [HostPairing.ID: RelayedMacs] = [:]
     private(set) var pairingMessage: String? {
         didSet { removalReport = nil }
@@ -492,7 +492,7 @@ final class PairedMacs: MacList {
     func showRemovalNotice(for mac: RemovedMac, named macName: String) {
         let instruction = switch mac {
         case .host: "In Settings on \(macName), remove \(name) under Dashboards."
-        case .runner: "In Settings on \(macName), turn on Host and choose Stop Management."
+        case .runner: "In Settings on \(macName), turn on Manager and choose Stop Management."
         }
         removalNotices.append((mac, "Couldn’t confirm disconnection from \(macName). \(instruction)"))
     }
@@ -524,7 +524,7 @@ final class PairedMacs: MacList {
     private var updates: [UUID: (endpoint: NWEndpoint, changeCount: Int?, task: Task<SettingsUpdate, any Error>)] = [:]
     private var endpoints: [HostPairing.ID: NWEndpoint] = [:]
     func endpoint(for mac: PairedMac) -> NWEndpoint? { endpoints[mac.id] }
-    /// Every management service found, by pairing ID. A Mac advertises its new pairing before this host saves it.
+    /// Every management service found, by pairing ID. A Mac advertises its new pairing before this manager saves it.
     private var advertised: [HostPairing.ID: NWEndpoint] = [:]
     private var advertisedMismatches: [HostPairing.ID: VersionMismatch] = [:]
     @ObservationIgnored private var statusChecks: [HostPairing.ID: Task<Void, Never>] = [:]
@@ -541,9 +541,9 @@ final class PairedMacs: MacList {
     /// - Parameters:
     ///   - browses: Whether to find Macs with Bonjour. Tests pass endpoints instead.
     ///   - version: The version of this Mac's messages.
-    ///   - dashboardID: Identifies this dashboard to the host that it pairs with, across pairings. Without one, the
-    ///     host keeps the dashboard's earlier pairings, as it does for a dashboard that has not updated.
-    ///   - openURL: Opens GitHub's pages in this Mac's browser for a host that a dashboard shows.
+    ///   - dashboardID: Identifies this dashboard to the manager that it pairs with, across pairings. Without one, the
+    ///     manager keeps the dashboard's earlier pairings, as it does for a dashboard that has not updated.
+    ///   - openURL: Opens GitHub's pages in this Mac's browser for a manager that a dashboard shows.
     init(
         store: any SecretStore, name: String, role: PairingRole, browses: Bool = true, version: Int = HostLink.version,
         dashboardID: UUID? = nil, openURL: @escaping @MainActor (URL) -> Bool = { NSWorkspace.shared.open($0) }
@@ -563,7 +563,7 @@ final class PairedMacs: MacList {
         }
     }
 
-    /// The dashboard of an installation, which keeps its host in the Keychain.
+    /// The dashboard of an installation, which keeps its manager in the Keychain.
     convenience init(dashboardOf installation: HostInstallation, browses: Bool = true) {
         self.init(
             store: KeychainSecretStore.dashboardHost(hostRoot: installation.hostRoot), name: HostPane.macName, role: .dashboard,
@@ -571,7 +571,7 @@ final class PairedMacs: MacList {
         )
     }
 
-    /// A dashboard with several legacy pairings has no destination until its user disconnects the extra hosts.
+    /// A dashboard with several legacy pairings has no destination until its user disconnects the extra managers.
     var dashboardHost: PairedMac? { macs.count == 1 ? macs.first : nil }
 
     // The service supplies this credential from managing-host. It is never a dashboard-hosts entry.
@@ -614,7 +614,7 @@ final class PairedMacs: MacList {
 
     var legacyHostMessage: String? {
         guard hasLegacyHosts else { return nil }
-        return "An earlier version paired this dashboard with multiple hosts. Disconnect the extra pairings in the dashboard to use the remaining host."
+        return "This dashboard is paired with multiple managers from an earlier version. Disconnect all but the manager you want to use."
     }
 
     private func readPairings() throws -> [PairedMac] {
@@ -657,7 +657,7 @@ final class PairedMacs: MacList {
         macs.compactMap { activeGrant(for: $0)?.pairing(named: $0.name) }
     }
 
-    /// Dispatch and archive workers only need their management pairing.
+    /// Dispatch and archive runners only need their management pairing.
     var nativeMacs: [PairedMac] {
         macs.compactMap { settings[$0.id]?.publicVM == nil ? PairedMac(pairing: $0.pairing, hostID: $0.hostID) : nil }
     }
@@ -672,7 +672,7 @@ final class PairedMacs: MacList {
         }
     }
 
-    /// The Macs that a host manages, for the dashboard that shows the host.
+    /// The manager’s runners as shown on the dashboard.
     func macsManaged(by host: HostPairing.ID) -> RelayedMacs {
         if let macs = relayed[host] { return macs }
         let macs = RelayedMacs(hosts: self, host: host)
@@ -819,7 +819,7 @@ final class PairedMacs: MacList {
             try await HostLink.within(.seconds(PackageFetch.idleTimeout)) { try await send(message) }
         }
         guard let owner = managingHost, owner.management.manager == nil, mac(pairing.id)?.pairing == pairing else {
-            return try await reply(.refused("This Mac is no longer managed by this host."))
+            return try await reply(.refused("This Mac is no longer paired with that manager."))
         }
         func recordVM(_ id: Int?, _ state: RunnerServiceState, details: PublicRunnerStatus.Details? = nil, activity: [RunnerMetricSample] = []) {
             let title = id.map { id in owner.github.selectableRepositories.first { $0.id == id }?.fullName }
@@ -828,7 +828,7 @@ final class PairedMacs: MacList {
                 publicVM: PublicRunnerStatus(repositoryID: id ?? PublicRunnerStatus.poolTarget, repository: title, state: state, details: details),
                 activity: activity, expiresAfter: Self.settingsInterval * 6
             )
-            // A dedicated service reports on the reverse connection. A native host that runs
+            // A dedicated service reports on the reverse connection. A native service that runs
             // VMs includes them in its own settings instead.
             if let mac = mac(pairing.id), mac.dashboardGrant != nil {
                 do {
@@ -958,7 +958,7 @@ final class PairedMacs: MacList {
         return try await pair(at: mac.endpoint).listed
     }
 
-    /// Pairs an empty dashboard with its host, or adds a runner to a manager.
+    /// Pairs a dashboard with its first manager or adds a runner to the group.
     ///
     /// The pairing finishes after the person confirms `codeConfirmation` with `confirmCode()` and allows the
     /// pairing on the Mac.
@@ -975,7 +975,7 @@ final class PairedMacs: MacList {
             at: endpoint, pairingID: UUID(), requesterName: name, role: role, version: version, dashboardID: dashboardID
         ) { macName, code in
             try await self.waitForConfirmation(of: code, from: macName)
-            // The host replaces this dashboard's earlier pairing once it has the confirmation. Another process may
+            // The manager replaces this dashboard's earlier pairing once it has the confirmation. Another process may
             // have paired the dashboard while this one showed the code, and that pairing has to stay.
             try await self.checkDashboardHasNoHost()
         }
@@ -998,9 +998,9 @@ final class PairedMacs: MacList {
             if role == .dashboard {
                 do {
                     try await unpair(mac, at: RemoteOperationClient.find(mac))
-                    detail += " The host removed the new dashboard registration."
+                    detail += " The manager removed the new dashboard registration."
                 } catch {
-                    detail += " The host could not remove the registration: \(error.localizedDescription) \(Self.endingInstruction(on: macName, role: role))."
+                    detail += " The manager could not remove the registration: \(error.localizedDescription) \(Self.endingInstruction(on: macName, role: role))."
                 }
                 reload()
             } else {
@@ -1013,10 +1013,10 @@ final class PairedMacs: MacList {
         return mac
     }
 
-    /// A dashboard pairs with one host, which it reads from the store that its other processes save to.
+    /// A dashboard pairs with one manager, which it reads from the store that its other processes save to.
     private func checkDashboardHasNoHost() throws {
         guard role == .dashboard, let existing = try readPairings().first else { return }
-        throw HostSettingsError("Disconnect \(existing.name) before pairing this dashboard with a host.")
+        throw HostSettingsError("Disconnect \(existing.name) before pairing this dashboard with another manager.")
     }
 
     /// Pairs with a Mac that `pairableMacs` lists, for a command: the code that the Mac shows is compared with this
@@ -1175,7 +1175,7 @@ final class PairedMacs: MacList {
             guard let host = self.mac(id) else { throw CancellationError() }
             let reply: HostLinkReply
             if hasLegacyHosts {
-                // There is no selected host. Include finding this pairing in the same deadline as the read.
+                // There is no selected manager. Include finding this pairing in the same deadline as the read.
                 reply = try await HostLink.within(HostLink.requestTimeout) {
                     let endpoint = try await self.removalEndpoint(for: host)
                     return try await self.dashboardReply(.runs, from: host, at: endpoint)
@@ -1208,7 +1208,7 @@ final class PairedMacs: MacList {
             // Disconnecting can interrupt the download. Once unpacking starts, the results are already here.
             let transfers = jobs.count { $0.stage == .receiving && $0.task?.isCancelled == false }
             if let message = InterruptedWork(transfers: transfers).message(uncertain: true) { sentences.append(message) }
-            // A command has its own process. Its connection ends only if the host gets the request.
+            // A command has its own process. Its connection ends only if the manager gets the request.
             var other = InterruptedWork()
             if let report = settings[mac.id]?.lastRuns, status(of: mac.id) != .rejected {
                 let local = Set(jobs.map(\.id))
@@ -1293,7 +1293,7 @@ final class PairedMacs: MacList {
         updatePairings(saved)
     }
 
-    /// The management connection has already authenticated the native host and returned its settings.
+    /// The management connection has already authenticated the native service and returned its settings.
     /// Persist before sending, so a lost reply or a restart retries exactly the same credential.
     private func grantDashboard(to mac: PairedMac, generation: UUID?, installed: UUID?,
                                 owner: HostSettingsModel, link: HostLink.Exchange) async throws {
@@ -1361,7 +1361,7 @@ final class PairedMacs: MacList {
                 while true {
                     guard endpoints[mac.id] == endpoint else { throw HostLinkError.unreachable("\(mac.name)'s address changed.") }
                     guard let desired = owner.jobOptions?.enabledEntries else {
-                        throw HostSettingsError(owner.jobOptionsReadError ?? "Could not read the host's job defaults.")
+                        throw HostSettingsError(owner.jobOptionsReadError ?? "Could not read the manager's job defaults.")
                     }
                     if let error = current.jobOptionsReadError { throw HostSettingsError(error) }
                     if current.jobOptions == desired { return (current, nil) }
@@ -1548,7 +1548,7 @@ final class PairedMacs: MacList {
         await settings.restart(on: mac.name) { try await self.requestSettings(request, from: mac) }
     }
 
-    /// Changes a Mac's settings for a dashboard, and shows the result in this host's pane for the Mac as well.
+    /// Changes a Mac's settings for a dashboard, and shows the result in this manager's pane for the Mac as well.
     func relay(_ request: HostSettingsRequest, to id: HostPairing.ID) async throws -> HostSettingsReport {
         guard let mac = mac(id), let settings = settings[id] else {
             throw HostLinkError.unreachable("The Mac is no longer paired.")
@@ -1591,7 +1591,7 @@ final class PairedMacs: MacList {
             settings[host.id]?.lastRuns.distributions = report.runs.filter { $0.stage.inProgress }
             return report
         } catch let error as HostLinkError {
-            // A host that predates cancellation closes the connection when decoding the request.
+            // A manager that predates cancellation closes the connection when decoding the request.
             if case .cancel(let id) = request, error.isConnectionFailure,
                let report = try? await distribution(.list, on: host),
                let notice = report.runs.first(where: { $0.id == id })?.cancellationNotice {
@@ -1635,11 +1635,11 @@ final class PairedMacs: MacList {
         return try await send(request, to: mac, at: endpoint, timeout: request.replyTimeout).settingsReport()
     }
 
-    /// Starts the host's GitHub sign-in and, once GitHub issued its code, opens GitHub's page for it in this Mac's
+    /// Starts the manager's GitHub sign-in and, once GitHub issued its code, opens GitHub's page for it in this Mac's
     /// browser.
     func signIn(to id: HostPairing.ID) async {
         guard let mac = mac(id), let settings = settings[id], var report = await changeGitHub(.signIn, of: id) else { return }
-        // The host answers before GitHub issues the code, so the sign-in can be cancelled while it waits.
+        // The manager answers before GitHub issues the code, so the sign-in can be cancelled while it waits.
         while report.isConnecting, report.signInCode == nil {
             let changeCount = settings.changeCount
             do {
@@ -1666,18 +1666,18 @@ final class PairedMacs: MacList {
     }
     func reloadRepositories(of id: HostPairing.ID) async { await changeGitHub(.reloadRepositories, of: id) }
 
-    /// Sends explicit edits, or asks the host to retry registration against its current saved selection.
+    /// Sends explicit edits, or asks the manager to retry registration against its current saved selection.
     func applyRepositorySelection(_ selection: RepositoryEdits?, of id: HostPairing.ID) async {
         await changeGitHub(selection.map(GitHubRequest.editRepositories) ?? .retryPrivateRunnerRegistration, of: id)
     }
 
-    /// Opens the page that chooses the repositories of the host's GitHub App, in this Mac's browser.
+    /// Opens the page that chooses the repositories of the manager's GitHub App, in this Mac's browser.
     func addRepositories(to id: HostPairing.ID) {
         guard let settings = settings[id], let url = settings.github?.installationURL else { return }
         settings.githubError = openURL(url) ? nil : "Could not open your browser."
     }
 
-    /// Sends a change to a host's GitHub settings and shows the settings that the host answers with.
+    /// Sends a change to a manager's GitHub settings and shows the settings that the manager answers with.
     @discardableResult
     private func changeGitHub(_ request: GitHubRequest, of id: HostPairing.ID) async -> GitHubReport? {
         guard let mac = mac(id), let settings = settings[id], !settings.isChangingGitHub else { return nil }
@@ -1704,7 +1704,7 @@ final class PairedMacs: MacList {
         return try await send(request, to: mac, at: endpoint, timeout: request.replyTimeout).githubReport()
     }
 
-    /// Sends a request about the Macs that a host manages, for the dashboard that shows the host.
+    /// Sends the dashboard’s request for information about managed runners.
     func requestManagedMacs(_ request: ManagedMacsRequest, from id: HostPairing.ID) async throws -> ManagedMacsReport {
         guard let mac = mac(id) else { throw HostLinkError.unreachable("The Mac is no longer paired.") }
         guard let endpoint = endpoints[id] else { throw notFound(mac) }
@@ -1771,12 +1771,12 @@ final class PairedMacs: MacList {
 
     private static func remainingAccess(for role: PairingRole) -> String {
         switch role {
-        case .manager: "It accepts this Mac as its managing host until you choose Stop Management on it."
+        case .manager: "It accepts this Mac as its manager until you choose Stop Management on it."
         case .dashboard: "It accepts this Mac as a dashboard until you remove this Mac under Dashboards on it."
         }
     }
 
-    /// The host sends the pairing outcome and any unrelated settings errors in a single message, in that order.
+    /// The manager sends the pairing outcome and any unrelated settings errors in a single message, in that order.
     static func removalNotice(for runner: String, in message: String) -> String? {
         let missingKey = missingKeyNotice(on: runner, role: .manager)
         if message.hasPrefix(missingKey) { return missingKey }
@@ -1940,7 +1940,7 @@ extension HostLinkRequest {
         case .repositoryEntries, .distribution, .buildArchive, .archiveChunk, .actions, .settings, .syncJobOptions, .github, .runnerAdmission, .retirePublicRunner, .publicRepositories, .publicRunner, .publicRunnerReport, .fetchPackage, .packageData, .packageEnd:
             PairedMacs.changeTimeout
         case .macs(let request):
-            // The host reads or changes one of its Macs before it answers, within its own time limits.
+            // The manager reads or changes one of its Macs before it answers, within its own time limits.
             switch request {
             case .read(refreshing: nil), .discover, .pair, .confirmCode, .cancelPairing: HostLink.requestTimeout
             case .read, .listRunners: HostLink.requestTimeout * 3

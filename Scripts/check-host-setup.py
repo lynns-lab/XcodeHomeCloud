@@ -174,7 +174,7 @@ with tempfile.TemporaryDirectory(prefix="Host storage permissions ") as temporar
     storage = root / "Selected parent"
     storage.mkdir(mode=0o750)
     parent_mode = stat.S_IMODE(storage.stat().st_mode)
-    unconfigured = "Host storage is not configured."
+    unconfigured = "Storage is not configured on this Mac."
     check_storage_read(home, None, unconfigured)
     assert storage_text(home, stderr=subprocess.STDOUT).stdout.splitlines()[0] == unconfigured
     reader, writer = os.pipe()
@@ -259,7 +259,7 @@ let package = Package(name: "Probe", products: [.library(name: "Probe", targets:
     transport.write_text('#!/bin/sh\nprintf "%s\\n" "$FIXTURE_GIT_FAILURE" >&2\nexit 128\n')
     transport.chmod(0o700)
     ext_command = str(transport).replace("%", "%%").replace(" ", "% ")
-    # This temporary installation has no running settings service, even on a Mac with its own host.
+    # This temporary installation has no running settings service, even on a Mac running XcodeHomeRunner.
     pool = root / "pool"
     subprocess.run([str(executable), "pool", "configure", "--pool-directory", str(pool),
                     "--maximum-concurrent-jobs", "1"], check=True, capture_output=True)
@@ -398,7 +398,7 @@ let package = Package(name: "{name}", products: [.library(name: "{name}", target
         head = subprocess.check_output(["git", "ls-remote",
                                         "https://github.com/OwNeR/NewPackage.git", "HEAD"], cwd=root, env=offline)
         assert head.split() == [expected, b"HEAD"], head
-        assert not marker.exists(), "A hosted fetch opened an authentication prompt"
+        assert not marker.exists(), "A package fetch on the runner opened an authentication prompt"
         command = native / "git-check-toolchain"
         command.write_text("#!/bin/sh\necho selected\n")
         command.chmod(0o700)
@@ -472,8 +472,8 @@ with tempfile.TemporaryDirectory(prefix="Hosted CLI unavailable storage ") as te
              "--destination", "platform=macOS,arch=arm64", "--", "-jobs", "2"]
     storage.rename(offline)
     failure = subprocess.run(build, env=environment, capture_output=True, timeout=HANG_LIMIT)
-    assert failure.returncode != 0, "A hosted operation accepted its unavailable storage parent"
-    assert not storage.exists(), "A hosted operation recreated its unavailable storage parent"
+    assert failure.returncode != 0, "A job accepted its unavailable storage parent"
+    assert not storage.exists(), "A job recreated its unavailable storage parent"
     assert not list((offline / "Build").iterdir())
     assert storage_status(home) == layout
     offline.rename(storage)
@@ -500,7 +500,7 @@ with tempfile.TemporaryDirectory(prefix="Hosted CLI unavailable storage ") as te
         queued = subprocess.Popen(build[:-3] + pool_arguments + build[-3:], env=environment,
                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         wait_for(lambda: pool_status()["waitingJobCount"] == 1,
-                 "Hosted operation did not wait for the pool")
+                 "The job did not wait for the pool")
         assert queued.poll() is None
         assert not list((storage / "Build").iterdir())
         storage.rename(offline)
@@ -655,7 +655,7 @@ int main(int argc, char **argv) {
     build = [str(executable), "build", "--package", str(package), "--scheme", "BuildProbe",
              "--destination", "platform=macOS,arch=arm64", "--", "-jobs", "2"]
     missing_configuration = subprocess.run(build, env=hosted_environment, capture_output=True, text=True, timeout=HANG_LIMIT)
-    assert missing_configuration.returncode != 0, "A hosted operation initialized an unconfigured pool"
+    assert missing_configuration.returncode != 0, "A job initialized an unconfigured pool"
     subprocess.run([str(executable), "pool", "configure", "--pool-directory", str(host / "Pool"),
                     "--maximum-concurrent-jobs", "4"], env=environment, check=True, capture_output=True)
     shutil.rmtree(storage / "Build")
@@ -731,7 +731,7 @@ int main(int argc, char **argv) {
                                     env=environment, check=True, capture_output=True, text=True).stdout)["configuration"]["maximumConcurrentJobs"] == 1
     assert service_markers[1].read_text()
     assert service_markers[0].read_text() == saved_service_launches
-    # A saved Xcode is for hosted operations that name none. DEVELOPER_DIR and --developer-directory come first.
+    # A saved Xcode is for jobs that name none. DEVELOPER_DIR and --developer-directory come first.
     missing_xcode = root / "Missing Xcode/Contents/Developer"
     settings_command = [str(executable), "host", "settings"]
     saved_xcode = json.loads(subprocess.run(
@@ -1019,7 +1019,7 @@ exec /bin/bash "$XRK_FIXTURE_ENABLE_SCRIPT" "$@"
         subprocess.run([str(storage_probe), "request", str(home), str(target)],
                        check=True, capture_output=True, text=True, timeout=HANG_LIMIT)
 
-    # Registration owns storage from layout selection through publishing its host marker.
+    # Registration owns storage from layout selection through publishing its registration marker.
     first_home = root / "registration-first-home"
     source = root / "Registration first source"
     target = root / "Registration first target"
@@ -1186,7 +1186,7 @@ with tempfile.TemporaryDirectory(prefix="RunnerHost installer ") as temporary:
            "LAUNCHCTL_LOG": str(launchctl_log)}
     runners = home / "Library/XcodeRunnerKit/runners"
     host = home / "Library/Application Support/XcodeRunnerKit"
-    # A host set up by an earlier version has a separately installed CLI.
+    # An older installation has a separately installed CLI.
     (host / "bin").mkdir(parents=True)
     (host / "bin/xcode-runner").write_text("separate CLI")
     (host / "bin/xcode-runner.commit").write_text("earlier source\n")
@@ -1205,7 +1205,7 @@ with tempfile.TemporaryDirectory(prefix="RunnerHost installer ") as temporary:
     assert plist["AssociatedBundleIdentifiers"] == ["lynnpd.xcodehomerunner"]
     assert plist["ProgramArguments"] == [str(applications.resolve() / "XcodeHomeRunner.app/Contents/MacOS/XcodeHomeRunner"), "--host", "--settings-service"]
     assert plist["MachServices"] == {"lynnpd.xcodehomerunner.settings": True}
-    # Without a type, launchd runs the host, its runners, and their builds at a lowered priority.
+    # Without a type, launchd runs XcodeHomeRunner, its runners, and their builds at a lowered priority.
     assert plist["ProcessType"] == "Interactive"
     assert (applications / "XcodeHomeRunner.app/Contents/Resources/HostSetup/install-github-runner.sh").read_text() == "first setup script"
     installed_cli = applications.resolve() / "XcodeHomeRunner.app/Contents/Helpers/xcode-runner"
@@ -1253,4 +1253,4 @@ with tempfile.TemporaryDirectory(prefix="RunnerHost installer ") as temporary:
     assert failure.returncode != 0 and b"certificate signing identity" in failure.stderr
     assert (applications / "XcodeHomeRunner.app/Contents/MacOS/XcodeHomeRunner").read_text() == "updated executable"
 
-print("PASS: unified storage, serialized initial selection and runner registration/startup migration, unavailable parent rejection at setup and admitted execution, saved and per-operation build service selection, a saved Xcode behind DEVELOPER_DIR and --developer-directory, explicit overrides, managed directory recovery and permissions, existing data preservation, cleanup, physical runner work paths, common-host opt-in, app and bundled CLI installation, migration from the previous host name and a separate CLI, and signature requirements")
+print("PASS: unified storage, serialized initial selection and runner registration/startup migration, unavailable parent rejection at setup and admitted execution, saved and per-operation build service selection, a saved Xcode behind DEVELOPER_DIR and --developer-directory, explicit overrides, managed directory recovery and permissions, existing data preservation, cleanup, physical runner work paths, runner service opt-in, app and bundled CLI installation, migration from the previous app name and a separate CLI, and signature requirements")

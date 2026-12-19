@@ -4,26 +4,25 @@ import Subprocess
 import XcodeRunnerHostProtocol
 import XcodeRunnerHostSupport
 
-/// Makes this Mac, which only shows a dashboard, a runner of a host that the dashboard shows: it installs the host
-/// from this app, has it wait for a managing host, and allows the pairing that the sheet starts.
+/// Sets up the dashboard as a runner, starts the local service and pairs it with the manager.
 @MainActor @Observable
 final class ThisMacSetup {
     enum Phase: Equatable {
-        /// This Mac has no host, and the sheet offers to set one up.
+        /// The sheet offers to install the service.
         case offered
         case installing
-        /// The host on this Mac waits for a managing host, so the sheet lists this Mac.
+        /// The sheet lists this Mac while it waits for a manager.
         case waiting
-        /// The host on this Mac stopped waiting before a host paired with it.
+        /// The wait ended before a manager paired with this Mac.
         case ended
-        /// A host manages this Mac.
+        /// This Mac is paired with its manager.
         case managed
         case failed(String)
     }
 
-    /// Settings and the Add Mac sheet share the installation and the host's current pairing state.
+    /// Settings and the Add Runner sheet share the installation and the service's current pairing state.
     private static var started: ThisMacSetup?
-    /// Whether the host is installed, by this setup.
+    /// Whether this setup installed the service.
     private var isInstalled = false
 
     private(set) var phase: Phase
@@ -34,9 +33,9 @@ final class ThisMacSetup {
     private let hasHost: @MainActor () -> Bool
 
     /// - Parameters:
-    ///   - install: Installs the host on this Mac and starts it.
-    ///   - pairing: Asks this Mac's host about its pairings, or to change them.
-    ///   - hasHost: Whether this Mac has a host now, which the person can have installed since the sheet offered to.
+    ///   - install: Installs the service on this Mac and starts it.
+    ///   - pairing: Asks the local service about its pairings, or to change them.
+    ///   - hasHost: Whether the service is installed, including installations made while the sheet was open.
     init(
         install: @escaping @MainActor () async throws -> Void = ThisMacSetup.runInstaller,
         pairing: @escaping @MainActor (HostPairingRequest) async throws -> HostPairingReport = { try await HostControl.pairing($0) },
@@ -48,8 +47,7 @@ final class ThisMacSetup {
         phase = .offered
     }
 
-    /// The setup for a sheet that pairs a Mac for a host to manage, on a Mac that has no host yet. `nil` on a Mac
-    /// with a host, which pairs from its own settings.
+    /// Offers setup in Add Runner only on a dashboard. Macs with the service already installed pair in Settings.
     static func forSheet(role: PairingRole) -> ThisMacSetup? {
         guard role == .manager else { return nil }
         if let started { return started }
@@ -65,7 +63,7 @@ final class ThisMacSetup {
         return script.flatMap { FileManager.default.fileExists(atPath: $0.path(percentEncoded: false)) ? $0 : nil }
     }
 
-    /// Installs the host and has it wait for a managing host.
+    /// Installs the service and has it wait for a manager.
     func start() {
         switch phase {
         case .installing, .waiting, .managed: return
@@ -75,7 +73,7 @@ final class ThisMacSetup {
         updates.stop()
         Task {
             do {
-                // Installing again would stop a host that runs, with its jobs.
+                // Reinstalling would stop the service and its active jobs.
                 if !isInstalled, !hasHost() { try await install() }
                 isInstalled = true
                 try await waitForManager()
@@ -120,7 +118,7 @@ final class ThisMacSetup {
         stopIfHidden()
     }
 
-    /// Has the host wait for a managing host. The host that launchd just started takes a moment to answer.
+    /// Has the service wait for a manager. The service that launchd just started takes a moment to answer.
     private func waitForManager() async throws {
         let deadline = ContinuousClock.now + .seconds(30)
         while true {
@@ -134,11 +132,10 @@ final class ThisMacSetup {
         }
     }
 
-    /// Allows the pairing on this Mac's host if it shows `code`, the code that the sheet shows for the host that
-    /// pairs. The person compared nothing by eye, because both codes are on this Mac.
+    /// The local service compares the manager’s code with its own because both appear on this Mac.
     func allowPairing(showing code: String) async throws {
         guard phase == .waiting else { return }
-        // The host shows its code a moment after the sheet shows the other one.
+        // The service shows its code a moment after the sheet shows the other one.
         let deadline = ContinuousClock.now + .seconds(15)
         while try await pairing(.read).window?.code == nil, ContinuousClock.now < deadline {
             try await Task.sleep(for: .milliseconds(300))
@@ -146,14 +143,14 @@ final class ThisMacSetup {
         do {
             _ = try await pairing(.confirm(code: code))
         } catch {
-            // The host stops waiting when it refuses, and the sheet offers to have it wait again.
+            // The service stops waiting when it refuses, and the sheet offers to have it wait again.
             await refresh()
             throw error
         }
     }
 
-    /// Runs the installer in this app, which copies the app to the person's Applications folder, writes the host's
-    /// LaunchAgent, and starts the host. It needs no administrator.
+    /// Runs the installer in this app, which copies the app to the person's Applications folder, writes the service's
+    /// LaunchAgent, and starts the service. It needs no administrator.
     static func runInstaller() async throws {
         guard let installer else { throw HostSettingsError("This copy of XcodeHomeRunner has no installer.") }
         let result = try await Subprocess.run(

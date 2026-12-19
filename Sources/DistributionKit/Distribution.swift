@@ -3,7 +3,7 @@ import Foundation
 import Observation
 import XcodeRunnerHostProtocol
 
-/// Shared metadata only. Key material is kept separately on the managing host.
+/// Shared metadata only. Key material is kept separately on the manager.
 package struct SigningEnvironment: Codable, Equatable, Sendable, Identifiable {
     package let id: Int
     package var revision = UUID()
@@ -124,7 +124,7 @@ package struct DistributionRun: Codable, Identifiable, Sendable {
         if supportsCancellation == false, let runner {
             return "Update XcodeHomeRunner on \(runner) to cancel this archive."
         }
-        return "Update XcodeHomeRunner on the managing Mac to cancel this archive."
+        return "Update XcodeHomeRunner on the manager to cancel this archive."
     }
     package var expires: Date { created.addingTimeInterval(Double(plan.environment.retentionDays) * 86_400) }
     package var canUpload: Bool { !removed && (stage == .archived || stage == .failed) && digest != nil }
@@ -237,7 +237,7 @@ package final class DistributionManager {
     @ObservationIgnored private var starting: [UUID: (plan: UUID, dashboard: UUID)] = [:]
     private let service: any DistributionService
 
-    /// A start still needs its dashboard while the host checks the commit and build number.
+    /// A start still needs its dashboard while the manager checks the commit and build number.
     package func preparingArchiveCount(for dashboard: UUID? = nil) -> Int {
         guard !starting.isEmpty else { return 0 }
         // A retry can overlap the original request, even after one of them has saved the run.
@@ -293,7 +293,7 @@ package final class DistributionManager {
             }
             try configure(entry)
         } catch {
-            let message = "\(error.localizedDescription) Check for imported identities and profiles on the managing Mac."
+            let message = "\(error.localizedDescription) Check for imported identities and profiles on the manager."
             if update.apiKey != nil {
                 do {
                     if let backup { try store.write(backup) } else { try store.remove() }
@@ -341,7 +341,7 @@ package final class DistributionManager {
 
     private func requireDashboard(_ id: UUID, settings: any DistributionHost) throws {
         guard settings.authorizesDashboard(id) else {
-            throw HostSettingsError("The managing host or dashboard pairing changed.")
+            throw HostSettingsError("The manager or dashboard pairing changed.")
         }
     }
 

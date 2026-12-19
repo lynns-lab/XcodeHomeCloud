@@ -131,7 +131,7 @@ public struct XcodeBuildFailure: Error, LocalizedError {
     /// The error that stopped the operation. A nonzero exit has no underlying error.
     public let underlyingError: (any Error)?
     /// Failures closing the log, cleaning up or deleting a Simulator, or
-    /// releasing host locks after the operation, in the order they occurred.
+    /// releasing runner locks after the operation, in the order they occurred.
     public let cleanupErrors: [any Error]
 
     init(result: XcodeBuildResult? = nil, underlyingError: (any Error)? = nil, cleanupErrors: [any Error] = []) {

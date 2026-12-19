@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check MCP discovery and settings updates against an isolated host directory."""
+"""Check MCP discovery and settings updates against an isolated installation directory."""
 import argparse
 import json
 import os

@@ -18,6 +18,9 @@ struct ActionJobGraph: Codable, Equatable, Sendable {
     var notice: String? {
         guard let reason else { return nil }
         let message = jobs.isEmpty ? "Dependencies are unavailable." : "Some dependencies are unavailable."
+        if reason == GitHubClient.WorkflowFailure.unavailable.rawValue {
+            return "\(message) The manager couldn’t read the workflow file from GitHub."
+        }
         return "\(message) \(reason)"
     }
 
@@ -67,7 +70,7 @@ struct ActionJobGraph: Codable, Equatable, Sendable {
             Job(id: $0.id, jobIDs: matches[$0.id] ?? (uncertain.contains($0.id) ? nil : []), needs: $0.needs)
         }
         let partial = nodes.contains { $0.jobIDs == nil } || matches.values.reduce(0) { $0 + $1.count } != jobs.count
-        return Self(jobs: nodes, reason: partial ? "The host couldn’t match every job name uniquely." : nil)
+        return Self(jobs: nodes, reason: partial ? "The manager couldn’t match every job name uniquely." : nil)
     }
 }
 

@@ -8,11 +8,11 @@ To build the distribution app, sign in to Xcode with the team’s Developer ID A
 bash Scripts/build-runner-host.sh TEAM_ID .build/RunnerHost
 ```
 
-Distribute `.build/RunnerHost/XcodeHomeRunner.app`. It includes the CLI, host installer and first-launch helper.
+Distribute `.build/RunnerHost/XcodeHomeRunner.app`. It includes the CLI, service installer and first-launch helper.
 
 ## Tests
 
-[CI](../.github/workflows/native-ci.yml) runs the package tests and checks the CLI and host app. For changes to Simulator leasing, cleanup or iOS destinations, also run the device checks.
+[CI](../.github/workflows/native-ci.yml) runs the package tests and checks the CLI and XcodeHomeRunner. For changes to Simulator leasing, cleanup or iOS destinations, also run the device checks.
 
 ```sh
 swift build -c release --product xcode-runner

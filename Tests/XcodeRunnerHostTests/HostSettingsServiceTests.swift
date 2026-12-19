@@ -46,11 +46,11 @@ struct HostSettingsServiceTests {
         #expect(try service.pool.configuration()?.maximumConcurrentJobs == 3)
     }
 
-    @Test func runnerLabelsAndPauseAreSettingsThatTheRunningHostApplies() async throws {
+    @Test func runnerLabelsAndPauseAreSettingsThatTheRunningServiceApplies() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let installation = HostInstallation(homeDirectory: root)
-        // The host saves what it takes, and refuses what it cannot apply now.
+        // The service saves what it takes, and refuses what it cannot apply now.
         let service = HostSettingsService(installation: installation, hostRequest: { request in
             switch request {
             case .getVMCapacity: return .vmCapacity(0)
@@ -58,7 +58,7 @@ struct HostSettingsServiceTests {
                 try installation.saveRunnerLabels(labels)
                 return .saved
             case .setPaused:
-                throw HostSettingsError("The host is stopping.")
+                throw HostSettingsError("The service is stopping.")
             default:
                 return .repositories(.init(selectedRepositoryIDs: [], choices: []))
             }
@@ -79,13 +79,13 @@ struct HostSettingsServiceTests {
         let disable = try #require(unavailable.settings.first { $0.key == "vmCount" })
         #expect(disable.editable && disable.constraints["maximum"] == .integer(0))
 
-        // Without the running host the saved values are still read, and the catalog says that they cannot be changed.
+        // Without the running service the saved values are still read, and the catalog says that they cannot be changed.
         let stopped = await HostSettingsService(installation: installation, hostRequest: { _ in
-            throw HostSettingsError("Host unavailable.")
+            throw HostSettingsError("Service unavailable.")
         }).getSettings(scope: .runnerLabels)
         let labels = try #require(stopped.settings.first)
         #expect(labels.value == .array([.string("fast")]))
-        #expect(!labels.editable && labels.unavailableReason == "Host unavailable.")
+        #expect(!labels.editable && labels.unavailableReason == "Service unavailable.")
     }
 
     @Test func synchronizationFailureReportsSavedRepositorySelection() async throws {
@@ -141,7 +141,7 @@ struct HostSettingsServiceTests {
         let saved = try await service.update(.xcode(developerDirectory: "/Applications/Xcode.app/Contents/Developer/"))
         #expect(saved.settings.first?.value == .string("/Applications/Xcode.app/Contents/Developer"))
         #expect(try installation.developerDirectory() == xcode.developerDirectory)
-        // Hosted operations read the saved Xcode from the host root that their job names.
+        // Jobs read the saved Xcode from the installation root that their job names.
         let hosted = try HostInstallation.hostedConfiguration(environment: [
             "XCODE_RUNNER_HOST_ROOT": installation.hostRoot.path(percentEncoded: false),
             "XCODE_RUNNER_HOST_STORAGE_DIRECTORY": root.appending(path: "Storage").path(percentEncoded: false),
@@ -160,12 +160,12 @@ struct HostSettingsServiceTests {
         try FileManager.default.createDirectory(at: installation.hostRoot, withIntermediateDirectories: true)
         try Data(#"{"repositories":[{"id":7,"full_name":"owner/Project"}]}"#.utf8)
             .write(to: installation.hostRoot.appending(path: "github-host.json"))
-        let service = HostSettingsService(installation: installation, hostRequest: { _ in throw HostSettingsError("Host unavailable.") })
+        let service = HostSettingsService(installation: installation, hostRequest: { _ in throw HostSettingsError("Service unavailable.") })
         let snapshot = await service.getSettings(scope: .githubRepositories)
         let item = try #require(snapshot.settings.first)
         #expect(item.value == .array([.integer(7)]))
         #expect(!item.editable)
-        #expect(item.unavailableReason == "Host unavailable.")
+        #expect(item.unavailableReason == "Service unavailable.")
         #expect(item.readError == nil)
     }
 

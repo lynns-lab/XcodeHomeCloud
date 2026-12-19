@@ -114,7 +114,7 @@ final class VMStorage {
 
     func request(_ path: String) throws {
         guard pending == nil else { throw HostSettingsError("A VM storage change is already in progress.") }
-        guard path.hasPrefix("/"), !path.utf8.contains(0) else { throw HostSettingsError("Enter an absolute folder path on the runner Mac.") }
+        guard path.hasPrefix("/"), !path.utf8.contains(0) else { throw HostSettingsError("Enter an absolute folder path on the runner.") }
         let requested = URL(filePath: path, directoryHint: .isDirectory).standardizedFileURL
         guard requested.path != directory.path else { return }
         let url = Self.newDirectory(requested)

@@ -75,7 +75,7 @@ struct HostPairingReport: Codable, Equatable, Sendable {
 /// The dashboard's pairing without its key. The existing report format also lists pairings to remove during migration.
 struct DashboardPairingReport: Codable, Equatable, Sendable {
     let hosts: [HostPairingReport.Mac]
-    /// What the last change left to do on a host, or why it failed.
+    /// What the last change left to do on a service, or why it failed.
     let message: String?
 
     @MainActor init(_ hosts: PairedMacs) {
@@ -93,7 +93,7 @@ extension HostSettingsModel {
             break
         case .allow(let role):
             if role == .manager, !canAllowManagement {
-                throw HostSettingsError("\(HostPane.macName) manages other Macs. Remove them to let another Mac manage this one.")
+                throw HostSettingsError("Remove all runners managed by \(HostPane.macName) before pairing it with another manager.")
             }
             try management.waitToPair(as: role)
         case .confirm(let code):
@@ -126,7 +126,7 @@ extension HostSettingsModel {
             }
         case .stopManagement:
             guard management.manager != nil else {
-                throw HostSettingsError("\(HostPane.macName) is not managed by another Mac.")
+                throw HostSettingsError("\(HostPane.macName) has no paired manager.")
             }
             await management.stopManagement()
             guard management.manager == nil else {

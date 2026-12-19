@@ -1,6 +1,6 @@
 import Foundation
 
-/// The GitHub App that hosts sign in through and that users install on their repositories.
+/// The GitHub App that managers sign in through and that users install on their repositories.
 struct GitHubApp: Equatable, Sendable {
     let clientID: String
     let slug: String

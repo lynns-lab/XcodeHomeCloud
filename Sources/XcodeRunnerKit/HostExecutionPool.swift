@@ -380,7 +380,7 @@ public struct HostExecutionPool: Sendable {
         }
     }
 
-    /// Holds a host slot until the operation, including its cleanup, finishes.
+    /// Holds an execution slot until the operation, including its cleanup, finishes.
     ///
     /// Waiting is cancellable. Lock or configuration failures never bypass
     /// the limit. Processes use kernel locks, so no stale PID files are needed.
@@ -466,8 +466,8 @@ public struct HostExecutionPool: Sendable {
         }
     }
 
-    /// An execution slot held while a host receives a checkout and runs the CLI. The CLI inherits
-    /// the lock so that it keeps its slot even if the host exits.
+    /// An execution slot held while a runner receives a checkout and runs the CLI. The CLI inherits
+    /// the lock so that it keeps its slot even if the runner exits.
     package struct Reservation: Sendable {
         fileprivate let handle: FileHandle
         package let workload: RunnerWorkload
@@ -560,7 +560,7 @@ public struct HostExecutionPool: Sendable {
         return URL(filePath: String(decoding: path.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self))
     }
 
-    /// A direct submission may reserve any of this host's queues. Validate the descriptor in the owning pool.
+    /// A direct submission may reserve any of this runner's queues. Validate the descriptor in the owning pool.
     package func useHostedSlot(_ descriptor: Int32) throws {
         let directory = try Self.slotFile(descriptor).deletingLastPathComponent().standardizedFileURL.path
         guard let owner = RunnerWorkload.allCases.map({ $0.pool(in: self) }).first(where: { $0.directory.standardizedFileURL.path == directory }) else {
@@ -586,7 +586,7 @@ public struct HostExecutionPool: Sendable {
         }
     }
 
-    // The host owns the guest lock through teardown, including boot and idle time. The job
+    // The runner owns the guest lock through teardown, including boot and idle time. The job
     // lock protects a GitHub handoff from preemption. Both survive a live change of sharing mode.
     package struct VMReservation: Sendable {
         fileprivate let handle: FileHandle
@@ -691,7 +691,7 @@ public struct HostExecutionPool: Sendable {
         }
     }
 
-    /// The coordinator lock serializes appends and rotation across the host and standalone CLI processes.
+    /// The coordinator lock serializes appends and rotation across the runner and standalone CLI processes.
     private func recordSlot(for waiter: Waiter, index: Int) {
         struct Admission: Encodable {
             let requestedAt: Date
@@ -953,7 +953,7 @@ struct CleanupOutcome<Value: Sendable>: Sendable {
     var cleanupErrors: [any Error] = []
 }
 
-/// Failures releasing a host slot, with any preceding operation failure preserved.
+/// Failures releasing an execution slot, with any preceding operation failure preserved.
 public struct HostExecutionCleanupFailure: Error, LocalizedError {
     public let operationError: (any Error)?
     public let cleanupErrors: [any Error]
@@ -970,6 +970,6 @@ public struct HostExecutionCleanupFailure: Error, LocalizedError {
     public var errorDescription: String? {
         let original = operationError.map { "Operation failed: \($0.localizedDescription) " } ?? ""
         let cleanup = cleanupErrors.map(\.localizedDescription).joined(separator: " ")
-        return original + "Releasing the host execution lock failed: \(cleanup)"
+        return original + "Releasing the execution lock failed: \(cleanup)"
     }
 }

@@ -70,7 +70,7 @@ package struct CompilationCacheMaintenance: Sendable {
             && key.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
     }
 
-    // Hosts can have a cache root linked to another volume. Links inside that
+    // Services can have a cache root linked to another volume. Links inside that
     // configured root are unrelated to the cache layout and are not traversed.
     private var resolvedDirectory: URL { Self.physicalDirectory(directory) }
 
@@ -86,7 +86,7 @@ package struct CompilationCacheMaintenance: Sendable {
         return try root.directories().filter(Self.isManagedNamespace)
     }
 
-    /// Watch the cache tree with one stream regardless of how many repositories the host serves.
+    /// Watch the cache tree with one stream regardless of how many repositories the service serves.
     @concurrent package func watchForObsoleteGenerations() async {
         enum Event: Hashable, Sendable {
             case rescan
@@ -252,7 +252,7 @@ package struct CompilationCacheMaintenance: Sendable {
         }
     }
 
-    /// The host calls this in its deletion helper, which can be interrupted between or during removals.
+    /// The service calls this in its deletion helper, which can be interrupted between or during removals.
     package func deleteStaged() throws {
         guard let root = try Directory.open(resolvedDirectory.path) else { return }
         do {
@@ -316,8 +316,8 @@ package struct CompilationCacheMaintenance: Sendable {
         return try body()
     }
 
-    /// Storage is prepared before the new host starts maintenance. Also fence a CLI
-    /// or deletion helper that was still running after the old host stopped.
+    /// Storage is prepared before the new service starts maintenance. Also fence a CLI
+    /// or deletion helper that was still running after the old service stopped.
     package static func copyCache(from source: URL, to destination: URL) throws {
         guard let root = try Directory.open(source.path) else { throw fileError("CompilationCache", code: ENOENT) }
         try root.withDirectoryLock(LOCK_EX) {

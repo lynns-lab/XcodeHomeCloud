@@ -14,14 +14,14 @@ import XcodeRunnerKit
 struct HostOptions: ParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "XcodeHomeRunner",
-        abstract: "Host opted-in GitHub Actions runners in a macOS menu bar app, or connect a dashboard to its host."
+        abstract: "Manage GitHub Actions runners, run jobs, or connect a dashboard to a manager."
     )
 
     @Option(help: .hidden) var homeDirectory: String?
-    /// Runs the menu bar host. The installed LaunchAgent passes this; opening the app without it shows a dashboard.
+    /// Runs the XcodeHomeRunner service. The installed LaunchAgent passes this; opening the app without it shows a dashboard.
     @Flag(help: .hidden) var host = false
     @Flag(help: .hidden) var settingsService = false
-    /// The embedded app has access to its pairing in the Keychain. The CLI needs only the managing host's ID.
+    /// The embedded app has access to its pairing in the Keychain. The CLI needs only the manager's ID.
     @Option(help: .hidden) var jobOptionsOwner: String?
     @Option(help: .hidden) var fetchPackage: String?
     @Option(help: .hidden) var packageManager: String?
@@ -40,8 +40,8 @@ struct HostOptions: ParsableCommand {
     @Option(help: .hidden) var repositoryEnvironment: String?
     /// Additional checkout paths sent by the dashboard, alongside Git's file selection.
     @Option(help: .hidden) var includePath: [String] = []
-    /// Reads or changes a host as `operation` says. `xcode-runner host` starts the app with this for the commands that
-    /// send a host what its window sends it.
+    /// Reads or changes a service as `operation` says. `xcode-runner host` starts the app with this for the commands that
+    /// send a service what its window sends it.
     @Flag(help: .hidden) var control = false
     /// An `xcode-runner` command and its options, after `--`.
     @Argument(parsing: .postTerminator, help: .hidden) var operation: [String] = []
@@ -85,12 +85,12 @@ struct HostOptions: ParsableCommand {
     }
 }
 
-/// The host app's entry point. The app target calls `main()` from its `main.swift`.
+/// The app's entry point. The app target calls `main()` from its `main.swift`.
 public enum RunnerHostApplication {
-    /// Runs the menu bar host when launched with `--host`, a runner service helper when launched with
-    /// `--service-directory`, a build or test on another Mac's host when launched with `--run-on-host`, and a command
-    /// that reads or changes a host when launched with `--control`. Opened without them, the app starts the host that
-    /// the installer set up on this Mac, or opens the dashboard for its paired host when this Mac has none.
+    /// Runs the XcodeHomeRunner service when launched with `--host`, a runner service helper when launched with
+    /// `--service-directory`, a build or test through the paired manager when launched with `--run-on-host`, and a command
+    /// that reads or changes a service when launched with `--control`. Opened without them, the app starts the service that
+    /// the installer set up on this Mac, or opens the dashboard for its paired manager when this Mac has none.
     @MainActor public static func main() {
         main(authorization: nil, transport: { try await URLSession.shared.data(for: $0) })
     }
@@ -103,7 +103,7 @@ public enum RunnerHostApplication {
             let options = try HostOptions.parse(HostOptions.ownArguments(in: Array(CommandLine.arguments.dropFirst())))
             if let json = options.fetchPackage {
                 guard let id = options.packageManager, let manager = UUID(uuidString: id), let root = options.packageRoot else {
-                    throw ValidationError("A package fetch requires its managing host and installation.")
+                    throw ValidationError("A package fetch requires a manager and an XcodeHomeRunner installation.")
                 }
                 let fetch = try JSONDecoder().decode(PackageFetch.self, from: Data(json.utf8))
                 Task {
@@ -122,7 +122,7 @@ public enum RunnerHostApplication {
             }
             if let cache = options.deleteObsoleteCompilationCache {
                 guard let parent = options.parentProcessID, parent == getppid() else {
-                    throw ValidationError("The compilation cache deletion helper requires its host's process ID.")
+                    throw ValidationError("The compilation cache deletion helper requires the service’s process ID.")
                 }
                 let source = DispatchSource.makeProcessSource(identifier: parent, eventMask: .exit, queue: .main)
                 source.setEventHandler { _exit(EXIT_SUCCESS) }
@@ -161,13 +161,13 @@ public enum RunnerHostApplication {
                     await HostControl.main(options.operation)
                     Darwin.exit(EXIT_SUCCESS)
                 }
-                // An interrupted command ends what it started on the host, such as a pairing, before it exits.
+                // An interrupted command ends what it started on the service, such as a pairing, before it exits.
                 let signals = [SIGINT, SIGTERM].map { number in
                     signal(number, SIG_IGN)
                     let source = DispatchSource.makeSignalSource(signal: number, queue: .main)
                     source.setEventHandler {
                         command.cancel()
-                        // A request that the host has not answered does not end with its task.
+                        // A request that the service has not answered does not end with its task.
                         let grace = options.operation.first == "vm" ? 60 : 3
                         DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(grace)) { Darwin.exit(128 + number) }
                     }
@@ -198,14 +198,14 @@ public enum RunnerHostApplication {
             if !options.host {
                 guard let label = Bundle.main.bundleIdentifier, hasInstalledHost(label, in: installation) else {
                     let application = NSApplication.shared
-                    // Only the pairings are kept, in the Keychain: a dashboard creates nothing under the host's folders.
+                    // Only the pairings are kept, in the Keychain: a dashboard creates nothing under the service's folders.
                     let dashboard = Dashboard(pairing: PairedMacs(dashboardOf: installation))
                     application.delegate = dashboard
                     withExtendedLifetime(dashboard) { application.run() }
                     return
                 }
-                // Leave AppKit launch and notification handling to the host process. If launchd cannot start
-                // its service, the host runs in this process without the settings service.
+                // The service process handles AppKit launch and notifications. If launchd cannot
+                // start it, this process takes over without the settings service.
                 if startInstalledHost(label) {
                     if options.homeDirectory == nil { DashboardLogin.retireLoginItemForHost() }
                     return
@@ -223,13 +223,13 @@ public enum RunnerHostApplication {
     }
 }
 
-/// Whether the installer set up a host for this user, which it does by writing the host's LaunchAgent.
+/// Whether the installer set up a service for this user, which it does by writing the service's LaunchAgent.
 func hasInstalledHost(_ label: String, in installation: HostInstallation) -> Bool {
     let agent = installation.homeDirectory.appending(path: "Library/LaunchAgents/\(label).plist")
     return FileManager.default.fileExists(atPath: agent.path(percentEncoded: false))
 }
 
-/// Asks launchd to start the installed host's service.
+/// Asks launchd to start the installed service.
 private func startInstalledHost(_ label: String) -> Bool {
     let launchctl = Process()
     launchctl.executableURL = URL(filePath: "/bin/launchctl")
@@ -304,7 +304,7 @@ private final class RunnerService {
             } catch {
                 print("Official runner service ended: \(error)")
             }
-            // The host reaps this helper and cleans its group. If the host died, this helper owns cleanup.
+            // The service reaps this helper and cleans its group. If the service died, this helper owns cleanup.
             fflush(nil)
             if getppid() != parent { kill(-getpgrp(), SIGKILL) }
             Darwin.exit(status)
@@ -596,7 +596,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
         self.logs = logs
         self.installation = installation
         guard let executable = Bundle.main.executableURL else {
-            throw ValidationError("Cannot locate the runner host executable.")
+            throw ValidationError("Cannot locate the XcodeHomeRunner executable.")
         }
         self.executable = executable
         try FileManager.default.createDirectory(at: logs, withIntermediateDirectories: true)
@@ -609,7 +609,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
             let code = errno
             close(lockDescriptor)
             throw NSError(domain: NSPOSIXErrorDomain, code: Int(code), userInfo: [
-                NSLocalizedDescriptionKey: "Another runner host already uses \(installation.hostRoot.path(percentEncoded: false))."
+                NSLocalizedDescriptionKey: "Another XcodeHomeRunner service already uses \(installation.hostRoot.path(percentEncoded: false))."
             ])
         }
         let settings = HostSettingsModel(installation: installation)
@@ -626,14 +626,14 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
         dashboardPairing = PairedMacs(dashboardOf: installation)
         settings.management.attachDashboard(dashboardPairing)
         super.init()
-        // Recover unfinished submissions as soon as this process owns the host.
+        // Recover unfinished submissions as soon as this process holds the installation lock.
         _ = settings.operations.history
         settings.github.queueTimeline = githubTimeline
         settings.github.enablePackageAccess(on: installation)
         if settingsService {
             settingsServer = HostSettingsServer(settings: settings)
-            // Only the installed LaunchAgent starts the host with its settings service, and launchd starts that host
-            // again after it exits unsuccessfully.
+            // Only the installed LaunchAgent enables the settings service. If XcodeHomeRunner exits
+            // unsuccessfully, launchd starts it again.
             settings.restartHost = { [weak self] in
                 guard let self else { return }
                 restartsAfterStopping = true
@@ -820,7 +820,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
                 catch { break }
             }
         }
-        print("Runner host started for \(installation.hostRoot.path(percentEncoded: false)).")
+        print("XcodeHomeRunner started for \(installation.hostRoot.path(percentEncoded: false)).")
     }
 
     private func waitForStorageForLaunch() async throws -> HostInstallation.Storage {
@@ -892,7 +892,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
                 } catch is CancellationError {
                     break
                 } catch {
-                    print("Runner host scan failed: \(error)")
+                    print("XcodeHomeRunner could not scan runner folders: \(error)")
                     settings.runnerScanError = "Could not refresh runner services: \(error.localizedDescription)"
                     do { try await Task.sleep(for: .seconds(2)) }
                     catch { break }
@@ -1003,7 +1003,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
         storageWarning?.cancel()
         Task {
             for runner in runners.values { runner.task.cancel() }
-            // Registration and management requests can both be waiting for a read from a managed Mac.
+            // Registration and management requests can both be waiting for a read from a managed runner.
             async let stopManagedMacs: Void = settings.managedMacs.shutDown()
             if let completion = vmShutdown {
                 do {
@@ -1012,7 +1012,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
                     }
                 } catch {
                     // Leave the registration records intact for the next launch if the manager is unreachable.
-                    print("VM cleanup did not finish before host shutdown.")
+                    print("VM cleanup did not finish before the service stopped.")
                 }
             }
             await settings.distribution.shutdown()
@@ -1027,7 +1027,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
                         for await _ in completion {} // The startup task closes the stream when it finishes.
                     }
                 } catch {
-                    // A synchronous filesystem call can survive cancellation. The host keeps its locks until
+                    // A synchronous filesystem call can survive cancellation. The service keeps its locks until
                     // exit, and the next launch can recover an interrupted migration from its journal.
                     print("Runner storage preparation did not finish during shutdown.")
                 }
@@ -1043,11 +1043,11 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
             await settings.operations.history.flush()
             stopped = true
             if restartsAfterStopping {
-                print("Runner host stopped to restart.")
+                print("XcodeHomeRunner stopped for a restart.")
                 fflush(nil)
                 Darwin.exit(EXIT_FAILURE)
             }
-            print("Runner host stopped.")
+            print("XcodeHomeRunner stopped.")
             if terminationReplyPending {
                 NSApplication.shared.reply(toApplicationShouldTerminate: true)
             } else {
@@ -1139,7 +1139,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
             }
             var problem = problems[runner.url] ?? runners[runner.url]?.problem
             if state == .starting, registrations[runner.url] == nil, settings.management.manager != nil {
-                problem = "Waiting for GitHub runner configuration. Update the managing host to a version that supports job reservations."
+                problem = "Waiting for GitHub runner configuration. Update the manager to a version that supports job reservations."
             }
             return RunnerSettingsRow.read(runner, state: state, problem: problem)
         }
@@ -1350,7 +1350,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
     }
 
     /// The official run script keeps its self-updates here. JIT credentials must never replace the registration
-    /// that the managing host uses to identify this work directory.
+    /// that the manager uses to identify this work directory.
     @concurrent private static func jobRuntime(in directory: URL, pinsXcode: Bool, installation: HostInstallation) async throws -> URL {
         let files = FileManager.default
         let runtime = directory.appending(path: ".xcode-home-runner-job")

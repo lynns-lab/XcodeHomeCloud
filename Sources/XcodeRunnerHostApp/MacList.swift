@@ -30,13 +30,12 @@ struct MacReference {
     var possessive: String { name.map { $0 + "'s" } ?? "this Mac's" }
 }
 
-/// The Macs that a window lists, shows, and changes: the Macs that this Mac paired with, or the Macs that a host
-/// manages, which a dashboard reaches through that host.
+/// Lists paired Macs and the runners a dashboard reaches through its manager.
 @MainActor
 protocol MacList: AnyObject, Observable {
     /// What the Mac that is paired with these Macs does with them.
     var role: PairingRole { get }
-    /// The Mac that is paired with these Macs: this Mac, or the host that a dashboard reaches them through.
+    /// The Mac that is paired with these Macs: this Mac, or the manager that a dashboard reaches them through.
     var pairedWith: MacReference { get }
     var relayIsOnline: Bool { get }
     var listedMacs: [ListedMac] { get }
@@ -62,7 +61,7 @@ protocol MacList: AnyObject, Observable {
     func setPaused(_ isPaused: Bool, of id: HostPairing.ID) async
     func prepareVM(_ setup: VMSetupRequest, on id: HostPairing.ID) async throws
     func changePublic(_ operation: PublicRunnerChange.Operation, target: PublicRunnerChange.Target, of id: HostPairing.ID) async throws
-    /// Restarts a Mac's host, which applies its saved storage folder.
+    /// Restarts the service on a Mac, which applies its saved storage folder.
     func restart(_ id: HostPairing.ID) async
     /// Checks what would stop if the pairing ended now.
     func removalImpact(of mac: ListedMac) async -> String?

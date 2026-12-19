@@ -1,7 +1,7 @@
 import Foundation
 import XcodeRunnerHostProtocol
 
-/// The only copy at rest is on the managing Mac. The dashboard receives names and nonsecret values.
+/// The only copy at rest is on the manager. The dashboard receives names and nonsecret values.
 @MainActor
 package struct RepositoryEnvironment {
     private let store: any SecretStore

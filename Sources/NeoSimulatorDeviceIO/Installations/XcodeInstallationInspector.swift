@@ -13,8 +13,8 @@ package struct XcodeInstallationInspector {
         if let selection, !selection.isEmpty {
             url = URL(filePath: selection)
         } else if selection == "", let inherited = ProcessInfo.processInfo.environment["DEVELOPER_DIR"], !inherited.isEmpty {
-            // An empty job override clears the host's DEVELOPER_DIR. libxcselect would still see
-            // the host's environment, which concurrent jobs share and must not mutate.
+            // An empty job override clears the runner's DEVELOPER_DIR. libxcselect would still see
+            // the runner's environment, which concurrent jobs share and must not mutate.
             let link = URL(filePath: "/var/db/xcode_select_link")
             url = FileManager.default.fileExists(atPath: link.path) ? link : URL(filePath: "/Applications/Xcode.app")
         } else {

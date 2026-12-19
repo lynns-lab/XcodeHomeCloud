@@ -49,7 +49,7 @@ public struct XcodeHomeCloud: Sendable {
         fileprivate let dashboard: Dashboard
         fileprivate let repository: String
 
-        /// Lists names from the managing Mac's Keychain. GitHub Actions has a separate secret store.
+        /// Lists names from the manager's Keychain. GitHub Actions has a separate secret store.
         public func list() async throws -> [String] {
             let data = try await dashboard.read(["secrets", "--repository=" + repository])
             return try JSONDecoder().decode([String].self, from: data)

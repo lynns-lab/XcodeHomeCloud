@@ -106,7 +106,7 @@ enum HostPreview {
         InstalledXcode(application: URL(filePath: "/Applications/Xcode_26.6.app"), version: "26.6", build: "17F42"),
     ]
 
-    /// A host window's content, which shows `pane` of a Mac with `settings(isSignedIn:pairing:isPaused:savedXcodeIsRemoved:)`.
+    /// A manager window's content, which shows `pane` of a Mac with `settings(isSignedIn:pairing:isPaused:savedXcodeIsRemoved:)`.
     static func hostWindow(
         pane: HostPane, isSignedIn: Bool, pairing: Pairing = .none, isPaused: Bool = false, savedXcodeIsRemoved: Bool = false
     ) -> DashboardSplitViewController {
@@ -298,10 +298,10 @@ enum HostPreview {
         }
     }
 
-    /// The Mac that the dashboard's host manages.
+    /// The managed runner shown on the dashboard.
     static let hostManagedMac = PairedMac(pairing: HostPairing(id: UUID(), name: "MacBook Air", key: Data(count: 32)), hostID: UUID())
 
-    /// A dashboard window's content. Its host answers over the loopback interface unless it is `notFound`.
+    /// A dashboard window's content. Its manager answers over the loopback interface unless it is `notFound`.
     static func dashboard(
         hasHost: Bool, notFound: Bool = false, pane: HostPane? = nil
     ) -> DashboardSplitViewController {

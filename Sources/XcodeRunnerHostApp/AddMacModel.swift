@@ -1,8 +1,7 @@
 import Foundation
 import Observation
 
-/// What the Add Mac sheet shows and does while it pairs with a Mac that waits to pair: a Mac for a host to manage, or
-/// a host for a dashboard to show.
+/// Pairs a manager with a runner or a dashboard with a manager.
 @MainActor @Observable
 final class AddMacModel {
     private let macs: any MacList
@@ -14,7 +13,7 @@ final class AddMacModel {
     private(set) var errorMessage: String?
     @ObservationIgnored private var pairing: Task<Void, Never>?
 
-    /// Sets up this Mac as a runner for the sheet to pair, on a Mac that has no host.
+    /// Sets up this Mac as a runner if the service isn’t installed.
     let thisMac: ThisMacSetup?
 
     /// - Parameters:
@@ -75,9 +74,8 @@ final class AddMacModel {
 
     /// Confirms that the other Mac shows the same code.
     ///
-    /// Nobody compares the codes of this Mac, which the sheet set up, by eye. Its host is told the code first and
-    /// allows the pairing only if it shows the same one, and the pairing is confirmed here only then. A Mac that
-    /// merely has this Mac's name shows another code to its own host, so this Mac's host refuses and the pairing ends.
+    /// When setting up this Mac as a runner, the local service checks the manager's code
+    /// before the sheet confirms it. A different Mac with the same name would have a different code.
     func confirmCode() {
         guard let confirmation = macs.codeConfirmation else { return }
         errorMessage = nil
@@ -86,7 +84,7 @@ final class AddMacModel {
                 do { try await thisMac.allowPairing(showing: confirmation.code) }
                 catch {
                     pairing?.cancel()
-                    errorMessage = "This Mac's host did not allow the pairing: \(error.localizedDescription)"
+                    errorMessage = "XcodeHomeRunner on this Mac refused the pairing: \(error.localizedDescription)"
                     return
                 }
             }

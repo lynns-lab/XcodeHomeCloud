@@ -1,4 +1,4 @@
-"""Serve Git upload-pack for this host's GitHub App over authenticated loopback HTTP."""
+"""Serve Git upload-pack for the manager's GitHub App over authenticated loopback HTTP."""
 import base64
 import hmac
 import http.client
@@ -110,7 +110,7 @@ class Packages(http.server.BaseHTTPRequestHandler):
         if self.server.manager is not None:
             self.fetch_from_manager(match[1], discovery, headers, body)
             return
-        # Only the signed host answers this private pipe. Jobs receive the Git response.
+        # Only the signed app answers this private pipe. Jobs receive the Git response.
         with self.server.credential_lock:
             print("credential", file=sys.stderr, flush=True)
             token = self.server.credentials.get()
@@ -147,7 +147,7 @@ class Packages(http.server.BaseHTTPRequestHandler):
                 child.wait()
                 errors.seek(0)
                 reason = next((line for line in errors if line.startswith(b"Error: ")),
-                              b"The managing host could not fetch this repository.\n")
+                              b"The manager could not fetch this repository.\n")
                 if discovery:
                     self.send_git_response(502, "text/plain; charset=utf-8", len(reason), [reason])
                 else:
@@ -162,7 +162,7 @@ class Packages(http.server.BaseHTTPRequestHandler):
                 while data := child.stdout.read1(65536):
                     yield data
                 if child.wait() != 0:
-                    raise ConnectionError("The managing host did not finish the package response.")
+                    raise ConnectionError("The manager did not finish the package response.")
 
             try:
                 self.send_git_response(metadata["status"], metadata.get("contentType"), metadata.get("length"), chunks())
@@ -441,7 +441,7 @@ def remote(config, native, *arguments):
                         sys.stderr.buffer.write(reason)
                         sys.stderr.buffer.flush()
                     if status and denied:
-                        print(f"For private access to {repository}, check GitHub sign-in on the managing host "
+                        print(f"For private access to {repository}, check GitHub sign-in on the manager "
                               "and the GitHub App installation and Contents: read permission on the repository.", file=sys.stderr)
                     return status
             sys.stderr.buffer.write(reason)

@@ -50,7 +50,7 @@ package enum VMGuest {
         try setClock(await wire.receive(Int.self, timeout: .seconds(10)))
         try Data().write(to: URL(filePath: "/var/run/xhr-clock-ready"), options: .atomic)
 
-        // A paused guest has no network time source. Only the host can send on this socket.
+        // A paused guest has no network time source. Only the physical Mac can send on this socket.
         let resumed = try await wire.receive(Int.self, timeout: nil)
         try setClock(resumed)
         try await wire.send(resumed)
@@ -155,7 +155,7 @@ package enum VMGuest {
             case .sealCache:
                 try execute("/usr/sbin/diskutil", ["unmount", cache.path])
                 try await wire.send(VMReport(usage: warm))
-            case .networkJob: throw HostSettingsError("Network settings are host-only.")
+            case .networkJob: throw HostSettingsError("Only the physical Mac can configure the network.")
             case .run(let jit):
                 try VMEgress.startProxy()
                 let status = try runListener(jit: jit)

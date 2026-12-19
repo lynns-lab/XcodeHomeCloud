@@ -44,7 +44,7 @@ struct RuntimeInstallation: Codable, Identifiable, Equatable, Sendable {
     var progress: String?
 }
 
-/// The executing host owns installations across dashboard connections and sheet presentations.
+/// The executing manager owns installations across dashboard connections and sheet presentations.
 @MainActor
 final class SimulatorRuntimeManager {
     private final class Operation: Sendable {
@@ -105,7 +105,7 @@ final class SimulatorRuntimeManager {
             let xcode: RunnerEnvironment.Xcode
             if let application {
                 guard let selected = settings.installedXcodes.first(where: { $0.applicationPath == application }) else {
-                    throw HostSettingsError("Choose an installed Xcode app on the runner Mac.")
+                    throw HostSettingsError("Choose an installed Xcode app on the runner.")
                 }
                 xcode = .init(developerDirectory: selected.developerDirectory.path, version: selected.version, runtimes: [])
             } else {

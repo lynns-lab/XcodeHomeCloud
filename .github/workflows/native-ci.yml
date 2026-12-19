@@ -46,7 +46,7 @@ jobs:
           key: package-cas-v1-${{ steps.compiler.outputs.version }}-${{ hashFiles('Package.resolved') }}-${{ github.sha }}
           restore-keys: |
             package-cas-v1-${{ steps.compiler.outputs.version }}-${{ hashFiles('Package.resolved') }}-
-      - name: Build the host and standalone CLI from this checkout
+      - name: Build XcodeHomeRunner and the standalone CLI from this checkout
         run: |
           if [[ ! -d "$RUNNER_TEMP/PackageCAS" && -d "${XCODE_RUNNER_PUBLIC_CACHE:-}" ]]; then
             ditto "$XCODE_RUNNER_PUBLIC_CACHE" "$RUNNER_TEMP/PackageCAS"
@@ -58,7 +58,7 @@ jobs:
           XCODE_XCCONFIG_FILE="$RUNNER_TEMP/Cache.xcconfig" bash Scripts/build-runner-host.sh - "$RUNNER_TEMP/RunnerHost"
           mkdir -p "$RUNNER_TEMP/bin"
           cp "$RUNNER_TEMP/RunnerHost/XcodeHomeRunner.app/Contents/Helpers/xcode-runner" "$RUNNER_TEMP/bin/xcode-runner"
-      - name: Run macOS tests alongside CLI and host checks
+      - name: Run macOS tests alongside CLI and XcodeHomeRunner checks
         id: checks
         run: exec bash Scripts/check-native-ci.sh
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
