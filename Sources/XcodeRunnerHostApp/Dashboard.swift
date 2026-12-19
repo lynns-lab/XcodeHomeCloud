@@ -428,9 +428,9 @@ enum DashboardPage: Hashable {
     case settings(HostPane)
 }
 
-/// The host ID invalidates the displayed controller when a command changes the pairing.
+/// A closed window can switch away from a host and back to it before AppKit observes either change.
 struct DashboardPane: Hashable {
-    let host: HostPairing.ID?
+    let panesID: UUID
     let usesService: Bool
     let pane: DashboardPage
 }
@@ -716,11 +716,12 @@ final class DashboardWindowModel {
     }
 
     var sidebarGroups: [SidebarGroup] {
-        guard let manager else { return [] }
+        guard let panes else { return [] }
+        let manager = panes.manager
         let managed = manager.managedMacs
         let live = inventory(for: manager.pairingID)
         let activity = manager.activity(sample: live?.first)
-        func pane(_ page: DashboardPage) -> DashboardPane { key(for: page, in: manager) }
+        func pane(_ page: DashboardPage) -> DashboardPane { key(for: page, in: panes) }
         var general = [SidebarRow(pane: pane(.runs), title: "Runs", icon: .symbol("play.rectangle"))]
         for item in [HostPane.environments, .overview] {
             general.append(SidebarRow(pane: pane(.settings(item)), title: item.title(in: manager), icon: item.icon))
@@ -729,24 +730,24 @@ final class DashboardWindowModel {
             name: manager.name, activity: activity, managed: managed, pane: { pane(.settings($0)) }
         ) { mac in
             let sample = live?.first { $0.id == mac.id }
-            guard mac.id == panes?.localRunner || managed.relayIsOnline || (sample != nil && inventoryFailure == nil) else {
+            guard mac.id == panes.localRunner || managed.relayIsOnline || (sample != nil && inventoryFailure == nil) else {
                 return RunnerActivity(sample: nil, report: nil, connection: activity.connection)
             }
             return runnerActivity(mac.id, sample: sample, managed: managed)
         }
     }
 
-    private func key(for page: DashboardPage, in manager: ManagerSource) -> DashboardPane {
-        let usesService = if case .settings(.managedMac(let id)) = page { panes?.localRunner == id } else { false }
-        return DashboardPane(host: manager.pairingID, usesService: usesService, pane: page)
+    private func key(for page: DashboardPage, in panes: WindowPanes) -> DashboardPane {
+        let usesService = if case .settings(.managedMac(let id)) = page { panes.localRunner == id } else { false }
+        return DashboardPane(panesID: panes.id, usesService: usesService, pane: page)
     }
 
-    var selectedPane: DashboardPane? { manager.map { key(for: shownPane, in: $0) } }
+    var selectedPane: DashboardPane? { panes.map { key(for: shownPane, in: $0) } }
 
     func containsPane(_ key: DashboardPane) -> Bool {
-        guard let manager, key == self.key(for: key.pane, in: manager) else { return false }
+        guard let panes, key == self.key(for: key.pane, in: panes) else { return false }
         if case .settings(.managedMac(let id)) = key.pane {
-            return manager.managedMacs.listedMacs.contains { $0.id == id }
+            return panes.manager.managedMacs.listedMacs.contains { $0.id == id }
         }
         return true
     }

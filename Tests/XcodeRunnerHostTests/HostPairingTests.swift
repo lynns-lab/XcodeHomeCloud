@@ -919,6 +919,43 @@ struct HostPairingTests {
         #expect(model.sidebarGroups.last?.rows.count == 4)
     }
 
+    @Test func reopeningTheSameGroupAfterManagementEndsShowsTheNotifiedRun() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let manager = managedMac(named: "Studio", at: root)
+        let runner = managedMac(named: "Mini", at: root.appending(path: "Runner"))
+        _ = try await pair(manager.managedMacs, with: runner.management)
+        let dashboard = PairedMacs(store: MemorySecretStore(), name: "Mini", role: .dashboard, browses: false)
+        let shown = try await pair(dashboard, with: manager.management)
+        defer {
+            await dashboard.shutDown()
+            await manager.management.shutDown()
+            await manager.managedMacs.shutDown()
+            await runner.management.shutDown()
+        }
+        try await waitUntil { manager.management.ports[shown.id] != nil }
+        await dashboard.checkStatus(of: shown.id, at: try local(manager.management.ports[shown.id]))
+        let model = DashboardWindowModel(pairing: dashboard, service: runner)
+        try #require(model.showingPairedHost)
+        _ = NSApplication.shared
+        let content = DashboardSplitViewController(model: model)
+        let window = DashboardWindow(contentViewController: content)
+        defer {
+            content.viewDidDisappear()
+            window.contentViewController = nil
+        }
+        content.viewDidDisappear()
+        runner.management.stopManagement()
+        try await waitUntil { model.manager?.localSettings === runner }
+
+        let job = dashboard.dashboardJobs.submit(RunPlan(scheme: "Reader"), to: shown)
+        await job.task?.value
+        content.openRun(job.id)
+        content.viewWillAppear()
+        content.viewDidAppear()
+        #expect(job.isDetailVisible)
+    }
+
     @Test func managerWindowRefreshesRunnersWhileEditingEnvironments() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

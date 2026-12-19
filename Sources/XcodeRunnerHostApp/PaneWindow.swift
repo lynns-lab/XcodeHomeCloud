@@ -74,6 +74,7 @@ final class RefreshTask {
 /// The settings models stay with their window, even when AppKit detaches their views.
 @MainActor @Observable
 final class WindowPanes {
+    let id = UUID()
     let environments: OverviewModel
     let overview: OverviewModel
     let mac: MacPaneModel
