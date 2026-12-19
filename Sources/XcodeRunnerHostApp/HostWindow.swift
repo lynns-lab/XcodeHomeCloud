@@ -194,11 +194,6 @@ extension ManagerSource {
         if let localSettings, !localSettings.canAddMacs { return nil }
         return managedMacs
     }
-
-    var runnerNotice: String? {
-        guard case .remote = self else { return nil }
-        return managedMacs.paneMessage
-    }
 }
 
 #if DEBUG

@@ -25,7 +25,6 @@ struct MacPaneView: View {
             ContentUnavailableView("This Mac was removed", systemImage: "desktopcomputer")
         } else {
             Form {
-                if let error = model.activityError { ErrorText(error) }
                 Group {
                     if let vm = model.publicVM {
                         PublicRunnerSections(model: model, vm: vm)
@@ -66,13 +65,7 @@ private struct PublicRunnerSections: View {
         }
         Section(hosted ? "Public VMs" : "Public Runner") {
             LabeledContent("Status", value: vm.state.rawValue)
-            if let connection = model.connection {
-                if !model.isOnline || (vm.state == .offline && connection.status != .notFound) {
-                    MacConnectionRows(connection: connection)
-                } else if let message = connection.message {
-                    ErrorText(message)
-                }
-            }
+            if !hosted, let connection = model.connection { MacConnectionRows(connection: connection) }
             if let paused = vm.details?.isPaused, let target = vm.target {
                 Toggle(hosted ? "Take new public jobs" : "Take new jobs", isOn: Binding(get: { !paused }, set: { model.setPublicPaused(!$0, target: target) }))
                     .disabled(model.isChangingPause || model.savingPublicStorage || model.changingVMCount || vm.state == .offline)

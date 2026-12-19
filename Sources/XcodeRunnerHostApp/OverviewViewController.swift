@@ -27,9 +27,6 @@ struct OverviewView: View {
 
     var body: some View {
         Form {
-            if let connection = model.connection {
-                Section { MacConnectionRows(connection: connection) }
-            }
             if let window {
                 thisMac(window)
             }
@@ -67,9 +64,6 @@ struct OverviewView: View {
                 }
             }
             .disabled(model.connection != nil)
-            if !model.manager.notices.isEmpty {
-                Section { ForEach(model.manager.notices, id: \.self) { ErrorText($0) } }
-            }
         }
         .formStyle(.grouped)
         .onChange(of: model.github?.accountLogin) {
@@ -84,7 +78,7 @@ struct OverviewView: View {
             MacRolesSection(service: service)
             HostDashboardsSection(management: service.management)
             let pairing = window.pairing
-            if !pairing.macs.isEmpty || window.canPairHost || pairing.paneMessage != nil {
+            if !pairing.macs.isEmpty || window.canPairHost {
                 Section("Dashboard on This Mac") {
                     if let host = pairing.dashboardHost {
                         LabeledContent(host.name) {
@@ -101,7 +95,6 @@ struct OverviewView: View {
                     } else if window.canPairHost {
                         Button("Pair Host…", action: window.pairHost)
                     }
-                    if let message = pairing.paneMessage { ErrorText(message) }
                 }
             }
         }
@@ -315,7 +308,7 @@ extension GitHubRepository {
 final class EnvironmentsController: NSHostingController<EnvironmentsView>, SavingPaneViewController {
     let saving: any PaneSaving
 
-    init(model: OverviewModel, window: DashboardWindowModel? = nil) {
+    init(model: OverviewModel) {
         saving = model
         super.init(rootView: EnvironmentsView(model: model))
         sizingOptions = []
@@ -324,7 +317,7 @@ final class EnvironmentsController: NSHostingController<EnvironmentsView>, Savin
     required init?(coder: NSCoder) { nil }
 }
 
-struct EnvironmentsView: View {
+struct EnvironmentsList: View {
     let model: OverviewModel
     private typealias Selection = OverviewModel.EnvironmentSelection
 
@@ -340,41 +333,42 @@ struct EnvironmentsView: View {
     }
 
     var body: some View {
-        HSplitView {
-            @Bindable var model = model
-            List(selection: $model.selectedEnvironment) {
-                Section("Shared · xcodebuild") {
-                    Label("Build Settings", systemImage: "hammer").tag(Selection.shared(.buildSettings))
-                    Label("Environment Variables", systemImage: "terminal").tag(Selection.shared(.environment))
-                }
-                repositorySection(isPrivate: true)
-                repositorySection(isPrivate: false)
+        @Bindable var model = model
+        List(selection: $model.selectedEnvironment) {
+            Section("Shared · xcodebuild") {
+                Label("Build Settings", systemImage: "hammer").tag(Selection.shared(.buildSettings))
+                Label("Environment Variables", systemImage: "terminal").tag(Selection.shared(.environment))
             }
-            .listStyle(.inset)
-            .frame(minWidth: 180, idealWidth: 210, maxWidth: 300)
-            VStack(alignment: .leading) {
-                if let connection = model.connection {
-                    Form { MacConnectionRows(connection: connection) }.formStyle(.grouped)
-                }
-                if let manager = model.github?.managerName {
-                    ContentUnavailableView("Managed by \(manager)", systemImage: "desktopcomputer",
-                        description: Text("Edit shared settings on \(manager)."))
-                } else if case .repository(let id) = model.selectedEnvironment, let environment = model.repositoryEnvironment,
-                          environment.login == model.github?.accountLogin, environment.repository.id == id,
-                          model.environmentRepositories.contains(environment.repository) {
-                    RepositoryEnvironmentView(model: model, environment: environment)
-                        .id(ObjectIdentifier(environment))
-                } else if case .shared(let kind) = model.selectedEnvironment, model.jobOptions != nil {
-                    JobOptionsSection(model: model, kind: kind).id(kind)
-                } else if model.connection == nil && model.jobOptionsError == nil {
-                    ContentUnavailableView("No shared settings", systemImage: "key",
-                        description: Text("Choose a category on the managing host."))
-                }
-                if let error = model.jobOptionsError { ErrorText(error) }
-            }
-            .disabled(model.connection != nil)
-            .padding().frame(minWidth: 300, maxWidth: .infinity, maxHeight: .infinity)
+            repositorySection(isPrivate: true)
+            repositorySection(isPrivate: false)
         }
+        .listStyle(.inset)
+    }
+}
+
+struct EnvironmentsView: View {
+    let model: OverviewModel
+
+    var body: some View {
+        VStack(alignment: .leading) {
+            if let manager = model.github?.managerName {
+                ContentUnavailableView("Managed by \(manager)", systemImage: "desktopcomputer",
+                    description: Text("Edit shared settings on \(manager)."))
+            } else if case .repository(let id) = model.selectedEnvironment, let environment = model.repositoryEnvironment,
+                      environment.login == model.github?.accountLogin, environment.repository.id == id,
+                      model.environmentRepositories.contains(environment.repository) {
+                RepositoryEnvironmentView(model: model, environment: environment)
+                    .id(ObjectIdentifier(environment))
+            } else if case .shared(let kind) = model.selectedEnvironment, model.jobOptions != nil {
+                JobOptionsSection(model: model, kind: kind).id(kind)
+            } else if model.connection == nil && model.jobOptionsError == nil {
+                ContentUnavailableView("No shared settings", systemImage: "key",
+                    description: Text("Choose a category on the managing host."))
+            }
+            if let error = model.jobOptionsError { ErrorText(error) }
+        }
+        .disabled(model.connection != nil)
+        .padding().frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }
 

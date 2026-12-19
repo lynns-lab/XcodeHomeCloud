@@ -186,6 +186,7 @@ final class DashboardJobs: NSObject {
 @MainActor @Observable
 final class DashboardJob: Identifiable {
     let id: HostRun.ID
+    let submittedAt = Date.now
     let plan: RunPlan
     let host: PairedMac
     private let notifications: RunNotifications?

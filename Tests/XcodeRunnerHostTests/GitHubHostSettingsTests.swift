@@ -613,7 +613,7 @@ struct GitHubHostSettingsTests {
         let archives = browser.history(in: [source])
         #expect(archives.inProgress.map(\.id) == [.distribution(archive.id)])
         browser.failure = "Offline"
-        #expect(browser.history(in: [source]).inProgress.isEmpty)
+        #expect(browser.history(in: [source]).inProgress.map(\.id) == [.distribution(archive.id)])
     }
 
     @Test func staggeredActionCacheExpirationsNeedOnlyOneRequestPerRepositoryPerInterval() async throws {
@@ -733,10 +733,10 @@ struct GitHubHostSettingsTests {
             return .actionRuns([action(7)])
         }
         #expect(browser.nextActionCheck == nil)
-        #expect(browser.actionNotice(in: sources) == nil)
+        #expect(browser.oldestActionRead == nil)
         await browser.watchActions(sources) { _ in throw HostSettingsError("Unavailable") }
         #expect(browser.nextActionCheck == nil)
-        #expect(browser.actionNotice(in: sources) == nil)
+        #expect(browser.oldestActionRead == nil)
         #expect(browser.history(in: sources).visibleID == .github(sources[0].id, 7))
         #expect(browser.actionErrors(in: sources).count == 2)
         await browser.watchActions(sources) { id in .actionRuns(id == 1 ? [action(8)] : []) }
@@ -832,7 +832,7 @@ struct GitHubHostSettingsTests {
         #expect(browser.nextActionCheck == nil)
     }
 
-    @Test func freshActionsBecomeStaleDuringAPauseWithoutAnotherRequest() async throws {
+    @Test func cachedActionsKeepTheirReadTimeWhenPollingStops() async throws {
         let sources = [actionSources[0]]
         let browser = RunBrowser()
         let reads = ActionReads()
@@ -844,18 +844,14 @@ struct GitHubHostSettingsTests {
         try reads.reply(1, .actionRuns([action(7)], refreshAfter: 600, readAt: readAt))
         try await waitUntil { !browser.loadingActions(in: sources) }
 
-        reads.advance(by: 29)
-        #expect(browser.actionNotice(in: sources) == nil)
-        reads.advance(by: 2)
-        try await waitUntil { browser.actionNotice(in: sources) != nil }
-        let notice = browser.actionNotice(in: sources)
-        #expect(notice?.contains(readAt.formatted(date: .omitted, time: .shortened)) == true)
-        #expect(notice?.contains(resume.formatted(date: .omitted, time: .shortened)) == true)
+        #expect(browser.oldestActionRead == readAt)
         #expect(browser.nextActionCheck == resume)
+        watch.cancel()
+        await watch.value
+        reads.advance(by: 600)
+        #expect(browser.oldestActionRead == readAt)
+        #expect(browser.nextActionCheck == nil)
         #expect(reads.requests == [1])
-
-        reads.advance(by: resume.timeIntervalSince(reads.now))
-        try await waitUntil { reads.requests.count == 2 }
     }
 
     @Test func repeatedFailuresShowWhenPreviouslyFreshActionsWereReadUntilRecovery() async throws {
@@ -868,33 +864,31 @@ struct GitHubHostSettingsTests {
         try await waitUntil { reads.requests.count == 1 }
         try reads.reply(1, .actionRuns([action(7)], refreshAfter: 30, readAt: readAt))
         try await waitUntil { !browser.loadingActions(in: sources) }
-        #expect(browser.actionNotice(in: sources) == nil)
+        #expect(browser.oldestActionRead == readAt)
 
         reads.advance(by: 30)
         try await waitUntil { reads.requests.count == 2 }
         try reads.reply(1, .refused("Unavailable"))
         try await waitUntil { !browser.actionErrors(in: sources).isEmpty }
-        #expect(browser.actionNotice(in: sources) == nil)
+        #expect(browser.oldestActionRead == readAt)
 
         reads.advance(by: 30)
         try await waitUntil { reads.requests.count == 3 }
         try reads.reply(1, .refused("Unavailable"))
         let retry = reads.now.addingTimeInterval(30)
         try await waitUntil { browser.nextActionCheck == retry }
-        let notice = browser.actionNotice(in: sources)
-        #expect(notice?.contains(readAt.formatted(date: .omitted, time: .shortened)) == true)
-        #expect(notice?.contains(retry.formatted(date: .omitted, time: .shortened)) == true)
+        #expect(browser.oldestActionRead == readAt)
         #expect(browser.history(in: sources).visibleID == .github(sources[0].id, 7))
 
         reads.advance(by: 30)
         try await waitUntil { reads.requests.count == 4 }
         try reads.reply(1, .actionRuns([action(8)], refreshAfter: 30, readAt: reads.now))
-        try await waitUntil { browser.actionNotice(in: sources) == nil }
+        try await waitUntil { browser.oldestActionRead == reads.now }
         #expect(browser.actionErrors(in: sources).isEmpty)
     }
 
     @Test(arguments: [1, 10])
-    func actionNoticeShowsTheLastReadAndNextCheckUntilFreshResultsArrive(repositories: Int) async throws {
+    func actionListsKeepTheOldestReadAndNextCheckUntilFreshResultsArrive(repositories: Int) async throws {
         let sources = (1...repositories).map {
             ActionsView.Source(login: "owner", repository: .init(id: $0, fullName: "owner/App\($0)"))
         }
@@ -909,10 +903,8 @@ struct GitHubHostSettingsTests {
         for id in 1...repositories {
             try reads.reply(id, .actionRuns([action(7)], refreshAfter: id == 1 ? 900 : 120, readAt: id == 1 ? readAt : reads.now))
         }
-        try await waitUntil { !browser.loadingActions(in: sources) && browser.actionNotice(in: sources) != nil }
-        let notice = browser.actionNotice(in: sources)
-        #expect(notice?.contains(readAt.formatted(date: .omitted, time: .shortened)) == true)
-        #expect(notice?.contains(resume.formatted(date: .omitted, time: .shortened)) == true)
+        try await waitUntil { !browser.loadingActions(in: sources) && browser.oldestActionRead != nil }
+        #expect(browser.oldestActionRead == readAt)
         #expect(browser.nextActionCheck == resume)
         watch.cancel()
         await watch.value
@@ -925,14 +917,13 @@ struct GitHubHostSettingsTests {
         try await waitUntil { browser.actionErrors(in: sources).count == repositories }
         let retry = reads.now.addingTimeInterval(30)
         #expect(browser.nextActionCheck == retry)
-        #expect(browser.actionNotice(in: sources)?.contains(retry.formatted(date: .omitted, time: .shortened)) == true)
         reads.advance(by: 30)
         try await waitUntil { reads.requests.count == 3 * repositories }
-        #expect(browser.actionNotice(in: sources)?.contains(readAt.formatted(date: .omitted, time: .shortened)) == true)
+        #expect(browser.oldestActionRead == readAt)
         for id in 1...repositories {
             try reads.reply(id, .actionRuns([action(8)], refreshAfter: 1, readAt: reads.now.addingTimeInterval(1 - interval)))
         }
-        try await waitUntil { browser.actionNotice(in: sources) == nil }
+        try await waitUntil { browser.oldestActionRead == reads.now.addingTimeInterval(1 - interval) }
         #expect(browser.actionErrors(in: sources).isEmpty)
     }
 
