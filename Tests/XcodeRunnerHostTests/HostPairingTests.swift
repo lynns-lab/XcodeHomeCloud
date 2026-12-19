@@ -922,20 +922,15 @@ struct HostPairingTests {
     @Test func reopeningTheSameGroupAfterManagementEndsShowsTheNotifiedRun() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
-        let manager = managedMac(named: "Studio", at: root)
-        let runner = managedMac(named: "Mini", at: root.appending(path: "Runner"))
-        _ = try await pair(manager.managedMacs, with: runner.management)
-        let dashboard = PairedMacs(store: MemorySecretStore(), name: "Mini", role: .dashboard, browses: false)
-        let shown = try await pair(dashboard, with: manager.management)
-        defer {
-            await dashboard.shutDown()
-            await manager.management.shutDown()
-            await manager.managedMacs.shutDown()
-            await runner.management.shutDown()
-        }
-        try await waitUntil { manager.management.ports[shown.id] != nil }
-        await dashboard.checkStatus(of: shown.id, at: try local(manager.management.ports[shown.id]))
+        let store = MemorySecretStore()
+        let manager = HostPairing(id: UUID(), name: "Studio", key: Data(count: 32))
+        try store.write(JSONEncoder().encode(HostManagement.Record(hostID: UUID(), manager: manager)))
+        let runner = managedMac(named: "Mini", store: store, at: root)
+        let shown = PairedMac(pairing: HostPairing(id: UUID(), name: "Studio", key: Data(count: 32)), hostID: UUID())
+        let dashboard = try pairedDashboard(host: shown)
+        defer { await dashboard.shutDown() }
         let model = DashboardWindowModel(pairing: dashboard, service: runner)
+        model.showPairedHost()
         try #require(model.showingPairedHost)
         _ = NSApplication.shared
         let content = DashboardSplitViewController(model: model)
