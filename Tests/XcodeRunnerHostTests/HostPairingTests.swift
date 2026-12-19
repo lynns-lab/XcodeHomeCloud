@@ -2620,6 +2620,39 @@ struct HostPairingTests {
         await dashboard.shutDown()
     }
 
+    @Test func aManagerReportClearsTheRefreshFailureAfterTheLastRunnerLeaves() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let manager = managedMac(named: "Studio", at: root)
+        let runner = HostManagement(store: MemorySecretStore(), name: "Mini", advertises: false)
+        let dashboard = PairedMacs(store: MemorySecretStore(), name: "Dashboard", role: .dashboard, browses: false)
+        defer {
+            await runner.shutDown()
+            await manager.managedMacs.shutDown()
+            await manager.management.shutDown()
+            await dashboard.shutDown()
+        }
+        let mac = try await pair(manager.managedMacs, with: runner)
+        let shown = try await pair(dashboard, with: manager.management)
+        try await waitUntil { manager.management.ports[shown.id] != nil }
+        let endpoint = try local(manager.management.ports[shown.id])
+        await dashboard.checkStatus(of: shown.id, at: endpoint)
+        let relay = dashboard.macsManaged(by: shown.id)
+        #expect(relay.listedMacs == [mac.listed])
+
+        dashboard.browsingStateChanged(.waiting(.posix(.ENETDOWN)))
+        await relay.refresh(mac.id)
+        let failure = try #require(relay.paneMessage)
+        await manager.managedMacs.remove(mac.id)
+        let notice = try #require(manager.managedMacs.message)
+        #expect(failure != notice)
+
+        dashboard.browsingStateChanged(.ready)
+        await dashboard.checkStatus(of: shown.id, at: endpoint)
+        #expect(relay.listedMacs.isEmpty)
+        #expect(relay.paneMessage == notice)
+    }
+
     @Test func managedMacListsRemainCompatibleWithEarlierPeers() throws {
         struct PreviousMac: Codable {
             let id: HostPairing.ID

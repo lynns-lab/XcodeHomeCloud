@@ -69,6 +69,7 @@ final class RelayedMacs: MacList {
     func show(_ report: ManagedMacsReport) {
         if let shown, shown.session == report.session, report.revision <= shown.revision { return }
         shown = (report.session, report.revision)
+        refreshError = nil
         var next: [HostPairing.ID: PairedMacSettings] = [:]
         for mac in report.macs {
             let settings = settings[mac.id] ?? PairedMacSettings()
@@ -87,10 +88,8 @@ final class RelayedMacs: MacList {
     }
 
     func refresh(_ id: HostPairing.ID) async {
-        do {
-            try await request(.read(refreshing: id))
-            refreshError = nil
-        } catch {
+        do { try await request(.read(refreshing: id)) }
+        catch {
             if !Task.isCancelled { refreshError = error.localizedDescription }
         }
     }
