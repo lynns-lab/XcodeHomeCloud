@@ -336,10 +336,12 @@ struct HostPairingTests {
         let window = DashboardWindowModel(pairing: pairing, pane: .mac)
         let pane = try #require(window.panes?.mac)
         #expect(pane.connection?.status == .checking)
+        #expect(window.waitingForManager)
         #expect(window.sidebarGroups.last?.rows.last?.status == nil)
         pairing.browsingStateChanged(.ready, discoveryTimeout: .zero)
         #expect(pane.connection?.status == .checking)
         try await waitUntil { pane.connection?.status == .notFound }
+        #expect(!window.waitingForManager)
         #expect(window.sidebarGroups.last?.rows.last?.status?.warning == PairedMacs.Status.notFound.title)
         await pairing.shutDown()
     }
@@ -504,6 +506,7 @@ struct HostPairingTests {
         let shown = PairedMac(pairing: HostPairing(id: UUID(), name: "Manager", key: Data(count: 32)), hostID: UUID())
         let pairing = try pairedDashboard(host: shown)
         let reads = Mutex((lists: 0, jobs: 0))
+        let firstList = AsyncStream<Void>.makeStream()
         let server = try await listener(key: shown.pairing.symmetricKey, identity: shown.id.uuidString) { request, reply, next in
             switch request {
             case .settings(.read):
@@ -514,6 +517,7 @@ struct HostPairingTests {
                 try await reply(.refused("Inventory unavailable"))
             case .actions(_, nil):
                 let count = reads.withLock { $0.lists += 1; return $0.lists }
+                if count == 1 { for await _ in firstList.stream {} }
                 let run = Self.workflow(attempt: 1, title: "Build \(count)")
                 try await reply(.actionRuns([run], refreshAfter: count == 1 ? 0 : nil))
             case .actions(_, .some):
@@ -525,18 +529,24 @@ struct HostPairingTests {
             default: throw HostLinkError.unexpectedReply
             }
         }
-        defer { server.task.cancel(); await pairing.shutDown() }
+        defer { firstList.continuation.finish(); server.task.cancel(); await pairing.shutDown() }
         await pairing.checkStatus(of: shown.id, at: server.endpoint)
         #expect(pairing.status(of: shown.id) == .unreachable("Inventory unavailable"))
         #expect(pairing.endpoint(for: shown) == server.endpoint)
         let window = DashboardWindowModel(pairing: pairing)
         let browser = window.browser
+        browser.source = .github
         browser.start(pairing: pairing, manager: shown)
         defer { browser.stop() }
         let sources = ActionsView.Source.selected(in: pairing.settings(of: shown.id)?.github)
         let source = try #require(sources.first)
+        try await waitUntil { reads.withLock { $0.lists == 1 } }
+        #expect(window.loadingRuns(in: sources))
+        #expect(!window.waitingForManager)
+        firstList.continuation.finish()
         let id = RunBrowser.ID.github(source.id, 42)
         try await waitUntil { browser.actionPages[id]?.details.jobs?.first?.id == 2 }
+        #expect(!window.loadingRuns(in: sources))
         let page = try #require(browser.actionPages[id])
         try await waitUntil { page.selection.run.displayTitle == "Build 2" }
         #expect(window.connectionFailure == "Inventory unavailable")
@@ -592,6 +602,8 @@ struct HostPairingTests {
         #expect(browser.failure != nil)
         #expect(!browser.loadingActions(in: [source]))
         #expect(!window.loadingRuns(in: [source]))
+        #expect(!window.waitingForManager)
+        #expect(window.workflowSettings == nil)
         #expect(!window.loadingInventory)
         window.stop()
         pairing.browsingStateChanged(.ready)
@@ -851,6 +863,12 @@ struct HostPairingTests {
         #expect(dashboard.status(of: shown.id) == .unreachable("Inventory unavailable"))
         #expect(dashboard.settings[shown.id]?.report != nil)
         #expect(dashboard.settings[shown.id]?.github != nil)
+        let window = DashboardWindowModel(pairing: dashboard)
+        #expect(window.workflowSettings == dashboard.settings[shown.id]?.github)
+        window.start()
+        #expect(window.loadingRuns(in: []))
+        #expect(!window.waitingForManager)
+        window.stop()
         await host.management.shutDown()
         await dashboard.shutDown()
     }

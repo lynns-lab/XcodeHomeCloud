@@ -524,21 +524,28 @@ final class DashboardWindowModel: PaneWindowModel {
         }
     }
 
-    var waitingForManager: Bool {
+    private var hasManagerEndpoint: Bool {
         guard let manager else { return false }
-        return pairing.endpoint(for: manager) == nil && connectionFailure == nil
+        return pairing.endpoint(for: manager) != nil
     }
+
+    var waitingForManager: Bool { manager != nil && !hasManagerEndpoint && connectionFailure == nil }
 
     func jobReadFailure(for page: RunBrowser.ActionPage) -> String? {
         if let failure = page.details.failure { return failure }
-        guard let manager, pairing.endpoint(for: manager) == nil else { return nil }
-        return connectionFailure
+        return hasManagerEndpoint ? nil : connectionFailure
+    }
+
+    var workflowSettings: GitHubReport? {
+        guard let manager, hasManagerEndpoint else { return nil }
+        // The GitHub reply precedes the managed Macs request, which can fail independently.
+        return pairing.settings(of: manager.id)?.github
     }
 
     var loadingInventory: Bool { capacity.isRunning && inventoryFailure == nil && runnerInventory == nil }
 
     func loadingRuns(in sources: [ActionsView.Source]) -> Bool {
-        guard shownPane == .runs, connectionFailure == nil else { return false }
+        guard shownPane == .runs, hasManagerEndpoint else { return false }
         if browser.source != .github, history.isRunning, browser.report == nil, browser.failure == nil { return true }
         return browser.source != .mac && browser.loadingActions(in: sources)
     }

@@ -716,7 +716,7 @@ struct RunsView: View {
     }
 
     @ViewBuilder private var noWorkflows: some View {
-        let report = pairing.answer(of: host.id)?.github
+        let report = model.workflowSettings
         if let manager = report?.managerName {
             ContentUnavailableView("Managed by \(manager)", systemImage: "desktopcomputer",
                 description: Text("Pair your dashboard with \(manager) to view GitHub Actions."))
