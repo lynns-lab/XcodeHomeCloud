@@ -431,7 +431,7 @@ enum DashboardPage: Hashable {
 /// The host ID invalidates the displayed controller when a command changes the pairing.
 struct DashboardPane: Hashable {
     let host: HostPairing.ID?
-    let localRunner: UUID?
+    let usesService: Bool
     let pane: DashboardPage
 }
 
@@ -539,8 +539,15 @@ final class DashboardWindowModel {
         }
         let source: ManagerSource? = remote ? host.map { .remote(pairing, $0) } : service.map(ManagerSource.local)
         let localRunner = remote ? runner : nil
-        guard manager?.remoteHost != source?.remoteHost || (manager == nil) != (source == nil) ||
-              panes?.localRunner != localRunner else { return }
+        // A notification can select the remote run before the first runner list arrives.
+        // Learning which runner is local must not replace the browser or its selection.
+        if manager?.remoteHost == source?.remoteHost, (manager == nil) == (source == nil) {
+            guard let panes, panes.localRunner != localRunner else { return }
+            panes.localRunner = localRunner
+            localSlots.stop()
+            if windowObservation != nil { startLocalSlots() }
+            return
+        }
         let wasLocal = showingThisMac
         stopReads()
         localSlots.stop()
@@ -639,11 +646,6 @@ final class DashboardWindowModel {
         }
         guard let address = manager.location else {
             if location != nil { stopReads() }
-            if let id = panes.localRunner, settingsPane == .managedMac(id) {
-                panes.select(.managedMac(id))
-            } else {
-                panes.select(nil)
-            }
             if let message = connectionFailure {
                 inventoryFailure = message
                 browser.failure = message
@@ -718,7 +720,7 @@ final class DashboardWindowModel {
         let managed = manager.managedMacs
         let live = inventory(for: manager.pairingID)
         let activity = manager.activity(sample: live?.first)
-        func pane(_ page: DashboardPage) -> DashboardPane { DashboardPane(host: manager.pairingID, localRunner: panes?.localRunner, pane: page) }
+        func pane(_ page: DashboardPage) -> DashboardPane { key(for: page, in: manager) }
         var general = [SidebarRow(pane: pane(.runs), title: "Runs", icon: .symbol("play.rectangle"))]
         for item in [HostPane.environments, .overview] {
             general.append(SidebarRow(pane: pane(.settings(item)), title: item.title(in: manager), icon: item.icon))
@@ -734,17 +736,24 @@ final class DashboardWindowModel {
         }
     }
 
-    var selectedPane: DashboardPane? { manager.map { DashboardPane(host: $0.pairingID, localRunner: panes?.localRunner, pane: shownPane) } }
+    private func key(for page: DashboardPage, in manager: ManagerSource) -> DashboardPane {
+        let usesService = if case .settings(.managedMac(let id)) = page { panes?.localRunner == id } else { false }
+        return DashboardPane(host: manager.pairingID, usesService: usesService, pane: page)
+    }
+
+    var selectedPane: DashboardPane? { manager.map { key(for: shownPane, in: $0) } }
 
     func containsPane(_ key: DashboardPane) -> Bool {
-        guard let manager, key.host == manager.pairingID, key.localRunner == panes?.localRunner else { return false }
+        guard let manager, key == self.key(for: key.pane, in: manager) else { return false }
         if case .settings(.managedMac(let id)) = key.pane {
             return manager.managedMacs.listedMacs.contains { $0.id == id }
         }
         return true
     }
 
-    func select(_ row: DashboardPane) { pane = row.pane }
+    func select(_ row: DashboardPane) {
+        if containsPane(row) { pane = row.pane }
+    }
 
     var title: String {
         guard let manager else { return "Dashboard" }
@@ -1100,7 +1109,7 @@ final class DashboardSplitViewController: PaneSplitViewController, NavigationSta
 
     @objc func showMacOnDashboard(_ sender: Any?) {
         guard model.canPairHost, !isAddingMac, pairing.macs.isEmpty else { return }
-        presentAddMacSheet(for: pairing) { [model] _ in model.pane = .runs }
+        presentAddMacSheet(for: pairing) { [model] _ in model.showPairedHost() }
     }
 
     func addRunner() {

@@ -680,7 +680,7 @@ struct RunsView: View {
     var body: some View {
         VStack(spacing: 0) {
             if let host = manager.managedBy {
-                Text("This Mac shows its own runs. View and start runs for the group on \(host).")
+                Text("To see all runs in the group or start a new one, open XcodeHomeRunner on \(host).")
                     .foregroundStyle(.secondary).padding()
             }
             if !pending.isEmpty {
@@ -916,7 +916,7 @@ struct RunsView: View {
     }
 
     private func detail(_ run: HostRun) -> some View {
-        let forwarded = manager.managedBy != nil && run.finishedAt == nil && run.id.dashboard != manager.submitterID
+        let forwarded = manager.receivedFromManager(run)
         return Form {
             Section {
                 LabeledContent {

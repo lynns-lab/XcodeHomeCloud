@@ -89,7 +89,7 @@ struct OverviewView: View {
                     if let host = pairing.dashboardHost {
                         LabeledContent(host.name) {
                             if window.showingPairedHost {
-                                Button("Show This Mac") { window.showThisMac() }
+                                Button("Show This Mac Only") { window.showThisMac() }
                             } else {
                                 Button("Show Group") { window.showPairedHost() }
                             }

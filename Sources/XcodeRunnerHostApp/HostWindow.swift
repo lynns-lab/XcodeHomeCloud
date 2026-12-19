@@ -44,6 +44,7 @@ enum HostPane: Hashable {
 extension ManagerSource {
     var name: String { remoteHost?.name ?? HostPane.macName }
     var managedBy: String? { localSettings?.management.manager?.name }
+    func receivedFromManager(_ run: HostRun) -> Bool { localSettings?.management.manager?.id == run.id.dashboard }
     var pairingID: HostPairing.ID? { remoteHost?.id }
 
     var remoteHost: PairedMac? {

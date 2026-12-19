@@ -72,22 +72,22 @@ final class RefreshTask {
 }
 
 /// The settings models stay with their window, even when AppKit detaches their views.
-@MainActor
+@MainActor @Observable
 final class WindowPanes {
     let environments: OverviewModel
     let overview: OverviewModel
     let mac: MacPaneModel
     let manager: ManagerSource
-    let localRunner: UUID?
+    var localRunner: UUID?
     private let localPane: MacPaneModel?
     private let selectPage: @MainActor (DashboardPage) -> Void
-    private var repositories: [RepositoryScope: OverviewModel] = [:]
-    private var runners: [UUID: MacPaneModel] = [:]
-    private var activity: MacPaneModel?
+    @ObservationIgnored private var repositories: [RepositoryScope: OverviewModel] = [:]
+    @ObservationIgnored private var runners: [UUID: MacPaneModel] = [:]
+    @ObservationIgnored private var activity: MacPaneModel?
     private let rotation = RefreshTask()
-    private var selectedRunner: (id: UUID, updates: RefreshTask)?
-    private var reads: [UUID: Task<Void, Never>] = [:]
-    private var nextRunner = 0
+    @ObservationIgnored private var selectedRunner: (id: UUID, updates: RefreshTask)?
+    @ObservationIgnored private var reads: [UUID: Task<Void, Never>] = [:]
+    @ObservationIgnored private var nextRunner = 0
 
     /// A slot sample omits storage warnings, configuration and connection status.
     /// A slow background read must not set the pace of the selected runner.
@@ -211,7 +211,7 @@ extension PaneSaving {
 
 private struct PaneStatus: View {
     let saving: (any PaneSaving)?
-    let pairing: PairedMacs?
+    let window: DashboardWindowModel?
 
     var body: some View {
         VStack(spacing: 0) {
@@ -221,7 +221,7 @@ private struct PaneStatus: View {
                     .controlSize(.mini)
                     .accessibilityLabel("Saving")
             }
-            if let pairing, let notice = pairing.removalNotice {
+            if let pairing = window?.noticePairing, let notice = pairing.removalNotice {
                 HStack {
                     ErrorText(notice)
                         .fixedSize(horizontal: false, vertical: true)
@@ -243,7 +243,7 @@ protocol SavingPaneViewController: NSViewController {
 /// The detail side of a window: the view controller of the pane that is selected in the sidebar.
 @MainActor
 final class PaneContainerViewController: NSViewController {
-    private let status = NSHostingView(rootView: PaneStatus(saving: nil, pairing: nil))
+    private let status = NSHostingView(rootView: PaneStatus(saving: nil, window: nil))
     private var paneTop: NSLayoutConstraint?
     private var showsNotice = false
 
@@ -260,8 +260,8 @@ final class PaneContainerViewController: NSViewController {
     }
 
     /// Shows a pane in place of the one shown before, with the progress of its saves under the toolbar.
-    func show(_ pane: NSViewController, pairing: PairedMacs) {
-        status.rootView = PaneStatus(saving: (pane as? any SavingPaneViewController)?.saving, pairing: pairing)
+    func show(_ pane: NSViewController, window: DashboardWindowModel) {
+        status.rootView = PaneStatus(saving: (pane as? any SavingPaneViewController)?.saving, window: window)
         paneTop?.isActive = false
         for child in children {
             child.view.removeFromSuperview()
@@ -335,7 +335,7 @@ class PaneSplitViewController: NSSplitViewController, NSToolbarDelegate, NSMenuI
             shownPane = pane
             let controller = pane.flatMap { controllers[$0] } ?? makePaneViewController()
             if let pane { controllers[pane] = controller }
-            detail.show(controller, pairing: model.noticePairing)
+            detail.show(controller, window: model)
             saving = (controller as? any SavingPaneViewController)?.saving
             saveObservation = nil
             didSelect(controller)

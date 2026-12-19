@@ -874,7 +874,13 @@ struct HostPairingTests {
         #expect(pane.canSave)
         try await waitUntil { host.management.ports[shown.id] != nil }
         let endpoint = try local(host.management.ports[shown.id])
+        let opened = DashboardWindowModel(pairing: dashboard, service: runner)
+        let notification = HostRun.ID(dashboard: shown.id, submission: UUID())
+        _ = NSApplication.shared
+        DashboardSplitViewController(model: opened).openRun(notification)
         await dashboard.checkStatus(of: shown.id, at: endpoint)
+        try await waitUntil { opened.panes?.localRunner == original.id }
+        #expect(opened.browser.selection == .submitted(.mac(notification)))
         try await waitUntil { model.panes?.localRunner == original.id && model.browser.report != nil }
         let panes = try #require(model.panes)
         #expect(panes.runner(original.id) === pane)
@@ -886,7 +892,8 @@ struct HostPairingTests {
         #expect(model.browser.report != nil && !panes.mac.isOnline)
         #expect(pane.canSave && pane.connection == nil)
         runner.sampleResources()
-        #expect(pane.resourceHistory.samples.last?.clock == runner.resourceHistory.samples.last?.clock)
+        let clock = try #require(runner.resourceHistory.samples.last?.clock)
+        #expect(pane.resourceHistory.samples.last?.clock == clock)
         pane.setPaused(false)
         #expect(!runner.isPaused)
         pane.save()
@@ -932,6 +939,11 @@ struct HostPairingTests {
         _ = NSApplication.shared
         let content = DashboardSplitViewController(model: window)
         #expect(content.windowCommands.map(\.title).contains("New Run…"))
+        let settings = try #require(content.windowCommands.first { $0.keyEquivalent == "," })
+        let select = try #require(settings.action)
+        #expect(content.tryToPerform(select, with: settings))
+        #expect(window.shownPane == .settings(.overview))
+        window.pane = .settings(.environments)
         #expect(content.actionItems.contains { $0.itemIdentifier.rawValue == "newRun" })
         panes.environments.selectedEnvironment = .shared(.environment)
         window.start()

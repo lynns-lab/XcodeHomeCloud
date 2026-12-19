@@ -269,6 +269,7 @@ struct DistributionDetail: View {
                 }
                 if let url = run.appURL { Link("View in App Store Connect", destination: url) }
                 Button("New Archive…") { present(RunPlan(action: .archive, archiveRepository: env.id)) }
+                    .disabled(manager.managedBy != nil)
             }.disabled(busy)
         }
         .formStyle(.grouped).textSelection(.enabled)

@@ -135,7 +135,7 @@ struct ThisMacSection: View {
                 if let window {
                     LabeledContent("This Mac waits to pair") {
                         Button("Add Mac…", action: window.addRunner)
-                            .disabled(window.manager?.canAddManagedMac != true)
+                            .disabled(window.manager?.canAddManagedMac != true || window.manager?.connection != nil)
                     }
                 } else {
                     Text("This Mac waits to pair. Select it above and choose Continue.").foregroundStyle(.secondary)
