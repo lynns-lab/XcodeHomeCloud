@@ -109,11 +109,11 @@ enum HostPreview {
     /// A host window's content, which shows `pane` of a Mac with `settings(isSignedIn:pairing:isPaused:savedXcodeIsRemoved:)`.
     static func hostWindow(
         pane: HostPane, isSignedIn: Bool, pairing: Pairing = .none, isPaused: Bool = false, savedXcodeIsRemoved: Bool = false
-    ) -> HostSplitViewController {
+    ) -> DashboardSplitViewController {
         let settings = settings(
             isSignedIn: isSignedIn, pairing: pairing, isPaused: isPaused, savedXcodeIsRemoved: savedXcodeIsRemoved
         )
-        return HostSplitViewController(model: HostWindowModel(settings: settings, pane: pane))
+        return DashboardSplitViewController(model: DashboardWindowModel(settings: settings, pane: pane))
     }
 
     /// A Mac's settings.

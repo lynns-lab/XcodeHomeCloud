@@ -1,28 +1,28 @@
 import AppKit
-import Observation
+import Network
 import SwiftUI
 import XcodeRunnerGitHub
 
-/// A pane in the host window's sidebar.
+/// A settings pane in either window.
 enum HostPane: Hashable {
     /// The Mac's role, status, GitHub sign-in, repositories, and pairings.
     case overview
     case environments
     case runners
     case repositories(RepositoryScope)
-    /// This Mac's runner services and execution settings, listed under Runners.
+    /// The displayed host’s runner services and execution settings, listed under Runners.
     case mac
     /// A Mac that this host manages, listed under Runners.
     case managedMac(HostPairing.ID)
 
-    @MainActor func title(in settings: HostSettingsModel) -> String {
+    @MainActor func title(in manager: ManagerSource) -> String {
         switch self {
         case .overview: "Settings"
         case .environments: "Environments"
         case .runners: "All Runners"
         case .repositories(let scope): scope.title
-        case .mac: Self.macName
-        case .managedMac(let id): settings.managedMacs.mac(id)?.name ?? "Mac"
+        case .mac: manager.name
+        case .managedMac(let id): manager.managedMacs.listedMacs.first { $0.id == id }?.name ?? "Mac"
         }
     }
 
@@ -40,144 +40,124 @@ enum HostPane: Hashable {
     static let macName = Host.current().localizedName ?? "This Mac"
 }
 
-/// This host and its runners, including the Mac running the host.
-@MainActor @Observable
-final class HostWindowModel: PaneWindowModel {
-    let settings: HostSettingsModel
-    var pairing: PairedMacs { settings.managedMacs }
-    var pane: HostPane
-    private(set) var runnerSamples: [RunnerMacStatus] = []
-    private(set) var history = RunReport(runs: [])
-    private let capacity = RefreshTask()
-    private let runs = RefreshTask()
-    @ObservationIgnored private var selection: WindowObservation?
-    @ObservationIgnored var addMac: () -> Void = {}
-    @ObservationIgnored private(set) lazy var panes = WindowPanes(
-        mac: MacPaneModel(settings: settings),
-        overview: OverviewModel(settings: settings) { [weak self] in self?.addMac() },
-        makeOverview: { [weak self, settings] scope in
-            let model = OverviewModel(settings: settings, scope: scope, addMac: {})
-            model.showRunners = { [weak self] in self?.pane = .runners }
-            return model
-        },
-        makeRunner: { [weak self, settings] id in
-            MacPaneModel(macs: settings.managedMacs, id: id,
-                         registrationsChanged: { await settings.github.synchronize() },
-                         removed: { [weak self] in self?.pane = .mac })
-        }
-    )
+extension ManagerSource {
+    var name: String { remoteHost?.name ?? HostPane.macName }
+    var pairingID: HostPairing.ID? { remoteHost?.id }
 
-    init(settings: HostSettingsModel, pane: HostPane = .overview) {
-        self.settings = settings
-        self.pane = pane
+    var remoteHost: PairedMac? {
+        if case .remote(_, let host) = self { host } else { nil }
     }
 
-    isolated deinit { if selection != nil { stop() } }
+    /// A change of endpoint restarts the remote readers. Local reads have no network dependency.
+    enum Location: Equatable {
+        case local
+        case remote(NWEndpoint)
+    }
 
-    func start() {
-        guard selection == nil else { return }
-        selection = WindowObservation { [weak self] in
-            guard let self else { return }
-            panes.select(shownPane, managed: pairing)
+    var location: Location? {
+        switch self {
+        case .local: .local
+        case .remote(let hosts, let host): hosts.endpoint(for: host).map(Location.remote)
         }
-        capacity.poll { [weak self, settings] in
+    }
+
+    var connectionFailure: String? {
+        guard case .remote(let hosts, let host) = self else { return nil }
+        let status = hosts.status(of: host.id)
+        switch status {
+        case .online: return nil
+        case .checking: return hosts.paneMessage
+        case .unreachable(let reason): return reason
+        default: return hosts.paneMessage ?? status.title
+        }
+    }
+
+    func macPane(removed: @escaping @MainActor () -> Void) -> MacPaneModel {
+        switch self {
+        case .local(let settings): MacPaneModel(settings: settings)
+        case .remote(let hosts, let host): MacPaneModel(macs: hosts, id: host.id, removed: removed)
+        }
+    }
+
+    func runnerPane(_ id: UUID, select: @escaping @MainActor (DashboardPage) -> Void) -> MacPaneModel {
+        switch self {
+        case .local(let settings):
+            MacPaneModel(macs: settings.managedMacs, id: id, registrationsChanged: { await settings.github.synchronize() },
+                         removed: { select(.settings(.mac)) })
+        case .remote(let hosts, let host):
+            MacPaneModel(macs: managedMacs, id: id, relay: (hosts, host.id), removed: { select(.runs) })
+        }
+    }
+
+    func readCapacity(showSamples: ([RunnerMacStatus]) -> Void, showReport: (ManagedMacsReport, UUID) -> Void) async throws {
+        switch self {
+        case .local(let settings):
             async let own = settings.readRunnerSlots()
             let samples = await settings.managedMacs.readRunnerSlots()
-            if !Task.isCancelled { self?.runnerSamples = samples }
+            if !Task.isCancelled { showSamples(samples) }
             _ = await own
+        case .remote(let hosts, let host):
+            let report = try await hosts.requestManagedMacs(.listRunners, from: host.id)
+            try Task.checkCancellation()
+            showReport(report, host.id)
         }
-        panes.startRotation(in: pairing)
-        runs.poll { [weak self, settings] in
-            var report = await settings.operations.history.report()
-            guard !Task.isCancelled else { return }
-            report.distributions = settings.distribution.history(settings: settings)
-            if let warning = settings.distribution.issue {
-                report.warning = [report.warning, warning].compactMap { $0 }.joined(separator: " ")
+    }
+
+    func pollHistory(_ reader: RefreshTask, browser: RunBrowser, showLocal: @escaping (RunReport) -> Void) {
+        switch self {
+        case .local(let settings):
+            reader.poll {
+                var report = await settings.operations.history.report()
+                guard !Task.isCancelled else { return }
+                report.distributions = settings.distribution.history(settings: settings)
+                if let warning = settings.distribution.issue {
+                    report.warning = [report.warning, warning].compactMap { $0 }.joined(separator: " ")
+                }
+                showLocal(report)
             }
-            self?.history = report
+        case .remote(let hosts, let host):
+            reader.poll(every: .seconds(4)) { await browser.readHistory(from: host, pairing: hosts) }
         }
     }
 
-    func stop() {
-        selection = nil
-        panes.stop()
-        capacity.stop()
-        runnerSamples = []
-        runs.stop()
-    }
-
-    var sidebarGroups: [SidebarGroup] {
-        func row(_ pane: HostPane) -> SidebarRow {
-            SidebarRow(pane: pane, title: pane.title(in: settings), icon: pane.icon)
-        }
-        let managed = settings.managedMacs
-        let activity = RunnerActivity(sample: nil, report: HostSettingsReport(settings))
-        let general = SidebarGroup(title: nil, rows: [row(.environments), row(.overview)])
-        return [general] + SidebarGroup.runners(
-            name: HostPane.macName, activity: activity, managed: managed, pane: { $0 }
-        ) { mac in
-            let sample = managed.runnerStatus(of: mac).withNativeCapacity(from: runnerSamples)
-            return managed.runnerActivity(of: mac.id, sample: sample)
+    func inventory(samples: [RunnerMacStatus]?, session: UUID?, failed: Bool) -> [RunnerMacStatus]? {
+        switch self {
+        case .local(let settings):
+            let own = RunnerMacStatus(name: settings.management.name, slots: settings.runnerSlots, publicVM: settings.publicVM)
+            let managed = settings.managedMacs
+            return [own] + managed.listedMacs.map { managed.runnerStatus(of: $0).withNativeCapacity(from: samples ?? []) }
+        case .remote(let hosts, let host):
+            let managed = hosts.macsManaged(by: host.id)
+            if failed { return managed.runnerMacs }
+            guard let samples else { return nil }
+            guard session == managed.session else { return managed.runnerMacs }
+            return managed.runnerMacs?.map { $0.withNativeCapacity(from: samples) }
         }
     }
 
-    var shownPane: HostPane {
-        if case .managedMac(let id) = pane, pairing.mac(id) == nil { return .overview }
-        return pane
-    }
-
-    var selectedPane: AnyHashable? { shownPane }
-
-    func containsPane(_ pane: AnyHashable) -> Bool {
-        if case .managedMac(let id) = pane.base as? HostPane { return pairing.mac(id) != nil }
-        return true
-    }
-
-    func select(_ row: AnyHashable) {
-        if let pane = row.base as? HostPane { self.pane = pane }
-    }
-    var title: String { shownPane.title(in: settings) }
-}
-
-/// The host window's content: this Mac's panes and the Macs that it manages in a sidebar beside the selected pane.
-@MainActor
-final class HostSplitViewController: PaneSplitViewController {
-    private let model: HostWindowModel
-    private var settings: HostSettingsModel { model.settings }
-
-    init(model: HostWindowModel) {
-        self.model = model
-        super.init(model: model, autosaveName: "XcodeHomeRunnerSettings")
-        model.addMac = { [weak self] in self?.addMac() }
-    }
-
-    required init?(coder: NSCoder) { nil }
-
-    override func makePaneViewController() -> NSViewController {
-        switch model.shownPane {
-        case .runners:
-            let controller = NSHostingController(rootView: HostRunnersView(model: model))
-            controller.sizingOptions = []
-            return controller
-        case .environments: return EnvironmentsController(model: model.panes.environments)
-        case .overview: return OverviewViewController(model: model.panes.overview)
-        case .repositories(let scope): return OverviewViewController(model: model.panes.repositories(scope))
-        case .mac: return MacViewController(model: model.panes.mac)
-        case .managedMac(let id): return MacViewController(model: model.panes.runner(id))
+    func activity(sample: RunnerMacStatus?) -> RunnerActivity {
+        switch self {
+        case .local(let settings): RunnerActivity(sample: sample, report: HostSettingsReport(settings))
+        case .remote(let hosts, let host): hosts.runnerActivity(of: host.id, sample: sample)
         }
     }
 
-    /// Pairs this Mac with a Mac on the local network for it to manage, and shows that Mac.
-    private func addMac() {
-        guard !isAddingMac, settings.canAddMacs else { return }
-        presentAddMacSheet(for: settings.managedMacs) { [model] mac in model.pane = .managedMac(mac.id) }
+    var runnerPairing: (any MacList)? {
+        // The local window checks the host's role again before opening the sheet.
+        if let localSettings, !localSettings.canAddMacs { return nil }
+        return managedMacs
+    }
+
+    var runnerNotice: String? {
+        guard case .remote = self else { return nil }
+        return managedMacs.paneMessage
     }
 }
 
 @MainActor
 func makeHostWindowController(settings: HostSettingsModel) -> NSWindowController {
     makePaneWindowController(
-        content: HostSplitViewController(model: HostWindowModel(settings: settings)),
+        content: DashboardSplitViewController(model: DashboardWindowModel(settings: settings)),
         autosaveName: "XcodeHomeRunnerSettings"
     )
 }
