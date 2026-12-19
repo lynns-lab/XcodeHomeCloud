@@ -430,7 +430,7 @@ final class RunBrowser {
 
         let submissionMessage: String?
         if case .submitted = resolved, current == nil {
-            submissionMessage = "Run details will appear when the host reports this run."
+            submissionMessage = "Run details will appear when the manager reports this run."
         } else {
             submissionMessage = nil
         }

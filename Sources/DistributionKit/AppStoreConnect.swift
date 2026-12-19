@@ -56,7 +56,7 @@ package struct AppStoreConnect {
 
     package init(_ env: SigningEnvironment, root: URL) throws {
         guard let data = try StoreCredentials.store(for: env.id, root: root).read() else {
-            throw HostSettingsError("Register an App Store Connect key in the managing host.")
+            throw HostSettingsError("Register an App Store Connect key on the manager.")
         }
         credentials = try JSONDecoder().decode(StoreCredentials.self, from: data)
         guard credentials.app == env.appID, credentials.key == env.keyID, credentials.issuer == UUID(uuidString: env.issuerID) else { throw HostSettingsError("The saved key does not match this app.") }

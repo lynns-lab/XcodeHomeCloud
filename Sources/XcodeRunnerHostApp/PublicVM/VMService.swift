@@ -99,7 +99,7 @@ final class PublicRunnerControls {
         }
     }
 
-    // The service holds the native host lock. Only the paired manager needs these IDs.
+    // The service holds the native service lock. Only the paired manager needs these IDs.
     // A legacy registration without an ID or an unreadable folder cannot prove absence.
     private nonisolated static func nativeRepositoryIDs(in installation: HostInstallation) throws -> Set<Int>? {
         try installation.storage()?.requireAvailableParent()
@@ -125,7 +125,7 @@ final class PublicRunnerControls {
     func checkAdmission(slot: Int = 1) throws {
         try Task.checkCancellation()
         if shouldDrain || slot > vmCount { throw Paused() }
-        // A saved reduction takes effect even while the host is cleaning up retired Simulators.
+        // A saved reduction takes effect even while the service is cleaning up retired Simulators.
         if let host, slot > (try host.pool.configuration()?.vmCount ?? 0) { throw Paused() }
     }
 
@@ -355,7 +355,7 @@ extension VMImage {
         guard fd >= 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
         defer { close(fd) }
         guard flock(fd, LOCK_EX | LOCK_NB) == 0 else {
-            throw HostSettingsError("Stop the native host before serving public VMs on this Mac.")
+            throw HostSettingsError("Stop the native service before serving public VMs on this Mac.")
         }
         let store = KeychainSecretStore.managingHost(hostRoot: installation.hostRoot)
         let manager = try HostManagement.dedicatedManager(in: store)
@@ -482,7 +482,7 @@ extension VMImage {
                     guard settings.management.manager == manager else {
                         controls.managerChanged = true
                         settings.maximumVMCount = 0
-                        settings.vmError = "The managing Mac changed. Reattach the VM image to confirm the new pairing."
+                        settings.vmError = "The manager changed. Reattach the VM image to confirm the new pairing."
                         return
                     }
                     let selected: [GitHubRepository]
@@ -710,7 +710,7 @@ extension VMImage {
         try await Self.withCleanup {
             while !Task.isCancelled {
                 if controls.incompatibleManager {
-                    throw HostSettingsError("Update XcodeHomeRunner on the managing host before using --selected-repositories.")
+                    throw HostSettingsError("Update XcodeHomeRunner on the manager before using --selected-repositories.")
                 }
                 if storage.pending != nil {
                     let verified = await storage.moveIfNeeded(prepare: {

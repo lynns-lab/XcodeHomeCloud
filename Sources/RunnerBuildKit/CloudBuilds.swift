@@ -14,7 +14,7 @@ public struct CloudBuilds: Sendable {
     /// - Parameters:
     ///   - outputDirectory: Where to receive results. Each run gets its own subdirectory.
     ///   - repositoryEnvironment: Set this to `owner/name` only for trusted private code.
-    ///     This opts the checkout into the managing Mac's variables and secrets for that repository.
+    ///     This opts the checkout into the manager's variables and secrets for that repository.
     /// - Returns: The unique destination for this run's results.
     /// - Throws: A `Failure` if the dashboard or the build exits unsuccessfully.
     public func run(

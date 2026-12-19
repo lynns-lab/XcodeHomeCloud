@@ -52,7 +52,7 @@ struct RunnerStorageSample: Sendable {
     }
 }
 
-/// One sample from the runner Mac. CPU fractions include all its processors.
+/// One sample from the runner. CPU fractions include all its processors.
 struct RunnerMetricSample: Codable, Equatable, Sendable {
     struct CPU: Codable, Equatable, Sendable {
         let user: Double

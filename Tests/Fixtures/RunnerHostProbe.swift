@@ -1,7 +1,7 @@
 import Foundation
 import XcodeRunnerHostApp
 
-/// A local Actions service for the separate-process host checks. Only the fixture executable links this transport.
+/// A local Actions service for the separate-process service checks. Only the fixture executable links this transport.
 @main
 struct RunnerHostProbe {
     @MainActor static func main() {

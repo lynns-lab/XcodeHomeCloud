@@ -218,7 +218,7 @@ struct DistributionTests {
         #expect(report.work(on: ListedMac(id: UUID(), name: "Studio")).message() == nil)
     }
 
-    @Test func removingAHostWarnsUntilTheTestFlightUploadStarts() async throws {
+    @Test func removingAManagerWarnsUntilTheTestFlightUploadStarts() async throws {
         var report = RunReport(runs: [])
         let (host, endpoint, listener) = try await distributionListener { request, reply, _ in
             guard case .runs = request else { throw HostLinkError.unexpectedReply }
@@ -471,7 +471,7 @@ struct DistributionTests {
         #expect(!reopened.authorizesDashboard(UUID()))
     }
 
-    @Test func archiveCountsOnceWhileTheHostChecksTheStartRequest() async throws {
+    @Test func archiveCountsOnceWhileTheManagerChecksTheStartRequest() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -512,7 +512,7 @@ struct DistributionTests {
         #expect(settings.quitConsequence(githubJobs: 0, dashboardJobs: jobs) == nil)
     }
 
-    @Test func archiveKeepsTheDashboardAwakeUntilTheReplyAndTheHostUntilShutdown() async throws {
+    @Test func archiveKeepsTheDashboardAwakeUntilTheReplyAndTheManagerUntilShutdown() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -600,7 +600,7 @@ struct DistributionTests {
         let result = try decoder.decode(PreviousEvent.self, from: encoder.encode(finished))
         guard case .finished("digest") = result else { Issue.record("Missing legacy digest"); return }
         var legacy = run()
-        #expect(!legacy.canCancel && legacy.cancellationNotice?.contains("managing Mac") == true)
+        #expect(!legacy.canCancel && legacy.cancellationNotice?.contains("manager") == true)
         legacy.runner = "Studio"
         legacy.supportsCancellation = false
         #expect(!legacy.canCancel && legacy.cancellationNotice?.contains("Studio") == true)

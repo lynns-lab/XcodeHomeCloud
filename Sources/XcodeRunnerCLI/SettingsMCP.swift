@@ -5,7 +5,7 @@ import XcodeRunnerHostProtocol
 import XcodeRunnerHostSupport
 
 struct SettingsMCP: AsyncParsableCommand {
-    static let configuration = CommandConfiguration(commandName: "mcp", abstract: "Serve host settings over MCP on standard input/output.")
+    static let configuration = CommandConfiguration(commandName: "mcp", abstract: "Serve local XcodeHomeRunner settings over MCP on standard input/output.")
 
     mutating func run() async throws {
         let service = HostSettingsService()
@@ -86,7 +86,7 @@ struct SettingsMCP: AsyncParsableCommand {
         ])
         return [
             Tool(
-                name: "get_settings", description: "List current host settings, value types, defaults, choices, constraints, and application timing. Read failures are reported per setting. GitHub edits require the running host app.",
+                name: "get_settings", description: "List local XcodeHomeRunner settings, value types, defaults, choices, constraints, and application timing. Read failures are reported per setting. GitHub edits require XcodeHomeRunner to be running.",
                 inputSchema: try schema(#"""
                 {"type":"object","additionalProperties":false,"properties":{"scope":{"enum":["pool","buildService","xcode","storage","githubRepositories","runnerLabels","paused"]}}}
                 """#),
@@ -94,7 +94,7 @@ struct SettingsMCP: AsyncParsableCommand {
                 outputSchema: .object(["type": .string("object"), "oneOf": .array([snapshotSchema, errorSchema])])
             ),
             Tool(
-                name: "update_settings", description: "Update one settings group, preserving unspecified fields. Pool maximum and retention are saved together. Running jobs continue. Returns saved values, application timing, and any cleanup or repository synchronization errors. The build service and Xcode apply to the next xcode-runner operation that names none. Storage applies on the next host launch. Runner labels and paused are applied by the running host: labels reach its runners at the next synchronization, and a paused host takes no new jobs after the ones that run. Does not restart the host.",
+                name: "update_settings", description: "Update one settings group, preserving unspecified fields. Pool maximum and retention are saved together. Running jobs continue. Returns saved values, application timing, and any cleanup or repository synchronization errors. The build service and Xcode apply to the next xcode-runner operation that names none. Storage changes take effect when XcodeHomeRunner restarts. The running service applies runner labels at the next synchronization. Pausing stops new jobs and lets active jobs finish. This command leaves the service running.",
                 inputSchema: try schema(#"""
                 {
                   "type":"object",

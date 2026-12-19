@@ -19,7 +19,7 @@ public struct SimulatorPool: Sendable {
 
     /// The registry XcodeRunner uses when no execution pool is configured.
     ///
-    /// It is the registry of the installed host's pool, so devices created by
+    /// It is the registry of the installed service's pool, so devices created by
     /// earlier versions remain in use.
     public static var defaultDirectory: URL {
         let home = ProcessInfo.processInfo.environment["HOME"].map { URL(filePath: $0) } ?? .homeDirectory

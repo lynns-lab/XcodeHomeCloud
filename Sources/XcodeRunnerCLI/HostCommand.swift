@@ -5,14 +5,14 @@ import XcodeRunnerKit
 
 struct Host: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
-        abstract: "Manage the paired host, its runners, and this Mac’s local service.",
+        abstract: "Configure the paired manager, its runners, and the local XcodeHomeRunner service.",
         subcommands: [
             Status.self, Runs.self, Runners.self, Runtimes.self, Configure.self, Pause.self, Resume.self, Restart.self, Labels.self, GitHub.self, Repositories.self, Secrets.self, Pairing.self,
             Macs.self, VM.self, Storage.self, BuildService.self, Settings.self, InstallXcode.self,
         ]
     )
 
-    // The app has these commands, with the requests that its window sends a host. Their options and help are its own.
+    // The app has these commands, with the requests that its window sends a manager. Their options and help are its own.
     struct VM: ParsableCommand {
         static let configuration = CommandConfiguration(commandName: "vm", abstract: "Prepare and verify public runner VMs on Apple silicon with macOS 27 or later.")
         @Argument(parsing: .captureForPassthrough) var arguments: [String] = []
@@ -20,13 +20,13 @@ struct Host: AsyncParsableCommand {
     }
 
     struct Status: ParsableCommand {
-        static let configuration = CommandConfiguration(abstract: "Print the host's state, jobs, runners, and settings as JSON.")
+        static let configuration = CommandConfiguration(abstract: "Print the selected Mac’s state, jobs, runners, and settings as JSON.")
         @Argument(parsing: .captureForPassthrough) var arguments: [String] = []
         func run() throws { try HostApp.run(["status"] + arguments) }
     }
 
     struct Runs: ParsableCommand {
-        static let configuration = CommandConfiguration(abstract: "Show runs submitted to this host from all paired dashboards.")
+        static let configuration = CommandConfiguration(abstract: "Show runs submitted to the manager from all paired dashboards.")
         @Argument(parsing: .captureForPassthrough) var arguments: [String] = []
         func run() throws { try HostApp.run(["runs"] + arguments) }
     }
@@ -38,13 +38,13 @@ struct Host: AsyncParsableCommand {
     }
 
     struct Runtimes: ParsableCommand {
-        static let configuration = CommandConfiguration(abstract: "List or install Simulator runtimes on a runner Mac.")
+        static let configuration = CommandConfiguration(abstract: "List or install Simulator runtimes on a runner.")
         @Argument(parsing: .captureForPassthrough) var arguments: [String] = []
         func run() throws { try HostApp.run(["runtimes"] + arguments) }
     }
 
     struct Secrets: ParsableCommand {
-        static let configuration = CommandConfiguration(abstract: "List repository secret names on the managing Mac.")
+        static let configuration = CommandConfiguration(abstract: "List repository secret names on the manager.")
         @Argument(parsing: .captureForPassthrough) var arguments: [String] = []
         func run() throws { try HostApp.run(["secrets"] + arguments) }
     }
@@ -76,14 +76,14 @@ struct Host: AsyncParsableCommand {
     }
 
     struct Restart: ParsableCommand {
-        static let configuration = CommandConfiguration(abstract: "Stop the host and start it again, with the jobs of its runners.")
+        static let configuration = CommandConfiguration(abstract: "Restart XcodeHomeRunner on the selected Mac. This stops any jobs running there.")
         @Argument(parsing: .captureForPassthrough) var arguments: [String] = []
         func run() throws { try HostApp.run(["restart"] + arguments) }
     }
 
     struct GitHub: ParsableCommand {
         static let configuration = CommandConfiguration(
-            commandName: "github", abstract: "Connect the host to GitHub, and read its sign-in, repositories, and runners."
+            commandName: "github", abstract: "Connect the manager to GitHub and check its account, repositories, and runners."
         )
         @Argument(parsing: .captureForPassthrough) var arguments: [String] = []
         func run() throws { try HostApp.run(["github"] + arguments) }
@@ -91,7 +91,7 @@ struct Host: AsyncParsableCommand {
 
     struct Pairing: ParsableCommand {
         static let configuration = CommandConfiguration(
-            abstract: "Pair this host with a dashboard or a managing Mac, and list or remove its pairings."
+            abstract: "Pair this Mac with a dashboard or manager, or list or remove pairings."
         )
         @Argument(parsing: .captureForPassthrough) var arguments: [String] = []
         func run() throws { try HostApp.run(["pairing"] + arguments) }
@@ -99,7 +99,7 @@ struct Host: AsyncParsableCommand {
 
     struct Macs: ParsableCommand {
         static let configuration = CommandConfiguration(
-            abstract: "Manage pairings with other Macs. Use host runners to see all runner Macs and free slots."
+            abstract: "Manage runner pairings. Use xcode-runner host runners to see runners and free slots."
         )
         @Argument(parsing: .captureForPassthrough) var arguments: [String] = []
         func run() throws { try HostApp.run(["macs"] + arguments) }
@@ -114,7 +114,7 @@ struct Host: AsyncParsableCommand {
     struct BuildService: AsyncParsableCommand {
         static let configuration = CommandConfiguration(
             commandName: "build-service",
-            abstract: "Inspect or configure the host's custom build service.",
+            abstract: "Inspect or configure the custom build service on this Mac.",
             subcommands: [Status.self, Configure.self]
         )
 
@@ -128,7 +128,7 @@ struct Host: AsyncParsableCommand {
         }
 
         struct Configure: AsyncParsableCommand {
-            @Option(help: "Build service executable path. Omit to clear the host override.")
+            @Option(help: "Build service executable path. Omit to clear the override on this Mac.")
             var path: String?
             @Flag var json = false
 
@@ -184,7 +184,7 @@ struct Host: AsyncParsableCommand {
     }
 
     struct Settings: AsyncParsableCommand {
-        static let configuration = CommandConfiguration(abstract: "Inspect or update host settings as JSON.", subcommands: [Get.self, Update.self])
+        static let configuration = CommandConfiguration(abstract: "Inspect or update local XcodeHomeRunner settings as JSON.", subcommands: [Get.self, Update.self])
 
         struct Get: AsyncParsableCommand {
             static let configuration = CommandConfiguration(
@@ -222,8 +222,8 @@ struct Host: AsyncParsableCommand {
 }
 
 private let pairedStorageHelp = """
-    With the bundled CLI, use 'xcode-runner host status' to inspect storage on the paired host. \
-    For a managed Mac, use 'xcode-runner host status --mac <id>'.
+    With the bundled CLI, use 'xcode-runner host status' to inspect storage on the paired manager. \
+    For a managed runner, use 'xcode-runner host status --mac <id>'.
     """
 
 private var localMacName: String {
@@ -259,7 +259,7 @@ private func reportBuildService(_ installation: HostInstallation, executable: UR
     } else if let executable {
         print("Build service executable: \(executable.path(percentEncoded: false))")
     } else {
-        print("Host build service is not configured.")
+        print("No custom build service is configured on this Mac.")
     }
 }
 
@@ -301,7 +301,7 @@ private func report(_ installation: HostInstallation, storage: HostInstallation.
     let line = if let storage {
         "Job data: \(storage.directory.path(percentEncoded: false))"
     } else {
-        "Host storage is not configured."
+        "Storage is not configured on this Mac."
     }
     print(line)
     if let macName {
@@ -320,7 +320,7 @@ private func reportLocalMac(_ name: String) {
     try? FileHandle.standardError.write(contentsOf: Data("Local Mac: \(name)\n".utf8))
 }
 
-/// The app that contains this `xcode-runner`. It runs what needs the app's Keychain items or its requests to a host.
+/// The app that contains this `xcode-runner`. It runs what needs the app's Keychain items or its requests to a manager.
 enum HostApp {
     /// The app's executable, when this `xcode-runner` is the one inside the app.
     static func executable() -> URL? {
@@ -329,7 +329,7 @@ enum HostApp {
         return FileManager.default.isExecutableFile(atPath: app.path(percentEncoded: false)) ? app : nil
     }
 
-    /// Replaces this process with the app, which reads or changes a host as `command` says.
+    /// Replaces this process with the app, which sends `command` to the selected Mac.
     static func run(_ command: [String]) throws -> Never {
         guard let app = executable() else {
             throw ValidationError("This command needs the xcode-runner inside XcodeHomeRunner.app, at Contents/Helpers/xcode-runner.")

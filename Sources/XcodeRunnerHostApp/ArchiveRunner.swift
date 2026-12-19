@@ -40,7 +40,7 @@ struct LocalDistributionService: DistributionService {
         let requireDispatch: @MainActor @Sendable () throws -> Void = { [settings] in
             try Task.checkCancellation()
             guard settings.hostState == .running, settings.github.canDistribute(plan.environment) else {
-                throw HostSettingsError("The host stopped or the repository is no longer selected.")
+                throw HostSettingsError("The manager stopped or the repository is no longer selected.")
             }
         }
         while true {

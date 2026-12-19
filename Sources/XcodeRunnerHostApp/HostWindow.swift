@@ -11,9 +11,9 @@ enum HostPane: Hashable {
     case environments
     case runners
     case repositories(RepositoryScope)
-    /// The displayed host’s runner services and execution settings, listed under Runners.
+    /// The displayed manager’s runner services and execution settings, listed under Runners.
     case mac
-    /// A Mac that this host manages, listed under Runners.
+    /// A managed runner, listed under Runners.
     case managedMac(HostPairing.ID)
 
     @MainActor func title(in manager: ManagerSource) -> String {
@@ -23,7 +23,7 @@ enum HostPane: Hashable {
         case .runners: "All Runners"
         case .repositories(let scope): scope.title
         case .mac: manager.name
-        case .managedMac(let id): manager.managedMacs.listedMacs.first { $0.id == id }?.name ?? "Mac"
+        case .managedMac(let id): manager.managedMacs.listedMacs.first { $0.id == id }?.name ?? "Runner"
         }
     }
 
@@ -205,7 +205,7 @@ extension ManagerSource {
     }
 
     var runnerPairing: (any MacList)? {
-        // The local window checks the host's role again before opening the sheet.
+        // The local window checks this Mac’s role again before opening the sheet.
         if let localSettings, !localSettings.canAddMacs { return nil }
         return managedMacs
     }
@@ -241,17 +241,17 @@ extension ManagerSource {
 #Preview("Dashboard Pairing Request") {
     HostPreview.hostWindow(pane: .overview, isSignedIn: true, pairing: .askedToShow(by: "MacBook Pro"))
 }
-#Preview("Managed Mac") {
+#Preview("Managed Runner") {
     HostPreview.hostWindow(
         pane: .managedMac(HostPreview.managedMacs[0].id), isSignedIn: true, pairing: .managingConnected(stopsAnswering: false)
     )
 }
-#Preview("Managed Mac Not Responding") {
+#Preview("Managed Runner Not Responding") {
     HostPreview.hostWindow(
         pane: .managedMac(HostPreview.managedMacs[0].id), isSignedIn: true, pairing: .managingConnected(stopsAnswering: true)
     )
 }
-#Preview("Managed Mac Not Found") {
+#Preview("Managed Runner Not Found") {
     HostPreview.hostWindow(pane: .managedMac(HostPreview.managedMacs[0].id), isSignedIn: true, pairing: .managing)
 }
 #endif

@@ -3,7 +3,7 @@ import Foundation
 import XcodeRunnerHostProtocol
 import XcodeRunnerHostSupport
 
-/// Connects commands on this Mac to the running host's settings.
+/// Connects commands on this Mac to the running service's settings.
 @MainActor
 final class HostSettingsServer: NSObject, NSXPCListenerDelegate {
     private let listener: NSXPCListener
@@ -63,7 +63,7 @@ final class HostSettingsRequestHandler: NSObject, HostSettingsBridgeProtocol {
                 reply(nil, error.localizedDescription)
             }
             guard let followUp else { return }
-            // Restarting the host can close the connection with the reply still queued.
+            // Restarting the service can close the connection with the reply still queued.
             if let connection {
                 await withCheckedContinuation { sent in connection.scheduleSendBarrierBlock { @Sendable in sent.resume() } }
             }
@@ -121,10 +121,10 @@ final class HostSettingsRequestHandler: NSObject, HostSettingsBridgeProtocol {
         case .setPaused(let isPaused):
             return try await change(.setPaused(isPaused))
         case .getVMCapacity(let root):
-            guard root == settings.installation.hostRoot else { throw HostSettingsError("The running host uses a different installation.") }
+            guard root == settings.installation.hostRoot else { throw HostSettingsError("The XcodeHomeRunner service is running from a different installation.") }
             return (.vmCapacity(settings.maximumVMCount), nil)
         case .updateRunnerLimits(let changes, let root), .updateSharedRunnerLimits(let changes, let root):
-            guard root == settings.installation.hostRoot else { throw HostSettingsError("The running host uses a different installation.") }
+            guard root == settings.installation.hostRoot else { throw HostSettingsError("The XcodeHomeRunner service is running from a different installation.") }
             return try await change(.configureRunner(changes))
         case .getRepositories:
             return (.repositories(github.repositorySettings), nil)

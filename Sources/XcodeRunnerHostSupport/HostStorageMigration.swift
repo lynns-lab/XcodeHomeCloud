@@ -30,7 +30,7 @@ extension HostInstallation {
         return physical
     }
 
-    // The host calls this only after obtaining ownership of its runners, before starting services.
+    // The service calls this only after obtaining ownership of its runners, before starting services.
     @concurrent package func prepareStorageForLaunch() async throws -> Storage {
         try await withStorageLock { try prepareStorageWhileLocked(requested: requestedStorageDirectory()) }
     }
@@ -75,7 +75,7 @@ extension HostInstallation {
                 catch {
                     throw StorageMigrationError("The previous storage change was interrupted and could not be restored: \(error.localizedDescription). Runner services remain stopped.")
                 }
-                throw StorageMigrationError("The previous storage change was interrupted. The original storage and runner settings have been restored. Save a storage folder and restart the host to try again.")
+                throw StorageMigrationError("The previous storage change was interrupted. The original storage and runner settings have been restored. Save a storage folder and restart XcodeHomeRunner to try again.")
             }
         }
         try Task.checkCancellation()
@@ -123,7 +123,7 @@ extension HostInstallation {
         }
         let registrations = try hostedRegistrationBackups(storage: source, changingStorage: true)
         // Runners stay in their folder when the storage changes. A target that shares a runner folder with
-        // earlier storage would leave the host with runners it cannot start, so refuse it before the commit.
+        // earlier storage would leave the service with runners it cannot start, so refuse it before the commit.
         let targetRunners = runnersRoot(for: target)
         if targetRunners.path(percentEncoded: false) != runnersRoot(for: source).path(percentEncoded: false) {
             do { _ = try hostedRegistrationBackups(storage: target) } catch {
@@ -155,7 +155,7 @@ extension HostInstallation {
 
     private func migrateStorage(from source: Storage, to directory: URL) throws -> Storage {
         let manager = FileManager.default
-        // A new folder can be saved while the host waits for the original volume to return.
+        // A new folder can be saved while the service waits for the original volume to return.
         try source.requireAvailableParent()
         let target = Storage(directory: try directory.resolvingSymlinksInPath().compilerCanonicalURL())
         let (registrations, physicalSources, runnerWorkCopies) = try migrationSources(from: source, to: target)
@@ -226,7 +226,7 @@ extension HostInstallation {
             throw error
         } catch {
             if didCommit {
-                throw StorageMigrationError("The new storage folder was saved, but migration cleanup failed: \(error.localizedDescription). Restart the host to finish cleanup before runner services start.")
+                throw StorageMigrationError("The new storage folder was saved, but migration cleanup failed: \(error.localizedDescription). Restart XcodeHomeRunner to finish cleanup before runner services start.")
             }
             do { try rollBack(journal) }
             catch let rollbackError {
@@ -272,25 +272,25 @@ extension HostInstallation {
             let object = try registrationObject(data)
             if individual {
                 if hosted {
-                    throw StorageMigrationError("\(directory.lastPathComponent) still has an individual runner service. Remove that service before changing host storage.")
+                    throw StorageMigrationError("\(directory.lastPathComponent) still has an individual runner service. Remove that service before changing the storage folder.")
                 }
                 if let path = object["workFolder"] as? String {
                     let managed = normalizedPathComponents(of: storage.workDirectory)
                     let work = path.hasPrefix("/") ? URL(filePath: path) : directory.appending(path: path)
                     let individual = normalizedPathComponents(of: work)
                     if individual.starts(with: managed) {
-                        throw StorageMigrationError("An individual runner service uses the current storage folder. Stop and remove that service before changing host storage.")
+                        throw StorageMigrationError("An individual runner service uses the current storage folder. Stop and remove that service before changing the storage folder.")
                     }
                 }
                 continue
             }
             guard let path = object["workFolder"] as? String, path.hasPrefix("/") else {
-                throw StorageMigrationError("\(directory.lastPathComponent) uses a different work folder from the host. Correct its registration before starting runner services.")
+                throw StorageMigrationError("\(directory.lastPathComponent) uses a different work folder from the one XcodeHomeRunner expects. Correct its registration before starting runner services.")
             }
             let expected = normalizedPathComponents(of: storage.workDirectory.appending(path: directory.lastPathComponent))
             let registered = normalizedPathComponents(of: URL(filePath: path))
             guard expected == registered else {
-                throw StorageMigrationError("\(directory.lastPathComponent) uses a different work folder from the host. Correct its registration before starting runner services.")
+                throw StorageMigrationError("\(directory.lastPathComponent) uses a different work folder from the one XcodeHomeRunner expects. Correct its registration before starting runner services.")
             }
             backups.append(RegistrationBackup(file: file, data: data))
         }
@@ -324,7 +324,7 @@ extension HostInstallation {
                 guard try migrationItemExists(at: directory) else { continue }
                 let token = try String(contentsOf: directory.appending(path: journal.ownershipName), encoding: .utf8)
                 guard token == journal.token else {
-                    throw StorageMigrationError("The destination \(name) folder could not be identified as this host's copy.")
+                    throw StorageMigrationError("The destination \(name) folder could not be identified as a copy made by this installation.")
                 }
                 // A restart can remove a parked copy even if its marker was deleted during interrupted cleanup.
                 try parkRollbackCopy(directory, in: journal.staging)

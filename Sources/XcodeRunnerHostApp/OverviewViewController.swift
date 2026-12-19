@@ -66,7 +66,7 @@ struct OverviewView: View {
                     }
                     if model.scope == .other, github.managerName == nil {
                         Section("Pairing") {
-                            Button("Add Mac…") { model.addManagedMac() }
+                            Button("Add Runner…") { model.addManagedMac() }
                                 .disabled(!model.manager.canAddManagedMac)
                                 .accessibilityIdentifier("add-mac")
                         }
@@ -115,7 +115,7 @@ struct OverviewView: View {
             }
         }
         if let login = window.login {
-            Section("This Mac") {
+            Section("Dashboard on This Mac") {
                 DashboardLoginToggle(login: login)
                 if let message = window.pairing.pairingMessage { ErrorText(message) }
             }
@@ -129,12 +129,12 @@ struct OverviewView: View {
         if let error = model.manager.githubActionError, error != model.github?.errorMessage { ErrorText(error) }
     }
 
-    /// The Mac's sign-in. A managed Mac needs none, so it is offered none, and it can end the one that it has from
-    /// before, which stays in its Keychain.
+    /// A managed runner can sign out of an earlier account stored in its Keychain.
+    /// Only the manager needs to sign in.
     private func account(_ github: GitHubReport) -> some View {
         Section {
             if let manager = github.managerName {
-                Text("\(manager) registers runners on \(model.manager.mac.object) for the repositories selected there.")
+                Text("\(manager) registers runners on \(model.manager.mac.object) for the repositories you select on the manager.")
                     .foregroundStyle(.secondary)
             }
             if let login = github.accountLogin {
@@ -390,7 +390,7 @@ struct EnvironmentsView: View {
                 JobOptionsSection(model: model, kind: kind).id(kind)
             } else if model.connection == nil && model.jobOptionsError == nil {
                 ContentUnavailableView("No shared settings", systemImage: "key",
-                    description: Text("Choose a category on the managing host."))
+                    description: Text("Choose a category on the manager."))
             }
             if let error = model.jobOptionsError { ErrorText(error) }
         }
@@ -411,7 +411,7 @@ private struct JobOptionsSection: View {
         let rows = Binding(get: { model[jobOptions: kind] }, set: { model[jobOptions: kind] = $0 })
         VStack(alignment: .leading, spacing: 8) {
             Text(kind == .buildSettings ? "Build Settings" : "Environment Variables").font(.title2.bold())
-            Text("Shared with this host and its runners. Use only nonsecret values.").foregroundStyle(.secondary)
+            Text("Shared by the manager and its runners. Use only nonsecret values.").foregroundStyle(.secondary)
             VStack(alignment: .leading, spacing: 4) {
                 Table(rows, selection: Binding(get: { selection }, set: { selection = $0 })) {
                     TableColumn("Enabled") { entry in

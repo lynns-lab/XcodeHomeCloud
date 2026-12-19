@@ -28,7 +28,7 @@ enum VMSetupRequest: Codable, Sendable {
             try Self.validatePath(xcode)
             let application = URL(filePath: xcode, directoryHint: .isDirectory).standardizedFileURL.path
             guard xcodes.contains(where: { $0.applicationPath == application }) else {
-                throw HostSettingsError("Choose an installed Xcode app on the runner Mac.")
+                throw HostSettingsError("Choose an installed Xcode app on the runner.")
             }
             return .create(directory: directory, xcode: application, restoreImage: restore, acceptGuestXcodeLicense: accepted,
                            acceptGuestMacOSLicense: macOSLicense, iOSRuntimeBuilds: builds)
@@ -37,7 +37,7 @@ enum VMSetupRequest: Codable, Sendable {
 
     private static func validatePath(_ path: String) throws {
         guard path.hasPrefix("/"), !path.utf8.contains(0) else {
-            throw HostSettingsError("Enter an absolute path on the runner Mac.")
+            throw HostSettingsError("Enter an absolute path on the runner.")
         }
     }
 }
@@ -54,7 +54,7 @@ import XcodeRunnerVM
 
 @available(macOS 27, *)
 extension VMDeployment {
-    /// The host already owns the installation lock. Keep one consumer until it has a verified deployment to serve.
+    /// The service already owns the installation lock. Keep one consumer until it has a verified deployment to serve.
     static func waitForSetup(_ settings: HostSettingsModel, file: URL) async {
         let (requests, continuation) = AsyncStream<VMSetupRequest>.makeStream()
         settings.vmSetupRequests = continuation
@@ -116,7 +116,7 @@ extension VMDeployment {
                 }
                 try storage.pin()
                 let deployment = Self(initial: directory, repositoryID: nil, manager: manager, pairing: pairing)
-                // The running host holds the same ownership lock as the offline attach command.
+                // The running service holds the same ownership lock as the offline attach command.
                 try JSONEncoder().encode(deployment).write(to: file, options: .atomic)
                 return
             } catch {
@@ -158,7 +158,7 @@ extension VMDeployment {
         func run(_ tool: Subprocess.Executable, _ arguments: [String]) async throws {
             try Task.checkCancellation()
             try storage.checkActive()
-            // Allow the scripts to eject the tools volume and remove temporary guest credentials before host shutdown.
+            // Allow the scripts to eject the tools volume and remove temporary guest credentials before service shutdown.
             var options = Subprocess.PlatformOptions()
             options.createSession = true
             options.teardownSequence = [

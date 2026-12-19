@@ -122,7 +122,7 @@ struct ActionJobGraphView<Header: View>: View {
             }
             .accessibilityLabel("\(name), \(state.rawValue)")
             .help(state == .notStarted ? name :
-                "The host couldn’t match workflow job “\(name)” to jobs in this run. Unmatched jobs appear under Other.")
+                "The manager couldn’t match workflow job “\(name)” to jobs in this run. Unmatched jobs appear under Other.")
         case .matrix(let name):
             let expanded = details.expandedMatrices.contains(name)
             let selected = !expanded && box.contains(details.selectedJobID)

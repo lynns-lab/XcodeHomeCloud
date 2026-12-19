@@ -141,11 +141,11 @@ struct BuildOptions: ParsableArguments {
     @Option(help: "Parent folder for logs and result bundles.") var outputDirectory: String?
     @Option(help: "Include a path relative to the current directory in the remote checkout, even if Git ignores it. May be repeated.")
     var includePath: [String] = []
-    @Option(help: "Use the managing Mac’s secrets and variables for this trusted private checkout (OWNER/REPO).")
+    @Option(help: "Use the manager’s secrets and variables for this trusted private checkout (OWNER/REPO).")
     var repositoryEnvironment: String?
     @Option(help: "Reuse a local DerivedData folder (-derivedDataPath).") var derivedData: String?
     @Option(help: "Xcode Contents/Developer directory on the executing Mac.") var developerDirectory: String?
-    @Option(help: "Custom build service executable. Overrides the host's saved selection.")
+    @Option(help: "Custom build service executable. Overrides the runner's saved selection.")
     var buildServicePath: String?
     @Option(help: "Shared compiler CAS directory; DerivedData remains isolated.")
     var compilationCache: String?
@@ -235,7 +235,7 @@ struct BuildOptions: ParsableArguments {
         } else if let host {
             guard let value = processEnvironment["GITHUB_REPOSITORY_ID"],
                   let identifier = Int(value), identifier > 0 else {
-                throw ValidationError("GITHUB_REPOSITORY_ID must be a positive integer to select the host's repository compilation cache.")
+                throw ValidationError("GITHUB_REPOSITORY_ID must be a positive integer to select the runner's repository compilation cache.")
             }
             cache = CompilationCache(directory: host.storage.compilationCacheDirectory, namespace: String(identifier))
         } else {
@@ -260,7 +260,7 @@ struct BuildOptions: ParsableArguments {
         }
         request.environment = try Self.assignments(environment)
         // The worker provides the same default Xcode as its routing labels. Workflow and CLI overrides
-        // still apply, even if the host's job defaults changed after it registered the labels.
+        // still apply, even if the manager's job defaults changed after it registered the labels.
         let pinsXcode = ProcessInfo.processInfo.environment["XCODE_RUNNER_GITHUB_XCODE_PINNED"] == "1"
         let explicitXcode = request.environment["DEVELOPER_DIR"]
         request.buildSettings = try Self.assignments(settings)
@@ -278,7 +278,7 @@ struct BuildOptions: ParsableArguments {
             // The live pairing owns these defaults. Disk state alone cannot establish who manages a runner.
             let app = ProcessInfo.processInfo.environment["XCODE_RUNNER_HOST_EXECUTABLE"].map { URL(filePath: $0) }
                 ?? HostApp.executable()
-            guard let app else { throw ValidationError("The hosting app must identify the owner of its build settings.") }
+            guard let app else { throw ValidationError("XcodeHomeRunner must identify the owner of its build settings.") }
             let owner = try await Subprocess.run(
                 .path(.init(app.path(percentEncoded: false))),
                 arguments: ["--job-options-owner", host.hostRoot.path(percentEncoded: false)],
@@ -307,7 +307,7 @@ struct BuildOptions: ParsableArguments {
         if host?.usesPackageAccess == true, !additionalArguments.contains("-scmProvider") {
             request.arguments += ["-scmProvider", "system"]
         }
-        // The host's saved Xcode is for operations that name none, in an option or in DEVELOPER_DIR.
+        // The runner's saved Xcode is for operations that name none, in an option or in DEVELOPER_DIR.
         let inheritsXcode = pinsXcode || request.environment["DEVELOPER_DIR"] != nil
             || ProcessInfo.processInfo.environment["DEVELOPER_DIR"] != nil
         var runner = XcodeRunner(
@@ -408,7 +408,7 @@ struct BuildOptions: ParsableArguments {
             timer.setEventHandler {
                 Logger(subsystem: "lynnpd.xcodehomerunner", category: "Build")
                     .error("Build cleanup did not finish within 20 seconds of cancellation.")
-                // Cleanup and output may both block. The host can recover from the
+                // Cleanup and output may both block. The runner can recover from the
                 // inherited leases, and must be able to reap the supervisor.
                 _exit(130)
             }
@@ -433,22 +433,22 @@ struct BuildOptions: ParsableArguments {
         try await task.value
     }
 
-    /// Replaces this process with the app, which sends the checkout to the host and shows the operation's output.
+    /// Replaces this process with the app, which sends the checkout to the manager and shows the operation's output.
     ///
-    /// The pairings with hosts are in the app's Keychain item, and macOS gives it to the app alone.
+    /// The pairings with managers are in the app's Keychain item, and macOS gives it to the app alone.
     private func runRemotely(_ action: XcodeBuildAction) throws -> Never {
         let localFolders = [
             ("--derived-data", derivedData), ("--compilation-cache", compilationCache), ("--pool-directory", poolDirectory),
             ("--build-service-path", buildServicePath),
         ].filter { $0.1 != nil }.map(\.0)
         guard localFolders.isEmpty else {
-            throw ValidationError("\(localFolders.joined(separator: ", ")) requires --local. A remote host uses its own folders and build service.")
+            throw ValidationError("\(localFolders.joined(separator: ", ")) requires --local. The runner uses its own folders and build service.")
         }
         let sources = [workspace, project, package].compactMap { $0 }
         guard sources.count == 1, let source = sources.first else {
             throw ValidationError("Specify exactly one of --workspace, --project, or --package.")
         }
-        // The host runs the operation in its copy of the current directory.
+        // The runner runs the operation in its copy of the current directory.
         guard !source.hasPrefix("/") else {
             throw ValidationError("For a remote operation, name the workspace, project, or package relative to the current directory.")
         }
@@ -464,7 +464,7 @@ struct BuildOptions: ParsableArguments {
         try HostApp.replaceProcess(with: [app.path(percentEncoded: false)] + arguments)
     }
 
-    /// The options that a host takes: the options excluding those that name this Mac's folders.
+    /// The options that a runner takes: the options excluding those that name this Mac's folders.
     private var hostArguments: [String] {
         var arguments: [String] = []
         func add(_ name: String, _ value: String?) {

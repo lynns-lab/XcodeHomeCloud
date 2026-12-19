@@ -55,7 +55,7 @@ import XcodeRunnerVM
         guard fd >= 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
         defer { close(fd) }
         guard flock(fd, LOCK_EX | LOCK_NB) == 0 else {
-            throw HostSettingsError("Drain and stop the host before attaching a VM template.")
+            throw HostSettingsError("Drain and stop the service before attaching a VM template.")
         }
         let data = try KeychainSecretStore.managingHost(hostRoot: installation.hostRoot).read()
         let record = try data.map { try JSONDecoder().decode(HostManagement.Record.self, from: $0) }
@@ -67,7 +67,7 @@ import XcodeRunnerVM
             let service = try PropertyListDecoder().decode(LegacyService.self, from: Data(contentsOf: plist))
             guard manager != nil, service.matches(initial, repositoryID: repositoryID),
                   try pool.configuration()?.vmCount ?? 0 == 0 else {
-                throw HostSettingsError("Use the original dedicated agent’s image and repository options on a paired Mac with public VMs off.")
+                throw HostSettingsError("Use the original dedicated agent’s image and repository options on a paired runner with public VMs off.")
             }
         }
         let previous: Self?
@@ -118,7 +118,7 @@ import XcodeRunnerVM
                 try settings.management.restorePairingsIfNeeded()
                 let manager = settings.management.manager
                 guard manager?.id == saved.manager else {
-                    throw HostSettingsError("The managing Mac changed. Reattach the VM image to confirm the new pairing.")
+                    throw HostSettingsError("The manager changed. Reattach the VM image to confirm the new pairing.")
                 }
                 let path = storageRecord(saved.initial, repositoryID: saved.repositoryID, pairing: saved.pairing, installation: installation)
                 let storage = try VMStorage(record: path)

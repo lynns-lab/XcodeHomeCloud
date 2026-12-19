@@ -1,7 +1,7 @@
 import AppKit
 import Foundation
 
-/// An Xcode on this Mac that a host's jobs can use.
+/// An Xcode on this Mac that a runner's jobs can use.
 package struct InstalledXcode: Codable, Equatable, Identifiable, Sendable {
     /// The Xcode's `Contents/Developer` directory, which selects it for xcodebuild.
     package let developerDirectory: URL

@@ -148,7 +148,7 @@ struct ActionJobGraphTests {
             """)
         let graph = ActionJobGraph.resolve(definitions: definitions, jobs: [job(1, "Same"), job(2, "Test macOS"), job(3, "Build")])
         #expect(graph.jobs.map(\.jobIDs) == [nil, nil, nil, nil, [3]])
-        #expect(graph.notice == "Some dependencies are unavailable. The host couldn’t match every job name uniquely.")
+        #expect(graph.notice == "Some dependencies are unavailable. The manager couldn’t match every job name uniquely.")
         let duplicates = ActionJobGraph.resolve(definitions: definitions, jobs: [job(4, "Build"), job(5, "Build")])
         #expect(duplicates.jobs.last?.jobIDs == nil)
     }

@@ -13,7 +13,7 @@ package enum GitHubRunnerAccess: String, Codable, Sendable {
     case connectPublicVM, acceptPublicVMJob, acceptPublicVMNetworkJob
 }
 
-/// One repository runner's GitHub scale set. An offer remains on GitHub until the host acquires it.
+/// One repository runner's GitHub scale set. An offer remains on GitHub until the runner acquires it.
 package struct GitHubRunnerScaleSet: Sendable {
     package struct Grant: Codable, Sendable {
         let repository: String
@@ -233,7 +233,7 @@ package struct GitHubRunnerScaleSet: Sendable {
                 if requiresNewQueue, activity.statistics.totalRegisteredRunners > 0, activity.statistics.totalRunningJobs == 0,
                    let orphan = try await findRunner(name, scaleSet: found.id, at: runners, credentials: credentials, transport: transport) {
                     // The local ownership lock outlives the worker. Its previous unused JIT registration
-                    // can survive a host crash, and stale labels prevent creating another worker to reclaim it.
+                    // can survive a service crash, and stale labels prevent creating another worker to reclaim it.
                     try await removeRunner(orphan.id, at: runners, token: credentials.token, transport: transport)
                     activity = try await json(statisticsURL, authorization: auth, transport: transport)
                 }
@@ -804,7 +804,7 @@ package struct GitHubRunnerScaleSet: Sendable {
     }
 
     @MainActor private static func waitForPollChange(_ changed: @escaping @MainActor @Sendable () -> Bool) async {
-        // Reissue the long poll when the host monitor sees a slot open or fill.
+        // Reissue the long poll when the slot monitor sees a slot open or fill.
         for await value in Observations(changed) where value { return }
     }
 
@@ -946,7 +946,7 @@ package struct GitHubRunnerScaleSet: Sendable {
         let body = try JSONEncoder().encode(["name": name, "workFolder": workFolder])
         do { return try await admin.perform { credentials in try await Self.json(url, method: "POST", authorization: "Bearer " + credentials.token, body: body, transport: transport) } }
         catch GitHubError.response(status: 409, message: _) {
-            // The host's ownership lock outlives its helpers. A previous process can leave an unused JIT registration.
+            // The service's ownership lock outlives its helpers. A previous process can leave an unused JIT registration.
             let orphan = try await admin.perform { credentials in
                 try await Self.findRunner(name, scaleSet: id, at: runnersURL, credentials: credentials, transport: transport)
             }

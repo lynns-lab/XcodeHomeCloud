@@ -45,7 +45,7 @@ struct MacPaneView: View {
                     }
                 }
                 .disabled(!model.isOnline)
-                if let mac = model.removalCandidate { RemovalSection(model: model, mac: mac) }
+                if let removal = model.removal { RemovalSection(model: model, removal: removal) }
             }
             .formStyle(.grouped)
         }
@@ -61,7 +61,7 @@ private struct PublicRunnerSections: View {
 
     var body: some View {
         if !hosted, vm.details != nil, vm.state != .offline {
-            RunnerResourceGraphs(history: model.resourceHistory, title: "Host Activity")
+            RunnerResourceGraphs(history: model.resourceHistory, title: "Mac Activity")
         }
         Section(hosted ? "Public VMs" : "Public Runner") {
             LabeledContent("Status", value: vm.state.rawValue)
@@ -120,7 +120,7 @@ private struct PublicRunnerSections: View {
                 LabeledContent("Maximum concurrent jobs", value: "1")
             }
             if let details = vm.details, vm.state != .offline, let bytes = details.volumeFreeBytes {
-                LabeledContent("Host storage available") { Text(bytes, format: .byteCount(style: .decimal)) }
+                LabeledContent("Available storage") { Text(bytes, format: .byteCount(style: .decimal)) }
             }
         }
         if let details = vm.details {
@@ -240,7 +240,7 @@ private struct OverviewSection: View {
                     VStack(alignment: .leading, spacing: 4) {
                         LabeledContent(runner.name, value: runner.state.rawValue)
                         if runner.state == .individualService {
-                            Text("This runner uses its individual service. The host does not start another service for it.")
+                            Text("This runner uses its own service. XcodeHomeRunner won’t start a second one.")
                                 .font(.callout).foregroundStyle(.secondary)
                         }
                         if let error = runner.configurationError { ErrorText(error) }
@@ -412,7 +412,7 @@ private struct StorageSection: View {
     @State private var isConfirmingRestart = false
 
     var body: some View {
-        // A restart would end the host before it saved the values that a save has still to save.
+        // Restarting during a save could interrupt pending changes.
         let isSaving = model.isSaving
         let isRestarting = model.isRestarting
         let canEdit = model.canEditStorageDirectory
@@ -439,7 +439,7 @@ private struct StorageSection: View {
                 }
             }
             Text(report.storageMessage).foregroundStyle(.secondary)
-            // A host that launchd did not start is restarted by whoever started it.
+            // A service that launchd did not start is restarted by whoever started it.
             if report.storageChangeIsPending, report.canRestart || isRestarting || isSaving {
                 HStack {
                     Spacer()
@@ -513,10 +513,10 @@ private struct VolumeUsageRow: View {
 @MainActor
 private struct RemovalSection: View {
     let model: MacPaneModel
-    let mac: ListedMac
+    let removal: MacPaneModel.Removal
 
     var body: some View {
-        // A settings refresh can lose contact with the host while we check for runs.
+        // A settings refresh can lose contact with the service while we check for runs.
         if model.canRemove || model.checkingRemoval || model.removalMessage != nil || model.removalError != nil { section }
     }
 
@@ -525,19 +525,19 @@ private struct RemovalSection: View {
             HStack {
                 Spacer()
                 if model.checkingRemoval { ProgressView("Checking runs…").controlSize(.small) }
-                Button(model.isRemoving ? "Removing…" : "Remove Mac…", role: .destructive) { model.checkRemoval() }
+                Button(removal.button, role: .destructive) { model.checkRemoval() }
                     .disabled(!model.canRemove || model.checkingRemoval || model.isRemoving)
                     .accessibilityIdentifier("remove-mac")
             }
             if let error = model.removalError { ErrorText(error) }
         } footer: {
-            Text("If \(mac.name) can’t be reached, finish disconnecting on that Mac. Runner services on \(mac.name) keep running.")
+            Text("If \(removal.mac.name) can’t be reached, finish disconnecting on that Mac. Runner services on \(removal.mac.name) keep running.")
         }
         .onDisappear { model.cancelRemovalCheck() }
-        .confirmationDialog("Remove \(mac.name)?", isPresented: Binding(
+        .confirmationDialog(removal.question, isPresented: Binding(
             get: { model.removalMessage != nil }, set: { if !$0 { model.removalMessage = nil } }
         ), presenting: model.removalMessage) { _ in
-            Button("Remove", role: .destructive) { model.remove() }
+            Button(removal.action, role: .destructive) { model.remove() }
         } message: { message in
             Text(message)
         }

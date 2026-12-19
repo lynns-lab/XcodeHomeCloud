@@ -2,7 +2,7 @@
 
 ## Run a build or test
 
-On the dashboard Mac, use the CLI bundled with the app. The examples below assume XcodeHomeRunner.app is in `/Applications` and you have [paired a host](NativeHost.md#show-a-host-on-another-mac).
+On the dashboard, use the CLI bundled with the app. The examples below assume XcodeHomeRunner.app is in `/Applications` and you have [paired with a manager](NativeHost.md#show-the-manager-and-its-runners-on-another-mac).
 
 For a macOS test, set **macOS builds and tests** to at least 1 on a runner and choose **Save**. From your checkout, pass the relative path to your workspace, project or package. Use paths relative to that same directory for `-xcconfig` and test lists such as `-only-testing @Tests.txt`. Paths after `--` go directly to Xcode and resolve beside the project.
 
@@ -14,11 +14,11 @@ runner=/Applications/XcodeHomeRunner.app/Contents/Helpers/xcode-runner
 
 Choose one source with `-workspace App.xcworkspace`, `-project App.xcodeproj` or `--package .`. The action can come first or last and defaults to `build`. Pass `-configuration Debug`, `-testPlan Smoke`, `-only-testing:AppTests`, `-skip-testing:AppTests/SlowTests` and build settings such as `CODE_SIGNING_ALLOWED=NO` directly. Put other Xcode options after `--`. Existing commands such as `xcode-runner test --package . --scheme App -- -only-testing:AppTests` still work.
 
-The host waits for a free slot on a Mac with a matching Xcode and destination. The CLI streams output and returns the command’s exit status. Control-C cancels the job.
+The manager waits for a free slot on a Mac with a matching Xcode and destination. The CLI streams output and returns the command’s exit status. Control-C cancels the job.
 
 The dashboard receives `xcodebuild.log` and any `Results.xcresult` in `XcodeRunnerOutput`. Set `--output-directory` to choose another location. A submitted job stays attached to the CLI connection. Closing the dashboard window leaves the CLI running.
 
-From a paired dashboard, use `"$runner" host secrets --repository owner/App` to list secret names for a selected private repository. The JSON array contains names from the managing Mac’s Keychain. GitHub Actions keeps its own secrets.
+From a paired dashboard, use `"$runner" host secrets --repository owner/App` to list secret names for a selected private repository. The JSON array contains names from the manager’s Keychain. GitHub Actions keeps its own secrets.
 
 To use [XcodeHomeRunner secrets and variables](NativeHost.md#repository-secrets-and-variables) in a trusted private checkout, add `--repository-environment OWNER/REPO` before `--`. For example, run `"$runner" test --package . --scheme App --repository-environment owner/App`. When a run uses secrets, it returns masked logs and omits result bundles and workflow artifacts.
 
@@ -32,9 +32,9 @@ A direct build or test on a runner has no Git metadata. If a build script reads 
 
 ### Find a run
 
-Open **Runs** on any dashboard paired to the host, or run `xcode-runner host runs`. Add `--json` to read the timestamps, exit code and submission ID in a script.
+Open **Runs** on any dashboard paired to the manager, or run `xcode-runner host runs`. Add `--json` to read the timestamps, exit code and submission ID in a script.
 
-The managing host keeps active runs and the latest 200 completed submissions in its own run history. It records the project, scheme or workflow, submitting Mac, runner, status and timing. Logs, result bundles, environment values and command lines stay out of the shared history. Jobs still in progress when the host restarts appear as interrupted. Local jobs and GitHub Actions have separate execution paths. When all jobs in a workflow are skipped, updated runners report `workflowSkipped: true` alongside the successful process exit in JSON. The dashboard and text report show **Skipped**.
+The manager keeps active runs and the latest 200 completed submissions in its own run history. It records the project, scheme or workflow, submitting Mac, runner, status and timing. Logs, result bundles, environment values and command lines stay out of the shared history. Jobs still in progress when the manager restarts appear as interrupted. Local jobs and GitHub Actions have separate execution paths. When all jobs in a workflow are skipped, updated runners report `workflowSkipped: true` alongside the successful process exit in JSON. The dashboard and text report show **Skipped**.
 
 ### Run locally
 
@@ -61,11 +61,11 @@ In the runner’s **Xcode → Simulator Runtimes** settings, choose **Add Runtim
 "$runner" host runtimes install iOS 27.3 --mac mini
 ```
 
-Use a name or ID from `host runners`. Omit `--mac` for the paired host or use `--local` for this Mac’s service. Installation continues if the client disconnects. Use `host runtimes list` to check progress. To install a runtime together with a new Xcode, use [Xcode distribution](NativeHost.md#install-the-same-xcode-on-several-runner-macs).
+Use a name or ID from `host runners`. Omit `--mac` for the paired manager or use `--local` for this Mac’s service. Installation continues if the client disconnects. Use `host runtimes list` to check progress. To install a runtime together with a new Xcode, use [Xcode distribution](NativeHost.md#install-the-same-xcode-on-several-runners).
 
 ## Shared execution limit
 
-On a configured host, local builds use the pool for their destination. To share a separate local pool across processes, run `"$runner" pool configure --pool-directory /path/to/pool --maximum-concurrent-jobs 4` and pass that directory to each build. Use `pool status` to inspect slots and `pool clean-simulators` to remove idle managed devices. Idle devices expire after 20 minutes by default.
+On a configured runner, local builds use the pool for their destination. To share a separate local pool across processes, run `"$runner" pool configure --pool-directory /path/to/pool --maximum-concurrent-jobs 4` and pass that directory to each build. Use `pool status` to inspect slots and `pool clean-simulators` to remove idle managed devices. Idle devices expire after 20 minutes by default.
 
 ## Shared compilation cache
 
@@ -73,13 +73,13 @@ Open **Runs** or use `xcode-runner host runs` to see how many cacheable compilat
 
 A dashboard workflow reports the counts for each measured job in its local summary. The run total divides all reported hits by all reported cacheable tasks, including jobs outside the short CLI listing. This measures compilation reuse. It does not measure package downloads or GitHub Actions cache restores.
 
-Each runner keeps its own compiler cache. Dashboard builds, dashboard workflows and GitHub Actions jobs for the same recognized GitHub repository can reuse compiler output across checkouts on that Mac. For a repository without a recognized GitHub ID, the runner maps checkout paths inside a cache specific to the dashboard and local Git repository. Moving a build between runner Macs does not copy cached output.
+Each runner keeps its own compiler cache. Dashboard builds, dashboard workflows and GitHub Actions jobs for the same recognized GitHub repository can reuse compiler output across checkouts on that Mac. For a repository without a recognized GitHub ID, the runner maps checkout paths inside a cache specific to the dashboard and local Git repository. Moving a build between runners does not copy cached output.
 
 Source mapping changes the paths in debug information, coverage, `#filePath` and `__FILE__`. For a test that opens a source fixture, pass `--test-source-root-variable MY_SOURCE_ROOT` and read that variable in the test. To preserve real paths, use `--no-map-source-directory` and omit explicit prefix mappings. For a standalone local operation, select a cache with `--compilation-cache <directory>`.
 
 ## Inspect storage
 
-`"$runner" host storage status --json` reads storage on **this Mac**. For another Mac, read `.activeStorageDirectory` from `host status` (paired host) or `host status --mac NAME` (managed runner). See [host status and storage](HostOperations.md#host-status-json) for freshness and migration.
+`"$runner" host storage status --json` reads storage on **this Mac**. For another Mac, read `.activeStorageDirectory` from `host status` (paired manager) or `host status --mac NAME` (managed runner). See [service status and storage](HostOperations.md#service-status-json) for freshness and migration.
 
 ## Install the agent skill
 

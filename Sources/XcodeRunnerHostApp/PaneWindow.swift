@@ -599,7 +599,7 @@ class PaneSplitViewController: NSSplitViewController, NSToolbarDelegate, NSMenuI
     }
 }
 
-/// The host runs as a menu bar accessory, so its windows have no main menu to dispatch shortcuts.
+/// The service runs as a menu bar accessory, so its windows have no main menu to dispatch shortcuts.
 private final class PaneWindow: NSWindow {
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         if NSApp.activationPolicy() == .accessory, let content = contentViewController as? PaneSplitViewController,

@@ -36,7 +36,7 @@ package struct VMReport: Codable, Sendable {
     package var supportsRelease: Bool?
 }
 
-/// The guest gets one job after preflight. No path, executable or host operation is selected by the guest.
+/// The guest gets one job after preflight. No path, executable or physical Mac operation is selected by the guest.
 package struct VMWire: Sendable {
     package static let clock: UInt32 = 7402
     package static let control: UInt32 = 7403

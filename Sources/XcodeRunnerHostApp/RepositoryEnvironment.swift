@@ -5,7 +5,7 @@ import XcodeRunnerHostProtocol
 extension HostSettingsModel {
     func repositoryEntries(_ request: RepositoryEnvironmentRequest) throws -> [RepositoryEntry] {
         guard management.manager == nil, github.selectedPrivateRepository(request.repository.id) == request.repository else {
-            throw HostSettingsError("Select this private repository on the managing Mac first.")
+            throw HostSettingsError("Select this private repository on the manager first.")
         }
         return try RepositoryEnvironment(store: repositoryStore(request.repository.id)).entries(of: request.kind, applying: request.action)
     }

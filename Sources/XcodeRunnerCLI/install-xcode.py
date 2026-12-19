@@ -182,7 +182,7 @@ def main(mode, name, build, first_launch, *platforms):
             helper = Path("/Library/PrivilegedHelperTools/lynnpd.xcodehomerunner.first-launch")
             if not os.access(helper, os.X_OK):
                 raise ValueError("Enroll the first-launch helper on this Mac, then rerun install-xcode. "
-                                 "See 'Authorize Xcode setup on a runner' in the host guide.")
+                                 "See 'Authorize Xcode setup on a runner' in the setup guide.")
             for path, expected in ((helper.parent, stat.S_ISDIR), (helper, stat.S_ISREG)):
                 info = path.lstat()
                 if not expected(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:

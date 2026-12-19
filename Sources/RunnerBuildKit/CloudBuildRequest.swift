@@ -1,6 +1,6 @@
 import Foundation
 
-/// A build or test in a Git checkout on the dashboard Mac.
+/// A build or test in a Git checkout on the dashboard.
 public struct CloudBuildRequest: Sendable {
     public enum Action: String, Sendable { case build, test }
 

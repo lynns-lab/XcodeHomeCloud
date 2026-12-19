@@ -2,7 +2,7 @@ import Foundation
 
 /// A runner installation folder under HostInstallation.runnersRoot.
 ///
-/// The host, the provisioner, the settings window, and storage migration read
+/// The service, the provisioner, the settings window, and storage migration read
 /// the same marker files through this type. Each consumer decodes only the
 /// registration fields it uses, so an unexpected value in another field does
 /// not hide an otherwise usable runner.
@@ -17,16 +17,16 @@ package struct RunnerDirectory: Sendable, Hashable {
     /// The official runner's registration settings.
     package var registrationFile: URL { url.appending(path: ".runner") }
 
-    /// Whether the runner opted in to the common host, which then starts its service.
+    /// Whether XcodeHomeRunner starts this runner’s service.
     package func isHosted() throws -> Bool { try itemExists(".xcode-runner-host") }
     /// Whether the runner still has its own launchd service.
     package func hasIndividualService() throws -> Bool { try itemExists(".service") }
     /// Whether the official runner saved its registration settings.
     package func hasRegistration() throws -> Bool { try itemExists(".runner") }
-    /// Whether the registration was removed from GitHub, so the host stops the service and deletes the folder.
+    /// Whether the registration was removed from GitHub, so XcodeHomeRunner can stop the runner service and delete the folder.
     package func isRemoved() throws -> Bool { try itemExists(".xcode-runner-removed") }
 
-    /// Asks the host to stop the service and delete the folder.
+    /// Asks XcodeHomeRunner to stop the runner service and delete the folder.
     package func markRemoved() throws {
         try Data().write(to: url.appending(path: ".xcode-runner-removed"))
     }

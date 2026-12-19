@@ -8,9 +8,9 @@ let package = Package(
         .library(name: "XcodeHomeCloudKit", targets: ["XcodeHomeCloudKit"]),
         .library(name: "XcodeRunnerKit", targets: ["XcodeRunnerKit"]),
         .executable(name: "xcode-runner", targets: ["XcodeRunnerTool"]),
-        // The CLI's implementation, linked by the xcode-runner tool that the host app embeds. Not a supported library API.
+        // The CLI's implementation, linked by the xcode-runner tool that XcodeHomeRunner embeds. Not a supported library API.
         .library(name: "XcodeRunnerCLI", targets: ["XcodeRunnerCLI"]),
-        // The host app's implementation, linked by App/XcodeHomeRunner.xcodeproj. Not a supported library API.
+        // The app's implementation, linked by App/XcodeHomeRunner.xcodeproj. Not a supported library API.
         .library(name: "XcodeRunnerVM", targets: ["XcodeRunnerVM"]),
         .library(name: "XcodeRunnerHostApp", targets: ["XcodeRunnerHostApp"]),
     ],
@@ -57,7 +57,7 @@ let package = Package(
         .target(name: "XcodeRunnerHostService", dependencies: [
             "XcodeRunnerHostProtocol", "XcodeRunnerGitHub", "XcodeRunnerVM", "XcodeRunnerHostSupport",
         ]),
-        // Host installation layout and storage, shared by the CLI and the host app but not the library product.
+        // Installation layout and storage, shared by the CLI and XcodeHomeRunner but not the library product.
         .target(
             name: "XcodeRunnerHostSupport",
             dependencies: [

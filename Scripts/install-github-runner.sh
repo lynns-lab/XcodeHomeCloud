@@ -112,7 +112,7 @@ POLICY
     fi
     bash "$script_directory/enable-hosted-runner.sh" "$directory"
     if [[ -n "$managed_repository_id" ]]; then rm "$installation_owner"; fi
-    printf 'Registered %s for %s with the common host.\n' "$runner_name" "$repository"
+    printf 'Registered %s for %s with XcodeHomeRunner.\n' "$runner_name" "$repository"
 }
 
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then

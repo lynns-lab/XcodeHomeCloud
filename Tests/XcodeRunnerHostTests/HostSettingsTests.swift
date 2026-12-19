@@ -98,7 +98,7 @@ struct HostSettingsTests {
         ])
         let request = try JSONDecoder().decode(VMSetupRequest.self, from: JSONEncoder().encode(command.request()))
         guard case .settings(let report) = await settings.answer(.prepareVM(request)) else {
-            Issue.record("The host refused a new image with an installed Xcode.")
+            Issue.record("The service refused a new image with an installed Xcode.")
             return
         }
         #expect(report.vmSetup?.isRunning == true)
@@ -106,7 +106,7 @@ struct HostSettingsTests {
         #expect(report.maximumVMCount == 0)
         #expect(throws: HostSettingsError.self) { try settings.prepareVM(request) }
         guard case .refused(let reason) = await settings.answer(.configureRunner(.init(vmCount: 1))) else {
-            Issue.record("The host enabled public VMs during setup.")
+            Issue.record("The service enabled public VMs during setup.")
             return
         }
         #expect(reason.contains("Prepare and verify a public VM image"))
@@ -256,7 +256,7 @@ struct HostSettingsTests {
         #expect(try pool.configuration() == legacy)
         try Data().write(to: image.appending(path: "Cache.asif"))
         guard case .settings(let saved) = await settings.answer(.configureRunner(change)) else {
-            Issue.record("The host rejected the verified capacity.")
+            Issue.record("The service rejected the verified capacity.")
             return
         }
         #expect(saved.poolStatus?.configuration.vmCount == 2)
@@ -434,7 +434,7 @@ struct HostSettingsTests {
         }
     }
 
-    @Test func defaultPoolIsSavedOnlyOnANewHost() async throws {
+    @Test func defaultPoolIsSavedOnlyOnANewInstallation() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let settings = model(at: root)
@@ -489,7 +489,7 @@ struct HostSettingsTests {
         #expect(!pane.canSave)
     }
 
-    @Test func quittingCountsOnlyWorkThatEndsWithThisHost() async throws {
+    @Test func quittingCountsOnlyWorkThatEndsWithThisService() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let settings = model(at: root)
@@ -500,7 +500,7 @@ struct HostSettingsTests {
         let operation = RemoteOperation(repository: "App", name: "App", directory: "", command: .xcode(.init(.test)))
         let dashboard = HostPairing(id: UUID(), name: "Laptop", key: Data())
         let services = " Quitting stops runner services and public VMs on this Mac."
-        let relay = " This includes work on managed Macs."
+        let relay = " This includes work on managed runners."
         #expect(settings.quitConsequence(githubJobs: 0, dashboardJobs: jobs) == nil)
         let queued = history.begin(HostRun(operation: operation, dashboard: dashboard))
         #expect(settings.quitConsequence(githubJobs: 0, dashboardJobs: jobs) == "1 queued run will be cancelled." + services)
@@ -526,7 +526,7 @@ struct HostSettingsTests {
         await history.flush()
     }
 
-    @Test func quittingAHostConfirmsSavingResultsEvenWhenNothingWillStop() {
+    @Test func quittingTheServiceConfirmsSavingResultsEvenWhenNothingWillStop() {
         #expect(HostSettingsModel.quitMessage(hosted: nil, dashboard: .init(stages: [.unpacking])) == """
             XcodeHomeRunner will finish saving results for 1 run before quitting.
 
@@ -571,14 +571,14 @@ struct HostSettingsTests {
 
         host.storagePreparationFailed(CocoaError(.fileWriteNoPermission))
         let report = HostSettingsReport(host)
-        let sample = RunnerMacStatus(name: "Host", slots: report.runnerSlots)
+        let sample = RunnerMacStatus(name: "Manager", slots: report.runnerSlots)
         let failed = RunnerActivity(sample: sample, report: report)
         #expect(failed.title == "Needs attention")
         #expect(failed.status.symbol == "exclamationmark.triangle.fill")
         #expect(failed.status.warning == host.storageError)
         #expect(RunnerActivity(sample: sample, report: nil).title == "Paused")
 
-        let running = RunnerMacStatus(name: "Host", slots: RunnerSlots(state: "busy", limit: 1, active: 1, waiting: 0))
+        let running = RunnerMacStatus(name: "Manager", slots: RunnerSlots(state: "busy", limit: 1, active: 1, waiting: 0))
         let resumed = RunnerActivity(sample: running, report: report)
         #expect(resumed.title == "1 running")
         #expect(resumed.status.warning == host.storageError)
@@ -593,7 +593,7 @@ struct HostSettingsTests {
     }
 
     @Test func aFailedSettingsReadLeavesLiveRunnerActivityVisible() {
-        let macs = PairedMacs(store: MemorySecretStore(), name: "Host", role: .manager, browses: false)
+        let macs = PairedMacs(store: MemorySecretStore(), name: "Manager", role: .manager, browses: false)
         let mac = ListedMac(id: UUID(), name: "Runner")
         let slots = RunnerSlots(state: "busy", limit: 2, active: 2, waiting: 1)
         let sample = RunnerMacStatus(id: mac.id, name: mac.name, slots: slots)
@@ -624,7 +624,7 @@ struct HostSettingsTests {
 
     @Test func unknownRunnerCapacityNeedsAttentionEvenWhileConnected() {
         let slots = RunnerSlots(state: "unknown", available: nil, reason: "The request timed out.")
-        let activity = RunnerActivity(sample: RunnerMacStatus(name: "Host", slots: slots), report: nil)
+        let activity = RunnerActivity(sample: RunnerMacStatus(name: "Manager", slots: slots), report: nil)
         #expect(activity.title == "The request timed out.")
         #expect(activity.status.symbol == "exclamationmark.triangle.fill")
         #expect(activity.status.warning == "Could not check runner capacity.")
@@ -645,7 +645,7 @@ struct HostSettingsTests {
         #expect(activity.sidebarStatus == activity.status)
         #expect(RunnerActivity(sample: activity.sample, report: report).status == activity.status)
 
-        let unavailable = RunnerMacStatus(name: "Host", slots: RunnerSlots(state: "unavailable", reason: "Storage unavailable."))
+        let unavailable = RunnerMacStatus(name: "Manager", slots: RunnerSlots(state: "unavailable", reason: "Storage unavailable."))
         let missingStorage = RunnerActivity(sample: unavailable, report: nil)
         #expect(missingStorage.title == "Storage unavailable.")
         #expect(missingStorage.status.symbol == "exclamationmark.triangle.fill")
@@ -782,7 +782,7 @@ struct HostSettingsTests {
         let host = model(at: URL.temporaryDirectory.appending(path: UUID().uuidString))
         host.hostState = .running
         let idle = RunnerSlots(state: "available", available: 1, limit: 1, active: 0, waiting: 0)
-        let sample = RunnerMacStatus(name: "Host", slots: idle)
+        let sample = RunnerMacStatus(name: "Manager", slots: idle)
         host.vmError = "Could not open the VM image."
         let unattached = RunnerActivity(sample: sample, report: HostSettingsReport(host))
         #expect(unattached.title == "Idle")
@@ -837,18 +837,18 @@ struct HostSettingsTests {
                            hostSample: .init(time: .now, clock: nil, cpu: nil, memory: nil),
                            vmCount: 2, slots: [running, failed], hosted: true))
         let idle = RunnerSlots(state: "available", available: 1, limit: 1, active: 0, waiting: 0)
-        let activity = RunnerActivity(sample: RunnerMacStatus(name: "Host", slots: idle, publicVM: vm), report: nil)
+        let activity = RunnerActivity(sample: RunnerMacStatus(name: "Manager", slots: idle, publicVM: vm), report: nil)
         #expect(activity.title == "Idle · VM needs attention")
         #expect(activity.status.symbol == "exclamationmark.triangle.fill")
         #expect(activity.status.warning == "A public VM needs attention.")
 
         let disabled = RunnerSlots(state: "busy", limit: 0, active: 0, waiting: 0)
-        let vmOnly = RunnerActivity(sample: RunnerMacStatus(name: "Host", slots: disabled, publicVM: vm), report: nil)
+        let vmOnly = RunnerActivity(sample: RunnerMacStatus(name: "Manager", slots: disabled, publicVM: vm), report: nil)
         #expect(vmOnly.title == "Native jobs disabled · Running · VM needs attention")
 
         var offline = vm
         offline.state = .offline
-        let stale = RunnerActivity(sample: RunnerMacStatus(name: "Host", slots: idle, publicVM: offline), report: nil)
+        let stale = RunnerActivity(sample: RunnerMacStatus(name: "Manager", slots: idle, publicVM: offline), report: nil)
         #expect(stale.title == "Idle")
         #expect(stale.status.warning == nil)
 
@@ -856,7 +856,7 @@ struct HostSettingsTests {
         vm.details?.receipt = .init(id: UUID(), error: "Could not save the change.")
         vm.details?.storage = .init(directory: URL(filePath: "/VM"), pending: nil, volumes: nil, copying: false,
                                    error: "The move failed. The original is still in use.")
-        let healthy = RunnerActivity(sample: RunnerMacStatus(name: "Host", slots: idle, publicVM: vm), report: nil)
+        let healthy = RunnerActivity(sample: RunnerMacStatus(name: "Manager", slots: idle, publicVM: vm), report: nil)
         #expect(healthy.title == "Idle · 1 VM ready")
         #expect(healthy.status.symbol == "checkmark.circle.fill")
         #expect(healthy.status.warning == nil)
@@ -865,7 +865,7 @@ struct HostSettingsTests {
             .init(id: 1, fullName: "owner/One", error: nil, readyCount: 1),
             .init(id: 2, fullName: "owner/Two", error: "Approval missing.", readyCount: 0),
         ]
-        let partial = RunnerActivity(sample: RunnerMacStatus(name: "Host", slots: idle, publicVM: vm), report: nil)
+        let partial = RunnerActivity(sample: RunnerMacStatus(name: "Manager", slots: idle, publicVM: vm), report: nil)
         #expect(partial.status.symbol == "exclamationmark.triangle.fill")
         #expect(partial.status.warning == "owner/Two: Approval missing.")
     }
@@ -880,7 +880,7 @@ struct HostSettingsTests {
         try Data("invalid".utf8).write(to: file)
         let host = HostSettingsModel(installation: installation)
         host.hostState = .running
-        let sample = RunnerMacStatus(name: "Host", slots: RunnerSlots(state: "available", available: 1))
+        let sample = RunnerMacStatus(name: "Manager", slots: RunnerSlots(state: "available", available: 1))
         let report = HostSettingsReport(host)
         let activity = RunnerActivity(sample: sample, report: report)
         #expect(activity.title == "Idle")
@@ -914,7 +914,7 @@ struct HostSettingsTests {
         try await host.pool.configure(maximumConcurrentJobs: 3)
         await host.refreshPoolStatus()
         let slots = await host.readRunnerSlots()
-        let sample = RunnerMacStatus(name: "Host", slots: slots)
+        let sample = RunnerMacStatus(name: "Manager", slots: slots)
         let window = serviceWindow(host)
         func runner(_ name: String, _ state: RunnerServiceState, error: String? = nil) -> RunnerSettingsRow {
             .init(directory: root.appending(path: name), name: name, state: state, configurationError: error)
@@ -1341,7 +1341,7 @@ struct HostSettingsTests {
         #expect(settings.poolError != nil)
         let report = HostSettingsReport(settings)
         #expect(report.admissionMessage == nil)
-        let sample = RunnerMacStatus(name: "Host", slots: RunnerSlots(state: "available", available: 1))
+        let sample = RunnerMacStatus(name: "Manager", slots: RunnerSlots(state: "available", available: 1))
         let activity = RunnerActivity(sample: sample, report: report)
         #expect(activity.status.symbol == "exclamationmark.triangle.fill")
         #expect(activity.status.warning == report.poolError)
@@ -1546,7 +1546,7 @@ struct HostSettingsTests {
         #expect(settings.savedStorageDirectory == physicalNext)
         #expect(settings.runnerDraft.storageDirectory == physicalNext.path(percentEncoded: false))
         #expect(HostSettingsReport(settings).storageMessage ==
-            "Saved for the next host launch. For moves, the destination must not contain or be inside Work, CompilationCache, or Build. Finish work using runner storage before restarting.")
+            "Saved. The folder will change when XcodeHomeRunner restarts. For moves, the destination must not contain or be inside Work, CompilationCache, or Build. Finish work using runner storage before restarting.")
         #expect(settings.hostState == .running)
     }
 

@@ -78,7 +78,7 @@ package struct VMNetworkPolicy: Codable, Sendable {
 }
 
 #if arch(arm64)
-/// No network adapter is present in a job VM. Parse CONNECT on the host, even if a guest bypasses its proxy.
+/// No network adapter is present in a job VM. Parse CONNECT on the physical Mac, even if a guest bypasses its proxy.
 package enum VMEgress {
     package static let port: UInt32 = 7404
     package static let proxy = "http://127.0.0.1:8744"

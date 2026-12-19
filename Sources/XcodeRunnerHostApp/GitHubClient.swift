@@ -464,7 +464,7 @@ struct GitHubClient: Sendable {
         ])
     }
 
-    /// Device-flow tokens refresh without a client secret, so the host never stores one.
+    /// Device-flow tokens refresh without a client secret, so the manager never stores one.
     func refreshToken(clientID: String, refreshToken: String) async throws -> GitHubTokenResponse {
         try await oauth(path: "login/oauth/access_token", values: [
             "client_id": clientID, "refresh_token": refreshToken, "grant_type": "refresh_token",
@@ -600,7 +600,7 @@ struct GitHubClient: Sendable {
         case decoding = "The workflow file couldn’t be decoded."
         case unsupported = "The workflow file uses an unsupported or invalid job definition."
         case paused = "GitHub’s rate limit paused the workflow file request."
-        case unavailable = "The host couldn’t read the workflow file from GitHub."
+        case unavailable = "The manager couldn’t read the workflow file from GitHub."
     }
 
     func workflowJobs(in repository: Int, file: WorkflowFile, accessToken: String,

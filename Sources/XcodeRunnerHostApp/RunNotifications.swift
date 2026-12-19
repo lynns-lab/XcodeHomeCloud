@@ -191,7 +191,7 @@ final class RunNotifications: NSObject, UNUserNotificationCenterDelegate {
     }
 
     private func shouldPresent(_ id: HostRun.ID) -> Bool {
-        // Unpairing can interrupt a transfer before the host replies to the removal request.
+        // Unpairing can interrupt a transfer before the manager replies to the removal request.
         guard preference != .off, let pairing, !pairing.isShuttingDown, pairing.disconnectingHost != id.dashboard,
               pairing.submitters.contains(id.dashboard) else { return false }
         return pairing.dashboardJobs.jobs.first { $0.id == id }?.isDetailVisible == false

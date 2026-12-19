@@ -1,7 +1,7 @@
 import SwiftUI
 
-/// This Mac's roles, in its settings: a host, a runner, or both. A Mac that is no host is managed by a host on another
-/// Mac, so turning the role off pairs this Mac with that host, and turning it on again ends the pairing.
+/// Turning off Manager starts a pairing window. Turning it back on cancels the wait
+/// or asks for confirmation before ending an existing pairing.
 @MainActor
 struct MacRolesSection: View {
     let service: HostSettingsModel
@@ -15,10 +15,10 @@ struct MacRolesSection: View {
         let managedMacCount = service.managedMacs.macs.count
         Section {
             Toggle(isOn: Binding(get: { isHost }, set: setHost)) {
-                Text("Host")
-                Text("Signs in to GitHub and registers runners, for this Mac and for the Macs that it manages.")
+                Text("Manager")
+                Text("Signs in to GitHub, registers runners, and assigns runs to them.")
             }
-            // A host that manages Macs stays one until they are removed.
+            // Remove all managed runners before turning off Manager.
             .disabled(management.isStoppingManagement || (isHost && !canStopHosting))
             .accessibilityIdentifier("host-role")
             if let manager = management.manager {
@@ -34,7 +34,7 @@ struct MacRolesSection: View {
                 PairingWindowRows(management: management, window: window)
             } else {
                 if managedMacCount > 0 {
-                    Text("This Mac manages \(managedMacCount == 1 ? "1 Mac" : "\(managedMacCount) Macs"). Remove them to turn this off.")
+                    Text("Remove \(managedMacCount == 1 ? "the managed runner" : "all \(managedMacCount) managed runners") before turning off Manager.")
                         .font(.callout).foregroundStyle(.secondary)
                 }
             }
@@ -46,17 +46,17 @@ struct MacRolesSection: View {
             }
             .accessibilityIdentifier("runner-role")
             if !isRunner {
-                Text("This Mac is paused. Its runner services stop after the jobs that they run, and its runners stay registered and appear offline on GitHub.")
+                Text("This Mac is paused. Runner services stop when their jobs finish. Runners stay registered and appear offline on GitHub.")
                     .font(.callout).foregroundStyle(.secondary)
             }
             if let error = service.pauseError { ErrorText(error) }
         } header: {
             Text("This Mac · Roles")
         } footer: {
-            Text("A Mac can be both. One that is no host runs the jobs of a host on another Mac on the local network, which pairs with it here. Each Mac keeps the pairing in its Keychain.")
+            Text("This Mac can be both a manager and a runner. Turning off Manager lets you pair this Mac with a manager on the same local network. Each Mac saves the pairing in its Keychain.")
         }
         .confirmationDialog(
-            "Stop management by \(management.manager?.name ?? "the host")?", isPresented: $isConfirmingStop
+            "Stop management by \(management.manager?.name ?? "the manager")?", isPresented: $isConfirmingStop
         ) {
             Button("Stop Management", role: .destructive) { Task { await management.stopManagement() } }
         } message: {
@@ -68,7 +68,7 @@ struct MacRolesSection: View {
         if !isHost {
             if canStopHosting { management.allowManagement() }
         } else if management.manager != nil {
-            // Ending a host's management needs a confirmation, and ending a wait does not.
+            // Only an existing pairing needs confirmation.
             isConfirmingStop = true
         } else {
             management.cancelPairing()
@@ -110,7 +110,7 @@ struct HostDashboardsSection: View {
         } header: {
             Text("Dashboards")
         } footer: {
-            Text("A Mac that opens XcodeHomeRunner without installing a host can show this Mac and change its settings. It does not register runners or sign in to GitHub.")
+            Text("A paired dashboard can show this Mac and change its settings without signing in to GitHub or registering runners.")
         }
         .confirmationDialog(
             "Remove \(removing?.name ?? "the dashboard")?",
@@ -135,7 +135,7 @@ private struct PairingMessages: View {
     }
 }
 
-/// The Mac that asks to pair while this Mac waits, for a managing Mac or a dashboard.
+/// The Mac that asks to pair while this Mac waits, for a manager or a dashboard.
 @MainActor
 struct PairingWindowRows: View {
     let management: HostManagement
@@ -166,7 +166,7 @@ struct PairingWindowRows: View {
                 Text("Connecting to \(request.requesterName)…").foregroundStyle(.secondary)
             }
         } else {
-            LabeledContent(window.role == .manager ? "Waiting for a host" : "Waiting for a dashboard") {
+            LabeledContent(window.role == .manager ? "Waiting for a manager" : "Waiting for a dashboard") {
                 Text(window.expiresAt, style: .timer).monospacedDigit()
             }
             Text(instruction).font(.callout).foregroundStyle(.secondary)
@@ -186,8 +186,8 @@ struct PairingWindowRows: View {
 
     private var instruction: String {
         switch window.role {
-        case .manager: "On the host, choose Add Mac… in Settings and select \(HostPane.macName)."
-        case .dashboard: "On the other Mac, open the dashboard, choose Pair Host…, and select \(HostPane.macName)."
+        case .manager: "On the manager, choose Add Runner… in Settings and select \(HostPane.macName)."
+        case .dashboard: "On the dashboard, choose Pair Manager… and select \(HostPane.macName)."
         }
     }
 }

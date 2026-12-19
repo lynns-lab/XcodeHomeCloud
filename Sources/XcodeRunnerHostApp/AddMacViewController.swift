@@ -86,9 +86,9 @@ struct AddMacView: View {
         } footer: {
             switch model.role {
             case .manager:
-                Text("On the Mac to add, open XcodeHomeRunner and select Settings, then turn off Host under Roles to list it here.")
+                Text("On the runner, open XcodeHomeRunner settings and turn off Manager under Roles. The runner will appear here.")
             case .dashboard:
-                Text("On the Mac to show, open XcodeHomeRunner and select Settings, then choose Allow Dashboard… under Dashboards to list it here.")
+                Text("On the manager, open XcodeHomeRunner settings and choose Allow Dashboard… under Dashboards. The manager will appear here.")
             }
         }
     }
@@ -110,7 +110,7 @@ struct AddMacView: View {
     }
 }
 
-/// Offers to make this Mac, which has no host, a runner of the host that the sheet pairs for.
+/// Offers to set up the dashboard as a runner for the selected manager.
 @MainActor
 struct ThisMacSection: View {
     let setup: ThisMacSetup
@@ -131,51 +131,51 @@ struct ThisMacSection: View {
             case .installing:
                 HStack {
                     ProgressView().controlSize(.small)
-                    Text("Setting up the host on this Mac…").foregroundStyle(.secondary)
+                    Text("Setting up this Mac as a runner…").foregroundStyle(.secondary)
                 }
             case .waiting:
                 if let window {
-                    LabeledContent("This Mac waits to pair") {
-                        Button("Add Mac…", action: window.addRunner)
+                    LabeledContent("Waiting for a manager") {
+                        Button("Add Runner…", action: window.addRunner)
                             .disabled(window.manager?.canAddManagedMac != true || window.manager?.connection != nil)
                     }
                 } else {
-                    Text("This Mac waits to pair. Select it above and choose Continue.").foregroundStyle(.secondary)
+                    Text("Select this Mac above and choose Continue to pair it with the manager.").foregroundStyle(.secondary)
                 }
             case .ended:
-                LabeledContent("This Mac does not wait to pair") {
+                LabeledContent("No longer waiting for a manager") {
                     Button("Wait Again") { setup.start() }
                 }
             case .managed:
-                Text("A host manages this Mac.").foregroundStyle(.secondary)
+                Text("This Mac is paired with a manager.").foregroundStyle(.secondary)
             }
         } header: {
-            Text("This Mac")
+            Text("Runner Setup")
         } footer: {
-            Text("This Mac only shows other Macs now. Setting it up installs the host for your account, which runs jobs here, keeps this Mac awake while you are logged in, and stores job data in your Library folder.")
+            Text("Setting up this Mac as a runner installs the XcodeHomeRunner service for your account. It runs jobs here, keeps this Mac awake while you’re logged in, and stores job data in your Library folder.")
         }
         .onAppear { setup.sectionAppeared() }
         .onDisappear { setup.sectionDisappeared() }
         .confirmationDialog("Set up \(HostPane.macName) as a runner?", isPresented: $isConfirming) {
             Button("Set Up") { setup.start() }
         } message: {
-            Text("XcodeHomeRunner is copied to the Applications folder in your home folder and starts when you log in. The host that you pair it with registers runners on this Mac.")
+            Text("XcodeHomeRunner is copied to the Applications folder in your home folder and starts when you log in. After pairing, the manager registers runners on this Mac.")
         }
     }
 }
 
 #if DEBUG
-#Preview("Add Mac", traits: .sizeThatFitsLayout) {
+#Preview("Add Runner", traits: .sizeThatFitsLayout) {
     AddMacViewController(model: AddMacModel(
         macs: PairedMacs(store: PreviewSecretStore(), name: HostPane.macName, role: .manager, browses: false)
     ))
 }
-#Preview("Add Mac Code", traits: .sizeThatFitsLayout) {
+#Preview("Add Runner Code", traits: .sizeThatFitsLayout) {
     let macs = PairedMacs(store: PreviewSecretStore(), name: HostPane.macName, role: .manager, browses: false)
     HostPreview.requestPairing(from: macs, with: HostManagement(store: PreviewSecretStore(), name: "MacBook Air", advertises: false))
     return AddMacViewController(model: AddMacModel(macs: macs))
 }
-#Preview("Dashboard Add Mac", traits: .sizeThatFitsLayout) {
+#Preview("Dashboard Add Runner", traits: .sizeThatFitsLayout) {
     AddMacViewController(model: AddMacModel(
         macs: PairedMacs(store: PreviewSecretStore(), name: HostPane.macName, role: .dashboard, browses: false)
     ))

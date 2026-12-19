@@ -4,7 +4,7 @@ Use XcodeHomeCloudKit in a macOS tool to read runner capacity, submit builds and
 
 ## Install the client
 
-[Pair the dashboard](NativeHost.md#install) with the managing Mac. The client starts the signed dashboard for each request. The app reads its own pairing from the Keychain and selects the runner. If the host is unavailable, the request fails.
+[Pair the dashboard](NativeHost.md#install) with the manager. The client starts the signed dashboard for each request. The app reads its pairing from the Keychain and submits the run to the manager, which selects a runner. If the manager is unavailable, the request fails.
 
 Use Swift 6.4 or later and macOS 26 or later. Add this dependency to `Package.swift`.
 
@@ -54,6 +54,6 @@ Capacity is a snapshot. Each submission waits for a suitable native slot. The da
 
 ## Use a private repository environment
 
-`try await cloud.repository("owner/App").secrets.list()` returns names from the managing Mac’s Keychain. This requires a dashboard with the [`host secrets` command](CLI.md). GitHub Actions secrets are managed separately.
+`try await cloud.repository("owner/App").secrets.list()` returns names from the manager’s Keychain. This requires a dashboard with the [`host secrets` command](CLI.md). GitHub Actions secrets are managed separately.
 
-Builds omit repository secrets and variables by default. For a trusted checkout, pass `repositoryEnvironment: "owner/App"` to `cloud.builds.run`. The managing host checks the private repository selection and the dashboard checks the checkout’s GitHub remote. Jobs that use secrets return masked logs and omit result bundles. See [repository secrets and variables](NativeHost.md#repository-secrets-and-variables).
+Builds omit repository secrets and variables by default. For a trusted checkout, pass `repositoryEnvironment: "owner/App"` to `cloud.builds.run`. The manager checks the private repository selection and the dashboard checks the checkout’s GitHub remote. Jobs that use secrets return masked logs and omit result bundles. See [repository secrets and variables](NativeHost.md#repository-secrets-and-variables).

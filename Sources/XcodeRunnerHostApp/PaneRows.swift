@@ -13,7 +13,7 @@ struct ErrorText: View {
     }
 }
 
-/// A Mac's host status and Xcode job counts.
+/// A Mac's service status and Xcode job counts.
 @MainActor
 struct HostStatusRows: View {
     let settings: HostSettingsReport
@@ -21,7 +21,7 @@ struct HostStatusRows: View {
     var body: some View {
         let reason = settings.runnerUnavailableReason
         let status = settings.overviewStatus
-        LabeledContent("Host") {
+        LabeledContent("Service") {
             Label {
                 Text(settings.stateTitle)
             } icon: {
@@ -56,7 +56,7 @@ struct HostStatusRows: View {
 
 @MainActor
 extension HostSettingsReport {
-    // A paused Mac runs as its person chose, so it does not look like a host that needs attention.
+    // A paused Mac runs as its person chose, so it does not look like a service that needs attention.
 
     /// The service state shown in the Mac's pane.
     var stateTitle: String { showsPaused ? "Paused" : hostState.rawValue }
@@ -157,7 +157,7 @@ extension RunnerSettingsRow {
 }
 
 /// The title uses the live sample, then the online settings report, then the connection.
-/// A saved pause can mask a startup problem, so the reported host state takes precedence over "Paused".
+/// A saved pause can mask a startup problem, so the reported service state takes precedence over "Paused".
 /// Status flags connection problems and failures that can prevent jobs from starting or finishing.
 /// Warnings exclude pending checks, errors limited to editing settings and deferred cleanup.
 @MainActor

@@ -29,7 +29,7 @@ struct HostStorageMigrationTests {
         return try await installation.requestStorageDirectory(directory)
     }
 
-    // Earlier hosts could save the same selection without checking it.
+    // Earlier services could save the same selection without checking it.
     private func launchRefusal(for directory: URL, installation: HostInstallation) async throws -> String? {
         let path = try directory.compilerCanonicalURL().path(percentEncoded: false)
         try Data(path.utf8).write(to: installation.hostRoot.appending(path: "requested-storage-directory"))
@@ -423,7 +423,7 @@ struct HostStorageMigrationTests {
         #expect(try Data(contentsOf: target.appending(path: "Work/foreign")) == Data("foreign checkout".utf8))
     }
 
-    @Test func individualServicesAreExcludedAndHostedAmbiguityPreventsMigration() async throws {
+    @Test func individualServicesAreExcludedAndAmbiguousRegistrationPreventsMigration() async throws {
         let (root, installation, source) = try fixture()
         defer { try? FileManager.default.removeItem(at: root) }
         let registration = try runner("runner-one", installation: installation, storage: source)

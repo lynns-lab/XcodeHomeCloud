@@ -10,7 +10,7 @@ package struct HostSettingsError: Error, LocalizedError, Sendable {
 package struct GitHubRepository: Codable, Equatable, Identifiable, Sendable {
     package let id: Int
     package let fullName: String
-    // Saved selections and reports from earlier hosts omit GitHub's visibility flag.
+    // Saved selections and reports from earlier services omit GitHub's visibility flag.
     package var isPrivate: Bool?
     // GitHub also sets its private flag on internal repositories.
     package var visibility: String?

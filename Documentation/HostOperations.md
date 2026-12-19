@@ -1,23 +1,23 @@
-# Host operations
+# Maintain XcodeHomeRunner
 
 ## Update and verify a rollout
 
 1. Turn off **Take new jobs** and wait for running jobs and cleanup to finish.
-2. On Macs that execute dashboard workflows, install the [engine matching the new app](Development.md#install-the-workflow-engine). Repeat the [host installation](NativeHost.md#install) with an app signed by the same team. Update the managing host first, then its runners and dashboards. The installer keeps `XcodeHomeRunner.previous.app`. On a dashboard, replace the app in Applications.
+2. On runners that execute dashboard workflows, install the [engine matching the new app](Development.md#install-the-workflow-engine). Repeat the [service installation](NativeHost.md#install) with an app signed by the same team. Update the manager first, then its runners and dashboards. The installer keeps `XcodeHomeRunner.previous.app`. On a dashboard, replace the app in Applications.
 3. Compare the dashboard CLI’s `--version` with `.buildProvenance` in `host status` and `host status --mac NAME`. A null value means the build is unknown. A dirty build includes uncommitted changes beyond its reported commit.
 4. Turn **Take new jobs** back on for each Mac you drained.
 
-If a host fails to start, check `launchctl print "gui/$(id -u)/lynnpd.xcodehomerunner"`. Host logs are under `~/Library/Application Support/XcodeRunnerKit/logs`. Check `runner-host.stderr.log` for startup failures, `runners/<runner-name>.log` for service output, and the runner installation’s `_diag` folder for GitHub diagnostics.
+If the XcodeHomeRunner service fails to start, check `launchctl print "gui/$(id -u)/lynnpd.xcodehomerunner"`. Service logs are under `~/Library/Application Support/XcodeRunnerKit/logs`. Check `runner-host.stderr.log` for startup failures, `runners/<runner-name>.log` for service output, and the runner installation’s `_diag` folder for GitHub diagnostics.
 
-## Host status JSON
+## Service status JSON
 
-`host status` and `host status --mac NAME` report the target’s fields at the top level, including `.runners`, `.runnerSlots` and `.activeStorageDirectory`. Check `.status` and `.readAt` on a managed Mac because an offline Mac may have a cached report. Missing `.runners` means the count is unknown. An empty array means the Mac reported no services. Scripts that support older clients can read `(.settings // .)` in jq.
+`host status` and `host status --mac NAME` report the target’s fields at the top level, including `.runners`, `.runnerSlots` and `.activeStorageDirectory`. Check `.status` and `.readAt` on a managed runner because an offline Mac may have a cached report. Missing `.runners` means the count is unknown. An empty array means the Mac reported no services. Scripts that support older clients can read `(.settings // .)` in jq.
 
 `host runners` requests current capacity. `host macs status` returns the last samples in `.runnerMacs[].slots`. A slot count may be absent if the pool could not be read.
 
 ## Set job limits
 
-On hosts with combined limits, the four counts save together. By default, zero stops new work of that kind and native availability excludes guest capacity. A host without a verified guest image rejects a positive VM count before changing any limits.
+On runners with combined limits, the four counts save together. By default, zero stops new work of that kind and native availability excludes guest capacity. A runner without a verified guest image rejects a positive VM count before changing any limits.
 
 ~~~sh
 xcode-runner host configure --mac "Runner" --simulator-jobs 3 --macos-jobs 2 --check-jobs 3 --vm-count 0
@@ -25,7 +25,7 @@ xcode-runner host configure --mac "Runner" --simulator-jobs 3 --macos-jobs 2 --c
 
 To share three slots between Simulator jobs and up to two public VMs, run `xcode-runner host configure --mac "Runner" --simulator-jobs 3 --vm-count 2 --share-simulator-slots true`. Use `--share-simulator-slots false` to restore independent limits. The pool setting for the settings CLI and MCP is `shareSimulatorSlots`. While sharing is on, available slots exclude VM jobs and include idle VMs that can yield to a Simulator. A Simulator limit of zero pauses both queues.
 
-Older dedicated VM services accept only a separate VM count of one or two. In the host settings MCP, use the pool scope and vmCount. VM changes require the running host.
+Older dedicated VM services accept only a separate VM count of one or two. In the XcodeHomeRunner settings MCP, use the pool scope and vmCount. VM changes require the service to be running.
 
 To pause only public jobs, use the switch in **Public VMs** or the commands below. Resuming the whole Mac preserves a separate public pause.
 
@@ -40,9 +40,9 @@ On Macs with an attached VM image, use `--native-storage` for native jobs and `-
 
 In the runner’s **Storage** settings, choose an existing folder outside `Work`, `CompilationCache` and `Build`, including any linked runner work folders. Leave those three names free in the destination. If the move changes where runners are installed, the new runner folder must be free of registrations from earlier storage.
 
-The host checks the destination when you save and again at startup. If the check fails when you save, the host keeps your previous selection. Save the current storage path to cancel a pending move.
+XcodeHomeRunner checks the destination when you save and again at startup. If the check fails when you save, the app keeps your previous selection. Save the current storage path to cancel a pending move.
 
-Drain jobs and stop other tools using the files, then choose **Restart to Apply…**. The host copies job data, preserves the originals and registers new runners. If the volume is unavailable, restore access and restart.
+Drain jobs and stop other tools using the files, then choose **Restart to Apply…**. XcodeHomeRunner copies job data, preserves the originals and registers new runners. If the volume is unavailable, restore access and restart.
 
 | Job data folder | Contents |
 | --- | --- |
@@ -54,26 +54,26 @@ Drain jobs and stop other tools using the files, then choose **Restart to Apply�
 
 When the storage path contains whitespace, installations use `~/Library/XcodeRunnerKit/runners`. Read `runnersRoot` from local `host storage status --json` before working on a runner installation.
 
-The host stages obsolete compiler cache generations under `.obsolete-generations` for background deletion. For cleanup failures, check the `Compilation cache` category of the `lynnpd.xcodehomerunner` subsystem in Console.
+The service stages obsolete compiler cache generations under `.obsolete-generations` for background deletion. For cleanup failures, check the `Compilation cache` category of the `lynnpd.xcodehomerunner` subsystem in Console.
 
 ## Diagnose a queued GitHub job
 
-Check the job’s `runs-on` labels against the runner’s current environment and workload limit. A paused Mac or a limit of zero accepts no new jobs for that queue. Check **Settings → GitHub** for sign-in errors and select **Repositories → Private** or **Repositories → Public** for repository permissions. The managing host needs **Actions: read** to discover queued jobs in private repositories.
+Check the job’s `runs-on` labels against the runner’s current environment and workload limit. A paused Mac or a limit of zero accepts no new jobs for that queue. Check **Settings → GitHub** for sign-in errors and select **Repositories → Private** or **Repositories → Public** for repository permissions. The manager needs **Actions: read** to discover queued jobs in private repositories.
 
-For a specific wait, inspect `logs/github-job-timeline.jsonl` on the executing Mac. Entries use UTC. Read `github-job-timeline.previous.jsonl` first if the period crosses a rotation.
+For a specific wait, inspect `logs/github-job-timeline.jsonl` on the runner. Entries use UTC. Read `github-job-timeline.previous.jsonl` first if the period crosses a rotation.
 
 | Question | Evidence |
 | --- | --- |
-| Did the host discover the job? | On the managing host, `queueRead` reports the repository request. On the executing Mac, match the Actions job ID to `queueObserved.candidateJobID` and the run to `workflowRunID`. |
+| Did the manager discover the job? | On the manager, `queueRead` reports the repository request. On the runner, match the Actions job ID to `queueObserved.candidateJobID` and the run to `workflowRunID`. |
 | Did the runner offer capacity? | Match `pollSent` and `pollResponded` by `pollID`. For zero capacity, check `capacityReason` and the workload’s `poolSample`. |
 | How long did it wait locally? | Compare `admissionQueued` with `slotAcquired`. The workload pool’s `slot-admissions.jsonl` also covers local CLI jobs. |
-| Which job ran? | Follow the listener session from offer or assignment through `runnerLaunched` and `jobStarted`. GitHub may send a different job to the runner than the candidate the host offered capacity for. |
+| Which job ran? | Follow the listener session from offer or assignment through `runnerLaunched` and `jobStarted`. GitHub may send a different job to the runner than the candidate it offered capacity for. |
 
 Use `repositoryID`, `listener.scaleSetID` and a nonzero `runnerRequestID` to follow a request across sessions. A workflow run can have several jobs. Use `jobID` when the request ID is missing, or `pollID` for an aggregate assignment. Dashboard submissions use `submissionID`. For a stopped dashboard run, `dashboardOperationStopped` records the reason. Check the `GitHub job timeline` category in Console for write failures.
 
 ## Local settings and MCP
 
-`host settings get` lists each setting, available choices and when changes apply. `host settings update` changes the supplied fields in one scope on this Mac. To set the installed host’s Simulator limit to two, run
+`host settings get` lists each setting, available choices and when changes apply. `host settings update` changes the supplied fields in one scope on this Mac. To set the Simulator limit on this Mac to two, run
 
 ```sh
 "$HOME/Library/Application Support/XcodeRunnerKit/bin/xcode-runner" host settings update '{"scope":"pool","maximumConcurrentJobs":2}'
@@ -87,16 +87,16 @@ ssh -T ci-host 'exec "$HOME/Library/Application Support/XcodeRunnerKit/bin/xcode
 
 ## Migrate an existing runner
 
-When upgrading from XcodeRunnerHost or a per-host GitHub App, sign in again and grant the shared GitHub App access to the same repositories. Existing registrations and job data are preserved.
+When upgrading from XcodeRunnerHost or a separate GitHub App for each manager, sign in again and grant the shared GitHub App access to the same repositories. Existing registrations and job data are preserved.
 
-To move an individually registered runner to the host, drain its jobs. Its installation must already be under `runnersRoot` and its physical work path must be `<job-data>/Work/<runner-name>`. Run the migration script from the installed app.
+To have XcodeHomeRunner manage an individually registered runner, drain its jobs. Its installation must already be under `runnersRoot` and its physical work path must be `<job-data>/Work/<runner-name>`. Run the migration script from the installed app.
 
 ```sh
 bash "$HOME/Applications/XcodeHomeRunner.app/Contents/Resources/HostSetup/enable-hosted-runner.sh" \
   "<runnersRoot>/runner-name"
 ```
 
-Select the repository on the managing host to accept jobs. For a manual registration, download the [macOS ARM64 runner archive](https://github.com/actions/runner/releases/tag/v2.338.0) and run the following from an authenticated `gh` session on the runner.
+Select the repository on the manager to accept jobs. For a manual registration, download the [macOS ARM64 runner archive](https://github.com/actions/runner/releases/tag/v2.338.0) and run the following from an authenticated `gh` session on the runner.
 
 ```sh
 setup="$HOME/Applications/XcodeHomeRunner.app/Contents/Resources/HostSetup"

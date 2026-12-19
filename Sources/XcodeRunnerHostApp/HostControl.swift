@@ -8,27 +8,25 @@ import XcodeRunnerHostProtocol
 import XcodeRunnerHostSupport
 import XcodeRunnerKit
 
-/// The commands of `xcode-runner host` that read and change a host as its window does.
-///
-/// `xcode-runner` starts the app with them after `--control --`: they send a host the requests that a dashboard
-/// sends it, whose types are the app's, and the host answers them as it answers a dashboard. The commands support JSON
-/// and fail with the host's reason when the host refuses.
+/// Implements the app commands behind `xcode-runner host`. The CLI starts the app with `--control --`
+/// so commands can use the same pairings and requests as the dashboard. Commands support JSON
+/// and report the reason for a refusal.
 struct HostControl: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "xcode-runner host",
-        abstract: "Manage the paired host and its runners, or the local service on an unpaired host Mac.",
+        abstract: "Configure the paired manager, its runners, and the local XcodeHomeRunner service.",
         subcommands: [
             Status.self, Runs.self, Runners.self, Runtimes.self, Configure.self, Pause.self, Resume.self, Restart.self, Labels.self, GitHub.self, Repositories.self, Secrets.self, Pairing.self, Macs.self, VMCommand.self,
         ]
     )
 
-    /// The settings that a Mac's pane saves with Save, for the host on this Mac or on another one.
+    /// Changes the same settings as the selected Mac's pane.
     /// `xcode-runner host settings` changes the same settings on this Mac, with a catalog of their types.
     struct Configure: AsyncParsableCommand {
         static let configuration = CommandConfiguration(
             abstract: "Change the job limit, Simulator retention, Xcode, build service, storage folder, or repository selection.",
             discussion: """
-                Each option is one change, applied in the order above, and prints the host's answer as JSON. The \
+                Each option is one change, applied in the order above, and prints the service's response as JSON. The \
                 repository selection is a command of its own.
                 """
         )
@@ -53,9 +51,9 @@ struct HostControl: AsyncParsableCommand {
         var storage: String?
         @Option(help: "Move the public VM image after active jobs finish.") var vmStorage: String?
         @Option(help: "Change native job storage on a Mac with public VMs.") var nativeStorage: String?
-        @Option(parsing: .upToNextOption, help: "The IDs of the repositories whose runners the host registers, as `github status` lists them. They replace the selection.")
+        @Option(parsing: .upToNextOption, help: "The IDs of the repositories whose runners the manager registers, as `github status` lists them. They replace the selection.")
         var repositories: [Int] = []
-        @Flag(help: "Select no repository, which removes the host's runners.")
+        @Flag(help: "Select no repository, which removes the manager's runners.")
         var noRepositories = false
 
         @OptionGroup var mac: MacOption
@@ -78,15 +76,15 @@ struct HostControl: AsyncParsableCommand {
                 throw ValidationError("Pass repository IDs or --no-repositories, not both.")
             }
             guard selection == nil || mac.mac == nil else {
-                throw ValidationError("A managed Mac's runners are registered by its host. Select repositories without --mac.")
+                throw ValidationError("The manager registers runners. Omit --mac to select repositories.")
             }
-            // The host registers runners after a changed limit, and takes no selection while it does.
+            // The manager registers runners after a changed limit, and takes no selection while it does.
             guard selection == nil || settingsRequests.isEmpty else {
-                throw ValidationError("Select repositories in a command of their own, after the host applied the other settings.")
+                throw ValidationError("Apply the other settings first, then select repositories in a separate command.")
             }
         }
 
-        /// The changes to the host's settings that the options ask for, in the order of the window's sections.
+        /// Changes to the selected Mac’s settings, in the order shown in the window.
         var settingsRequests: [HostSettingsRequest] {
             var requests: [HostSettingsRequest] = []
             let retention: HostExecutionPool.SimulatorRetention? = simulatorRetention.map {
@@ -138,11 +136,10 @@ struct HostControl: AsyncParsableCommand {
         }
     }
 
-    /// The Macs that a host manages: the Runners section of its window. The host pairs with a Mac that allowed a
-    /// managing host, with `pairing allow manager` there, and then registers that Mac's runners as its own.
+    /// Manages runner pairings on behalf of the manager.
     struct Macs: AsyncParsableCommand {
         static let configuration = CommandConfiguration(
-            abstract: "Manage pairings with other Macs. Use host runners to see all runner Macs and free slots.",
+            abstract: "Manage runner pairings. Use xcode-runner host runners to see runners and free slots.",
             subcommands: [Status.self, Pair.self, Remove.self]
         )
 
@@ -156,18 +153,17 @@ struct HostControl: AsyncParsableCommand {
 
         struct Pair: AsyncParsableCommand {
             static let configuration = CommandConfiguration(
-                abstract: "Pair the host with a Mac that waits for a managing host, given the code that the Mac shows.",
+                abstract: "Pair the manager with a runner using the code shown on the runner.",
                 discussion: """
-                    Run `xcode-runner host pairing allow manager` on the Mac first. This command has the host find \
-                    the Mac and prints the code that the host shows for the pairing. It then reads the code that \
-                    the Mac shows from standard input, and has the host pair if the two are the same. The Mac needs \
-                    the host's code as well, with `xcode-runner host pairing confirm`.
+                    Run `xcode-runner host pairing allow manager` on the runner first. This command asks the manager to find \
+                    the runner and prints the manager's code. Enter the runner's code on standard input. On the runner, \
+                    confirm the manager's code with `xcode-runner host pairing confirm`. The codes must match.
                     """
             )
 
             @Argument(help: "The Mac's name, as it is named on the network.")
             var mac: String
-            @Option(help: "How many seconds the host looks for the Mac.")
+            @Option(help: "How many seconds the manager looks for the Mac.")
             var timeout = 60
 
             func run() async throws {
@@ -175,7 +171,7 @@ struct HostControl: AsyncParsableCommand {
                 let report = try await HostControl.pairManagedMac(named: mac, on: HostControl.destination(), timeout: .seconds(timeout)) { shown in
                     try HostControl.write(shown)
                 } otherCode: {
-                    // Reading blocks its thread, and the host is read meanwhile.
+                    // Reading blocks its thread, and the manager is read meanwhile.
                     let line = await Task.detached { readLine() }.value
                     guard let code = line?.trimmingCharacters(in: .whitespacesAndNewlines), !code.isEmpty else {
                         throw HostSettingsError("Standard input ended without the code that \(mac) shows.")
@@ -188,7 +184,7 @@ struct HostControl: AsyncParsableCommand {
 
         struct Remove: AsyncParsableCommand {
             static let configuration = CommandConfiguration(
-                abstract: "End the host's pairing with a Mac that it manages. The Mac's runners stay registered."
+                abstract: "Unpair a runner from the manager. Its GitHub registrations stay in place."
             )
 
             @Argument(help: "The Mac's name or ID, as `status` prints them.")
@@ -199,27 +195,27 @@ struct HostControl: AsyncParsableCommand {
                 let listed = try await HostControl.macs(.read(refreshing: nil), on: host).macs.filter {
                     $0.name == mac || $0.id.uuidString.caseInsensitiveCompare(mac) == .orderedSame
                 }
-                guard let match = listed.first else { throw HostSettingsError("The host manages no Mac named \(mac).") }
+                guard let match = listed.first else { throw HostSettingsError("No managed runner is named \(mac).") }
                 guard listed.count == 1 else {
-                    throw HostSettingsError("The host manages \(listed.count) Macs named \(mac). Pass the ID of one.")
+                    throw HostSettingsError("\(listed.count) managed runners are named \(mac). Pass the ID of one.")
                 }
                 let report = try await HostControl.macs(.remove(mac: match.id), on: host)
                 try HostControl.write(report)
                 if report.macs.contains(where: { $0.id == match.id }) {
-                    throw HostSettingsError(report.message ?? "The host could not remove \(mac).")
+                    throw HostSettingsError(report.message ?? "The manager could not remove \(mac).")
                 }
             }
         }
     }
 
-    /// The window's Management and Dashboards sections: the Macs that this host is paired with.
+    /// The window's Management and Dashboards sections: the Macs that this Mac is paired with.
     ///
     /// Two Macs pair once each was told the code that the other shows, which is the same code unless someone on the
     /// network changed the keys between them. In the window a person compares the codes; `confirm` takes the other
     /// Mac's code and compares it itself, so whoever runs commands on both Macs pairs them.
     struct Pairing: AsyncParsableCommand {
         static let configuration = CommandConfiguration(
-            abstract: "Pair this host with a dashboard or a managing Mac, and list or remove its pairings.",
+            abstract: "Pair this Mac with a dashboard or manager, or list or remove pairings.",
             subcommands: [
                 Status.self, Allow.self, Confirm.self, Refuse.self, Cancel.self, Request.self, Remove.self, StopManagement.self,
             ]
@@ -241,27 +237,26 @@ struct HostControl: AsyncParsableCommand {
 
         struct Request: AsyncParsableCommand {
             static let configuration = CommandConfiguration(
-                abstract: "Pair this Mac's dashboard with a host that waits for one, given the code that the host shows.",
+                abstract: "Pair this dashboard with a manager using the code shown on the manager.",
                 discussion: """
-                    Run `xcode-runner host pairing allow dashboard` on the host first. This command finds the host \
-                    on the local network and prints the code that this Mac shows for the pairing. It then reads the \
-                    code that the host shows from standard input, and pairs if the two are the same. The host needs \
-                    this Mac's code as well, with `xcode-runner host pairing confirm`.
+                    Run `xcode-runner host pairing allow dashboard` on the manager first. This command finds the manager \
+                    on the local network and prints the dashboard's code. Enter the manager's code on standard input. \
+                    On the manager, confirm the dashboard's code with `xcode-runner host pairing confirm`. The codes must match.
                     """
             )
 
-            @Argument(help: "The host's name, as its Mac is named on the network.")
+            @Argument(help: "The manager’s network name.")
             var host: String
-            @Option(help: "How many seconds to look for the host.")
+            @Option(help: "How many seconds to look for the manager.")
             var timeout = 60
 
             func run() async throws {
                 guard await !HostControl.runsHost else {
-                    throw HostSettingsError("This Mac runs a host, which pairs with the Macs that it manages in its window.")
+                    throw HostSettingsError("Run this command on a dashboard without the XcodeHomeRunner service installed.")
                 }
                 let hosts = await HostControl.dashboardPairing()
                 if let host = await hosts.macs.first {
-                    throw HostSettingsError("Disconnect \(host.name) before pairing this dashboard with a host.")
+                    throw HostSettingsError("Disconnect \(host.name) before pairing this dashboard with another manager.")
                 }
                 await hosts.start()
                 await hosts.discoverPairableMacs()
@@ -301,10 +296,10 @@ struct HostControl: AsyncParsableCommand {
 
         struct Allow: AsyncParsableCommand {
             static let configuration = CommandConfiguration(
-                abstract: "Wait five minutes for a Mac to pair as a dashboard or as the managing Mac."
+                abstract: "Wait up to five minutes for a dashboard or manager to pair with this Mac."
             )
 
-            @Argument(help: "dashboard: shows this Mac and changes its settings. manager: registers this Mac's runners too.")
+            @Argument(help: "Use dashboard to view and configure this Mac. Use manager to register its runners.")
             var role: PairingRole
             @Flag(help: "Return once a Mac asked to pair and shows its code, or the wait ended.")
             var wait = false
@@ -377,25 +372,25 @@ struct HostControl: AsyncParsableCommand {
                 let dashboards = try await HostControl.pairing(.read).dashboards
                 let named = dashboards.filter { $0.name == dashboard || $0.id.uuidString.caseInsensitiveCompare(dashboard) == .orderedSame }
                 guard let match = named.first else {
-                    throw HostSettingsError("This host is paired with no dashboard named \(dashboard).")
+                    throw HostSettingsError("This Mac is paired with no dashboard named \(dashboard).")
                 }
                 guard named.count == 1 else {
-                    throw HostSettingsError("This host is paired with \(named.count) dashboards named \(dashboard). Pass the ID of one.")
+                    throw HostSettingsError("This Mac is paired with \(named.count) dashboards named \(dashboard). Pass the ID of one.")
                 }
                 try HostControl.write(try await HostControl.pairing(.removeDashboard(match.id)))
             }
 
-            /// Removes a host from this Mac's dashboard, and tells the host if it is found on the network.
+            /// Removes a manager from this Mac's dashboard, and tells the manager if it is found on the network.
             @MainActor private func removeHost() async throws {
                 let hosts = HostControl.dashboardPairing()
                 let named = hosts.macs.filter { $0.name == dashboard || $0.id.uuidString.caseInsensitiveCompare(dashboard) == .orderedSame }
                 guard let match = named.first else {
-                    throw HostSettingsError("This Mac's dashboard shows no host named \(dashboard).")
+                    throw HostSettingsError("This dashboard is paired with no manager named \(dashboard).")
                 }
                 guard named.count == 1 else {
-                    throw HostSettingsError("This Mac's dashboard shows \(named.count) hosts named \(dashboard). Pass the ID of one.")
+                    throw HostSettingsError("This dashboard is paired with \(named.count) managers named \(dashboard). Pass the ID of one.")
                 }
-                // The host forgets this Mac when it is told, so it is looked for first.
+                // The manager forgets this Mac when it is told, so it is looked for first.
                 hosts.start()
                 let deadline = ContinuousClock.now + .seconds(5)
                 while !hosts.hasLegacyHosts, hosts.status(of: match.id) != .online, ContinuousClock.now < deadline {
@@ -412,7 +407,7 @@ struct HostControl: AsyncParsableCommand {
         struct StopManagement: AsyncParsableCommand {
             static let configuration = CommandConfiguration(
                 commandName: "stop-management",
-                abstract: "Forget the managing Mac. It can no longer connect until the Macs pair again."
+                abstract: "Forget the manager. It can no longer connect until the Macs pair again."
             )
 
             func run() async throws { try HostControl.write(try await HostControl.pairing(.stopManagement)) }
@@ -421,13 +416,13 @@ struct HostControl: AsyncParsableCommand {
 
     struct Secrets: AsyncParsableCommand {
         static let configuration = CommandConfiguration(
-            abstract: "List secret names stored on the paired managing Mac for a selected private repository."
+            abstract: "List secret names stored on the paired manager for a selected private repository."
         )
         @Option(help: "Private repository in owner/name form.") var repository: String
 
         @MainActor func run() async throws {
             guard let host = try RemoteOperationClient.pairedHost(installation: HostInstallation()) else {
-                throw HostSettingsError("Pair a managing host in XcodeHomeRunner first.")
+                throw HostSettingsError("Pair with a manager in XcodeHomeRunner first.")
             }
             let report = try await HostControl.github(on: host)
             let request = try Self.request(for: repository, in: report)
@@ -440,7 +435,7 @@ struct HostControl: AsyncParsableCommand {
         static func request(for name: String, in report: GitHubReport) throws -> RepositoryEnvironmentRequest {
             let matches = report.environmentRepositories(in: .privateRunners).filter { $0.fullName.caseInsensitiveCompare(name) == .orderedSame }
             guard matches.count == 1, let repository = matches.first else {
-                throw HostSettingsError("Select this private repository on the managing Mac first.")
+                throw HostSettingsError("Select this private repository on the manager first.")
             }
             return .init(repository: repository, kind: .secret, action: .list)
         }
@@ -448,7 +443,7 @@ struct HostControl: AsyncParsableCommand {
 
     /// The GitHub pane's controls. The repository selection is a setting of `xcode-runner host settings`.
     struct Repositories: AsyncParsableCommand {
-        static let configuration = CommandConfiguration(abstract: "List or update one repository group on the managing host.")
+        static let configuration = CommandConfiguration(abstract: "List or update one repository group on the manager.")
         enum Action: String, ExpressibleByArgument { case list, add, remove }
         enum Visibility: String, ExpressibleByArgument { case `private`, `public` }
         @Argument var action: Action
@@ -496,7 +491,7 @@ struct HostControl: AsyncParsableCommand {
             }
             let edits = RepositoryEdits(scope: scope, login: login, added: action == .add ? [choice.id] : [],
                                         removed: action == .remove ? [choice.id] : [])
-            // The host refuses failed saves. Registration starts after this reply, which can still show an earlier error.
+            // The manager refuses failed saves. Registration starts after this reply, which can still show an earlier error.
             let updated = try await HostControl.github(.editRepositories(edits), on: host, over: bridge)
             // Removing a repository GitHub no longer lists also removes it from the choices.
             let current = updated.selectableRepositories.first { $0.id == choice.id } ?? choice
@@ -507,7 +502,7 @@ struct HostControl: AsyncParsableCommand {
     struct GitHub: AsyncParsableCommand {
         static let configuration = CommandConfiguration(
             commandName: "github",
-            abstract: "Connect the host to GitHub, and read its sign-in, repositories, and runners.",
+            abstract: "Connect the manager to GitHub and check its account, repositories, and runners.",
             subcommands: [Status.self, Connect.self, Cancel.self, Disconnect.self, Reload.self]
         )
 
@@ -523,7 +518,7 @@ struct HostControl: AsyncParsableCommand {
             static let configuration = CommandConfiguration(
                 abstract: "Start a sign-in and print the code to enter on GitHub's page.",
                 discussion: """
-                    The answer's `signInCode` has the code and the page. The host finishes the sign-in once the code \
+                    The answer's `signInCode` has the code and the page. The manager finishes the sign-in once the code \
                     is entered there; `github status` then names the account. With --wait the command returns when \
                     the sign-in has ended, and fails if it ended without an account.
                     """
@@ -537,17 +532,17 @@ struct HostControl: AsyncParsableCommand {
                 // leave that account in place of a result.
                 let host = try await HostControl.destination()
                 let current = try await HostControl.github(on: host)
-                // Until the host has read its saved sign-in, it shows no account although it may have one.
+                // Until the manager has read its saved sign-in, it shows no account although it may have one.
                 guard current.hasRestored else {
-                    throw HostSettingsError("The host has not read its saved GitHub sign-in yet. Try again in a moment.")
+                    throw HostSettingsError("The manager has not read its saved GitHub sign-in yet. Try again in a moment.")
                 }
                 if let login = current.accountLogin {
-                    throw HostSettingsError("The host is connected to GitHub as \(login). Disconnect it before connecting again.")
+                    throw HostSettingsError("The manager is connected to GitHub as \(login). Disconnect it before connecting again.")
                 }
                 guard case .github(var report) = try await HostControl.reply(to: .github(.signIn), on: host) else {
                     throw HostControl.unexpectedAnswer
                 }
-                // The host answers before GitHub issues the code, so that a dashboard can cancel meanwhile.
+                // The manager answers before GitHub issues the code, so that a dashboard can cancel meanwhile.
                 while report.isConnecting, report.signInCode == nil {
                     try await Task.sleep(for: .milliseconds(500))
                     report = try await HostControl.github(on: host)
@@ -576,7 +571,7 @@ struct HostControl: AsyncParsableCommand {
 
         struct Disconnect: AsyncParsableCommand {
             static let configuration = CommandConfiguration(
-                abstract: "Sign the host out of GitHub. Its runners stay registered until it is connected again."
+                abstract: "Sign the manager out of GitHub. Its runners stay registered until it is connected again."
             )
 
             func run() async throws { try await HostControl.change(.signOut, on: HostControl.destination()) }
@@ -584,10 +579,10 @@ struct HostControl: AsyncParsableCommand {
 
         struct Reload: AsyncParsableCommand {
             static let configuration = CommandConfiguration(
-                abstract: "Reload the host's GitHub repositories.",
+                abstract: "Reload the manager's GitHub repositories.",
                 discussion: """
-                    A signed-out host rereads its repository settings and GitHub credentials. If the settings \
-                    load and the host has no saved credentials, the command succeeds without contacting GitHub.
+                    A signed-out manager rereads its repository settings and GitHub credentials. If the settings \
+                    load and the manager has no saved credentials, the command succeeds without contacting GitHub.
                     """
             )
 
@@ -652,7 +647,7 @@ struct HostControl: AsyncParsableCommand {
                     try container.encode(mac.id, forKey: .id)
                     try container.encode(mac.name, forKey: .name)
                     if let vm = mac.publicVM, vm.details?.hosted != true {
-                        // The native listener is deliberately absent on a dedicated VM host.
+                        // The native listener is deliberately absent on a dedicated VM runner.
                         try container.encode(vm.state == .offline ? mac.status : .online, forKey: .status)
                         try container.encode(vm, forKey: .publicVM)
                         try container.encodeNil(forKey: .buildProvenance)
@@ -718,9 +713,9 @@ struct HostControl: AsyncParsableCommand {
 
         @MainActor func run() async throws {
             let paired = try RemoteOperationClient.pairedHost(installation: HostInstallation())
-            guard HostControl.runsHost || paired != nil else { throw HostSettingsError("Pair a host in XcodeHomeRunner first.") }
+            guard HostControl.runsHost || paired != nil else { throw HostSettingsError("Pair with a manager in XcodeHomeRunner first.") }
             guard case .runs(let report) = try await HostControl.reply(to: .runs, on: paired) else {
-                throw HostSettingsError("Update XcodeHomeRunner on the host to read run history.")
+                throw HostSettingsError("Update XcodeHomeRunner on the manager to read run history.")
             }
             if json { return try HostControl.write(report) }
             if let warning = report.warning { try FileHandle.standardError.write(contentsOf: Data((warning + "\n").utf8)) }
@@ -735,7 +730,7 @@ struct HostControl: AsyncParsableCommand {
     }
 
     struct Runners: AsyncParsableCommand {
-        static let configuration = CommandConfiguration(abstract: "List the host's runner Macs and available Xcode slots.")
+        static let configuration = CommandConfiguration(abstract: "List the manager’s runners and their available Xcode slots.")
 
         typealias Group = RunnerGroup<RunnerMacStatus>
 
@@ -763,7 +758,7 @@ struct HostControl: AsyncParsableCommand {
         @MainActor func run() async throws {
             let paired = try RemoteOperationClient.pairedHost(installation: HostInstallation())
             guard HostControl.runsHost || paired != nil else {
-                if text { throw HostSettingsError("Pair a host in XcodeHomeRunner first.") }
+                if text { throw HostSettingsError("Pair with a manager in XcodeHomeRunner first.") }
                 return try HostControl.write([Group]())
             }
             let name = paired?.name ?? HostPane.macName
@@ -840,7 +835,7 @@ struct HostControl: AsyncParsableCommand {
 
     struct Restart: AsyncParsableCommand {
         static let configuration = CommandConfiguration(
-            abstract: "Stop the host and start it again. Its runner services stop with the jobs that they run."
+            abstract: "Restart XcodeHomeRunner on the selected Mac. This stops any jobs running there."
         )
 
         @Flag(help: "Restart although Xcode jobs run on the Mac. The jobs of its runners end.")
@@ -851,13 +846,13 @@ struct HostControl: AsyncParsableCommand {
         func run() async throws {
             let host = try await mac.destination()
             // The window names the running jobs before a person confirms, and a command is refused in their place.
-            // The count is the host's last, as it is in the window: a job can start after it.
+            // The count is the service's last, as it is in the window: a job can start after it.
             let report = try await HostControl.settings(host: host, mac: mac.mac)
             if !stopJobs {
                 let running = report?.activeJobsForRestart
                 guard running == 0 else {
                     let jobs = switch running {
-                    case nil: "The host has not counted the Xcode jobs"
+                    case nil: "XcodeHomeRunner has not counted the Xcode jobs"
                     case 1: "An Xcode job runs"
                     case let count?: "\(count) Xcode jobs run"
                     }
@@ -893,10 +888,10 @@ struct HostControl: AsyncParsableCommand {
     }
 
     static var unexpectedAnswer: HostSettingsError {
-        HostSettingsError("The host answered with something else than what the command asked for.")
+        HostSettingsError("XcodeHomeRunner returned an unexpected response.")
     }
 
-    /// Sends a host a request and prints its answer.
+    /// Sends a request to the selected service and prints its response.
     @MainActor static func perform(_ request: HostLinkRequest, on host: PairedMac? = nil) async throws {
         switch try await reply(to: request, on: host) {
         case .settings(let report): try write(report)
@@ -905,14 +900,14 @@ struct HostControl: AsyncParsableCommand {
         }
     }
 
-    /// Reads or changes the settings of a host, or of a Mac that it manages, and prints them.
+    /// Reads or changes the selected Mac’s settings and prints them.
     @MainActor static func perform(_ request: HostSettingsRequest, host: PairedMac?, mac: String?) async throws {
         guard let mac else { return try await perform(.settings(request), on: host) }
         try write(try await managed(mac, on: host) { id in
             switch request {
             case .prepareVM(let setup): .prepareVM(setup, mac: id)
             case .changeVM(let operation, let target): .changeHostedVM(operation, target: target, mac: id)
-            case .saveJobOptions: throw HostSettingsError("Job defaults belong to the managing host.")
+            case .saveJobOptions: throw HostSettingsError("Job defaults belong to the manager.")
             case .read: .read(refreshing: id)
             case .configureRunner(let changes): .configureRunner(changes, mac: id)
             case .configureSharedRunner(let changes): .configureSharedRunner(changes, mac: id)
@@ -927,14 +922,14 @@ struct HostControl: AsyncParsableCommand {
         })
     }
 
-    /// Reads the settings of a host, or the ones that the host last read from a Mac that it manages.
+    /// Reads the manager’s settings or its last report from a managed runner.
     @MainActor static func settings(host: PairedMac?, mac: String?) async throws -> HostSettingsReport? {
         if let mac { return try await managed(mac, on: host) { .read(refreshing: $0) }.settings }
         guard case .settings(let report) = try await reply(to: .settings(.read), on: host) else { throw unexpectedAnswer }
         return report
     }
 
-    /// Asks a host about the Macs that it manages, or to change them, as a dashboard does.
+    /// Requests the runner list or changes to it on behalf of the dashboard.
     @MainActor static func macs(
         _ request: ManagedMacsRequest, on host: PairedMac?,
         over bridge: HostSettingsBridge = .init()
@@ -943,27 +938,26 @@ struct HostControl: AsyncParsableCommand {
         return report
     }
 
-    /// Has a host pair with a Mac that waits for a managing host, as a dashboard does through the host, with the
-    /// Mac's code compared in place of a person comparing the two.
+    /// Asks the manager to pair with a waiting runner and compares the codes on behalf of the dashboard.
     ///
     /// - Parameters:
-    ///   - bridge: Sends the requests to the host on this Mac. Tests pass a connection to a host of their own.
-    ///   - showCode: Called with the host's code once the Macs exchanged keys.
-    ///   - otherCode: Returns the code that the Mac shows. The host ends the pairing if it differs. It is not waited
+    ///   - bridge: Sends the requests to the local service. Tests supply their own connection.
+    ///   - showCode: Called with the manager's code once the Macs exchanged keys.
+    ///   - otherCode: Returns the code that the Mac shows. The manager ends the pairing if it differs. It is not waited
     ///     for once the Mac refused or left.
-    /// - Returns: The host's Macs after the pairing, with the Mac that it added.
+    /// - Returns: The updated runner list, including the newly paired runner.
     @MainActor static func pairManagedMac(
         named mac: String, on host: PairedMac?, timeout: Duration,
         over bridge: HostSettingsBridge = .init(),
         showCode: (PairedMacs.CodeConfirmation) throws -> Void, otherCode: @escaping @MainActor () async throws -> String
     ) async throws -> ManagedMacsReport {
-        // The host lists the Macs that wait to pair while it is asked for them.
+        // The manager lists the Macs that wait to pair while it is asked for them.
         let deadline = ContinuousClock.now + timeout
         var found: WaitingMac?
         while found == nil {
             let report = try await macs(.discover, on: host, over: bridge)
             guard report.canAddMacs else {
-                throw HostSettingsError("The host is managed by another Mac, so it cannot manage one itself.")
+                throw HostSettingsError("A managed runner cannot manage other runners.")
             }
             let named = report.waitingMacs.filter { $0.name == mac }
             guard named.count <= 1 else {
@@ -973,20 +967,20 @@ struct HostControl: AsyncParsableCommand {
             if found == nil {
                 guard ContinuousClock.now < deadline else {
                     throw HostSettingsError(
-                        report.discoveryMessage ?? "No Mac named \(mac) waits for a managing host on the local network."
+                        report.discoveryMessage ?? "No runner named \(mac) is waiting for a manager on the local network."
                     )
                 }
                 try await Task.sleep(for: .milliseconds(500))
             }
         }
         guard let found else { throw unexpectedAnswer }
-        // The host tells the pairings that it runs for dashboards and commands apart by this name.
+        // The manager tells the pairings that it runs for dashboards and commands apart by this name.
         let attempt = UUID()
         do {
             var report = try await macs(.pair(waitingMac: found.id, attempt: attempt), on: host, over: bridge)
             func paired() throws -> Bool {
                 guard report.pairingAttempt == attempt else {
-                    throw HostSettingsError("The host started another pairing in place of this one.")
+                    throw HostSettingsError("The manager started another pairing in place of this one.")
                 }
                 if let error = report.pairingError { throw HostSettingsError(error) }
                 return report.pairedMac != nil
@@ -997,7 +991,7 @@ struct HostControl: AsyncParsableCommand {
             }
             guard let shown = report.codeConfirmation else { return report }
             try showCode(shown)
-            // The Mac can refuse or leave while its code is awaited, which the host's reads then show.
+            // The Mac can refuse or leave while its code is awaited, which the manager's reads then show.
             final class Outcome { var result: Result<String, any Error>? }
             let other = Outcome()
             let reading = Task {
@@ -1012,7 +1006,7 @@ struct HostControl: AsyncParsableCommand {
             guard let code = try other.result?.get(), code == shown.code else {
                 let code = (try? other.result?.get()) ?? ""
                 throw HostSettingsError(
-                    "\(shown.macName) shows the code \(code), and the host shows \(shown.code) for it. The Macs did not pair."
+                    "\(shown.macName) shows the code \(code), and the manager shows \(shown.code) for it. The Macs did not pair."
                 )
             }
             report = try await macs(.confirmCode(attempt: attempt), on: host, over: bridge)
@@ -1022,19 +1016,18 @@ struct HostControl: AsyncParsableCommand {
             }
             return report
         } catch {
-            // The host pairs with one Mac at a time, so a pairing that this command leaves is ended. An interrupt
+            // The manager pairs with one Mac at a time, so a pairing that this command leaves is ended. An interrupt
             // cancelled this task, and the request is sent from one that is not.
             await Task { _ = try? await macs(.cancelPairing(attempt: attempt), on: host, over: bridge) }.value
             throw error
         }
     }
 
-    /// Sends a host a request about a Mac that it manages, as a dashboard does through the host, and returns what
-    /// the host then lists for the Mac.
+    /// Sends a request to the manager for a specific runner and returns the updated entry for that runner.
     ///
     /// - Parameters:
-    ///   - bridge: Sends the request to the host on this Mac. Tests pass a connection to a host of their own.
-    ///   - request: Makes the request for the Mac's ID, which the host's list gives for its name.
+    ///   - bridge: Sends the request to the local service. Tests supply their own connection.
+    ///   - request: Makes the request for the Mac's ID, which the manager's list gives for its name.
     @MainActor static func managed(
         _ mac: String, on host: PairedMac?,
         over bridge: HostSettingsBridge = .init(),
@@ -1087,15 +1080,15 @@ struct HostControl: AsyncParsableCommand {
         let named = list.macs.filter { $0.name == mac || $0.id.uuidString.caseInsensitiveCompare(mac) == .orderedSame }
         guard let match = named.first else {
             let listed = list.macs.map(\.name).sorted().joined(separator: ", ")
-            throw HostSettingsError("The host manages no Mac named \(mac)." + (listed.isEmpty ? "" : " It manages \(listed)."))
+            throw HostSettingsError("No managed runner is named \(mac)." + (listed.isEmpty ? "" : " Managed runners: \(listed)."))
         }
         guard named.count == 1 else {
-            throw HostSettingsError("The host manages \(named.count) Macs named \(mac). Pass the ID of one.")
+            throw HostSettingsError("\(named.count) managed runners are named \(mac). Pass the ID of one.")
         }
         return (match.id, list.runnerMacs.first { $0.id == match.id && $0.isDedicatedVM }?.publicVM)
     }
 
-    /// Prints the host's answer and throws if the requested operation failed.
+    /// Prints the response and throws if the requested operation failed.
     /// Unreadable repository settings prevent a reload but do not prevent sign-out.
     @MainActor static func change(
         _ request: GitHubRequest, on host: PairedMac?,
@@ -1117,7 +1110,7 @@ struct HostControl: AsyncParsableCommand {
         return report
     }
 
-    /// Whether the installer set up a host on this Mac. Without one the app is a dashboard.
+    /// Whether the installer set up the service on this Mac. Without one the app is a dashboard.
     @MainActor static var runsHost: Bool {
         guard let label = Bundle.main.bundleIdentifier else { return false }
         return hasInstalledHost(label, in: HostInstallation())
@@ -1130,11 +1123,11 @@ struct HostControl: AsyncParsableCommand {
 
     @MainActor static func destination(in dashboard: PairedMacs, runsHost: @autoclosure () -> Bool) throws -> PairedMac? {
         if let host = try RemoteOperationClient.pairedHost(in: dashboard) { return host }
-        guard runsHost() else { throw HostSettingsError("Pair a host in XcodeHomeRunner first.") }
+        guard runsHost() else { throw HostSettingsError("Pair with a manager in XcodeHomeRunner first.") }
         return nil
     }
 
-    /// The host paired with this dashboard.
+    /// The manager paired with this dashboard.
     @MainActor static func dashboardPairing() -> PairedMacs { PairedMacs(dashboardOf: HostInstallation()) }
 
     /// Existing dashboards also receive this notification after a command changes the pairing.
@@ -1146,9 +1139,9 @@ struct HostControl: AsyncParsableCommand {
         )
     }
 
-    /// Asks this Mac's host about its pairings, or to change them. Throws the host's reason when it refuses.
+    /// Asks the local service to list or change pairings. Throws the service's reason when it refuses.
     ///
-    /// - Parameter bridge: Sends the request to the running host. Tests pass a connection to a host of their own.
+    /// - Parameter bridge: Sends the request to the running service. Tests supply their own connection.
     @MainActor static func pairing(
         _ request: HostPairingRequest,
         over bridge: HostSettingsBridge = .init()
@@ -1163,12 +1156,11 @@ struct HostControl: AsyncParsableCommand {
         try FileHandle.standardOutput.write(contentsOf: encoder.encode(answer) + Data("\n".utf8))
     }
 
-    /// Sends a host a request and returns its answer. Throws the host's reason when it refuses.
+    /// Sends a request to XcodeHomeRunner and returns its answer. Throws the service's reason when it refuses.
     ///
     /// - Parameters:
-    ///   - host: A host that this Mac's dashboard shows, which gets the request over the Macs' pairing. `nil` for the
-    ///     host on this Mac, which gets it over its settings service.
-    ///   - bridge: Sends the request to the host on this Mac. Tests pass a connection to a host of their own.
+    ///   - host: The dashboard's paired manager, or `nil` to use the local settings service.
+    ///   - bridge: Sends the request to the local service. Tests supply their own connection.
     @MainActor static func reply(
         to request: HostLinkRequest, on host: PairedMac? = nil,
         over bridge: HostSettingsBridge = .init()
@@ -1195,7 +1187,7 @@ struct HostControl: AsyncParsableCommand {
 extension PairingRole: ExpressibleByArgument {}
 
 struct LocalHostOption: ParsableArguments {
-    @Flag(help: "Address the runner service on this Mac, even when this dashboard is paired.")
+    @Flag(help: "Address the XcodeHomeRunner service on this Mac, even when this dashboard is paired.")
     var local = false
 
     @MainActor func destination() throws -> PairedMac? {
@@ -1204,9 +1196,9 @@ struct LocalHostOption: ParsableArguments {
     }
 }
 
-/// The Mac that a command reads or changes through its host.
+/// The Mac that a command reads or changes through its manager.
 struct MacOption: ParsableArguments {
-    @Option(help: "A Mac that the host manages, by its name or ID. Without it, the host itself.")
+    @Option(help: "Name or ID of a managed runner. Omit to address the paired manager or the local service.")
     var mac: String?
     @OptionGroup var host: LocalHostOption
 

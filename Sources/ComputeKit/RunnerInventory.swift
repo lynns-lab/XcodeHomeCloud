@@ -1,6 +1,6 @@
 import Foundation
 
-/// The host command includes its full VM details. Swift clients only decode the capacity fields.
+/// The `xcode-runner host runners` command includes its full VM details. Swift clients only decode the capacity fields.
 package struct RunnerGroup<Mac: Codable & Sendable>: Codable, Sendable {
     package let host: String
     package let runnerMacs: [Mac]?
@@ -13,7 +13,7 @@ package struct RunnerGroup<Mac: Codable & Sendable>: Codable, Sendable {
     }
 }
 
-/// A snapshot of the managing host and the Macs paired to it.
+/// A snapshot of the manager and the Macs paired to it.
 public struct RunnerInventory: Sendable {
     public let host: String
     public let runners: [Runner]
@@ -22,7 +22,7 @@ public struct RunnerInventory: Sendable {
 
     /// Native capacity and the independent public VM service on one Mac.
     public struct Runner: Codable, Sendable, Identifiable {
-        /// The managing host has no peer ID.
+        /// The manager has no peer ID.
         public let id: UUID?
         public let name: String
         public let slots: RunnerSlots
@@ -47,15 +47,15 @@ public struct RunnerInventory: Sendable {
         }
     }
 
-    // A failed host runners command reports the connection error on stdout.
+    // A failed `host runners` command reports the connection error on stdout.
     package static func failureReason(_ data: Data) -> String? {
         try? JSONDecoder().decode([RunnerGroup<Runner>].self, from: data).first?.error
     }
 
     package init(report data: Data) throws {
         let groups = try JSONDecoder().decode([RunnerGroup<Runner>].self, from: data)
-        guard let group = groups.first else { throw InventoryError("Pair a host in XcodeHomeRunner first.") }
-        guard let macs = group.runnerMacs else { throw InventoryError(group.error ?? "The host returned no runner inventory.") }
+        guard let group = groups.first else { throw InventoryError("Pair with a manager in XcodeHomeRunner first.") }
+        guard let macs = group.runnerMacs else { throw InventoryError(group.error ?? "The manager returned no runner inventory.") }
         host = group.host
         runners = macs
         warning = group.error

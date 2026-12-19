@@ -8,7 +8,7 @@ import XcodeRunnerHostProtocol
 import XcodeRunnerHostSupport
 
 /// A window's settings and runners. A remote source stays bound to one pairing even if a command
-/// replaces the dashboard's host while a pane is saving.
+/// replaces the dashboard's manager while a pane is saving.
 @MainActor
 enum ManagerSource {
     case local(HostSettingsModel)
@@ -25,7 +25,7 @@ enum ManagerSource {
         }
     }
 
-    /// Whether the Mac can pair with a Mac for it to manage. A Mac that another Mac manages cannot.
+    /// Only a manager can add runners.
     var canAddManagedMac: Bool {
         switch self {
         case .local(let settings): settings.canAddMacs
@@ -102,7 +102,7 @@ enum ManagerSource {
         }
     }
 
-    /// Whether the GitHub controls wait: for a host to answer a request, or for this Mac to apply a job limit, which
+    /// Whether the GitHub controls wait: for a manager to answer a request, or for this Mac to apply a job limit, which
     /// changes the runners that it registers.
     var isWaitingForGitHub: Bool {
         switch self {
@@ -133,7 +133,7 @@ enum ManagerSource {
         }
     }
 
-    /// Opens the page that chooses the GitHub App's repositories. A host's page opens in this Mac's browser.
+    /// Opens the page that chooses the GitHub App's repositories. A manager's page opens in this Mac's browser.
     func addRepositories() {
         switch self {
         case .local(let settings): settings.github.installApp()
@@ -189,7 +189,7 @@ enum ManagerSource {
     }
 }
 
-/// What the Settings pane shows and does for a Mac: this Mac in its own window, or a host on a dashboard. It has the
+/// What the Settings pane shows and does for a Mac: this Mac in its own window, or a manager on a dashboard. It has the
 /// Mac's roles, GitHub sign-in, repositories, and pairings.
 @MainActor @Observable
 final class OverviewModel: PaneSaving {

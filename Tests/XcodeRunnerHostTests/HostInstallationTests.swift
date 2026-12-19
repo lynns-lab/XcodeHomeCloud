@@ -130,7 +130,7 @@ struct HostInstallationTests {
         #expect(try store.read().options(managedBy: manager) == HostJobOptions())
     }
 
-    @Test func hostedJobsUseEnabledDefaultsAndKeepExplicitOverrides() throws {
+    @Test func runnerJobsUseEnabledDefaultsAndKeepExplicitOverrides() throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let installation = HostInstallation(homeDirectory: root)
@@ -176,7 +176,7 @@ struct HostInstallationTests {
         #expect(try installation.buildServiceExecutableURL() == nil)
     }
 
-    @Test func hostedBuildServiceConfigurationUsesTheSuppliedRootAndReloadsItsRecord() throws {
+    @Test func runnerBuildServiceConfigurationUsesTheSuppliedRootAndReloadsItsRecord() throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let installation = HostInstallation(homeDirectory: root.appending(path: "Home"))
@@ -272,7 +272,7 @@ struct HostInstallationTests {
         #expect(try Data(contentsOf: retained) == Data("cached result".utf8))
     }
 
-    @Test func runningHostEnvironmentKeepsItsActualStorageSnapshot() throws {
+    @Test func runningServiceEnvironmentKeepsItsActualStorageSnapshot() throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let installation = HostInstallation(homeDirectory: root.appending(path: "Home"))

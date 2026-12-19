@@ -40,7 +40,7 @@ struct RunPlan: Codable, Sendable {
     }
 }
 
-/// A local index into the submitting Mac's results. No file names from the host's shared history are opened.
+/// A local index into the submitting Mac's results. No file names from the manager's shared history are opened.
 struct LocalRun: Codable, Sendable {
     static let indexed = Notification.Name("lynnpd.xcodehomerunner.results-indexed")
     let folders: [URL]?
@@ -121,7 +121,7 @@ final class DashboardJobs: NSObject {
         let runMessage: String
 
         var message: String {
-            runMessage + "\n\nRuns started from the command line, GitHub Actions jobs and archives the host has accepted keep going."
+            runMessage + "\n\nRuns started from the command line, GitHub Actions jobs and archives the manager has accepted keep going."
         }
 
         init?(stages: [RemoteOperationProgress.ResultStage?]) {
@@ -260,7 +260,7 @@ final class DashboardJob: Identifiable {
                 waiting: { ready.finish(throwing: $0) }, connected: { _ in }
             ) { [id] request, reply, next in
                 guard await settings.management.manager == nil, await settings.management.hostID == id.dashboard else {
-                    return try await reply(.refused("The managing Mac changed."))
+                    return try await reply(.refused("The manager changed."))
                 }
                 let operation: RemoteOperation
                 let download: Bool

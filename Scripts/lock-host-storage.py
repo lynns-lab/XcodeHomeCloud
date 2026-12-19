@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run an installer operation under the host's storage transaction lock."""
+"""Run an installer operation under the service's storage transaction lock."""
 import fcntl
 import os
 from pathlib import Path
@@ -17,7 +17,7 @@ else:
     opened = os.fstat(descriptor)
     current = lock.stat()
     if (opened.st_dev, opened.st_ino) != (current.st_dev, current.st_ino):
-        raise RuntimeError("The inherited storage lock does not match this host installation.")
+        raise RuntimeError("The inherited storage lock does not match this XcodeHomeRunner installation.")
 fcntl.flock(descriptor, fcntl.LOCK_EX)
 os.set_inheritable(descriptor, True)
 environment = {**os.environ, "XCODE_RUNNER_STORAGE_LOCK_DESCRIPTOR": str(descriptor)}
