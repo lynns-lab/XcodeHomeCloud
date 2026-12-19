@@ -1118,24 +1118,30 @@ extension GitHubHostSettings {
             throw HostSettingsError("The repository is no longer selected on the managing host.")
         }
         let scope = approvedScope(saved)
-        let publicVM = access == .connectPublicVM || access == .acceptPublicVMJob
+        let publicVM = access == .connectPublicVM || access == .acceptPublicVMJob || access == .acceptPublicVMNetworkJob
         guard !changedVisibility.contains(repositoryID),
               access == .checkConnection || scope == (publicVM ? .publicRunners : .privateRunners) else {
             throw HostSettingsError("Select this repository again to authorize its current execution environment.")
         }
         if access == .checkConnection { return .completed }
         if access == .queuedJobs { return try await queueSnapshot(repositoryID: repositoryID, accountID: accountID) }
-        let grant = try await authenticated { token in
-            try await client.authorizeJob(
+        let reply: HostLinkReply = try await authenticated { token in
+            if access == .acceptPublicVMNetworkJob {
+                let entry = try await client.admittedRepository(repositoryID, publicVM: true, accessToken: token)
+                guard let owner = entry.ownerID else { throw HostSettingsError("GitHub did not identify the repository owner.") }
+                return .publicVMOwner(owner)
+            }
+            let grant = try await client.authorizeJob(
                 in: repositoryID, issueToken: access == .connect || access == .connectPublicVM,
                 publicVM: publicVM, accessToken: token
             )
+            return grant.map(HostLinkReply.runnerGrant) ?? .completed
         }
         guard account?.id == accountID, !changedVisibility.contains(repositoryID),
               configuration.repositories.contains(where: { $0.id == repositoryID && approvedScope($0) == scope }) else {
             throw GitHubError.authenticationChanged
         }
-        return grant.map(HostLinkReply.runnerGrant) ?? .completed
+        return reply
     }
 
     private func quota(for accountID: Int) -> GitHubClient.QueueQuota {

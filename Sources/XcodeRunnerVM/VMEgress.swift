@@ -10,7 +10,7 @@ package struct VMNetworkPolicy: Codable, Sendable {
         let branch: String
         let environment: String
     }
-    let ownerID: Int
+    package let ownerID: Int
     let pypi: Bool
     let release: Release?
 
@@ -67,8 +67,9 @@ package struct VMNetworkPolicy: Codable, Sendable {
               claims.nbf <= now.timeIntervalSince1970, now.timeIntervalSince1970 < claims.exp,
               claims.repository_id == String(repositoryID), claims.repository_owner_id == String(ownerID),
               claims.repository_visibility == "public", claims.runner_environment == "self-hosted",
-              claims.event_name == "workflow_dispatch", claims.ref == ref, claims.workflow_ref == workflow,
-              claims.job_workflow_ref == nil || claims.job_workflow_ref == workflow,
+              claims.event_name == "workflow_dispatch", claims.ref.utf8.elementsEqual(ref.utf8),
+              claims.workflow_ref.utf8.elementsEqual(workflow.utf8),
+              claims.job_workflow_ref?.utf8.elementsEqual(workflow.utf8) != false,
               claims.workflow_sha == claims.sha else { throw denied }
         guard claims.environment == (signing ? release.environment : nil) else { throw denied }
         return signing ? .sign : .publish

@@ -10,7 +10,7 @@ package enum GitHubRunnerAccess: String, Codable, Sendable {
     case queuedJobs
     case checkConnection
     case acceptJob = "acceptPrivateJob"
-    case connectPublicVM, acceptPublicVMJob
+    case connectPublicVM, acceptPublicVMJob, acceptPublicVMNetworkJob
 }
 
 /// One repository runner's GitHub scale set. An offer remains on GitHub until the host acquires it.
@@ -18,7 +18,9 @@ package struct GitHubRunnerScaleSet: Sendable {
     package struct Grant: Codable, Sendable {
         let repository: String
         let registrationToken: String
-        package init(repository: String, registrationToken: String) {
+        let ownerID: Int?
+        package init(repository: String, registrationToken: String, ownerID: Int? = nil) {
+            self.ownerID = ownerID
             self.repository = repository
             self.registrationToken = registrationToken
         }

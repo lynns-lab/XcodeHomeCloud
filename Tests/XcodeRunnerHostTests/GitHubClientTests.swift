@@ -794,7 +794,7 @@ struct GitHubClientTests {
     }
 
     @Test func publicVMRequiresCurrentVisibilityAndAllExternalApprovals() async throws {
-        let repository = GitHubTestTransport.Reply(path: "/repositories/1", body: #"{"id":1,"full_name":"owner/App","private":false,"visibility":"public"}"#)
+        let repository = GitHubTestTransport.Reply(path: "/repositories/1", body: #"{"id":1,"full_name":"owner/App","private":false,"visibility":"public","owner":{"id":42}}"#)
         let policy = "/repositories/1/actions/permissions/fork-pr-contributor-approval"
         let transport = GitHubTestTransport([
             repository, .init(path: policy, body: #"{"approval_policy":"all_external_contributors"}"#),
@@ -805,6 +805,7 @@ struct GitHubClientTests {
         let client = await transport.client
         let grant = try await client.authorizeJob(in: 1, issueToken: true, publicVM: true, accessToken: "user")
         #expect(grant?.registrationToken == "registration")
+        #expect(grant?.ownerID == 42)
         await #expect(throws: ProvisioningError.self) {
             _ = try await client.authorizeJob(in: 1, issueToken: false, publicVM: true, accessToken: "user")
         }

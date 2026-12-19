@@ -577,7 +577,8 @@ extension VMImage {
                     guard !stopped() else { break }
                     try slot.markRegistration(id, at: file)
                     slot.activeSets[id] = nil
-                    let policy = try VMNetworkPolicy.load(at: installation.hostRoot.appending(path: "PublicVM/Network/\(id).json"))
+                    let configured = try VMNetworkPolicy.load(at: installation.hostRoot.appending(path: "PublicVM/Network/\(id).json"))
+                    let policy = configured.flatMap { $0.ownerID == registration.ownerID ? $0 : nil }
                     let labels = policy?.labels(releaseCapable: listener.supportsRelease) ?? []
                     let set = try await GitHubRunnerScaleSet.connect(
                         grant: registration, name: name, labels: ["self-hosted", "macOS", "ARM64", PublicRunnerStatus.label] + labels,
@@ -612,7 +613,14 @@ extension VMImage {
                                 try await Self.dispatchJob(on: wire, set: set, name: name,
                                                            network: policy.map { (id, $0) }, registered: registered, launched: launched,
                                                            retire: { try await listener.retire() }) {
-                                    try await check(.acceptPublicVMJob)
+                                    if let policy {
+                                        guard case .publicVMOwner(let owner) = try await admission(id, .acceptPublicVMNetworkJob),
+                                              owner == policy.ownerID else {
+                                            throw HostSettingsError("The repository owner changed before VM dispatch.")
+                                        }
+                                    } else {
+                                        try await check(.acceptPublicVMJob)
+                                    }
                                 }
                             }
                         )

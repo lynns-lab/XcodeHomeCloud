@@ -307,7 +307,7 @@ The guest proxy permits HTTPS CONNECT to selected GitHub endpoints and Actions s
 
 ### Opt in to package downloads and release jobs
 
-On each runner Mac, put a JSON file named after the **numeric GitHub repository ID** under `~/Library/Application Support/XcodeRunnerKit/PublicVM/Network/`. Use the runner account and keep this file outside the checkout. The following example enables PyPI and a release workflow for one repository.
+Update the managing Mac and the participating runners together. An older manager cannot confirm the repository owner, so the runner keeps the default network policy. On each runner Mac, put a JSON file named after the **numeric GitHub repository ID** under `~/Library/Application Support/XcodeRunnerKit/PublicVM/Network/`. Use the runner account and keep this file outside the checkout. The following example enables PyPI and a release workflow for one repository.
 
 ```json
 {

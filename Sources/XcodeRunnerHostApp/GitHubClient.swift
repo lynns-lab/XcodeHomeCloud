@@ -190,19 +190,20 @@ struct GitHubClient: Sendable {
         self.transport = transport
     }
 
+    // Keep workflow metadata out of saved selections and repository environment comparisons.
+    struct ListedRepository: Decodable {
+        let repository: GitHubRepository
+        let ownerID: Int?
+
+        init(from decoder: any Decoder) throws {
+            struct Details: Decodable { let owner: GitHubInstallation.Account? }
+            repository = try GitHubRepository(from: decoder)
+            ownerID = try Details(from: decoder).owner?.id
+        }
+    }
+
     func listInstallations(accessToken: String) async throws -> GitHubAppAccess {
         struct Installations: Decodable { let installations: [GitHubInstallation] }
-        // Keep workflow metadata out of saved selections and repository environment comparisons.
-        struct ListedRepository: Decodable {
-            let repository: GitHubRepository
-            let ownerID: Int?
-
-            init(from decoder: any Decoder) throws {
-                struct Details: Decodable { let owner: GitHubInstallation.Account? }
-                repository = try GitHubRepository(from: decoder)
-                ownerID = try Details(from: decoder).owner?.id
-            }
-        }
         struct Repositories: Decodable { let repositories: [ListedRepository] }
         let installations: [GitHubInstallation] = try await pages(path: "user/installations", accessToken: accessToken) {
             try JSONDecoder().decode(Installations.self, from: $0).installations
@@ -350,15 +351,21 @@ struct GitHubClient: Sendable {
 
     /// Admission uses the selected repository ID for visibility, fork policy, and the registration token.
     /// Names can be reused after a transfer or rename.
-    func authorizeJob(in repositoryID: Int, issueToken: Bool, publicVM: Bool = false, accessToken: String) async throws -> GitHubRunnerScaleSet.Grant? {
+    func admittedRepository(_ repositoryID: Int, publicVM: Bool, accessToken: String) async throws -> ListedRepository {
         let path = "repositories/\(repositoryID)"
-        let repository: GitHubRepository = try await api(path: path, accessToken: accessToken, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData)
-        guard repository.id == repositoryID else { throw ProvisioningError("The selected GitHub repository changed.") }
-        try await RunnerAdmission.authorize(repository, publicVM: publicVM) { policy in
+        let entry: ListedRepository = try await api(path: path, accessToken: accessToken, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData)
+        guard entry.repository.id == repositoryID else { throw ProvisioningError("The selected GitHub repository changed.") }
+        try await RunnerAdmission.authorize(entry.repository, publicVM: publicVM) { policy in
             try await forkPolicy(path: path, policy: policy, accessToken: accessToken)
         }
+        return entry
+    }
+
+    func authorizeJob(in repositoryID: Int, issueToken: Bool, publicVM: Bool = false, accessToken: String) async throws -> GitHubRunnerScaleSet.Grant? {
+        let entry = try await admittedRepository(repositoryID, publicVM: publicVM, accessToken: accessToken)
         guard issueToken else { return nil }
-        return .init(repository: repository.fullName, registrationToken: try await registrationToken(path: path, accessToken: accessToken))
+        let token = try await registrationToken(path: "repositories/\(repositoryID)", accessToken: accessToken)
+        return .init(repository: entry.repository.fullName, registrationToken: token, ownerID: entry.ownerID)
     }
 
     /// Reads the repository settings GitHub uses before it assigns a fork workflow to a runner.

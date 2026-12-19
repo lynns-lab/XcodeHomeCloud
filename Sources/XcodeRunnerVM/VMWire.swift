@@ -111,15 +111,22 @@ package struct VMWire: Sendable {
     // worker challenges the running job once, using its own unpredictable audience.
     private func authorize(_ connection: VZVirtioSocketConnection, repository: Int, policy: VMNetworkPolicy) async {
         defer { connection.close() }
+        guard let wire = try? VMWire(connection.fileDescriptor) else { return }
         do {
-            let wire = try VMWire(connection.fileDescriptor)
             let audience = "urn:xcodehomerunner:release:" + UUID().uuidString
             try await wire.send(audience)
             let request = try await wire.receive(VMReleaseRequest.self, timeout: .seconds(60))
             let keysURL = URL(string: "https://token.actions.githubusercontent.com/.well-known/jwks")!
             let (keys, response) = try await URLSession.shared.data(from: keysURL)
             guard (response as? HTTPURLResponse)?.statusCode == 200, response.url == keysURL else { return }
-            let granted = try policy.authorize(request.token, signing: request.signing, repositoryID: repository, audience: audience, keys: keys, now: Date())
+            let granted: VMEgress.Access
+            do {
+                granted = try policy.authorize(request.token, signing: request.signing, repositoryID: repository,
+                                               audience: audience, keys: keys, now: Date())
+            } catch {
+                try await wire.send("denied")
+                return
+            }
             if granted == .sign {
                 guard let resumeClock else { return }
                 try await resumeClock.send(true)
