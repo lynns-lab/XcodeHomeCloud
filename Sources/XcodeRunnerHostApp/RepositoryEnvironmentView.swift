@@ -12,6 +12,7 @@ private extension RepositoryKeyKind {
 @MainActor @Observable
 final class RepositoryEnvironmentModel {
     let repository: GitHubRepository
+    let login: String
     var github = false
     var kind = RepositoryKeyKind.secret
     var environment: String?
@@ -21,7 +22,10 @@ final class RepositoryEnvironmentModel {
     private(set) var entries: RepositoryEntriesModel?
     @ObservationIgnored private var active = false
 
-    init(repository: GitHubRepository) { self.repository = repository }
+    init(repository: GitHubRepository, login: String) {
+        self.repository = repository
+        self.login = login
+    }
 
     var actions: Bool { github || !repository.allowsNativeRunner }
 
@@ -77,7 +81,9 @@ struct RepositoryEnvironmentView: View {
             if environment.actions {
                 Picker("GitHub Actions", selection: $environment.environment) {
                     Text("Repository").tag(String?.none)
-                    ForEach(environment.environments, id: \.self) { Text("Environment · " + $0).tag(Optional($0)) }
+                    ForEach(environment.environments, id: \.self) {
+                        Text("Environment · " + $0).tag(Optional($0)).disabled(environment.scopeError != nil)
+                    }
                 }
                 if let scopeError = environment.scopeError { ErrorText(scopeError) }
                 Text("Uses GitHub CLI on this Mac. These values are for workflows running on GitHub Actions.")
@@ -114,8 +120,9 @@ final class RepositoryEntriesModel {
     private(set) var entries: [RepositoryEntry] = []
     private var saving = false
     var busy: Bool { read.isRunning || saving }
-    var isLoading: Bool { read.isRunning && !loaded && error == nil }
+    var isLoading: Bool { read.isRunning && !loaded && entries.isEmpty && error == nil }
     private(set) var loaded = false
+    var canEditEntries: Bool { loaded && !busy && error == nil }
     var error: String?
     private let read = RefreshTask()
 
@@ -125,7 +132,10 @@ final class RepositoryEntriesModel {
         self.github = github
     }
 
-    func stop() { read.stop() }
+    func stop() {
+        read.stop()
+        loaded = false
+    }
 
     func refresh(using model: OverviewModel) {
         guard !saving else { return }
@@ -154,6 +164,11 @@ final class RepositoryEntriesModel {
     }
 
     func change(_ action: RepositoryEnvironmentRequest.Action, using model: OverviewModel) async throws {
+        switch action {
+        case .set(_, _, replacing: true), .remove:
+            guard canEditEntries else { throw HostSettingsError("Refresh the list before changing an entry.") }
+        case .list, .set: break
+        }
         saving = true
         defer { saving = false }
         await read.stopAndWait()
@@ -181,7 +196,10 @@ private struct RepositoryEntriesView: View {
     @State private var editing: RepositoryEntry?
     @State private var removing = false
 
-    private var selected: RepositoryEntry? { data.entries.first { $0.name == data.selection } }
+    private var selected: RepositoryEntry? {
+        guard data.canEditEntries else { return nil }
+        return data.entries.first { $0.name == data.selection }
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {

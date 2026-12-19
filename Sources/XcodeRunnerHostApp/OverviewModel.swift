@@ -35,14 +35,19 @@ final class OverviewModel: PaneSaving {
     }
 
     func updateEnvironment(visible: Bool) {
-        guard visible, connection == nil, case .repository(let id) = selectedEnvironment,
+        if let current = repositoryEnvironment,
+           current.login != github?.accountLogin || !environmentRepositories.contains(current.repository) {
+            current.stop()
+            repositoryEnvironment = nil
+        }
+        guard visible, connection == nil, let login = github?.accountLogin, case .repository(let id) = selectedEnvironment,
               let repository = environmentRepositories.first(where: { $0.id == id }) else {
             repositoryEnvironment?.stop()
             return
         }
         if repositoryEnvironment?.repository != repository {
             repositoryEnvironment?.stop()
-            repositoryEnvironment = RepositoryEnvironmentModel(repository: repository)
+            repositoryEnvironment = RepositoryEnvironmentModel(repository: repository, login: login)
         }
         repositoryEnvironment?.update(using: self)
     }

@@ -325,9 +325,10 @@ struct EnvironmentsView: View {
                     ContentUnavailableView("Managed by \(manager)", systemImage: "desktopcomputer",
                         description: Text("Edit shared settings on \(manager)."))
                 } else if case .repository(let id) = model.selectedEnvironment, let environment = model.repositoryEnvironment,
-                          environment.repository.id == id, model.environmentRepositories.contains(environment.repository) {
+                          environment.login == model.github?.accountLogin, environment.repository.id == id,
+                          model.environmentRepositories.contains(environment.repository) {
                     RepositoryEnvironmentView(model: model, environment: environment)
-                        .id(environment.repository.id)
+                        .id(ObjectIdentifier(environment))
                 } else if case .shared(let kind) = model.selectedEnvironment, model.jobOptions != nil {
                     JobOptionsSection(model: model, kind: kind).id(kind)
                 } else if model.connection == nil && model.jobOptionsError == nil {

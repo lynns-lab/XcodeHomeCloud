@@ -3060,8 +3060,14 @@ struct HostPairingTests {
         await dashboard.signOut(of: shown.id, confirmedLogin: "previous-account")
         #expect(settings.github?.accountLogin == "owner")
         #expect(settings.github?.errorMessage?.contains("account changed") == true)
+        environments.selectedEnvironment = .repository(privateRepo.id)
+        environments.updateEnvironment(visible: true)
+        environments.updateEnvironment(visible: false)
+        #expect(environments.repositoryEnvironment?.login == "owner")
         await dashboard.signOut(of: shown.id, confirmedLogin: "owner")
         #expect(settings.github?.accountLogin == nil)
+        environments.updateEnvironment(visible: false)
+        #expect(environments.repositoryEnvironment == nil)
         #expect(host.github.account == nil)
         #expect(await transport.requests.count == 8)
 
@@ -4055,7 +4061,7 @@ struct HostPairingTests {
         defer { server.task.cancel(); await pairing.shutDown() }
         await pairing.checkStatus(of: shown.id, at: server.endpoint)
         let model = OverviewModel(hosts: pairing, host: shown, addMac: {})
-        let environment = RepositoryEnvironmentModel(repository: repository)
+        let environment = RepositoryEnvironmentModel(repository: repository, login: "owner")
         environment.kind = .variable
         environment.update(using: model)
         let entries = try #require(environment.entries)
@@ -4069,6 +4075,12 @@ struct HostPairingTests {
         try await waitUntil { entries.loaded }
         #expect(!entries.isLoading)
         #expect(entries.entries.first?.value == "listed")
+        #expect(entries.canEditEntries)
+        environment.stop()
+        #expect(!entries.canEditEntries)
+        environment.update(using: model)
+        #expect(!entries.canEditEntries && !entries.isLoading)
+        try await waitUntil { entries.canEditEntries }
 
         requests.withLock { $0.held = true }
         let save = Task { try await entries.change(.set("REGION", "saved", replacing: true), using: model) }
@@ -4078,7 +4090,7 @@ struct HostPairingTests {
         requests.withLock { $0.held = false }
         try await save.value
         #expect(entries.entries.first?.value == "saved")
-        #expect(requests.withLock { $0.lists == 2 })
+        #expect(requests.withLock { $0.lists == 3 })
     }
 
     @Test func repositoryEnvironmentStaysOnTheManagerUntilAnOptedInRun() async throws {
@@ -4330,7 +4342,14 @@ struct HostPairingTests {
         entries.refresh(using: model)
         try await waitUntil { entries.error != nil }
         #expect(entries.entries.first?.value == "test" && entries.selection == "REGION")
+        #expect(!entries.canEditEntries)
+        await #expect(throws: HostSettingsError.self) { try await entries.change(.remove("REGION"), using: model) }
 
+        try FileManager.default.removeItem(at: directory.appending(path: "fail-list"))
+        entries.refresh(using: model)
+        try await waitUntil { entries.canEditEntries }
+        #expect(entries.selection == "REGION")
+        try Data().write(to: directory.appending(path: "fail-list"))
         try await entries.change(.remove("REGION"), using: model)
         #expect(entries.error?.hasPrefix("Saved. Refresh failed. ") == true)
         #expect(entries.entries.isEmpty && entries.selection == nil)
