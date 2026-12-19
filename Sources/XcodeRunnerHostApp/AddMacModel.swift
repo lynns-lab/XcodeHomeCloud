@@ -28,6 +28,7 @@ final class AddMacModel {
     /// What the Mac that pairs does with the Mac that it pairs with.
     var role: PairingRole { macs.role }
     var codeConfirmation: PairedMacs.CodeConfirmation? { macs.codeConfirmation }
+    var isLookingForMacs: Bool { macs.hasDiscoveryTask }
     /// Why no Macs can be listed.
     var discoveryMessage: String? { macs.discoveryMessage }
     /// The waiting Macs that run a version of the app that this Mac's version works with.
@@ -47,10 +48,17 @@ final class AddMacModel {
     /// Whether the person chooses a Mac, which they do until a pairing starts.
     var isChoosingMac: Bool { connectingMac == nil && codeConfirmation == nil }
 
+    private let setupRead = RefreshTask()
+
     /// Lists the Macs that wait to pair until `stop()`.
     func start() { macs.discoverPairableMacs() }
 
+    func refreshThisMac() {
+        if let thisMac { setupRead.start { await thisMac.refresh() } }
+    }
+
     func stop() {
+        setupRead.stop()
         pairing?.cancel()
         macs.stopDiscoveringPairableMacs()
     }

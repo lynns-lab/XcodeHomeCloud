@@ -12,10 +12,12 @@ final class RelayedMacs: MacList {
     @ObservationIgnored private weak var hosts: PairedMacs?
     private let host: HostPairing.ID
     private var report: ManagedMacsReport?
+    var session: UUID? { report?.session }
     var runnerMacs: [RunnerMacStatus]? { report?.runnerMacs }
     private var settings: [HostPairing.ID: PairedMacSettings] = [:]
     /// Why the host refused the last change, or why it did not confirm it.
     private var requestError: String?
+    private var refreshError: String?
     private var discoveryError: String?
     private var discovering: Task<Void, Never>?
     /// The pairing that this dashboard started on the host. The host pairs for one dashboard at a time.
@@ -34,7 +36,7 @@ final class RelayedMacs: MacList {
     var relayIsOnline: Bool { hosts?.status(of: host) == .online }
     var listedMacs: [ListedMac] { report?.macs.map { ListedMac(id: $0.id, name: $0.name) } ?? [] }
     private var removalReport: String?
-    var paneMessage: String? { requestError ?? reportMessage }
+    var paneMessage: String? { requestError ?? refreshError ?? reportMessage }
     var reportMessage: String? {
         guard let removalReport, let message = report?.message, message.hasPrefix(removalReport) else { return report?.message }
         let rest = message.dropFirst(removalReport.count).drop(while: { $0 == "\n" })
@@ -43,6 +45,7 @@ final class RelayedMacs: MacList {
     /// Whether the host can pair with another Mac. A host that another Mac manages cannot.
     var canAddMacs: Bool { report?.canAddMacs == true }
     var waitingMacs: [WaitingMac] { report?.waitingMacs ?? [] }
+    var hasDiscoveryTask: Bool { discovering != nil }
     var discoveryMessage: String? { discoveryError ?? report?.discoveryMessage }
     /// The code of the pairing that this dashboard started. Another dashboard's pairing shows its code there.
     var codeConfirmation: PairedMacs.CodeConfirmation? {
@@ -68,6 +71,7 @@ final class RelayedMacs: MacList {
     func show(_ report: ManagedMacsReport) {
         if let shown, shown.session == report.session, report.revision <= shown.revision { return }
         shown = (report.session, report.revision)
+        refreshError = nil
         var next: [HostPairing.ID: PairedMacSettings] = [:]
         for mac in report.macs {
             let settings = settings[mac.id] ?? PairedMacSettings()
@@ -85,11 +89,10 @@ final class RelayedMacs: MacList {
         self.report = report
     }
 
-    func watchSettings(of id: HostPairing.ID) async {
-        while hosts != nil {
-            // The host's own panes show whether it answers.
-            _ = try? await request(.read(refreshing: id))
-            do { try await Task.sleep(for: PairedMacs.settingsInterval) } catch { return }
+    func refresh(_ id: HostPairing.ID) async {
+        do { try await request(.read(refreshing: id)) }
+        catch {
+            if !Task.isCancelled { refreshError = error.localizedDescription }
         }
     }
 
@@ -181,6 +184,7 @@ final class RelayedMacs: MacList {
                     try await request(.discover)
                     discoveryError = nil
                 } catch is CancellationError {
+                    if !Task.isCancelled { discovering = nil }
                     return
                 } catch {
                     discoveryError = PairedMacSettings.changeFailure(error, on: hostName ?? "The host")

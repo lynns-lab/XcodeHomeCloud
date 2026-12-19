@@ -403,6 +403,56 @@ struct DistributionTests {
         }
     }
 
+    @Test func archivePlansExpireWhenSigningChangesOrPreparationFails() async throws {
+        var proposal = run().plan
+        var hold = false
+        var failed = false
+        let (mac, endpoint, listener) = try await distributionListener { request, reply, _ in
+            guard case .distribution(let request) = request else { return try await reply(.refused("No settings")) }
+            var report = DistributionReport(environments: [proposal.environment], runs: [])
+            switch request {
+            case .list: break
+            case .prepare:
+                try await waitUntil { !hold }
+                if failed { return try await reply(.refused("Could not prepare")) }
+                report.plan = proposal
+            case .remove: report.environments = []
+            default: throw HostLinkError.unexpectedReply
+            }
+            try await reply(.distribution(report))
+        }
+        let store = MemorySecretStore()
+        try store.write(JSONEncoder().encode([mac]))
+        let dashboard = PairedMacs(store: store, name: "Dashboard", role: .dashboard, browses: false)
+        defer { listener.cancel(); await dashboard.shutDown() }
+        await dashboard.checkStatus(of: mac.id, at: endpoint)
+        let model = ArchiveModel(host: mac, pairing: dashboard)
+        model.repository = proposal.environment.id
+        try await waitUntil { model.isPrepared }
+        #expect(model.plan == proposal)
+
+        proposal.environment.revision = UUID()
+        proposal.environment.branch = "release"
+        hold = true
+        model.refresh()
+        try await waitUntil { model.environment == proposal.environment }
+        #expect(model.plan == nil && !model.isPrepared)
+        hold = false
+        try await waitUntil { model.isPrepared }
+        #expect(model.plan == proposal)
+
+        failed = true
+        model.refresh()
+        try await waitUntil { model.issue != nil }
+        #expect(model.plan == nil && !model.isPrepared)
+        failed = false
+        model.refresh()
+        try await waitUntil { model.isPrepared }
+        let environment = proposal.environment
+        try await model.changeSigning(.remove(environment.id, environment.revision), for: environment.id)
+        #expect(model.environment == nil && model.plan == nil && !model.isPrepared)
+    }
+
     @Test func archiveCountsOnceWhileTheHostChecksTheStartRequest() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
@@ -739,6 +789,24 @@ struct DistributionTests {
             #expect(elapsed >= timeout)
             #expect(failure.cleanupWarning == "Could not confirm that Studio stopped the archive. The Mac did not answer.")
         }
+    }
+
+    @Test func closingArchiveOutputCancelsThePendingRead() async throws {
+        let pending = AsyncStream<Void>.makeStream()
+        defer { pending.continuation.finish() }
+        var started = false
+        var cancelled = false
+        var output: ArchiveOutputModel? = ArchiveOutputModel {
+            started = true
+            for await _ in pending.stream {}
+            cancelled = Task.isCancelled
+            return "Output"
+        }
+        weak let released = output
+        try await waitUntil { started }
+        output = nil
+        try #require(released == nil)
+        try await waitUntil { cancelled }
     }
 
     @Test func failedStepOutputSurvivesRemoteCleanupAndIsOnlyFetchedOnDemand() async throws {

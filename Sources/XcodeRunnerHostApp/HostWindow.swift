@@ -46,11 +46,64 @@ final class HostWindowModel: PaneWindowModel {
     let settings: HostSettingsModel
     var pairing: PairedMacs { settings.managedMacs }
     var pane: HostPane
-    var runnerSamples: [RunnerMacStatus] = []
+    private(set) var runnerSamples: [RunnerMacStatus] = []
+    private(set) var history = RunReport(runs: [])
+    private let capacity = RefreshTask()
+    private let runs = RefreshTask()
+    @ObservationIgnored private var selection: WindowObservation?
+    @ObservationIgnored var addMac: () -> Void = {}
+    @ObservationIgnored private(set) lazy var panes = WindowPanes(
+        mac: MacPaneModel(settings: settings),
+        overview: OverviewModel(settings: settings) { [weak self] in self?.addMac() },
+        makeOverview: { [weak self, settings] scope in
+            let model = OverviewModel(settings: settings, scope: scope, addMac: {})
+            model.showRunners = { [weak self] in self?.pane = .runners }
+            return model
+        },
+        makeRunner: { [weak self, settings] id in
+            MacPaneModel(macs: settings.managedMacs, id: id,
+                         registrationsChanged: { await settings.github.synchronize() },
+                         removed: { [weak self] in self?.pane = .mac })
+        }
+    )
 
     init(settings: HostSettingsModel, pane: HostPane = .overview) {
         self.settings = settings
         self.pane = pane
+    }
+
+    isolated deinit { if selection != nil { stop() } }
+
+    func start() {
+        guard selection == nil else { return }
+        selection = WindowObservation { [weak self] in
+            guard let self else { return }
+            panes.select(shownPane, managed: pairing)
+        }
+        capacity.poll { [weak self, settings] in
+            async let own = settings.readRunnerSlots()
+            let samples = await settings.managedMacs.readRunnerSlots()
+            if !Task.isCancelled { self?.runnerSamples = samples }
+            _ = await own
+        }
+        panes.startRotation(in: pairing)
+        runs.poll { [weak self, settings] in
+            var report = await settings.operations.history.report()
+            guard !Task.isCancelled else { return }
+            report.distributions = settings.distribution.history(settings: settings)
+            if let warning = settings.distribution.issue {
+                report.warning = [report.warning, warning].compactMap { $0 }.joined(separator: " ")
+            }
+            self?.history = report
+        }
+    }
+
+    func stop() {
+        selection = nil
+        panes.stop()
+        capacity.stop()
+        runnerSamples = []
+        runs.stop()
     }
 
     var sidebarGroups: [SidebarGroup] {
@@ -68,11 +121,22 @@ final class HostWindowModel: PaneWindowModel {
         }
     }
 
-    var selectedPane: AnyHashable? { pane }
+    var shownPane: HostPane {
+        if case .managedMac(let id) = pane, pairing.mac(id) == nil { return .overview }
+        return pane
+    }
+
+    var selectedPane: AnyHashable? { shownPane }
+
+    func containsPane(_ pane: AnyHashable) -> Bool {
+        if case .managedMac(let id) = pane.base as? HostPane { return pairing.mac(id) != nil }
+        return true
+    }
+
     func select(_ row: AnyHashable) {
         if let pane = row.base as? HostPane { self.pane = pane }
     }
-    var title: String { pane.title(in: settings) }
+    var title: String { shownPane.title(in: settings) }
 }
 
 /// The host window's content: this Mac's panes and the Macs that it manages in a sidebar beside the selected pane.
@@ -84,32 +148,22 @@ final class HostSplitViewController: PaneSplitViewController {
     init(model: HostWindowModel) {
         self.model = model
         super.init(model: model, autosaveName: "XcodeHomeRunnerSettings")
+        model.addMac = { [weak self] in self?.addMac() }
     }
 
     required init?(coder: NSCoder) { nil }
 
     override func makePaneViewController() -> NSViewController {
-        switch model.pane {
+        switch model.shownPane {
         case .runners:
             let controller = NSHostingController(rootView: HostRunnersView(model: model))
             controller.sizingOptions = []
             return controller
-        case .environments:
-            return EnvironmentsController(model: OverviewModel(settings: settings, addMac: {}))
-        case .overview:
-            return OverviewViewController(model: OverviewModel(settings: settings) { [weak self] in self?.addMac() })
-        case .repositories(let scope):
-            let overview = OverviewModel(settings: settings, scope: scope, addMac: {})
-            overview.showRunners = { [model] in model.pane = .runners }
-            return OverviewViewController(model: overview)
-        case .mac: return MacViewController(model: MacPaneModel(settings: settings))
-        case .managedMac(let id):
-            return MacViewController(model: MacPaneModel(
-                macs: settings.managedMacs, id: id,
-                // This Mac registers the Mac's runners, so a changed limit or label is applied to them here.
-                registrationsChanged: { [settings] in await settings.github.synchronize() },
-                removed: { [model] in model.pane = .mac }
-            ))
+        case .environments: return EnvironmentsController(model: model.panes.environments)
+        case .overview: return OverviewViewController(model: model.panes.overview)
+        case .repositories(let scope): return OverviewViewController(model: model.panes.repositories(scope))
+        case .mac: return MacViewController(model: model.panes.mac)
+        case .managedMac(let id): return MacViewController(model: model.panes.runner(id))
         }
     }
 

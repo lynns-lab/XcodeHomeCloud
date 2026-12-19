@@ -3,6 +3,7 @@ import ArgumentParser
 import Darwin
 import Foundation
 import Observation
+import ObservationBridge
 import ParameterStoreKit
 import SecretsManagerKit
 import Subprocess
@@ -567,6 +568,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
     private let poolMenuItem = NSMenuItem(title: "Checking execution pool…", action: nil, keyEquivalent: "")
     private var settingsWindow: NSWindowController?
     /// A dashboard Mac can also be a managed runner. Its local runner settings are accessible in their own window.
+    private var statusObservation: PortableObservationTracking.Token?
     private let dashboardPairing: PairedMacs
     private var dashboardWindow: NSWindowController?
     private var dashboardItem: NSMenuItem?
@@ -910,7 +912,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
 
     private func installStatusItem() {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-        if let button = item.button { dashboardPairing.observeStatusButton(button) }
+        if let button = item.button { statusObservation = dashboardPairing.observeStatusButton(button) }
         let menu = NSMenu()
         menu.delegate = self
         item.menu = menu

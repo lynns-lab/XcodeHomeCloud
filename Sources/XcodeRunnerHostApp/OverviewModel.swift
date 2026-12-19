@@ -19,6 +19,41 @@ final class OverviewModel: PaneSaving {
     private let source: Source
     let scope: RepositoryScope
     var editsEnvironment = false
+
+    enum EnvironmentSelection: Hashable {
+        case shared(HostJobOptions.Kind)
+        case repository(Int)
+    }
+
+    var selectedEnvironment: EnvironmentSelection? = .shared(.buildSettings)
+    var selectedEntries: [HostJobOptions.Kind: HostJobOptions.Entry.ID] = [:]
+    private(set) var repositoryEnvironment: RepositoryEnvironmentModel?
+
+    var environmentRepositories: [GitHubRepository] {
+        guard let github else { return [] }
+        return github.environmentRepositories(in: .privateRunners) + github.environmentRepositories(in: .publicRunners)
+    }
+
+    func updateEnvironment(visible: Bool) {
+        if let current = repositoryEnvironment,
+           current.login != github?.accountLogin || !environmentRepositories.contains(current.repository) {
+            current.stop()
+            repositoryEnvironment = nil
+        }
+        guard visible, connection == nil, let login = github?.accountLogin, case .repository(let id) = selectedEnvironment,
+              let repository = environmentRepositories.first(where: { $0.id == id }) else {
+            repositoryEnvironment?.stop()
+            return
+        }
+        if repositoryEnvironment?.repository != repository {
+            repositoryEnvironment?.stop()
+            repositoryEnvironment = RepositoryEnvironmentModel(repository: repository, login: login)
+        }
+        repositoryEnvironment?.update(using: self)
+    }
+
+    var query = ""
+    var owner = ""
     var showRunners: (@MainActor () -> Void)?
 
     var publicRunners: [PublicRunnerStatus]? {
@@ -90,15 +125,15 @@ final class OverviewModel: PaneSaving {
         }
     }
 
-    /// The Mac's sign-in and repositories. A dashboard has none while the host does not answer.
+    /// Keep repositories visible while the manager is unreachable.
     var github: GitHubReport? {
         switch source {
         case .thisMac(let settings): settings.github.report
-        case .host(let hosts, let host): hosts.answer(of: host.id)?.github
+        case .host(let hosts, let host): hosts.settings(of: host.id)?.github
         }
     }
 
-    /// The connection to a host that does not answer, which the pane shows in place of the host's status.
+    /// The connection failure shown alongside the last report.
     var connection: MacConnection? {
         guard case .host(let hosts, let host) = source, hosts.answer(of: host.id) == nil else { return nil }
         return MacConnection(of: host.listed, in: hosts)
@@ -202,7 +237,7 @@ final class OverviewModel: PaneSaving {
     var jobOptions: HostJobOptions? {
         switch source {
         case .thisMac(let settings): settings.management.manager == nil ? settings.jobOptions : nil
-        case .host(let hosts, let host): github?.managerName == nil ? hosts.answer(of: host.id)?.report.jobOptions : nil
+        case .host(let hosts, let host): github?.managerName == nil ? hosts.settings(of: host.id)?.report?.jobOptions : nil
         }
     }
 
@@ -225,7 +260,7 @@ final class OverviewModel: PaneSaving {
         if let error = draft?.jobOptionsError { return error }
         switch source {
         case .thisMac(let settings): return settings.jobOptionsReadError
-        case .host(let hosts, let host): return hosts.answer(of: host.id)?.report.jobOptionsReadError
+        case .host(let hosts, let host): return hosts.settings(of: host.id)?.report?.jobOptionsReadError
         }
     }
 
@@ -235,7 +270,7 @@ final class OverviewModel: PaneSaving {
     }
 
     private var canSaveOptions: Bool { editsEnvironment && jobOptions != nil && draft?.jobOptions.isEmpty == false }
-    var canSave: Bool { !isSaving && (canSaveOptions || canSaveSelection) }
+    var canSave: Bool { connection == nil && !isSaving && (canSaveOptions || canSaveSelection) }
 
     var isSavingJobOptions: Bool { draft?.save.pending.contains(.jobOptions) == true }
     var isSavingRepositories: Bool { draft?.save.pending.contains(.repositories) == true }
@@ -369,9 +404,5 @@ final class OverviewModel: PaneSaving {
     /// What this Mac's last changes to the Macs that it manages left to tell.
     var managedMacsMessage: String? {
         if case .thisMac(let settings) = source { settings.managedMacs.paneMessage } else { nil }
-    }
-
-    func watch() async {
-        if case .host(let hosts, let host) = source { await hosts.watchSettings(of: host.id) }
     }
 }

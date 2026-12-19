@@ -183,6 +183,7 @@ final class ActionDetails {
     }
 
     private(set) var jobs: [ActionJob]?
+    private(set) var isWatching = false
     private(set) var expandedMatrices: Set<String> = []
     var selectedJobID: ActionJob.ID? {
         didSet {
@@ -228,17 +229,18 @@ final class ActionDetails {
     private var readAt: Date?
     private var hostCheck: Date?
     private var attempt: Int? {
-        didSet {
-            guard oldValue != attempt else { return }
-            jobs = nil
-            dependencies = nil
-            selectedJobID = nil
-            expandedMatrices = []
-            failure = nil
-            attemptStatus = nil
-            readAt = nil
-            actionNotice = nil
-        }
+        didSet { if oldValue != attempt { clearAttempt() } }
+    }
+
+    private func clearAttempt() {
+        jobs = nil
+        dependencies = nil
+        selectedJobID = nil
+        expandedMatrices = []
+        failure = nil
+        attemptStatus = nil
+        readAt = nil
+        actionNotice = nil
     }
 
     nonisolated static func selection(in jobs: [ActionJob], keeping id: ActionJob.ID?) -> ActionJob.ID? {
@@ -248,12 +250,17 @@ final class ActionDetails {
             ?? jobs.first?.id
     }
 
-    /// Return true to restart the view task now. A scheduled read will use the new attempt.
+    /// Return true to read the jobs now. A scheduled read will use the new attempt.
     func listChanged(from previous: ActionRun, to run: ActionRun) -> Bool {
         if previous.runAttempt != run.runAttempt {
             attempt = run.runAttempt
         } else if previous.status == run.status, previous.conclusion == run.conclusion {
             return false
+        } else if run.runAttempt == nil, previous.status == "completed", let status = run.status, status != "completed" {
+            // A run without an attempt number can still be rerun.
+            clearAttempt()
+        } else if run.status == "completed", attemptStatus?.status != "completed" {
+            attemptStatus = nil
         }
         return hostCheck == nil
     }
@@ -276,8 +283,12 @@ final class ActionDetails {
         fetch: @MainActor (Int?) async throws -> HostLinkReply
     ) async {
         guard !Task.isCancelled else { return }
+        isWatching = true
+        defer {
+            isWatching = false
+            actionNotice = nil
+        }
         self.attempt = attempt
-        failure = nil
         var notice = ActionNotice()
         while !Task.isCancelled {
             let requested = self.attempt
@@ -310,10 +321,7 @@ final class ActionDetails {
                 if let hostCheck, hostCheck <= date { self.hostCheck = nil }
                 retryAt = date.addingTimeInterval(30)
             }
-            guard let nextCheck = hostCheck ?? retryAt else {
-                actionNotice = nil
-                return
-            }
+            guard let nextCheck = hostCheck ?? retryAt else { return }
             // Match GitHubHostSettings.CachedActions even when the host defers the next check.
             let interval: TimeInterval = attemptStatus?.status == "in_progress" ? 10 : 30
             while !Task.isCancelled {
@@ -358,43 +366,24 @@ struct ActionsView: View {
 
     let model: DashboardWindowModel
     let host: PairedMac
-    let selection: Selection
-    var watchesHost = true
-    var sourceChanged: (() -> Void)?
-    @State private var details = ActionDetails()
-    @State private var retry = 0
+    let page: RunBrowser.ActionPage
 
     var currentSource: Source? {
-        Source.selected(in: model.pairing.settings(of: host.id)?.github).first(where: selection.source.matches)
+        Source.selected(in: model.pairing.settings(of: host.id)?.github).first(where: page.selection.source.matches)
     }
 
     var body: some View {
-        let refresh = currentSource != nil && !model.isNavigating ? [model.refresh, retry] : nil
         VStack {
             if let currentSource {
-                ActionRunDetails(selection: selection, repository: currentSource.repository.fullName, details: details) {
-                    retry += 1
+                ActionRunDetails(selection: page.selection, repository: currentSource.repository.fullName,
+                                 details: page.details, failure: model.jobReadFailure(for: page)) {
+                    model.browser.refresh()
                 }
             } else {
                 ContentUnavailableView("Repository unavailable", systemImage: "arrow.triangle.branch")
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .onChange(of: currentSource) { sourceChanged?() }
-        .onChange(of: selection.run) { previous, run in
-            if details.listChanged(from: previous, to: run) { retry += 1 }
-        }
-        .task(id: model.isNavigating) {
-            if watchesHost && !model.isNavigating { await model.pairing.watchSettings(of: host.id) }
-        }
-        .task(id: refresh) {
-            guard refresh != nil else { return }
-            await details.watch(attempt: selection.run.runAttempt) { number in
-                let attempt = ActionAttempt(run: selection.run.id, number: number)
-                let request = HostLinkRequest.actions(repository: selection.source.repository.id, attempt: attempt)
-                return try await model.pairing.dashboardReply(request, from: host)
-            }
-        }
     }
 }
 
@@ -402,6 +391,7 @@ private struct ActionRunDetails: View {
     let selection: ActionsView.Selection
     let repository: String
     let details: ActionDetails
+    let failure: String?
     let retry: () -> Void
 
     var body: some View {
@@ -449,11 +439,11 @@ private struct ActionRunDetails: View {
         if let notice = details.dependencies?.notice {
             Text(notice).font(.callout).foregroundStyle(.secondary)
         }
-        if let failure = details.failure {
+        if let failure {
             Label("Couldn’t load jobs", systemImage: "exclamationmark.triangle")
             Text(failure).textSelection(.enabled)
             Button("Try Again", action: retry)
-        } else if details.jobs == nil {
+        } else if details.jobs == nil && details.isWatching {
             ProgressView("Reading GitHub Actions…")
         } else if details.jobs?.isEmpty == true {
             Text("No jobs for this attempt yet.").foregroundStyle(.secondary)
@@ -598,14 +588,11 @@ struct ActionDuration: View {
 
 #if DEBUG
 private struct ActionRunPreview: View {
-    @State private var details = ActionDetails()
+    let details = HostPreview.actionDetails()
 
     var body: some View {
         let selection = HostPreview.actionRun
-        ActionRunDetails(selection: selection, repository: selection.source.repository.fullName, details: details) {}
-            .task {
-                await details.watch(attempt: selection.run.runAttempt) { _ in HostPreview.actionJobs }
-            }
+        ActionRunDetails(selection: selection, repository: selection.source.repository.fullName, details: details, failure: details.failure) {}
     }
 }
 

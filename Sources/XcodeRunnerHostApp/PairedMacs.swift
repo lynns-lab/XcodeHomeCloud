@@ -456,6 +456,7 @@ final class PairedMacs: MacList {
     private var discoveryUsers = 0
     /// Whether this Mac lists the Macs that wait to pair.
     var isDiscovering: Bool { discoveryUsers > 0 }
+    var hasDiscoveryTask: Bool { pairableBrowsing != nil }
     /// The dashboard reaches the runner Macs through its paired host.
     private var relayed: [HostPairing.ID: RelayedMacs] = [:]
     private var pairingMessage: String? {
@@ -522,6 +523,11 @@ final class PairedMacs: MacList {
     @ObservationIgnored private var statusChecks: [HostPairing.ID: Task<Void, Never>] = [:]
     private(set) var isShuttingDown = false
     private var browsing: Task<Void, Never>?
+    private var searching = true
+    @ObservationIgnored private var discoveryDeadline: Task<Void, Never>?
+    @ObservationIgnored private(set) var dashboardUpdates: RefreshTask?
+    @ObservationIgnored private var slotReads: [UUID: Task<RunnerMacStatus, Never>] = [:]
+    @ObservationIgnored private var historyRead: (manager: UUID, task: Task<HostLinkReply, any Error>)?
     @ObservationIgnored private var currentBrowser: NetworkBrowser<Bonjour>?
     private var pairableBrowsing: Task<Void, Never>?
 
@@ -579,7 +585,7 @@ final class PairedMacs: MacList {
     func nativeStatus(of id: HostPairing.ID) -> Status {
         if mac(id)?.pairing.needsPairing == true { return .rejected }
         if browsingError != nil { return .checking }
-        let status = statuses[id] ?? .notFound
+        let status = statuses[id] ?? (searching && settings[id] != nil ? .checking : .notFound)
         if status == .online, settings[id]?.publicVM != nil { return .notFound }
         return status
     }
@@ -603,6 +609,15 @@ final class PairedMacs: MacList {
         let macs = RelayedMacs(hosts: self, host: host)
         relayed[host] = macs
         return macs
+    }
+
+    /// The menu bar keeps showing the manager’s status after the dashboard closes.
+    func startDashboardUpdates() {
+        let updates = RefreshTask()
+        dashboardUpdates = updates
+        updates.poll { [weak self] in
+            if let id = self?.dashboardHost?.id { await self?.refresh(id) }
+        }
     }
 
     /// Finds the paired Macs on the local network. Browsing waits for the first pairing, so a Mac that paired with
@@ -643,6 +658,8 @@ final class PairedMacs: MacList {
     ) async {
         await HostLink.maintainService(onFailure: { error in
             currentBrowser = nil
+            discoveryDeadline?.cancel()
+            searching = true
             browsingError = error
             managementServicesChanged([])
         }) {
@@ -680,10 +697,21 @@ final class PairedMacs: MacList {
         }
     }
 
-    func browsingStateChanged(_ state: NetworkBrowser<Bonjour>.State) {
+    func browsingStateChanged(_ state: NetworkBrowser<Bonjour>.State, discoveryTimeout: Duration = HostLink.requestTimeout) {
         switch state {
-        case .waiting(let error): browsingError = error
-        case .ready: browsingError = nil
+        case .waiting(let error):
+            discoveryDeadline?.cancel()
+            searching = true
+            browsingError = error
+        case .ready:
+            browsingError = nil
+            // Bonjour can report other services first, or no changes at all. Give unseen pairings
+            // the same discovery time as a direct lookup, starting only when browsing is ready.
+            discoveryDeadline?.cancel()
+            discoveryDeadline = Task { [weak self] in
+                do { try await Task.sleep(for: discoveryTimeout) } catch { return }
+                self?.searching = false
+            }
         default: return
         }
         // On resuming, the browser reports changes. Probe previously advertised endpoints even if none moved.
@@ -779,17 +807,23 @@ final class PairedMacs: MacList {
 
     func shutDown() async {
         isShuttingDown = true
+        dashboardUpdates?.stop()
+        historyRead?.task.cancel()
         packageServiceStarted = false
         let tasks = [browsing, pairableBrowsing].compactMap { $0 } + statusChecks.values + packageListeners.values
         packageListeners.removeAll()
+        let slots = slotReads.values
+        slotReads.removeAll()
         let updates = self.updates.values.map(\.task)
         statusChecks.removeAll()
         stopBrowsing()
         pairableBrowsing = nil
         for task in tasks { task.cancel() }
+        for read in slots { read.cancel() }
         for update in updates { update.cancel() }
         if role == .dashboard { await dashboardJobs.shutDown() }
         for task in tasks { await task.value }
+        for read in slots { _ = await read.value }
         for update in updates { _ = await update.result }
     }
 
@@ -822,6 +856,7 @@ final class PairedMacs: MacList {
             } catch {
                 showDiscoveryWaiting(error)
             }
+            if !Task.isCancelled { pairableBrowsing = nil }
         }
     }
 
@@ -999,6 +1034,8 @@ final class PairedMacs: MacList {
         browsing?.cancel()
         browsing = nil
         currentBrowser = nil
+        discoveryDeadline?.cancel()
+        searching = true
         browsingError = nil
         managementServicesChanged([])
     }
@@ -1057,7 +1094,9 @@ final class PairedMacs: MacList {
                     return try await self.dashboardReply(.runs, from: host, at: endpoint)
                 }
             } else {
-                reply = try await dashboardReply(.runs, from: host)
+                // A background read may have started before the work this dialog must count.
+                let endpoint = try await removalEndpoint(for: host)
+                reply = try await dashboardReply(.runs, from: host, at: endpoint)
             }
             guard case .runs = reply else { throw HostLinkError.unexpectedReply }
             return nil
@@ -1221,9 +1260,9 @@ final class PairedMacs: MacList {
     func checkStatus(of id: HostPairing.ID, at endpoint: NWEndpoint) async {
         guard !isShuttingDown, !Task.isCancelled, let mac = mac(id) else { return }
         setEndpoint(endpoint, for: id)
-        guard statusChecks[id] == nil else { return }
+        if let check = statusChecks[id] { return await check.value }
         if statuses[id] == nil || statuses[id] == .notFound { statuses[id] = .checking }
-        // Closing a pane cancels its watch. The shared read must still publish its answer and release this Mac.
+        // The shared read outlives individual callers.
         let task = Task {
             await readStatus(of: mac, at: endpoint)
             if !Task.isCancelled { statusChecks[id] = nil }
@@ -1274,14 +1313,6 @@ final class PairedMacs: MacList {
             if let github { settings.show(github) }
         }
         if let managed { macsManaged(by: id).show(managed) }
-    }
-
-    /// Reads a Mac's settings every `settingsInterval` until the task is cancelled.
-    func watchSettings(of id: HostPairing.ID) async {
-        while true {
-            if let endpoint = endpoints[id] { await checkStatus(of: id, at: endpoint) }
-            do { try await Task.sleep(for: Self.settingsInterval) } catch { return }
-        }
     }
 
     /// Applies the job limit and Simulator retention edited for a Mac, after the checks that the Mac's own window
@@ -1413,6 +1444,15 @@ final class PairedMacs: MacList {
 
     func dashboardReply(_ request: HostLinkRequest, from host: PairedMac) async throws -> HostLinkReply {
         guard dashboardHost?.id == host.id, let endpoint = endpoints[host.id] else { throw notFound(host) }
+        if case .runs = request {
+            if let historyRead, historyRead.manager == host.id { return try await historyRead.task.value }
+            let task = Task {
+                defer { if !Task.isCancelled { historyRead = nil } }
+                return try await dashboardReply(request, from: host, at: endpoint)
+            }
+            historyRead = (host.id, task)
+            return try await task.value
+        }
         return try await dashboardReply(request, from: host, at: endpoint)
     }
 
@@ -1594,6 +1634,11 @@ final class PairedMacs: MacList {
 
     private func setEndpoint(_ endpoint: NWEndpoint?, for id: HostPairing.ID) {
         guard endpoints[id] != endpoint else { return }
+        if historyRead?.manager == id {
+            historyRead?.task.cancel()
+            historyRead = nil
+        }
+        slotReads.removeValue(forKey: id)?.cancel()
         statusChecks.removeValue(forKey: id)?.cancel()
         statuses[id] = nil
         endpoints[id] = endpoint
@@ -1623,42 +1668,47 @@ final class PairedMacs: MacList {
     private func advertisedServicesChanged() {
         let current = browsingError == nil ? advertised.filter { mac($0.key) != nil } : [:]
         let previous = endpoints
-        for id in previous.keys where current[id] == nil { setEndpoint(nil, for: id) }
+        for id in previous.keys where current[id] == nil {
+            setEndpoint(nil, for: id)
+            if browsingError == nil, currentBrowser != nil { statuses[id] = .notFound }
+        }
         for (id, endpoint) in current where previous[id] != endpoint {
             setEndpoint(endpoint, for: id)
+            statuses[id] = .checking
             Task { await refresh(id) }
         }
     }
 
-    /// Poll slots directly so a concurrent dashboard status check cannot substitute an older pool snapshot.
+    /// The manager window and dashboard requests share each live slot probe. A settings read
+    /// can contain an older pool snapshot and cannot replace the probe.
     func readRunnerSlots() async -> [RunnerMacStatus] {
-        let listed = nativeMacs
-        return await withTaskGroup(of: RunnerMacStatus.self) { group in
-            for mac in listed {
-                let endpoint = endpoints[mac.id]
-                group.addTask {
-                    let slots: RunnerSlots
-                    do {
-                        guard let endpoint else { throw HostLinkError.unreachable(mac.name) }
-                        guard case .runnerSlots(let report, let vm) = try await self.send(.runnerSlots, to: mac, at: endpoint, timeout: HostLinkRequest.runnerSlots.replyTimeout) else {
-                            throw HostLinkError.unexpectedReply
-                        }
-                        return RunnerMacStatus(id: mac.id, name: mac.name, slots: report, publicVM: vm)
-                    } catch {
-                        slots = RunnerSlots(state: "unknown", available: nil, reason: error.localizedDescription)
+        let reads = nativeMacs.map { mac in
+            if let read = slotReads[mac.id] { return read }
+            let read = Task { [endpoint = endpoints[mac.id]] in
+                defer { if !Task.isCancelled { slotReads[mac.id] = nil } }
+                do {
+                    guard let endpoint else {
+                        if status(of: mac.id) == .checking { return runnerStatus(of: mac.listed) }
+                        throw HostLinkError.unreachable(mac.name)
                     }
+                    let reply = try await send(.runnerSlots, to: mac, at: endpoint, timeout: HostLinkRequest.runnerSlots.replyTimeout)
+                    guard case .runnerSlots(let slots, let vm) = reply else { throw HostLinkError.unexpectedReply }
+                    return RunnerMacStatus(id: mac.id, name: mac.name, slots: slots, publicVM: vm)
+                } catch {
+                    let slots = RunnerSlots(state: "unknown", available: nil, reason: error.localizedDescription)
                     return RunnerMacStatus(id: mac.id, name: mac.name, slots: slots)
                 }
             }
-            var reports: [HostPairing.ID: RunnerMacStatus] = [:]
-            for await report in group {
-                if let id = report.id { reports[id] = report }
-            }
-            return listed.compactMap { reports[$0.id] }
+            slotReads[mac.id] = read
+            return read
         }
+        var samples: [RunnerMacStatus] = []
+        for read in reads { samples.append(await read.value) }
+        return samples
     }
 
     private func checkFoundMacs() async {
+        guard dashboardUpdates == nil else { return }
         await withTaskGroup { group in
             for id in endpoints.keys {
                 group.addTask { await self.refresh(id) }

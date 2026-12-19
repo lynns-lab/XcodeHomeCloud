@@ -3,34 +3,27 @@ import XcodeRunnerKit
 
 @MainActor
 struct SimulatorRuntimesView: View {
-    let model: MacPaneModel
+    @Bindable var model: SimulatorRuntimesModel
     @Environment(\.dismiss) private var dismiss
-    @State private var showsDownloads = false
-    @State private var refresh = 0
-    @State private var inventory: RuntimeInventory?
-    @State private var operations: [RuntimeInstallation] = []
-    @State private var loadError: String?
-    @State private var installError: String?
-    @State private var starting: Set<SimulatorRuntimeVersion> = []
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("Simulator Runtimes").font(.title2.bold())
-            if let inventory {
+            if let inventory = model.inventory {
                 LabeledContent(inventory.mac, value: "Xcode \(inventory.xcode)")
                     .help(inventory.developerDirectory)
-            } else { Text(model.mac.subject) }
+            } else { Text(model.pane.mac.subject) }
 
-            Picker("Runtimes", selection: $showsDownloads) {
+            Picker("Runtimes", selection: $model.showsDownloads) {
                 Text("Installed").tag(false)
                 Text("Add Runtime").tag(true)
             }
             .pickerStyle(.segmented)
 
             List {
-                RuntimeInstallationRows(operations: operations)
-                if let inventory {
-                    if showsDownloads {
+                RuntimeInstallationRows(operations: model.operations)
+                if let inventory = model.inventory {
+                    if model.showsDownloads {
                         if let error = inventory.catalogError { ErrorText(error) }
                         else if let downloads = inventory.available {
                             if downloads.isEmpty { Text("No matching downloads.") }
@@ -38,19 +31,19 @@ struct SimulatorRuntimesView: View {
                                 LabeledContent {
                                     if inventory.installed.contains(where: { $0.matches(item.release) && $0.isAvailable }) {
                                         Text("Installed")
-                                    } else if starting.contains(item.release) || operations.contains(where: {
+                                    } else if model.starting.contains(item.release) || model.operations.contains(where: {
                                         !$0.finished && $0.release == item.release && $0.developerDirectory == inventory.developerDirectory
                                     }) {
                                         Text("Installing…")
                                     } else {
-                                        Button("Install") { install(item.release) }
+                                        Button("Install") { model.install(item.release) }
                                     }
                                 } label: {
                                     Text(item.release.name)
                                     Text("From \(item.minimumBytes, format: .byteCount(style: .file))")
                                 }
                             }
-                        } else if loadError == nil { ProgressView("Loading downloads…") }
+                        } else if model.isLoading { ProgressView("Loading downloads…") }
                     } else {
                         if inventory.installed.isEmpty { Text("No installed runtimes.") }
                         ForEach(inventory.installed) { runtime in
@@ -62,30 +55,54 @@ struct SimulatorRuntimesView: View {
                             }
                         }
                     }
-                } else if loadError == nil { ProgressView("Reading runtimes…") }
+                } else if model.isLoading { ProgressView("Reading runtimes…") }
             }
-            if let loadError { ErrorText(loadError) }
-            if let installError { ErrorText(installError) }
+            if let loadError = model.loadError { ErrorText(loadError) }
+            if let installError = model.installError { ErrorText(installError) }
             HStack {
-                Button("Refresh") { refresh += 1 }
+                Button("Refresh") { model.refresh() }
                 Spacer()
                 Button("Done") { dismiss() }.keyboardShortcut(.defaultAction)
             }
         }
         .padding()
         .frame(minWidth: 480, idealWidth: 550, minHeight: 360, idealHeight: 480)
-        .onChange(of: showsDownloads) { refresh += 1 }
-        .task(id: refresh) { await watch() }
+        .onAppear { model.refresh() }
+        .onDisappear { model.stop() }
+    }
+}
+
+@MainActor @Observable
+final class SimulatorRuntimesModel: Identifiable {
+    let pane: MacPaneModel
+    var showsDownloads = false {
+        didSet { if showsDownloads != oldValue { refresh() } }
+    }
+    private(set) var inventory: RuntimeInventory?
+    private(set) var operations: [RuntimeInstallation] = []
+    private(set) var loadError: String?
+    private(set) var installError: String?
+    private(set) var starting: Set<SimulatorRuntimeVersion> = []
+    private let updates = RefreshTask()
+    var isLoading: Bool {
+        guard updates.isRunning, loadError == nil else { return false }
+        guard let inventory else { return true }
+        return showsDownloads && inventory.available == nil && inventory.catalogError == nil
     }
 
-    private func install(_ release: SimulatorRuntimeVersion) {
+    init(pane: MacPaneModel) { self.pane = pane }
+
+    func refresh() { updates.start { [weak self] in await self?.watch() } }
+    func stop() { updates.stop() }
+
+    func install(_ release: SimulatorRuntimeVersion) {
         guard let inventory else { return }
         starting.insert(release)
         installError = nil
         Task {
             defer { starting.remove(release) }
             do {
-                guard case .installation(let installation) = try await model.runtimes(.install(release, developerDirectory: inventory.developerDirectory)) else {
+                guard case .installation(let installation) = try await pane.runtimes(.install(release, developerDirectory: inventory.developerDirectory)) else {
                     throw HostLinkError.unexpectedReply
                 }
                 if !operations.contains(where: { $0.id == installation.id }) { operations.append(installation) }
@@ -100,7 +117,7 @@ struct SimulatorRuntimesView: View {
                 if needsInventory {
                     try await readInventory()
                 } else {
-                    guard case .installations(let current) = try await model.runtimes(.installations) else {
+                    guard case .installations(let current) = try await pane.runtimes(.installations) else {
                         throw HostLinkError.unexpectedReply
                     }
                     try Task.checkCancellation()
@@ -122,10 +139,13 @@ struct SimulatorRuntimesView: View {
     }
 
     private func readInventory() async throws {
-        guard case .list(let report) = try await model.runtimes(.list(available: showsDownloads)) else {
+        guard case .list(var report) = try await pane.runtimes(.list(available: showsDownloads)) else {
             throw HostLinkError.unexpectedReply
         }
         try Task.checkCancellation()
+        if showsDownloads, report.available == nil, report.catalogError == nil {
+            report.catalogError = "The runner did not return the runtime catalog."
+        }
         inventory = report
         operations = report.installations
     }

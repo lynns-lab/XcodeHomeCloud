@@ -38,6 +38,164 @@ private extension DistributionRun {
 @MainActor @Observable
 final class RunBrowser {
     private(set) var report: RunReport?
+    private let lists = RefreshTask()
+    private let jobs = RefreshTask()
+    @ObservationIgnored private var observation: WindowObservation?
+    @ObservationIgnored private var sources: [ActionsView.Source]?
+    @ObservationIgnored private weak var watching: ActionPage?
+    private(set) var actionPages: [ID: ActionPage] = [:]
+    var openedAction: ActionPage?
+    var openedRun: HostRun.ID?
+    private(set) var results: [HostRun.ID: RunResults] = [:]
+
+    func readHistory(from manager: PairedMac, pairing: PairedMacs) async {
+        let requested = selection
+        do {
+            guard case .runs(let report) = try await pairing.dashboardReply(.runs, from: manager) else {
+                throw HostLinkError.unexpectedReply
+            }
+            try Task.checkCancellation()
+            show(report, selectionAtRequest: requested, jobs: pairing.dashboardJobs.jobs)
+            pairing.dashboardJobs.trimCompleted(for: manager, report: report)
+        } catch {
+            if !Task.isCancelled { failure = error.localizedDescription }
+        }
+    }
+
+    func runnerHistory(jobs: [DashboardJob]) -> RunReport {
+        var history = report ?? RunReport(runs: [])
+        if let failure {
+            history.warning = "Could not load runs. " + failure
+            let finished = Set(jobs.compactMap { $0.exitCode == nil ? nil : $0.id })
+            history.runs.removeAll { $0.finishedAt == nil && finished.contains($0.id) }
+        }
+        return history
+    }
+
+    func start(pairing: PairedMacs, manager: PairedMac) {
+        guard observation == nil else { return }
+        observation = WindowObservation { [weak self] in
+            guard pairing.dashboardHost == manager else { return }
+            self?.update(pairing: pairing, manager: manager)
+        }
+    }
+
+    func stop() {
+        guard observation != nil else { return }
+        observation = nil
+        sources = nil
+        watching = nil
+        stopLists()
+        jobs.stop()
+        for result in results.values { result.stop() }
+    }
+
+    func refresh() {
+        sources = nil
+        watching = nil
+        for result in results.values { result.refresh() }
+        observation?.update()
+    }
+
+    /// The list and the navigation stack share the selection and jobs for this run.
+    @MainActor @Observable
+    final class ActionPage {
+        fileprivate(set) var selection: ActionsView.Selection
+        let details = ActionDetails()
+
+        fileprivate init(_ selection: ActionsView.Selection) { self.selection = selection }
+    }
+
+    func actionPage(for selection: ActionsView.Selection) -> ActionPage {
+        let id = ID.github(selection.source.id, selection.run.id)
+        if let page = actionPages[id] { return page }
+        let page = ActionPage(selection)
+        actionPages[id] = page
+        return page
+    }
+
+    private func update(pairing: PairedMacs, manager: PairedMac) {
+        let available = ActionsView.Source.selected(in: pairing.settings(of: manager.id)?.github)
+        let local = pairing.dashboardJobs
+        let history = history(in: available, jobs: local.jobs)
+        if history.selection != selection { selection = history.selection }
+        let current: ActionPage?
+        if let openedAction {
+            current = openedAction
+        } else if openedRun == nil, case .github(let item) = history.current {
+            current = actionPage(for: item)
+        } else {
+            current = nil
+        }
+        // A failed inventory read can mark the manager unreachable even when it answers Actions requests.
+        let hasEndpoint = pairing.endpoint(for: manager) != nil
+        let requested = !hasEndpoint || (source == .mac && current == nil) ? [] : available
+        let ids = Set(available.map(\.id))
+        for (key, page) in actionPages {
+            if case .github(let source, let id) = key, !ids.contains(source) ||
+                (page !== current && actions[source]?.runs.contains(where: { $0.id == id }) != true) {
+                actionPages[key] = nil
+            }
+        }
+        if requested != sources {
+            sources = requested
+            stopLists()
+            if !requested.isEmpty {
+                lists.start { [weak self] in
+                    await self?.watchActions(requested) { repository in
+                        try await pairing.dashboardReply(.actions(repository: repository, attempt: nil), from: manager)
+                    }
+                }
+            }
+        }
+        // Stopping the old batch can publish pending replies. Keep only the repositories
+        // still selected, even when the Mac filter or a missing endpoint pauses reads.
+        keepActions(for: ids, at: .now)
+        updateResults(manager: manager, local: local, current: history.current)
+        var changed = false
+        if let current, let latest = actions[current.selection.source.id]?.runs.first(where: { $0.id == current.selection.run.id }),
+           latest != current.selection.run {
+            changed = current.details.listChanged(from: current.selection.run, to: latest)
+            current.selection = .init(source: current.selection.source, run: latest)
+        }
+        guard hasEndpoint, let current, ids.contains(current.selection.source.id) else {
+            watching = nil
+            jobs.stop()
+            return
+        }
+        guard watching !== current || changed else { return }
+        watching = current
+        jobs.start {
+            let run = current.selection.run
+            let repository = current.selection.source.repository.id
+            await current.details.watch(attempt: run.runAttempt) { number in
+                let attempt = ActionAttempt(run: run.id, number: number)
+                let request = HostLinkRequest.actions(repository: repository, attempt: attempt)
+                return try await pairing.dashboardReply(request, from: manager)
+            }
+        }
+    }
+
+    private func updateResults(manager: PairedMac, local: DashboardJobs, current: Item?) {
+        var visible = Set<HostRun.ID>()
+        func include(_ id: HostRun.ID, failed: Bool, finished: Bool, job: DashboardJob?) {
+            guard id.dashboard == manager.id, visible.insert(id).inserted else { return }
+            let result = results[id] ?? RunResults(id: id)
+            if results[id] == nil { results[id] = result }
+            result.update(failed: failed, finished: finished, running: job?.task != nil,
+                          revision: job == nil ? local.indexRevision : 0)
+        }
+        for job in local.jobs where job.task == nil && report?.runs.contains(where: { $0.id == job.id }) != true {
+            include(job.id, failed: job.exitCode != 0, finished: true, job: job)
+        }
+        if let openedRun, let run = report?.runs.first(where: { $0.id == openedRun }) {
+            include(run.id, failed: run.state == .failed, finished: run.finishedAt != nil, job: local.jobs.first { $0.id == run.id })
+        } else if case .mac(let run, let job) = current {
+            include(run.id, failed: run.state == .failed, finished: run.finishedAt != nil, job: job)
+        }
+        for id in results.keys where !visible.contains(id) { results.removeValue(forKey: id)?.stop() }
+    }
+
     private(set) var lastUpdated: Date?
     var failure: String?
     var search = ""
@@ -48,15 +206,19 @@ final class RunBrowser {
     private var notice = ActionNotice()
     private(set) var nextActionCheck: Date?
     @ObservationIgnored private var manualRefreshOnly = false
-    @ObservationIgnored private var actionUpdates: ActionUpdates?
+    private var actionUpdates: ActionUpdates?
 
     @MainActor private final class ActionUpdates {
+        let ids: Set<ActionsView.Source.ID>
+
         var cycle = 0
         var hasSuccessfulRead = false
         var inFlight = Set<ActionsView.Source.ID>()
         var waitingForBatch = Set<ActionsView.Source.ID>()
         var pending: [ActionsView.Source.ID: ActionList] = [:]
         var publishAt: Date?
+
+        init(_ sources: [ActionsView.Source]) { ids = Set(sources.map(\.id)) }
     }
 
     private struct ActionList {
@@ -293,7 +455,8 @@ final class RunBrowser {
     }
 
     func loadingActions(in sources: [ActionsView.Source]) -> Bool {
-        sources.contains { actions[$0.id] == nil }
+        guard let actionUpdates else { return false }
+        return sources.contains { actionUpdates.ids.contains($0.id) && actions[$0.id] == nil }
     }
 
     func actionErrors(in sources: [ActionsView.Source]) -> [String] {
@@ -304,6 +467,31 @@ final class RunBrowser {
 
     func actionNotice(in sources: [ActionsView.Source]) -> String? {
         notice.message(nextCheck: nextActionCheck, multiple: sources.count > 1)
+    }
+
+    private func keepActions(for ids: Set<ActionsView.Source.ID>, at date: Date) {
+        guard !ids.isSuperset(of: actions.keys) else { return }
+        actions = actions.filter { ids.contains($0.key) }
+        _ = updateActionNotice(sourceCount: ids.count, at: date)
+    }
+
+    private func updateActionNotice(sourceCount: Int, at date: Date) -> Date? {
+        // GitHubHostSettings.CachedActions uses this interval for a normal run list read.
+        let interval = TimeInterval(max(30, sourceCount * 6))
+        let oldest = actions.values.lazy.compactMap(\.readAt).min()
+        return notice.update(readAt: oldest, interval: interval, at: date)
+    }
+
+    private func stopLists() {
+        lists.stop()
+        if let actionUpdates { finish(actionUpdates) }
+    }
+
+    private func finish(_ updates: ActionUpdates) {
+        guard actionUpdates === updates else { return }
+        publish(updates)
+        actionUpdates = nil
+        nextActionCheck = nil
     }
 
     private func publish(_ updates: ActionUpdates) {
@@ -371,21 +559,19 @@ final class RunBrowser {
         fetch: @escaping @MainActor (Int) async throws -> HostLinkReply
     ) async {
         guard !Task.isCancelled else { return }
-        // A replacement view task can start before its predecessor finishes cancelling.
-        if let actionUpdates { publish(actionUpdates) }
-        let updates = ActionUpdates()
+        // Publish the completed portion of the previous batch before starting another.
+        if let actionUpdates { finish(actionUpdates) }
+        let updates = ActionUpdates(sources)
         actionUpdates = updates
-        let ids = Set(sources.map(\.id))
-        actions = actions.filter { ids.contains($0.key) }
-        // GitHubHostSettings.CachedActions uses this interval for a normal run list read.
-        let interval = TimeInterval(max(30, sources.count * 6))
-        nextActionCheck = now()
+        let ids = updates.ids
+        let start = now()
+        keepActions(for: ids, at: start)
+        nextActionCheck = start
         await withTaskGroup(of: Date?.self) { group in
             var wakeAt: Date?
             defer {
                 group.cancelAll()
-                publish(updates)
-                if actionUpdates === updates { actionUpdates = nil }
+                finish(updates)
             }
             while !Task.isCancelled, actionUpdates === updates {
                 let date = now()
@@ -407,8 +593,7 @@ final class RunBrowser {
                     publish(updates)
                 }
 
-                let oldest = actions.values.lazy.compactMap(\.readAt).min()
-                let noticeAt = notice.update(readAt: oldest, interval: interval, at: date)
+                let noticeAt = updateActionNotice(sourceCount: ids.count, at: date)
                 let deadline = [updates.publishAt, nextActionCheck, noticeAt].compactMap({ $0 }).min()
                 guard !updates.inFlight.isEmpty || deadline != nil else { return }
                 // An earlier timer may still wake us. Recheck the current deadline before sending requests.
@@ -431,7 +616,6 @@ struct RunsView: View {
     let host: PairedMac
     let browser: RunBrowser
     let selection: HostRun.ID?
-    let detailChanged: () -> Void
     let showRun: (HostRun) -> Void
     let showAction: (ActionsView.Selection) -> Void
     let present: (RunPlan) -> Void
@@ -482,7 +666,7 @@ struct RunsView: View {
                 }
             }
             JobStatusView(job: job)
-            if job.task == nil { PendingResults(job: job) }
+            if job.task == nil, let result = browser.results[job.id] { PendingResults(result: result) }
         }.padding(.horizontal).padding(.bottom)
     }
 
@@ -499,7 +683,6 @@ struct RunsView: View {
     }
 
     var body: some View {
-        let refresh = model.isNavigating ? nil : model.refresh
         VStack(spacing: 0) {
             if !pending.isEmpty {
                 ScrollView {
@@ -530,46 +713,19 @@ struct RunsView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .background(Color(nsColor: .windowBackgroundColor))
-        .onChange(of: selectedRunID, initial: true) { detailChanged() }
-        .task(id: model.isNavigating) {
-            if refresh != nil { await pairing.watchSettings(of: host.id) }
-        }
-        .onChange(of: pairing.endpoint(for: host)) { model.refresh += 1 }
-        .task(id: refresh) {
-            guard refresh != nil else { return }
-            if report == nil, pairing.endpoint(for: host) == nil {
-                do { try await Task.sleep(for: .seconds(1)) } catch { return }
-            }
-            while !Task.isCancelled {
-                do {
-                    let selectionAtRequest = browser.selection
-                    guard case .runs(let response) = try await pairing.dashboardReply(.runs, from: host) else {
-                        throw HostLinkError.unexpectedReply
-                    }
-                    try Task.checkCancellation()
-                    browser.show(response, selectionAtRequest: selectionAtRequest, jobs: jobs.jobs)
-                    jobs.trimCompleted(for: host, report: response)
-                } catch {
-                    guard !Task.isCancelled else { return }
-                    browser.failure = error.localizedDescription
-                }
-                do { try await Task.sleep(for: .seconds(4)) } catch { return }
-            }
-        }
-    }
-
-    private struct Query: Equatable {
-        let sources: [ActionsView.Source]
-        let refresh: Int
     }
 
     @ViewBuilder private var noWorkflows: some View {
-        let report = pairing.answer(of: host.id)?.github
+        let report = model.workflowSettings
         if let manager = report?.managerName {
             ContentUnavailableView("Managed by \(manager)", systemImage: "desktopcomputer",
                 description: Text("Pair your dashboard with \(manager) to view GitHub Actions."))
         } else if report == nil {
-            ContentUnavailableView("Waiting for \(host.name)", systemImage: "network.slash")
+            if model.connectionFailure != nil {
+                ContentUnavailableView("GitHub Actions unavailable", systemImage: "network.slash")
+            } else {
+                ContentUnavailableView("Waiting for \(host.name)", systemImage: "network")
+            }
         } else if report?.accountLogin == nil {
             ContentUnavailableView {
                 Label("Connect GitHub", systemImage: "arrow.triangle.branch")
@@ -594,7 +750,6 @@ struct RunsView: View {
         let rows = history.rows
         let visibleID = history.visibleID
         let showsActions = browser.source != .mac || history.current?.source == .github
-        let query = showsActions && !model.isNavigating ? Query(sources: sources, refresh: model.refresh) : nil
         let errors = browser.actionErrors(in: sources)
         let range = browser.source.historyRange
         if showsActions, let notice = browser.actionNotice(in: sources) {
@@ -605,7 +760,7 @@ struct RunsView: View {
                 if showsActions, !errors.isEmpty {
                     DisclosureGroup("GitHub errors (\(errors.count))") {
                         ForEach(errors, id: \.self) { Text($0).textSelection(.enabled) }
-                        Button("Try Again") { model.refresh += 1 }
+                        Button("Try Again") { model.refresh() }
                     }.font(.callout).padding(8)
                 }
                 if history.current != nil && visibleID == nil {
@@ -648,9 +803,10 @@ struct RunsView: View {
                     case .distribution(let run):
                         DistributionDetail(run: run, model: model, host: host, present: present).id(run.id)
                     case .mac(let run, _): detail(run).id(run.id)
-                    case .github(let item):
-                        ActionsView(model: model, host: host, selection: item, watchesHost: false)
-                            .id(current.id)
+                    case .github:
+                        if let page = browser.actionPages[current.id] {
+                            ActionsView(model: model, host: host, page: page).id(current.id)
+                        }
                     }
                 } else if let message = history.submissionMessage {
                     if case .submitted(.mac(let id)) = history.selection, let job = jobs.jobs.first(where: { $0.id == id }) {
@@ -663,9 +819,10 @@ struct RunsView: View {
                     }
                 } else if !rows.isEmpty {
                     ContentUnavailableView("Select a run", systemImage: "play.rectangle")
-                } else if (browser.source != .github && report == nil && browser.failure == nil) ||
-                            (browser.source != .mac && browser.loadingActions(in: sources)) {
+                } else if model.loadingRuns(in: sources) {
                     ProgressView("Loading runs…")
+                } else if model.waitingForManager {
+                    ContentUnavailableView("Waiting for \(host.name)", systemImage: "network")
                 } else if browser.source == .github && sources.isEmpty {
                     noWorkflows
                 } else if !browser.search.isEmpty {
@@ -677,16 +834,6 @@ struct RunsView: View {
                             Text("Change the filters or press ⌘N to start a run. \(range)"))
                 }
             }.frame(minWidth: 290, maxWidth: .infinity, maxHeight: .infinity)
-        }
-        .onChange(of: history.selection, initial: true) {
-            browser.selection = history.selection
-        }
-        .task(id: query) {
-            guard let query else { return }
-            await browser.watchActions(query.sources) { repository in
-                let request = HostLinkRequest.actions(repository: repository, attempt: nil)
-                return try await pairing.dashboardReply(request, from: host)
-            }
         }
     }
 
@@ -805,30 +952,20 @@ struct RunsView: View {
                 }
             }
             let job = jobs.jobs.first { $0.id == run.id }
-            RunResultsView(run: run, host: host, job: job, indexRevision: job == nil ? jobs.indexRevision : 0,
-                           refresh: model.refresh, rerun: present)
+            RunResultsView(run: run, host: host, job: job, result: browser.results[run.id], rerun: present)
         }.formStyle(.grouped).textSelection(.enabled)
     }
 }
 
 /// A run can return files before this dashboard receives its first history report.
 private struct PendingResults: View {
-    let job: DashboardJob
-    @State private var folders: [URL] = []
-    @State private var failure: String?
+    let result: RunResults
 
     var body: some View {
         DisclosureGroup("Local Results") {
-            if let failure { Text(failure) }
-            ForEach(folders, id: \.self) { folder in
-                ResultFolderView(folder: folder, failed: job.exitCode != 0)
-            }
-        }
-        .task {
-            do {
-                folders = try LocalRun.read(job.id)?.folders ?? []
-                if folders.isEmpty { failure = "No local results indexed." }
-            } catch { failure = error.localizedDescription }
+            if let failure = result.error { Text(failure) }
+            else if result.folders.isEmpty { Text("No local results indexed.") }
+            ForEach(result.folders, id: \.folder) { folder in ResultFolderView(model: folder) }
         }
     }
 }

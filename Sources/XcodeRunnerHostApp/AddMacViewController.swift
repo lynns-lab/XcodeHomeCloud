@@ -29,7 +29,9 @@ struct AddMacView: View {
                     }
                 } else {
                     macList
-                    if let setup = model.thisMac { ThisMacSection(setup: setup) }
+                    if let setup = model.thisMac {
+                        ThisMacSection(setup: setup).onAppear { model.refreshThisMac() }
+                    }
                 }
                 if let error = model.errorMessage {
                     Section { ErrorText(error) }
@@ -63,7 +65,7 @@ struct AddMacView: View {
             if model.pairableMacs.isEmpty {
                 if let message = model.discoveryMessage {
                     ErrorText(message)
-                } else {
+                } else if model.isLookingForMacs {
                     HStack {
                         ProgressView().controlSize(.small)
                         Text("Looking for Macs…").foregroundStyle(.secondary)
@@ -142,7 +144,6 @@ private struct ThisMacSection: View {
         } footer: {
             Text("This Mac only shows other Macs now. Setting it up installs the host for your account, which runs jobs here, keeps this Mac awake while you are logged in, and stores job data in your Library folder.")
         }
-        .task { await setup.refresh() }
         .confirmationDialog("Set up \(HostPane.macName) as a runner?", isPresented: $isConfirming) {
             Button("Set Up") { setup.start() }
         } message: {

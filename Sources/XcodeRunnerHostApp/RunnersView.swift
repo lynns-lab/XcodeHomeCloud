@@ -6,8 +6,9 @@ struct RunnersView: View {
     let model: DashboardWindowModel
     let host: PairedMac
     private var pairing: PairedMacs { model.pairing }
-    @State private var notice: String?
-    @State private var history = RunReport(runs: [])
+    private var notice: String? {
+        model.inventoryFailure ?? pairing.macsManaged(by: host.id).paneMessage
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -16,60 +17,22 @@ struct RunnersView: View {
                     .frame(maxWidth: .infinity, alignment: .leading).padding()
             }
             if let inventory = model.inventory(for: host.id) {
-                RunnerList(inventory: inventory, history: history, host: pairing.runnerActivity(of: host.id, sample: inventory.first),
-                           managed: pairing.macsManaged(by: host.id)) { model.pane = .settings($0) }
-            } else if notice == nil {
+                RunnerList(inventory: inventory, history: model.browser.runnerHistory(jobs: pairing.dashboardJobs.jobs),
+                           host: pairing.runnerActivity(of: host.id, sample: inventory.first),
+                           managed: pairing.macsManaged(by: host.id), lastChecked: model.browser.staleSince) { model.pane = .settings($0) }
+            } else if notice == nil && model.waitingForManager {
+                ContentUnavailableView("Waiting for \(host.name)", systemImage: "network")
+            } else if notice == nil && model.loadingInventory {
                 ProgressView("Reading runner capacity…").frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 ContentUnavailableView("Runner status unavailable", systemImage: "network.slash")
             }
-        }
-        .task { await pairing.watchSettings(of: host.id) }
-        .onDisappear {
-            if model.runnerInventory?.host == host.id { model.runnerInventory = nil }
-        }
-        .onChange(of: pairing.endpoint(for: host)) { model.refresh += 1 }
-        .task(id: model.refresh) {
-            while !Task.isCancelled {
-                do {
-                    let answer = try await pairing.dashboardReply(.macs(.listRunners), from: host)
-                    try Task.checkCancellation()
-                    guard case .macs(let report) = answer else { throw HostLinkError.unexpectedReply }
-                    model.showRunners(report, on: host.id)
-                    notice = pairing.macsManaged(by: host.id).reportMessage
-                } catch {
-                    guard !Task.isCancelled else { return }
-                    model.runnerInventory = nil
-                    notice = error.localizedDescription
-                }
-                do { try await Task.sleep(for: PairedMacs.settingsInterval) } catch { return }
-            }
-        }
-        .task(id: model.refresh) {
-            while !Task.isCancelled {
-                await readRuns()
-                do { try await Task.sleep(for: PairedMacs.settingsInterval) } catch { return }
-            }
-        }
-    }
-
-    private func readRuns() async {
-        do {
-            guard case .runs(let report) = try await pairing.dashboardReply(.runs, from: host) else {
-                throw HostLinkError.unexpectedReply
-            }
-            try Task.checkCancellation()
-            history = report
-        } catch {
-            guard !Task.isCancelled else { return }
-            history = RunReport(runs: [], warning: "Could not load runs. \(error.localizedDescription)")
         }
     }
 }
 
 struct HostRunnersView: View {
     let model: HostWindowModel
-    @State private var history = RunReport(runs: [])
 
     var body: some View {
         let host = model.settings
@@ -77,30 +40,7 @@ struct HostRunnersView: View {
         let own = RunnerMacStatus(name: host.management.name, slots: host.runnerSlots, publicVM: host.publicVM)
         let peers = managed.listedMacs.map { managed.runnerStatus(of: $0).withNativeCapacity(from: model.runnerSamples) }
         let activity = RunnerActivity(sample: own, report: HostSettingsReport(host))
-        RunnerList(inventory: [own] + peers, history: history, host: activity, managed: managed) { model.pane = $0 }
-            .onDisappear { model.runnerSamples = [] }
-            .task {
-                while !Task.isCancelled {
-                    async let refresh = host.readRunnerSlots()
-                    let samples = await managed.readRunnerSlots()
-                    guard !Task.isCancelled else { return }
-                    model.runnerSamples = samples
-                    _ = await refresh
-                    do { try await Task.sleep(for: PairedMacs.settingsInterval) } catch { return }
-                }
-            }
-            .task {
-                while !Task.isCancelled {
-                    var report = await host.operations.history.report()
-                    guard !Task.isCancelled else { return }
-                    report.distributions = host.distribution.history(settings: host)
-                    if let warning = host.distribution.issue {
-                        report.warning = [report.warning, warning].compactMap { $0 }.joined(separator: " ")
-                    }
-                    history = report
-                    do { try await Task.sleep(for: PairedMacs.settingsInterval) } catch { return }
-                }
-            }
+        RunnerList(inventory: [own] + peers, history: model.history, host: activity, managed: managed) { model.pane = $0 }
     }
 }
 
@@ -149,6 +89,7 @@ private struct RunnerList: View {
     let history: RunReport
     let host: RunnerActivity
     let managed: any MacList
+    var lastChecked: Date?
     let open: (HostPane) -> Void
 
     var body: some View {
@@ -175,7 +116,11 @@ private struct RunnerList: View {
 
     private func runRow(_ run: RunsByRunner.Row) -> some View {
         LabeledContent {
-            Text(run.requestedAt, style: .timer).monospacedDigit()
+            if let lastChecked {
+                Text("As of \(lastChecked.formatted(date: .omitted, time: .standard))")
+            } else {
+                Text(run.requestedAt, style: .timer).monospacedDigit()
+            }
         } label: {
             Text(run.title).lineLimit(1).help(run.title)
         }

@@ -21,10 +21,8 @@ final class OverviewViewController: NSHostingController<OverviewView>, SavingPan
 
 @MainActor
 struct OverviewView: View {
-    let model: OverviewModel
+    @Bindable var model: OverviewModel
     @State private var loginToDisconnect: String?
-    @State private var query = ""
-    @State private var owner = ""
 
     var body: some View {
         Form {
@@ -73,11 +71,11 @@ struct OverviewView: View {
             }
         }
         .formStyle(.grouped)
+        .disabled(model.connection != nil)
         .onChange(of: model.github?.accountLogin) {
-            query = ""
-            owner = ""
+            model.query = ""
+            model.owner = ""
         }
-        .task { await model.watch() }
     }
 
     /// The Mac's sign-in. A managed Mac needs none, so it is offered none, and it can end the one that it has from
@@ -122,7 +120,7 @@ struct OverviewView: View {
                     Text("Enter this code on the GitHub page that opened, then authorize the app. Enter it only on a page you opened from these settings.")
                         .font(.callout).foregroundStyle(.secondary)
                     Link("Open GitHub", destination: code.verificationURI)
-                } else {
+                } else if model.connection == nil {
                     ProgressView("Contacting GitHub…")
                 }
                 Button("Cancel") { model.cancelSignIn() }
@@ -152,9 +150,9 @@ struct OverviewView: View {
         let choices = github.repositories(in: model.scope)
         let selection = model.selection
         let owners = Set(choices.map(\.ownerName)).sorted()
-        let currentOwner = owners.contains(owner) ? owner : ""
+        let currentOwner = owners.contains(model.owner) ? model.owner : ""
         let filtered = !isSignedIn ? choices.filter { statuses[$0.id] != nil } : choices.filter {
-            (currentOwner.isEmpty || $0.ownerName == currentOwner) && (query.isEmpty || $0.fullName.localizedStandardContains(query))
+            (currentOwner.isEmpty || $0.ownerName == currentOwner) && (model.query.isEmpty || $0.fullName.localizedStandardContains(model.query))
         }
         Section {
             if isSignedIn {
@@ -162,15 +160,15 @@ struct OverviewView: View {
                     Button("Add Repositories on GitHub…") { model.addRepositories() }
                         .disabled(github.isBusy)
                     Spacer()
-                    if github.isSavingSelection || github.isSynchronizing {
+                    if model.connection == nil, github.isSavingSelection || github.isSynchronizing {
                         ProgressView().controlSize(.small).accessibilityLabel("Synchronizing runner registrations")
                     }
                     Text("\(selection.count) of \(choices.count) selected").foregroundStyle(.secondary)
                 }
                 if !choices.isEmpty {
-                    TextField("Search repositories", text: $query, prompt: Text("Owner or repository name"))
+                    TextField("Search repositories", text: $model.query, prompt: Text("Owner or repository name"))
                         .accessibilityIdentifier("repository-search")
-                    Picker("Owner", selection: Binding(get: { currentOwner }, set: { owner = $0 })) {
+                    Picker("Owner", selection: Binding(get: { currentOwner }, set: { model.owner = $0 })) {
                         Text("All Owners").tag("")
                         ForEach(owners, id: \.self) { name in
                             Text(name == github.accountLogin ? "\(name) · Personal" : name).tag(name)
@@ -202,7 +200,7 @@ struct OverviewView: View {
                 Text(model.scope == .other ? model.scope.title : "GitHub Actions")
                 Spacer()
                 // The list reloads in place, so its progress takes the button's place.
-                if github.isLoadingRepositories {
+                if github.isLoadingRepositories && model.connection == nil {
                     ProgressView()
                         .controlSize(.mini)
                         .accessibilityLabel("Loading repositories")
@@ -283,7 +281,6 @@ final class EnvironmentsController: NSHostingController<EnvironmentsView>, Savin
     let saving: any PaneSaving
 
     init(model: OverviewModel) {
-        model.editsEnvironment = true
         saving = model
         super.init(rootView: EnvironmentsView(model: model))
         sizingOptions = []
@@ -294,18 +291,10 @@ final class EnvironmentsController: NSHostingController<EnvironmentsView>, Savin
 
 struct EnvironmentsView: View {
     let model: OverviewModel
-    enum Selection: Hashable {
-        case shared(HostJobOptions.Kind)
-        case repository(Int)
-    }
-    @State private var selected: Selection? = .shared(.buildSettings)
-    private var repositories: [GitHubRepository] {
-        guard let github = model.github else { return [] }
-        return github.environmentRepositories(in: .privateRunners) + github.environmentRepositories(in: .publicRunners)
-    }
+    private typealias Selection = OverviewModel.EnvironmentSelection
 
     @ViewBuilder private func repositorySection(isPrivate: Bool) -> some View {
-        let items = repositories.filter { $0.allowsNativeRunner == isPrivate }
+        let items = model.environmentRepositories.filter { $0.allowsNativeRunner == isPrivate }
         if !items.isEmpty {
             Section(isPrivate ? "Private Repositories" : "Public Repositories") {
                 ForEach(items) { repo in
@@ -317,7 +306,8 @@ struct EnvironmentsView: View {
 
     var body: some View {
         HSplitView {
-            List(selection: $selected) {
+            @Bindable var model = model
+            List(selection: $model.selectedEnvironment) {
                 Section("Shared · xcodebuild") {
                     Label("Build Settings", systemImage: "hammer").tag(Selection.shared(.buildSettings))
                     Label("Environment Variables", systemImage: "terminal").tag(Selection.shared(.environment))
@@ -330,30 +320,36 @@ struct EnvironmentsView: View {
             VStack(alignment: .leading) {
                 if let connection = model.connection {
                     Form { MacConnectionRows(connection: connection) }.formStyle(.grouped)
-                } else if let manager = model.github?.managerName {
+                }
+                if let manager = model.github?.managerName {
                     ContentUnavailableView("Managed by \(manager)", systemImage: "desktopcomputer",
                         description: Text("Edit shared settings on \(manager)."))
-                } else if case .repository(let id) = selected, let repo = repositories.first(where: { $0.id == id }) {
-                    RepositoryEnvironmentView(model: model, repository: repo)
-                        .id("\(repo.id)/\(repo.fullName)/\(repo.allowsNativeRunner)")
-                } else if case .shared(let kind) = selected, model.jobOptions != nil {
+                } else if case .repository(let id) = model.selectedEnvironment, let environment = model.repositoryEnvironment,
+                          environment.login == model.github?.accountLogin, environment.repository.id == id,
+                          model.environmentRepositories.contains(environment.repository) {
+                    RepositoryEnvironmentView(model: model, environment: environment)
+                        .id(ObjectIdentifier(environment))
+                } else if case .shared(let kind) = model.selectedEnvironment, model.jobOptions != nil {
                     JobOptionsSection(model: model, kind: kind).id(kind)
-                } else if model.jobOptionsError == nil {
+                } else if model.connection == nil && model.jobOptionsError == nil {
                     ContentUnavailableView("No shared settings", systemImage: "key",
                         description: Text("Choose a category on the managing host."))
                 }
                 if let error = model.jobOptionsError { ErrorText(error) }
             }
+            .disabled(model.connection != nil)
             .padding().frame(minWidth: 300, maxWidth: .infinity, maxHeight: .infinity)
         }
-        .task { await model.watch() }
     }
 }
 
 private struct JobOptionsSection: View {
     let model: OverviewModel
     let kind: HostJobOptions.Kind
-    @State private var selection: HostJobOptions.Entry.ID?
+    private var selection: HostJobOptions.Entry.ID? {
+        get { model.selectedEntries[kind] }
+        nonmutating set { model.selectedEntries[kind] = newValue }
+    }
 
     var body: some View {
         let rows = Binding(get: { model[jobOptions: kind] }, set: { model[jobOptions: kind] = $0 })
@@ -361,7 +357,7 @@ private struct JobOptionsSection: View {
             Text(kind == .buildSettings ? "Build Settings" : "Environment Variables").font(.title2.bold())
             Text("Shared with this host and its runners. Use only nonsecret values.").foregroundStyle(.secondary)
             VStack(alignment: .leading, spacing: 4) {
-                Table(rows, selection: $selection) {
+                Table(rows, selection: Binding(get: { selection }, set: { selection = $0 })) {
                     TableColumn("Enabled") { entry in
                         Toggle("Enabled", isOn: entry.isEnabled)
                             .toggleStyle(.checkbox).labelsHidden()
