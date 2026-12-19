@@ -171,7 +171,7 @@ struct GitHubClientTests {
             throw HostLinkError.unexpectedReply
         }
         #expect(previous.map(\.id) == [12])
-        #expect(HostLink.version == 50)
+        #expect(HostLink.version == 51)
     }
 
     @Test func workflowFileUsesTheAttemptCommitAndTheSharedQuota() async throws {

@@ -42,6 +42,7 @@ private struct VMSetupSheet: View {
     @State private var selectedBuilds: Set<String> = []
     @State private var runtimeError: String?
     @State private var accepted = false
+    @State private var acceptedMacOS = false
     @State private var starting = false
     @State private var failure: String?
 
@@ -75,6 +76,7 @@ private struct VMSetupSheet: View {
                             }
                         }
                         pathField("Restore image", path: $restore, prompt: "Download from Apple", folder: false)
+                            .onChange(of: restore) { acceptedMacOS = false }
                     }
                     pathField(existing ? "Image folder" : "New image folder", path: $image,
                               prompt: existing ? "Required" : "Managed by XcodeHomeRunner", folder: true)
@@ -109,6 +111,10 @@ private struct VMSetupSheet: View {
                     if existing {
                         Text("Only use a trusted template prepared with XcodeHomeRunner. Each public job starts from a copy of this image.")
                     } else {
+                        if !restore.isEmpty {
+                            Toggle("For macOS 26, I’m authorized to accept the macOS license in this guest.", isOn: $acceptedMacOS)
+                                .toggleStyle(.checkbox)
+                        }
                         Toggle("I’m authorized to accept the Xcode license in this guest.", isOn: $accepted)
                             .toggleStyle(.checkbox)
                     }
@@ -177,7 +183,7 @@ private struct VMSetupSheet: View {
         let request: VMSetupRequest = existing ? .existing(directory: image) : .create(
             directory: image.isEmpty ? nil : image, xcode: xcode,
             restoreImage: restore.isEmpty ? nil : restore, acceptGuestXcodeLicense: accepted,
-            iOSRuntimeBuilds: selectedBuilds.sorted()
+            acceptGuestMacOSLicense: acceptedMacOS, iOSRuntimeBuilds: selectedBuilds.sorted()
         )
         starting = true
         Task {

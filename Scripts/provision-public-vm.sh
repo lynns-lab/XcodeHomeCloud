@@ -48,7 +48,7 @@ if [[ ${1:-} == --check-runtimes ]]; then
     exit
 fi
 if [[ $# -lt 5 || $5 != --accept-guest-xcode-license ]]; then
-    echo "Usage: $0 IMAGE_DIR TOOLS.asif XcodeHomeRunner.app RUNNER.tar.gz|--download-runner --accept-guest-xcode-license [IOS_BUILD ...]" >&2
+    echo "Usage: $0 IMAGE_DIR TOOLS.asif XcodeHomeRunner.app RUNNER.tar.gz|--download-runner --accept-guest-xcode-license [--accept-guest-macos-license] [IOS_BUILD ...]" >&2
     exit 2
 fi
 scripts=$(cd "$(dirname "$0")" && pwd)
@@ -69,6 +69,11 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 143' TERM
 shift 5
+macos_license=
+if [[ ${1:-} == --accept-guest-macos-license ]]; then
+    macos_license=$1
+    shift
+fi
 if (( $# )); then runtime_images --paths "$@" >"$temporary/runtimes"; fi
 # The checksum is from the actions/runner v2.339.0 release for macOS arm64.
 matches_release() {
@@ -99,13 +104,17 @@ cat "$(dirname "$0")/password"
 ASK
 chmod 700 "$temporary/ask"
 rm -f "$image/BootstrapMAC"
-"$cli" host vm provision --image "$image" --password-file "$temporary/password" --tools "$tools" &
+"$cli" host vm provision --image "$image" --password-file "$temporary/password" --tools "$tools" ${macos_license:+"$macos_license"} &
 guest_pid=$!
-for ((i=0;i<90;i++)); do
+for ((i=0;i<480;i++)); do
     if [[ -s "$image/BootstrapMAC" ]]; then break; fi
-    kill -0 "$guest_pid" || { wait "$guest_pid"; exit 1; }
+    kill -0 "$guest_pid" 2>/dev/null || { wait "$guest_pid"; exit 1; }
     sleep 1
 done
+if [[ ! -s "$image/BootstrapMAC" ]]; then
+    echo "The guest did not finish initial setup within eight minutes." >&2
+    exit 1
+fi
 address=$(python3 "$scripts/public-guest-address.py" "$image/BootstrapMAC")
 guest() {
     SSH_ASKPASS="$temporary/ask" SSH_ASKPASS_REQUIRE=force DISPLAY=local \
@@ -114,6 +123,17 @@ guest() {
         -o NumberOfPasswordPrompts=1 -o ConnectTimeout=12 -o ServerAliveInterval=30 -o LogLevel=ERROR "builder@$address" "$@"
 }
 guest 'test "$(id -un)" = builder && test "$(sysctl -n kern.hv_vmm_present)" = 1 && test -d /Volumes/XHRTrustedTools/Xcode.app' </dev/null
+if [[ -f "$image/SetupAssistant" ]]; then
+    # sysadminctl needs the console login session. Read both sudo and builder passwords from stdin.
+    cat "$temporary/password" "$temporary/password" | guest '
+        set -e
+        sudo -k -S -p "" /bin/launchctl asuser "$(id -u)" /usr/sbin/sysadminctl -autologin set -userName builder -password -
+        /usr/sbin/sysadminctl -autologin status 2>&1 | grep -F "Automatic login user: builder"
+        # Each job boots with a new machine identifier. Keep the update prompt out of those logins.
+        defaults write com.apple.loginwindow MiniBuddyLaunch -bool false
+        test "$(defaults read com.apple.loginwindow MiniBuddyLaunch)" = 0
+    '
+fi
 for role in agent clock; do
     label=lynnpd.xhr.guest
     option=
