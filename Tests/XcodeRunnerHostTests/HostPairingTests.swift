@@ -3774,6 +3774,52 @@ struct HostPairingTests {
     }
 
 
+    @Test func returningToRepositoryEntriesRestartsACancelledReadAndLeavesASaveAlone() async throws {
+        let shown = PairedMac(pairing: HostPairing(id: UUID(), name: "Manager", key: Data(count: 32)), hostID: UUID())
+        let pairing = try pairedDashboard(host: shown)
+        let repository = GitHubRepository(id: 1, fullName: "owner/App", isPrivate: true, visibility: "private")
+        let requests = Mutex((lists: 0, saving: false, held: true))
+        let server = try await listener(key: shown.pairing.symmetricKey, identity: shown.id.uuidString) { request, reply, _ in
+            guard case .repositoryEntries(let edit) = request else { return try await reply(.refused("No settings")) }
+            let value: String
+            switch edit.action {
+            case .list:
+                let first = requests.withLock { $0.lists += 1; return $0.lists == 1 }
+                if first { try await waitUntil { requests.withLock { !$0.held } } }
+                value = "listed"
+            case .set(_, let saved, _):
+                requests.withLock { $0.saving = true }
+                try await waitUntil { requests.withLock { !$0.held } }
+                value = saved
+            default: throw HostLinkError.unexpectedReply
+            }
+            try await reply(.repositoryEntries([.init(name: "REGION", value: value)]))
+        }
+        defer { server.task.cancel(); await pairing.shutDown() }
+        await pairing.checkStatus(of: shown.id, at: server.endpoint)
+        let model = OverviewModel(hosts: pairing, host: shown, addMac: {})
+        let environment = RepositoryEnvironmentModel(repository: repository)
+        environment.kind = .variable
+        environment.update(using: model)
+        let entries = try #require(environment.entries)
+        try await waitUntil { requests.withLock { $0.lists == 1 } }
+        environment.stop()
+        environment.update(using: model)
+        requests.withLock { $0.held = false }
+        try await waitUntil { entries.loaded }
+        #expect(entries.entries.first?.value == "listed")
+
+        requests.withLock { $0.held = true }
+        let save = Task { try await entries.change(.set("REGION", "saved", replacing: true), using: model) }
+        try await waitUntil { requests.withLock { $0.saving } }
+        environment.stop()
+        environment.update(using: model)
+        requests.withLock { $0.held = false }
+        try await save.value
+        #expect(entries.entries.first?.value == "saved")
+        #expect(requests.withLock { $0.lists == 2 })
+    }
+
     @Test func repositoryEnvironmentStaysOnTheManagerUntilAnOptedInRun() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

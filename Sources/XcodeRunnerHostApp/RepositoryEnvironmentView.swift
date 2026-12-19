@@ -111,7 +111,9 @@ final class RepositoryEntriesModel {
     let github: GitHubActionsEnvironment?
     var selection: String?
     private(set) var entries: [RepositoryEntry] = []
-    private(set) var busy = false
+    private var reading = false
+    private var saving = false
+    var busy: Bool { reading || saving }
     private(set) var loaded = false
     var error: String?
     private let read = RefreshTask()
@@ -126,13 +128,16 @@ final class RepositoryEntriesModel {
     func stop() { read.stop() }
 
     func refresh(using model: OverviewModel) {
-        guard !busy else { return }
-        read.start { [weak self] in await self?.reload(using: model) }
+        guard !saving else { return }
+        read.start { [weak self] in
+            guard let self else { return }
+            reading = true
+            defer { reading = false }
+            await reload(using: model)
+        }
     }
 
     private func reload(using model: OverviewModel, afterChange: Bool = false) async {
-        busy = true
-        defer { busy = false }
         do {
             let list: [RepositoryEntry]
             if let github { list = try await github.list(kind) }
@@ -148,8 +153,9 @@ final class RepositoryEntriesModel {
     }
 
     func change(_ action: RepositoryEnvironmentRequest.Action, using model: OverviewModel) async throws {
-        busy = true
-        defer { busy = false }
+        saving = true
+        defer { saving = false }
+        await read.stopAndWait()
         if let github {
             try await github.change(kind, action)
             await reload(using: model, afterChange: true)

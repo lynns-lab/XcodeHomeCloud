@@ -18,6 +18,11 @@ final class RefreshTask {
         delay?.cancel()
     }
 
+    func stopAndWait() async {
+        stop()
+        await task?.value
+    }
+
     func start(_ read: @escaping @MainActor () async -> Void) {
         stop()
         task = Task { [previous = task] in
