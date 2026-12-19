@@ -26,6 +26,14 @@ struct OverviewView: View {
     @State private var loginToDisconnect: String?
 
     var body: some View {
+        if window == nil, model.waitingForSettings {
+            ContentUnavailableView("Waiting for \(model.manager.name)", systemImage: "network")
+        } else {
+            settings
+        }
+    }
+
+    private var settings: some View {
         Form {
             if let window {
                 thisMac(window)
@@ -358,7 +366,9 @@ struct EnvironmentsView: View {
 
     var body: some View {
         VStack(alignment: .leading) {
-            if let manager = model.github?.managerName {
+            if model.waitingForSettings {
+                ContentUnavailableView("Waiting for \(model.manager.name)", systemImage: "network")
+            } else if let manager = model.github?.managerName {
                 ContentUnavailableView("Managed by \(manager)", systemImage: "desktopcomputer",
                     description: Text("Edit shared settings on \(manager)."))
             } else if case .repository(let id) = model.selectedEnvironment, let environment = model.repositoryEnvironment,
