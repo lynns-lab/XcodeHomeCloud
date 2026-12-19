@@ -52,9 +52,13 @@ enum ManagerSource {
         }
     }
 
-    func distributionReport(_ request: DistributionRequest = .list) async throws -> DistributionReport? {
-        guard case .remote(let hosts, let host) = self else { return nil }
-        return try await hosts.distribution(request, on: host)
+    func distribution(_ request: DistributionRequest) async throws -> DistributionReport {
+        switch self {
+        case .local(let settings):
+            try settings.management.prepareLocalSubmission()
+            return try await settings.distribution.answer(request, from: submitterID, settings: settings)
+        case .remote(let hosts, let host): return try await hosts.distribution(request, on: host)
+        }
     }
 
     var mac: MacReference {

@@ -4,8 +4,7 @@ import XcodeRunnerHostProtocol
 
 @MainActor @Observable
 final class ArchiveModel {
-    let host: PairedMac
-    let pairing: PairedMacs
+    let manager: ManagerSource
     var repository: Int? {
         didSet {
             guard oldValue != repository else { return }
@@ -29,9 +28,8 @@ final class ArchiveModel {
     }
     private let read = RefreshTask()
 
-    init(host: PairedMac, pairing: PairedMacs) {
-        self.host = host
-        self.pairing = pairing
+    init(manager: ManagerSource) {
+        self.manager = manager
     }
 
     func refresh() {
@@ -41,17 +39,17 @@ final class ArchiveModel {
 
     func stop() { repository = nil }
 
-    private func preference(_ repository: Int) -> String { "distribution.\(host.id).\(repository)" }
+    private func preference(_ repository: Int) -> String { "distribution.\(manager.submitterID).\(repository)" }
 
     func changeSigning(_ request: DistributionRequest, for repository: Int) async throws {
-        let report = try await pairing.distribution(request, on: host)
+        let report = try await manager.distribution(request)
         guard self.repository == repository else { return }
         read.stop()
         environment = report.environments.first { $0.id == repository }
     }
 
     func start(_ proposal: ArchivePlan) async throws {
-        _ = try await pairing.distribution(.start(proposal), on: host)
+        _ = try await manager.distribution(.start(proposal))
         UserDefaults.standard.set(proposal.delivery.rawValue, forKey: preference(proposal.environment.id))
     }
 
@@ -61,7 +59,7 @@ final class ArchiveModel {
         upload = mode == Delivery.internalOnly.rawValue || mode == Delivery.standard.rawValue
         internalOnly = mode == Delivery.internalOnly.rawValue
         do {
-            let report = try await pairing.distribution(.list, on: host)
+            let report = try await manager.distribution(.list)
             try Task.checkCancellation()
             environment = report.environments.first { $0.id == repository }
         } catch {
@@ -75,7 +73,7 @@ final class ArchiveModel {
             return
         }
         do {
-            let prepared = try await pairing.distribution(.prepare(repository), on: host)
+            let prepared = try await manager.distribution(.prepare(repository))
             try Task.checkCancellation()
             guard let proposal = prepared.plan, proposal.environment.id == repository else { throw HostLinkError.unexpectedReply }
             environment = proposal.environment
@@ -97,7 +95,7 @@ struct ArchiveComposer: View {
     @State private var setup = false
 
     private var repositories: [GitHubRepository] {
-        guard let github = model.pairing.answer(of: model.host.id)?.github, github.managerName == nil else { return [] }
+        guard let github = model.manager.currentGitHub, github.managerName == nil else { return [] }
         return github.repositories(in: .privateRunners).filter { github.savedRepositoryIDs.contains($0.id) }
     }
 
@@ -152,7 +150,7 @@ struct ArchiveComposer: View {
                     }
                     LabeledContent("Version and build", value: plan.version)
                     LabeledContent("Archive runner", value: "Automatic · Private")
-                    LabeledContent("Signing Mac", value: model.host.name)
+                    LabeledContent("Signing Mac", value: model.manager.name)
                 }
             }
             if model.fetching && model.plan == nil { ProgressView("Checking the commit and build number…") }
@@ -164,7 +162,7 @@ struct ArchiveComposer: View {
         }
         .onDisappear { model.stop() }
         .sheet(item: $confirmation) { proposal in
-            UploadReview(plan: proposal, existing: false, runner: model.host.name) { confirmation = nil } submit: { accepted in
+            UploadReview(plan: proposal, existing: false, runner: model.manager.name) { confirmation = nil } submit: { accepted in
                 confirmation = nil
                 start(accepted)
             }
@@ -243,7 +241,7 @@ private struct UploadReview: View {
 struct DistributionDetail: View {
     let run: DistributionRun
     let model: DashboardWindowModel
-    let host: PairedMac
+    let manager: ManagerSource
     let present: (RunPlan) -> Void
     @State private var confirmation: ArchivePlan?
     @State private var busy = false
@@ -252,11 +250,11 @@ struct DistributionDetail: View {
     var body: some View {
         let env = run.plan.environment
         Form {
-            ArchiveDetails(run: run, signingMac: host.name) {
-                _ = try await model.pairing.distribution(.cancel(run.id), on: host)
+            ArchiveDetails(run: run, signingMac: manager.name) {
+                _ = try await manager.distribution(.cancel(run.id))
                 model.refresh()
             } loadOutput: {
-                let report = try await model.pairing.distribution(.output(run.id), on: host)
+                let report = try await manager.distribution(.output(run.id))
                 guard let output = report.output else { throw HostLinkError.unexpectedReply }
                 return output
             }
@@ -275,7 +273,7 @@ struct DistributionDetail: View {
         }
         .formStyle(.grouped).textSelection(.enabled)
         .sheet(item: $confirmation) { plan in
-            UploadReview(plan: plan, existing: true, runner: host.name) { confirmation = nil } submit: { proposal in
+            UploadReview(plan: plan, existing: true, runner: manager.name) { confirmation = nil } submit: { proposal in
                 confirmation = nil
                 perform(.upload(proposal.id, proposal.delivery))
             }
@@ -288,7 +286,7 @@ struct DistributionDetail: View {
         Task {
             defer { busy = false }
             do {
-                _ = try await model.pairing.distribution(request, on: host)
+                _ = try await manager.distribution(request)
                 issue = nil
                 model.refresh()
             } catch { issue = error.localizedDescription }

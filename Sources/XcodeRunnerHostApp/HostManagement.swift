@@ -294,13 +294,7 @@ final class HostManagement {
                             try await reply(.refused("Only paired dashboards can read run history."))
                             return
                         }
-                        var report = await settings.operations.history.report()
-                        let deliveries = await settings.distribution.history(settings: settings)
-                        if !deliveries.isEmpty { report.distributions = deliveries }
-                        if let warning = await settings.distribution.issue {
-                            report.warning = [report.warning, warning].compactMap { $0 }.joined(separator: " ")
-                        }
-                        try await reply(.runs(report))
+                        try await reply(.runs(settings.runReport()))
                     case .runners(let request):
                         guard role == .manager, let github = await self.settings?.github else {
                             try await reply(.refused(role == .manager

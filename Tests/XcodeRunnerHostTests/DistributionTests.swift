@@ -426,7 +426,7 @@ struct DistributionTests {
         let dashboard = PairedMacs(store: store, name: "Dashboard", role: .dashboard, browses: false)
         defer { listener.cancel(); await dashboard.shutDown() }
         await dashboard.checkStatus(of: mac.id, at: endpoint)
-        let model = ArchiveModel(host: mac, pairing: dashboard)
+        let model = ArchiveModel(manager: .remote(dashboard, mac))
         model.repository = proposal.environment.id
         try await waitUntil { model.isPrepared }
         #expect(model.plan == proposal)

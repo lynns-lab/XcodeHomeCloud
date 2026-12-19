@@ -316,7 +316,8 @@ private final class SigningModel: Identifiable {
     func start(_ model: OverviewModel) {
         read.start { [weak self] in
             do {
-                let report = try await model.manager.distributionReport()
+                guard model.localManager == nil else { return }
+                let report = try await model.manager.distribution(.list)
                 try Task.checkCancellation()
                 self?.remote = report
                 self?.error = nil
@@ -338,7 +339,7 @@ private struct RepositorySigningView: View {
             else if model.localManager != nil || signing.remote != nil {
                 SigningView(repository: repository, settings: model.localManager,
                             remote: signing.remote?.environments.first { $0.id == repository.id }) { request in
-                    signing.remote = try await model.manager.distributionReport(request)
+                    signing.remote = try await model.manager.distribution(request)
                 }
             } else if signing.read.isRunning {
                 ProgressView()

@@ -156,10 +156,10 @@ final class DashboardJobs: NSObject {
         jobs.removeAll()
     }
 
-    func trimCompleted(for host: PairedMac, report: RunReport) {
+    func trimCompleted(for submitter: UUID, report: RunReport) {
         let ids = Set(report.runs.map(\.id))
         removeJobs { job in
-            guard job.host.id == host.id else { return false }
+            guard job.id.dashboard == submitter else { return false }
             if ids.contains(job.id) {
                 job.appeared = true
                 return false
@@ -356,17 +356,15 @@ final class DashboardJob: Identifiable {
 }
 
 struct NewRunView: View {
-    let host: PairedMac
     @State var plan: RunPlan
-    let pairing: PairedMacs
     let archive: ArchiveModel
     let archived: (UUID) -> Void
-    let finish: (RunPlan?) -> Void
+    let finish: (RunPlan?) throws -> Void
     @State private var busy = false
     @State private var error: String?
 
     private var environments: [RepositoryEnvironmentSelection] {
-        let repositories = pairing.answer(of: host.id)?.github.environmentRepositories(in: .privateRunners) ?? []
+        let repositories = archive.manager.currentGitHub?.environmentRepositories(in: .privateRunners) ?? []
         return repositories.map(RepositoryEnvironmentSelection.init)
     }
 
@@ -388,7 +386,7 @@ struct NewRunView: View {
             }
             if plan.action == .archive {
                 ArchiveComposer(model: archive, finish: { id in
-                    if let id { archived(id) } else { finish(nil) }
+                    if let id { archived(id) } else { cancel() }
                 }, busy: $busy, initial: plan.archiveRepository)
             } else {
                 Form {
@@ -429,21 +427,25 @@ struct NewRunView: View {
                     Text("Only use trusted code. The runner and checkout get this repository’s XcodeHomeRunner values. Runs with secrets return logs only, without result bundles or artifacts.")
                         .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
-                Text("This sends the current Git checkout, including uncommitted changes and unignored new files, to a runner managed by \(host.name).")
+                Text("This sends the current Git checkout, including uncommitted changes and unignored new files, to a runner managed by \(archive.manager.name).")
                     .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 if let error { Label(error, systemImage: "exclamationmark.triangle").foregroundStyle(.red) }
                 HStack {
                     Spacer()
-                    Button("Cancel", role: .cancel) { finish(nil) }.keyboardShortcut(.cancelAction)
+                    Button("Cancel", role: .cancel) { cancel() }.keyboardShortcut(.cancelAction)
                     Button("Start \(plan.action.rawValue.capitalized)") {
                         do {
                             _ = try plan.invocation()
-                            finish(plan)
+                            try finish(plan)
                         } catch { self.error = error.localizedDescription }
                     }.keyboardShortcut(.defaultAction).disabled(plan.source == nil || unavailable != nil)
                 }
             }
         }.padding(24).frame(width: 510)
+    }
+
+    private func cancel() {
+        do { try finish(nil) } catch { self.error = error.localizedDescription }
     }
 
     private func chooseSource() {
@@ -607,7 +609,7 @@ final class ResultFolder {
 
 struct RunResultsView: View {
     let run: HostRun
-    let host: PairedMac
+    let submitter: UUID
     let job: DashboardJob?
     let result: RunResults?
     let rerun: (RunPlan) -> Void
@@ -616,11 +618,11 @@ struct RunResultsView: View {
 
     var body: some View {
         Section("Results") {
-            if error == nil, let instructions = run.stopInstructions(for: host.id, hasDashboardJob: job != nil, local: local) {
+            if error == nil, let instructions = run.stopInstructions(for: submitter, hasDashboardJob: job != nil, local: local) {
                 Text(instructions).foregroundStyle(.secondary)
             }
-            if run.id.dashboard != host.id {
-                Text("Logs and result files stay on \(run.submittingMac(for: host.id)).").foregroundStyle(.secondary)
+            if run.id.dashboard != submitter {
+                Text("Logs and result files stay on \(run.submittingMac(for: submitter)).").foregroundStyle(.secondary)
             } else {
                 if let plan = job?.plan ?? local?.plan, job?.task == nil {
                     Button("Run Again…", systemImage: "arrow.clockwise") { rerun(plan) }

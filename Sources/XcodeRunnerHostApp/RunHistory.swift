@@ -122,6 +122,18 @@ struct InterruptedWork {
     }
 }
 
+extension HostSettingsModel {
+    func runReport() async -> RunReport {
+        var report = await operations.history.report()
+        let deliveries = distribution.history(settings: self)
+        if !deliveries.isEmpty { report.distributions = deliveries }
+        if let warning = distribution.issue {
+            report.warning = [report.warning, warning].compactMap { $0 }.joined(separator: " ")
+        }
+        return report
+    }
+}
+
 /// Only the manager records a submission, including attempts that move between workers.
 @MainActor
 final class RunHistory {

@@ -455,7 +455,6 @@ final class DashboardWindowModel {
     private(set) var runnerSamples: [RunnerMacStatus]?
     private var inventorySession: UUID?
     private(set) var inventoryFailure: String?
-    private var localHistory: RunReport?
     @ObservationIgnored var addRunner: () -> Void = {}
     @ObservationIgnored private var pairingObservation: WindowObservation?
     @ObservationIgnored private var windowObservation: WindowObservation?
@@ -464,10 +463,9 @@ final class DashboardWindowModel {
     private let managerSettings = RefreshTask()
     private let history = RefreshTask()
 
-    init(settings: HostSettingsModel, pane: HostPane = .overview) {
+    init(settings: HostSettingsModel, pane: HostPane? = nil) {
         pairing = settings.managedMacs
-        self.pane = .settings(pane)
-        localHistory = RunReport(runs: [])
+        self.pane = pane.map(DashboardPage.settings) ?? .runs
         use(.local(settings))
     }
 
@@ -485,9 +483,7 @@ final class DashboardWindowModel {
         }
     }
 
-    // The dashboard still has its own toolbar and shortcuts while it waits for a pairing.
-    var showsRuns: Bool { pairing.role == .dashboard }
-    var autosaveName: String { showsRuns ? "XcodeHomeRunnerDashboard" : "XcodeHomeRunnerSettings" }
+    let autosaveName = "XcodeHomeRunnerDashboard"
 
     private func use(_ manager: ManagerSource?) {
         panes = manager.map { source in
@@ -551,9 +547,9 @@ final class DashboardWindowModel {
     private func updateReads() {
         guard let manager, let panes else { return }
         let host = manager.remoteHost
-        if let host, host != pairing.dashboardHost { return }
+        guard manager.isCurrent else { return }
         defer {
-            if shownPane == .runs, let host { browser.start(pairing: pairing, manager: host) }
+            if shownPane == .runs { browser.start(manager: manager, jobs: pairing.dashboardJobs) }
             else { browser.stop() }
         }
         guard let address = manager.location else {
@@ -580,7 +576,9 @@ final class DashboardWindowModel {
                 }
             }
             panes.startRotation()
-            manager.pollHistory(history, browser: browser) { [weak self] in self?.localHistory = $0 }
+            history.poll(every: .seconds(4)) { [browser, pairing] in
+                await browser.readHistory(from: manager, jobs: pairing.dashboardJobs)
+            }
         }
         panes.select(settingsPane)
     }
@@ -607,7 +605,7 @@ final class DashboardWindowModel {
     }
 
     var runnerHistory: RunReport {
-        localHistory ?? browser.runnerHistory(jobs: pairing.dashboardJobs.jobs)
+        browser.runnerHistory(jobs: pairing.dashboardJobs.jobs)
     }
 
     var shownPane: DashboardPage {
@@ -622,8 +620,7 @@ final class DashboardWindowModel {
         let live = inventory(for: manager.pairingID)
         let activity = manager.activity(sample: live?.first)
         func pane(_ page: DashboardPage) -> DashboardPane { DashboardPane(host: manager.pairingID, pane: page) }
-        var general: [SidebarRow] = []
-        if showsRuns { general.append(SidebarRow(pane: pane(.runs), title: "Runs", icon: .symbol("play.rectangle"))) }
+        var general = [SidebarRow(pane: pane(.runs), title: "Runs", icon: .symbol("play.rectangle"))]
         for item in [HostPane.environments, .overview] {
             general.append(SidebarRow(pane: pane(.settings(item)), title: item.title(in: manager), icon: item.icon))
         }
@@ -689,7 +686,6 @@ final class DashboardSplitViewController: PaneSplitViewController, NavigationSta
     private var animate: Bool { !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
 
     override func didSelect(_ controller: NSViewController) {
-        guard model.showsRuns else { return }
         if let runSheet { dismiss(runSheet) }
         displayedJob = nil
         navigation = controller as? NavigationStackController
@@ -705,8 +701,7 @@ final class DashboardSplitViewController: PaneSplitViewController, NavigationSta
         case .settings(.runners): return hosting(RunnersView(model: model, manager: manager))
         case .settings(.environments): return EnvironmentsController(model: panes.environments)
         case .runs:
-            guard let host = manager.remoteHost else { return OverviewViewController(model: panes.overview) }
-            let root = runsPage(host: host, browser: model.browser, selection: nil)
+            let root = runsPage(manager: manager, browser: model.browser, selection: nil)
             let stack = NavigationStackController(rootViewController: root)
             stack.delegate = self
             runStack = stack
@@ -725,12 +720,12 @@ final class DashboardSplitViewController: PaneSplitViewController, NavigationSta
         return controller
     }
 
-    private func runsPage(host: PairedMac, browser: RunBrowser, selection: HostRun.ID?) -> NSViewController {
-        hosting(RunsView(model: model, host: host, browser: browser, selection: selection) { [weak self] run in
+    private func runsPage(manager: ManagerSource, browser: RunBrowser, selection: HostRun.ID?) -> NSViewController {
+        hosting(RunsView(model: model, manager: manager, browser: browser, selection: selection) { [weak self] run in
             self?.showRun(run)
         } showAction: { [weak self] selection in
             guard let self else { return }
-            let detail = hosting(ActionsView(model: model, host: host, page: browser.actionPage(for: selection)))
+            let detail = hosting(ActionsView(model: model, manager: manager, page: browser.actionPage(for: selection)))
             navigation?.pushViewController(detail, animated: animate)
         } present: { [weak self] plan in
             self?.presentRun(plan)
@@ -743,19 +738,20 @@ final class DashboardSplitViewController: PaneSplitViewController, NavigationSta
 
     // Both pages are on screen during a swipe, so the window owns the one draft for either page.
     private func presentRun(_ plan: RunPlan) {
-        guard let host = pairing.dashboardHost, let runs, runSheet == nil else { return }
+        guard let manager = model.manager, let runs, runSheet == nil else { return }
         // Dismissal can deliver didEndSheet synchronously, so select the new run first.
-        let archive = ArchiveModel(host: host, pairing: pairing)
-        let sheet = NSHostingController(rootView: NewRunView(host: host, plan: plan, pairing: pairing, archive: archive, archived: { [weak self] id in
-            guard let self, let sheet = runSheet, pairing.dashboardHost?.id == host.id else { return }
+        let archive = ArchiveModel(manager: manager)
+        let sheet = NSHostingController(rootView: NewRunView(plan: plan, archive: archive, archived: { [weak self] id in
+            guard let self, let sheet = runSheet, model.browser === runs, manager.isCurrent else { return }
             showSubmission(.distribution(id), in: runs)
             dismiss(sheet)
         }) { [weak self] plan in
             guard let self, let sheet = runSheet else { return }
-            defer { dismiss(sheet) }
-            guard let plan, !pairing.isShuttingDown, pairing.dashboardHost?.id == host.id else { return }
-            let job = pairing.dashboardJobs.submit(plan, to: host)
-            showSubmission(.mac(job.id), in: runs)
+            if let plan, !pairing.isShuttingDown, model.browser === runs, manager.isCurrent {
+                let job = try manager.submit(plan, jobs: pairing.dashboardJobs)
+                showSubmission(.mac(job.id), in: runs)
+            }
+            dismiss(sheet)
         })
         presentAsSheet(sheet)
     }
@@ -767,15 +763,15 @@ final class DashboardSplitViewController: PaneSplitViewController, NavigationSta
     }
 
     func openRun(_ id: HostRun.ID?) {
-        guard model.showsRuns, let host = pairing.dashboardHost else { return }
-        if let id, id.dashboard != host.id { return }
+        guard let manager = model.manager else { return }
+        if let id, id.dashboard != manager.submitterID { return }
         model.browser.showSubmission(id.map(RunBrowser.ID.mac))
         showRuns()
     }
 
     func showRun(_ run: HostRun) {
-        guard let host = pairing.dashboardHost, let runs else { return }
-        let detail = runsPage(host: host, browser: runs, selection: run.id)
+        guard let manager = model.manager, let runs else { return }
+        let detail = runsPage(manager: manager, browser: runs, selection: run.id)
         detail.title = run.title
         navigation?.pushViewController(detail, animated: animate)
     }
@@ -832,7 +828,7 @@ final class DashboardSplitViewController: PaneSplitViewController, NavigationSta
 
     override func viewWillAppear() {
         super.viewWillAppear()
-        if model.showsRuns { updateToolbar() }
+        updateToolbar()
     }
 
     private static let visibilityNotifications = [
@@ -841,7 +837,6 @@ final class DashboardSplitViewController: PaneSplitViewController, NavigationSta
 
     override func viewDidAppear() {
         super.viewDidAppear()
-        guard model.showsRuns else { return }
         for name in Self.visibilityNotifications {
             NotificationCenter.default.addObserver(self, selector: #selector(updateDisplayedJob(_:)), name: name, object: view.window)
         }
@@ -870,7 +865,7 @@ final class DashboardSplitViewController: PaneSplitViewController, NavigationSta
         }
         displayedJob = pairing.dashboardJobs.jobs.first { $0.id == id }
         // A delivered notification can outlive the local job across launches.
-        if displayedJob == nil, id.dashboard == pairing.dashboardHost?.id {
+        if displayedJob == nil, id.dashboard == model.manager?.submitterID {
             pairing.dashboardJobs.notifications?.remove(for: id)
         }
     }
@@ -922,13 +917,13 @@ final class DashboardSplitViewController: PaneSplitViewController, NavigationSta
         return item
     }()
 
-    override var navigationItems: [NSToolbarItem] { model.showsRuns ? [back, forward] : [] }
-    override var actionItems: [NSToolbarItem] { model.showsRuns ? [newRun, refresh, filter, search] : [] }
+    override var navigationItems: [NSToolbarItem] { [back, forward] }
+    override var actionItems: [NSToolbarItem] { [newRun, refresh, filter, search] }
 
     private func updateToolbar() {
         if let navigation, transitioning === navigation { return }
         title = detailTitle ?? model.title
-        let host = pairing.dashboardHost
+        let host = model.manager
         let workflow = navigation?.topViewController as? NSHostingController<ActionsView>
         let subtitle = workflow?.rootView.currentSource?.repository.fullName ?? host?.name
         viewIfLoaded?.window?.subtitle = navigation != nil || model.shownPane == .settings(.runners) ? subtitle ?? "" : ""
@@ -977,9 +972,9 @@ final class DashboardSplitViewController: PaneSplitViewController, NavigationSta
         switch item.action {
         case #selector(goBack): back.isEnabled
         case #selector(goForward): forward.isEnabled
-        case #selector(refreshPage): model.showsRuns && !refresh.isHidden && refresh.isEnabled
-        case #selector(startRun): model.showsRuns && !newRun.isHidden && runSheet == nil
-        case #selector(findRuns): model.showsRuns && !search.isHidden
+        case #selector(refreshPage): !refresh.isHidden && refresh.isEnabled
+        case #selector(startRun): !newRun.isHidden && runSheet == nil
+        case #selector(findRuns): !search.isHidden
         default: super.validateMenuItem(item)
         }
     }
@@ -991,7 +986,6 @@ final class DashboardSplitViewController: PaneSplitViewController, NavigationSta
     static func forwardCommand() -> NSMenuItem { .init(title: "Forward", action: #selector(goForward), keyEquivalent: "]") }
 
     override var windowCommands: [NSMenuItem] {
-        guard model.showsRuns else { return super.windowCommands }
         return super.windowCommands + [Self.newRunCommand(), Self.refreshCommand(), Self.findCommand(), Self.backCommand(), Self.forwardCommand()]
     }
 

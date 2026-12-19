@@ -536,7 +536,7 @@ struct HostPairingTests {
         let window = DashboardWindowModel(pairing: pairing)
         let browser = window.browser
         browser.source = .github
-        browser.start(pairing: pairing, manager: shown)
+        browser.start(manager: .remote(pairing, shown), jobs: pairing.dashboardJobs)
         defer { browser.stop() }
         let sources = ActionsView.Source.selected(in: pairing.settings(of: shown.id)?.github)
         let source = try #require(sources.first)
@@ -608,7 +608,7 @@ struct HostPairingTests {
         window.stop()
         pairing.browsingStateChanged(.ready)
         await pairing.checkStatus(of: shown.id, at: server.endpoint)
-        browser.start(pairing: pairing, manager: shown)
+        browser.start(manager: .remote(pairing, shown), jobs: pairing.dashboardJobs)
         defer { browser.stop() }
         let id = RunBrowser.ID.github(source.id, 42)
         try await waitUntil { browser.actionPages[id]?.details.jobs?.first?.id == 1 }
@@ -684,7 +684,7 @@ struct HostPairingTests {
         await browser.watchActions(sources) { _ in throw HostSettingsError("Unavailable") }
 
         pairing.browsingStateChanged(.waiting(.posix(.ENETDOWN)))
-        browser.start(pairing: pairing, manager: shown)
+        browser.start(manager: .remote(pairing, shown), jobs: pairing.dashboardJobs)
         defer { browser.stop() }
         #expect(browser.history(in: sources).rows.count == 2)
         #expect(browser.actionErrors(in: sources).count == 2)
@@ -859,11 +859,11 @@ struct HostPairingTests {
         let window = DashboardWindowModel(settings: manager, pane: .environments)
         let panes = try #require(window.panes)
         #expect(panes.overview.localManager === manager)
-        #expect(window.sidebarGroups.first?.rows.map(\.title) == ["Environments", "Settings"])
+        #expect(window.sidebarGroups.first?.rows.map(\.title) == ["Runs", "Environments", "Settings"])
         _ = NSApplication.shared
         let content = DashboardSplitViewController(model: window)
-        #expect(content.windowCommands.map(\.title) == ["Save", "Show Sidebar"])
-        #expect(content.actionItems.isEmpty && content.navigationItems.isEmpty)
+        #expect(content.windowCommands.map(\.title).contains("New Run…"))
+        #expect(content.actionItems.contains { $0.itemIdentifier.rawValue == "newRun" })
         panes.environments.selectedEnvironment = .shared(.environment)
         window.start()
         defer { window.stop() }
@@ -2499,7 +2499,7 @@ struct HostPairingTests {
         other.finishedAt = .now
         let external = RunReport(runs: [cli, other])
         browser.show(external, selectionAtRequest: .initial)
-        jobs.trimCompleted(for: host, report: external)
+        jobs.trimCompleted(for: host.id, report: external)
         #expect(dashboard.runMenu.icon == .idle)
         for item in browser.history(in: [], jobs: jobs.jobs).rows { #expect(!item.row.isUnopenedFailure) }
 
@@ -2515,7 +2515,7 @@ struct HostPairingTests {
         run.finishedAt = .now
         let report = RunReport(runs: [cli, other, run])
         await job.task?.value
-        jobs.trimCompleted(for: host, report: report)
+        jobs.trimCompleted(for: host.id, report: report)
         browser.show(report, selectionAtRequest: .initial)
         #expect(dashboard.runMenu.inProgress.isEmpty)
         #expect(dashboard.runMenu.icon == .failure)
@@ -2535,7 +2535,7 @@ struct HostPairingTests {
         #expect(history.current?.row.isUnopenedFailure == false)
         #expect(dashboard.runMenu.icon == .idle && dashboard.runMenu.failures.isEmpty)
         #expect(browser.history(in: [], jobs: jobs.jobs).current?.row.status == "Interrupted")
-        jobs.trimCompleted(for: host, report: external)
+        jobs.trimCompleted(for: host.id, report: external)
         #expect(jobs.jobs.isEmpty)
     }
 
@@ -2595,7 +2595,7 @@ struct HostPairingTests {
         if submission == .archive {
             sheet.rootView.archived(UUID())
         } else {
-            sheet.rootView.finish(submission.map { RunPlan(action: $0, scheme: "Next") })
+            try sheet.rootView.finish(submission.map { RunPlan(action: $0, scheme: "Next") })
         }
         try await waitUntil { window.attachedSheet == nil }
         if submission == .build {
@@ -4188,7 +4188,7 @@ struct HostPairingTests {
         let shown = PairedMac(pairing: HostPairing(id: UUID(), name: "Manager", key: Data(count: 32)), hostID: UUID())
         let pairing = try pairedDashboard(host: shown)
         defer { await pairing.shutDown() }
-        let archive = ArchiveModel(host: shown, pairing: pairing)
+        let archive = ArchiveModel(manager: .remote(pairing, shown))
         archive.refresh()
         archive.stop()
         #expect(!archive.fetching)
@@ -6350,7 +6350,7 @@ struct HostPairingTests {
         await job.task?.value
         let report = await host.operations.history.report()
         #expect(report.runs.first(where: { $0.id == job.id })?.state == .succeeded)
-        jobs.trimCompleted(for: shown, report: report)
+        jobs.trimCompleted(for: shown.id, report: report)
         let issue = try #require(job.issue)
         #expect(issue.contains("InfoAlias"))
         #expect(center.posted.map(\.id) == [job.id])
