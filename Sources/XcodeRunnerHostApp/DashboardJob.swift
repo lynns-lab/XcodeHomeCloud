@@ -505,7 +505,9 @@ final class ResultFolder {
     let folder: URL
     let failed: Bool
     private(set) var result: Result<ResultFolderView.Contents, ResultFolderView.ReadFailure>?
+    private(set) var openFailure: String?
     private let read = RefreshTask()
+    var isLoading: Bool { result == nil && read.isRunning }
 
     init(folder: URL, failed: Bool) {
         self.folder = folder
@@ -514,11 +516,16 @@ final class ResultFolder {
 
     func stop() { read.stop() }
 
+    func open(_ file: URL, using openFile: (URL) -> Bool = NSWorkspace.shared.open) {
+        if !openFile(file) { openFailure = "Could not open \(file.lastPathComponent)." }
+    }
+
     func refresh() {
         read.start { [weak self, folder, failed] in
             do {
                 let contents = try await ResultFolderView.contents(of: folder, failed: failed)
                 try Task.checkCancellation()
+                self?.openFailure = nil
                 self?.result = .success(contents)
             } catch {
                 if !Task.isCancelled { self?.result = .failure(.init(error)) }
@@ -574,7 +581,6 @@ struct ResultFolderView: View {
     let model: ResultFolder
     private var folder: URL { model.folder }
     typealias Contents = (files: [URL], issues: [String], workflow: WorkflowSummary?)
-    @State private var openFailure: String?
 
     enum ReadFailure: Error, Equatable {
         case missing
@@ -594,7 +600,7 @@ struct ResultFolderView: View {
 
     var body: some View {
         if case .success(let contents) = model.result {
-            if let openFailure { Text(openFailure) }
+            if let openFailure = model.openFailure { Text(openFailure) }
             if let workflow = contents.workflow {
                 LabeledContent("Workflow", value: workflow.status.capitalized)
                 ForEach(workflow.jobs.enumerated(), id: \.offset) { _, job in
@@ -621,7 +627,7 @@ struct ResultFolderView: View {
             ForEach(contents.files, id: \.self) { file in
                 Button(file.lastPathComponent, systemImage: file.pathExtension == "log" ? "doc.text" : "folder") {
                     if file.lastPathComponent == "artifacts" { NSWorkspace.shared.activateFileViewerSelecting([file]) }
-                    else if !NSWorkspace.shared.open(file) { openFailure = "Could not open \(file.lastPathComponent)." }
+                    else { model.open(file) }
                 }
             }
         }
@@ -635,11 +641,11 @@ struct ResultFolderView: View {
                     Text("Couldn’t read the results folder. \(reason)")
                 }
                 Button("Show in Finder", systemImage: "folder") { NSWorkspace.shared.activateFileViewerSelecting([folder]) }
-            } else {
+            } else if model.isLoading {
                 ProgressView().controlSize(.small)
             }
             if case .failure = model.result {
-                Button("Check Again") { openFailure = nil; model.refresh() }
+                Button("Check Again") { model.refresh() }
             }
         }
     }

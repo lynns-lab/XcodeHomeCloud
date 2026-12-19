@@ -4480,6 +4480,10 @@ struct HostPairingTests {
         let folder = URL.temporaryDirectory.appending(path: UUID().uuidString)
         let model = ResultFolder(folder: folder, failed: true)
         model.refresh()
+        #expect(model.isLoading)
+        model.stop()
+        #expect(!model.isLoading)
+        model.refresh()
         try await waitUntil { model.result != nil }
         #expect(throws: ResultFolderView.ReadFailure.missing) { try model.result?.get() }
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -4491,6 +4495,11 @@ struct HostPairingTests {
         let restored = try #require(try model.result?.get())
         #expect(restored.files.map(\.lastPathComponent) == ["xcodebuild.log"])
         #expect(restored.issues == Array(repeating: "error: Build failed", count: 5))
+
+        model.open(log) { _ in false }
+        #expect(model.openFailure == "Could not open xcodebuild.log.")
+        model.refresh()
+        try await waitUntil { model.openFailure == nil }
 
         try FileManager.default.removeItem(at: folder)
         model.refresh()
