@@ -987,6 +987,94 @@ struct HostPairingTests {
         #expect(pairing.macsManaged(by: shown.id).paneMessage == nil)
     }
 
+    @Test func aGrantOpensTheGroupOfflineWithoutChangingTheCommandLineDestination() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let host = managedMac(named: "Studio", at: root)
+        let runner = managedMac(named: "Mini", at: root.appending(path: "Mini"))
+        let mac = try await pair(host.managedMacs, with: runner.management)
+        let store = MemorySecretStore()
+        let dashboard = PairedMacs(store: store, name: "Mini", role: .dashboard, browses: false)
+        let window = DashboardWindowModel(pairing: dashboard, service: runner, pane: .mac)
+        let localPane = try #require(window.panes?.mac)
+        host.management.start()
+        defer {
+            window.stop()
+            await runner.management.shutDown()
+            await dashboard.shutDown()
+            await host.managedMacs.shutDown()
+            await host.management.shutDown()
+        }
+        #expect(window.manager?.waitingForGroup?.contains("Studio") == true)
+        try await waitUntil { runner.management.managementPort != nil }
+        await host.managedMacs.checkStatus(of: mac.id, at: try local(runner.management.managementPort))
+        let granted = try #require(runner.management.grantedHost)
+        try await waitUntil { window.manager?.remoteHost == granted }
+        #expect(store.read() == nil && dashboard.macs.isEmpty)
+        #expect(try RemoteOperationClient.pairedHost(in: dashboard) == nil)
+        #expect(try HostControl.destination(in: dashboard, runsHost: true) == nil)
+        dashboard.browsingStateChanged(.waiting(.posix(.ENETDOWN)))
+        window.start()
+        #expect(window.connectionFailure != nil && window.panes?.mac.isOnline == false)
+        #expect(window.sidebarGroups.last?.rows.map(\.title) == ["All Runners", "Studio", "Mini"])
+        #expect(window.inventory(for: granted.id)?.map(\.name) == ["Studio", "Mini"])
+        #expect(window.shownPane == .settings(.managedMac(mac.id)))
+        #expect(window.panes?.runner(mac.id) === localPane)
+        #expect(window.panes?.mac.removalCandidate == nil)
+        localPane.setPaused(true)
+        #expect(runner.isPaused)
+        dashboard.browsingStateChanged(.ready)
+        try await waitUntil { host.management.ports[granted.id] != nil }
+        await dashboard.checkStatus(of: granted.id, at: try local(host.management.ports[granted.id]))
+        try await waitUntil { window.browser.report != nil }
+        #expect(window.panes?.mac.isOnline == true && window.panes?.runner(mac.id) === localPane)
+        #expect(window.sidebarGroups.last?.rows.filter { $0.title == "Mini" }.count == 1)
+        runner.management.stopManagement()
+        try await waitUntil { window.panes?.mac === localPane }
+        #expect(dashboard.grantedHost == nil && dashboard.endpoint(for: granted) == nil)
+        await #expect(throws: HostLinkError.self) { try await dashboard.dashboardReply(.runs, from: granted) }
+    }
+
+    @Test(arguments: [true, false])
+    func dashboardPairingsSurviveAGrant(sameManager: Bool) async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let host = managedMac(named: "Studio", at: root)
+        let other = managedMac(named: "Studio", at: root.appending(path: "Other"))
+        let runner = managedMac(named: "Mini", at: root.appending(path: "Mini"))
+        let mac = try await pair(host.managedMacs, with: runner.management)
+        let store = MemorySecretStore()
+        let dashboard = PairedMacs(store: store, name: "Mini", role: .dashboard, browses: false)
+        let pairedHost = sameManager ? host : other
+        let old = try await pair(dashboard, with: pairedHost.management)
+        let original = store.read()
+        host.management.start()
+        defer {
+            await dashboard.shutDown()
+            await runner.management.shutDown()
+            await host.managedMacs.shutDown()
+            await host.management.shutDown()
+            await other.management.shutDown()
+        }
+        try await waitUntil { runner.management.managementPort != nil && pairedHost.management.ports[old.id] != nil }
+        await host.managedMacs.checkStatus(of: mac.id, at: try local(runner.management.managementPort))
+        let grant = try #require(runner.management.grantedHost)
+        let window = DashboardWindowModel(pairing: dashboard, service: runner)
+        #expect(window.manager?.remoteHost == (sameManager ? old : grant))
+        #expect(window.panes?.localRunner == mac.id)
+        #expect(try HostControl.destination(in: dashboard, runsHost: true) == old)
+        #expect(store.read() == original)
+        await dashboard.checkStatus(of: old.id, at: try local(pairedHost.management.ports[old.id]))
+        window.showPairedHost()
+        #expect(window.manager?.remoteHost == old)
+        #expect((window.panes?.localRunner != nil) == sameManager)
+        await dashboard.remove(old.id)
+        try await waitUntil { window.manager?.remoteHost == grant }
+        #expect(runner.management.grantedHost == grant && dashboard.dashboardHost == nil)
+        #expect(host.authorizesDashboard(grant.id))
+        #expect(try RemoteOperationClient.pairedHost(in: dashboard) == nil)
+    }
+
     @Test func aRunnerKeepsItsOwnPaneBeforeAndAfterTheManagersReply() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

@@ -44,6 +44,15 @@ enum HostPane: Hashable {
 extension ManagerSource {
     var name: String { remoteHost?.name ?? HostPane.macName }
     var managedBy: String? { localSettings?.management.manager?.name }
+    var waitingForGroup: String? {
+        guard let management = localSettings?.management, let manager = management.manager,
+              management.grantedHost == nil else { return nil }
+        if let mismatch = management.versionMismatches[manager.id] {
+            return mismatch.explanation(of: manager.name, for: .thisMac)
+        }
+        return "The group will appear after \(manager.name) connects to this Mac."
+    }
+
     func receivedFromManager(_ run: HostRun) -> Bool { localSettings?.management.manager?.id == run.id.dashboard }
     var pairingID: HostPairing.ID? { remoteHost?.id }
 
@@ -109,7 +118,7 @@ extension ManagerSource {
     var isCurrent: Bool {
         switch self {
         case .local: true
-        case .remote(let hosts, let host): hosts.dashboardHost == host
+        case .remote(let hosts, let host): hosts.dashboardDestination(host.id) == host
         }
     }
 

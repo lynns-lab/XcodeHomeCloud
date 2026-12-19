@@ -679,8 +679,8 @@ struct RunsView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            if let host = manager.managedBy {
-                Text("To see all runs in the group or start a new one, open XcodeHomeRunner on \(host).")
+            if let waiting = manager.waitingForGroup {
+                Text(waiting)
                     .foregroundStyle(.secondary).padding()
             }
             if !pending.isEmpty {
@@ -717,8 +717,7 @@ struct RunsView: View {
     @ViewBuilder private var noWorkflows: some View {
         let report = model.workflowSettings
         if let manager = report?.managerName {
-            ContentUnavailableView("Managed by \(manager)", systemImage: "desktopcomputer",
-                description: Text("Pair your dashboard with \(manager) to view GitHub Actions."))
+            ContentUnavailableView("Managed by \(manager)", systemImage: "desktopcomputer")
         } else if report == nil {
             if model.connectionFailure != nil {
                 ContentUnavailableView("GitHub Actions unavailable", systemImage: "network.slash")

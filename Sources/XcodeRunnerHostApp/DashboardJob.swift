@@ -106,10 +106,9 @@ final class DashboardJobs: NSObject {
         return job
     }
 
-    func keepJobs(for host: PairedMac?) {
-        let local = localService?.hostID
-        removeJobs { $0.id.dashboard != local && $0.id.dashboard != host?.id && $0.task == nil }
-        for job in jobs where job.id.dashboard != local && job.id.dashboard != host?.id {
+    func keepJobs(for submitters: Set<UUID>) {
+        removeJobs { !submitters.contains($0.id.dashboard) && $0.task == nil }
+        for job in jobs where !submitters.contains(job.id.dashboard) {
             job.stop()
             Task { [weak self] in
                 await job.finish()

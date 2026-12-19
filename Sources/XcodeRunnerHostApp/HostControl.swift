@@ -1125,8 +1125,12 @@ struct HostControl: AsyncParsableCommand {
 
     /// Resolve once per command so a pairing change cannot redirect the second half of an operation.
     @MainActor static func destination() throws -> PairedMac? {
-        if let host = try RemoteOperationClient.pairedHost(installation: HostInstallation()) { return host }
-        guard runsHost else { throw HostSettingsError("Pair a host in XcodeHomeRunner first.") }
+        try destination(in: PairedMacs(dashboardOf: HostInstallation(), browses: false), runsHost: runsHost)
+    }
+
+    @MainActor static func destination(in dashboard: PairedMacs, runsHost: @autoclosure () -> Bool) throws -> PairedMac? {
+        if let host = try RemoteOperationClient.pairedHost(in: dashboard) { return host }
+        guard runsHost() else { throw HostSettingsError("Pair a host in XcodeHomeRunner first.") }
         return nil
     }
 

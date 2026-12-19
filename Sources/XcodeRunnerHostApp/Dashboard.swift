@@ -38,10 +38,10 @@ struct RunMenu {
         return inProgress.isEmpty ? .idle : .active
     }
 
-    @MainActor init(jobs: [DashboardJob], pairingID: HostPairing.ID?, localID: UUID?) {
+    @MainActor init(jobs: [DashboardJob], submitters: Set<UUID>) {
         var active: [Item] = []
         var unopened: [Item] = []
-        for job in jobs where (job.id.dashboard == pairingID || job.id.dashboard == localID) && job.plan.action != .archive {
+        for job in jobs where submitters.contains(job.id.dashboard) && job.plan.action != .archive {
             guard job.task != nil || job.isUnopenedFailure else { continue }
             let item = Item(id: job.id, title: job.title, status: job.status)
             if job.isUnopenedFailure { unopened.append(item) }
@@ -76,7 +76,7 @@ struct RunMenu {
 }
 
 extension PairedMacs {
-    var runMenu: RunMenu { RunMenu(jobs: dashboardJobs.jobs, pairingID: dashboardHost?.id, localID: dashboardJobs.localService?.hostID) }
+    var runMenu: RunMenu { RunMenu(jobs: dashboardJobs.jobs, submitters: submitters) }
 
     func observeStatusButton(_ button: NSButton) -> PortableObservationTracking.Token {
         withPortableContinuousObservation { [weak self, weak button] _ in
@@ -475,7 +475,7 @@ final class DashboardWindowModel {
         self.login = login
         localPane = service.map(MacPaneModel.init(settings:))
         self.pane = pane.map(DashboardPage.settings) ?? .runs
-        pairing.dashboardJobs.localService = service?.management
+        service?.management.attachDashboard(pairing)
         pairingObservation = WindowObservation { [weak self] in self?.updateManager() }
     }
 
@@ -484,12 +484,22 @@ final class DashboardWindowModel {
         return manager?.localSettings?.managedMacs ?? pairing
     }
 
-    private var matchingRunner: UUID? {
-        guard let service, let host = pairing.dashboardHost else { return nil }
-        return pairing.macsManaged(by: host.id).localRunner(service.management)
+    private var groupHost: PairedMac? {
+        guard let service else { return pairing.dashboardHost }
+        // Keep the old submitter ID and its local results when it belongs to this manager.
+        if let paired = pairing.dashboardHost, !paired.pairing.needsPairing,
+           pairing.macsManaged(by: paired.id).localRunner(service.management) != nil {
+            return paired
+        }
+        return pairing.grantedHost
     }
 
-    var canPairHost: Bool { service == nil || service?.management.manager != nil }
+    func showGroup() {
+        destination = .automatic
+        updateManager()
+        pane = .runs
+    }
+
     var showingPairedHost: Bool { manager?.remoteHost != nil }
 
     func showPairedHost() {
@@ -509,7 +519,7 @@ final class DashboardWindowModel {
     func showSubmitter(_ id: UUID) -> Bool {
         if service?.management.hostID == id {
             destination = .local
-        } else if pairing.dashboardHost?.id == id {
+        } else if pairing.dashboardDestination(id) != nil {
             destination = .paired(id)
         } else {
             return false
@@ -519,26 +529,26 @@ final class DashboardWindowModel {
     }
 
     private func updateManager() {
-        let host = pairing.dashboardHost
         if managementID != service?.management.manager?.id {
             managementID = service?.management.manager?.id
             destination = .automatic
         }
-        let runner = matchingRunner
-        let remote: Bool
+        let host: PairedMac?
         switch destination {
-        case .automatic: remote = service == nil || runner != nil
-        case .local: remote = false
+        case .automatic: host = groupHost
+        case .local: host = nil
         case .paired(let id):
-            guard host?.id == id else {
+            guard let paired = pairing.dashboardDestination(id) else {
                 destination = .automatic
                 updateManager()
                 return
             }
-            remote = true
+            host = paired
         }
-        let source: ManagerSource? = remote ? host.map { .remote(pairing, $0) } : service.map(ManagerSource.local)
-        let localRunner = remote ? runner : nil
+        let source = host.map { ManagerSource.remote(pairing, $0) } ?? service.map(ManagerSource.local)
+        let localRunner = host.flatMap { host in
+            service.flatMap { pairing.macsManaged(by: host.id).localRunner($0.management) }
+        }
         // A notification can select the remote run before the first runner list arrives.
         // Learning which runner is local must not replace the browser or its selection.
         if manager?.remoteHost == source?.remoteHost, (manager == nil) == (source == nil) {
@@ -560,7 +570,7 @@ final class DashboardWindowModel {
                         addRunner: { [weak self] in self?.addRunner() }, select: { [weak self] in self?.pane = $0 })
         }
         if wasLocal, let localRunner { pane = .settings(.managedMac(localRunner)) }
-        if wasLocal, !remote { pane = .settings(.mac) }
+        if wasLocal, host == nil { pane = .settings(.mac) }
         if windowObservation != nil { startLocalSlots() }
     }
 
@@ -583,8 +593,8 @@ final class DashboardWindowModel {
     func start() {
         guard windowObservation == nil else { return }
         if pairing.dashboardUpdates == nil {
-            managerSettings.poll { [pairing] in
-                if let host = pairing.dashboardHost { await pairing.refresh(host.id) }
+            managerSettings.poll { [weak self, pairing] in
+                if let host = self?.manager?.remoteHost ?? pairing.dashboardHost { await pairing.refresh(host.id) }
             }
         }
         startLocalSlots()
@@ -691,8 +701,17 @@ final class DashboardWindowModel {
     func inventory(for host: UUID?) -> [RunnerMacStatus]? {
         guard let manager, manager.pairingID == host else { return nil }
         var inventory = manager.inventory(samples: runnerSamples, session: inventorySession, failed: inventoryFailure != nil)
-        if let service, let id = panes?.localRunner, let index = inventory?.firstIndex(where: { $0.id == id }) {
-            inventory?[index] = RunnerMacStatus(id: id, name: service.management.name, slots: service.runnerSlots, publicVM: service.publicVM)
+        if let service, let id = panes?.localRunner {
+            let local = RunnerMacStatus(id: id, name: service.management.name, slots: service.runnerSlots, publicVM: service.publicVM)
+            if let index = inventory?.firstIndex(where: { $0.id == id }) {
+                inventory?[index] = local
+            } else if let host, pairing.grantedHost?.hostID == manager.remoteHost?.hostID {
+                if inventory == nil {
+                    let status = pairing.status(of: host)
+                    inventory = [RunnerMacStatus(name: manager.name, slots: .init(state: "unavailable", reason: status.title))]
+                }
+                inventory?.append(local)
+            }
         }
         return inventory
     }
@@ -1109,7 +1128,7 @@ final class DashboardSplitViewController: PaneSplitViewController, NavigationSta
     }
 
     @objc func showMacOnDashboard(_ sender: Any?) {
-        guard model.canPairHost, !isAddingMac, pairing.macs.isEmpty else { return }
+        guard model.service == nil, !isAddingMac, pairing.macs.isEmpty else { return }
         presentAddMacSheet(for: pairing) { [model] _ in model.showPairedHost() }
     }
 
@@ -1143,7 +1162,8 @@ final class PairingRemoval {
             guard !Task.isCancelled, let self else { return }
             checking = false
             guard pairing.macs.contains(mac) else { return }
-            let pairingAgain = "To connect to this host again, you will need to pair the Macs again."
+            let pairingAgain = pairing.continuingAccess(afterRemoving: mac.id)
+                ?? "To connect to this host again, you will need to pair the Macs again."
             confirmation = (mac, [impact, pairingAgain].compactMap { $0 }.joined(separator: " "))
         }
     }

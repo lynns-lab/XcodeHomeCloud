@@ -624,7 +624,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
             }
         }
         dashboardPairing = PairedMacs(dashboardOf: installation)
-        dashboardPairing.dashboardJobs.localService = settings.management
+        settings.management.attachDashboard(dashboardPairing)
         super.init()
         // Recover unfinished submissions as soon as this process owns the host.
         _ = settings.operations.history

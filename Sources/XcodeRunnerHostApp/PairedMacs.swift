@@ -573,6 +573,35 @@ final class PairedMacs: MacList {
     /// A dashboard with several legacy pairings has no destination until its user disconnects the extra hosts.
     var dashboardHost: PairedMac? { macs.count == 1 ? macs.first : nil }
 
+    // The service supplies this credential from managing-host. It is never a dashboard-hosts entry.
+    private(set) var grantedHost: PairedMac?
+
+    var submitters: Set<UUID> {
+        Set([dashboardHost?.id, grantedHost?.id, dashboardJobs.localService?.hostID].compactMap { $0 })
+    }
+
+    func continuingAccess(afterRemoving id: UUID) -> String? {
+        guard let grant = grantedHost, mac(id)?.hostID == grant.hostID else { return nil }
+        return "This Mac will still show the group through management. Results from this pairing will no longer appear here."
+    }
+
+    func dashboardDestination(_ id: UUID) -> PairedMac? {
+        if let host = grantedHost, host.id == id { return host }
+        return dashboardHost?.id == id ? dashboardHost : nil
+    }
+
+    func useGrant(_ host: PairedMac?) {
+        guard host != grantedHost else { return }
+        if let old = grantedHost {
+            setEndpoint(nil, for: old.id)
+            forgetSettings(of: old.id)
+            dashboardJobs.notifications?.removeAll(for: old.id)
+        }
+        grantedHost = host
+        if let host { settings[host.id] = PairedMacSettings() }
+        updateDiscovery()
+    }
+
     var hasLegacyHosts: Bool { role == .dashboard && macs.count > 1 }
     private(set) var disconnectingHost: HostPairing.ID?
     var isDisconnectingLegacyHost: Bool { hasLegacyHosts && disconnectingHost != nil }
@@ -587,7 +616,10 @@ final class PairedMacs: MacList {
         return try JSONDecoder().decode([PairedMac].self, from: data)
     }
 
-    func mac(_ id: HostPairing.ID) -> PairedMac? { macs.first { $0.id == id } }
+    func mac(_ id: HostPairing.ID) -> PairedMac? {
+        if let host = grantedHost, host.id == id { return host }
+        return macs.first { $0.id == id }
+    }
     func nativeStatus(of id: HostPairing.ID) -> Status {
         if mac(id)?.pairing.needsPairing == true { return .rejected }
         if browsingError != nil { return .checking }
@@ -612,7 +644,7 @@ final class PairedMacs: MacList {
     var nativeMacs: [PairedMac] {
         macs.compactMap { settings[$0.id]?.publicVM == nil ? PairedMac(pairing: $0.pairing, hostID: $0.hostID) : nil }
     }
-    var listedMacs: [ListedMac] { macs.map(\.listed) }
+    var listedMacs: [ListedMac] { macs.map(\.listed) + [grantedHost?.listed].compactMap { $0 } }
     var waitingMacs: [WaitingMac] {
         pairableMacs.map { mac in
             WaitingMac(
@@ -648,7 +680,7 @@ final class PairedMacs: MacList {
             packageServiceStarted = true
             updatePackageListeners()
         }
-        guard browses, browsing == nil, !macs.isEmpty, !hasLegacyHosts else { return }
+        guard browses, browsing == nil, grantedHost != nil || (!macs.isEmpty && !hasLegacyHosts) else { return }
         browsing = Task {
             await withTaskGroup { group in
                 group.addTask {
@@ -1051,8 +1083,12 @@ final class PairedMacs: MacList {
             clearRemovalNotices(for: mac.hostID)
         }
         macs = saved
-        if role == .dashboard { dashboardJobs.keepJobs(for: dashboardHost) }
-        if macs.isEmpty || hasLegacyHosts {
+        updateDiscovery()
+    }
+
+    private func updateDiscovery() {
+        if role == .dashboard { dashboardJobs.keepJobs(for: submitters) }
+        if grantedHost == nil && (macs.isEmpty || hasLegacyHosts) {
             stopBrowsing()
         } else if browsing == nil {
             start()
@@ -1172,7 +1208,7 @@ final class PairedMacs: MacList {
     /// Ends the pairing on both Macs. A Mac that cannot be told keeps accepting this Mac until the person ends the
     /// pairing there.
     func remove(_ id: HostPairing.ID) async {
-        guard let mac = mac(id), !isDisconnectingLegacyHost else { return }
+        guard let mac = macs.first(where: { $0.id == id }), !isDisconnectingLegacyHost else { return }
         if role == .dashboard { disconnectingHost = id }
         defer { disconnectingHost = nil }
         var notice: String?
@@ -1534,7 +1570,7 @@ final class PairedMacs: MacList {
     }
 
     func dashboardReply(_ request: HostLinkRequest, from host: PairedMac) async throws -> HostLinkReply {
-        guard dashboardHost?.id == host.id, let endpoint = endpoints[host.id] else { throw notFound(host) }
+        guard dashboardDestination(host.id) == host, let endpoint = endpoints[host.id] else { throw notFound(host) }
         if case .runs = request {
             if let historyRead, historyRead.manager == host.id { return try await historyRead.task.value }
             let task = Task {
@@ -1757,7 +1793,9 @@ final class PairedMacs: MacList {
 
     /// Checks the paired Macs whose service appeared or moved, and forgets the status of the ones no longer found.
     private func advertisedServicesChanged() {
-        let current = browsingError == nil ? advertised.filter { mac($0.key) != nil } : [:]
+        let current = browsingError == nil ? advertised.filter {
+            role == .dashboard ? dashboardDestination($0.key) != nil : mac($0.key) != nil
+        } : [:]
         let previous = endpoints
         for id in previous.keys where current[id] == nil {
             setEndpoint(nil, for: id)

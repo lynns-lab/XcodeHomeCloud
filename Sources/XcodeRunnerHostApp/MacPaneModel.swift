@@ -444,6 +444,7 @@ final class MacPaneModel: PaneSaving {
     /// A public runner must go offline before its pairing can be removed.
     var removalCandidate: ListedMac? {
         if let vm = paired?.publicVM, vm.state != .offline { return nil }
+        if case .listed(let macs as PairedMacs, let id) = source, macs.grantedHost?.id == id { return nil }
         return listedMac
     }
 
@@ -475,7 +476,9 @@ final class MacPaneModel: PaneSaving {
         guard case .listed(let macs, _) = source, let mac = listedMac else { return "" }
         let pairing = switch macs.role {
         case .manager: "\(macs.pairedWith.subject) will stop managing \(mac.name). To manage it again, pair the Macs again."
-        case .dashboard: "This Mac will disconnect from \(mac.name). To show it again, pair the Macs again."
+        case .dashboard:
+            (macs as? PairedMacs)?.continuingAccess(afterRemoving: mac.id)
+                ?? "This Mac will disconnect from \(mac.name). To show it again, pair the Macs again."
         }
         let impact = await macs.removalImpact(of: mac)
         return [impact, pairing].compactMap { $0 }.joined(separator: " ")

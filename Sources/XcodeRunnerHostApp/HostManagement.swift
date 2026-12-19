@@ -58,6 +58,7 @@ final class HostManagement {
     private let version: Int
     private(set) var hostID = UUID()
     private(set) var manager: HostPairing?
+    @ObservationIgnored private weak var dashboardClient: PairedMacs?
     private(set) var dashboardGrant: DashboardGrant?
     private var nativeGeneration: UUID?
     private var hasReadPairings = false
@@ -115,6 +116,7 @@ final class HostManagement {
         dashboardGrant = record?.dashboardGrant
         nativeGeneration = record?.nativeGeneration
         dashboards = record?.dashboards ?? []
+        dashboardClient?.useGrant(grantedHost)
         hasReadPairings = true
         pairingError = nil
     }
@@ -145,6 +147,12 @@ final class HostManagement {
         return manager
     }
 
+    func attachDashboard(_ client: PairedMacs) {
+        dashboardClient = client
+        client.dashboardJobs.localService = self
+        client.useGrant(grantedHost)
+    }
+
     var grantedHost: PairedMac? {
         guard let manager, !manager.needsPairing, let grant = dashboardGrant,
               grant.managementID == manager.id, grant.generation == nativeGeneration, grant.key.count == 32 else { return nil }
@@ -161,6 +169,7 @@ final class HostManagement {
         record.dashboardGrant = grant
         try store.write(JSONEncoder().encode(record))
         dashboardGrant = grant
+        dashboardClient?.useGrant(grantedHost)
     }
 
     /// A local submission uses the same identity after relaunch even on a host that has never paired.
@@ -193,6 +202,7 @@ final class HostManagement {
 
     /// Accepts the connections of the Macs paired with this Mac.
     private func managementChanged() {
+        dashboardClient?.useGrant(grantedHost)
         settings?.refreshJobOptions()
         settings?.github.managementChanged()
         updateGrantedListeners()
