@@ -514,6 +514,17 @@ final class DashboardWindowModel: PaneWindowModel {
         return nil
     }
 
+    var connectionFailure: String? {
+        guard let manager else { return nil }
+        let status = pairing.status(of: manager.id)
+        switch status {
+        case .online: return nil
+        case .checking: return pairing.paneMessage
+        case .unreachable(let reason): return reason
+        default: return pairing.paneMessage ?? status.title
+        }
+    }
+
     private func updateReads() {
         guard let manager, let panes else { return }
         defer {
@@ -523,9 +534,7 @@ final class DashboardWindowModel: PaneWindowModel {
         let managed = pairing.macsManaged(by: manager.id)
         guard let address = pairing.endpoint(for: manager) else {
             if endpoint != nil { stopReads() }
-            let status = pairing.status(of: manager.id)
-            if status != .checking || pairing.paneMessage != nil {
-                let message = pairing.paneMessage ?? status.title
+            if let message = connectionFailure {
                 inventoryFailure = message
                 browser.failure = message
             }
@@ -713,8 +722,7 @@ final class DashboardSplitViewController: PaneSplitViewController, NavigationSta
             self?.showRun(run)
         } showAction: { [weak self] selection in
             guard let self else { return }
-            let detail = hosting(ActionsView(model: model, host: host, selection: selection))
-            detail.title = selection.title
+            let detail = hosting(ActionsView(model: model, host: host, page: browser.actionPage(for: selection)))
             navigation?.pushViewController(detail, animated: animate)
         } present: { [weak self] plan in
             self?.presentRun(plan)
@@ -786,7 +794,7 @@ final class DashboardSplitViewController: PaneSplitViewController, NavigationSta
                                    operation: NavigationStackOperation, animated: Bool) {
         if transitioning === controller { transitioning = nil }
         guard controller === runStack else { return }
-        model.browser.openedAction = (viewController as? NSHostingController<ActionsView>)?.rootView.selection
+        model.browser.openedAction = (viewController as? NSHostingController<ActionsView>)?.rootView.page
         model.browser.openedRun = (viewController as? NSHostingController<RunsView>)?.rootView.selection
         if resetOnArrival {
             resetOnArrival = false
@@ -805,7 +813,11 @@ final class DashboardSplitViewController: PaneSplitViewController, NavigationSta
     override var detailTitle: String? {
         guard let navigation else { return nil }
         // The stack changes its top page before it accepts Back or Forward again.
-        return transitioning === navigation ? title : navigation.topViewController?.title
+        if transitioning === navigation { return title }
+        if let page = (navigation.topViewController as? NSHostingController<ActionsView>)?.rootView.page {
+            return page.selection.title
+        }
+        return navigation.topViewController?.title
     }
 
     override func viewWillAppear() {

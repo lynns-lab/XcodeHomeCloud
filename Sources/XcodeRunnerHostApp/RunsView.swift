@@ -43,10 +43,10 @@ final class RunBrowser {
     private let jobs = RefreshTask()
     @ObservationIgnored private var observation: PortableObservationTracking.Token?
     @ObservationIgnored private var sources: [ActionsView.Source] = []
-    @ObservationIgnored private var watching: ActionsView.Selection?
-    private var details: [ID: ActionDetails] = [:]
+    @ObservationIgnored private weak var watching: ActionPage?
+    private(set) var actionPages: [ID: ActionPage] = [:]
     @ObservationIgnored private var refreshActions: (() -> Void)?
-    var openedAction: ActionsView.Selection?
+    var openedAction: ActionPage?
     var openedRun: HostRun.ID?
     private(set) var results: [HostRun.ID: RunResults] = [:]
 
@@ -88,8 +88,21 @@ final class RunBrowser {
         refreshActions?()
     }
 
-    func detail(for selection: ActionsView.Selection) -> ActionDetails? {
-        details[.github(selection.source.id, selection.run.id)]
+    /// The list and the navigation stack share the selection and jobs for this run.
+    @MainActor @Observable
+    final class ActionPage {
+        fileprivate(set) var selection: ActionsView.Selection
+        let details = ActionDetails()
+
+        fileprivate init(_ selection: ActionsView.Selection) { self.selection = selection }
+    }
+
+    func actionPage(for selection: ActionsView.Selection) -> ActionPage {
+        let id = ID.github(selection.source.id, selection.run.id)
+        if let page = actionPages[id] { return page }
+        let page = ActionPage(selection)
+        actionPages[id] = page
+        return page
     }
 
     private func update(pairing: PairedMacs, manager: PairedMac) {
@@ -97,22 +110,21 @@ final class RunBrowser {
         let local = pairing.dashboardJobs
         let history = history(in: available, jobs: local.jobs)
         if history.selection != selection { selection = history.selection }
-        let current: ActionsView.Selection?
+        let current: ActionPage?
         if let openedAction {
-            let latest = actions[openedAction.source.id]?.runs.first { $0.id == openedAction.run.id }
-            current = .init(source: openedAction.source, run: latest ?? openedAction.run)
+            current = openedAction
         } else if openedRun == nil, case .github(let item) = history.current {
-            current = item
+            current = actionPage(for: item)
         } else {
             current = nil
         }
         let connected = pairing.endpoint(for: manager) != nil
         let requested = !connected || (source == .mac && current == nil) ? [] : available
         let ids = Set(available.map(\.id))
-        for key in details.keys {
+        for (key, page) in actionPages {
             if case .github(let source, let id) = key, !ids.contains(source) ||
-                (id != current?.run.id && actions[source]?.runs.contains(where: { $0.id == id }) != true) {
-                details[key] = nil
+                (page !== current && actions[source]?.runs.contains(where: { $0.id == id }) != true) {
+                actionPages[key] = nil
             }
         }
         if requested != sources {
@@ -126,18 +138,20 @@ final class RunBrowser {
                 }
             }
         }
-        if connected, let current, available.contains(where: current.source.matches) {
-            let id = ID.github(current.source.id, current.run.id)
-            let detail = details[id] ?? ActionDetails()
-            if details[id] == nil { details[id] = detail }
-            let previous = watching
-            watching = current
-            if previous?.run.id != current.run.id || previous?.source.id != current.source.id ||
-                previous.map({ detail.listChanged(from: $0.run, to: current.run) }) == true {
+        if let current, connected, available.contains(where: current.selection.source.matches) {
+            let previous = current.selection
+            let latest = actions[previous.source.id]?.runs.first { $0.id == previous.run.id } ?? previous.run
+            let detail = current.details
+            let changed = detail.listChanged(from: previous.run, to: latest)
+            if latest != previous.run { current.selection = .init(source: previous.source, run: latest) }
+            if watching !== current || changed {
+                watching = current
                 jobs.start {
-                    await detail.watch(attempt: current.run.runAttempt) { number in
-                        let attempt = ActionAttempt(run: current.run.id, number: number)
-                        let request = HostLinkRequest.actions(repository: current.source.repository.id, attempt: attempt)
+                    let run = current.selection.run
+                    let repository = current.selection.source.repository.id
+                    await detail.watch(attempt: run.runAttempt) { number in
+                        let attempt = ActionAttempt(run: run.id, number: number)
+                        let request = HostLinkRequest.actions(repository: repository, attempt: attempt)
                         return try await pairing.dashboardReply(request, from: manager)
                     }
                 }
@@ -745,9 +759,10 @@ struct RunsView: View {
                     case .distribution(let run):
                         DistributionDetail(run: run, model: model, host: host, present: present).id(run.id)
                     case .mac(let run, _): detail(run).id(run.id)
-                    case .github(let item):
-                        ActionsView(model: model, host: host, selection: item)
-                            .id(current.id)
+                    case .github:
+                        if let page = browser.actionPages[current.id] {
+                            ActionsView(model: model, host: host, page: page).id(current.id)
+                        }
                     }
                 } else if let message = history.submissionMessage {
                     if case .submitted(.mac(let id)) = history.selection, let job = jobs.jobs.first(where: { $0.id == id }) {

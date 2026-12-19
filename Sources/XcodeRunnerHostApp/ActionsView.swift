@@ -357,21 +357,18 @@ struct ActionsView: View {
 
     let model: DashboardWindowModel
     let host: PairedMac
-    let selection: Selection
+    let page: RunBrowser.ActionPage
 
     var currentSource: Source? {
-        Source.selected(in: model.pairing.settings(of: host.id)?.github).first(where: selection.source.matches)
+        Source.selected(in: model.pairing.settings(of: host.id)?.github).first(where: page.selection.source.matches)
     }
 
     var body: some View {
         VStack {
             if let currentSource {
-                if let details = model.browser.detail(for: selection) {
-                    ActionRunDetails(selection: selection, repository: currentSource.repository.fullName, details: details) {
-                        model.browser.refresh()
-                    }
-                } else {
-                    ProgressView("Reading GitHub Actions…")
+                ActionRunDetails(selection: page.selection, repository: currentSource.repository.fullName,
+                                 details: page.details, connectionFailure: model.connectionFailure) {
+                    model.browser.refresh()
                 }
             } else {
                 ContentUnavailableView("Repository unavailable", systemImage: "arrow.triangle.branch")
@@ -385,6 +382,7 @@ private struct ActionRunDetails: View {
     let selection: ActionsView.Selection
     let repository: String
     let details: ActionDetails
+    let connectionFailure: String?
     let retry: () -> Void
 
     var body: some View {
@@ -432,7 +430,7 @@ private struct ActionRunDetails: View {
         if let notice = details.dependencies?.notice {
             Text(notice).font(.callout).foregroundStyle(.secondary)
         }
-        if let failure = details.failure {
+        if let failure = connectionFailure ?? details.failure {
             Label("Couldn’t load jobs", systemImage: "exclamationmark.triangle")
             Text(failure).textSelection(.enabled)
             Button("Try Again", action: retry)
@@ -585,7 +583,7 @@ private struct ActionRunPreview: View {
 
     var body: some View {
         let selection = HostPreview.actionRun
-        ActionRunDetails(selection: selection, repository: selection.source.repository.fullName, details: details) {}
+        ActionRunDetails(selection: selection, repository: selection.source.repository.fullName, details: details, connectionFailure: nil) {}
     }
 }
 

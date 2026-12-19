@@ -407,6 +407,75 @@ struct HostPairingTests {
         #expect(pane.report != nil && !pane.canSave)
     }
 
+    @Test func openedWorkflowFollowsRerunsAndKeepsItsJobsWhenTheManagerDisappears() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let repository = GitHubRepository(id: 1, fullName: "owner/Project")
+        let installation = HostInstallation(homeDirectory: root.appending(path: "Home"))
+        try GitHubHostConfiguration(repositories: [repository]).save(to: installation.hostRoot.appending(path: "github-host.json"))
+        let credentials = MemorySecretStore()
+        try credentials.write(JSONEncoder().encode(GitHubCredentials(
+            clientID: "app", account: GitHubAccount(id: 1, login: "owner"), accessToken: "token",
+            refreshToken: nil, expiresAt: nil, refreshExpiresAt: nil
+        )))
+        let client = await GitHubTestTransport([
+            .init(path: "/user/installations", body: #"{"installations":[{"id":10}]}"#),
+            .init(path: "/user/installations/10/repositories", body: #"{"repositories":[{"id":1,"full_name":"owner/Project"}]}"#),
+        ]).client
+        let manager = managedMac(at: root) { installation in
+            GitHubHostSettings(installation: installation, pool: HostExecutionPool(directory: installation.poolDirectory),
+                client: client, authentication: GitHubAuthentication(clientID: "app", client: client, store: credentials))
+        }
+        await manager.github.restore()
+        let shown = PairedMac(pairing: HostPairing(id: UUID(), name: "Manager", key: Data(count: 32)), hostID: UUID())
+        let pairing = try pairedDashboard(host: shown)
+        let attempt = Mutex(1)
+        let server = try await listener(key: shown.pairing.symmetricKey, identity: shown.id.uuidString) { request, reply, next in
+            switch request {
+            case .settings(.read):
+                try await reply(await manager.answer(.read))
+                guard case .github(.read) = try await next() else { throw HostLinkError.unexpectedReply }
+                try await reply(await manager.github.answer(.read))
+                guard case .macs(.read) = try await next() else { throw HostLinkError.unexpectedReply }
+                try await reply(.macs(await manager.managedMacsRelay.report(for: shown.id, on: manager)))
+            case .actions(_, let requested?):
+                let job = ActionJob(id: Int64(requested.number ?? 0), name: "Test", status: "completed",
+                                    conclusion: "success", htmlUrl: nil, steps: nil)
+                try await reply(.actionJobs([job]))
+            case .actions(_, nil):
+                let run = ActionRun(id: 42, name: "CI", displayTitle: nil, runNumber: 7, runAttempt: attempt.withLock { $0 },
+                                    event: "push", headBranch: "main", headSha: "abc", status: "completed", conclusion: "success",
+                                    createdAt: .now, htmlUrl: URL(string: "https://github.com/owner/Project/actions/runs/42")!)
+                try await reply(.actionRuns([run]))
+            default: throw HostLinkError.unexpectedReply
+            }
+        }
+        defer { server.task.cancel(); await pairing.shutDown() }
+        await pairing.checkStatus(of: shown.id, at: server.endpoint)
+        let window = DashboardWindowModel(pairing: pairing)
+        let browser = window.browser
+        browser.start(pairing: pairing, manager: shown)
+        defer { browser.stop() }
+        let source = try #require(ActionsView.Source.selected(in: manager.github.report).first)
+        let id = RunBrowser.ID.github(source.id, 42)
+        try await waitUntil { browser.actionPages[id]?.details.jobs?.first?.id == 1 }
+        let page = try #require(browser.actionPages[id])
+        browser.openedAction = page
+        browser.selection = .none
+        attempt.withLock { $0 = 2 }
+        browser.refresh()
+        try await waitUntil { page.details.jobs?.first?.id == 2 }
+        #expect(page.selection.run.runAttempt == 2)
+
+        pairing.browsingStateChanged(.waiting(.posix(.ENETDOWN)))
+        #expect(pairing.endpoint(for: shown) == nil)
+        #expect(window.connectionFailure != nil)
+        #expect(page.details.jobs?.first?.id == 2)
+        pairing.browsingStateChanged(.ready)
+        await pairing.checkStatus(of: shown.id, at: server.endpoint)
+        #expect(window.connectionFailure == nil)
+    }
+
     @Test func dashboardWindowSharesSlowReadsWithRefreshAndRemoval() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
