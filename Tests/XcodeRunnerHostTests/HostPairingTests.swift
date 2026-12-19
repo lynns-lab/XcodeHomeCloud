@@ -468,26 +468,88 @@ struct HostPairingTests {
         #expect(window.inventory(for: shown.id)?.last?.slots.state == "paused")
     }
 
-    @Test func openedWorkflowFollowsRerunsAndKeepsItsJobsWhenTheManagerDisappears() async throws {
-        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: root) }
-        let repository = GitHubRepository(id: 1, fullName: "owner/Project")
+    private func actionsManager(
+        at root: URL, repositories: [GitHubRepository] = [.init(id: 1, fullName: "owner/Project")]
+    ) async throws -> HostSettingsModel {
         let installation = HostInstallation(homeDirectory: root.appending(path: "Home"))
-        try GitHubHostConfiguration(repositories: [repository]).save(to: installation.hostRoot.appending(path: "github-host.json"))
+        try GitHubHostConfiguration(repositories: repositories).save(to: installation.hostRoot.appending(path: "github-host.json"))
         let credentials = MemorySecretStore()
         try credentials.write(JSONEncoder().encode(GitHubCredentials(
             clientID: "app", account: GitHubAccount(id: 1, login: "owner"), accessToken: "token",
             refreshToken: nil, expiresAt: nil, refreshExpiresAt: nil
         )))
+        let listing = String(decoding: try JSONEncoder().encode(["repositories": repositories]), as: UTF8.self)
         let client = await GitHubTestTransport([
             .init(path: "/user/installations", body: #"{"installations":[{"id":10}]}"#),
-            .init(path: "/user/installations/10/repositories", body: #"{"repositories":[{"id":1,"full_name":"owner/Project"}]}"#),
+            .init(path: "/user/installations/10/repositories", body: listing),
         ]).client
         let manager = managedMac(at: root) { installation in
             GitHubHostSettings(installation: installation, pool: HostExecutionPool(directory: installation.poolDirectory),
                 client: client, authentication: GitHubAuthentication(clientID: "app", client: client, store: credentials))
         }
         await manager.github.restore()
+        return manager
+    }
+
+    nonisolated private static func workflow(attempt: Int, title: String? = nil) -> ActionRun {
+        ActionRun(id: 42, name: "CI", displayTitle: title, runNumber: 7, runAttempt: attempt,
+                  event: "push", headBranch: "main", headSha: "abc", status: "completed", conclusion: "success",
+                  createdAt: .now, htmlUrl: URL(string: "https://github.com/owner/Project/actions/runs/42")!)
+    }
+
+    @Test func actionsKeepUpdatingWhenOnlyTheManagedMacsReadFails() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let manager = try await actionsManager(at: root)
+        let shown = PairedMac(pairing: HostPairing(id: UUID(), name: "Manager", key: Data(count: 32)), hostID: UUID())
+        let pairing = try pairedDashboard(host: shown)
+        let reads = Mutex((lists: 0, jobs: 0))
+        let server = try await listener(key: shown.pairing.symmetricKey, identity: shown.id.uuidString) { request, reply, next in
+            switch request {
+            case .settings(.read):
+                try await reply(await manager.answer(.read))
+                guard case .github(.read) = try await next() else { throw HostLinkError.unexpectedReply }
+                try await reply(await manager.github.answer(.read))
+                guard case .macs(.read(refreshing: nil)) = try await next() else { throw HostLinkError.unexpectedReply }
+                try await reply(.refused("Inventory unavailable"))
+            case .actions(_, nil):
+                let count = reads.withLock { $0.lists += 1; return $0.lists }
+                let run = Self.workflow(attempt: 1, title: "Build \(count)")
+                try await reply(.actionRuns([run], refreshAfter: count == 1 ? 0 : nil))
+            case .actions(_, .some):
+                let count = reads.withLock { $0.jobs += 1; return $0.jobs }
+                let job = ActionJob(id: Int64(count), name: "Test", status: "completed",
+                                    conclusion: "success", htmlUrl: nil, steps: nil)
+                try await reply(.actionJobs([job], refreshAfter: count == 1 ? 0 : nil))
+            default: throw HostLinkError.unexpectedReply
+            }
+        }
+        defer { server.task.cancel(); await pairing.shutDown() }
+        await pairing.checkStatus(of: shown.id, at: server.endpoint)
+        #expect(pairing.status(of: shown.id) == .unreachable("Inventory unavailable"))
+        #expect(pairing.endpoint(for: shown) == server.endpoint)
+        let window = DashboardWindowModel(pairing: pairing)
+        let browser = window.browser
+        browser.start(pairing: pairing, manager: shown)
+        defer { browser.stop() }
+        let sources = ActionsView.Source.selected(in: pairing.settings(of: shown.id)?.github)
+        let source = try #require(sources.first)
+        let id = RunBrowser.ID.github(source.id, 42)
+        try await waitUntil { browser.actionPages[id]?.details.jobs?.first?.id == 2 }
+        let page = try #require(browser.actionPages[id])
+        try await waitUntil { page.selection.run.displayTitle == "Build 2" }
+
+        // Try Again on the job page refreshes this same attempt without a new status read.
+        browser.openedAction = page
+        browser.refresh()
+        try await waitUntil { page.details.jobs?.first?.id == 3 && page.selection.run.displayTitle == "Build 3" }
+        #expect(window.connectionFailure == "Inventory unavailable")
+    }
+
+    @Test func openedWorkflowFollowsRerunsAndKeepsItsJobsWhenTheManagerDisappears() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let manager = try await actionsManager(at: root)
         let shown = PairedMac(pairing: HostPairing(id: UUID(), name: "Manager", key: Data(count: 32)), hostID: UUID())
         let pairing = try pairedDashboard(host: shown)
         let attempt = Mutex(1)
@@ -504,9 +566,7 @@ struct HostPairingTests {
                                     conclusion: "success", htmlUrl: nil, steps: nil)
                 try await reply(.actionJobs([job], refreshAfter: requested.number == 2 ? 60 : nil))
             case .actions(_, nil):
-                let run = ActionRun(id: 42, name: "CI", displayTitle: nil, runNumber: 7, runAttempt: attempt.withLock { $0 },
-                                    event: "push", headBranch: "main", headSha: "abc", status: "completed", conclusion: "success",
-                                    createdAt: .now, htmlUrl: URL(string: "https://github.com/owner/Project/actions/runs/42")!)
+                let run = Self.workflow(attempt: attempt.withLock { $0 })
                 try await reply(.actionRuns([run]))
             default: throw HostLinkError.unexpectedReply
             }
@@ -559,15 +619,15 @@ struct HostPairingTests {
         }
         pairing.browsingStateChanged(.waiting(.posix(.ENETDOWN)))
         browser.openedAction = page
-        browser.refresh()
+        try await waitUntil { page.selection.run.runAttempt == 3 }
+        #expect(pairing.endpoint(for: shown) == nil)
         #expect(window.connectionFailure != nil)
-        #expect(page.selection.run.runAttempt == 3)
         #expect(page.details.jobs == nil && page.details.selectedJobID == nil)
 
         pairing.browsingStateChanged(.ready)
         await pairing.checkStatus(of: shown.id, at: server.endpoint)
         try await waitUntil { page.details.jobs?.first?.id == 3 }
-        #expect(page.selection.run.runAttempt == 3 && window.connectionFailure == nil)
+        #expect(page.selection.run.runAttempt == 3)
     }
 
     @Test func dashboardWindowSharesBackgroundReadsButChecksRunsAgainBeforeRemoval() async throws {

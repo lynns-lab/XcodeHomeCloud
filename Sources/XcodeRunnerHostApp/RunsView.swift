@@ -127,8 +127,9 @@ final class RunBrowser {
         } else {
             current = nil
         }
-        let connected = pairing.endpoint(for: manager) != nil && pairing.status(of: manager.id) == .online
-        let requested = !connected || (source == .mac && current == nil) ? [] : available
+        // A failed inventory read can mark the manager unreachable even when it answers Actions requests.
+        let hasEndpoint = pairing.endpoint(for: manager) != nil
+        let requested = !hasEndpoint || (source == .mac && current == nil) ? [] : available
         let ids = Set(available.map(\.id))
         for (key, page) in actionPages {
             if case .github(let source, let id) = key, !ids.contains(source) ||
@@ -154,7 +155,7 @@ final class RunBrowser {
             changed = current.details.listChanged(from: current.selection.run, to: latest)
             current.selection = .init(source: current.selection.source, run: latest)
         }
-        guard connected, let current, ids.contains(current.selection.source.id) else {
+        guard hasEndpoint, let current, ids.contains(current.selection.source.id) else {
             watching = nil
             jobs.stop()
             return
