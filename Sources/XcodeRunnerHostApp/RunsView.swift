@@ -62,6 +62,21 @@ final class RunBrowser {
         }
     }
 
+    func changeDistribution(_ request: DistributionRequest, on manager: PairedMac, pairing: PairedMacs) async throws {
+        let update = try await pairing.distribution(request, on: manager)
+        report?.distributions = update.runs
+    }
+
+    func runnerHistory(jobs: [DashboardJob]) -> RunReport {
+        var history = report ?? RunReport(runs: [])
+        if let failure {
+            history.warning = "Could not load runs. " + failure
+            let finished = Set(jobs.compactMap { $0.exitCode == nil ? nil : $0.id })
+            history.runs.removeAll { $0.finishedAt == nil && finished.contains($0.id) }
+        }
+        return history
+    }
+
     func start(pairing: PairedMacs, manager: PairedMac) {
         guard observation == nil else { return }
         observation = WindowObservation { [weak self] in

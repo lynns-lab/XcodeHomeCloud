@@ -4413,6 +4413,14 @@ struct HostPairingTests {
         #expect(pending.submissionMessage == "Run details will appear when the host reports this run.")
         let report = await host.operations.history.report()
         #expect(report.runs.first?.id == job.id)
+        var previous = try #require(report.runs.first)
+        previous.finishedAt = nil
+        previous.state = .running
+        browser.show(RunReport(runs: [previous]), selectionAtRequest: pending.selection)
+        browser.failure = "Offline"
+        let retained = browser.runnerHistory(jobs: jobs.jobs)
+        #expect(retained.warning?.contains("Offline") == true)
+        #expect(retained.runs.isEmpty && browser.report?.runs.first?.id == job.id)
         browser.show(report, selectionAtRequest: pending.selection)
         let arrived = browser.history(in: [], jobs: jobs.jobs)
         #expect(arrived.current?.id == .mac(job.id))

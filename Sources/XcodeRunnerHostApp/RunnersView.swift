@@ -10,12 +10,6 @@ struct RunnersView: View {
         model.inventoryFailure ?? pairing.macsManaged(by: host.id).paneMessage
     }
 
-    private var history: RunReport {
-        var history = model.browser.report ?? RunReport(runs: [])
-        if let failure = model.browser.failure { history.warning = "Could not load runs. " + failure }
-        return history
-    }
-
     var body: some View {
         VStack(spacing: 0) {
             if let notice {
@@ -23,8 +17,9 @@ struct RunnersView: View {
                     .frame(maxWidth: .infinity, alignment: .leading).padding()
             }
             if let inventory = model.inventory(for: host.id) {
-                RunnerList(inventory: inventory, history: history, host: pairing.runnerActivity(of: host.id, sample: inventory.first),
-                           managed: pairing.macsManaged(by: host.id)) { model.pane = .settings($0) }
+                RunnerList(inventory: inventory, history: model.browser.runnerHistory(jobs: pairing.dashboardJobs.jobs),
+                           host: pairing.runnerActivity(of: host.id, sample: inventory.first),
+                           managed: pairing.macsManaged(by: host.id), lastChecked: model.browser.staleSince) { model.pane = .settings($0) }
             } else if notice == nil && model.waitingForManager {
                 ContentUnavailableView("Waiting for \(host.name)", systemImage: "network")
             } else if notice == nil && model.loadingInventory {
@@ -94,6 +89,7 @@ private struct RunnerList: View {
     let history: RunReport
     let host: RunnerActivity
     let managed: any MacList
+    var lastChecked: Date?
     let open: (HostPane) -> Void
 
     var body: some View {
@@ -120,7 +116,11 @@ private struct RunnerList: View {
 
     private func runRow(_ run: RunsByRunner.Row) -> some View {
         LabeledContent {
-            Text(run.requestedAt, style: .timer).monospacedDigit()
+            if let lastChecked {
+                Text("As of \(lastChecked.formatted(date: .omitted, time: .standard))")
+            } else {
+                Text(run.requestedAt, style: .timer).monospacedDigit()
+            }
         } label: {
             Text(run.title).lineLimit(1).help(run.title)
         }
