@@ -1,6 +1,8 @@
 import ComputeKit
 import CoreGraphics
 import Foundation
+import Network
+import Synchronization
 import Testing
 import XcodeRunnerHostProtocol
 import XcodeRunnerHostSupport
@@ -114,6 +116,28 @@ struct HostSettingsTests {
     }
 
     #if arch(arm64)
+    @Test func guestSetupTimesOutWhenTheConsoleAcceptsButDoesNotSendItsGreeting() async throws {
+        let parameters = NWParameters.tcp
+        parameters.requiredInterfaceType = .loopback
+        let listener = try NWListener(using: parameters)
+        let peer = Mutex<NWConnection?>(nil)
+        listener.newConnectionHandler = { connection in
+            peer.withLock { $0 = connection }
+            connection.start(queue: .global())
+        }
+        listener.start(queue: .global())
+        defer {
+            listener.cancel()
+            peer.withLock { $0 }?.cancel()
+        }
+        try await waitUntil { (listener.port?.rawValue ?? 0) != 0 }
+        let port = try #require(listener.port)
+        await #expect(throws: HostSettingsError.self) {
+            _ = try await VMSetupTransport(port: port.rawValue, deadline: .now + .seconds(1))
+        }
+        #expect(peer.withLock { $0 != nil })
+    }
+
     @Test func guestSetupRecognizesOptionsAndChecksTheForegroundWindow() throws {
         let context = try #require(CGContext(
             data: nil, width: 1600, height: 1000, bitsPerComponent: 8, bytesPerRow: 0,

@@ -52,7 +52,7 @@ final class VMSetupConsole: Sendable {
                 port = try unsafe readPort.unsafeInvoke()
             }
             guard port != 0 else { throw HostSettingsError("The macOS setup console did not start.") }
-            return try await ConsoleTransport(port: port)
+            return try await VMSetupTransport(port: port, deadline: deadline)
         } cleanup: {
             try unsafe stop.unsafeInvoke()
         }
@@ -135,15 +135,16 @@ final class VMSetupConsole: Sendable {
         try await Task.sleep(for: .milliseconds(100))
     }
 
+    // The US keyboard selected by Setup Assistant can type these keys with Shift.
+    private static let shifted = Dictionary(uniqueKeysWithValues: zip(
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZ~!@#$%^&*()_+{}|:\"<>?".utf8,
+        "abcdefghijklmnopqrstuvwxyz`1234567890-=[]\\;',./".utf8
+    ))
+
     func type(_ text: String) async throws {
-        let shifted = Dictionary(uniqueKeysWithValues: zip("~!@#$%^&*()_+{}|:\"<>?", "`1234567890-=[]\\;',./"))
-        for character in text {
-            let key = shifted[character] ?? character
-            guard let code = key.lowercased().unicodeScalars.first.flatMap(RFBKeyMap.keysym(for:)) else {
-                throw HostSettingsError("Cannot type a character on the guest keyboard.")
-            }
-            if character.isUppercase || key != character { try await press(Self.shift, code) }
-            else { try await press(code) }
+        for key in text.utf8 {
+            if let base = Self.shifted[key] { try await press(Self.shift, UInt32(base)) }
+            else { try await press(UInt32(key)) }
         }
     }
 }
@@ -151,17 +152,30 @@ final class VMSetupConsole: Sendable {
 // swift-rfb 0.1 requests a 65535 × 65535 rectangle before receiving ServerInit.
 // Virtualization returns that rectangle verbatim. Defer the request until refresh()
 // knows the display size. Remove this adapter when the client can defer its first update.
-private final class ConsoleTransport: RFBTransport {
+final class VMSetupTransport: RFBTransport {
     private let tcp: RFBTCPTransport
     private let banner: Mutex<Data?>
     private static let initialUpdate = Data([3, 0, 0, 0, 0, 0, 255, 255, 255, 255])
 
-    init(port: UInt16) async throws {
+    init(port: UInt16, deadline: ContinuousClock.Instant) async throws {
         let tcp = RFBTCPTransport(host: "127.0.0.1", port: port)
-        try await tcp.connect()
-        // A completed TCP handshake alone does not mean the server has accepted
-        // the client. Keep its RFB greeting for the protocol reader.
-        guard let greeting = try await tcp.receive(expecting: 12) else { throw RFBError.connectionClosed }
+        let greeting = try await withThrowingTaskGroup(of: Data.self) { group in
+            group.addTask {
+                try await tcp.connect()
+                // TCP can connect before the server accepts the client. Wait for its RFB greeting.
+                return try await withTaskCancellationHandler {
+                    guard let data = try await tcp.receive(expecting: 12) else { throw RFBError.connectionClosed }
+                    return data
+                } onCancel: { tcp.close() }
+            }
+            group.addTask {
+                try await Task.sleep(until: deadline, clock: .continuous)
+                throw HostSettingsError("Timed out connecting to the macOS setup console.")
+            }
+            defer { group.cancelAll() }
+            guard let greeting = try await group.next() else { throw CancellationError() }
+            return greeting
+        }
         self.tcp = tcp
         banner = Mutex(greeting)
     }

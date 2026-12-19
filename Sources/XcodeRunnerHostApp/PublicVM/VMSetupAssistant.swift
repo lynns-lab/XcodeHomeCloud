@@ -14,6 +14,9 @@ struct VMSetupAssistant {
     }
 
     @MainActor static func run(_ machine: VZVirtualMachine, password: String) async throws {
+        guard password.utf8.allSatisfy({ (32...126).contains($0) }) else {
+            throw HostSettingsError("Use printable ASCII characters for the macOS 26 guest password. Setup Assistant types it on a US keyboard.")
+        }
         try await VMSetupConsole.withConsole(for: machine) { console in
             let assistant = VMSetupAssistant(console: console)
             try await assistant.setUp(password: password)
@@ -23,13 +26,13 @@ struct VMSetupAssistant {
     private let console: VMSetupConsole
 
     private func wait(
-        _ step: String, timeout: Duration = .seconds(60), until matches: ((VMSetupScreen) -> Bool)? = nil
+        _ step: String, timeout: Duration = .seconds(60), until matches: ((VMSetupScreen) throws -> Bool)? = nil
     ) async throws -> VMSetupScreen {
         let deadline = ContinuousClock.now + timeout
         repeat {
             try await Task.sleep(for: .milliseconds(1100))
             guard let screen = try await console.screen() else { continue }
-            if matches?(screen) ?? screen.has(step) { return screen }
+            if try matches?(screen) ?? screen.has(step) { return screen }
         } while .now < deadline
         throw HostSettingsError("Timed out waiting for “\(step)” in the macOS setup console.")
     }
@@ -155,11 +158,12 @@ struct VMSetupAssistant {
         try await click("Continue", on: wait("UTC"))
 
         let sharing = "Share Mac Analytics with Apple"
-        let analytics = try await wait("Analytics") { $0.has("Analytics") && $0.contains(sharing) }
+        var analytics = try await wait("Analytics") { $0.has("Analytics") && $0.contains(sharing) }
         if try analytics.checked(sharing) {
             try await choose(sharing, on: analytics)
-            let updated = try await wait(sharing) { $0.contains(sharing) }
-            guard try !updated.checked(sharing) else { throw HostSettingsError("Could not turn off Mac Analytics.") }
+            analytics = try await wait("Mac Analytics to turn off") {
+                try $0.has("Analytics") && $0.contains(sharing) && !$0.checked(sharing)
+            }
         }
         try await click("Continue", on: analytics)
         try await click("Set Up Later", on: wait("Screen Time"))

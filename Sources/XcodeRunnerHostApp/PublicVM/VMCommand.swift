@@ -90,7 +90,8 @@ extension VMCommand {
         static let configuration = CommandConfiguration(abstract: "Boot the trusted image for first-time setup.")
         @OptionGroup var options: Options
         @Option var tools: String
-        @Option var passwordFile: String
+        @Option(help: "File containing the builder password. macOS 26 Setup Assistant uses printable ASCII on a US keyboard.")
+        var passwordFile: String
         @Flag(name: .customLong("accept-guest-macos-license"), help: "Authorize Setup Assistant to accept the macOS license in a macOS 26 guest.")
         var acceptGuestMacOSLicense = false
 
