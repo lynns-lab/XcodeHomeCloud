@@ -1351,7 +1351,7 @@ extension HostSettingsModel {
                 if let request, request.ended { operations.history.interrupt(request.key, queuedOnly: true) }
             }
             try request?.checkWaiting()
-            let run = includingManagedMacs ? management.dashboards.first { $0.id == dashboard }.map {
+            let run = includingManagedMacs ? management.dashboard(dashboard).map {
                 HostRun(operation: operation, dashboard: $0)
             } : nil
             let send: RunHistory.DispatchReply
@@ -1405,7 +1405,7 @@ extension HostSettingsModel {
             guard includingManagedMacs, operation.repositoryEnvironment != nil else { return nil }
             do {
                 let values = try await self.repositoryValues(for: operation)
-                guard self.management.dashboards.contains(where: { $0.id == dashboard }) else {
+                guard self.management.dashboard(dashboard) != nil else {
                     throw HostSettingsError("The dashboard pairing changed.")
                 }
                 return values

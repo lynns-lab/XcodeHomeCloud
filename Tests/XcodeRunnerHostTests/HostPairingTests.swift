@@ -4150,6 +4150,10 @@ struct HostPairingTests {
         let shown = try await pair(dashboard, with: host.management)
         try await waitUntil { host.management.ports[shown.id] != nil }
 
+        return (host, storage, shown, try local(host.management.ports[shown.id]), try makeCheckout(at: root, githubRepository: githubRepository))
+    }
+
+    private func makeCheckout(at root: URL, githubRepository: GitHubRepository? = nil) throws -> URL {
         let checkout = root.appending(path: "Project")
         try FileManager.default.createDirectory(at: checkout.appending(path: "App"), withIntermediateDirectories: true)
         try git("init", "--quiet", in: checkout)
@@ -4169,7 +4173,7 @@ struct HostPairingTests {
         try Data().write(to: checkout.appending(path: "App/ignored"))
         // Git lists no folder without files, and a command can run in one.
         try FileManager.default.createDirectory(at: checkout.appending(path: "App/Empty"), withIntermediateDirectories: true)
-        return (host, storage, shown, try local(host.management.ports[shown.id]), checkout)
+        return checkout
     }
 
     /// The folders that operations leave on a host.
@@ -4666,6 +4670,70 @@ struct HostPairingTests {
         let stopped = try Data(contentsOf: LocalRun.file(for: test.id, in: installation))
         #expect(try JSONDecoder().decode(LocalRun.self, from: stopped).plan?.onlyTesting == "AppTests")
         await host.management.shutDown()
+    }
+
+    @Test(arguments: [false, true])
+    func managerSubmitsWithoutPairingWithItself(forward: Bool) async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let directory = try makeCheckout(at: root)
+        let tool = try operationTool(at: root)
+        let store = MemorySecretStore()
+        let host = managedMac(named: "Manager", store: store, at: root, operationTool: tool)
+        let runner = managedMac(named: "Mini", at: root.appending(path: "Runner"), operationTool: tool)
+        let jobs = DashboardJobs()
+        defer {
+            await jobs.shutDown()
+            await host.managedMacs.shutDown()
+            await runner.management.shutDown()
+        }
+        let worker = forward ? runner : host
+        worker.storageDidBecomeAvailable(try worker.installation.initializeStorage())
+        try await worker.pool.configure(maximumConcurrentJobs: 1)
+        if forward {
+            host.setPaused(true)
+            let mac = try await pair(host.managedMacs, with: runner.management)
+            try await waitUntil { runner.management.managementPort != nil }
+            await host.managedMacs.checkStatus(of: mac.id, at: try local(runner.management.managementPort))
+        }
+        let source = directory.appending(path: "App/Package.swift")
+        try Data().write(to: source)
+        let job = try jobs.submit(RunPlan(source: source, scheme: "App"), on: host)
+        await job.task?.value
+        #expect(job.exitCode == 3)
+        let record = try JSONDecoder().decode(HostManagement.Record.self, from: #require(store.read()))
+        #expect(record.manager == nil && record.dashboards.isEmpty)
+        #expect(record.hostID == job.id.dashboard)
+        let run = try #require(await host.operations.history.report().runs.first)
+        #expect(run.id == job.id && run.runner == worker.management.name)
+        #expect(run.runnerID == runner.management.manager?.id)
+        let index = try #require(try LocalRun.read(from: LocalRun.file(for: job.id, in: host.installation)))
+        let folder = try #require(index.folders?.first)
+        let result = try await ResultFolderView.contents(of: folder, failed: true)
+        #expect(result.files.map(\.lastPathComponent).sorted() == ["Results.xcresult", "xcodebuild.log"])
+
+        let test = try jobs.submit(RunPlan(action: .test, source: source, scheme: "App"), on: host)
+        try await waitUntil { test.output.contains("started") || test.task == nil }
+        try #require(test.output.contains("started"))
+        #expect(host.quitConsequence(githubJobs: 0, dashboardJobs: jobs) == """
+            1 run you started will stop.
+
+            Quitting stops runner services and public VMs on this Mac.
+            """)
+        test.stop()
+        await test.task?.value
+        #expect(test.status == "Stopped")
+        try await waitUntil { try await worker.pool.status()?.activeJobCount == 0 }
+        #expect(store.writeCount == 1)
+    }
+
+    @Test func localSubmissionPreservesAnUnreadablePairing() throws {
+        let store = MemorySecretStore()
+        let bytes = Data("unreadable".utf8)
+        try store.write(bytes)
+        let management = HostManagement(store: store, name: "Manager", advertises: false)
+        #expect(throws: DecodingError.self) { try management.prepareLocalSubmission() }
+        #expect(store.read() == bytes)
     }
 
     @Test func quittingAManagedMacCountsItsOwnForwardedRunOnce() async throws {

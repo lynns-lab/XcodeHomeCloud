@@ -198,7 +198,7 @@ extension HostSettingsModel: DistributionHost {
     var isRunning: Bool { hostState == .running }
 
     func authorizesDashboard(_ id: UUID) -> Bool {
-        management.manager == nil && hostState != .stopping && management.dashboards.contains { $0.id == id }
+        management.manager == nil && hostState != .stopping && management.dashboard(id) != nil
     }
 
     func hasPrivateRepository(_ id: Int) -> Bool { github.selectedPrivateRepository(id) != nil }

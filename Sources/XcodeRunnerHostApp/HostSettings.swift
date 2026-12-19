@@ -614,9 +614,10 @@ final class HostSettingsModel {
     }
 
     func quitConsequence(githubJobs: Int, dashboardJobs: DashboardJobs) -> String? {
-        var work = workFromManager(excluding: dashboardJobs.activeJobs.map(\.id.submission))
+        let submitted = Set(dashboardJobs.activeJobs.map(\.id))
+        var work = workFromManager(excluding: submitted.map(\.submission))
         let report = activeRuns
-        for run in report.runs { work.include(run) }
+        for run in report.runs where !submitted.contains(run.id) { work.include(run) }
         for run in report.distributions ?? [] { work.include(run) }
         work.archives += distribution.preparingArchiveCount()
         work.githubJobs = githubJobs
