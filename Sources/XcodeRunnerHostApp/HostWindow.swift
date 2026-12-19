@@ -50,7 +50,6 @@ final class HostWindowModel: PaneWindowModel {
     private(set) var runnerSamples: [RunnerMacStatus] = []
     private(set) var history = RunReport(runs: [])
     private let capacity = RefreshTask()
-    private let runnerSettings = RefreshTask()
     private let runs = RefreshTask()
     @ObservationIgnored private var selection: PortableObservationTracking.Token?
     @ObservationIgnored var addMac: () -> Void = {}
@@ -80,7 +79,7 @@ final class HostWindowModel: PaneWindowModel {
         guard selection == nil else { return }
         selection = withPortableContinuousObservation { [weak self] _ in
             guard let self else { return }
-            panes.select(shownPane, managed: pairing.listedMacs)
+            panes.select(shownPane, managed: pairing)
         }
         capacity.poll { [weak self, settings] in
             async let own = settings.readRunnerSlots()
@@ -88,9 +87,7 @@ final class HostWindowModel: PaneWindowModel {
             if !Task.isCancelled { self?.runnerSamples = samples }
             _ = await own
         }
-        runnerSettings.poll { [weak self, pairing] in
-            await self?.panes.refreshRunners(in: pairing, selected: self?.pane)
-        }
+        panes.startRotation(in: pairing)
         runs.poll { [weak self, settings] in
             var report = await settings.operations.history.report()
             guard !Task.isCancelled else { return }
@@ -106,7 +103,6 @@ final class HostWindowModel: PaneWindowModel {
         selection = nil
         panes.stop()
         capacity.stop()
-        runnerSettings.stop()
         runs.stop()
     }
 

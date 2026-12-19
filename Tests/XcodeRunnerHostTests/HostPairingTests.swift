@@ -523,6 +523,58 @@ struct HostPairingTests {
         await pairing.shutDown()
     }
 
+    @Test func aSleepingRunnerDoesNotDelayTheSelectedRunner() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let manager = managedMac(named: "Manager", at: root)
+        let runner = managedMac(at: root.appending(path: "Runner"))
+        let shown = PairedMac(pairing: HostPairing(id: UUID(), name: "Manager", key: Data(count: 32)), hostID: UUID())
+        let pairing = try pairedDashboard(host: shown)
+        let slow = UUID(), selected = UUID()
+        let held = Mutex(false)
+        let release = AsyncStream<Void>.makeStream()
+        let server = try await listener(key: shown.pairing.symmetricKey, identity: shown.id.uuidString) { request, reply, next in
+            switch request {
+            case .settings(.read):
+                try await reply(await manager.answer(.read))
+                guard case .github(.read) = try await next() else { throw HostLinkError.unexpectedReply }
+                try await reply(await manager.github.answer(.read))
+                guard case .macs(.read) = try await next() else { throw HostLinkError.unexpectedReply }
+            case .macs(.read(let id)):
+                if id == slow {
+                    held.withLock { $0 = true }
+                    for await _ in release.stream {}
+                } else if id == selected {
+                    await MainActor.run { runner.runnerScanError = runner.runnerScanError == nil ? "Unreadable" : nil }
+                }
+            case .macs(.listRunners): break
+            case .runs: return try await reply(.runs(RunReport(runs: [])))
+            default: throw HostLinkError.unexpectedReply
+            }
+            let report = await MainActor.run {
+                var report = manager.managedMacsRelay.report(for: shown.id, on: manager)
+                report.macs = [
+                    .init(id: slow, name: "Laptop", status: .online, settings: nil, readAt: nil),
+                    .init(id: selected, name: "Runner", status: .online, settings: HostSettingsReport(runner), readAt: .now),
+                ]
+                return report
+            }
+            try await reply(.macs(report))
+        }
+        defer { release.continuation.finish(); server.task.cancel(); await pairing.shutDown() }
+        await pairing.checkStatus(of: shown.id, at: server.endpoint)
+        let window = DashboardWindowModel(pairing: pairing, pane: .overview)
+        let pane = try #require(window.panes?.runner(selected))
+        window.start()
+        defer { window.stop() }
+        try await waitUntil { held.withLock { $0 } }
+        window.pane = .settings(.managedMac(selected))
+        try await waitUntil { pane.report?.runnerScanError == "Unreadable" }
+        window.refresh()
+        try await waitUntil { pane.report?.runnerScanError == nil }
+        #expect(pairing.macsManaged(by: shown.id).paneMessage == nil)
+    }
+
     @Test func managerWindowRefreshesRunnersWhileEditingEnvironments() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

@@ -59,20 +59,41 @@ final class WindowPanes {
     private var repositories: [RepositoryScope: OverviewModel] = [:]
     private var runners: [UUID: MacPaneModel] = [:]
     private var activity: MacPaneModel?
+    private let rotation = RefreshTask()
+    private var selectedRunner: (id: UUID, updates: RefreshTask)?
+    private var reads: [UUID: Task<Void, Never>] = [:]
     private var nextRunner = 0
 
-    /// Refresh the selected runner and rotate through the others. A slot sample does not include
-    /// storage warnings, configuration or the runner’s connection status.
-    func refreshRunners(in managed: any MacList, selected: HostPane?) async {
-        let native = managed.listedMacs.filter { managed.settings(of: $0.id)?.publicVM == nil }
-        let current = native.first { selected == .managedMac($0.id) }
-        let others = native.filter { $0.id != current?.id }
-        if let current { await managed.refresh(current.id) }
-        guard !others.isEmpty, !Task.isCancelled else { return }
-        nextRunner %= others.count
-        let next = others[nextRunner]
-        nextRunner += 1
-        await managed.refresh(next.id)
+    /// A slot sample omits storage warnings, configuration and connection status.
+    /// A slow background read must not set the pace of the selected runner.
+    func startRotation(in managed: any MacList) {
+        rotation.poll { [weak self] in
+            guard let self else { return }
+            let others = managed.listedMacs.filter {
+                $0.id != selectedRunner?.id && managed.settings(of: $0.id)?.publicVM == nil
+            }
+            guard !others.isEmpty else { return }
+            nextRunner %= others.count
+            let id = others[nextRunner].id
+            nextRunner += 1
+            await readRunner(id, in: managed)
+        }
+    }
+
+    func refreshRunners() {
+        rotation.refresh()
+        selectedRunner?.updates.refresh()
+    }
+
+    /// A runner can move between the rotation and its own pane during a read.
+    private func readRunner(_ id: UUID, in managed: any MacList) async {
+        if let read = reads[id] { return await read.value }
+        let read = Task {
+            defer { if !Task.isCancelled { reads[id] = nil } }
+            await managed.refresh(id)
+        }
+        reads[id] = read
+        await read.value
     }
 
     init(mac: MacPaneModel, overview: OverviewModel, makeOverview: @escaping (RepositoryScope) -> OverviewModel,
@@ -99,8 +120,18 @@ final class WindowPanes {
         return model
     }
 
-    func select(_ pane: HostPane?, managed: [ListedMac]) {
-        let ids = Set(managed.map(\.id))
+    func select(_ pane: HostPane?, managed: any MacList) {
+        let ids = Set(managed.listedMacs.map(\.id))
+        for id in reads.keys where !ids.contains(id) { reads.removeValue(forKey: id)?.cancel() }
+        if case .managedMac(let id) = pane, ids.contains(id), managed.settings(of: id)?.publicVM == nil {
+            if selectedRunner?.id != id {
+                let updates = RefreshTask()
+                selectedRunner = (id, updates)
+                updates.poll { [weak self] in await self?.readRunner(id, in: managed) }
+            }
+        } else {
+            selectedRunner = nil
+        }
         runners = runners.filter { ids.contains($0.key) }
         let selected: MacPaneModel? = switch pane {
         case .mac: mac
@@ -115,6 +146,10 @@ final class WindowPanes {
     }
 
     func stop() {
+        rotation.stop()
+        selectedRunner = nil
+        for read in reads.values { read.cancel() }
+        reads.removeAll()
         environments.updateEnvironment(visible: false)
         activity?.stopActivity()
         activity = nil

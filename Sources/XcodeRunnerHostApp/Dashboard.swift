@@ -460,7 +460,6 @@ final class DashboardWindowModel: PaneWindowModel {
     @ObservationIgnored private var windowObservation: PortableObservationTracking.Token?
     @ObservationIgnored private var endpoint: NWEndpoint?
     private let capacity = RefreshTask()
-    private let runnerSettings = RefreshTask()
     private let managerSettings = RefreshTask()
     private let history = RefreshTask()
 
@@ -504,7 +503,6 @@ final class DashboardWindowModel: PaneWindowModel {
         panes?.stop()
         browser.stop()
         capacity.stop()
-        runnerSettings.stop()
         managerSettings.stop()
         history.stop()
     }
@@ -548,14 +546,12 @@ final class DashboardWindowModel: PaneWindowModel {
                 managerSettings.poll { [pairing] in await pairing.refresh(manager.id) }
             }
             capacity.poll { [weak self] in await self?.readCapacity(from: manager) }
-            runnerSettings.poll { [weak self] in
-                await panes.refreshRunners(in: managed, selected: self?.settingsPane)
-            }
+            panes.startRotation(in: managed)
             history.poll(every: .seconds(4)) { [pairing, browser] in
                 await browser.readHistory(from: manager, pairing: pairing)
             }
         }
-        panes.select(settingsPane, managed: managed.listedMacs)
+        panes.select(settingsPane, managed: managed)
     }
 
     private func readCapacity(from manager: PairedMac) async {
@@ -571,7 +567,7 @@ final class DashboardWindowModel: PaneWindowModel {
     func refresh() {
         (pairing.dashboardUpdates ?? managerSettings).refresh()
         capacity.refresh()
-        runnerSettings.refresh()
+        panes?.refreshRunners()
         history.refresh()
         browser.refresh()
     }
