@@ -352,8 +352,8 @@ struct ArchiveDetails: View {
 }
 
 @MainActor @Observable
-private final class ArchiveOutputModel: Identifiable {
-    let load: () async throws -> String
+final class ArchiveOutputModel: Identifiable {
+    private let load: () async throws -> String
     private(set) var text: String?
     private(set) var issue: String?
     private let read = RefreshTask()
@@ -366,8 +366,11 @@ private final class ArchiveOutputModel: Identifiable {
     func refresh() {
         issue = nil
         read.start { [weak self, load] in
-            do { self?.text = try await load() }
-            catch { if !Task.isCancelled { self?.issue = error.localizedDescription } }
+            do {
+                let text = try await load()
+                try Task.checkCancellation()
+                self?.text = text
+            } catch { if !Task.isCancelled { self?.issue = error.localizedDescription } }
         }
     }
 }

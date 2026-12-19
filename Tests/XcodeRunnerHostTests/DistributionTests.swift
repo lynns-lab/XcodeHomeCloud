@@ -791,6 +791,24 @@ struct DistributionTests {
         }
     }
 
+    @Test func closingArchiveOutputCancelsThePendingRead() async throws {
+        let pending = AsyncStream<Void>.makeStream()
+        defer { pending.continuation.finish() }
+        var started = false
+        var cancelled = false
+        var output: ArchiveOutputModel? = ArchiveOutputModel {
+            started = true
+            for await _ in pending.stream {}
+            cancelled = Task.isCancelled
+            return "Output"
+        }
+        weak let released = output
+        try await waitUntil { started }
+        output = nil
+        try #require(released == nil)
+        try await waitUntil { cancelled }
+    }
+
     @Test func failedStepOutputSurvivesRemoteCleanupAndIsOnlyFetchedOnDemand() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
