@@ -53,9 +53,8 @@ struct LocalRun: Codable, Sendable {
             .appending(component: id.dashboard.uuidString).appending(component: id.submission.uuidString + ".json")
     }
 
-    static func read(_ id: HostRun.ID) throws -> LocalRun? {
+    static func read(from url: URL) throws -> LocalRun? {
         do {
-            let url = file(for: id, in: HostInstallation())
             return try JSONDecoder().decode(LocalRun.self, from: Data(contentsOf: url))
         } catch CocoaError.fileReadNoSuchFile {
             return nil
@@ -459,7 +458,7 @@ extension HostRun {
 
 @MainActor @Observable
 final class RunResults {
-    private let id: HostRun.ID
+    private let index: URL
     private(set) var local: LocalRun?
     private(set) var error: String?
     private(set) var folders: [ResultFolder] = []
@@ -471,7 +470,9 @@ final class RunResults {
     }
     @ObservationIgnored private var state: State?
 
-    init(id: HostRun.ID) { self.id = id }
+    init(id: HostRun.ID, installation: HostInstallation = .init()) {
+        index = LocalRun.file(for: id, in: installation)
+    }
 
     func update(failed: Bool, finished: Bool, running: Bool, revision: Int) {
         let next = State(failed: failed, finished: finished, running: running, revision: revision)
@@ -483,7 +484,7 @@ final class RunResults {
     func refresh() {
         guard let state else { return }
         do {
-            local = try LocalRun.read(id)
+            local = try LocalRun.read(from: index)
             error = nil
             folders = (local?.folders ?? []).map { url in
                 let folder = folders.first { $0.folder == url && $0.failed == state.failed }
@@ -491,7 +492,12 @@ final class RunResults {
                 folder.refresh()
                 return folder
             }
-        } catch { self.error = error.localizedDescription }
+        } catch {
+            for folder in folders { folder.stop() }
+            folders = []
+            local = nil
+            self.error = error.localizedDescription
+        }
     }
 
     func stop() {

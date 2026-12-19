@@ -4582,6 +4582,40 @@ struct HostPairingTests {
             "This run started from another Mac. To stop it, use that Mac.")
     }
 
+    @Test func anUnreadableRunIndexDropsItsFoldersAndPlanUntilItRecovers() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let installation = HostInstallation(homeDirectory: root)
+        let id = HostRun.ID(dashboard: UUID(), submission: UUID())
+        let index = LocalRun.file(for: id, in: installation)
+        let local = LocalRun(folders: [root], plan: RunPlan(scheme: "App"))
+        try local.save(to: index)
+        let log = root.appending(path: "xcodebuild.log")
+        try Data("error: Build failed\n".utf8).write(to: log)
+        let results = RunResults(id: id, installation: installation)
+        results.update(failed: true, finished: true, running: false, revision: 0)
+        let folder = try #require(results.folders.first)
+        try await waitUntil { folder.result != nil }
+        let contents = try #require(try folder.result?.get())
+        #expect(contents.files.map(\.lastPathComponent) == ["xcodebuild.log"])
+        #expect(contents.issues == ["error: Build failed"])
+        #expect(results.local?.plan?.scheme == "App")
+
+        try FileManager.default.removeItem(at: log)
+        try Data("invalid".utf8).write(to: index)
+        results.refresh()
+        #expect(results.error != nil)
+        #expect(results.folders.isEmpty && results.local == nil)
+
+        try local.save(to: index)
+        results.refresh()
+        #expect(results.error == nil && results.local?.plan?.scheme == "App")
+        let restored = try #require(results.folders.first)
+        try await waitUntil { restored.result != nil }
+        let updated = try #require(try restored.result?.get())
+        #expect(updated.files.isEmpty && updated.issues.isEmpty)
+    }
+
     @Test func missingResultFoldersCanBeReadAgainAfterRestoringThem() async throws {
         let folder = URL.temporaryDirectory.appending(path: UUID().uuidString)
         let model = ResultFolder(folder: folder, failed: true)
