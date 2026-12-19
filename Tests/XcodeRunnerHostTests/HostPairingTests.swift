@@ -81,6 +81,7 @@ struct HostPairingTests {
 
     private func managedMac(
         named name: String = "Managed", store: MemorySecretStore = MemorySecretStore(), at root: URL,
+        managedStore: MemorySecretStore = MemorySecretStore(),
         github: ((HostInstallation) -> GitHubHostSettings)? = nil, operationTool: URL = URL(filePath: "/usr/bin/false"),
         operationKeepaliveTimeout: Duration = RemoteOperation.keepaliveTimeout,
         activities: RunActivityCounter = RunActivityCounter(),
@@ -90,10 +91,153 @@ struct HostPairingTests {
         return HostSettingsModel(
             installation: installation, github: github?(installation),
             management: HostManagement(store: store, name: name, advertises: false),
-            managedMacs: PairedMacs(store: MemorySecretStore(), name: name, role: .manager, browses: false),
+            managedMacs: PairedMacs(store: managedStore, name: name, role: .manager, browses: false),
             installedXcodes: { [xcode] in [xcode] }, operationTool: operationTool, operationKeepaliveTimeout: operationKeepaliveTimeout,
             beginActivity: activities.begin, repositoryStore: repositoryStore
         )
+    }
+
+    @Test func anExistingNativeRunnerGetsOneDashboardGrantAcrossRetriesAndRestarts() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let managerStore = MemorySecretStore()
+        let peers = MemorySecretStore()
+        let workerStore = MemorySecretStore()
+        let runnerID = UUID()
+        let id = UUID()
+        let key = Data(repeating: 7, count: 32).base64EncodedString()
+        // Earlier records had neither a grant nor a dashboard ID. The runner also predates dashboards.
+        try workerStore.write(JSONSerialization.data(withJSONObject: [
+            "hostID": runnerID.uuidString, "manager": ["name": "Studio", "id": id.uuidString, "xWingKey": key]
+        ]))
+        try peers.write(JSONSerialization.data(withJSONObject: [[
+            "hostID": runnerID.uuidString, "pairing": ["name": "Mini", "id": id.uuidString, "xWingKey": key]
+        ]]))
+        func manager() -> HostSettingsModel {
+            managedMac(named: "Studio", store: managerStore, at: root, managedStore: peers)
+        }
+        let host = manager()
+        let worker = managedMac(store: workerStore, at: root.appending(path: "Mini"))
+        host.management.start()
+        worker.management.start()
+        defer { await host.management.shutDown(); await worker.management.shutDown() }
+        try await waitUntil { worker.management.managementPort != nil }
+        let endpoint = try local(worker.management.managementPort)
+        #expect(host.managedMacs.runnerDashboards.isEmpty)
+        let original = try #require(workerStore.read())
+        workerStore.failWrites(with: CocoaError(.fileWriteNoPermission))
+        await host.managedMacs.checkStatus(of: id, at: endpoint)
+        let granted = try #require(host.managedMacs.mac(id)?.dashboardGrant)
+        #expect(granted.id != id && granted.key.base64EncodedString() != key)
+        #expect(workerStore.read() == original && worker.management.grantedHost == nil)
+        #expect(!host.managedMacs.settingsSyncErrors().isEmpty)
+        await worker.management.shutDown()
+        let writable = MemorySecretStore()
+        try writable.write(original)
+        let retry = managedMac(store: writable, at: root.appending(path: "Mini"))
+        retry.management.start()
+        defer { await retry.management.shutDown() }
+        try await waitUntil { retry.management.managementPort != nil }
+        await host.managedMacs.checkStatus(of: id, at: try local(retry.management.managementPort))
+        #expect(retry.management.dashboardGrant == granted)
+        #expect(host.managedMacs.settingsSyncErrors().isEmpty)
+        await host.managedMacs.refresh(id)
+        #expect(writable.writeCount == 2 && peers.writeCount == 2)
+        await host.management.shutDown()
+        await retry.management.shutDown()
+
+        let restarted = manager()
+        restarted.management.start()
+        defer { await restarted.management.shutDown() }
+        let runner = managedMac(store: writable, at: root.appending(path: "Mini"))
+        let dashboard = try #require(runner.management.grantedHost)
+        try await waitUntil { restarted.management.ports[dashboard.id] != nil }
+        let address = try local(restarted.management.ports[dashboard.id])
+        let reply = try await HostLink.send(.runs, to: address, key: dashboard.pairing.symmetricKey, identity: dashboard.id.uuidString)
+        guard case .runs = reply else { throw HostLinkError.unexpectedReply }
+        #expect(restarted.management.dashboards.isEmpty)
+        #expect(restarted.authorizesDashboard(granted.id))
+        // The runner has not advertised its native service again. Its copy survives offline removal.
+        await restarted.managedMacs.remove(id)
+        #expect(peers.read() == nil && runner.management.dashboardGrant == granted)
+        #expect(!restarted.authorizesDashboard(granted.id) && restarted.management.ports[granted.id] == nil)
+        await #expect(throws: (any Error).self) {
+            try await HostLink.send(.runs, to: address, key: dashboard.pairing.symmetricKey, identity: dashboard.id.uuidString)
+        }
+        runner.management.stopManagement()
+        let stopped = try JSONDecoder().decode(HostManagement.Record.self, from: #require(writable.read()))
+        #expect(stopped.manager == nil && stopped.dashboardGrant == nil && stopped.hostID == runnerID)
+    }
+
+    @Test func dedicatedServiceDropsNativeAccessAndTheNextNativeHostGetsANewKey() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let host = managedMac(named: "Studio", at: root)
+        let store = MemorySecretStore()
+        let workerRoot = root.appending(path: "Mini")
+        let worker = managedMac(store: store, at: workerRoot)
+        let mac = try await pair(host.managedMacs, with: worker.management)
+        host.management.start()
+        defer {
+            await host.management.shutDown()
+            await host.managedMacs.shutDown()
+            await worker.management.shutDown()
+        }
+        func reportDedicated() async throws {
+            try await host.managedMacs.answerPackageRequest(.publicRunner(repositoryID: 7, state: .waitingForJob),
+                from: mac.pairing, reply: { guard case .completed = $0 else { throw HostLinkError.unexpectedReply } },
+                next: { throw CancellationError() })
+        }
+        try await reportDedicated()
+        #expect(host.managedMacs.mac(mac.id)?.dashboardGrant == nil)
+        worker.publicVM = .init(repositoryID: 7, repository: nil, state: .waitingForJob)
+        try await waitUntil { worker.management.managementPort != nil }
+        await host.managedMacs.checkStatus(of: mac.id, at: try local(worker.management.managementPort))
+        let first = try #require(worker.management.dashboardGrant)
+        #expect(host.authorizesDashboard(first.id))
+        await worker.management.shutDown()
+        let manager = try #require(worker.management.manager)
+        #expect(try HostManagement.dedicatedManager(in: store) == manager)
+        let restored = managedMac(store: store, at: workerRoot)
+        #expect(restored.management.manager == manager && restored.management.dashboardGrant == nil)
+        try await reportDedicated()
+        #expect(!host.authorizesDashboard(first.id) && host.managedMacs.mac(mac.id)?.dashboardGrant == nil)
+        restored.management.start()
+        defer { await restored.management.shutDown() }
+        try await waitUntil { restored.management.managementPort != nil }
+        await host.managedMacs.checkStatus(of: mac.id, at: try local(restored.management.managementPort))
+        let replacement = try #require(restored.management.dashboardGrant)
+        #expect(replacement.id != first.id && replacement.key != first.key)
+        #expect(!host.authorizesDashboard(first.id) && host.authorizesDashboard(replacement.id))
+    }
+
+    @Test func dedicatedStartupPreservesUnreadableRecordsAndUnrelatedDashboardKeys() throws {
+        let store = MemorySecretStore()
+        let invalid = Data("bad record".utf8)
+        try store.write(invalid)
+        #expect(throws: DecodingError.self) { try HostManagement.dedicatedManager(in: store) }
+        #expect(store.read() == invalid)
+        let id = UUID()
+        let key = Data(repeating: 4, count: 32).base64EncodedString()
+        let grant = DashboardGrant(managementID: id, managerID: UUID(), generation: nil, id: UUID(), key: Data(count: 32))
+        let bytes = try JSONSerialization.data(withJSONObject: [
+            "hostID": UUID().uuidString, "manager": ["name": "Studio", "id": id.uuidString, "xWingKey": key],
+            "dashboardGrant": JSONSerialization.jsonObject(with: JSONEncoder().encode(grant)),
+            "dashboards": [["name": "Legacy", "id": UUID().uuidString, "key": key],
+                           ["name": "Laptop", "id": UUID().uuidString, "xWingKey": key]]
+        ])
+        try store.write(bytes)
+        _ = try HostManagement.dedicatedManager(in: store)
+        let saved = try #require(store.read())
+        let record = try JSONDecoder().decode(HostManagement.Record.self, from: saved)
+        #expect(record.dashboardGrant == nil && record.manager?.id == id)
+        #expect(record.dashboards.map(\.needsPairing) == [true, false])
+        let fields = try #require(JSONSerialization.jsonObject(with: saved) as? [String: Any])
+        #expect((fields["dashboards"] as? [[String: String]])?.first?["key"] == key)
+        try store.write(bytes)
+        store.failWrites(with: CocoaError(.fileWriteNoPermission))
+        #expect(throws: CocoaError.self) { try HostManagement.dedicatedManager(in: store) }
+        #expect(store.read() == bytes)
     }
 
     @Test func aMacWithoutACurrentKeyStaysManagedUntilDisconnected() async throws {
@@ -3440,7 +3584,7 @@ struct HostPairingTests {
             releasedHost = host
             macs = host.managedMacs
             relay = host.managedMacsRelay
-            _ = await relay.answer(.discover, from: UUID(), on: host)
+            _ = await relay.answer(.discover, from: nil, on: host)
         }
         #expect(releasedHost == nil)
         #expect(macs.isDiscovering)

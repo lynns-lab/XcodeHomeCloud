@@ -16,6 +16,8 @@ struct PairedMac: Codable, Equatable, Identifiable, Sendable {
     let pairing: HostPairing
     /// The Mac's identity across pairings.
     let hostID: UUID
+    /// Issued by this manager. Removing the runner removes its credential in the same write.
+    var dashboardGrant: DashboardGrant?
 
     var id: HostPairing.ID { pairing.id }
     var name: String { pairing.name }
@@ -128,6 +130,7 @@ final class PairedMacSettings {
     private(set) var writes: Set<RunnerSetting> = []
     var jobOptionsSyncError: String?
     var packageListenerError: String?
+    var dashboardGrantError: String?
     private(set) var isSavingJobOptions = false
     private(set) var isChangingPause = false
     /// Why the Mac refused to pause or resume, or why it did not confirm the change.
@@ -444,7 +447,10 @@ final class PairedMacs: MacList {
     private let dashboardID: UUID?
     private let openURL: @MainActor (URL) -> Bool
     private(set) var macs: [PairedMac] = [] {
-        didSet { if packageServiceStarted { updatePackageListeners() } }
+        didSet {
+            if packageServiceStarted { updatePackageListeners() }
+            managingHost?.management.updateGrantedListeners()
+        }
     }
     private var packageServiceStarted = false
     private var packageListeners: [UUID: Task<Void, Never>] = [:]
@@ -591,7 +597,21 @@ final class PairedMacs: MacList {
     }
     func settings(of id: HostPairing.ID) -> PairedMacSettings? { settings[id] }
     var pairedWith: MacReference { .thisMac }
-    var nativeMacs: [PairedMac] { macs.filter { settings[$0.id]?.publicVM == nil } }
+    var runnerDashboards: [HostPairing] {
+        guard role == .manager, let management = managingHost?.management else { return [] }
+        return macs.compactMap { mac in
+            guard let grant = mac.dashboardGrant, grant.managementID == mac.id,
+                  grant.managerID == management.hostID, !mac.pairing.needsPairing,
+                  grant.key.count == 32, grant.key != mac.pairing.key,
+                  settings[mac.id]?.publicVM == nil else { return nil }
+            return grant.pairing(named: mac.name)
+        }
+    }
+
+    /// Dispatch and archive workers only need their management pairing.
+    var nativeMacs: [PairedMac] {
+        macs.compactMap { settings[$0.id]?.publicVM == nil ? PairedMac(pairing: $0.pairing, hostID: $0.hostID) : nil }
+    }
     var listedMacs: [ListedMac] { macs.map(\.listed) }
     var waitingMacs: [WaitingMac] {
         pairableMacs.map { mac in
@@ -759,6 +779,17 @@ final class PairedMacs: MacList {
                 publicVM: PublicRunnerStatus(repositoryID: id ?? PublicRunnerStatus.poolTarget, repository: title, state: state, details: details),
                 activity: activity, expiresAfter: Self.settingsInterval * 6
             )
+            // A dedicated service reports on the reverse connection. A native host that runs
+            // VMs includes them in its own settings instead.
+            owner.management.updateGrantedListeners()
+            if let mac = mac(pairing.id), mac.dashboardGrant != nil {
+                do {
+                    try saveGrant(nil, for: mac)
+                    settings[pairing.id]?.dashboardGrantError = nil
+                } catch {
+                    settings[pairing.id]?.dashboardGrantError = "Could not remove dashboard access: \(error.localizedDescription)"
+                }
+            }
         }
         switch request {
         case .publicRepositories:
@@ -1183,6 +1214,66 @@ final class PairedMacs: MacList {
         return update.report
     }
 
+    private func saveGrant(_ grant: DashboardGrant?, for mac: PairedMac) throws {
+        var saved = try readPairings()
+        guard let index = saved.firstIndex(where: { $0.id == mac.id }), saved[index] == mac else {
+            throw HostSettingsError("The management pairing changed.")
+        }
+        saved[index].dashboardGrant = grant
+        try save(saved)
+        updatePairings(saved)
+    }
+
+    /// The management connection has already authenticated the native host and returned its settings.
+    /// Persist before sending, so a lost reply or a restart retries exactly the same credential.
+    private func grantDashboard(to mac: PairedMac, generation: UUID?, installed: UUID?,
+                                owner: HostSettingsModel, link: HostLink.Exchange) async throws {
+        try owner.management.prepareLocalSubmission()
+        let grant: DashboardGrant
+        if let saved = mac.dashboardGrant, saved.managementID == mac.id,
+           saved.managerID == owner.management.hostID, saved.generation == generation {
+            grant = saved
+            if installed == grant.id { return }
+        } else {
+            grant = DashboardGrant(managementID: mac.id, managerID: owner.management.hostID,
+                                   generation: generation, id: UUID(),
+                                   key: SymmetricKey(size: .bits256).withUnsafeBytes { Data($0) })
+            try saveGrant(grant, for: mac)
+        }
+        let result = try await link.request(.installDashboardGrant(grant))
+        if case .refused(let message) = result { throw HostSettingsError(message) }
+        guard case .completed = result else { throw HostLinkError.unexpectedReply }
+    }
+
+    private func readNativeSettings(of mac: PairedMac, at endpoint: NWEndpoint,
+                                    owner: HostSettingsModel) async throws -> HostSettingsReport {
+        if let mismatch = advertisedMismatches[mac.id] { throw HostLinkError.incompatible(mismatch) }
+        let changes = settings[mac.id]?.changeCount
+        return try await HostLink.within(HostLink.requestTimeout) { [self] in
+            try await HostLink.exchange(with: endpoint, key: mac.pairing.symmetricKey,
+                                        identity: mac.id.uuidString, version: version) { @MainActor [self] link in
+                let reply = try await link.request(.settings(.read))
+                guard case .nativeSettings(let report, let hostID, let generation, let installed) = reply else {
+                    return try reply.settingsReport()
+                }
+                guard hostID == mac.hostID, let current = self.mac(mac.id), current.pairing == mac.pairing,
+                      endpoints[mac.id] == endpoint, let state = settings[mac.id],
+                      state.changeCount == changes, !Task.isCancelled else { throw CancellationError() }
+                if state.publicVM != nil {
+                    state.show(publicVM: nil)
+                    owner.management.updateGrantedListeners()
+                }
+                do {
+                    try await grantDashboard(to: current, generation: generation, installed: installed, owner: owner, link: link)
+                    state.dashboardGrantError = nil
+                } catch {
+                    if !Task.isCancelled { state.dashboardGrantError = "Could not grant dashboard access: \(error.localizedDescription)" }
+                }
+                return report
+            }
+        }
+    }
+
     private func updateSettings(of mac: PairedMac, at endpoint: NWEndpoint) async throws -> SettingsUpdate {
         guard let owner = managingHost else {
             return (try await requestSettings(.read, from: mac, at: endpoint), nil)
@@ -1197,7 +1288,7 @@ final class PairedMacs: MacList {
         guard !isShuttingDown, !Task.isCancelled else { throw CancellationError() }
         let update = Task<SettingsUpdate, any Error> {
             defer { updates[mac.id] = nil }
-            var current = try await requestSettings(.read, from: mac, at: endpoint)
+            var current = try await readNativeSettings(of: mac, at: endpoint, owner: owner)
             do {
                 while true {
                     guard endpoints[mac.id] == endpoint else { throw HostLinkError.unreachable("\(mac.name)'s address changed.") }
@@ -1226,7 +1317,7 @@ final class PairedMacs: MacList {
         var seen: Set<String> = []
         return macs.flatMap { mac in
             let state = settings[mac.id]
-            return [state?.jobOptionsSyncError, state?.packageListenerError].compactMap { $0 }.map { "\(mac.name): \($0)" }
+            return [state?.jobOptionsSyncError, state?.packageListenerError, state?.dashboardGrantError].compactMap { $0 }.map { "\(mac.name): \($0)" }
         }.filter { seen.insert($0).inserted }
     }
 
@@ -1746,7 +1837,7 @@ private extension HostLink.Exchange {
 private extension HostLinkReply {
     func settingsReport() throws -> HostSettingsReport {
         switch self {
-        case .settings(let report): return report
+        case .settings(let report), .nativeSettings(let report, _, _, _): return report
         case .refused(let message): throw HostLinkError.refused(message)
         default: throw HostLinkError.unexpectedReply
         }
@@ -1774,7 +1865,7 @@ extension HostLinkRequest {
     /// it, which can take a download or a call to GitHub.
     @MainActor var replyTimeout: Duration {
         switch self {
-        case .runs, .settings(.read), .github(.read):
+        case .runs, .settings(.read), .installDashboardGrant, .github(.read):
             HostLink.requestTimeout
         case .repositoryEntries, .distribution, .buildArchive, .archiveChunk, .actions, .settings, .syncJobOptions, .github, .runnerAdmission, .retirePublicRunner, .publicRepositories, .publicRunner, .publicRunnerReport, .fetchPackage, .packageData, .packageEnd:
             PairedMacs.changeTimeout
