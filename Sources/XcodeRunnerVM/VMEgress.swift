@@ -3,7 +3,6 @@ import Darwin
 import Foundation
 import XcodeRunnerHostProtocol
 
-
 /// The runner account opts in per repository. The checkout never supplies the policy.
 package struct VMNetworkPolicy: Codable, Sendable {
     package struct Release: Codable, Sendable {
@@ -31,7 +30,7 @@ package struct VMNetworkPolicy: Codable, Sendable {
     }
 
     #if arch(arm64)
-    package func authorize(_ token: String, repositoryID: Int, audience: String, keys: Data, now: Date) throws -> VMEgress.Access {
+    package func authorize(_ token: String, signing: Bool, repositoryID: Int, audience: String, keys: Data, now: Date) throws -> VMEgress.Access {
         struct Header: Decodable { let alg, kid: String }
         struct Keys: Decodable {
             struct Key: Decodable { let kty, kid, alg, n, e: String }
@@ -71,9 +70,8 @@ package struct VMNetworkPolicy: Codable, Sendable {
               claims.event_name == "workflow_dispatch", claims.ref == ref, claims.workflow_ref == workflow,
               claims.job_workflow_ref == nil || claims.job_workflow_ref == workflow,
               claims.workflow_sha == claims.sha else { throw denied }
-        if claims.environment == nil { return .publish }
-        guard claims.environment == release.environment else { throw denied }
-        return .sign
+        guard claims.environment == (signing ? release.environment : nil) else { throw denied }
+        return signing ? .sign : .publish
     }
     #endif
 }
@@ -84,7 +82,13 @@ package enum VMEgress {
     package static let port: UInt32 = 7404
     package static let proxy = "http://127.0.0.1:8744"
 
-    package enum Access: Sendable { case github, pypi, sign, publish }
+    package struct Access: OptionSet, Sendable {
+        package let rawValue: UInt8
+        package init(rawValue: UInt8) { self.rawValue = rawValue }
+        package static let pypi = Access(rawValue: 1)
+        package static let sign = Access(rawValue: 2)
+        package static let publish = Access(rawValue: 4)
+    }
 
     // Fixed guest loopback endpoints for Apple tools which ignore the shell proxy.
     static let appleServices: [(host: String, port: UInt16)] = [
@@ -95,14 +99,14 @@ package enum VMEgress {
         ("notary-submissions-prod.s3.amazonaws.com", 443)
     ]
 
-    package static func destination(_ request: String, access: Access = .github) -> String? {
+    package static func destination(_ request: String, access: Access = []) -> String? {
         let fields = request.split(separator: " ", omittingEmptySubsequences: false)
         guard fields.count == 3, fields[0] == "CONNECT", ["HTTP/1.1", "HTTP/1.0"].contains(fields[2]),
               fields[1].hasSuffix(":443"), fields[1].utf8.allSatisfy({ $0 < 128 }) else { return nil }
         let host = fields[1].dropLast(4).lowercased()
-        if access == .pypi && ["pypi.org", "files.pythonhosted.org"].contains(host) { return host }
-        if access == .publish && host == "uploads.github.com" { return host }
-        if access == .sign && appleServices.contains(where: { $0.host == host && $0.port == 443 }) { return host }
+        if access.contains(.pypi) && ["pypi.org", "files.pythonhosted.org"].contains(host) { return host }
+        if access.contains(.publish) && host == "uploads.github.com" { return host }
+        if access.contains(.sign) && appleServices.contains(where: { $0.host == host && $0.port == 443 }) { return host }
         if ["github.com", "api.github.com", "codeload.github.com", "objects.githubusercontent.com",
             "objects-origin.githubusercontent.com", "github-releases.githubusercontent.com",
             "github-registry-files.githubusercontent.com", "release-assets.githubusercontent.com",
@@ -164,7 +168,7 @@ package enum VMEgress {
     static func serve(_ fd: Int32, access: Access, appleService: Int?) throws {
         try prepare(fd)
         if let appleService {
-            guard access == .sign else { return }
+            guard access.contains(.sign) else { return }
             let service = appleServices[appleService]
             let upstream = try dial(service.host, port: service.port)
             defer { try? upstream.close() }

@@ -100,7 +100,7 @@ package enum VMGuest {
         let (data, response) = try await session.data(for: request)
         struct Token: Decodable { let value: String }
         guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw HostSettingsError("GitHub declined the OIDC request.") }
-        try await wire.send(JSONDecoder().decode(Token.self, from: data).value)
+        try await wire.send(VMReleaseRequest(token: JSONDecoder().decode(Token.self, from: data).value, signing: signing))
         guard try await wire.receive(String.self, timeout: .seconds(90)) == (signing ? "sign" : "publish") else {
             throw HostSettingsError("The job does not match the requested release role.")
         }

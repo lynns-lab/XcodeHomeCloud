@@ -10,6 +10,11 @@ package enum VMTask: Codable, Sendable {
     case networkJob(jit: String, repositoryID: Int, policy: VMNetworkPolicy)
 }
 
+struct VMReleaseRequest: Codable, Sendable {
+    let token: String
+    let signing: Bool
+}
+
 package struct VMReport: Codable, Sendable {
     package init(usage: CompilationCacheUsage? = nil, macOS: String? = nil, xcode: String? = nil, iOSRuntimes: [String]? = nil,
                  error: String? = nil, exitStatus: Int32? = nil, supportsClockResync: Bool? = nil) {
@@ -93,7 +98,7 @@ package struct VMWire: Sendable {
 
     var onStart: (() -> Void)?
     package private(set) var workerStarted = false
-    private var access = VMEgress.Access.github
+    private var access: VMEgress.Access = []
     private var release: (repository: Int, policy: VMNetworkPolicy)?
     private(set) var supportsRelease = false
 
@@ -110,17 +115,17 @@ package struct VMWire: Sendable {
             let wire = try VMWire(connection.fileDescriptor)
             let audience = "urn:xcodehomerunner:release:" + UUID().uuidString
             try await wire.send(audience)
-            let token = try await wire.receive(String.self, timeout: .seconds(60))
+            let request = try await wire.receive(VMReleaseRequest.self, timeout: .seconds(60))
             let keysURL = URL(string: "https://token.actions.githubusercontent.com/.well-known/jwks")!
             let (keys, response) = try await URLSession.shared.data(from: keysURL)
             guard (response as? HTTPURLResponse)?.statusCode == 200, response.url == keysURL else { return }
-            let granted = try policy.authorize(token, repositoryID: repository, audience: audience, keys: keys, now: Date())
+            let granted = try policy.authorize(request.token, signing: request.signing, repositoryID: repository, audience: audience, keys: keys, now: Date())
             if granted == .sign {
                 guard let resumeClock else { return }
                 try await resumeClock.send(true)
                 guard try await resumeClock.receive(Bool.self, timeout: .seconds(15)) else { return }
             }
-            access = granted
+            access.insert(granted)
             try await wire.send(granted == .sign ? "sign" : "publish")
         } catch {
             // Never send token data or network diagnostics back across the VM boundary.
@@ -173,7 +178,7 @@ package struct VMWire: Sendable {
             let access = self.access
             let service = Int(connection.destinationPort) - Int(VMWire.appleBase)
             guard connection.destinationPort == VMEgress.port ||
-                  (access == .sign && VMEgress.appleServices.indices.contains(service)) else { return false }
+                  (access.contains(.sign) && VMEgress.appleServices.indices.contains(service)) else { return false }
             let id = UUID()
             tunnels[id] = connection
             Task { @MainActor [self] in

@@ -953,13 +953,16 @@ struct GitHubClientTests {
             let signature = try key.signature(for: Data(message.utf8), padding: .insecurePKCS1v1_5)
             return message + "." + encoded(signature.rawRepresentation)
         }
-        func access(_ token: String) throws -> VMEgress.Access {
-            try policy.authorize(token, repositoryID: 12, audience: "guest", keys: keys, now: Date(timeIntervalSince1970: 150))
+        func access(_ token: String, signing: Bool = false) throws -> VMEgress.Access {
+            try policy.authorize(token, signing: signing, repositoryID: 12, audience: "guest", keys: keys, now: Date(timeIntervalSince1970: 150))
         }
         #expect(try access(token([:])) == .publish)
         let signing = try token(["environment": "release-signing"])
-        #expect(try access(signing) == .sign)
-        #expect(throws: HostSettingsError.self) { try access(signing + "AAAA") }
+        #expect(try access(signing, signing: true) == .sign)
+        #expect(throws: HostSettingsError.self) { try access(signing) }
+        let publish = try token([:])
+        #expect(throws: HostSettingsError.self) { try access(publish, signing: true) }
+        #expect(throws: HostSettingsError.self) { try access(signing + "AAAA", signing: true) }
         for change: [String: Any] in [
             ["aud": "another-guest"], ["exp": 149], ["nbf": 151], ["repository_id": "13"], ["repository_owner_id": "43"],
             ["event_name": "pull_request_target"], ["ref": "refs/tags/main"], ["workflow_ref": "other"],
@@ -976,9 +979,9 @@ struct GitHubClientTests {
             ("appstoreconnect.apple.com", .sign), ("notary-submissions-prod.s3.us-west-2.amazonaws.com", .sign),
             ("api.apple-cloudkit.com", .sign)
         ] {
-            for access: VMEgress.Access in [.github, .pypi, .sign, .publish] {
+            for access: VMEgress.Access in [[], .pypi, .sign, .publish, [.pypi, .sign], [.pypi, .publish]] {
                 let result = VMEgress.destination("CONNECT \(host):443 HTTP/1.1", access: access)
-                #expect(result == (access == role ? host : nil))
+                #expect(result == (access.contains(role) ? host : nil))
                 #expect(VMEgress.destination("CONNECT \(host).example.org:443 HTTP/1.1", access: access) == nil)
             }
         }
