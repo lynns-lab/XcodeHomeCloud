@@ -502,7 +502,7 @@ struct HostPairingTests {
             case .actions(_, let requested?):
                 let job = ActionJob(id: Int64(requested.number ?? 0), name: "Test", status: "completed",
                                     conclusion: "success", htmlUrl: nil, steps: nil)
-                try await reply(.actionJobs([job]))
+                try await reply(.actionJobs([job], refreshAfter: requested.number == 2 ? 60 : nil))
             case .actions(_, nil):
                 let run = ActionRun(id: 42, name: "CI", displayTitle: nil, runNumber: 7, runAttempt: attempt.withLock { $0 },
                                     event: "push", headBranch: "main", headSha: "abc", status: "completed", conclusion: "success",
@@ -542,10 +542,32 @@ struct HostPairingTests {
         pairing.browsingStateChanged(.waiting(.posix(.ENETDOWN)))
         #expect(pairing.endpoint(for: shown) == nil)
         #expect(window.connectionFailure != nil)
+        try await waitUntil { !page.details.isWatching }
         #expect(page.details.jobs?.first?.id == 2)
         pairing.browsingStateChanged(.ready)
         await pairing.checkStatus(of: shown.id, at: server.endpoint)
         #expect(window.connectionFailure == nil)
+        try await waitUntil { page.details.isWatching }
+
+        // The list learns of another attempt while this page is off the stack.
+        browser.openedAction = nil
+        attempt.withLock { $0 = 3 }
+        browser.refresh()
+        try await waitUntil {
+            guard case .github(let item) = browser.history(in: sources).rows.first else { return false }
+            return item.run.runAttempt == 3 && !page.details.isWatching
+        }
+        pairing.browsingStateChanged(.waiting(.posix(.ENETDOWN)))
+        browser.openedAction = page
+        browser.refresh()
+        #expect(window.connectionFailure != nil)
+        #expect(page.selection.run.runAttempt == 3)
+        #expect(page.details.jobs == nil && page.details.selectedJobID == nil)
+
+        pairing.browsingStateChanged(.ready)
+        await pairing.checkStatus(of: shown.id, at: server.endpoint)
+        try await waitUntil { page.details.jobs?.first?.id == 3 }
+        #expect(page.selection.run.runAttempt == 3 && window.connectionFailure == nil)
     }
 
     @Test func dashboardWindowSharesBackgroundReadsButChecksRunsAgainBeforeRemoval() async throws {

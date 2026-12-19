@@ -229,17 +229,18 @@ final class ActionDetails {
     private var readAt: Date?
     private var hostCheck: Date?
     private var attempt: Int? {
-        didSet {
-            guard oldValue != attempt else { return }
-            jobs = nil
-            dependencies = nil
-            selectedJobID = nil
-            expandedMatrices = []
-            failure = nil
-            attemptStatus = nil
-            readAt = nil
-            actionNotice = nil
-        }
+        didSet { if oldValue != attempt { clearAttempt() } }
+    }
+
+    private func clearAttempt() {
+        jobs = nil
+        dependencies = nil
+        selectedJobID = nil
+        expandedMatrices = []
+        failure = nil
+        attemptStatus = nil
+        readAt = nil
+        actionNotice = nil
     }
 
     nonisolated static func selection(in jobs: [ActionJob], keeping id: ActionJob.ID?) -> ActionJob.ID? {
@@ -255,6 +256,11 @@ final class ActionDetails {
             attempt = run.runAttempt
         } else if previous.status == run.status, previous.conclusion == run.conclusion {
             return false
+        } else if run.runAttempt == nil, previous.status == "completed", let status = run.status, status != "completed" {
+            // A run without an attempt number can still be rerun.
+            clearAttempt()
+        } else if run.status == "completed", attemptStatus?.status != "completed" {
+            attemptStatus = nil
         }
         return hostCheck == nil
     }

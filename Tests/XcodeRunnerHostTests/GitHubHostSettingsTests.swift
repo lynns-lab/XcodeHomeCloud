@@ -347,6 +347,8 @@ struct GitHubHostSettingsTests {
         await details.watch { _ in .actionJobs([], status: "completed", conclusion: "success") }
         #expect(!details.listChanged(from: finished, to: action(7, attempt: nil, conclusion: "success", title: "CI")))
         if details.listChanged(from: finished, to: rerun) {
+            #expect(details.jobs == nil)
+            #expect(details.status(fallback: .init(status: "in_progress", conclusion: nil)).state == .running)
             await details.watch { number in
                 #expect(number == nil)
                 return .actionJobs([], status: "in_progress")
@@ -582,7 +584,7 @@ struct GitHubHostSettingsTests {
         guard case .github(let running) = first.current else { throw HostLinkError.unexpectedReply }
         let details = ActionDetails()
         let job = ActionJob(id: 1, name: "Build", status: "in_progress", conclusion: nil, htmlUrl: nil, steps: nil)
-        await details.watch(attempt: running.run.runAttempt) { _ in .actionJobs([job]) }
+        await details.watch(attempt: running.run.runAttempt) { _ in .actionJobs([job], status: "in_progress") }
 
         await browser.watchActions([source]) { _ in .actionRuns([latest, action(4, conclusion: "success"), earlier]) }
         let finished = browser.history(in: [source])
@@ -593,6 +595,7 @@ struct GitHubHostSettingsTests {
         #expect(finished.current?.row.status == "Success")
         guard case .github(let current) = finished.current else { throw HostLinkError.unexpectedReply }
         #expect(details.listChanged(from: running.run, to: current.run))
+        #expect(details.status(fallback: current.status).state == .succeeded)
         #expect(details.jobs?.map(\.id) == [job.id])
 
         browser.source = .github

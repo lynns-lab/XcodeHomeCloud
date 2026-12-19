@@ -117,7 +117,7 @@ final class RunBrowser {
         } else {
             current = nil
         }
-        let connected = pairing.endpoint(for: manager) != nil
+        let connected = pairing.endpoint(for: manager) != nil && pairing.status(of: manager.id) == .online
         let requested = !connected || (source == .mac && current == nil) ? [] : available
         let ids = Set(available.map(\.id))
         for (key, page) in actionPages {
@@ -137,29 +137,29 @@ final class RunBrowser {
                 }
             }
         }
-        if let current, connected, available.contains(where: current.selection.source.matches) {
-            let previous = current.selection
-            let latest = actions[previous.source.id]?.runs.first { $0.id == previous.run.id } ?? previous.run
-            let detail = current.details
-            let changed = detail.listChanged(from: previous.run, to: latest)
-            if latest != previous.run { current.selection = .init(source: previous.source, run: latest) }
-            if watching !== current || changed {
-                watching = current
-                jobs.start {
-                    let run = current.selection.run
-                    let repository = current.selection.source.repository.id
-                    await detail.watch(attempt: run.runAttempt) { number in
-                        let attempt = ActionAttempt(run: run.id, number: number)
-                        let request = HostLinkRequest.actions(repository: repository, attempt: attempt)
-                        return try await pairing.dashboardReply(request, from: manager)
-                    }
-                }
-            }
-        } else {
+        updateResults(manager: manager, local: local, current: history.current)
+        var changed = false
+        if let current, let latest = actions[current.selection.source.id]?.runs.first(where: { $0.id == current.selection.run.id }),
+           latest != current.selection.run {
+            changed = current.details.listChanged(from: current.selection.run, to: latest)
+            current.selection = .init(source: current.selection.source, run: latest)
+        }
+        guard connected, let current, ids.contains(current.selection.source.id) else {
             watching = nil
             jobs.stop()
+            return
         }
-        updateResults(manager: manager, local: local, current: history.current)
+        guard watching !== current || changed else { return }
+        watching = current
+        jobs.start {
+            let run = current.selection.run
+            let repository = current.selection.source.repository.id
+            await current.details.watch(attempt: run.runAttempt) { number in
+                let attempt = ActionAttempt(run: run.id, number: number)
+                let request = HostLinkRequest.actions(repository: repository, attempt: attempt)
+                return try await pairing.dashboardReply(request, from: manager)
+            }
+        }
     }
 
     private func updateResults(manager: PairedMac, local: DashboardJobs, current: Item?) {
