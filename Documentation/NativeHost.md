@@ -14,7 +14,11 @@ The installer places the app in `~/Applications` and starts the host at login. J
 
 ## Show a host on another Mac
 
-Put XcodeHomeRunner.app in `/Applications` on your dashboard Mac and open it. Both Macs need local network access for Bonjour.
+On a managed native runner, open XcodeHomeRunner to see the managing host and its runners. The group appears the first time the host connects after both Macs update. You don't need to pair again or approve another dashboard. You can still change **Take new jobs** on the runner while the host is offline.
+
+If the runner already had a dashboard pairing with that host, the window uses it so you can still open your previous results. Disconnecting it in **Settings** leaves the group available through management. Removing the runner from the host or choosing **Stop Management** ends that automatic access. A separate dashboard pairing stays in effect until you disconnect it. The CLI continues to use its existing destination.
+
+For a separate dashboard Mac, put XcodeHomeRunner.app in `/Applications` and open it. Both Macs need local network access for Bonjour.
 
 1. On the host, open **Settings → Dashboards → Allow Dashboard…**.
 2. Within five minutes, choose **File → Add Mac → Pair Host…** on the dashboard. Select the host and click **Continue**.
@@ -72,13 +76,15 @@ The dashboard and CLI index returned files in the submitting Mac’s caches. If 
 In **Environments**, select a saved repository. Choose the storage destination, then **Secrets** or **Variables**. You can replace a secret without displaying its previous value. Variables are visible. Signing is optional and separate.
 
 - **GitHub Actions** uses the GitHub CLI signed in on the Mac where you edit the value. Install `gh` in `/opt/homebrew/bin` or `/usr/local/bin` and run `gh auth login` with access to the repository. Select **Repository** or an existing GitHub environment. Public repositories offer this destination only.
-- **XcodeHomeRunner** stores a private repository’s values in the managing Mac’s Keychain. All paired dashboards can edit and use them. The stores are independent. Enter a value in each store if both need it.
+- **XcodeHomeRunner** stores a private repository’s values in the managing Mac’s Keychain. Paired dashboards and managed native runners can edit and use them. The stores are independent. Enter a value in each store if both need it.
 
 For a trusted private checkout, select **Repository environment** in **New Run** or pass `--repository-environment OWNER/REPO` to a remote build, test or `workflow run`. Candidate native runners can use variables to evaluate workflow conditions and labels. The manager verifies the selected repository’s identity and private visibility with GitHub before providing secrets to the assigned runner. The option defaults to off. GitHub jobs, public VMs and archives never receive these values through this option.
 
 Builds and tests get environment variables, including the corresponding `TEST_RUNNER_` entries for Xcode tests. Repository values take precedence over shared variables. Use distinct names for secrets and variables. Dashboard workflows use `${{ secrets.NAME }}` and `${{ vars.NAME }}`.
 
 Trust the dashboard, native runners and the entire checkout, including local edits and dependencies. The checkout can read the values. Matching the Git remote helps catch mistakes but cannot prove that the code is trustworthy. Logs mask literal secret lines. Transformed values can still appear in output. Runs with secrets omit result bundles and workflow artifacts because those files can contain credentials. Nested workflow builds use temporary output by default. A workflow that writes files elsewhere, including with an explicit `--output-directory`, is responsible for protecting and removing them.
+
+Each managed native runner holds a credential that lets it change repository secrets, manage GitHub settings and start runs. This includes a native runner that also hosts public VMs. VM isolation keeps the credential on the physical Mac, out of reach of guests and public jobs. The dedicated public VM service clears this credential before starting guests. If it cannot read or update the pairing, startup stops and reports the error.
 
 ## Archive a private iOS app for TestFlight
 
@@ -93,7 +99,7 @@ Update XcodeHomeRunner on the dashboard, managing Mac and private runners. The G
 
 The paired connection carries replacements to the managing Mac. That Mac installs the signing identity in the login Keychain and the profiles in Xcode’s provisioning profile directory. It stores the API key in a separate Keychain item per repository. The first signing operation can prompt for Keychain access on that Mac. Removing an environment deletes its API key from the Keychain. It leaves the installed signing identities and profiles in place because other apps may use them.
 
-Every paired dashboard can change the configuration and submit releases. Pair only trusted dashboards. Treat all native jobs on the managing Mac as trusted. A process running as the same macOS user can access that user’s files and may be able to use installed signing identities. Repository settings select a key for a build and do not isolate processes running under the same user.
+Every paired dashboard and managed native runner can change the configuration and submit releases. Pair only Macs you trust with these permissions. Treat all native jobs on the managing Mac and its runners as trusted. A process running as the same macOS user can access that user’s files and may be able to use installed signing identities. Repository settings select a key for a build and do not isolate processes running under the same user.
 
 ### Archive and upload
 
