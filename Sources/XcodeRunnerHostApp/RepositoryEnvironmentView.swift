@@ -45,7 +45,8 @@ final class RepositoryEnvironmentModel {
         }
         if entries?.kind != kind || actions != (entries?.github != nil) || entries?.scope != scope {
             entries?.stop()
-            entries = RepositoryEntriesModel(repository: repository, kind: kind, actions: actions, scope: scope)
+            let github = actions ? GitHubActionsEnvironment(repository: repository, environment: scope) : nil
+            entries = RepositoryEntriesModel(repository: repository, kind: kind, github: github)
         } else if active { return }
         active = true
         entries?.refresh(using: model)
@@ -107,8 +108,8 @@ struct RepositoryEnvironmentView: View {
 final class RepositoryEntriesModel {
     let repository: GitHubRepository
     let kind: RepositoryKeyKind
-    let scope: String?
     let github: GitHubActionsEnvironment?
+    var scope: String? { github?.environment }
     var selection: String?
     private(set) var entries: [RepositoryEntry] = []
     private var reading = false
@@ -118,11 +119,10 @@ final class RepositoryEntriesModel {
     var error: String?
     private let read = RefreshTask()
 
-    init(repository: GitHubRepository, kind: RepositoryKeyKind, actions: Bool, scope: String?) {
+    init(repository: GitHubRepository, kind: RepositoryKeyKind, github: GitHubActionsEnvironment?) {
         self.repository = repository
         self.kind = kind
-        self.scope = scope
-        github = actions ? GitHubActionsEnvironment(repository: repository, environment: scope) : nil
+        self.github = github
     }
 
     func stop() { read.stop() }
@@ -148,7 +148,13 @@ final class RepositoryEntriesModel {
             if !list.contains(where: { $0.name == selection }) { selection = nil }
             error = nil
         } catch {
-            if !Task.isCancelled { self.error = (afterChange ? "Saved. Refresh failed. " : "") + error.localizedDescription }
+            if afterChange {
+                entries = []
+                selection = nil
+                self.error = "Saved. Refresh failed. " + error.localizedDescription
+            } else if !Task.isCancelled {
+                self.error = error.localizedDescription
+            }
         }
     }
 

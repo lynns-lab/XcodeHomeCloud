@@ -4124,6 +4124,7 @@ struct HostPairingTests {
         try Data(#"""
         #!/usr/bin/python3
         import json, sys
+        from pathlib import Path
         args = sys.argv[1:]
         if args == ['api', 'repos/Owner/App']:
             print('{"id":101,"full_name":"Owner/App","private":true,"visibility":"private"}')
@@ -4132,6 +4133,8 @@ struct HostPairingTests {
         elif args == ['secret', 'set', 'TOKEN', '--repo', 'github.com/Owner/App', '--env', 'Staging']:
             assert sys.stdin.read() == "fake $token\nsecond line"
         elif args == ['variable', 'list', '--json', 'name,value', '--repo', 'github.com/Owner/App']:
+            if Path(__file__).with_name("fail-list").exists():
+                sys.exit(1)
             print('[{"name":"REGION","value":"test"}]')
         elif args != ['variable', 'delete', 'REGION', '--repo', 'github.com/Owner/App']:
             sys.exit(1)
@@ -4141,9 +4144,22 @@ struct HostPairingTests {
         var api = GitHubActionsEnvironment(repository: repository, environment: "Staging", executable: tool.path)
         try await api.change(.secret, .set("TOKEN", "fake $token\nsecond line", replacing: true))
         api.environment = nil
-        let entries = try await api.list(.variable)
-        #expect(entries.first?.value == "test")
-        try await api.change(.variable, .remove("REGION"))
+        let model = OverviewModel(settings: managedMac(at: directory), addMac: {})
+        let entries = RepositoryEntriesModel(repository: repository, kind: .variable, github: api)
+        entries.refresh(using: model)
+        try await waitUntil { entries.loaded || entries.error != nil }
+        #expect(entries.entries.first?.value == "test")
+        entries.selection = "REGION"
+
+        try Data().write(to: directory.appending(path: "fail-list"))
+        entries.refresh(using: model)
+        try await waitUntil { entries.error != nil }
+        #expect(entries.entries.first?.value == "test" && entries.selection == "REGION")
+
+        try await entries.change(.remove("REGION"), using: model)
+        #expect(entries.error?.hasPrefix("Saved. Refresh failed. ") == true)
+        #expect(entries.entries.isEmpty && entries.selection == nil)
+
         let stale = GitHubActionsEnvironment(repository: GitHubRepository(id: 202, fullName: "Owner/App",
             isPrivate: true, visibility: "private"), executable: tool.path)
         await #expect(throws: HostSettingsError.self) { try await stale.list(.variable) }
