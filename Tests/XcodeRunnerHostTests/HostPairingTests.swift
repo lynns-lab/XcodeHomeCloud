@@ -713,6 +713,27 @@ struct HostPairingTests {
         #expect(browser.actionNotice(in: sources) == nil)
     }
 
+    @Test func refreshesDuringAPollReadOnceMoreWithoutWaitingForTheInterval() async throws {
+        let poll = RefreshTask()
+        defer { poll.stop() }
+        let release = AsyncStream<Void>.makeStream()
+        var reads = 0
+        var replies = 0
+        poll.poll(every: .seconds(3600)) {
+            #expect(reads == replies)
+            reads += 1
+            if reads == 1 { for await _ in release.stream {} }
+            #expect(!Task.isCancelled)
+            replies += 1
+        }
+        try await waitUntil { reads == 1 }
+        poll.refresh()
+        poll.refresh()
+        release.continuation.finish()
+        try await waitUntil { replies >= 2 }
+        #expect(reads == 2)
+    }
+
     @Test func dashboardWindowSharesBackgroundReadsButChecksRunsAgainBeforeRemoval() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -753,15 +774,19 @@ struct HostPairingTests {
         window.refresh()
         window.refresh()
         #expect(await pairing.removalImpact(of: shown.listed) == "1 run on Manager may stop.")
+        #expect(reads.withLock { $0.runs == 2 && $0.capacity == 1 })
         let release = Task { held.withLock { $0 = false } }
         let background = try await pairing.dashboardReply(.runs, from: shown)
         await release.value
         guard case .runs(let report) = background else { throw HostLinkError.unexpectedReply }
         #expect(report.runs.isEmpty)
-        try await waitUntil { window.browser.report != nil && window.inventory(for: shown.id) != nil }
-        #expect(reads.withLock { $0.runs == 2 && $0.capacity == 1 })
+        try await waitUntil {
+            window.browser.report?.runs.first?.id == active.id && window.inventory(for: shown.id) != nil &&
+            reads.withLock { $0.capacity >= 2 }
+        }
+        #expect(reads.withLock { $0.runs == 3 && $0.capacity == 2 })
         window.refresh()
-        try await waitUntil { reads.withLock { $0.runs == 3 && $0.capacity == 2 } }
+        try await waitUntil { reads.withLock { $0.runs == 4 && $0.capacity == 3 } }
         window.stop()
         await pairing.shutDown()
     }

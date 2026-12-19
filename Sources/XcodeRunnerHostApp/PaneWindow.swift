@@ -18,11 +18,12 @@ final class WindowObservation {
 }
 
 /// Each source has one reader. A new selection waits for the previous read to finish cancelling.
-/// Refresh wakes a sleeping poll. A read already in progress serves the same request.
+/// Refresh wakes a sleeping poll. Refreshes during a read trigger one more read as soon as it finishes.
 @MainActor @Observable
 final class RefreshTask {
     @ObservationIgnored private var task: Task<Void, Never>?
     @ObservationIgnored private var delay: Task<Void, any Error>?
+    @ObservationIgnored private var refreshPending = false
     private(set) var isRunning = false
 
     isolated deinit { stop() }
@@ -52,8 +53,10 @@ final class RefreshTask {
     func poll(every interval: Duration = PairedMacs.settingsInterval, _ read: @escaping @MainActor () async -> Void) {
         start { [weak self] in
             while !Task.isCancelled {
+                self?.refreshPending = false
                 await read()
                 guard !Task.isCancelled, self != nil else { return }
+                if self?.refreshPending == true { continue }
                 let delay = Task { try await Task.sleep(for: interval) }
                 self?.delay = delay
                 _ = await delay.result
@@ -62,7 +65,10 @@ final class RefreshTask {
         }
     }
 
-    func refresh() { delay?.cancel() }
+    func refresh() {
+        if let delay { delay.cancel() }
+        else { refreshPending = true }
+    }
 }
 
 /// The settings models stay with their window, even when AppKit detaches their views.
