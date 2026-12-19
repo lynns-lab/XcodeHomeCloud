@@ -12,6 +12,7 @@ final class RelayedMacs: MacList {
     @ObservationIgnored private weak var hosts: PairedMacs?
     private let host: HostPairing.ID
     private var report: ManagedMacsReport?
+    var session: UUID? { report?.session }
     var runnerMacs: [RunnerMacStatus]? { report?.runnerMacs }
     private var settings: [HostPairing.ID: PairedMacSettings] = [:]
     /// Why the host refused the last change, or why it did not confirm it.

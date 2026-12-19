@@ -418,6 +418,56 @@ struct HostPairingTests {
         #expect(pane.report != nil && !pane.canSave)
     }
 
+    @Test func aFailedCapacityReadLetsTheManagersReportReplaceTheLastSample() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let manager = managedMac(named: "Manager", at: root)
+        let shown = PairedMac(pairing: HostPairing(id: UUID(), name: "Manager", key: Data(count: 32)), hostID: UUID())
+        let pairing = try pairedDashboard(host: shown)
+        let runner = UUID()
+        let fails = Mutex(false)
+        let server = try await listener(key: shown.pairing.symmetricKey, identity: shown.id.uuidString) { request, reply, next in
+            var slots = RunnerSlots(state: "paused")
+            switch request {
+            case .settings(.read):
+                try await reply(await manager.answer(.read))
+                guard case .github(.read) = try await next() else { throw HostLinkError.unexpectedReply }
+                try await reply(await manager.github.answer(.read))
+                guard case .macs(.read) = try await next() else { throw HostLinkError.unexpectedReply }
+            case .macs(.read): break
+            case .macs(.listRunners):
+                if fails.withLock({ $0 }) { return try await reply(.refused("Capacity unavailable")) }
+                slots = RunnerSlots(state: "unknown", reason: "Timed out")
+            case .runs: return try await reply(.runs(RunReport(runs: [])))
+            default: throw HostLinkError.unexpectedReply
+            }
+            var report = await manager.managedMacsRelay.report(for: shown.id, on: manager)
+            report.macs = [.init(id: runner, name: "Runner", status: .online, settings: nil, readAt: nil)]
+            report.runnerMacs.append(.init(id: runner, name: "Runner", slots: slots))
+            try await reply(.macs(report))
+        }
+        defer { server.task.cancel(); await pairing.shutDown() }
+        let window = DashboardWindowModel(pairing: pairing, pane: .runners)
+        await pairing.checkStatus(of: shown.id, at: server.endpoint)
+        window.start()
+        defer { window.stop() }
+        try await waitUntil { window.sidebarGroups.last?.rows.last?.status?.warning == "Could not check runner capacity." }
+        fails.withLock { $0 = true }
+        window.refresh()
+        try await waitUntil { window.inventoryFailure != nil }
+        await pairing.refresh(shown.id)
+        #expect(window.inventory(for: shown.id)?.last?.slots.state == "paused")
+        #expect(window.sidebarGroups.last?.rows.last?.status == nil)
+        #expect(window.inventoryFailure?.contains("Capacity unavailable") == true)
+        fails.withLock { $0 = false }
+        window.refresh()
+        try await waitUntil { window.inventoryFailure == nil }
+        #expect(window.inventory(for: shown.id)?.last?.slots.state == "unknown")
+        window.stop()
+        await pairing.refresh(shown.id)
+        #expect(window.inventory(for: shown.id)?.last?.slots.state == "paused")
+    }
+
     @Test func openedWorkflowFollowsRerunsAndKeepsItsJobsWhenTheManagerDisappears() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -625,6 +675,8 @@ struct HostPairingTests {
         window.pane = .environments
         #expect(window.panes.environments.selectedEnvironment == .shared(.environment))
         #expect(window.runnerSamples.first?.id == mac.id)
+        window.stop()
+        #expect(window.runnerSamples.isEmpty)
     }
 
     @Test func dashboardRefreshKeepsEarlierRepliesWhenTheLastReadFails() async throws {

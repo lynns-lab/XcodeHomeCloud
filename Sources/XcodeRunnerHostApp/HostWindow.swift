@@ -102,6 +102,7 @@ final class HostWindowModel: PaneWindowModel {
         selection = nil
         panes.stop()
         capacity.stop()
+        runnerSamples = []
         runs.stop()
     }
 

@@ -453,7 +453,7 @@ final class DashboardWindowModel: PaneWindowModel {
     private(set) var browser = RunBrowser()
     private(set) var panes: WindowPanes?
     private(set) var manager: PairedMac?
-    private var runnerInventory: (host: UUID, macs: [RunnerMacStatus])?
+    private var runnerInventory: (session: UUID, macs: [RunnerMacStatus])?
     private(set) var inventoryFailure: String?
     @ObservationIgnored var addRunner: () -> Void = {}
     @ObservationIgnored private var pairingObservation: PortableObservationTracking.Token?
@@ -500,6 +500,7 @@ final class DashboardWindowModel: PaneWindowModel {
 
     private func stopReads() {
         endpoint = nil
+        runnerInventory?.macs.removeAll()
         panes?.stop()
         browser.stop()
         capacity.stop()
@@ -588,12 +589,16 @@ final class DashboardWindowModel: PaneWindowModel {
     func showRunners(_ report: ManagedMacsReport, on host: UUID) {
         inventoryFailure = nil
         pairing.macsManaged(by: host).show(report)
-        runnerInventory = (host, report.runnerMacs.filter { !$0.isDedicatedVM })
+        runnerInventory = (report.session, report.runnerMacs.filter { !$0.isDedicatedVM })
     }
 
     func inventory(for host: UUID) -> [RunnerMacStatus]? {
-        guard let runnerInventory, runnerInventory.host == host else { return nil }
-        return pairing.macsManaged(by: host).runnerMacs?.map { $0.withNativeCapacity(from: runnerInventory.macs) }
+        guard manager?.id == host else { return nil }
+        let managed = pairing.macsManaged(by: host)
+        if inventoryFailure != nil { return managed.runnerMacs }
+        guard let runnerInventory else { return nil }
+        guard runnerInventory.session == managed.session else { return managed.runnerMacs }
+        return managed.runnerMacs?.map { $0.withNativeCapacity(from: runnerInventory.macs) }
     }
 
     init(pairing: PairedMacs, pane: HostPane? = nil) {
