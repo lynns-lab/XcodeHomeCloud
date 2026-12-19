@@ -32,9 +32,11 @@ struct VMSetupRow: View {
 }
 
 @MainActor @Observable
-private final class GuestRuntimes: Identifiable {
+final class GuestRuntimes: Identifiable {
     private(set) var runtimes: [InstalledSimulatorRuntime]?
     private(set) var runtimeError: String?
+    var selectedBuilds: Set<String> = []
+    var canSubmit: Bool { selectedBuilds.isEmpty || runtimes != nil }
     let read = RefreshTask()
 
     func load(_ application: String, on model: MacPaneModel) {
@@ -53,9 +55,11 @@ private final class GuestRuntimes: Identifiable {
                 return
             }
             // The guest verifies each selection with BuildProbe, which targets iOS 18.
-            runtimes = inventory.installed.filter {
+            let available = inventory.installed.filter {
                 $0.isAvailable && $0.platform == "iOS" && $0.version.compare("18", options: .numeric) != .orderedAscending
             }
+            selectedBuilds.formIntersection(available.map(\.buildVersion))
+            runtimes = available
         } catch {
             if !Task.isCancelled { runtimeError = error.localizedDescription }
         }
@@ -70,7 +74,6 @@ private struct VMSetupSheet: View {
     @State private var image = ""
     @State private var restore = ""
     @State private var xcode = ""
-    @State private var selectedBuilds: Set<String> = []
     @State private var accepted = false
     @State private var starting = false
     @State private var failure: String?
@@ -100,7 +103,7 @@ private struct VMSetupSheet: View {
                             }
                             .onChange(of: xcode) {
                                 accepted = false
-                                selectedBuilds.removeAll()
+                                inventory.selectedBuilds.removeAll()
                             }
                         }
                         pathField("Restore image", path: $restore, prompt: "Download from Apple", folder: false)
@@ -116,10 +119,10 @@ private struct VMSetupSheet: View {
                             if runtimes.isEmpty { Text("No available iOS 18 or later runtimes for this Xcode.") }
                             ForEach(runtimes) { runtime in
                                 Toggle(isOn: Binding(
-                                    get: { selectedBuilds.contains(runtime.buildVersion) },
+                                    get: { inventory.selectedBuilds.contains(runtime.buildVersion) },
                                     set: { include in
-                                        if include { selectedBuilds.insert(runtime.buildVersion) }
-                                        else { selectedBuilds.remove(runtime.buildVersion) }
+                                        if include { inventory.selectedBuilds.insert(runtime.buildVersion) }
+                                        else { inventory.selectedBuilds.remove(runtime.buildVersion) }
                                     }
                                 )) {
                                     Text(runtime.displayName)
@@ -153,6 +156,7 @@ private struct VMSetupSheet: View {
                 Button(existing ? "Verify and Register" : "Create and Verify") { start() }
                     .keyboardShortcut(.defaultAction)
                     .disabled(existing ? image.isEmpty : !accepted || !xcodes.contains { $0.applicationPath == xcode })
+                    .disabled(!existing && !inventory.canSubmit)
             }
         }
         .padding(20)
@@ -190,7 +194,7 @@ private struct VMSetupSheet: View {
         let request: VMSetupRequest = existing ? .existing(directory: image) : .create(
             directory: image.isEmpty ? nil : image, xcode: xcode,
             restoreImage: restore.isEmpty ? nil : restore, acceptGuestXcodeLicense: accepted,
-            iOSRuntimeBuilds: selectedBuilds.sorted()
+            iOSRuntimeBuilds: inventory.selectedBuilds.sorted()
         )
         starting = true
         Task {
