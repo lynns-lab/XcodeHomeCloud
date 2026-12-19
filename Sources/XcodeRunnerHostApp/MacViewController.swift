@@ -45,7 +45,7 @@ struct MacPaneView: View {
                     }
                 }
                 .disabled(!model.isOnline)
-                if let mac = model.removalCandidate { RemovalSection(model: model, mac: mac) }
+                if let removal = model.removal { RemovalSection(model: model, removal: removal) }
             }
             .formStyle(.grouped)
         }
@@ -513,7 +513,7 @@ private struct VolumeUsageRow: View {
 @MainActor
 private struct RemovalSection: View {
     let model: MacPaneModel
-    let mac: ListedMac
+    let removal: MacPaneModel.Removal
 
     var body: some View {
         // A settings refresh can lose contact with the service while we check for runs.
@@ -525,19 +525,19 @@ private struct RemovalSection: View {
             HStack {
                 Spacer()
                 if model.checkingRemoval { ProgressView("Checking runs…").controlSize(.small) }
-                Button(model.isRemoving ? "Removing…" : "Remove Runner…", role: .destructive) { model.checkRemoval() }
+                Button(removal.button, role: .destructive) { model.checkRemoval() }
                     .disabled(!model.canRemove || model.checkingRemoval || model.isRemoving)
                     .accessibilityIdentifier("remove-mac")
             }
             if let error = model.removalError { ErrorText(error) }
         } footer: {
-            Text("If \(mac.name) can’t be reached, finish disconnecting on that Mac. Runner services on \(mac.name) keep running.")
+            Text("If \(removal.mac.name) can’t be reached, finish disconnecting on that Mac. Runner services on \(removal.mac.name) keep running.")
         }
         .onDisappear { model.cancelRemovalCheck() }
-        .confirmationDialog("Remove \(mac.name)?", isPresented: Binding(
+        .confirmationDialog(removal.question, isPresented: Binding(
             get: { model.removalMessage != nil }, set: { if !$0 { model.removalMessage = nil } }
         ), presenting: model.removalMessage) { _ in
-            Button("Remove", role: .destructive) { model.remove() }
+            Button(removal.action, role: .destructive) { model.remove() }
         } message: { message in
             Text(message)
         }

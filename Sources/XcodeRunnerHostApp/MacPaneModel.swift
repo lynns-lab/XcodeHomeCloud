@@ -470,6 +470,25 @@ final class MacPaneModel: PaneSaving {
         removalMessage = nil
     }
 
+    struct Removal {
+        let mac: ListedMac
+        let button: LocalizedStringResource
+        let question: LocalizedStringResource
+        let action: LocalizedStringResource
+    }
+
+    var removal: Removal? {
+        guard case .listed(let macs, _) = source, let mac = removalCandidate else { return nil }
+        return switch macs.role {
+        case .manager:
+            Removal(mac: mac, button: isRemoving ? "Removing…" : "Remove Runner…",
+                    question: "Remove \(mac.name)?", action: "Remove")
+        case .dashboard:
+            Removal(mac: mac, button: isRemoving ? "Disconnecting…" : "Disconnect Manager…",
+                    question: "Disconnect \(mac.name)?", action: "Disconnect")
+        }
+    }
+
     /// What ending the pairing changes, for the question that confirms it.
     func removalConsequence() async -> String {
         guard case .listed(let macs, _) = source, let mac = listedMac else { return "" }
