@@ -1,5 +1,5 @@
 {
-  "originHash" : "67d6ed6480053d08452388da90d564430177f5835410837cfc7c175b288fbdfd",
+  "originHash" : "9fdf6b6ce7a228d9fc7914ed0d34fe5421f8ab81e1ec0c05cf0a8e6a8b689fad",
   "pins" : [
     {
       "identity" : "abibridge",
@@ -161,6 +161,15 @@
       "state" : {
         "revision" : "bc906fbfb9bf6e39ea4338288049b2372291e11b",
         "version" : "0.9.0"
+      }
+    },
+    {
+      "identity" : "swift-rfb",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/loomhand/swift-rfb.git",
+      "state" : {
+        "revision" : "35fb79621add79b3e7f8bb89e733c06820540251",
+        "version" : "0.1.0"
       }
     },
     {

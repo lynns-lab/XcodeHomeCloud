@@ -10,7 +10,8 @@ struct VMSetupStatus: Codable, Equatable, Sendable {
 }
 
 enum VMSetupRequest: Codable, Sendable {
-    case create(directory: String?, xcode: String, restoreImage: String?, acceptGuestXcodeLicense: Bool, iOSRuntimeBuilds: [String] = [])
+    case create(directory: String?, xcode: String, restoreImage: String?, acceptGuestXcodeLicense: Bool,
+                acceptGuestMacOSLicense: Bool = false, iOSRuntimeBuilds: [String] = [])
     case existing(directory: String)
 
     func validated(xcodes: [InstalledXcode]) throws -> Self {
@@ -18,7 +19,7 @@ enum VMSetupRequest: Codable, Sendable {
         case .existing(let directory):
             try Self.validatePath(directory)
             return self
-        case .create(let directory, let xcode, let restore, let accepted, let builds):
+        case .create(let directory, let xcode, let restore, let accepted, let macOSLicense, let builds):
             guard accepted else {
                 throw HostSettingsError("Confirm that you can accept the Xcode license in the guest.")
             }
@@ -29,7 +30,8 @@ enum VMSetupRequest: Codable, Sendable {
             guard xcodes.contains(where: { $0.applicationPath == application }) else {
                 throw HostSettingsError("Choose an installed Xcode app on the runner Mac.")
             }
-            return .create(directory: directory, xcode: application, restoreImage: restore, acceptGuestXcodeLicense: accepted, iOSRuntimeBuilds: builds)
+            return .create(directory: directory, xcode: application, restoreImage: restore, acceptGuestXcodeLicense: accepted,
+                           acceptGuestMacOSLicense: macOSLicense, iOSRuntimeBuilds: builds)
         }
     }
 
@@ -74,10 +76,18 @@ extension VMDeployment {
                 let pairing = manager ?? settings.management.hostID
                 _ = try VMWorker.executable()
                 let directory: URL
+                let localRestore: VZMacOSRestoreImage?
                 switch request {
                 case .existing(let path):
+                    localRestore = nil
                     directory = URL(filePath: path, directoryHint: .isDirectory).resolvingSymlinksInPath()
-                case .create(let path, _, _, _, _):
+                case .create(let path, _, let restore, _, let macOSLicense, _):
+                    if let restore {
+                        settings.vmSetup?.step = "Checking the macOS restore image"
+                        localRestore = try await restoreImage(at: URL(filePath: restore), acceptGuestMacOSLicense: macOSLicense)
+                    } else {
+                        localRestore = nil
+                    }
                     settings.vmSetup?.step = "Checking Xcode and Swift package support"
                     let destination = path.map { URL(filePath: $0, directoryHint: .isDirectory) }
                         ?? settings.installation.hostRoot.appending(path: "PublicVM-\(UUID())")
@@ -90,8 +100,9 @@ extension VMDeployment {
                 guard storage.directory.path == directory.path, storage.pending == nil else {
                     throw HostSettingsError("This image already has a storage move. Check its saved location.")
                 }
-                if case .create(_, let xcode, let restore, _, let builds) = request {
-                    try await createImage(storage, xcode: xcode, restore: restore, builds: builds, settings: settings)
+                if case .create(_, let xcode, _, _, let macOSLicense, let builds) = request {
+                    try await createImage(storage, xcode: xcode, restore: localRestore, acceptGuestMacOSLicense: macOSLicense,
+                                          builds: builds, settings: settings)
                 }
                 settings.vmSetup?.step = "Checking isolation and cache reuse in two fresh VMs"
                 try storage.checkActive()
@@ -132,7 +143,14 @@ extension VMDeployment {
         return bytes
     }
 
-    private static func createImage(_ storage: VMStorage, xcode: String, restore: String?, builds: [String], settings: HostSettingsModel) async throws {
+    private static func restoreImage(at url: URL, acceptGuestMacOSLicense: Bool) async throws -> VZMacOSRestoreImage {
+        let image = try await VZMacOSRestoreImage.image(from: url)
+        if image.needsSetupAssistant { try VMSetupAssistant.requireConsent(acceptGuestMacOSLicense) }
+        return image
+    }
+
+    private static func createImage(_ storage: VMStorage, xcode: String, restore: VZMacOSRestoreImage?, acceptGuestMacOSLicense: Bool,
+                                    builds: [String], settings: HostSettingsModel) async throws {
         let directory = storage.directory
         let tools = directory.appending(path: "Tools.asif")
         let app = Bundle.main.bundleURL
@@ -156,10 +174,10 @@ extension VMDeployment {
                 throw HostSettingsError(reason.isEmpty ? "Command failed (\(result.terminationStatus))." : reason)
             }
         }
-        func install(_ url: URL, runtimeBytes: Int) async throws {
+        func install(_ image: VZMacOSRestoreImage, runtimeBytes: Int) async throws {
             try storage.checkActive()
             settings.vmSetup?.step = "Installing macOS"
-            try await VMImage(root: directory).install(from: url, runtimeBytes: runtimeBytes)
+            try await VMImage(root: directory).install(from: image, runtimeBytes: runtimeBytes)
         }
         try await run(.path("/usr/bin/codesign"), ["--verify", "--strict", "-R=anchor apple and identifier \"com.apple.dt.Xcode\"", xcode])
         try await run(.path("/usr/bin/env"), [
@@ -170,7 +188,7 @@ extension VMDeployment {
         if !builds.isEmpty { settings.vmSetup?.step = "Checking the selected iOS Simulator runtimes" }
         let bytes = try await runtimeBytes(for: builds, developerDirectory: "\(xcode)/Contents/Developer")
         if let restore {
-            try await install(URL(filePath: restore), runtimeBytes: bytes)
+            try await install(restore, runtimeBytes: bytes)
         } else {
             settings.vmSetup?.step = "Downloading macOS from Apple"
             let latest = try await VZMacOSRestoreImage.latestSupported
@@ -179,7 +197,8 @@ extension VMDeployment {
                 guard (response as? HTTPURLResponse)?.statusCode == 200 else {
                     throw HostSettingsError("Could not download the macOS restore image.")
                 }
-                try await install(url, runtimeBytes: bytes)
+                let image = try await restoreImage(at: url, acceptGuestMacOSLicense: acceptGuestMacOSLicense)
+                try await install(image, runtimeBytes: bytes)
             } cleanup: { try FileManager.default.removeItem(at: url) }
         }
         try Task.checkCancellation()
@@ -192,7 +211,7 @@ extension VMDeployment {
                 "DEVELOPER_DIR=\(xcode)/Contents/Developer", "/bin/bash",
                 scripts.appending(path: "provision-public-vm.sh").path,
                 directory.path, tools.path, app.path, "--download-runner", "--accept-guest-xcode-license"
-            ] + builds)
+            ] + (acceptGuestMacOSLicense ? ["--accept-guest-macos-license"] : []) + builds)
         } cleanup: {
             try storage.checkActive()
             do { try FileManager.default.removeItem(at: tools) }

@@ -6,6 +6,10 @@ import Subprocess
 import Virtualization
 import XcodeRunnerHostProtocol
 
+extension VZMacOSRestoreImage {
+    package var needsSetupAssistant: Bool { operatingSystemVersion.majorVersion == 26 }
+}
+
 /// A trusted template has one writer. A VM job can write only its own overlay and auxiliary storage.
 @available(macOS 27, *)
 @MainActor package final class VMImage {
@@ -26,27 +30,26 @@ import XcodeRunnerHostProtocol
         self.imageLock = try imageLock ?? VMFiles.lock(root)
     }
 
-    package static func withCleanup(
-        _ body: () async throws -> Void, cleanup: @escaping @MainActor () async throws -> Void
-    ) async throws {
-        let failure: (any Error)?
-        do { try await body(); failure = nil }
-        catch { failure = error }
+    package static func withCleanup<Value>(
+        _ body: @MainActor () async throws -> Value, cleanup: @escaping @MainActor () async throws -> Void
+    ) async throws -> Value {
+        let result: Result<Value, any Error>
+        do { result = .success(try await body()) }
+        catch { result = .failure(error) }
         do { try await Task { try await cleanup() }.value }
         catch {
-            guard let failure else { throw error }
+            guard case .failure(let failure) = result else { throw error }
             throw HostSettingsError("\(failure.localizedDescription) Cleanup failed: \(error.localizedDescription)")
         }
-        if let failure { throw failure }
+        return try result.get()
     }
 
-    package func install(from restore: URL, runtimeBytes: Int) async throws {
-        let image = try await VZMacOSRestoreImage.image(from: restore)
+    package func install(from image: VZMacOSRestoreImage, runtimeBytes: Int) async throws {
         guard let requirements = image.mostFeaturefulSupportedConfiguration else {
             throw HostSettingsError("The restore image does not support this Mac.")
         }
-        guard image.operatingSystemVersion.majorVersion >= 27 else {
-            throw HostSettingsError("Automatic guest setup requires a macOS 27 or later restore image.")
+        guard image.operatingSystemVersion.majorVersion >= 26 else {
+            throw HostSettingsError("The guest runner requires macOS 26 or later.")
         }
         let platform = VZMacPlatformConfiguration()
         platform.hardwareModel = requirements.hardwareModel
@@ -57,30 +60,49 @@ import XcodeRunnerHostProtocol
         // Keep the space for builds independent of the selected runtimes. ASIF allocates blocks on write.
         let blocks = 128 * 1024 * 1024 * 1024 / 4096 + (runtimeBytes + 4095) / 4096
         let disk = try DiskImage(creating: .asif(url: system, blockCount: blocks, blockSize: .bytes4096))
-        let machine = try makeMachine(platform: platform, disks: [disk], bootstrap: true)
-        let installer = VZMacOSInstaller(virtualMachine: machine, restoringFromImageAt: restore)
+        let machine = try makeMachine(platform: platform, disks: [disk], bootstrapMAC: .randomLocallyAdministered())
+        let installer = VZMacOSInstaller(virtualMachine: machine, restoringFromImageAt: image.url)
         try await installer.install()
+        // Installation and first boot run in separate processes. Older templates all use native provisioning.
+        if image.needsSetupAssistant {
+            try Data().write(to: root.appending(path: "SetupAssistant"), options: .withoutOverwriting)
+        }
     }
 
     /// Only OS installation and trusted provisioning get a network adapter. Neither receives a job.
-    package func provision(tools: URL, password: String) async throws {
+    package func provision(
+        tools: URL, password: String, runSetupAssistant: @MainActor (VZVirtualMachine) async throws -> Void
+    ) async throws {
         let platform = try platform()
+        let mac = VZMACAddress.randomLocallyAdministered()
         let machine = try makeMachine(platform: platform, disks: [
             try DiskImage(opening: .open(url: system, mode: .readWrite)),
             try DiskImage(opening: .open(url: tools, mode: .readOnly))
-        ], bootstrap: true)
-        let user = VZMacGuestProvisioningOptions()
-        user.username = "builder"
-        user.fullName = "CI Builder"
-        user.password = password
-        user.logsInAutomatically = true
-        user.enablesRemoteLogin = true
-        let options = VZMacOSVirtualMachineStartOptions()
-        try options.setGuestProvisioning(user)
-        try await machine.start(options: options)
-        while machine.state != .stopped {
-            guard machine.state != .error else { throw HostSettingsError("The setup VM stopped unexpectedly.") }
-            try await Task.sleep(for: .seconds(1))
+        ], bootstrapMAC: mac)
+        do {
+            if files.fileExists(atPath: root.appending(path: "SetupAssistant").path) {
+                try await runSetupAssistant(machine)
+            } else {
+                let user = VZMacGuestProvisioningOptions()
+                user.username = "builder"
+                user.fullName = "CI Builder"
+                user.password = password
+                user.logsInAutomatically = true
+                user.enablesRemoteLogin = true
+                let options = VZMacOSVirtualMachineStartOptions()
+                try options.setGuestProvisioning(user)
+                try await machine.start(options: options)
+            }
+            // Hand the VM to the SSH installer only after the console has finished using the guest.
+            try mac.string.write(to: root.appending(path: "BootstrapMAC"), atomically: true, encoding: .utf8)
+            while machine.state != .stopped {
+                guard machine.state != .error else { throw HostSettingsError("The setup VM stopped unexpectedly.") }
+                try await Task.sleep(for: .seconds(1))
+            }
+        } catch {
+            do { if machine.canStop { try await machine.stop() } }
+            catch let stop { throw HostSettingsError("\(error.localizedDescription) Failed to stop guest: \(stop.localizedDescription)") }
+            throw error
         }
         try files.setAttributes([.posixPermissions: 0o400], ofItemAtPath: system.path)
         try files.setAttributes([.posixPermissions: 0o400], ofItemAtPath: auxiliary.path)
@@ -107,7 +129,7 @@ import XcodeRunnerHostProtocol
         return platform
     }
 
-    private func makeMachine(platform: VZMacPlatformConfiguration, disks: [DiskImage], bootstrap: Bool) throws -> VZVirtualMachine {
+    private func makeMachine(platform: VZMacPlatformConfiguration, disks: [DiskImage], bootstrapMAC: VZMACAddress? = nil) throws -> VZVirtualMachine {
         let configuration = VZVirtualMachineConfiguration()
         configuration.platform = platform
         configuration.bootLoader = VZMacOSBootLoader()
@@ -122,12 +144,11 @@ import XcodeRunnerHostProtocol
         configuration.storageDevices = try disks.map {
             VZVirtioBlockDeviceConfiguration(attachment: try VZDiskImageStorageDeviceAttachment(diskImage: $0))
         }
-        if bootstrap {
+        if let bootstrapMAC {
             let net = VZVirtioNetworkDeviceConfiguration()
-            net.macAddress = .randomLocallyAdministered()
+            net.macAddress = bootstrapMAC
             net.attachment = VZNATNetworkDeviceAttachment()
             configuration.networkDevices = [net]
-            try net.macAddress.string.write(to: root.appending(path: "BootstrapMAC"), atomically: true, encoding: .utf8)
         } else {
             configuration.socketDevices = [VZVirtioSocketDeviceConfiguration()]
         }
@@ -218,7 +239,7 @@ import XcodeRunnerHostProtocol
                 cacheDisk = try overlay(cache, in: current)
                 allowsHTTPS = true
             }
-            let machine = try makeMachine(platform: platform(guestDirectory: current), disks: [systemDisk, cacheDisk], bootstrap: false)
+            let machine = try makeMachine(platform: platform(guestDirectory: current), disks: [systemDisk, cacheDisk])
             let listener = VMListener()
             try await machine.start()
             do {
