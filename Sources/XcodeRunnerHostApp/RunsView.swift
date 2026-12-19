@@ -228,7 +228,7 @@ final class RunBrowser {
             switch (self, item) {
             case (.all, _): true
             case (.active, .pending(let job)): job.task != nil
-            case (.succeeded, .pending(let job)): job.task == nil && job.exitCode == 0
+            case (.succeeded, .pending(let job)): job.task == nil && job.exitCode == 0 && !job.workflowSkipped
             case (.failed, .pending(let job)): job.task == nil && job.exitCode != 0
             case (.attention, .pending(let job)): job.issue != nil || job.warning != nil
             case (.active, .mac(let run, _)): run.finishedAt == nil
@@ -461,6 +461,10 @@ final class RunBrowser {
         return item.source == .mac ? staleSince : nil
     }
 
+    func inProgressTitle(for items: [Item]) -> String {
+        items.allSatisfy { staleSince(for: $0) != nil } ? "Previously in Progress" : "In Progress"
+    }
+
     func loadingActions(in sources: [ActionsView.Source]) -> Bool {
         guard let actionUpdates else { return false }
         return sources.contains { actionUpdates.ids.contains($0.id) && actions[$0.id] == nil }
@@ -635,7 +639,7 @@ struct RunsList: View {
                 if history.inProgress.isEmpty {
                     ForEach(history.remaining, content: row)
                 } else {
-                    Section(browser.staleSince == nil ? "In Progress" : "Previously in Progress") {
+                    Section(browser.inProgressTitle(for: history.inProgress)) {
                         ForEach(history.inProgress, content: row)
                     }
                     if !history.remaining.isEmpty {
@@ -688,6 +692,8 @@ struct RunsList: View {
                 case .distribution(let run):
                     let state = run.listState
                     Image(systemName: state.symbol).foregroundStyle(state.tint).accessibilityLabel(row.status)
+                case .pending(let job) where job.workflowSkipped:
+                    Image(systemName: "forward.end.circle").foregroundStyle(.secondary)
                 case .pending(let job):
                     let state: HostRun.State = job.task != nil ? .running : job.exitCode == 0 ? .succeeded : .failed
                     Image(systemName: state.symbol).foregroundStyle(state.tint)

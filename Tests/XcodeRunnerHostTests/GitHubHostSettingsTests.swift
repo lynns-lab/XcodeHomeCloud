@@ -585,6 +585,9 @@ struct GitHubHostSettingsTests {
         #expect(first.inProgress.map(\.id) == [selected, .distribution(archive.id), .mac(mac.id)])
         #expect(first.remaining.map(\.id) == [.github(source.id, 5), .github(source.id, 2)])
         #expect(first.visibleID == selected)
+        browser.failure = "Mac history unavailable"
+        #expect(browser.inProgressTitle(for: first.inProgress) == "In Progress")
+        browser.failure = nil
         browser.selection = first.selection
         guard case .github(let running) = first.current else { throw HostLinkError.unexpectedReply }
         let details = ActionDetails()
@@ -613,7 +616,9 @@ struct GitHubHostSettingsTests {
         let archives = browser.history(in: [source])
         #expect(archives.inProgress.map(\.id) == [.distribution(archive.id)])
         browser.failure = "Offline"
-        #expect(browser.history(in: [source]).inProgress.map(\.id) == [.distribution(archive.id)])
+        let stale = browser.history(in: [source])
+        #expect(stale.inProgress.map(\.id) == [.distribution(archive.id)])
+        #expect(browser.inProgressTitle(for: stale.inProgress) == "Previously in Progress")
     }
 
     @Test func staggeredActionCacheExpirationsNeedOnlyOneRequestPerRepositoryPerInterval() async throws {

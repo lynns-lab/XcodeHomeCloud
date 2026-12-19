@@ -5524,6 +5524,10 @@ struct HostPairingTests {
             #expect(run.exitCode == 0)
             #expect(center.posted.map(\.id) == [run.id])
             #expect(center.posted.first?.body == (skipped ? "Skipped." : "Succeeded."))
+            let pending = RunBrowser.Item.pending(run)
+            #expect(pending.row.status == (skipped ? "Skipped" : "Workflow finished"))
+            #expect(RunBrowser.Filter.succeeded.includes(pending) == !skipped)
+            #expect(!RunBrowser.Filter.failed.includes(pending))
             #expect(dashboard.runMenu.icon == .idle && !run.isUnopenedFailure)
             #expect(run.output.contains("Workflow \(workflowStatus) on Runner"))
         }

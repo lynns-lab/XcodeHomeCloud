@@ -203,6 +203,7 @@ final class DashboardJob: Identifiable {
     private(set) var task: Task<Void, Never>?
     private(set) var issue: String?
     private(set) var exitCode: Int32?
+    private(set) var workflowSkipped = false
     private(set) var warning: String?
     private(set) var stage: RemoteOperationProgress.ResultStage?
     var collecting: Bool { stage != nil }
@@ -337,7 +338,10 @@ final class DashboardJob: Identifiable {
                         }
                     })
                 exitCode = code
-                status = code == 0 ? (plan.action == .workflow ? "Workflow finished" : "Succeeded") : "Failed (exit \(code))"
+                workflowSkipped = code == 0 && commandExit?.workflowSkipped == true
+                if code != 0 { status = "Failed (exit \(code))" }
+                else if workflowSkipped { status = "Skipped" }
+                else { status = plan.action == .workflow ? "Workflow finished" : "Succeeded" }
             } catch {
                 status = Task.isCancelled ? "Stopped" : "Could not complete run"
                 if !Task.isCancelled { issue = error.localizedDescription }
