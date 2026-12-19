@@ -630,6 +630,64 @@ struct HostPairingTests {
         #expect(page.selection.run.runAttempt == 3)
     }
 
+    @Test func cachedActionListsFollowRepositorySelectionWhilePollingIsPaused() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let manager = try await actionsManager(at: root, repositories: [
+            .init(id: 1, fullName: "owner/Project"), .init(id: 2, fullName: "owner/Library")
+        ])
+        let shown = PairedMac(pairing: HostPairing(id: UUID(), name: "Manager", key: Data(count: 32)), hostID: UUID())
+        let pairing = try pairedDashboard(host: shown)
+        let server = try await listener(key: shown.pairing.symmetricKey, identity: shown.id.uuidString) { request, reply, next in
+            guard case .settings(.read) = request else { throw HostLinkError.unexpectedReply }
+            try await reply(await manager.answer(.read))
+            guard case .github(.read) = try await next() else { throw HostLinkError.unexpectedReply }
+            try await reply(await manager.github.answer(.read))
+            guard case .macs(.read) = try await next() else { throw HostLinkError.unexpectedReply }
+            try await reply(.macs(await manager.managedMacsRelay.report(for: shown.id, on: manager)))
+        }
+        defer { server.task.cancel(); await pairing.shutDown() }
+        await pairing.checkStatus(of: shown.id, at: server.endpoint)
+        let sources = ActionsView.Source.selected(in: pairing.settings(of: shown.id)?.github)
+        let browser = RunBrowser()
+        browser.selection = .none
+        let newer = Date.now.addingTimeInterval(-600)
+        await browser.watchActions(sources) { repository in
+            let readAt = repository == 1 ? newer.addingTimeInterval(-600) : newer
+            return .actionRuns([Self.workflow(attempt: 1)], readAt: readAt)
+        }
+        await browser.watchActions(sources) { _ in throw HostSettingsError("Unavailable") }
+
+        pairing.browsingStateChanged(.waiting(.posix(.ENETDOWN)))
+        browser.start(pairing: pairing, manager: shown)
+        defer { browser.stop() }
+        #expect(browser.history(in: sources).rows.count == 2)
+        #expect(browser.actionErrors(in: sources).count == 2)
+        #expect(browser.actionNotice(in: sources) != nil)
+
+        // The Mac filter still requests no lists, even as the saved selection changes.
+        browser.source = .mac
+        pairing.browsingStateChanged(.ready)
+        await pairing.checkStatus(of: shown.id, at: server.endpoint)
+        #expect(browser.actionErrors(in: sources).count == 2)
+        try manager.github.saveSelection([2])
+        await pairing.refresh(shown.id)
+        try await waitUntil { browser.actionErrors(in: sources).count == 1 }
+        let remaining = ActionsView.Source.selected(in: pairing.settings(of: shown.id)?.github)
+        #expect(browser.actionErrors(in: sources) == ["owner/Library: Unavailable"])
+        #expect(browser.actionNotice(in: remaining)?.contains(newer.formatted(date: .omitted, time: .shortened)) == true)
+
+        try manager.github.saveSelection([])
+        await pairing.refresh(shown.id)
+        try await waitUntil { browser.actionErrors(in: sources).isEmpty }
+        #expect(browser.actionNotice(in: []) == nil)
+        try manager.github.saveSelection([1, 2])
+        await pairing.refresh(shown.id)
+        browser.source = .all
+        #expect(browser.history(in: sources).rows.isEmpty)
+        #expect(browser.actionNotice(in: sources) == nil)
+    }
+
     @Test func dashboardWindowSharesBackgroundReadsButChecksRunsAgainBeforeRemoval() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

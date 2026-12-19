@@ -148,6 +148,9 @@ final class RunBrowser {
                 }
             }
         }
+        // Stopping the old batch can publish pending replies. Keep only the repositories
+        // still selected, even when the Mac filter or a missing endpoint pauses reads.
+        keepActions(for: ids, at: .now)
         updateResults(manager: manager, local: local, current: history.current)
         var changed = false
         if let current, let latest = actions[current.selection.source.id]?.runs.first(where: { $0.id == current.selection.run.id }),
@@ -466,6 +469,19 @@ final class RunBrowser {
         notice.message(nextCheck: nextActionCheck, multiple: sources.count > 1)
     }
 
+    private func keepActions(for ids: Set<ActionsView.Source.ID>, at date: Date) {
+        guard !ids.isSuperset(of: actions.keys) else { return }
+        actions = actions.filter { ids.contains($0.key) }
+        _ = updateActionNotice(sourceCount: ids.count, at: date)
+    }
+
+    private func updateActionNotice(sourceCount: Int, at date: Date) -> Date? {
+        // GitHubHostSettings.CachedActions uses this interval for a normal run list read.
+        let interval = TimeInterval(max(30, sourceCount * 6))
+        let oldest = actions.values.lazy.compactMap(\.readAt).min()
+        return notice.update(readAt: oldest, interval: interval, at: date)
+    }
+
     private func stopLists() {
         lists.stop()
         if let actionUpdates { finish(actionUpdates) }
@@ -548,10 +564,9 @@ final class RunBrowser {
         let updates = ActionUpdates(sources)
         actionUpdates = updates
         let ids = updates.ids
-        actions = actions.filter { ids.contains($0.key) }
-        // GitHubHostSettings.CachedActions uses this interval for a normal run list read.
-        let interval = TimeInterval(max(30, sources.count * 6))
-        nextActionCheck = now()
+        let start = now()
+        keepActions(for: ids, at: start)
+        nextActionCheck = start
         await withTaskGroup(of: Date?.self) { group in
             var wakeAt: Date?
             defer {
@@ -578,8 +593,7 @@ final class RunBrowser {
                     publish(updates)
                 }
 
-                let oldest = actions.values.lazy.compactMap(\.readAt).min()
-                let noticeAt = notice.update(readAt: oldest, interval: interval, at: date)
+                let noticeAt = updateActionNotice(sourceCount: ids.count, at: date)
                 let deadline = [updates.publishAt, nextActionCheck, noticeAt].compactMap({ $0 }).min()
                 guard !updates.inFlight.isEmpty || deadline != nil else { return }
                 // An earlier timer may still wake us. Recheck the current deadline before sending requests.
