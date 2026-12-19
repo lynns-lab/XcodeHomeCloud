@@ -504,8 +504,7 @@ final class RunResults {
 final class ResultFolder {
     let folder: URL
     let failed: Bool
-    private(set) var contents: ResultFolderView.Contents?
-    private(set) var failure: ResultFolderView.ReadFailure?
+    private(set) var result: Result<ResultFolderView.Contents, ResultFolderView.ReadFailure>?
     private let read = RefreshTask()
 
     init(folder: URL, failed: Bool) {
@@ -520,10 +519,9 @@ final class ResultFolder {
             do {
                 let contents = try await ResultFolderView.contents(of: folder, failed: failed)
                 try Task.checkCancellation()
-                self?.contents = contents
-                self?.failure = nil
+                self?.result = .success(contents)
             } catch {
-                if !Task.isCancelled { self?.failure = .init(error) }
+                if !Task.isCancelled { self?.result = .failure(.init(error)) }
             }
         }
     }
@@ -595,7 +593,7 @@ struct ResultFolderView: View {
     }
 
     var body: some View {
-        if let contents = model.contents {
+        if case .success(let contents) = model.result {
             if let openFailure { Text(openFailure) }
             if let workflow = contents.workflow {
                 LabeledContent("Workflow", value: workflow.status.capitalized)
@@ -628,19 +626,19 @@ struct ResultFolderView: View {
             }
         }
         VStack(alignment: .leading, spacing: 6) {
-            if model.failure == .missing {
+            if case .failure(.missing) = model.result {
                 Text("The result files are no longer on this Mac.")
                 Text(folder.path(percentEncoded: false)).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
-            } else if model.contents != nil || model.failure != nil {
-                if case .unreadable(let reason) = model.failure {
+            } else if model.result != nil {
+                if case .failure(.unreadable(let reason)) = model.result {
                     Text("Couldn’t read the results folder. \(reason)")
                 }
                 Button("Show in Finder", systemImage: "folder") { NSWorkspace.shared.activateFileViewerSelecting([folder]) }
             } else {
                 ProgressView().controlSize(.small)
             }
-            if model.failure != nil {
+            if case .failure = model.result {
                 Button("Check Again") { openFailure = nil; model.refresh() }
             }
         }

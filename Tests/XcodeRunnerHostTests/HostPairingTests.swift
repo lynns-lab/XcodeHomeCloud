@@ -4368,19 +4368,24 @@ struct HostPairingTests {
 
     @Test func missingResultFoldersCanBeReadAgainAfterRestoringThem() async throws {
         let folder = URL.temporaryDirectory.appending(path: UUID().uuidString)
-        do {
-            _ = try await ResultFolderView.contents(of: folder, failed: true)
-            Issue.record("The results folder does not exist.")
-        } catch {
-            #expect(ResultFolderView.ReadFailure(error) == .missing)
-        }
+        let model = ResultFolder(folder: folder, failed: true)
+        model.refresh()
+        try await waitUntil { model.result != nil }
+        #expect(throws: ResultFolderView.ReadFailure.missing) { try model.result?.get() }
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: folder) }
         let log = folder.appending(path: "xcodebuild.log")
         try Data(String(repeating: "error: Build failed\n", count: 6).utf8).write(to: log)
-        let restored = try await ResultFolderView.contents(of: folder, failed: true)
+        model.refresh()
+        try await waitUntil { if case .success = model.result { true } else { false } }
+        let restored = try #require(try model.result?.get())
         #expect(restored.files.map(\.lastPathComponent) == ["xcodebuild.log"])
         #expect(restored.issues == Array(repeating: "error: Build failed", count: 5))
+
+        try FileManager.default.removeItem(at: folder)
+        model.refresh()
+        try await waitUntil { if case .failure = model.result { true } else { false } }
+        #expect(throws: ResultFolderView.ReadFailure.missing) { try model.result?.get() }
     }
 
     @Test func unreadableResultFoldersKeepTheReason() {
