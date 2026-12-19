@@ -564,11 +564,6 @@ extension VMImage {
             let stopped: @MainActor @Sendable () -> Bool = {
                 slot.listenerEnded || slot.draining || slot.consumed || selection != controls.repositoryIDs || !wire.isWaiting
             }
-            let check: @MainActor @Sendable (GitHubRunnerAccess) async throws -> Void = { access in
-                let reply = try await admission(id, access)
-                guard case .completed = reply else { throw HostLinkError.unexpectedReply }
-            }
-
             await slot.retirements[id]?.value
             while !Task.isCancelled && !stopped() {
                 var handedOff = false
@@ -579,6 +574,17 @@ extension VMImage {
                     slot.activeSets[id] = nil
                     let configured = try VMNetworkPolicy.load(at: installation.hostRoot.appending(path: "PublicVM/Network/\(id).json"))
                     let policy = configured.flatMap { $0.ownerID == registration.ownerID ? $0 : nil }
+                    let check: @MainActor @Sendable (GitHubRunnerAccess) async throws -> Void = { access in
+                        if access == .acceptJob, let policy {
+                            guard case .publicVMOwner(let owner) = try await admission(id, .acceptPublicVMNetworkJob),
+                                  owner == policy.ownerID else {
+                                throw HostSettingsError("The repository owner changed before VM dispatch.")
+                            }
+                        } else {
+                            let reply = try await admission(id, access == .acceptJob ? .acceptPublicVMJob : .checkConnection)
+                            guard case .completed = reply else { throw HostLinkError.unexpectedReply }
+                        }
+                    }
                     let labels = policy?.labels(releaseCapable: listener.supportsRelease) ?? []
                     let set = try await GitHubRunnerScaleSet.connect(
                         grant: registration, name: name, labels: ["self-hosted", "macOS", "ARM64", PublicRunnerStatus.label] + labels,
@@ -598,7 +604,7 @@ extension VMImage {
                             isolatedGuest: true, stopWhenIdle: stopped, workerIsRunning: { listener.workerStarted },
                             whileAuthorized: { access in
                                 guard !stopped() else { throw PublicRunnerControls.Paused() }
-                                try await check(access == .acceptJob ? .acceptPublicVMJob : .checkConnection)
+                                try await check(access)
                             },
                             begin: {
                                 guard !stopped() else { throw PublicRunnerControls.Paused() }
@@ -613,14 +619,7 @@ extension VMImage {
                                 try await Self.dispatchJob(on: wire, set: set, name: name,
                                                            network: policy.map { (id, $0) }, registered: registered, launched: launched,
                                                            retire: { try await listener.retire() }) {
-                                    if let policy {
-                                        guard case .publicVMOwner(let owner) = try await admission(id, .acceptPublicVMNetworkJob),
-                                              owner == policy.ownerID else {
-                                            throw HostSettingsError("The repository owner changed before VM dispatch.")
-                                        }
-                                    } else {
-                                        try await check(.acceptPublicVMJob)
-                                    }
+                                    try await check(.acceptJob)
                                 }
                             }
                         )
