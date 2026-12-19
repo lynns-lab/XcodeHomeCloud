@@ -54,21 +54,17 @@ final class HostWindowModel: PaneWindowModel {
     }
 
     var sidebarGroups: [SidebarGroup] {
-        let report = HostSettingsReport(settings)
-        let activity = RunnerActivity(sample: nil, report: report)
-        func row(_ pane: HostPane, subtitle: String?, status: SidebarRow.Status? = nil) -> SidebarRow {
-            SidebarRow(pane: pane, title: pane.title(in: settings), subtitle: subtitle, icon: pane.icon, status: status)
+        func row(_ pane: HostPane) -> SidebarRow {
+            SidebarRow(pane: pane, title: pane.title(in: settings), icon: pane.icon)
         }
-        return [
-            SidebarGroup(title: nil, rows: [
-                row(.environments, subtitle: nil),
-                row(.overview, subtitle: report.stateTitle, status: .init(symbol: report.stateSymbol, color: report.stateTint)),
-            ]),
-        ] + SidebarGroup.runners(host: row(.mac, subtitle: activity.title, status: activity.status), managed: settings.managedMacs,
-                                 pane: { $0 }) { mac in
-            let sample = settings.managedMacs.runnerStatus(of: mac).withNativeCapacity(from: runnerSamples)
-            let activity = settings.managedMacs.runnerActivity(of: mac.id, sample: sample)
-            return row(.managedMac(mac.id), subtitle: activity.title, status: activity.status)
+        let managed = settings.managedMacs
+        let activity = RunnerActivity(sample: nil, report: HostSettingsReport(settings))
+        let general = SidebarGroup(title: nil, rows: [row(.environments), row(.overview)])
+        return [general] + SidebarGroup.runners(
+            name: HostPane.macName, activity: activity, managed: managed, pane: { $0 }
+        ) { mac in
+            let sample = managed.runnerStatus(of: mac).withNativeCapacity(from: runnerSamples)
+            return managed.runnerActivity(of: mac.id, sample: sample)
         }
     }
 

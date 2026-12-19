@@ -9,20 +9,11 @@ struct SidebarRow: Equatable {
         case template(String)
     }
 
-    /// How the pane's Mac is doing, with a warning when the symbol adds information to the subtitle.
-    struct Status: Equatable {
-        let symbol: String
-        let color: NSColor
-        var warning: String?
-    }
-
     /// The pane that the window shows while the row is selected.
     let pane: AnyHashable
     let title: String
-    /// A few words under the title, such as a Mac's state or the account that is signed in.
-    var subtitle: String?
     let icon: Icon
-    var status: Status?
+    var status: RunnerStatus?
 }
 
 /// Rows of a sidebar under one heading, or at its top without one.
@@ -31,14 +22,20 @@ struct SidebarGroup: Equatable {
     let rows: [SidebarRow]
 
     @MainActor static func runners(
-        host: SidebarRow, managed: any MacList, pane: (HostPane) -> AnyHashable, row: (ListedMac) -> SidebarRow
+        name: String, activity: RunnerActivity, managed: any MacList, pane: (HostPane) -> AnyHashable,
+        runner: (ListedMac) -> RunnerActivity
     ) -> [SidebarGroup] {
         let repositories = SidebarGroup(title: "Repositories", rows: [
             SidebarRow(pane: pane(.repositories(.privateRunners)), title: "Private", icon: .symbol("lock")),
             SidebarRow(pane: pane(.repositories(.publicRunners)), title: "Public", icon: .symbol("globe")),
         ])
         let overview = SidebarRow(pane: pane(.runners), title: "All Runners", icon: HostPane.runners.icon)
-        return [repositories, SidebarGroup(title: "Runners", rows: [overview, host] + managed.listedMacs.map(row))]
+        let first = SidebarRow(pane: pane(.mac), title: name, icon: HostPane.mac.icon, status: activity.sidebarStatus)
+        let runners = managed.listedMacs.map { mac in
+            SidebarRow(pane: pane(.managedMac(mac.id)), title: mac.name, icon: HostPane.mac.icon,
+                       status: runner(mac).sidebarStatus)
+        }
+        return [repositories, SidebarGroup(title: "Runners", rows: [overview, first] + runners)]
     }
 }
 
@@ -80,6 +77,7 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
         outline.outlineTableColumn = column
         outline.headerView = nil
         outline.style = .sourceList
+        outline.rowHeight = 28
         outline.intercellSpacing = NSSize(width: 0, height: 2)
         outline.dataSource = self
         outline.delegate = self
@@ -164,11 +162,6 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
         (item as? Node)?.pane != nil
     }
 
-    func outlineView(_ outlineView: NSOutlineView, heightOfRowByItem item: Any) -> CGFloat {
-        guard let row = (item as? Node)?.row else { return 26 }
-        return row.subtitle == nil ? 28 : 40
-    }
-
     func outlineView(_ outlineView: NSOutlineView, viewFor tableColumn: NSTableColumn?, item: Any) -> NSView? {
         guard let node = item as? Node else { return nil }
         if let heading = node.heading {
@@ -210,13 +203,11 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
     }
 }
 
-/// A row of the sidebar: a pane's icon, its title above a few words about it, and a symbol for its Mac's state.
 @MainActor
 private final class SidebarCellView: NSTableCellView {
     private let icon = NSImageView()
     private let title = NSTextField(labelWithString: "")
-    private let subtitle = NSTextField(labelWithString: "")
-    private let status = NSImageView()
+    private let warning = NSImageView()
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -226,17 +217,13 @@ private final class SidebarCellView: NSTableCellView {
         icon.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 17, weight: .regular)
         icon.imageScaling = .scaleProportionallyDown
         title.lineBreakMode = .byTruncatingTail
-        subtitle.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
-        subtitle.textColor = .secondaryLabelColor
-        subtitle.lineBreakMode = .byTruncatingTail
-        status.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 11, weight: .regular)
-        status.setContentHuggingPriority(.required, for: .horizontal)
-        status.setContentCompressionResistancePriority(.required, for: .horizontal)
-        let labels = NSStackView(views: [title, subtitle])
-        labels.orientation = .vertical
-        labels.alignment = .leading
-        labels.spacing = 1
-        for view in [icon, labels, status] {
+        warning.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 11, weight: .regular)
+        warning.setContentHuggingPriority(.required, for: .horizontal)
+        warning.setContentCompressionResistancePriority(.required, for: .horizontal)
+        let content = NSStackView(views: [title])
+        content.addView(warning, in: .trailing)
+        content.spacing = 6
+        for view in [icon, content] {
             view.translatesAutoresizingMaskIntoConstraints = false
             addSubview(view)
         }
@@ -245,11 +232,9 @@ private final class SidebarCellView: NSTableCellView {
             icon.centerYAnchor.constraint(equalTo: centerYAnchor),
             icon.widthAnchor.constraint(lessThanOrEqualToConstant: 24),
             icon.heightAnchor.constraint(lessThanOrEqualToConstant: 24),
-            labels.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 34),
-            labels.centerYAnchor.constraint(equalTo: centerYAnchor),
-            labels.trailingAnchor.constraint(lessThanOrEqualTo: status.leadingAnchor, constant: -6),
-            status.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -4),
-            status.centerYAnchor.constraint(equalTo: centerYAnchor),
+            content.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 34),
+            content.centerYAnchor.constraint(equalTo: centerYAnchor),
+            content.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -4),
         ])
     }
 
@@ -257,8 +242,6 @@ private final class SidebarCellView: NSTableCellView {
 
     func show(_ row: SidebarRow) {
         title.stringValue = row.title
-        subtitle.stringValue = row.subtitle ?? ""
-        subtitle.isHidden = row.subtitle == nil
         switch row.icon {
         case .symbol(let name): icon.image = NSImage(systemSymbolName: name, accessibilityDescription: nil)
         case .template(let name):
@@ -267,11 +250,10 @@ private final class SidebarCellView: NSTableCellView {
             image?.size = NSSize(width: 18, height: 18)
             icon.image = image
         }
-        status.image = row.status.flatMap { NSImage(systemSymbolName: $0.symbol, accessibilityDescription: nil) }
-        status.contentTintColor = row.status?.color
-        status.isHidden = row.status == nil
-        let description = [row.title, row.subtitle, row.status?.warning].compactMap { $0 }.joined(separator: ", ")
-        toolTip = row.subtitle == nil ? nil : description
-        setAccessibilityLabel(description)
+        warning.image = row.status.flatMap { NSImage(systemSymbolName: $0.symbol, accessibilityDescription: nil) }
+        warning.contentTintColor = row.status?.color
+        warning.isHidden = row.status == nil
+        toolTip = row.status?.warning
+        setAccessibilityLabel([row.title, row.status?.warning].compactMap { $0 }.joined(separator: ", "))
     }
 }

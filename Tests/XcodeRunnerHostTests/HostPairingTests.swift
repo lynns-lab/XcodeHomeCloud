@@ -2898,6 +2898,27 @@ struct HostPairingTests {
         #expect(restarted.status(volumes: nil).error?.contains("Verification failed.") == true)
     }
 
+    @Test func sidebarClearsTheWarningAndItsDescriptionWhenTheMacRecovers() async throws {
+        _ = NSApplication.shared
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let settings = managedMac(at: root)
+        settings.runnerScanError = "Could not read the folder."
+        let sidebar = SidebarViewController(model: HostWindowModel(settings: settings))
+        let window = NSWindow(contentViewController: sidebar)
+        defer { window.contentViewController = nil }
+        window.setContentSize(NSSize(width: 220, height: 400))
+        sidebar.view.layoutSubtreeIfNeeded()
+        let outline = try #require((sidebar.view as? NSScrollView)?.documentView as? NSOutlineView)
+        let cell = try #require(outline.view(atColumn: 0, row: outline.numberOfRows - 1, makeIfNecessary: true) as? NSTableCellView)
+        #expect(cell.toolTip == "Could not check GitHub runners.")
+        #expect(cell.accessibilityLabel() == "\(HostPane.macName), Could not check GitHub runners.")
+
+        settings.runnerScanError = nil
+        try await waitUntil { cell.toolTip == nil }
+        #expect(cell.accessibilityLabel() == HostPane.macName)
+    }
+
     @Test func publicVMReportsReachBothSidebarsWithoutOfferingNativeSlots() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -2933,9 +2954,12 @@ struct HostPairingTests {
         await dashboard.checkStatus(of: shown.id, at: hostEndpoint)
         #expect(model.sidebarGroups.last?.rows.last?.title == mac.name)
         let hostRow = try #require(model.sidebarGroups.last?.rows.first { $0.title == shown.name })
-        #expect(hostRow.subtitle == "Idle · 1 VM ready")
-        #expect(hostRow.status?.symbol == "exclamationmark.triangle.fill")
-        #expect(hostRow.status?.warning == "Could not check GitHub runners.")
+        let initial = dashboard.runnerActivity(of: shown.id, sample: nil)
+        #expect(initial.title == "Idle · 1 VM ready")
+        #expect(hostRow.status == RunnerStatus(
+            symbol: "exclamationmark.triangle.fill", color: .systemRed, warning: "Could not check GitHub runners."
+        ))
+        #expect(model.sidebarGroups.dropLast().flatMap(\.rows).allSatisfy { $0.status == nil })
         host.runnerScanError = nil
         let restarted = ManagedMacsRelay().report(for: shown.id, on: host)
         _ = await runner.answer(.saveRunnerLabels(["old"]))
@@ -2949,10 +2973,10 @@ struct HostPairingTests {
         await dashboard.checkStatus(of: shown.id, at: hostEndpoint)
         model.pane = .settings(.runners)
         model.showRunners(slowPoll, on: shown.id)
-        let live = try #require(model.sidebarGroups.last?.rows.first { $0.title == shown.name })
-        #expect(live.subtitle == hostRow.subtitle)
-        #expect(live.status?.symbol == "checkmark.circle.fill")
-        #expect(model.inventory(for: shown.id)?.last == priorCapacity.last)
+        let live = try #require(model.inventory(for: shown.id))
+        #expect(dashboard.runnerActivity(of: shown.id, sample: live.first).title == initial.title)
+        #expect(model.sidebarGroups.last?.rows.first { $0.title == shown.name }?.status == nil)
+        #expect(live.last == priorCapacity.last)
         model.pane = .settings(.managedMac(mac.id))
 
         // The VM service uses only the outbound pairing. It never advertises a native host.
@@ -2969,7 +2993,8 @@ struct HostPairingTests {
             }
             await dashboard.checkStatus(of: shown.id, at: hostEndpoint)
             #expect(model.sidebarGroups.compactMap(\.title) == ["Repositories", "Runners"])
-            #expect(model.sidebarGroups.last?.rows.last?.subtitle == state.rawValue)
+            #expect(managed.runnerActivity(of: mac.id, sample: managed.runnerStatus(of: mac.listed)).title == state.rawValue)
+            #expect(model.sidebarGroups.last?.rows.last?.status == nil)
             #expect(model.shownPane == .settings(.managedMac(mac.id)))
             #expect(pane.publicVM?.repository == repository.fullName)
             #expect(pane.publicVM?.state == state)
@@ -3150,7 +3175,11 @@ struct HostPairingTests {
         await dashboard.checkStatus(of: shown.id, at: hostEndpoint)
         #expect(pane.publicVM?.state == .offline)
         #expect(model.sidebarGroups.last?.title == "Runners")
-        #expect(model.sidebarGroups.last?.rows.last?.subtitle == "Offline")
+        let offline = managed.runnerActivity(of: mac.id, sample: model.inventory(for: shown.id)?.last)
+        #expect(offline.title == "Offline")
+        #expect(model.sidebarGroups.last?.rows.last?.status == RunnerStatus(
+            symbol: "questionmark.circle", color: .secondaryLabelColor, warning: "Not found on the local network"
+        ))
 
         let unavailable = try await listener(key: mac.pairing.symmetricKey, identity: mac.id.uuidString) { _, reply, _ in
             try await reply(.refused("Native service unavailable"))
@@ -3160,6 +3189,11 @@ struct HostPairingTests {
         await dashboard.checkStatus(of: shown.id, at: hostEndpoint)
         #expect(pane.publicVM?.state == .offline)
         #expect(pane.connection?.status == .unreachable("Native service unavailable"))
+        let unreachable = RunnerStatus(
+            symbol: "exclamationmark.triangle.fill", color: .systemOrange, warning: "Native service unavailable"
+        )
+        #expect(model.sidebarGroups.last?.rows.last?.status == unreachable)
+        #expect(hostModel.sidebarGroups.last?.rows.last?.status == unreachable)
 
         // A restarted manager has no service report until the first heartbeat or native read.
         managed.show(restarted)
@@ -3216,15 +3250,17 @@ struct HostPairingTests {
         // The runner list can arrive before the dashboard has read the host's settings.
         let window = DashboardWindowModel(pairing: dashboard, pane: .runners)
         window.showRunners(host.managedMacsRelay.report(for: shown.id, on: host), on: shown.id)
-        let row = try #require(window.sidebarGroups.last?.rows.last)
-        #expect(row.subtitle == runner.runnerSlots.activity)
-        #expect(row.status?.symbol == HostSettingsReport(runner).stateSymbol)
-        #expect(row.status?.warning?.contains("Job storage") != true)
+        let macs = dashboard.macsManaged(by: shown.id)
+        let sample = try #require(window.inventory(for: shown.id)?.last)
+        let initial = macs.runnerActivity(of: managed.id, sample: sample)
+        #expect(initial.title == runner.runnerSlots.activity)
+        #expect(initial.status.symbol == HostSettingsReport(runner).stateSymbol)
+        #expect(window.sidebarGroups.last?.rows.last?.status == nil)
         window.runnerInventory = nil
-        #expect(window.sidebarGroups.last?.rows.last?.subtitle == dashboard.status(of: shown.id).title)
+        #expect(dashboard.status(of: shown.id) == .notFound)
+        #expect(window.sidebarGroups.last?.rows.last?.status?.warning == dashboard.status(of: shown.id).title)
 
         await dashboard.checkStatus(of: shown.id, at: endpoint)
-        let macs = dashboard.macsManaged(by: shown.id)
         #expect(macs.listedMacs == [managed.listed])
         #expect(macs.status(of: managed.id) == .online)
         #expect(window.sidebarGroups.last?.rows.last?.status?.warning?.contains("Job storage is low on space") == true)
@@ -5448,7 +5484,7 @@ struct HostPairingTests {
         #expect(slots.reason?.contains(storage.directory.path(percentEncoded: false)) == true)
         #expect(HostSettingsReport(host).runnerSlots == slots)
         #expect(HostSettingsReport(host).runnerUnavailableReason == slots.reason)
-        #expect(HostWindowModel(settings: host).sidebarGroups.last?.rows.last?.status?.symbol == "exclamationmark.triangle.fill")
+        #expect(HostWindowModel(settings: host).sidebarGroups.last?.rows.last?.status?.warning == slots.reason)
         try await host.pool.configure(maximumConcurrentJobs: 1)
         try await host.pool.withSlot {
             let failure = await #expect(throws: HostAvailability.self) {
