@@ -41,7 +41,7 @@ final class RunBrowser {
     private let lists = RefreshTask()
     private let jobs = RefreshTask()
     @ObservationIgnored private var observation: WindowObservation?
-    @ObservationIgnored private var sources: [ActionsView.Source] = []
+    @ObservationIgnored private var sources: [ActionsView.Source]?
     @ObservationIgnored private weak var watching: ActionPage?
     private(set) var actionPages: [ID: ActionPage] = [:]
     var openedAction: ActionPage?
@@ -73,15 +73,15 @@ final class RunBrowser {
     func stop() {
         guard observation != nil else { return }
         observation = nil
-        sources = []
+        sources = nil
         watching = nil
-        lists.stop()
+        stopLists()
         jobs.stop()
         for result in results.values { result.stop() }
     }
 
     func refresh() {
-        sources = []
+        sources = nil
         watching = nil
         for result in results.values { result.refresh() }
         observation?.update()
@@ -128,7 +128,7 @@ final class RunBrowser {
         }
         if requested != sources {
             sources = requested
-            lists.stop()
+            stopLists()
             if !requested.isEmpty {
                 lists.start { [weak self] in
                     await self?.watchActions(requested) { repository in
@@ -192,15 +192,19 @@ final class RunBrowser {
     private var notice = ActionNotice()
     private(set) var nextActionCheck: Date?
     @ObservationIgnored private var manualRefreshOnly = false
-    @ObservationIgnored private var actionUpdates: ActionUpdates?
+    private var actionUpdates: ActionUpdates?
 
     @MainActor private final class ActionUpdates {
+        let ids: Set<ActionsView.Source.ID>
+
         var cycle = 0
         var hasSuccessfulRead = false
         var inFlight = Set<ActionsView.Source.ID>()
         var waitingForBatch = Set<ActionsView.Source.ID>()
         var pending: [ActionsView.Source.ID: ActionList] = [:]
         var publishAt: Date?
+
+        init(_ sources: [ActionsView.Source]) { ids = Set(sources.map(\.id)) }
     }
 
     private struct ActionList {
@@ -437,7 +441,8 @@ final class RunBrowser {
     }
 
     func loadingActions(in sources: [ActionsView.Source]) -> Bool {
-        sources.contains { actions[$0.id] == nil }
+        guard let actionUpdates else { return false }
+        return sources.contains { actionUpdates.ids.contains($0.id) && actions[$0.id] == nil }
     }
 
     func actionErrors(in sources: [ActionsView.Source]) -> [String] {
@@ -448,6 +453,18 @@ final class RunBrowser {
 
     func actionNotice(in sources: [ActionsView.Source]) -> String? {
         notice.message(nextCheck: nextActionCheck, multiple: sources.count > 1)
+    }
+
+    private func stopLists() {
+        lists.stop()
+        if let actionUpdates { finish(actionUpdates) }
+    }
+
+    private func finish(_ updates: ActionUpdates) {
+        guard actionUpdates === updates else { return }
+        publish(updates)
+        actionUpdates = nil
+        nextActionCheck = nil
     }
 
     private func publish(_ updates: ActionUpdates) {
@@ -516,10 +533,10 @@ final class RunBrowser {
     ) async {
         guard !Task.isCancelled else { return }
         // Publish the completed portion of the previous batch before starting another.
-        if let actionUpdates { publish(actionUpdates) }
-        let updates = ActionUpdates()
+        if let actionUpdates { finish(actionUpdates) }
+        let updates = ActionUpdates(sources)
         actionUpdates = updates
-        let ids = Set(sources.map(\.id))
+        let ids = updates.ids
         actions = actions.filter { ids.contains($0.key) }
         // GitHubHostSettings.CachedActions uses this interval for a normal run list read.
         let interval = TimeInterval(max(30, sources.count * 6))
@@ -528,8 +545,7 @@ final class RunBrowser {
             var wakeAt: Date?
             defer {
                 group.cancelAll()
-                publish(updates)
-                if actionUpdates === updates { actionUpdates = nil }
+                finish(updates)
             }
             while !Task.isCancelled, actionUpdates === updates {
                 let date = now()
@@ -680,7 +696,11 @@ struct RunsView: View {
             ContentUnavailableView("Managed by \(manager)", systemImage: "desktopcomputer",
                 description: Text("Pair your dashboard with \(manager) to view GitHub Actions."))
         } else if report == nil {
-            ContentUnavailableView("Waiting for \(host.name)", systemImage: "network.slash")
+            if model.connectionFailure != nil {
+                ContentUnavailableView("GitHub Actions unavailable", systemImage: "network.slash")
+            } else {
+                ContentUnavailableView("Waiting for \(host.name)", systemImage: "network")
+            }
         } else if report?.accountLogin == nil {
             ContentUnavailableView {
                 Label("Connect GitHub", systemImage: "arrow.triangle.branch")
@@ -774,9 +794,10 @@ struct RunsView: View {
                     }
                 } else if !rows.isEmpty {
                     ContentUnavailableView("Select a run", systemImage: "play.rectangle")
-                } else if (browser.source != .github && report == nil && browser.failure == nil) ||
-                            (browser.source != .mac && browser.loadingActions(in: sources)) {
+                } else if model.loadingRuns(in: sources) {
                     ProgressView("Loading runs…")
+                } else if model.waitingForManager {
+                    ContentUnavailableView("Waiting for \(host.name)", systemImage: "network")
                 } else if browser.source == .github && sources.isEmpty {
                     noWorkflows
                 } else if !browser.search.isEmpty {

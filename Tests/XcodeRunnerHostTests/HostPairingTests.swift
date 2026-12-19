@@ -370,8 +370,11 @@ struct HostPairingTests {
         // Close before the main actor delivers the selection change.
         let closed = DashboardWindowModel(pairing: dashboard, pane: .overview)
         closed.start()
+        #expect(closed.loadingInventory)
         closed.pane = .runs
+        #expect(closed.loadingRuns(in: []))
         closed.stop()
+        #expect(!closed.loadingInventory && !closed.loadingRuns(in: []))
 
         let window = DashboardWindowModel(pairing: dashboard, pane: .environments)
         let panes = try #require(window.panes)
@@ -462,9 +465,20 @@ struct HostPairingTests {
         await pairing.checkStatus(of: shown.id, at: server.endpoint)
         let window = DashboardWindowModel(pairing: pairing)
         let browser = window.browser
+        let sources = ActionsView.Source.selected(in: pairing.settings(of: shown.id)?.github)
+        let source = try #require(sources.first)
+        // The settings arrived, but the manager disappeared before the first workflow list.
+        pairing.browsingStateChanged(.waiting(.posix(.ENETDOWN)))
+        window.start()
+        #expect(browser.failure != nil)
+        #expect(!browser.loadingActions(in: [source]))
+        #expect(!window.loadingRuns(in: [source]))
+        #expect(!window.loadingInventory)
+        window.stop()
+        pairing.browsingStateChanged(.ready)
+        await pairing.checkStatus(of: shown.id, at: server.endpoint)
         browser.start(pairing: pairing, manager: shown)
         defer { browser.stop() }
-        let source = try #require(ActionsView.Source.selected(in: manager.github.report).first)
         let id = RunBrowser.ID.github(source.id, 42)
         try await waitUntil { browser.actionPages[id]?.details.jobs?.first?.id == 1 }
         let page = try #require(browser.actionPages[id])

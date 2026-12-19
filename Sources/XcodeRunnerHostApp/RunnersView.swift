@@ -25,7 +25,9 @@ struct RunnersView: View {
             if let inventory = model.inventory(for: host.id) {
                 RunnerList(inventory: inventory, history: history, host: pairing.runnerActivity(of: host.id, sample: inventory.first),
                            managed: pairing.macsManaged(by: host.id)) { model.pane = .settings($0) }
-            } else if notice == nil {
+            } else if notice == nil && model.waitingForManager {
+                ContentUnavailableView("Waiting for \(host.name)", systemImage: "network")
+            } else if notice == nil && model.loadingInventory {
                 ProgressView("Reading runner capacity…").frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 ContentUnavailableView("Runner status unavailable", systemImage: "network.slash")

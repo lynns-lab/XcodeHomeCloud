@@ -523,6 +523,19 @@ final class DashboardWindowModel: PaneWindowModel {
         }
     }
 
+    var waitingForManager: Bool {
+        guard let manager else { return false }
+        return pairing.endpoint(for: manager) == nil && connectionFailure == nil
+    }
+
+    var loadingInventory: Bool { capacity.isRunning && inventoryFailure == nil && runnerInventory == nil }
+
+    func loadingRuns(in sources: [ActionsView.Source]) -> Bool {
+        guard shownPane == .runs, connectionFailure == nil else { return false }
+        if browser.source != .github, history.isRunning, browser.report == nil, browser.failure == nil { return true }
+        return browser.source != .mac && browser.loadingActions(in: sources)
+    }
+
     private func updateReads() {
         guard let manager, manager == pairing.dashboardHost, let panes else { return }
         defer {

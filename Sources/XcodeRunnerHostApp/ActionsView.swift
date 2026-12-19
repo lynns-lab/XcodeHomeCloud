@@ -183,6 +183,7 @@ final class ActionDetails {
     }
 
     private(set) var jobs: [ActionJob]?
+    private(set) var isWatching = false
     private(set) var expandedMatrices: Set<String> = []
     var selectedJobID: ActionJob.ID? {
         didSet {
@@ -276,6 +277,11 @@ final class ActionDetails {
         fetch: @MainActor (Int?) async throws -> HostLinkReply
     ) async {
         guard !Task.isCancelled else { return }
+        isWatching = true
+        defer {
+            isWatching = false
+            actionNotice = nil
+        }
         self.attempt = attempt
         var notice = ActionNotice()
         while !Task.isCancelled {
@@ -309,10 +315,7 @@ final class ActionDetails {
                 if let hostCheck, hostCheck <= date { self.hostCheck = nil }
                 retryAt = date.addingTimeInterval(30)
             }
-            guard let nextCheck = hostCheck ?? retryAt else {
-                actionNotice = nil
-                return
-            }
+            guard let nextCheck = hostCheck ?? retryAt else { return }
             // Match GitHubHostSettings.CachedActions even when the host defers the next check.
             let interval: TimeInterval = attemptStatus?.status == "in_progress" ? 10 : 30
             while !Task.isCancelled {
@@ -434,7 +437,7 @@ private struct ActionRunDetails: View {
             Label("Couldn’t load jobs", systemImage: "exclamationmark.triangle")
             Text(failure).textSelection(.enabled)
             Button("Try Again", action: retry)
-        } else if details.jobs == nil {
+        } else if details.jobs == nil && details.isWatching {
             ProgressView("Reading GitHub Actions…")
         } else if details.jobs?.isEmpty == true {
             Text("No jobs for this attempt yet.").foregroundStyle(.secondary)

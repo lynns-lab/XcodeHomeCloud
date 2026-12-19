@@ -129,7 +129,7 @@ struct GitHubHostSettingsTests {
         #expect(!source.matches(.init(login: "other", repository: source.repository)))
         let browser = RunBrowser()
         let watch = Task { await browser.watchActions([source]) { _ in listing } }
-        try await waitUntil { !browser.loadingActions(in: [source]) }
+        try await waitUntil { !browser.history(in: [source]).rows.isEmpty }
         watch.cancel()
         await watch.value
         let pairing = HostPairing(id: UUID(), name: "Dashboard", key: Data())
@@ -634,7 +634,7 @@ struct GitHubHostSettingsTests {
             }
         }
         defer { watch.cancel() }
-        try await waitUntil { !browser.loadingActions(in: sources) }
+        try await waitUntil { reads.requests.count == sources.count && !browser.loadingActions(in: sources) }
         let end = reads.now.addingTimeInterval(2 * interval)
         while let next = browser.nextActionCheck, next <= end {
             let count = reads.requests.count
@@ -651,10 +651,11 @@ struct GitHubHostSettingsTests {
         let app = sources[0], library = sources[1]
         let browser = RunBrowser()
         let reads = ActionReads()
-        #expect(browser.loadingActions(in: sources))
+        #expect(!browser.loadingActions(in: sources))
         let watch = reads.watch(browser, sources)
         defer { watch.cancel() }
         try await waitUntil { reads.requests.count == 2 }
+        #expect(browser.loadingActions(in: sources))
         try reads.reply(1, .actionRuns([action(7)], refreshAfter: 30))
         try reads.reply(2, .actionRuns([action(6, status: "queued")], refreshAfter: 60))
         try await waitUntil { !browser.loadingActions(in: sources) }
@@ -798,6 +799,8 @@ struct GitHubHostSettingsTests {
         try await waitUntil { browser.nextActionCheck == reads.now.addingTimeInterval(30) }
         watch.cancel()
         await watch.value
+        #expect(!browser.loadingActions(in: sources))
+        #expect(browser.nextActionCheck == nil)
         #expect(browser.history(in: sources).visibleID == .github(sources[0].id, 7))
         #expect(browser.actionErrors(in: sources).isEmpty)
     }

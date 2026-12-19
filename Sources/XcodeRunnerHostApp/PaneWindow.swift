@@ -19,16 +19,18 @@ final class WindowObservation {
 
 /// Each source has one reader. A new selection waits for the previous read to finish cancelling.
 /// Refresh wakes a sleeping poll. A read already in progress serves the same request.
-@MainActor
+@MainActor @Observable
 final class RefreshTask {
-    private var task: Task<Void, Never>?
-    private var delay: Task<Void, any Error>?
+    @ObservationIgnored private var task: Task<Void, Never>?
+    @ObservationIgnored private var delay: Task<Void, any Error>?
+    private(set) var isRunning = false
 
     isolated deinit { stop() }
 
     func stop() {
         task?.cancel()
         delay?.cancel()
+        isRunning = false
     }
 
     func stopAndWait() async {
@@ -38,10 +40,12 @@ final class RefreshTask {
 
     func start(_ read: @escaping @MainActor () async -> Void) {
         stop()
-        task = Task { [previous = task] in
+        isRunning = true
+        task = Task { [weak self, previous = task] in
             await previous?.value
             guard !Task.isCancelled else { return }
             await read()
+            if !Task.isCancelled { self?.isRunning = false }
         }
     }
 
