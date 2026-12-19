@@ -34,20 +34,20 @@ struct OverviewView: View {
             }
             if let github = model.github {
                 if model.scope == .other || github.managerName != nil || github.accountLogin == nil {
-                    account(github).disabled(model.isWaitingForGitHub)
+                    account(github).disabled(model.manager.isWaitingForGitHub)
                 }
                 if let error = github.configurationReadError {
                     Section {
                         ErrorText("Cannot save your repository selection. \(error)")
-                        Button("Reload", systemImage: "arrow.clockwise") { model.reloadRepositories() }
-                            .disabled(!github.canReloadRepositories || model.isWaitingForGitHub)
+                        Button("Reload", systemImage: "arrow.clockwise") { model.manager.reloadRepositories() }
+                            .disabled(!github.canReloadRepositories || model.manager.isWaitingForGitHub)
                             .accessibilityIdentifier("reload-repositories")
                     }
                 }
                 if github.managerName == nil {
                     if github.configurationReadError == nil, github.accountLogin != nil || !github.runnerStatuses.isEmpty,
                        model.scope != .other || !model.repositories.isEmpty || !unlisted(github).isEmpty {
-                        repositories(github).disabled(model.isWaitingForGitHub)
+                        repositories(github).disabled(model.manager.isWaitingForGitHub)
                     } else if let error = github.errorMessage, github.accountLogin != nil {
                         ErrorText(error)
                         if model.canRetryRegistration {
@@ -58,7 +58,7 @@ struct OverviewView: View {
                 if model.scope == .other, github.managerName == nil {
                     Section("Pairing") {
                         Button("Add Mac…") { model.addManagedMac() }
-                            .disabled(!model.canAddManagedMac)
+                            .disabled(!model.manager.canAddManagedMac)
                             .accessibilityIdentifier("add-mac")
                     }
                 }
@@ -66,8 +66,8 @@ struct OverviewView: View {
                     HostDashboardsSection(management: management)
                 }
             }
-            if !model.notices.isEmpty {
-                Section { ForEach(model.notices, id: \.self) { ErrorText($0) } }
+            if !model.manager.notices.isEmpty {
+                Section { ForEach(model.manager.notices, id: \.self) { ErrorText($0) } }
             }
         }
         .formStyle(.grouped)
@@ -83,7 +83,7 @@ struct OverviewView: View {
     private func account(_ github: GitHubReport) -> some View {
         Section {
             if let manager = github.managerName {
-                Text("\(manager) registers runners on \(model.mac.object) for the repositories selected there.")
+                Text("\(manager) registers runners on \(model.manager.mac.object) for the repositories selected there.")
                     .foregroundStyle(.secondary)
             }
             if let login = github.accountLogin {
@@ -93,12 +93,12 @@ struct OverviewView: View {
                         Button("Disconnect…", role: .destructive) { loginToDisconnect = login }
                             .disabled(!github.canDisconnect)
                             .alert(
-                                "Disconnect GitHub from \(model.mac.object)?",
+                                "Disconnect GitHub from \(model.manager.mac.object)?",
                                 isPresented: Binding(get: { loginToDisconnect != nil }, set: { if !$0 { loginToDisconnect = nil } }),
                                 presenting: loginToDisconnect
                             ) { confirmedLogin in
                                 Button("Cancel", role: .cancel) {}
-                                Button("Disconnect", role: .destructive) { model.signOut(confirmedLogin: confirmedLogin) }
+                                Button("Disconnect", role: .destructive) { model.manager.signOut(confirmedLogin: confirmedLogin) }
                             } message: { confirmedLogin in
                                 if let manager = github.managerName {
                                     Text("This signs out \(confirmedLogin). \(manager) will continue managing this Mac’s runners.")
@@ -123,11 +123,11 @@ struct OverviewView: View {
                 } else if model.connection == nil {
                     ProgressView("Contacting GitHub…")
                 }
-                Button("Cancel") { model.cancelSignIn() }
+                Button("Cancel") { model.manager.cancelSignIn() }
             } else if github.hasRestored, github.managerName == nil {
-                Text("Connect GitHub to register runners for your repositories. The sign-in is saved in \(model.mac.possessive) Keychain.")
+                Text("Connect GitHub to register runners for your repositories. The sign-in is saved in \(model.manager.mac.possessive) Keychain.")
                     .foregroundStyle(.secondary)
-                Button("Connect GitHub…") { model.signIn() }
+                Button("Connect GitHub…") { model.manager.signIn() }
                     .disabled(github.isBusy)
                     .accessibilityIdentifier("github-sign-in")
             }
@@ -157,7 +157,7 @@ struct OverviewView: View {
         Section {
             if isSignedIn {
                 HStack {
-                    Button("Add Repositories on GitHub…") { model.addRepositories() }
+                    Button("Add Repositories on GitHub…") { model.manager.addRepositories() }
                         .disabled(github.isBusy)
                     Spacer()
                     if model.connection == nil, github.isSavingSelection || github.isSynchronizing {
@@ -206,7 +206,7 @@ struct OverviewView: View {
                         .accessibilityLabel("Loading repositories")
                         .transition(.opacity)
                 } else if isSignedIn {
-                    Button("Reload", systemImage: "arrow.clockwise") { model.reloadRepositories() }
+                    Button("Reload", systemImage: "arrow.clockwise") { model.manager.reloadRepositories() }
                         .labelStyle(.iconOnly)
                         .buttonStyle(.borderless)
                         .disabled(!github.canReloadRepositories)

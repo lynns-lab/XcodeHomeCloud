@@ -54,9 +54,9 @@ final class HostWindowModel: PaneWindowModel {
     @ObservationIgnored var addMac: () -> Void = {}
     @ObservationIgnored private(set) lazy var panes = WindowPanes(
         mac: MacPaneModel(settings: settings),
-        overview: OverviewModel(settings: settings) { [weak self] in self?.addMac() },
+        overview: OverviewModel(manager: .local(settings)) { [weak self] in self?.addMac() },
         makeOverview: { [weak self, settings] scope in
-            let model = OverviewModel(settings: settings, scope: scope, addMac: {})
+            let model = OverviewModel(manager: .local(settings), scope: scope, addMac: {})
             model.showRunners = { [weak self] in self?.pane = .runners }
             return model
         },

@@ -1932,7 +1932,7 @@ struct GitHubHostSettingsTests {
         #expect(try Data(contentsOf: record) == unreadable)
         let message = try #require(model.report.configurationReadError)
         let settings = HostSettingsModel(installation: installation, github: model, installedXcodes: { [] })
-        let pane = OverviewModel(settings: settings, scope: .privateRunners, addMac: {})
+        let pane = OverviewModel(manager: .local(settings), scope: .privateRunners, addMac: {})
         pane.selection = [choice.id]
         #expect(!pane.canSave)
         pane.revert()

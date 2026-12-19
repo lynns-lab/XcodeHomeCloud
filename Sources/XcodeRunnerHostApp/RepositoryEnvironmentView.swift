@@ -89,7 +89,7 @@ struct RepositoryEnvironmentView: View {
                 Text("Uses GitHub CLI on this Mac. These values are for workflows running on GitHub Actions.")
                     .foregroundStyle(.secondary)
             } else {
-                Text("Saved in the Keychain on \(model.mac.object). Select this repository in New Run or pass --repository-environment \(repository.fullName) to the CLI.")
+                Text("Saved in the Keychain on \(model.manager.mac.object). Select this repository in New Run or pass --repository-environment \(repository.fullName) to the CLI.")
                     .foregroundStyle(.secondary).textSelection(.enabled)
             }
             Picker("Entries", selection: $environment.kind) {
@@ -146,7 +146,7 @@ final class RepositoryEntriesModel {
         do {
             let list: [RepositoryEntry]
             if let github { list = try await github.list(kind) }
-            else { list = try await model.repositoryEntries(.init(repository: repository, kind: kind, action: .list)) }
+            else { list = try await model.manager.repositoryEntries(.init(repository: repository, kind: kind, action: .list)) }
             try Task.checkCancellation()
             entries = list
             loaded = true
@@ -173,7 +173,7 @@ final class RepositoryEntriesModel {
             try await github.change(kind, action)
             await reload(using: model, afterChange: true)
         } else {
-            entries = try await model.repositoryEntries(.init(repository: repository, kind: kind, action: action))
+            entries = try await model.manager.repositoryEntries(.init(repository: repository, kind: kind, action: action))
             loaded = true
             selection = nil
             error = nil
@@ -187,7 +187,7 @@ private struct RepositoryEntriesView: View {
     private var repository: GitHubRepository { data.repository }
     private var kind: RepositoryKeyKind { data.kind }
     private var destination: String {
-        if data.github == nil { return "XcodeHomeRunner · " + model.mac.object }
+        if data.github == nil { return "XcodeHomeRunner · " + model.manager.mac.object }
         return "GitHub Actions · " + (data.scope.map { "Environment · " + $0 } ?? "Repository")
     }
     @State private var editing: RepositoryEntry?
@@ -316,7 +316,7 @@ private final class SigningModel: Identifiable {
     func start(_ model: OverviewModel) {
         read.start { [weak self] in
             do {
-                let report = try await model.distributionReport()
+                let report = try await model.manager.distributionReport()
                 try Task.checkCancellation()
                 self?.remote = report
                 self?.error = nil
@@ -338,7 +338,7 @@ private struct RepositorySigningView: View {
             else if model.localManager != nil || signing.remote != nil {
                 SigningView(repository: repository, settings: model.localManager,
                             remote: signing.remote?.environments.first { $0.id == repository.id }) { request in
-                    signing.remote = try await model.distributionReport(request)
+                    signing.remote = try await model.manager.distributionReport(request)
                 }
             } else if signing.read.isRunning {
                 ProgressView()

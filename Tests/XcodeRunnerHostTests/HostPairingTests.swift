@@ -3164,10 +3164,10 @@ struct HostPairingTests {
         #expect(settings.github?.addOrganizationURL == URL(string: "https://github.com/apps/host-app/installations/new"))
         await dashboard.reloadRepositories(of: shown.id)
         #expect(settings.github?.selectableRepositories == [repository, privateRepo, organizationRepository, publicRepo])
-        let overview = OverviewModel(hosts: dashboard, host: shown, addMac: {})
+        let overview = OverviewModel(manager: .remote(dashboard, shown), addMac: {})
         overview.selection = [organizationRepository.id]
         overview.save()
-        let reopened = OverviewModel(hosts: dashboard, host: shown, addMac: {})
+        let reopened = OverviewModel(manager: .remote(dashboard, shown), addMac: {})
         #expect(reopened.isSaving)
         try await waitUntil { !reopened.isSaving }
         // The reply acknowledges the write before the dashboard has read the result of runner registration.
@@ -3192,7 +3192,7 @@ struct HostPairingTests {
         try await waitUntil { !reopened.isSaving && !host.github.isSavingSelection }
         #expect(host.github.savedRepositoryIDs == latest)
         let option = HostJobOptions.Entry(name: "LANG", value: "en_US.UTF-8")
-        let environments = OverviewModel(hosts: dashboard, host: shown, addMac: {})
+        let environments = OverviewModel(manager: .remote(dashboard, shown), addMac: {})
         environments.editsEnvironment = true
         environments[jobOptions: .environment] = [option]
         #expect(!reopened.canSave)
@@ -3204,8 +3204,8 @@ struct HostPairingTests {
         #expect(host.jobOptions?.environment == [option])
         await dashboard.checkStatus(of: shown.id, at: endpoint)
 
-        let native = OverviewModel(hosts: dashboard, host: shown, scope: .privateRunners, addMac: {})
-        let isolated = OverviewModel(hosts: dashboard, host: shown, scope: .publicRunners, addMac: {})
+        let native = OverviewModel(manager: .remote(dashboard, shown), scope: .privateRunners, addMac: {})
+        let isolated = OverviewModel(manager: .remote(dashboard, shown), scope: .publicRunners, addMac: {})
         #expect(native.repositories == [privateRepo])
         #expect(isolated.repositories == [publicRepo])
         native.selection = [privateRepo.id]
@@ -3895,7 +3895,7 @@ struct HostPairingTests {
         runner.jobStorage = nil
         #expect(runner.management.dashboards.isEmpty)
 
-        let overview = OverviewModel(hosts: dashboard, host: shown, addMac: {})
+        let overview = OverviewModel(manager: .remote(dashboard, shown), addMac: {})
         overview.editsEnvironment = true
         let batchMode = HostJobOptions.Entry(name: "SWIFT_ENABLE_BATCH_MODE", value: "NO")
         let enabled = HostJobOptions.Entry(name: "TEST_RUNNER_LANGUAGE", value: "ja")
@@ -4234,7 +4234,7 @@ struct HostPairingTests {
         }
         defer { server.task.cancel(); await pairing.shutDown() }
         await pairing.checkStatus(of: shown.id, at: server.endpoint)
-        let model = OverviewModel(hosts: pairing, host: shown, addMac: {})
+        let model = OverviewModel(manager: .remote(pairing, shown), addMac: {})
         let environment = RepositoryEnvironmentModel(repository: repository, login: "owner")
         environment.kind = .variable
         environment.update(using: model)
@@ -4505,7 +4505,7 @@ struct HostPairingTests {
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: tool.path)
         let repository = GitHubRepository(id: 101, fullName: "Owner/App", isPrivate: true, visibility: "private")
         var api = GitHubActionsEnvironment(repository: repository, environment: "Staging", executable: tool.path)
-        let model = OverviewModel(settings: managedMac(at: directory), addMac: {})
+        let model = OverviewModel(manager: .local(managedMac(at: directory)), addMac: {})
         let secrets = RepositoryEntriesModel(repository: repository, kind: .secret, github: api)
         secrets.refresh(using: model)
         try await waitUntil { secrets.loaded || secrets.error != nil }

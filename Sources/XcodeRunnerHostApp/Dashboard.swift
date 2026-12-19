@@ -473,9 +473,9 @@ final class DashboardWindowModel: PaneWindowModel {
         guard let manager else { panes = nil; return }
         panes = WindowPanes(
             mac: MacPaneModel(macs: pairing, id: manager.id) { [weak self] in self?.pane = .runs },
-            overview: OverviewModel(hosts: pairing, host: manager) { [weak self] in self?.addRunner() },
+            overview: OverviewModel(manager: .remote(pairing, manager)) { [weak self] in self?.addRunner() },
             makeOverview: { [weak self, pairing] scope in
-                let model = OverviewModel(hosts: pairing, host: manager, scope: scope, addMac: {})
+                let model = OverviewModel(manager: .remote(pairing, manager), scope: scope, addMac: {})
                 model.showRunners = { [weak self] in self?.pane = .settings(.runners) }
                 return model
             },
