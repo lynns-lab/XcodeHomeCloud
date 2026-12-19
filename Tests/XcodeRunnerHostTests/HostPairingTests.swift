@@ -1534,9 +1534,10 @@ struct HostPairingTests {
         let runner = try await listener(key: mac.pairing.symmetricKey, identity: mac.id.uuidString) { request, reply, _ in
             guard case .settings(let action) = request else { throw HostLinkError.unexpectedReply }
             let snapshot = await worker.answer(action)
-            if case .read = action, hold.withLock({ $0 }) {
+            if case .read = action, case .settings(let report) = snapshot, hold.withLock({ $0 }) {
                 captured.continuation.yield(())
                 for await _ in resume.stream {}
+                return try await reply(.nativeSettings(report, hostID: mac.hostID, generation: nil, installed: nil))
             }
             try await reply(snapshot)
         }
@@ -1544,14 +1545,26 @@ struct HostPairingTests {
         await macs.checkStatus(of: mac.id, at: runner.endpoint)
         let settings = try #require(macs.settings[mac.id])
         hold.withLock { $0 = true }
-        let earlier = Task { try await macs.synchronizedSettings(of: mac, at: runner.endpoint) }
+        let refresh = Task { await macs.refresh(mac.id) }
         var reads = captured.stream.makeAsyncIterator()
         _ = await reads.next()
+        hold.withLock { $0 = false }
+        // Dispatch shares the status read in flight when the edit starts.
+        let started = AsyncStream<Void>.makeStream()
+        let earlier = Task {
+            started.continuation.yield(())
+            return try await macs.synchronizedSettings(of: mac, at: runner.endpoint)
+        }
+        var callers = started.stream.makeAsyncIterator()
+        _ = await callers.next()
         settings.runnerDraft.runnerLabels = "fast"
         #expect(await macs.saveRunnerLabels(of: mac.id))
         // Let the in-flight read finish once the second caller suspends on the main actor.
         Task { @MainActor in resume.continuation.finish() }
         let fresh = try await macs.synchronizedSettings(of: mac, at: runner.endpoint)
+        await refresh.value
+        #expect(macs.status(of: mac.id) == .online)
+        #expect(settings.report?.runnerLabels == ["fast"])
         #expect(try await earlier.value.runnerLabels != fresh.runnerLabels)
         #expect(fresh.runnerLabels == ["fast"])
         await worker.management.shutDown()

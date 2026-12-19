@@ -1302,7 +1302,10 @@ final class PairedMacs: MacList {
                 }
                 guard hostID == mac.hostID, let current = self.mac(mac.id), current.pairing == mac.pairing,
                       endpoints[mac.id] == endpoint, let state = settings[mac.id],
-                      state.changeCount == changes, !Task.isCancelled else { throw CancellationError() }
+                      !Task.isCancelled else { throw CancellationError() }
+                // An edit can overtake a successful read. readStatus skips the stale snapshot.
+                // A later service report must also win over this read for grant issuance.
+                guard state.changeCount == changes else { return report }
                 if state.publicVM != nil { state.show(publicVM: nil) }
                 do {
                     try await grantDashboard(to: current, generation: generation, installed: installed, owner: owner, link: link)
