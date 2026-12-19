@@ -10,9 +10,9 @@ struct VMCommand: AsyncParsableCommand {
     private static var localCommands: [any ParsableCommand.Type] {
         #if arch(arm64)
         if #available(macOS 27, *) {
-            return [Install.self, Provision.self, Seed.self, Verify.self, Attach.self, Serve.self, Agent.self]
+            return [Install.self, Provision.self, Seed.self, Verify.self, Attach.self, Serve.self, AuthorizeRelease.self, Agent.self]
         }
-        return [Agent.self]
+        return [AuthorizeRelease.self, Agent.self]
         #else
         return []
         #endif
@@ -152,6 +152,12 @@ extension VMCommand {
 }
 
 extension VMCommand {
+    struct AuthorizeRelease: AsyncParsableCommand {
+        static let configuration = CommandConfiguration(abstract: "Request release network access for this GitHub Actions VM.")
+        @Flag(help: "Request Apple signing and notarization access instead of GitHub release uploads.") var signing = false
+        func run() async throws { try await VMGuest.authorizeRelease(signing: signing) }
+    }
+
     struct Agent: AsyncParsableCommand {
         static let configuration = CommandConfiguration(shouldDisplay: false)
         @Flag var clock = false

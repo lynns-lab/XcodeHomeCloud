@@ -16,6 +16,7 @@ let package = Package(
     ],
     dependencies: [
         .package(url: "https://github.com/lynnswap/ABIBridge.git", exact: "0.21.0"),
+        .package(url: "https://github.com/apple/swift-crypto.git", from: "5.2.0"),
         .package(url: "https://github.com/apple/swift-certificates.git", from: "1.22.0"),
         .package(url: "https://github.com/lynnswap/NavigationStackController.git", from: "0.2.1"),
         .package(url: "https://github.com/loomhand/swift-rfb.git", exact: "0.1.0"),
@@ -49,6 +50,7 @@ let package = Package(
         ]),
         .target(name: "XcodeRunnerGitHub", dependencies: ["XcodeRunnerHostProtocol"]),
         .target(name: "XcodeRunnerVM", dependencies: [
+            .product(name: "CryptoExtras", package: "swift-crypto"),
             "XcodeRunnerHostProtocol", .product(name: "Subprocess", package: "swift-subprocess"),
         ]),
         .target(name: "XcodeRunnerHostService", dependencies: [
@@ -126,6 +128,7 @@ let package = Package(
         .testTarget(
             name: "XcodeRunnerHostTests",
             dependencies: [
+                .product(name: "CryptoExtras", package: "swift-crypto"),
                 "ComputeKit", "RunnerBuildKit", "XcodeHomeCloudKit", "ArtifactStoreKit", "DistributionKit",
                 "ParameterStoreKit", "SecretsManagerKit", "XcodeRunnerHostApp", "XcodeRunnerHostSupport",
                 "XcodeRunnerHostProtocol", "XcodeRunnerGitHub", "XcodeRunnerVM", "XcodeRunnerHostService",

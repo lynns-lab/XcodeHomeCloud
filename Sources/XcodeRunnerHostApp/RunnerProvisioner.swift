@@ -292,7 +292,7 @@ actor RunnerProvisioner {
         // The Mac's own labels, and the labels of its earlier lists that its runners can still have. GitHub compares
         // labels without regard to case.
         let workloadLabels = RunnerWorkload.allCases.map(\.rawValue)
-        var macLabels = Set(inventory.labels.map { $0.lowercased() }).subtracting(workloadLabels + [PublicRunnerStatus.label])
+        var macLabels = Set(inventory.labels.map { $0.lowercased() }).subtracting(workloadLabels + PublicRunnerStatus.reservedLabels)
         if let detected = inventory.environmentLabels {
             macLabels = macLabels.filter { !RunnerEnvironment.isVersionLabel($0) }.union(detected)
         }
@@ -359,7 +359,7 @@ actor RunnerProvisioner {
                 for runner in knownRunners {
                     let current = Self.customLabels(of: runner)
                     var next = current.subtracting(retiredLabels).union(macLabels)
-                    next.remove(PublicRunnerStatus.label)
+                    next.subtract(PublicRunnerStatus.reservedLabels)
                     if !extraCapacity.isEmpty {
                         let kind = roles[runner.name, default: .simulator]
                         next.subtract(workloadLabels)
@@ -382,7 +382,7 @@ actor RunnerProvisioner {
                 runnersWithTheirLabels.formUnion(knownRunners.map(\.name))
                 let inheritedLabels = knownRunners.isEmpty ? sharedLabels : Self.commonCustomLabels(of: knownRunners)
                 let commonLabels = Set(inheritedLabels).subtracting(retiredLabels).union(macLabels)
-                    .subtracting(workloadLabels).subtracting(["xcode-runnerkit", PublicRunnerStatus.label])
+                    .subtracting(workloadLabels).subtracting(["xcode-runnerkit"] + PublicRunnerStatus.reservedLabels)
                 let individualCount = local.count(where: { $0.hasIndividualService })
                 if individualCount > 0 {
                     problems.append(.individualServices(count: individualCount))

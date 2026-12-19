@@ -305,6 +305,33 @@ The command verifies the active template, imports the VM limit, turns off slot s
 
 The guest proxy permits HTTPS CONNECT to selected GitHub endpoints and Actions storage on public IPv4 addresses. Tools must honor the proxy environment. SSH, arbitrary package hosts and direct network access are unavailable. GitHub and Azure storage can still carry job data outside the VM. Treat every file and credential in the guest as accessible to the workflow. See [GitHub's security guidance](https://docs.github.com/en/actions/reference/security/secure-use).
 
+### Opt in to package downloads and release jobs
+
+Update the managing Mac and the participating runners together. An older manager cannot confirm the repository owner, so the runner keeps the default network policy. On each runner Mac, put a JSON file named after the **numeric GitHub repository ID** under `~/Library/Application Support/XcodeRunnerKit/PublicVM/Network/`. Use the runner account and keep this file outside the checkout. The following example enables PyPI and a release workflow for one repository.
+
+```json
+{
+  "ownerID": 12345,
+  "pypi": true,
+  "release": {
+    "workflow": "release.yml",
+    "branch": "main",
+    "environment": "release-signing"
+  }
+}
+```
+
+Use the numeric owner ID. Omit `release` for package downloads alone. Set `pypi` to false for releases alone. Drain public jobs and restart the runner service to apply changes to all listeners. For release jobs, prepare a new guest with this version of XcodeHomeRunner. Older guests can still run ordinary builds and download packages.
+
+- `xcode-runnerkit-pypi` adds HTTPS access to `pypi.org` and `files.pythonhosted.org`. All public jobs for this repository on this Mac can use these hosts, including PRs. Pin package hashes.
+- `xcode-runnerkit-release` selects a disposable VM capable of release authorization. The label does not grant network access. Give only the release jobs `id-token: write`. Run `xcode-runner host vm authorize-release --signing` as the first step in the protected environment. Run `xcode-runner host vm authorize-release` in the separate upload job without an environment.
+
+The VM worker checks GitHub’s signature, a one-use audience for this VM, both IDs, the configured workflow and branch, and the `workflow_dispatch` event. An approved signing job can reach Apple’s timestamp, notarization and ticket services, including the S3 submission bucket. The guest forwards these connections over loopback so native tools can use them without a network adapter. The upload job gets `uploads.github.com` instead. The runner never stores release keys on the host.
+
+Restrict the signing environment to the configured branch and require approval in GitHub. Keep secrets on the signing step after authorization. GitHub grants environment secrets to the job independently of network authorization. Review every change to the release workflow and its dependencies.
+
+### Compiler cache
+
 For a build inside a public workflow, pass `--compilation-cache "$XCODE_RUNNER_PUBLIC_CACHE" --map-source-directory --cache-diagnostics` to `xcode-runner`. The seed warms shared toolchain work. Project-specific changes last only for the current job. See [source mapping](CLI.md) for how remapping affects tests that use file paths.
 
 ## Manage a runner

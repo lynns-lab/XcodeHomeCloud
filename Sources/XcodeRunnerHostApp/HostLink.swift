@@ -343,6 +343,7 @@ enum HostLinkReply: Codable, Sendable {
     case publicRunnerChange(PublicRunnerChange)
     case publicRunnerPlan([GitHubRepository], change: PublicRunnerChange?)
     case runnerGrant(GitHubRunnerScaleSet.Grant)
+    case publicVMOwner(Int)
     case finishingGitHubJob
     case activity([RunnerMetricSample])
     case simulatorRuntimes(SimulatorRuntimeReply)
