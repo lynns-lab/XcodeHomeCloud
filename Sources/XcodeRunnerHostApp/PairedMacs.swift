@@ -582,6 +582,11 @@ final class PairedMacs: MacList {
         Set([dashboardHost?.id, grantedHost?.id, dashboardJobs.localService?.hostID].compactMap { $0 })
     }
 
+    var managedHostPairingMessage: String? {
+        guard let grant = grantedHost, let host = macs.first(where: { $0.hostID == grant.hostID }) else { return nil }
+        return "\(host.name) also manages this Mac, so you can still see the group after you disconnect this pairing."
+    }
+
     func continuingAccess(afterRemoving id: UUID) -> String? {
         guard let grant = grantedHost, mac(id)?.hostID == grant.hostID else { return nil }
         return "This Mac will still show the group through management. Results from this pairing will no longer appear here."

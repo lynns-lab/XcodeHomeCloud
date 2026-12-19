@@ -1259,6 +1259,8 @@ struct HostPairingTests {
         let grant = try #require(runner.management.grantedHost)
         let window = DashboardWindowModel(pairing: dashboard, service: runner)
         #expect(window.manager?.remoteHost == (sameManager ? old : grant))
+        let message = "Studio also manages this Mac, so you can still see the group after you disconnect this pairing."
+        #expect(dashboard.managedHostPairingMessage == (sameManager ? message : nil))
         #expect(window.panes?.localRunner == mac.id)
         #expect(try HostControl.destination(in: dashboard, runsHost: true) == old)
         #expect(store.read() == original)
@@ -1269,6 +1271,7 @@ struct HostPairingTests {
         await dashboard.remove(old.id)
         try await waitUntil { window.manager?.remoteHost == grant }
         #expect(runner.management.grantedHost == grant && dashboard.dashboardHost == nil)
+        #expect(dashboard.managedHostPairingMessage == nil)
         #expect(host.authorizesDashboard(grant.id))
         #expect(try RemoteOperationClient.pairedHost(in: dashboard) == nil)
     }

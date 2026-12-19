@@ -96,12 +96,11 @@ struct OverviewView: View {
                                 Button("Show Group") { window.showPairedHost() }
                             } else if pairing.grantedHost == nil {
                                 Button("Show This Mac Only") { window.showThisMac() }
-                            } else if pairing.grantedHost?.hostID == host.hostID {
-                                Text("Disconnecting this pairing keeps access through management.")
                             }
                         }
                     }
                     if let recovery = pairing.legacyHostMessage { Text(recovery) }
+                    if let message = pairing.managedHostPairingMessage { Text(message) }
                     if !pairing.macs.isEmpty {
                         DisconnectHostMenu(pairing: pairing)
                     }
