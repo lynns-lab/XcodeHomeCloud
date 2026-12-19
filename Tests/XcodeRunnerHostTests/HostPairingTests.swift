@@ -518,6 +518,7 @@ struct HostPairingTests {
                 try await reply(.actionRuns([run], refreshAfter: count == 1 ? 0 : nil))
             case .actions(_, .some):
                 let count = reads.withLock { $0.jobs += 1; return $0.jobs }
+                if count == 3 { return try await reply(.refused("Jobs unavailable")) }
                 let job = ActionJob(id: Int64(count), name: "Test", status: "completed",
                                     conclusion: "success", htmlUrl: nil, steps: nil)
                 try await reply(.actionJobs([job], refreshAfter: count == 1 ? 0 : nil))
@@ -538,12 +539,20 @@ struct HostPairingTests {
         try await waitUntil { browser.actionPages[id]?.details.jobs?.first?.id == 2 }
         let page = try #require(browser.actionPages[id])
         try await waitUntil { page.selection.run.displayTitle == "Build 2" }
+        #expect(window.connectionFailure == "Inventory unavailable")
+        #expect(window.jobReadFailure(for: page) == nil)
 
-        // Try Again on the job page refreshes this same attempt without a new status read.
         browser.openedAction = page
         browser.refresh()
-        try await waitUntil { page.details.jobs?.first?.id == 3 && page.selection.run.displayTitle == "Build 3" }
+        try await waitUntil { page.details.failure != nil && page.selection.run.displayTitle == "Build 3" }
+        #expect(page.details.jobs?.first?.id == 2)
+        #expect(window.jobReadFailure(for: page) == "Jobs unavailable")
+
+        // Try Again on the job page refreshes this same attempt without a new status read.
+        browser.refresh()
+        try await waitUntil { page.details.jobs?.first?.id == 4 && page.selection.run.displayTitle == "Build 4" }
         #expect(window.connectionFailure == "Inventory unavailable")
+        #expect(window.jobReadFailure(for: page) == nil)
     }
 
     @Test func openedWorkflowFollowsRerunsAndKeepsItsJobsWhenTheManagerDisappears() async throws {
@@ -604,10 +613,12 @@ struct HostPairingTests {
         #expect(window.connectionFailure != nil)
         try await waitUntil { !page.details.isWatching }
         #expect(page.details.jobs?.first?.id == 2)
+        #expect(window.jobReadFailure(for: page) == window.connectionFailure)
         pairing.browsingStateChanged(.ready)
         await pairing.checkStatus(of: shown.id, at: server.endpoint)
         #expect(window.connectionFailure == nil)
         try await waitUntil { page.details.isWatching }
+        #expect(window.jobReadFailure(for: page) == nil)
 
         // The list learns of another attempt while this page is off the stack.
         browser.openedAction = nil
@@ -623,11 +634,13 @@ struct HostPairingTests {
         #expect(pairing.endpoint(for: shown) == nil)
         #expect(window.connectionFailure != nil)
         #expect(page.details.jobs == nil && page.details.selectedJobID == nil)
+        #expect(window.jobReadFailure(for: page) == window.connectionFailure)
 
         pairing.browsingStateChanged(.ready)
         await pairing.checkStatus(of: shown.id, at: server.endpoint)
         try await waitUntil { page.details.jobs?.first?.id == 3 }
         #expect(page.selection.run.runAttempt == 3)
+        #expect(window.jobReadFailure(for: page) == nil)
     }
 
     @Test func cachedActionListsFollowRepositorySelectionWhilePollingIsPaused() async throws {

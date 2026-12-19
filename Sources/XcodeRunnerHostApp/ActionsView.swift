@@ -376,7 +376,7 @@ struct ActionsView: View {
         VStack {
             if let currentSource {
                 ActionRunDetails(selection: page.selection, repository: currentSource.repository.fullName,
-                                 details: page.details, connectionFailure: model.connectionFailure) {
+                                 details: page.details, failure: model.jobReadFailure(for: page)) {
                     model.browser.refresh()
                 }
             } else {
@@ -391,7 +391,7 @@ private struct ActionRunDetails: View {
     let selection: ActionsView.Selection
     let repository: String
     let details: ActionDetails
-    let connectionFailure: String?
+    let failure: String?
     let retry: () -> Void
 
     var body: some View {
@@ -439,7 +439,7 @@ private struct ActionRunDetails: View {
         if let notice = details.dependencies?.notice {
             Text(notice).font(.callout).foregroundStyle(.secondary)
         }
-        if let failure = connectionFailure ?? details.failure {
+        if let failure {
             Label("Couldn’t load jobs", systemImage: "exclamationmark.triangle")
             Text(failure).textSelection(.enabled)
             Button("Try Again", action: retry)
@@ -592,7 +592,7 @@ private struct ActionRunPreview: View {
 
     var body: some View {
         let selection = HostPreview.actionRun
-        ActionRunDetails(selection: selection, repository: selection.source.repository.fullName, details: details, connectionFailure: nil) {}
+        ActionRunDetails(selection: selection, repository: selection.source.repository.fullName, details: details, failure: details.failure) {}
     }
 }
 

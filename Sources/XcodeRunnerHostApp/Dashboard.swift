@@ -529,6 +529,12 @@ final class DashboardWindowModel: PaneWindowModel {
         return pairing.endpoint(for: manager) == nil && connectionFailure == nil
     }
 
+    func jobReadFailure(for page: RunBrowser.ActionPage) -> String? {
+        if let failure = page.details.failure { return failure }
+        guard let manager, pairing.endpoint(for: manager) == nil else { return nil }
+        return connectionFailure
+    }
+
     var loadingInventory: Bool { capacity.isRunning && inventoryFailure == nil && runnerInventory == nil }
 
     func loadingRuns(in sources: [ActionsView.Source]) -> Bool {
