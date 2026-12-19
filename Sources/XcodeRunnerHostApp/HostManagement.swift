@@ -142,7 +142,8 @@ final class HostManagement {
         if record.dashboardGrant != nil {
             record.dashboardGrant = nil
             record.nativeGeneration = UUID()
-            try store.write(JSONEncoder().encode(record))
+            do { try store.write(JSONEncoder().encode(record)) }
+            catch { throw HostSettingsError("Cannot start public VMs until dashboard access is cleared. \(error.localizedDescription)") }
         }
         return manager
     }

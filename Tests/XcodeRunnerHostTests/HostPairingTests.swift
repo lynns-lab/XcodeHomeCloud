@@ -353,6 +353,8 @@ struct HostPairingTests {
 
     @Test func dedicatedStartupPreservesUnreadableRecordsAndUnrelatedDashboardKeys() throws {
         let store = MemorySecretStore()
+        let missing = try #require(throws: HostSettingsError.self) { try HostManagement.dedicatedManager(in: store) }
+        #expect(missing.message == "Pair this Mac with a managing host first.")
         let invalid = Data("bad record".utf8)
         try store.write(invalid)
         #expect(throws: DecodingError.self) { try HostManagement.dedicatedManager(in: store) }
@@ -376,7 +378,8 @@ struct HostPairingTests {
         #expect((fields["dashboards"] as? [[String: String]])?.first?["key"] == key)
         try store.write(bytes)
         store.failWrites(with: CocoaError(.fileWriteNoPermission))
-        #expect(throws: CocoaError.self) { try HostManagement.dedicatedManager(in: store) }
+        let failure = try #require(throws: HostSettingsError.self) { try HostManagement.dedicatedManager(in: store) }
+        #expect(failure.message.hasPrefix("Cannot start public VMs until dashboard access is cleared."))
         #expect(store.read() == bytes)
     }
 
