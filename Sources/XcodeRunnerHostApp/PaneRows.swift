@@ -58,12 +58,12 @@ struct HostStatusRows: View {
 extension HostSettingsReport {
     // A paused Mac runs as its person chose, so it does not look like a host that needs attention.
 
-    /// The host's state, as the panes and the sidebar name it.
+    /// The service state shown in the Mac's pane.
     var stateTitle: String { showsPaused ? "Paused" : hostState.rawValue }
     var stateSymbol: String { showsPaused ? "pause.circle.fill" : hostState.systemImage }
     var stateTint: NSColor { showsPaused ? .secondaryLabelColor : hostState.tint }
 
-    var overviewStatus: SidebarRow.Status {
+    var overviewStatus: RunnerStatus {
         if poolError != nil || runnerSlots.poolNeedsSetup || (hostState == .running && runnerSlots.state == "unavailable") {
             return .needsAttention(nil)
         }
@@ -140,7 +140,11 @@ private extension PublicRunnerStatus {
     }
 }
 
-private extension SidebarRow.Status {
+struct RunnerStatus: Equatable {
+    let symbol: String
+    let color: NSColor
+    var warning: String?
+
     static func needsAttention(_ warning: String?) -> Self {
         .init(symbol: HostState.needsAttention.systemImage, color: HostState.needsAttention.tint, warning: warning)
     }
@@ -229,12 +233,13 @@ struct RunnerActivity {
         return warnings
     }
 
-    var status: SidebarRow.Status {
+    private var disconnected: Bool { connection != .online && connection != .checking }
+
+    private var warnings: [String] {
         var warnings: [String] = []
         func add(_ message: String?) {
             if let message, !warnings.contains(message) { warnings.append(message) }
         }
-        let disconnected = connection != .online && connection != .checking
         if disconnected {
             if case .unreachable(let reason) = connection { add(reason) }
             else { add(connection.title) }
@@ -244,16 +249,35 @@ struct RunnerActivity {
         for message in report?.jobWarnings ?? [] { add(message) }
         for message in vm?.warnings ?? [] { add(message) }
         for message in resourceWarnings { add(message) }
-        let unavailable = slots?.state == "unavailable" && sample?.isDedicatedVM != true
-            && (report?.hostState == .running || (report == nil && connection == .online))
-        let needsAttention = !warnings.isEmpty || unavailable
+        if let slots, slots.state == "unavailable", sample?.isDedicatedVM != true,
+           report?.hostState == .running || (report == nil && connection == .online) {
+            add(slots.activity)
+        }
+        return warnings
+    }
+
+    /// The sidebar shows only the Mac's name, so it needs reasons that All Runners includes in the activity title.
+    var sidebarWarning: String? {
+        guard connection != .checking else { return nil }
+        var messages = warnings
+        if let report, report.hostState == .waitingForStorage || report.hostState == .needsAttention {
+            let reason = report.storageError ?? report.stateTitle
+            if !messages.contains(reason) { messages.append(reason) }
+        }
+        return messages.isEmpty ? nil : messages.joined(separator: " ")
+    }
+
+    var status: RunnerStatus {
+        var messages = warnings
+        let needsAttention = !messages.isEmpty
         let title = nativeTitle
         if let report, report.hostState != .running,
            report.hostState != .waitingForStorage || title != report.stateTitle {
-            add(report.storageError ?? report.stateTitle)
+            let reason = report.storageError ?? report.stateTitle
+            if !messages.contains(reason) { messages.append(reason) }
         }
-        warnings.removeAll { $0 == title }
-        let warning = warnings.isEmpty ? nil : warnings.joined(separator: " ")
+        messages.removeAll { $0 == title }
+        let warning = messages.isEmpty ? nil : messages.joined(separator: " ")
         if disconnected { return .init(symbol: connection.systemImage, color: connection.tint, warning: warning) }
         if needsAttention { return .needsAttention(warning) }
         if let report, report.hostState != .running {

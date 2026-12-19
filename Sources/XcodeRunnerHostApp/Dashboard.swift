@@ -485,40 +485,24 @@ final class DashboardWindowModel: PaneWindowModel {
 
     var sidebarGroups: [SidebarGroup] {
         guard let host = pairing.dashboardHost else { return [] }
-        let answer = pairing.answer(of: host.id)
-        let connection = pairing.status(of: host.id)
         let managed = pairing.macsManaged(by: host.id)
+        let relayAnswers = pairing.answer(of: host.id) != nil
         let live = inventory(for: host.id)
         let activity = pairing.runnerActivity(of: host.id, sample: live?.first)
-        return [
-            SidebarGroup(title: nil, rows: [
-                SidebarRow(
-                    pane: DashboardPane(host: host.id, pane: .runs), title: "Runs",
-                    icon: .symbol("play.rectangle")
-                ),
-                SidebarRow(
-                    pane: DashboardPane(host: host.id, pane: .settings(.environments)), title: "Environments",
-                    icon: HostPane.environments.icon
-                ),
-                SidebarRow(
-                    pane: DashboardPane(host: host.id, pane: .settings(.overview)), title: "Settings",
-                    subtitle: answer?.report.stateTitle ?? connection.title, icon: HostPane.overview.icon,
-                    status: answer.map { .init(symbol: $0.report.stateSymbol, color: $0.report.stateTint) }
-                        ?? .init(symbol: connection.systemImage, color: connection.tint)
-                ),
-            ]),
-        ] + SidebarGroup.runners(
-            host: SidebarRow(pane: DashboardPane(host: host.id, pane: .settings(.mac)), title: host.name,
-                             subtitle: activity.title, icon: HostPane.mac.icon, status: activity.status),
-            managed: managed,
-            pane: { DashboardPane(host: host.id, pane: .settings($0)) }
+        func pane(_ page: DashboardPage) -> DashboardPane { DashboardPane(host: host.id, pane: page) }
+        let general = SidebarGroup(title: nil, rows: [
+            SidebarRow(pane: pane(.runs), title: "Runs", icon: .symbol("play.rectangle")),
+            SidebarRow(pane: pane(.settings(.environments)), title: "Environments", icon: HostPane.environments.icon),
+            SidebarRow(pane: pane(.settings(.overview)), title: "Settings", icon: HostPane.overview.icon),
+        ])
+        return [general] + SidebarGroup.runners(
+            name: host.name, activity: activity, managed: managed, pane: { pane(.settings($0)) }
         ) { mac in
-            let sample = live?.first { $0.id == mac.id } ?? answer.map { _ in managed.runnerStatus(of: mac) }
-            let activity = sample.map { managed.runnerActivity(of: mac.id, sample: $0) }
-            return SidebarRow(
-                pane: DashboardPane(host: host.id, pane: .settings(.managedMac(mac.id))), title: mac.name,
-                subtitle: activity?.title ?? connection.title, icon: HostPane.mac.icon, status: activity?.status
-            )
+            let sample = live?.first { $0.id == mac.id }
+            guard sample != nil || relayAnswers else {
+                return RunnerActivity(sample: nil, report: nil, connection: activity.connection)
+            }
+            return managed.runnerActivity(of: mac.id, sample: sample ?? managed.runnerStatus(of: mac))
         }
     }
 
