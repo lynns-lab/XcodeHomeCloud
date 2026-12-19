@@ -44,6 +44,7 @@ final class RelayedMacs: MacList {
     /// Whether the host can pair with another Mac. A host that another Mac manages cannot.
     var canAddMacs: Bool { report?.canAddMacs == true }
     var waitingMacs: [WaitingMac] { report?.waitingMacs ?? [] }
+    var hasDiscoveryTask: Bool { discovering != nil }
     var discoveryMessage: String? { discoveryError ?? report?.discoveryMessage }
     /// The code of the pairing that this dashboard started. Another dashboard's pairing shows its code there.
     var codeConfirmation: PairedMacs.CodeConfirmation? {
@@ -182,6 +183,7 @@ final class RelayedMacs: MacList {
                     try await request(.discover)
                     discoveryError = nil
                 } catch is CancellationError {
+                    if !Task.isCancelled { discovering = nil }
                     return
                 } catch {
                     discoveryError = PairedMacSettings.changeFailure(error, on: hostName ?? "The host")

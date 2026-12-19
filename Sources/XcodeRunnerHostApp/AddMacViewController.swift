@@ -29,7 +29,9 @@ struct AddMacView: View {
                     }
                 } else {
                     macList
-                    if let setup = model.thisMac { ThisMacSection(setup: setup) }
+                    if let setup = model.thisMac {
+                        ThisMacSection(setup: setup).onAppear { model.refreshThisMac() }
+                    }
                 }
                 if let error = model.errorMessage {
                     Section { ErrorText(error) }
@@ -63,7 +65,7 @@ struct AddMacView: View {
             if model.pairableMacs.isEmpty {
                 if let message = model.discoveryMessage {
                     ErrorText(message)
-                } else {
+                } else if model.isLookingForMacs {
                     HStack {
                         ProgressView().controlSize(.small)
                         Text("Looking for Macs…").foregroundStyle(.secondary)

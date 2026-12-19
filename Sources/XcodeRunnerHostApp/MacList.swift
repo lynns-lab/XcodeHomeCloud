@@ -69,6 +69,7 @@ protocol MacList: AnyObject, Observable {
     func remove(_ id: HostPairing.ID) async
 
     var waitingMacs: [WaitingMac] { get }
+    var hasDiscoveryTask: Bool { get }
     var discoveryMessage: String? { get }
     var codeConfirmation: PairedMacs.CodeConfirmation? { get }
     /// Lists Macs that wait to pair until `stopDiscoveringPairableMacs()`.

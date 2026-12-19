@@ -3010,6 +3010,7 @@ struct HostPairingTests {
         }
         #expect(releasedHost == nil)
         #expect(macs.isDiscovering)
+        #expect(!AddMacModel(macs: macs).isLookingForMacs)
         await relay.shutDown()
         #expect(!macs.isDiscovering)
     }
@@ -3719,7 +3720,9 @@ struct HostPairingTests {
         // The host pairs with a waiting Mac, and the person compares the code on the dashboard.
         let other = HostManagement(store: MemorySecretStore(), name: "Other", advertises: false)
         let waiting = try await waitToPair(other)
-        macs.discoverPairableMacs()
+        let sheet = AddMacModel(macs: macs)
+        sheet.start()
+        #expect(sheet.isLookingForMacs)
         try await waitUntil { host.managedMacs.isDiscovering }
         host.managedMacs.pairableMacsChanged([.init(id: "other", name: "Other", endpoint: waiting)])
         try await waitUntil { macs.waitingMacs == [WaitingMac(id: "other", name: "Other")] }
@@ -3739,7 +3742,8 @@ struct HostPairingTests {
         #expect(added.name == "Other")
         #expect(host.managedMacs.macs.map(\.id) == [managed.id, added.id])
         #expect(other.manager?.name == "Host")
-        macs.stopDiscoveringPairableMacs()
+        sheet.stop()
+        #expect(!sheet.isLookingForMacs)
 
         // Removing a Mac on the dashboard ends its pairing with the host.
         try await waitUntil { other.managementPort != nil }

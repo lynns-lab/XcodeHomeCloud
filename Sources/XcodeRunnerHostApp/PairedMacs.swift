@@ -456,6 +456,7 @@ final class PairedMacs: MacList {
     private var discoveryUsers = 0
     /// Whether this Mac lists the Macs that wait to pair.
     var isDiscovering: Bool { discoveryUsers > 0 }
+    var hasDiscoveryTask: Bool { pairableBrowsing != nil }
     /// The dashboard reaches the runner Macs through its paired host.
     private var relayed: [HostPairing.ID: RelayedMacs] = [:]
     private var pairingMessage: String? {
@@ -855,6 +856,7 @@ final class PairedMacs: MacList {
             } catch {
                 showDiscoveryWaiting(error)
             }
+            if !Task.isCancelled { pairableBrowsing = nil }
         }
     }
 
