@@ -9,9 +9,7 @@ final class ArchiveModel {
     var repository: Int? {
         didSet {
             guard oldValue != repository else { return }
-            plan = nil
             environment = nil
-            isPrepared = false
             if repository == nil {
                 read.stop()
                 issue = nil
@@ -21,12 +19,14 @@ final class ArchiveModel {
         }
     }
     private(set) var plan: ArchivePlan?
-    private(set) var isPrepared = false
+    var isPrepared: Bool { plan != nil && !fetching }
     var upload = false
     var internalOnly = false
     var issue: String?
     var fetching: Bool { read.isRunning }
-    private(set) var environment: SigningEnvironment?
+    private(set) var environment: SigningEnvironment? {
+        didSet { if plan?.environment != environment { plan = nil } }
+    }
     private let read = RefreshTask()
 
     init(host: PairedMac, pairing: PairedMacs) {
@@ -36,7 +36,6 @@ final class ArchiveModel {
 
     func refresh() {
         guard let repository else { return }
-        isPrepared = false
         read.start { [weak self] in await self?.prepare(repository) }
     }
 
@@ -46,6 +45,8 @@ final class ArchiveModel {
 
     func changeSigning(_ request: DistributionRequest, for repository: Int) async throws {
         let report = try await pairing.distribution(request, on: host)
+        guard self.repository == repository else { return }
+        read.stop()
         environment = report.environments.first { $0.id == repository }
     }
 
@@ -63,18 +64,27 @@ final class ArchiveModel {
             let report = try await pairing.distribution(.list, on: host)
             try Task.checkCancellation()
             environment = report.environments.first { $0.id == repository }
-            guard environment != nil else {
-                plan = nil
-                issue = "Choose Set Up Signing to configure iOS Release."
-                return
-            }
+        } catch {
+            guard !Task.isCancelled else { return }
+            environment = nil
+            issue = error.localizedDescription
+            return
+        }
+        guard environment != nil else {
+            issue = "Choose Set Up Signing to configure iOS Release."
+            return
+        }
+        do {
             let prepared = try await pairing.distribution(.prepare(repository), on: host)
             try Task.checkCancellation()
             guard let proposal = prepared.plan, proposal.environment.id == repository else { throw HostLinkError.unexpectedReply }
             environment = proposal.environment
             plan = proposal
-            isPrepared = true
-        } catch { if !Task.isCancelled { issue = error.localizedDescription } }
+        } catch {
+            guard !Task.isCancelled else { return }
+            plan = nil
+            issue = error.localizedDescription
+        }
     }
 }
 
