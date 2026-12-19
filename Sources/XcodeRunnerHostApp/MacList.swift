@@ -45,8 +45,7 @@ protocol MacList: AnyObject, Observable {
     func settings(of id: HostPairing.ID) -> PairedMacSettings?
     func runtimes(_ request: SimulatorRuntimeRequest, on id: HostPairing.ID) async throws -> SimulatorRuntimeReply
     func readActivity(of id: HostPairing.ID, after clock: RunnerMetricSample.SampleClock?) async throws -> [RunnerMetricSample]
-    /// Reads a Mac's settings every few seconds until the task is cancelled.
-    func watchSettings(of id: HostPairing.ID) async
+    func refresh(_ id: HostPairing.ID) async
     /// - Returns: Whether the Mac saved a different job limit.
     @discardableResult func applyPoolConfiguration(of id: HostPairing.ID) async -> Bool
     func saveStorageDirectory(of id: HostPairing.ID) async

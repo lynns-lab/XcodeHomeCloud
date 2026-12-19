@@ -1,5 +1,5 @@
 import AppKit
-import Observation
+import ObservationBridge
 
 /// A pane that a window's sidebar lists.
 struct SidebarRow: Equatable {
@@ -58,6 +58,7 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
 
     private let model: any PaneWindowModel
     private let outline = NSOutlineView()
+    private var observation: PortableObservationTracking.Token?
     private var shownGroups: [SidebarGroup]?
     private var shownPane: AnyHashable?
     private var nodes: [Node] = []
@@ -88,32 +89,28 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
         scroll.autohidesScrollers = true
         scroll.documentView = outline
         view = scroll
-        update()
+        observation = withPortableContinuousObservation { [weak self] _ in self?.update() }
     }
 
     /// Lists the current rows and selects the shown pane's row, then waits for either to change.
     private func update() {
-        withObservationTracking {
-            let groups = model.sidebarGroups
-            let selection = model.selectedPane
-            isUpdating = true
-            defer { isUpdating = false }
-            if groups != shownGroups {
-                show(groups)
-                shownGroups = groups
+        let groups = model.sidebarGroups
+        let selection = model.selectedPane
+        isUpdating = true
+        defer { isUpdating = false }
+        if groups != shownGroups {
+            show(groups)
+            shownGroups = groups
+        }
+        if selection != shownPane {
+            if let selection, let parent = nodes.first(where: { $0.children.contains { $0.pane == selection } }) {
+                outline.expandItem(parent)
             }
-            if selection != shownPane {
-                if let selection, let parent = nodes.first(where: { $0.children.contains { $0.pane == selection } }) {
-                    outline.expandItem(parent)
-                }
-                shownPane = selection
-            }
-            let row = (nodes + nodes.flatMap(\.children)).first { $0.pane == selection }.map(outline.row(forItem:)) ?? -1
-            if row != outline.selectedRow {
-                outline.selectRowIndexes(row < 0 ? [] : [row], byExtendingSelection: false)
-            }
-        } onChange: { [weak self] in
-            Task { @MainActor in self?.update() }
+            shownPane = selection
+        }
+        let row = (nodes + nodes.flatMap(\.children)).first { $0.pane == selection }.map(outline.row(forItem:)) ?? -1
+        if row != outline.selectedRow {
+            outline.selectRowIndexes(row < 0 ? [] : [row], byExtendingSelection: false)
         }
     }
 

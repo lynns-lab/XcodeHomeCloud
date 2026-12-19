@@ -2,128 +2,75 @@ import DistributionKit
 import SwiftUI
 import XcodeRunnerHostProtocol
 
-struct ArchiveComposer: View {
+@MainActor @Observable
+final class ArchiveModel {
     let host: PairedMac
     let pairing: PairedMacs
-    let finish: (UUID?) -> Void
-    @Binding var busy: Bool
-    var initial: Int?
-    @State private var repository: Int?
-    @State private var plan: ArchivePlan?
-    @State private var upload = false
-    @State private var internalOnly = false
-    @State private var issue: String?
-    @State private var fetching = false
-    @State private var refresh = 0
-    @State private var confirmation: ArchivePlan?
-    @State private var setup = false
-    @State private var environment: SigningEnvironment?
+    var repository: Int? {
+        didSet {
+            guard oldValue != repository else { return }
+            plan = nil
+            environment = nil
+            isPrepared = false
+            if repository == nil {
+                read.stop()
+                fetching = false
+                issue = nil
+            } else {
+                refresh()
+            }
+        }
+    }
+    private(set) var plan: ArchivePlan?
+    private(set) var isPrepared = false
+    var upload = false
+    var internalOnly = false
+    var issue: String?
+    private(set) var fetching = false
+    private(set) var environment: SigningEnvironment?
+    private let read = RefreshTask()
 
-    private var repositories: [GitHubRepository] {
-        guard let github = pairing.answer(of: host.id)?.github, github.managerName == nil else { return [] }
-        return github.repositories(in: .privateRunners).filter { github.savedRepositoryIDs.contains($0.id) }
+    init(host: PairedMac, pairing: PairedMacs) {
+        self.host = host
+        self.pairing = pairing
     }
 
-    private var selection: GitHubRepository? { repositories.first { $0.id == repository } }
-    private var destination: Delivery { upload ? internalOnly ? .internalOnly : .standard : .archive }
+    func refresh() {
+        isPrepared = false
+        fetching = true
+        read.start { [weak self] in await self?.prepare() }
+    }
 
-    var body: some View {
-        Form {
-            Section("Source · Private") {
-                if repositories.isEmpty {
-                    Text("Save a private repository under Repositories before archiving.")
-                } else {
-                    Picker("Repository", selection: $repository) {
-                        Text("Choose a repository").tag(Int?.none)
-                        ForEach(repositories) { Text($0.fullName).tag(Optional($0.id)) }
-                    }
-                    if let environment {
-                        LabeledContent("Branch", value: environment.branch)
-                        LabeledContent("Scheme", value: "\(environment.scheme) · Release · iOS")
-                    }
-                    if let plan { LabeledContent("Commit", value: String(plan.commit.prefix(12))).textSelection(.enabled) }
-                }
-            }
-            if let selection {
-                Section("Signing") {
-                    if let environment {
-                        LabeledContent("Team ID", value: environment.teamID)
-                        LabeledContent("Bundle ID", value: environment.bundleID)
-                    }
-                    Button(environment == nil ? "Set Up Signing…" : "View Signing…") { setup = true }
-                        .sheet(isPresented: $setup) {
-                            VStack {
-                                SigningView(repository: selection, settings: nil, remote: environment) { request in
-                                    let report = try await pairing.distribution(request, on: host)
-                                    environment = report.environments.first { $0.id == selection.id }
-                                }
-                                Button("Done") { setup = false; refresh += 1 }.keyboardShortcut(.defaultAction)
-                            }.padding().frame(width: 440, height: 450)
-                        }
-                }
-            }
-            if let plan, plan.environment.id == repository {
-                Section("Delivery") {
-                    Picker("Destination", selection: $upload) {
-                        Text("Archive Only").tag(false)
-                        Text("TestFlight").tag(true)
-                    }.pickerStyle(.segmented).labelsHidden()
-                    if upload {
-                        Toggle("Internal testing only", isOn: $internalOnly).toggleStyle(.checkbox)
-                        Text(internalOnly ? "This build cannot be used for external testing or App Store distribution."
-                             : "This build can also be submitted for external testing or App Review later.")
-                            .font(.callout).foregroundStyle(.secondary)
-                    }
-                    LabeledContent("Version and build", value: plan.version)
-                    LabeledContent("Archive runner", value: "Automatic · Private")
-                    LabeledContent("Signing Mac", value: host.name)
-                }
-            }
-            if fetching { ProgressView("Checking the commit and build number…") }
-            if let issue { ErrorText(issue) }
-        }
-        .formStyle(.grouped).frame(height: 420).disabled(busy)
-        .onChange(of: repositories, initial: true) {
-            if selection == nil { repository = repositories.first(where: { $0.id == initial })?.id ?? repositories.first?.id }
-        }
-        .task(id: [repository, refresh]) { await prepare() }
-        .sheet(item: $confirmation) { proposal in
-            UploadReview(plan: proposal, existing: false, runner: host.name) { confirmation = nil } submit: { accepted in
-                confirmation = nil
-                start(accepted)
-            }
-        }
-        HStack {
-            Button("Refresh", systemImage: "arrow.clockwise") { refresh += 1 }.disabled(busy || fetching)
-            Spacer()
-            Button("Cancel", role: .cancel) { finish(nil) }.keyboardShortcut(.cancelAction).disabled(busy)
-            Button(upload ? "Archive & Upload…" : "Create Archive") {
-                guard var proposal = plan else { return }
-                proposal.delivery = destination
-                if upload { confirmation = proposal } else { start(proposal) }
-            }
-            .keyboardShortcut(.defaultAction)
-            .disabled(busy || fetching || plan == nil || selection?.id != plan?.environment.id)
-        }
+    func stop() {
+        read.stop()
+        repository = nil
     }
 
     private func preference(_ repository: Int) -> String { "distribution.\(host.id).\(repository)" }
 
+    func changeSigning(_ request: DistributionRequest, for repository: Int) async throws {
+        let report = try await pairing.distribution(request, on: host)
+        environment = report.environments.first { $0.id == repository }
+    }
+
+    func start(_ proposal: ArchivePlan) async throws {
+        _ = try await pairing.distribution(.start(proposal), on: host)
+        UserDefaults.standard.set(proposal.delivery.rawValue, forKey: preference(proposal.environment.id))
+    }
+
     private func prepare() async {
-        plan = nil
-        environment = nil
         issue = nil
         guard let repository else { fetching = false; return }
         let mode = UserDefaults.standard.string(forKey: preference(repository))
         upload = mode == Delivery.internalOnly.rawValue || mode == Delivery.standard.rawValue
         internalOnly = mode == Delivery.internalOnly.rawValue
-        fetching = true
         defer { if !Task.isCancelled { fetching = false } }
         do {
             let report = try await pairing.distribution(.list, on: host)
             try Task.checkCancellation()
             environment = report.environments.first { $0.id == repository }
             guard environment != nil else {
+                plan = nil
                 issue = "Choose Set Up Signing to configure iOS Release."
                 return
             }
@@ -132,7 +79,104 @@ struct ArchiveComposer: View {
             guard let proposal = prepared.plan, proposal.environment.id == repository else { throw HostLinkError.unexpectedReply }
             environment = proposal.environment
             plan = proposal
+            isPrepared = true
         } catch { if !Task.isCancelled { issue = error.localizedDescription } }
+    }
+}
+
+struct ArchiveComposer: View {
+    @Bindable var model: ArchiveModel
+    let finish: (UUID?) -> Void
+    @Binding var busy: Bool
+    var initial: Int?
+    @State private var confirmation: ArchivePlan?
+    @State private var setup = false
+
+    private var repositories: [GitHubRepository] {
+        guard let github = model.pairing.answer(of: model.host.id)?.github, github.managerName == nil else { return [] }
+        return github.repositories(in: .privateRunners).filter { github.savedRepositoryIDs.contains($0.id) }
+    }
+
+    private var selection: GitHubRepository? { repositories.first { $0.id == model.repository } }
+    private var destination: Delivery { model.upload ? model.internalOnly ? .internalOnly : .standard : .archive }
+
+    var body: some View {
+        Form {
+            Section("Source · Private") {
+                if repositories.isEmpty {
+                    Text("Save a private repository under Repositories before archiving.")
+                } else {
+                    Picker("Repository", selection: $model.repository) {
+                        Text("Choose a repository").tag(Int?.none)
+                        ForEach(repositories) { Text($0.fullName).tag(Optional($0.id)) }
+                    }
+                    if let environment = model.environment {
+                        LabeledContent("Branch", value: environment.branch)
+                        LabeledContent("Scheme", value: "\(environment.scheme) · Release · iOS")
+                    }
+                    if let plan = model.plan { LabeledContent("Commit", value: String(plan.commit.prefix(12))).textSelection(.enabled) }
+                }
+            }
+            if let selection {
+                Section("Signing") {
+                    if let environment = model.environment {
+                        LabeledContent("Team ID", value: environment.teamID)
+                        LabeledContent("Bundle ID", value: environment.bundleID)
+                    }
+                    Button(model.environment == nil ? "Set Up Signing…" : "View Signing…") { setup = true }
+                        .sheet(isPresented: $setup) {
+                            VStack {
+                                SigningView(repository: selection, settings: nil, remote: model.environment) { request in
+                                    try await model.changeSigning(request, for: selection.id)
+                                }
+                                Button("Done") { setup = false; model.refresh() }.keyboardShortcut(.defaultAction)
+                            }.padding().frame(width: 440, height: 450)
+                        }
+                }
+            }
+            if let plan = model.plan, plan.environment.id == model.repository {
+                Section("Delivery") {
+                    Picker("Destination", selection: $model.upload) {
+                        Text("Archive Only").tag(false)
+                        Text("TestFlight").tag(true)
+                    }.pickerStyle(.segmented).labelsHidden()
+                    if model.upload {
+                        Toggle("Internal testing only", isOn: $model.internalOnly).toggleStyle(.checkbox)
+                        Text(model.internalOnly ? "This build cannot be used for external testing or App Store distribution."
+                             : "This build can also be submitted for external testing or App Review later.")
+                            .font(.callout).foregroundStyle(.secondary)
+                    }
+                    LabeledContent("Version and build", value: plan.version)
+                    LabeledContent("Archive runner", value: "Automatic · Private")
+                    LabeledContent("Signing Mac", value: model.host.name)
+                }
+            }
+            if model.fetching && model.plan == nil { ProgressView("Checking the commit and build number…") }
+            if let issue = model.issue { ErrorText(issue) }
+        }
+        .formStyle(.grouped).frame(height: 420).disabled(busy)
+        .onChange(of: repositories, initial: true) {
+            if selection == nil { model.repository = repositories.first(where: { $0.id == initial })?.id ?? repositories.first?.id }
+        }
+        .onDisappear { model.stop() }
+        .sheet(item: $confirmation) { proposal in
+            UploadReview(plan: proposal, existing: false, runner: model.host.name) { confirmation = nil } submit: { accepted in
+                confirmation = nil
+                start(accepted)
+            }
+        }
+        HStack {
+            Button("Refresh", systemImage: "arrow.clockwise") { model.refresh() }.disabled(busy || model.fetching)
+            Spacer()
+            Button("Cancel", role: .cancel) { finish(nil) }.keyboardShortcut(.cancelAction).disabled(busy)
+            Button(model.upload ? "Archive & Upload…" : "Create Archive") {
+                guard var proposal = model.plan else { return }
+                proposal.delivery = destination
+                if model.upload { confirmation = proposal } else { start(proposal) }
+            }
+            .keyboardShortcut(.defaultAction)
+            .disabled(busy || !model.isPrepared || selection?.id != model.plan?.environment.id)
+        }
     }
 
     private func start(_ proposal: ArchivePlan) {
@@ -141,10 +185,9 @@ struct ArchiveComposer: View {
         Task {
             defer { busy = false }
             do {
-                _ = try await pairing.distribution(.start(proposal), on: host)
-                UserDefaults.standard.set(proposal.delivery.rawValue, forKey: preference(proposal.environment.id))
+                try await model.start(proposal)
                 finish(proposal.id)
-            } catch { issue = error.localizedDescription + " Check Runs before starting a new archive." }
+            } catch { model.issue = error.localizedDescription + " Check Runs before starting a new archive." }
         }
     }
 }
@@ -207,7 +250,7 @@ struct DistributionDetail: View {
         Form {
             ArchiveDetails(run: run, signingMac: host.name) {
                 _ = try await model.pairing.distribution(.cancel(run.id), on: host)
-                model.refresh += 1
+                model.refresh()
             } loadOutput: {
                 let report = try await model.pairing.distribution(.output(run.id), on: host)
                 guard let output = report.output else { throw HostLinkError.unexpectedReply }
@@ -243,7 +286,7 @@ struct DistributionDetail: View {
             do {
                 _ = try await model.pairing.distribution(request, on: host)
                 issue = nil
-                model.refresh += 1
+                model.refresh()
             } catch { issue = error.localizedDescription }
         }
     }
@@ -255,7 +298,7 @@ struct ArchiveDetails: View {
     let cancel: () async throws -> Void
     let loadOutput: () async throws -> String
     @State private var cancelling = false
-    @State private var showingOutput = false
+    @State private var showingOutput: ArchiveOutputModel?
     @State private var issue: String?
 
     var body: some View {
@@ -278,9 +321,9 @@ struct ArchiveDetails: View {
                 else { ErrorText(message) }
             }
             if let output = run.output {
-                Button("View Output…") { showingOutput = true }
-                    .sheet(isPresented: $showingOutput) {
-                        ArchiveOutputView(output: output, load: loadOutput)
+                Button("View Output…") { showingOutput = ArchiveOutputModel(load: loadOutput) }
+                    .sheet(item: $showingOutput) { model in
+                        ArchiveOutputView(output: output, model: model)
                     }
             }
             if let warning = run.cleanupWarning { ErrorText(warning) }
@@ -304,13 +347,31 @@ struct ArchiveDetails: View {
     }
 }
 
+@MainActor @Observable
+private final class ArchiveOutputModel: Identifiable {
+    let load: () async throws -> String
+    private(set) var text: String?
+    private(set) var issue: String?
+    private let read = RefreshTask()
+
+    init(load: @escaping () async throws -> String) {
+        self.load = load
+        refresh()
+    }
+
+    func refresh() {
+        issue = nil
+        read.start { [weak self, load] in
+            do { self?.text = try await load() }
+            catch { if !Task.isCancelled { self?.issue = error.localizedDescription } }
+        }
+    }
+}
+
 private struct ArchiveOutputView: View {
     let output: ArchiveOutput
-    let load: () async throws -> String
+    let model: ArchiveOutputModel
     @Environment(\.dismiss) private var dismiss
-    @State private var text: String?
-    @State private var issue: String?
-    @State private var refresh = 0
 
     var body: some View {
         VStack(alignment: .leading) {
@@ -318,13 +379,13 @@ private struct ArchiveOutputView: View {
             if output.truncated {
                 Text("Only the last 64 KB of output was saved.").foregroundStyle(.secondary)
             }
-            if let text {
+            if let text = model.text {
                 ScrollView([.horizontal, .vertical]) {
                     Text(verbatim: text).font(.body.monospaced()).textSelection(.enabled)
                 }
-            } else if let issue {
+            } else if let issue = model.issue {
                 ErrorText(issue)
-                Button("Try Again") { refresh += 1 }
+                Button("Try Again") { model.refresh() }
             } else {
                 ProgressView("Loading output…")
             }
@@ -335,10 +396,5 @@ private struct ArchiveOutputView: View {
             }
         }
         .padding().frame(minWidth: 620, minHeight: 400)
-        .task(id: refresh) {
-            issue = nil
-            do { text = try await load() }
-            catch { if !Task.isCancelled { issue = error.localizedDescription } }
-        }
     }
 }

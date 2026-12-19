@@ -35,6 +35,12 @@ enum HostPreview {
                        htmlUrl: URL(string: "https://github.com/example/App/actions/runs/42")!)
     )
 
+    static func actionDetails() -> ActionDetails {
+        let details = ActionDetails()
+        Task { await details.watch(attempt: actionRun.run.runAttempt) { _ in actionJobs } }
+        return details
+    }
+
     static var actionJobs: HostLinkReply {
         func job(_ id: Int64, _ name: String, _ start: TimeInterval, _ duration: TimeInterval,
                  _ runner: String, conclusion: String = "success") -> ActionJob {
@@ -156,7 +162,8 @@ enum HostPreview {
             )
         case .managingConnected(let stopsAnswering):
             connect(managedMacs[0], to: settings.managedMacs, stopsAnswering: stopsAnswering)
-        case .none, .managing, .managed, .shown: break
+        case .managing, .shown: settings.managedMacs.browsingStateChanged(.ready, discoveryTimeout: .zero)
+        case .none, .managed: break
         }
         settings.hostState = .running
         settings.storageDidBecomeAvailable(HostInstallation.Storage(directory: installation.hostRoot.appending(path: "Storage")))
@@ -301,7 +308,8 @@ enum HostPreview {
         let host = PairedMac(pairing: HostPairing(id: UUID(), name: "Mac mini", key: Data(count: 32)), hostID: UUID())
         if hasHost { try? store.write(JSONEncoder().encode([host])) }
         let hosts = PairedMacs(store: store, name: HostPane.macName, role: .dashboard, browses: false)
-        if hasHost, !notFound { connect(host, to: hosts, stopsAnswering: false, managing: hostManagedMac) }
+        if notFound { hosts.browsingStateChanged(.ready, discoveryTimeout: .zero) }
+        else if hasHost { connect(host, to: hosts, stopsAnswering: false, managing: hostManagedMac) }
         return DashboardSplitViewController(
             model: DashboardWindowModel(pairing: hosts, pane: pane)
         )

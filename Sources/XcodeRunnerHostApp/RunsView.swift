@@ -1,4 +1,5 @@
 import DistributionKit
+import ObservationBridge
 import SwiftUI
 
 extension HostRun.State {
@@ -38,6 +39,136 @@ private extension DistributionRun {
 @MainActor @Observable
 final class RunBrowser {
     private(set) var report: RunReport?
+    private let lists = RefreshTask()
+    private let jobs = RefreshTask()
+    @ObservationIgnored private var observation: PortableObservationTracking.Token?
+    @ObservationIgnored private var sources: [ActionsView.Source] = []
+    @ObservationIgnored private var watching: ActionsView.Selection?
+    private var details: [ID: ActionDetails] = [:]
+    @ObservationIgnored private var refreshActions: (() -> Void)?
+    var openedAction: ActionsView.Selection?
+    var openedRun: HostRun.ID?
+    private(set) var results: [HostRun.ID: RunResults] = [:]
+
+    func readHistory(from manager: PairedMac, pairing: PairedMacs) async {
+        let requested = selection
+        do {
+            guard case .runs(let report) = try await pairing.dashboardReply(.runs, from: manager) else {
+                throw HostLinkError.unexpectedReply
+            }
+            try Task.checkCancellation()
+            show(report, selectionAtRequest: requested, jobs: pairing.dashboardJobs.jobs)
+            pairing.dashboardJobs.trimCompleted(for: manager, report: report)
+        } catch {
+            if !Task.isCancelled { failure = error.localizedDescription }
+        }
+    }
+
+    func start(pairing: PairedMacs, manager: PairedMac) {
+        guard observation == nil else { return }
+        refreshActions = { [weak self] in self?.update(pairing: pairing, manager: manager) }
+        observation = withPortableContinuousObservation { [weak self] _ in self?.refreshActions?() }
+    }
+
+    func stop() {
+        guard observation != nil else { return }
+        observation = nil
+        refreshActions = nil
+        sources = []
+        watching = nil
+        lists.stop()
+        jobs.stop()
+        for result in results.values { result.stop() }
+    }
+
+    func refresh() {
+        sources = []
+        watching = nil
+        for result in results.values { result.refresh() }
+        refreshActions?()
+    }
+
+    func detail(for selection: ActionsView.Selection) -> ActionDetails? {
+        details[.github(selection.source.id, selection.run.id)]
+    }
+
+    private func update(pairing: PairedMacs, manager: PairedMac) {
+        let available = ActionsView.Source.selected(in: pairing.settings(of: manager.id)?.github)
+        let local = pairing.dashboardJobs
+        let history = history(in: available, jobs: local.jobs)
+        if history.selection != selection { selection = history.selection }
+        let current: ActionsView.Selection?
+        if let openedAction {
+            let latest = actions[openedAction.source.id]?.runs.first { $0.id == openedAction.run.id }
+            current = .init(source: openedAction.source, run: latest ?? openedAction.run)
+        } else if openedRun == nil, case .github(let item) = history.current {
+            current = item
+        } else {
+            current = nil
+        }
+        let connected = pairing.endpoint(for: manager) != nil
+        let requested = !connected || (source == .mac && current == nil) ? [] : available
+        let ids = Set(available.map(\.id))
+        for key in details.keys {
+            if case .github(let source, let id) = key, !ids.contains(source) ||
+                (id != current?.run.id && actions[source]?.runs.contains(where: { $0.id == id }) != true) {
+                details[key] = nil
+            }
+        }
+        if requested != sources {
+            sources = requested
+            lists.stop()
+            if !requested.isEmpty {
+                lists.start { [weak self] in
+                    await self?.watchActions(requested) { repository in
+                        try await pairing.dashboardReply(.actions(repository: repository, attempt: nil), from: manager)
+                    }
+                }
+            }
+        }
+        if connected, let current, available.contains(where: current.source.matches) {
+            let id = ID.github(current.source.id, current.run.id)
+            let detail = details[id] ?? ActionDetails()
+            if details[id] == nil { details[id] = detail }
+            let previous = watching
+            watching = current
+            if previous?.run.id != current.run.id || previous?.source.id != current.source.id ||
+                previous.map({ detail.listChanged(from: $0.run, to: current.run) }) == true {
+                jobs.start {
+                    await detail.watch(attempt: current.run.runAttempt) { number in
+                        let attempt = ActionAttempt(run: current.run.id, number: number)
+                        let request = HostLinkRequest.actions(repository: current.source.repository.id, attempt: attempt)
+                        return try await pairing.dashboardReply(request, from: manager)
+                    }
+                }
+            }
+        } else {
+            watching = nil
+            jobs.stop()
+        }
+        updateResults(manager: manager, local: local, current: history.current)
+    }
+
+    private func updateResults(manager: PairedMac, local: DashboardJobs, current: Item?) {
+        var visible = Set<HostRun.ID>()
+        func include(_ id: HostRun.ID, failed: Bool, finished: Bool, job: DashboardJob?) {
+            guard id.dashboard == manager.id, visible.insert(id).inserted else { return }
+            let result = results[id] ?? RunResults(id: id)
+            if results[id] == nil { results[id] = result }
+            result.update(failed: failed, finished: finished, running: job?.task != nil,
+                          revision: job == nil ? local.indexRevision : 0)
+        }
+        for job in local.jobs where job.task == nil && report?.runs.contains(where: { $0.id == job.id }) != true {
+            include(job.id, failed: job.exitCode != 0, finished: true, job: job)
+        }
+        if let openedRun, let run = report?.runs.first(where: { $0.id == openedRun }) {
+            include(run.id, failed: run.state == .failed, finished: run.finishedAt != nil, job: local.jobs.first { $0.id == run.id })
+        } else if case .mac(let run, let job) = current {
+            include(run.id, failed: run.state == .failed, finished: run.finishedAt != nil, job: job)
+        }
+        for id in results.keys where !visible.contains(id) { results.removeValue(forKey: id)?.stop() }
+    }
+
     private(set) var lastUpdated: Date?
     var failure: String?
     var search = ""
@@ -371,7 +502,7 @@ final class RunBrowser {
         fetch: @escaping @MainActor (Int) async throws -> HostLinkReply
     ) async {
         guard !Task.isCancelled else { return }
-        // A replacement view task can start before its predecessor finishes cancelling.
+        // Publish the completed portion of the previous batch before starting another.
         if let actionUpdates { publish(actionUpdates) }
         let updates = ActionUpdates()
         actionUpdates = updates
@@ -431,7 +562,6 @@ struct RunsView: View {
     let host: PairedMac
     let browser: RunBrowser
     let selection: HostRun.ID?
-    let detailChanged: () -> Void
     let showRun: (HostRun) -> Void
     let showAction: (ActionsView.Selection) -> Void
     let present: (RunPlan) -> Void
@@ -482,7 +612,7 @@ struct RunsView: View {
                 }
             }
             JobStatusView(job: job)
-            if job.task == nil { PendingResults(job: job) }
+            if job.task == nil, let result = browser.results[job.id] { PendingResults(result: result) }
         }.padding(.horizontal).padding(.bottom)
     }
 
@@ -499,7 +629,6 @@ struct RunsView: View {
     }
 
     var body: some View {
-        let refresh = model.isNavigating ? nil : model.refresh
         VStack(spacing: 0) {
             if !pending.isEmpty {
                 ScrollView {
@@ -530,37 +659,6 @@ struct RunsView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .background(Color(nsColor: .windowBackgroundColor))
-        .onChange(of: selectedRunID, initial: true) { detailChanged() }
-        .task(id: model.isNavigating) {
-            if refresh != nil { await pairing.watchSettings(of: host.id) }
-        }
-        .onChange(of: pairing.endpoint(for: host)) { model.refresh += 1 }
-        .task(id: refresh) {
-            guard refresh != nil else { return }
-            if report == nil, pairing.endpoint(for: host) == nil {
-                do { try await Task.sleep(for: .seconds(1)) } catch { return }
-            }
-            while !Task.isCancelled {
-                do {
-                    let selectionAtRequest = browser.selection
-                    guard case .runs(let response) = try await pairing.dashboardReply(.runs, from: host) else {
-                        throw HostLinkError.unexpectedReply
-                    }
-                    try Task.checkCancellation()
-                    browser.show(response, selectionAtRequest: selectionAtRequest, jobs: jobs.jobs)
-                    jobs.trimCompleted(for: host, report: response)
-                } catch {
-                    guard !Task.isCancelled else { return }
-                    browser.failure = error.localizedDescription
-                }
-                do { try await Task.sleep(for: .seconds(4)) } catch { return }
-            }
-        }
-    }
-
-    private struct Query: Equatable {
-        let sources: [ActionsView.Source]
-        let refresh: Int
     }
 
     @ViewBuilder private var noWorkflows: some View {
@@ -594,7 +692,6 @@ struct RunsView: View {
         let rows = history.rows
         let visibleID = history.visibleID
         let showsActions = browser.source != .mac || history.current?.source == .github
-        let query = showsActions && !model.isNavigating ? Query(sources: sources, refresh: model.refresh) : nil
         let errors = browser.actionErrors(in: sources)
         let range = browser.source.historyRange
         if showsActions, let notice = browser.actionNotice(in: sources) {
@@ -605,7 +702,7 @@ struct RunsView: View {
                 if showsActions, !errors.isEmpty {
                     DisclosureGroup("GitHub errors (\(errors.count))") {
                         ForEach(errors, id: \.self) { Text($0).textSelection(.enabled) }
-                        Button("Try Again") { model.refresh += 1 }
+                        Button("Try Again") { model.refresh() }
                     }.font(.callout).padding(8)
                 }
                 if history.current != nil && visibleID == nil {
@@ -649,7 +746,7 @@ struct RunsView: View {
                         DistributionDetail(run: run, model: model, host: host, present: present).id(run.id)
                     case .mac(let run, _): detail(run).id(run.id)
                     case .github(let item):
-                        ActionsView(model: model, host: host, selection: item, watchesHost: false)
+                        ActionsView(model: model, host: host, selection: item)
                             .id(current.id)
                     }
                 } else if let message = history.submissionMessage {
@@ -677,16 +774,6 @@ struct RunsView: View {
                             Text("Change the filters or press ⌘N to start a run. \(range)"))
                 }
             }.frame(minWidth: 290, maxWidth: .infinity, maxHeight: .infinity)
-        }
-        .onChange(of: history.selection, initial: true) {
-            browser.selection = history.selection
-        }
-        .task(id: query) {
-            guard let query else { return }
-            await browser.watchActions(query.sources) { repository in
-                let request = HostLinkRequest.actions(repository: repository, attempt: nil)
-                return try await pairing.dashboardReply(request, from: host)
-            }
         }
     }
 
@@ -805,30 +892,20 @@ struct RunsView: View {
                 }
             }
             let job = jobs.jobs.first { $0.id == run.id }
-            RunResultsView(run: run, host: host, job: job, indexRevision: job == nil ? jobs.indexRevision : 0,
-                           refresh: model.refresh, rerun: present)
+            RunResultsView(run: run, host: host, job: job, result: browser.results[run.id], rerun: present)
         }.formStyle(.grouped).textSelection(.enabled)
     }
 }
 
 /// A run can return files before this dashboard receives its first history report.
 private struct PendingResults: View {
-    let job: DashboardJob
-    @State private var folders: [URL] = []
-    @State private var failure: String?
+    let result: RunResults
 
     var body: some View {
         DisclosureGroup("Local Results") {
-            if let failure { Text(failure) }
-            ForEach(folders, id: \.self) { folder in
-                ResultFolderView(folder: folder, failed: job.exitCode != 0)
-            }
-        }
-        .task {
-            do {
-                folders = try LocalRun.read(job.id)?.folders ?? []
-                if folders.isEmpty { failure = "No local results indexed." }
-            } catch { failure = error.localizedDescription }
+            if let failure = result.error { Text(failure) }
+            else if result.folders.isEmpty { Text("No local results indexed.") }
+            ForEach(result.folders, id: \.folder) { folder in ResultFolderView(model: folder) }
         }
     }
 }

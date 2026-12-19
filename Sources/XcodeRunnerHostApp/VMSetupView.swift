@@ -6,7 +6,7 @@ import XcodeRunnerKit
 struct VMSetupRow: View {
     let model: MacPaneModel
     let status: VMSetupStatus
-    @State private var showsSetup = false
+    @State private var inventory: GuestRuntimes?
 
     var body: some View {
         LabeledContent("Public VMs") {
@@ -14,9 +14,9 @@ struct VMSetupRow: View {
                 ProgressView().controlSize(.small)
                 Text(step).foregroundStyle(.secondary)
             } else {
-                Button("Set Up…") { showsSetup = true }
+                Button("Set Up…") { inventory = GuestRuntimes() }
                     .accessibilityIdentifier("set-up-public-vms")
-                    .sheet(isPresented: $showsSetup) { VMSetupSheet(model: model) }
+                    .sheet(item: $inventory) { VMSetupSheet(inventory: $0, model: model) }
             }
         }
         if let error = status.error {
@@ -31,16 +31,45 @@ struct VMSetupRow: View {
     }
 }
 
+@MainActor @Observable
+private final class GuestRuntimes: Identifiable {
+    private(set) var runtimes: [InstalledSimulatorRuntime]?
+    private(set) var runtimeError: String?
+    let read = RefreshTask()
+
+    func load(_ application: String, on model: MacPaneModel) {
+        runtimes = nil
+        runtimeError = nil
+        read.start { [weak self] in await self?.loadRuntimes(for: application, on: model) }
+    }
+
+    private func loadRuntimes(for application: String, on model: MacPaneModel) async {
+        runtimeError = nil
+        do {
+            guard case .list(let inventory) = try await model.runtimes(.list(available: false, xcode: application)) else {
+                runtimeError = "The runner did not return its installed runtimes."
+                return
+            }
+            guard !Task.isCancelled else { return }
+            // The guest verifies each selection with BuildProbe, which targets iOS 18.
+            runtimes = inventory.installed.filter {
+                $0.isAvailable && $0.platform == "iOS" && $0.version.compare("18", options: .numeric) != .orderedAscending
+            }
+        } catch {
+            if !Task.isCancelled { runtimeError = error.localizedDescription }
+        }
+    }
+}
+
 private struct VMSetupSheet: View {
+    let inventory: GuestRuntimes
     let model: MacPaneModel
     @Environment(\.dismiss) private var dismiss
     @State private var existing = false
     @State private var image = ""
     @State private var restore = ""
     @State private var xcode = ""
-    @State private var runtimes: [InstalledSimulatorRuntime]?
     @State private var selectedBuilds: Set<String> = []
-    @State private var runtimeError: String?
     @State private var accepted = false
     @State private var starting = false
     @State private var failure: String?
@@ -70,7 +99,6 @@ private struct VMSetupSheet: View {
                             }
                             .onChange(of: xcode) {
                                 accepted = false
-                                runtimes = nil
                                 selectedBuilds.removeAll()
                             }
                         }
@@ -83,7 +111,7 @@ private struct VMSetupSheet: View {
                 }
                 if !existing && !xcode.isEmpty {
                     Section("iOS Simulator Runtimes") {
-                        if let runtimes {
+                        if let runtimes = inventory.runtimes {
                             if runtimes.isEmpty { Text("No available iOS 18 or later runtimes for this Xcode.") }
                             ForEach(runtimes) { runtime in
                                 Toggle(isOn: Binding(
@@ -97,9 +125,9 @@ private struct VMSetupSheet: View {
                                     Text(runtime.buildVersion)
                                 }
                             }
-                        } else if let runtimeError {
+                        } else if let runtimeError = inventory.runtimeError {
                             ErrorText(runtimeError)
-                            Button("Retry") { Task { await loadRuntimes(for: xcode) } }
+                            Button("Retry") { inventory.load(xcode, on: model) }
                         } else {
                             ProgressView("Reading installed runtimes…")
                         }
@@ -128,7 +156,8 @@ private struct VMSetupSheet: View {
         }
         .padding(20)
         .frame(width: 540, height: 590)
-        .task(id: xcode) { if !xcode.isEmpty { await loadRuntimes(for: xcode) } }
+        .onChange(of: xcode) { if !xcode.isEmpty { inventory.load(xcode, on: model) } }
+        .onDisappear { inventory.read.stop() }
         .disabled(starting)
         .interactiveDismissDisabled(starting)
         .onAppear {
@@ -153,23 +182,6 @@ private struct VMSetupSheet: View {
                     }
                 }
             }
-        }
-    }
-
-    private func loadRuntimes(for application: String) async {
-        runtimeError = nil
-        do {
-            guard case .list(let inventory) = try await model.runtimes(.list(available: false, xcode: application)) else {
-                runtimeError = "The runner did not return its installed runtimes."
-                return
-            }
-            guard application == xcode else { return }
-            // The guest verifies each selection with BuildProbe, which targets iOS 18.
-            runtimes = inventory.installed.filter {
-                $0.isAvailable && $0.platform == "iOS" && $0.version.compare("18", options: .numeric) != .orderedAscending
-            }
-        } catch {
-            if application == xcode && !Task.isCancelled { runtimeError = error.localizedDescription }
         }
     }
 

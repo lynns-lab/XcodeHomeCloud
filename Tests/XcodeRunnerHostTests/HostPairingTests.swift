@@ -279,9 +279,10 @@ struct HostPairingTests {
         await #expect(throws: HostLinkError.unreachable(localNetworkDenial)) {
             _ = try await macs.requestRunners(.hostName, from: mac.id)
         }
-        macs.browsingStateChanged(.ready)
+        macs.browsingStateChanged(.ready, discoveryTimeout: .zero)
         #expect(macs.message == nil)
-        #expect(macs.status(of: mac.id) == .notFound)
+        #expect(macs.status(of: mac.id) == .checking)
+        try await waitUntil { macs.status(of: mac.id) == .notFound }
         await #expect(throws: HostLinkError.unreachable("\(mac.name) was not found on the local network.")) {
             _ = try await macs.requestRunners(.hostName, from: mac.id)
         }
@@ -325,6 +326,156 @@ struct HostPairingTests {
         await browsing.value
         #expect(!started.withLock { $0 })
         await macs.shutDown()
+    }
+
+    @Test func aPairedMacWaitsForBonjourBeforeShowingAWarning() async throws {
+        let store = MemorySecretStore()
+        let manager = PairedMac(pairing: HostPairing(id: UUID(), name: "Manager", key: Data(count: 32)), hostID: UUID())
+        try store.write(JSONEncoder().encode([manager]))
+        let pairing = PairedMacs(store: store, name: "Dashboard", role: .dashboard, browses: false)
+        let window = DashboardWindowModel(pairing: pairing, pane: .mac)
+        let pane = try #require(window.panes?.mac)
+        #expect(pane.connection?.status == .checking)
+        #expect(window.sidebarGroups.last?.rows.last?.status == nil)
+        pairing.browsingStateChanged(.ready, discoveryTimeout: .zero)
+        #expect(pane.connection?.status == .checking)
+        try await waitUntil { pane.connection?.status == .notFound }
+        #expect(window.sidebarGroups.last?.rows.last?.status?.warning == PairedMacs.Status.notFound.title)
+        await pairing.shutDown()
+    }
+
+    @Test func dashboardWindowUpdatesUnselectedRunnersAndKeepsItsDataAndEdits() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let manager = managedMac(named: "Manager", at: root)
+        let runner = managedMac(named: "Runner", at: root.appending(path: "Runner"))
+        let dashboard = PairedMacs(store: MemorySecretStore(), name: "Dashboard", role: .dashboard, browses: false)
+        let mac = try await pair(manager.managedMacs, with: runner.management)
+        let shown = try await pair(dashboard, with: manager.management)
+        defer {
+            await runner.management.shutDown()
+            await manager.management.shutDown()
+            await manager.managedMacs.shutDown()
+            await dashboard.shutDown()
+        }
+        try await waitUntil { runner.management.managementPort != nil && manager.management.ports[shown.id] != nil }
+        runner.sampleResources()
+        runner.sampleResources()
+        await manager.managedMacs.checkStatus(of: mac.id, at: try local(runner.management.managementPort))
+        await dashboard.checkStatus(of: shown.id, at: try local(manager.management.ports[shown.id]))
+        let operation = RemoteOperation(repository: "App", name: "Reader", directory: "", command: .xcode(.init(.build)))
+        let run = HostRun(operation: operation, dashboard: shown.pairing)
+        manager.operations.history.begin(run)
+
+        let window = DashboardWindowModel(pairing: dashboard, pane: .environments)
+        let panes = try #require(window.panes)
+        panes.environments.selectedEnvironment = .shared(.environment)
+        let pane = panes.runner(mac.id)
+        pane.draft?.runnerLabels = "edited"
+        runner.runnerScanError = "Unreadable"
+        window.start()
+        defer { window.stop() }
+        try await waitUntil {
+            window.inventory(for: shown.id)?.last?.id == mac.id && window.browser.report?.runs.first?.id == run.id &&
+                window.sidebarGroups.last?.rows.last?.status?.warning?.contains("Could not check GitHub runners.") == true
+        }
+        #expect(pane.report?.runnerScanError == "Unreadable")
+        #expect(pane.draft?.runnerLabels == "edited")
+        window.pane = .settings(.managedMac(mac.id))
+        try await waitUntil { pane.resourceHistory.samples == runner.resourceHistory.samples }
+        window.pane = .runs
+        #expect(window.inventory(for: shown.id)?.last?.id == mac.id)
+        window.pane = .settings(.runners)
+        #expect(window.browser.report?.runs.first?.id == run.id)
+        window.pane = .settings(.environments)
+        #expect(window.panes?.environments.selectedEnvironment == .shared(.environment))
+        #expect(window.panes?.runner(mac.id).resourceHistory.samples == runner.resourceHistory.samples)
+        runner.runnerScanError = nil
+        window.refresh()
+        try await waitUntil { pane.report?.runnerScanError == nil }
+
+        window.stop()
+        #expect(window.inventory(for: shown.id)?.last?.id == mac.id)
+        #expect(window.browser.report?.runs.first?.id == run.id)
+        let last = window.inventory(for: shown.id)
+        await manager.management.shutDown()
+        window.start()
+        window.refresh()
+        try await waitUntil { window.inventoryFailure != nil && window.browser.failure != nil && !pane.isOnline }
+        #expect(window.inventory(for: shown.id) == last)
+        #expect(window.browser.report?.runs.first?.id == run.id)
+        #expect(pane.report != nil && !pane.canSave)
+    }
+
+    @Test func dashboardWindowSharesSlowReadsWithRefreshAndRemoval() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let manager = managedMac(named: "Manager", at: root)
+        let shown = PairedMac(pairing: HostPairing(id: UUID(), name: "Manager", key: Data(count: 32)), hostID: UUID())
+        let pairing = try pairedDashboard(host: shown)
+        let reads = Mutex((runs: 0, capacity: 0))
+        let held = Mutex(true)
+        let server = try await listener(key: shown.pairing.symmetricKey, identity: shown.id.uuidString) { request, reply, next in
+            switch request {
+            case .settings(.read):
+                try await reply(await manager.answer(.read))
+                guard case .github(.read) = try await next() else { throw HostLinkError.unexpectedReply }
+                try await reply(await manager.github.answer(.read))
+                guard case .macs(.read) = try await next() else { throw HostLinkError.unexpectedReply }
+                try await reply(.macs(await manager.managedMacsRelay.report(for: shown.id, on: manager)))
+            case .runs:
+                reads.withLock { $0.runs += 1 }
+                try await waitUntil { held.withLock { !$0 } }
+                try await reply(.runs(RunReport(runs: [])))
+            case .macs(.listRunners):
+                reads.withLock { $0.capacity += 1 }
+                try await waitUntil { held.withLock { !$0 } }
+                try await reply(.macs(await manager.managedMacsRelay.report(for: shown.id, on: manager)))
+            default: throw HostLinkError.unexpectedReply
+            }
+        }
+        defer { server.task.cancel() }
+        await pairing.checkStatus(of: shown.id, at: server.endpoint)
+        let window = DashboardWindowModel(pairing: pairing)
+        window.start()
+        defer { window.stop() }
+        try await waitUntil { reads.withLock { $0.runs > 0 && $0.capacity > 0 } }
+        window.pane = .settings(.runners)
+        window.refresh()
+        window.refresh()
+        let release = Task { held.withLock { $0 = false } }
+        #expect(await pairing.checkRuns(on: shown.id, beforeRemoving: shown.listed) == nil)
+        await release.value
+        try await waitUntil { window.browser.report != nil && window.inventory(for: shown.id) != nil }
+        #expect(reads.withLock { $0.runs == 1 && $0.capacity == 1 })
+        window.refresh()
+        try await waitUntil { reads.withLock { $0.runs == 2 && $0.capacity == 2 } }
+        window.stop()
+        await pairing.shutDown()
+    }
+
+    @Test func managerWindowRefreshesRunnersWhileEditingEnvironments() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let manager = managedMac(named: "Manager", at: root)
+        let runner = managedMac(named: "Runner", at: root.appending(path: "Runner"))
+        let mac = try await pair(manager.managedMacs, with: runner.management)
+        defer {
+            await runner.management.shutDown()
+            await manager.managedMacs.shutDown()
+        }
+        try await waitUntil { runner.management.managementPort != nil }
+        await manager.managedMacs.checkStatus(of: mac.id, at: try local(runner.management.managementPort))
+        runner.runnerScanError = "Unreadable"
+        let window = HostWindowModel(settings: manager, pane: .environments)
+        window.panes.environments.selectedEnvironment = .shared(.environment)
+        window.start()
+        defer { window.stop() }
+        try await waitUntil { window.runnerSamples.first?.id == mac.id && window.panes.runner(mac.id).report?.runnerScanError == "Unreadable" }
+        window.pane = .runners
+        window.pane = .environments
+        #expect(window.panes.environments.selectedEnvironment == .shared(.environment))
+        #expect(window.runnerSamples.first?.id == mac.id)
     }
 
     @Test func dashboardRefreshKeepsEarlierRepliesWhenTheLastReadFails() async throws {
@@ -1083,7 +1234,7 @@ struct HostPairingTests {
         // From the accepted request on, the Mac takes no change that the restart would lose.
         #expect(!managed.canEditStorage)
 
-        // A Mac that stops answering keeps only when its settings were last read.
+        // A failed refresh keeps the time of the last successful read.
         let readAt = settings.readAt
         await managed.management.shutDown()
         await macs.checkStatus(of: mac.id, at: endpoint)
@@ -1555,10 +1706,25 @@ struct HostPairingTests {
         content.goForward(nil)
         try await waitUntil { content.title == run.title }
 
+        model.pane = .settings(.environments)
+        try await waitUntil { content.title == "Environments" }
+        let detail = try #require(content.splitViewItems.last?.viewController)
+        let environments = try #require(detail.children.first as? EnvironmentsController)
+        model.panes?.environments.selectedEnvironment = .shared(.environment)
+        model.pane = .runs
+        try await waitUntil { content.title == run.title }
+        model.pane = .settings(.environments)
+        try await waitUntil { detail.children.first === environments }
+        #expect(environments.rootView.model.selectedEnvironment == .shared(.environment))
+        content.openRun(run.id)
+        try await waitUntil { content.title == "Runs" }
+        #expect(!content.validateMenuItem(DashboardSplitViewController.backCommand()))
+
         let other = HostPairing(id: UUID(), name: "Other", key: Data(repeating: 2, count: 32))
         try store.write(JSONEncoder().encode([PairedMac(pairing: other, hostID: UUID())]))
         dashboard.reload()
-        try await waitUntil { content.title == "Runs" }
+        try await waitUntil { model.manager?.id == other.id && model.browser.selection == .initial && content.title == "Runs" }
+        #expect(model.panes?.environments !== environments.rootView.model)
         #expect(search.searchField.stringValue.isEmpty)
         #expect(!content.validateMenuItem(DashboardSplitViewController.backCommand()))
         #expect(!content.validateMenuItem(DashboardSplitViewController.forwardCommand()))
@@ -3256,9 +3422,8 @@ struct HostPairingTests {
         #expect(initial.title == runner.runnerSlots.activity)
         #expect(initial.status.symbol == HostSettingsReport(runner).stateSymbol)
         #expect(window.sidebarGroups.last?.rows.last?.status == nil)
-        window.runnerInventory = nil
-        #expect(dashboard.status(of: shown.id) == .notFound)
-        #expect(window.sidebarGroups.last?.rows.last?.status?.warning == dashboard.status(of: shown.id).title)
+        window.pane = .runs
+        #expect(window.inventory(for: shown.id)?.last == sample)
 
         await dashboard.checkStatus(of: shown.id, at: endpoint)
         #expect(macs.listedMacs == [managed.listed])
@@ -3381,14 +3546,16 @@ struct HostPairingTests {
         await dashboard.checkStatus(of: shown.id, at: endpoint)
         let readAt = try #require(settings.readAt)
         await runner.management.shutDown()
-        // While the host can only return its cached settings, the graph uses the reported samples.
-        try await waitUntil { pane.resourceHistory.samples == settings.resourceHistory.samples }
+        // The failed read leaves the graph and settings visible with the connection error.
+        try await waitUntil { pane.activityError != nil }
+        #expect(pane.resourceHistory.samples == runner.resourceHistory.samples)
         activity.cancel()
-        let watching = Task { await macs.watchSettings(of: managed.id) }
-        try await waitUntil {
-            if case .unreachable = macs.status(of: managed.id) { true } else { false }
+        await macs.refresh(managed.id)
+        guard case .unreachable = macs.status(of: managed.id) else {
+            Issue.record("Missing runner connection failure")
+            return
         }
-        watching.cancel()
+        #expect(pane.report != nil && !pane.canSave)
         #expect(settings.readAt == readAt)
 
         // The runner keeps the last defaults offline and receives edits before taking another forwarded build.
@@ -3598,6 +3765,20 @@ struct HostPairingTests {
         }
         let variables = try await edit(.variable, .set("REGION", "test-region", replacing: false))
         #expect(variables.first?.value == "test-region")
+        let window = HostWindowModel(settings: host, pane: .environments)
+        let environments = window.panes.environments
+        environments.selectedEnvironment = .repository(repository.id)
+        window.start()
+        try await waitUntil { environments.repositoryEnvironment?.entries?.loaded == true }
+        let detail = try #require(environments.repositoryEnvironment)
+        detail.kind = .variable
+        try await waitUntil { detail.entries?.entries.first?.value == "test-region" }
+        detail.entries?.selection = "REGION"
+        window.pane = .overview
+        window.pane = .environments
+        #expect(window.panes.environments.selectedEnvironment == .repository(repository.id))
+        #expect(window.panes.environments.repositoryEnvironment?.entries?.selection == "REGION")
+        window.stop()
         await #expect(throws: HostSettingsError.self) { try await edit(.variable, .set("API_KEY", "shadow", replacing: false)) }
 
         let checkout = try await Checkout.containing(directory.appending(path: "App/Empty"))

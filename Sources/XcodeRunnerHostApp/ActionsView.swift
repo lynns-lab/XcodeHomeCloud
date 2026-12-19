@@ -248,7 +248,7 @@ final class ActionDetails {
             ?? jobs.first?.id
     }
 
-    /// Return true to restart the view task now. A scheduled read will use the new attempt.
+    /// Return true to read the jobs now. A scheduled read will use the new attempt.
     func listChanged(from previous: ActionRun, to run: ActionRun) -> Bool {
         if previous.runAttempt != run.runAttempt {
             attempt = run.runAttempt
@@ -277,7 +277,6 @@ final class ActionDetails {
     ) async {
         guard !Task.isCancelled else { return }
         self.attempt = attempt
-        failure = nil
         var notice = ActionNotice()
         while !Task.isCancelled {
             let requested = self.attempt
@@ -359,42 +358,26 @@ struct ActionsView: View {
     let model: DashboardWindowModel
     let host: PairedMac
     let selection: Selection
-    var watchesHost = true
-    var sourceChanged: (() -> Void)?
-    @State private var details = ActionDetails()
-    @State private var retry = 0
 
     var currentSource: Source? {
         Source.selected(in: model.pairing.settings(of: host.id)?.github).first(where: selection.source.matches)
     }
 
     var body: some View {
-        let refresh = currentSource != nil && !model.isNavigating ? [model.refresh, retry] : nil
         VStack {
             if let currentSource {
-                ActionRunDetails(selection: selection, repository: currentSource.repository.fullName, details: details) {
-                    retry += 1
+                if let details = model.browser.detail(for: selection) {
+                    ActionRunDetails(selection: selection, repository: currentSource.repository.fullName, details: details) {
+                        model.browser.refresh()
+                    }
+                } else {
+                    ProgressView("Reading GitHub Actions…")
                 }
             } else {
                 ContentUnavailableView("Repository unavailable", systemImage: "arrow.triangle.branch")
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .onChange(of: currentSource) { sourceChanged?() }
-        .onChange(of: selection.run) { previous, run in
-            if details.listChanged(from: previous, to: run) { retry += 1 }
-        }
-        .task(id: model.isNavigating) {
-            if watchesHost && !model.isNavigating { await model.pairing.watchSettings(of: host.id) }
-        }
-        .task(id: refresh) {
-            guard refresh != nil else { return }
-            await details.watch(attempt: selection.run.runAttempt) { number in
-                let attempt = ActionAttempt(run: selection.run.id, number: number)
-                let request = HostLinkRequest.actions(repository: selection.source.repository.id, attempt: attempt)
-                return try await model.pairing.dashboardReply(request, from: host)
-            }
-        }
     }
 }
 
@@ -598,14 +581,11 @@ struct ActionDuration: View {
 
 #if DEBUG
 private struct ActionRunPreview: View {
-    @State private var details = ActionDetails()
+    let details = HostPreview.actionDetails()
 
     var body: some View {
         let selection = HostPreview.actionRun
         ActionRunDetails(selection: selection, repository: selection.source.repository.fullName, details: details) {}
-            .task {
-                await details.watch(attempt: selection.run.runAttempt) { _ in HostPreview.actionJobs }
-            }
     }
 }
 

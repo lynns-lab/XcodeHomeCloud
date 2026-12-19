@@ -26,8 +26,7 @@ struct MacConnection {
 }
 
 extension PairedMacs {
-    /// What a host that a dashboard shows last answered, while it answers. Values from an earlier read may have
-    /// changed since, so the host's panes show only the connection while it does not.
+    /// The current answer for operations that require a live connection.
     func answer(of host: HostPairing.ID) -> (settings: PairedMacSettings, report: HostSettingsReport, github: GitHubReport)? {
         guard status(of: host) == .online, let settings = settings(of: host), let report = settings.report,
               let github = settings.github else { return nil }
@@ -96,7 +95,8 @@ final class MacPaneModel: PaneSaving {
     /// Whether the Mac left its list, so that the pane has nothing to show.
     var isRemoved: Bool { thisMac == nil && relayAnswers && listedMac == nil }
 
-    var publicVM: PublicRunnerStatus? { relayAnswers ? paired?.publicVM : nil }
+    var publicVM: PublicRunnerStatus? { paired?.publicVM }
+    var isOnline: Bool { thisMac != nil || (relayAnswers && connection?.status == .online) }
 
     /// The connection to a paired Mac, or to the host that a dashboard reaches the Mac through while that host does
     /// not answer.
@@ -108,12 +108,11 @@ final class MacPaneModel: PaneSaving {
         return listedMac.map { MacConnection(of: $0, in: macs) }
     }
 
-    /// The Mac's settings. Settings from an earlier read may have changed since, so another Mac has them only while
-    /// it answers.
+    /// Keep the last read visible alongside the connection failure.
     var report: HostSettingsReport? {
         switch source {
         case .thisMac(let settings): HostSettingsReport(settings)
-        case .listed(let macs, let id): relayAnswers && macs.status(of: id) == .online ? macs.settings(of: id)?.report : nil
+        case .listed(let macs, let id): macs.settings(of: id)?.report
         }
     }
 
@@ -121,21 +120,36 @@ final class MacPaneModel: PaneSaving {
     private var liveActivity: RunnerMetricHistory?
     var resourceHistory: RunnerMetricHistory {
         if let thisMac { return thisMac.resourceHistory }
-        if let liveActivity, liveActivity.samples.last?.clock?.session == paired?.resourceHistory.samples.last?.clock?.session {
-            return liveActivity
+        let settings = paired?.resourceHistory ?? RunnerMetricHistory()
+        guard var history = liveActivity, history.samples.last?.clock?.session == settings.samples.last?.clock?.session else {
+            return settings
         }
-        return paired?.resourceHistory ?? RunnerMetricHistory()
+        for sample in settings.samples(after: history.samples.last?.clock) { history.append(sample) }
+        return history
     }
 
+    private let activity = RefreshTask()
+    private(set) var activityError: String?
+
+    func startActivity() {
+        guard case .listed = source else { return }
+        activity.start { [weak self] in await self?.watchActivity() }
+    }
+
+    func stopActivity() { activity.stop() }
+
     func watchActivity() async {
-        liveActivity = nil
         guard case .listed(let macs, let id) = source else { return }
-        let isPublic = publicVM?.details != nil
         while !Task.isCancelled {
+            guard isOnline, publicVM?.details != nil || report?.resourceSample != nil else {
+                do { try await Task.sleep(for: RunnerMetricSampler.interval) } catch { return }
+                continue
+            }
             do {
                 let clock = liveActivity?.samples.last?.clock
                 let samples = try await macs.readActivity(of: id, after: clock)
                 guard !Task.isCancelled else { return }
+                activityError = nil
                 if !samples.isEmpty {
                     var history = liveActivity ?? RunnerMetricHistory()
                     for sample in samples { history.append(sample) }
@@ -143,9 +157,9 @@ final class MacPaneModel: PaneSaving {
                 }
             } catch {
                 guard !Task.isCancelled else { return }
-                liveActivity = nil
+                activityError = error.localizedDescription
             }
-            do { try await Task.sleep(for: isPublic ? PairedMacs.settingsInterval : RunnerMetricSampler.interval) } catch { return }
+            do { try await Task.sleep(for: publicVM != nil ? PairedMacs.settingsInterval : RunnerMetricSampler.interval) } catch { return }
         }
     }
 
@@ -356,7 +370,7 @@ final class MacPaneModel: PaneSaving {
     }
 
     var showsSave: Bool { publicVM?.details?.storage != nil || report != nil }
-    var canSave: Bool { publicVM != nil ? canEditPublicStorage && hasEdits : !fieldsToSave.isEmpty }
+    var canSave: Bool { isOnline && (publicVM != nil ? canEditPublicStorage && hasEdits : !fieldsToSave.isEmpty) }
 
     var hasEdits: Bool {
         if let vm = publicVM {
@@ -375,6 +389,7 @@ final class MacPaneModel: PaneSaving {
     }
 
     func save() {
+        guard isOnline else { return }
         if publicVM != nil {
             guard case .listed(let macs, let id) = source, canSave, let paired, let edit = paired.storageEdit else { return }
             paired.savingPublicStorage = true
@@ -434,6 +449,27 @@ final class MacPaneModel: PaneSaving {
 
     var canRemove: Bool { removalCandidate != nil && relayAnswers }
 
+    private let removalCheck = RefreshTask()
+    private(set) var checkingRemoval = false
+    var removalMessage: String?
+
+    func checkRemoval() {
+        checkingRemoval = true
+        removalCheck.start { [weak self] in
+            guard let self else { return }
+            let message = await removalConsequence()
+            guard !Task.isCancelled else { return }
+            checkingRemoval = false
+            removalMessage = message
+        }
+    }
+
+    func cancelRemovalCheck() {
+        removalCheck.stop()
+        checkingRemoval = false
+        removalMessage = nil
+    }
+
     /// What ending the pairing changes, for the question that confirms it.
     func removalConsequence() async -> String {
         guard case .listed(let macs, _) = source, let mac = listedMac else { return "" }
@@ -453,20 +489,6 @@ final class MacPaneModel: PaneSaving {
             await macs.remove(id)
             isRemoving = false
             if !macs.listedMacs.contains(where: { $0.id == id }) { removed() }
-        }
-    }
-
-    /// Reads another Mac's settings every few seconds until the task is cancelled. This Mac's settings need no
-    /// reading.
-    func watch() async {
-        guard case .listed(let macs, let id) = source else { return }
-        if let relay {
-            // The host's answers tell whether its list of Macs is current.
-            async let host: Void = relay.hosts.watchSettings(of: relay.host)
-            await macs.watchSettings(of: id)
-            await host
-        } else {
-            await macs.watchSettings(of: id)
         }
     }
 }

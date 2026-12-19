@@ -295,6 +295,7 @@ struct NewRunView: View {
     let host: PairedMac
     @State var plan: RunPlan
     let pairing: PairedMacs
+    let archive: ArchiveModel
     let archived: (UUID) -> Void
     let finish: (RunPlan?) -> Void
     @State private var busy = false
@@ -322,7 +323,7 @@ struct NewRunView: View {
                 if previous == .workflow || current == .workflow { plan.source = nil }
             }
             if plan.action == .archive {
-                ArchiveComposer(host: host, pairing: pairing, finish: { id in
+                ArchiveComposer(model: archive, finish: { id in
                     if let id { archived(id) } else { finish(nil) }
                 }, busy: $busy, initial: plan.archiveRepository)
             } else {
@@ -456,15 +457,86 @@ extension HostRun {
     }
 }
 
+@MainActor @Observable
+final class RunResults {
+    private let id: HostRun.ID
+    private(set) var local: LocalRun?
+    private(set) var error: String?
+    private(set) var folders: [ResultFolder] = []
+    private struct State: Equatable {
+        let failed: Bool
+        let finished: Bool
+        let running: Bool
+        let revision: Int
+    }
+    @ObservationIgnored private var state: State?
+
+    init(id: HostRun.ID) { self.id = id }
+
+    func update(failed: Bool, finished: Bool, running: Bool, revision: Int) {
+        let next = State(failed: failed, finished: finished, running: running, revision: revision)
+        guard state != next else { return }
+        state = next
+        refresh()
+    }
+
+    func refresh() {
+        guard let state else { return }
+        do {
+            local = try LocalRun.read(id)
+            error = nil
+            folders = (local?.folders ?? []).map { url in
+                let folder = folders.first { $0.folder == url && $0.failed == state.failed }
+                    ?? ResultFolder(folder: url, failed: state.failed)
+                folder.refresh()
+                return folder
+            }
+        } catch { self.error = error.localizedDescription }
+    }
+
+    func stop() {
+        state = nil
+        for folder in folders { folder.stop() }
+    }
+}
+
+@MainActor @Observable
+final class ResultFolder {
+    let folder: URL
+    let failed: Bool
+    private(set) var contents: ResultFolderView.Contents?
+    private(set) var failure: ResultFolderView.ReadFailure?
+    private let read = RefreshTask()
+
+    init(folder: URL, failed: Bool) {
+        self.folder = folder
+        self.failed = failed
+    }
+
+    func stop() { read.stop() }
+
+    func refresh() {
+        read.start { [weak self, folder, failed] in
+            do {
+                let contents = try await ResultFolderView.contents(of: folder, failed: failed)
+                try Task.checkCancellation()
+                self?.contents = contents
+                self?.failure = nil
+            } catch {
+                if !Task.isCancelled { self?.failure = .init(error) }
+            }
+        }
+    }
+}
+
 struct RunResultsView: View {
     let run: HostRun
     let host: PairedMac
     let job: DashboardJob?
-    let indexRevision: Int
-    let refresh: Int
+    let result: RunResults?
     let rerun: (RunPlan) -> Void
-    @State private var local: LocalRun?
-    @State private var error: String?
+    private var local: LocalRun? { result?.local }
+    private var error: String? { result?.error }
 
     var body: some View {
         Section("Results") {
@@ -488,8 +560,8 @@ struct RunResultsView: View {
                     if folders.isEmpty {
                         Text("The runner returned no result files.").foregroundStyle(.secondary)
                     }
-                    ForEach(folders, id: \.self) { folder in
-                        ResultFolderView(folder: folder, failed: run.state == .failed, refresh: refresh)
+                    ForEach(result?.folders ?? [], id: \.folder) { folder in
+                        ResultFolderView(model: folder)
                     }
                 } else if run.finishedAt != nil && job?.task == nil && error == nil {
                     Text("No results were found for this run. In Finder, check XcodeRunnerOutput in your checkout or the output folder you chose.")
@@ -497,24 +569,14 @@ struct RunResultsView: View {
                 }
             }
         }
-        .task(id: [indexRevision, refresh, job?.task == nil ? 1 : 0, run.finishedAt != nil ? 1 : 0]) {
-            guard run.id.dashboard == host.id else { return }
-            do {
-                local = try LocalRun.read(run.id)
-                error = nil
-            } catch { self.error = error.localizedDescription }
-        }
     }
 }
 
 struct ResultFolderView: View {
-    let folder: URL
-    let failed: Bool
-    var refresh = 0
+    let model: ResultFolder
+    private var folder: URL { model.folder }
     typealias Contents = (files: [URL], issues: [String], workflow: WorkflowSummary?)
-    @State private var result: Result<Contents, ReadFailure>?
     @State private var openFailure: String?
-    @State private var retry = 0
 
     enum ReadFailure: Error, Equatable {
         case missing
@@ -533,7 +595,7 @@ struct ResultFolderView: View {
     }
 
     var body: some View {
-        if case .success(let contents) = result {
+        if let contents = model.contents {
             if let openFailure { Text(openFailure) }
             if let workflow = contents.workflow {
                 LabeledContent("Workflow", value: workflow.status.capitalized)
@@ -566,31 +628,20 @@ struct ResultFolderView: View {
             }
         }
         VStack(alignment: .leading, spacing: 6) {
-            if case .failure(.missing) = result {
+            if model.failure == .missing {
                 Text("The result files are no longer on this Mac.")
                 Text(folder.path(percentEncoded: false)).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
-            } else if result != nil {
-                if case .failure(.unreadable(let reason)) = result {
+            } else if model.contents != nil || model.failure != nil {
+                if case .unreadable(let reason) = model.failure {
                     Text("Couldn’t read the results folder. \(reason)")
                 }
                 Button("Show in Finder", systemImage: "folder") { NSWorkspace.shared.activateFileViewerSelecting([folder]) }
             } else {
                 ProgressView().controlSize(.small)
             }
-            if case .failure = result {
-                Button("Check Again") { retry += 1 }
-            }
-        }
-        .task(id: [refresh, retry, failed ? 1 : 0]) {
-            do {
-                let contents = try await Self.contents(of: folder, failed: failed)
-                try Task.checkCancellation()
-                openFailure = nil
-                result = .success(contents)
-            } catch {
-                guard !Task.isCancelled else { return }
-                result = .failure(ReadFailure(error))
+            if model.failure != nil {
+                Button("Check Again") { openFailure = nil; model.refresh() }
             }
         }
     }

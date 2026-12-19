@@ -142,7 +142,6 @@ private struct ThisMacSection: View {
         } footer: {
             Text("This Mac only shows other Macs now. Setting it up installs the host for your account, which runs jobs here, keeps this Mac awake while you are logged in, and stores job data in your Library folder.")
         }
-        .task { await setup.refresh() }
         .confirmationDialog("Set up \(HostPane.macName) as a runner?", isPresented: $isConfirming) {
             Button("Set Up") { setup.start() }
         } message: {

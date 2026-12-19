@@ -1,15 +1,132 @@
 import AppKit
 import Observation
+import ObservationBridge
 import SwiftUI
+import XcodeRunnerGitHub
+
+/// Each source has one reader. A new selection waits for the previous read to finish cancelling.
+/// Refresh wakes a sleeping poll. A read already in progress serves the same request.
+@MainActor
+final class RefreshTask {
+    private var task: Task<Void, Never>?
+    private var delay: Task<Void, any Error>?
+
+    isolated deinit { stop() }
+
+    func stop() {
+        task?.cancel()
+        delay?.cancel()
+    }
+
+    func start(_ read: @escaping @MainActor () async -> Void) {
+        stop()
+        task = Task { [previous = task] in
+            await previous?.value
+            guard !Task.isCancelled else { return }
+            await read()
+        }
+    }
+
+    func poll(every interval: Duration = PairedMacs.settingsInterval, _ read: @escaping @MainActor () async -> Void) {
+        start { [weak self] in
+            while !Task.isCancelled {
+                await read()
+                guard !Task.isCancelled, self != nil else { return }
+                let delay = Task { try await Task.sleep(for: interval) }
+                self?.delay = delay
+                _ = await delay.result
+                self?.delay = nil
+            }
+        }
+    }
+
+    func refresh() { delay?.cancel() }
+}
+
+/// The settings models stay with their window, even when AppKit detaches their views.
+@MainActor
+final class WindowPanes {
+    let environments: OverviewModel
+    let overview: OverviewModel
+    let mac: MacPaneModel
+    private let makeOverview: (RepositoryScope) -> OverviewModel
+    private let makeRunner: (UUID) -> MacPaneModel
+    private var repositories: [RepositoryScope: OverviewModel] = [:]
+    private var runners: [UUID: MacPaneModel] = [:]
+    private var activity: MacPaneModel?
+    private var nextRunner = 0
+
+    /// Refresh the selected runner and rotate through the others. A slot sample does not include
+    /// storage warnings, configuration or the runner’s connection status.
+    func refreshRunners(in managed: any MacList, selected: HostPane?) async {
+        let native = managed.listedMacs.filter { managed.settings(of: $0.id)?.publicVM == nil }
+        let current = native.first { selected == .managedMac($0.id) }
+        let others = native.filter { $0.id != current?.id }
+        if let current { await managed.refresh(current.id) }
+        guard !others.isEmpty, !Task.isCancelled else { return }
+        nextRunner %= others.count
+        let next = others[nextRunner]
+        nextRunner += 1
+        await managed.refresh(next.id)
+    }
+
+    init(mac: MacPaneModel, overview: OverviewModel, makeOverview: @escaping (RepositoryScope) -> OverviewModel,
+         makeRunner: @escaping (UUID) -> MacPaneModel) {
+        self.mac = mac
+        self.overview = overview
+        self.makeOverview = makeOverview
+        self.makeRunner = makeRunner
+        environments = makeOverview(.other)
+        environments.editsEnvironment = true
+    }
+
+    func repositories(_ scope: RepositoryScope) -> OverviewModel {
+        if let model = repositories[scope] { return model }
+        let model = makeOverview(scope)
+        repositories[scope] = model
+        return model
+    }
+
+    func runner(_ id: UUID) -> MacPaneModel {
+        if let model = runners[id] { return model }
+        let model = makeRunner(id)
+        runners[id] = model
+        return model
+    }
+
+    func select(_ pane: HostPane?, managed: [ListedMac]) {
+        let ids = Set(managed.map(\.id))
+        runners = runners.filter { ids.contains($0.key) }
+        let selected: MacPaneModel? = switch pane {
+        case .mac: mac
+        case .managedMac(let id) where ids.contains(id): runner(id)
+        default: nil
+        }
+        environments.updateEnvironment(visible: pane == .environments)
+        guard selected !== activity else { return }
+        activity?.stopActivity()
+        activity = selected
+        selected?.startActivity()
+    }
+
+    func stop() {
+        environments.updateEnvironment(visible: false)
+        activity?.stopActivity()
+        activity = nil
+    }
+}
 
 /// What a window of panes shows: the panes that its sidebar lists, the one that is selected, and the window's title.
 @MainActor
 protocol PaneWindowModel: AnyObject, Observable {
+    func start()
+    func stop()
     var pairing: PairedMacs { get }
     /// The panes that the sidebar lists, under their headings.
     var sidebarGroups: [SidebarGroup] { get }
     /// The pane that the window shows.
     var selectedPane: AnyHashable? { get }
+    func containsPane(_ pane: AnyHashable) -> Bool
     /// Shows the pane of the row that the person selected.
     func select(_ pane: AnyHashable)
     /// The name of the shown pane, which names the window.
@@ -73,6 +190,7 @@ protocol SavingPaneViewController: NSViewController {
 final class PaneContainerViewController: NSViewController {
     private let status = NSHostingView(rootView: PaneStatus(saving: nil, pairing: nil))
     private var paneTop: NSLayoutConstraint?
+    private var showsNotice = false
 
     override func loadView() {
         view = NSView()
@@ -89,6 +207,7 @@ final class PaneContainerViewController: NSViewController {
     /// Shows a pane in place of the one shown before, with the progress of its saves under the toolbar.
     func show(_ pane: NSViewController, pairing: PairedMacs) {
         status.rootView = PaneStatus(saving: (pane as? any SavingPaneViewController)?.saving, pairing: pairing)
+        paneTop?.isActive = false
         for child in children {
             child.view.removeFromSuperview()
             child.removeFromParent()
@@ -104,6 +223,8 @@ final class PaneContainerViewController: NSViewController {
     }
 
     func makeRoomForNotice(_ visible: Bool) {
+        guard paneTop?.isActive != true || visible != showsNotice else { return }
+        showsNotice = visible
         paneTop?.isActive = false
         paneTop = children.first?.view.topAnchor.constraint(equalTo: visible ? status.bottomAnchor : view.topAnchor)
         paneTop?.isActive = true
@@ -121,6 +242,9 @@ class PaneSplitViewController: NSSplitViewController, NSToolbarDelegate, NSMenuI
     private let autosaveName: String
     /// The pane that `detail` shows. Nothing is shown before the view loads.
     private var shownPane: AnyHashable??
+    private var controllers: [AnyHashable: NSViewController] = [:]
+    private var paneObservation: PortableObservationTracking.Token?
+    private var saveObservation: PortableObservationTracking.Token?
     /// What the toolbar's Save button saves: the shown pane's values, when it has any.
     private var saving: (any PaneSaving)?
     private let saveItem = NSToolbarItem(itemIdentifier: NSToolbarItem.Identifier("save-pane"))
@@ -150,46 +274,30 @@ class PaneSplitViewController: NSSplitViewController, NSToolbarDelegate, NSMenuI
     var navigationItems: [NSToolbarItem] { [] }
     var actionItems: [NSToolbarItem] { [] }
 
-    /// Shows the selected pane and observes changes to its name and selection.
+    func didSelect(_ controller: NSViewController) {}
+
     private func update() {
-        let (pane, title, hasNotice) = withObservationTracking {
-            (windowModel.selectedPane, windowModel.title, windowModel.pairing.removalNotice != nil)
-        } onChange: { [weak self] in
-            Task { @MainActor in self?.update() }
-        }
+        let pane = windowModel.selectedPane
+        for id in controllers.keys where !windowModel.containsPane(id) { controllers[id] = nil }
         if pane != shownPane {
             shownPane = pane
-            let controller = makePaneViewController()
+            let controller = pane.flatMap { controllers[$0] } ?? makePaneViewController()
+            if let pane { controllers[pane] = controller }
             detail.show(controller, pairing: windowModel.pairing)
             saving = (controller as? any SavingPaneViewController)?.saving
-            updateSaveItemStyle()
+            saveObservation = withPortableContinuousObservation { [weak self] _ in self?.updateSaveItemStyle() }
+            didSelect(controller)
         }
-        detail.makeRoomForNotice(hasNotice)
-        self.title = detailTitle ?? title
+        detail.makeRoomForNotice(windowModel.pairing.removalNotice != nil)
+        title = detailTitle ?? windowModel.title
     }
 
-    /// Tints the toolbar's Save while the shown pane has a value to save and shows Revert while it has edits, then
-    /// waits for either to change.
     private func updateSaveItemStyle() {
-        guard let saving else {
-            saveItem.isHidden = true
-            saveItem.style = .plain
-            revertItem.isHidden = true
-            return
-        }
-        let watched = ObjectIdentifier(saving)
-        let (showsSave, canSave, canRevert) = withObservationTracking {
-            (saving.showsSave, saving.canSave, saving.hasEdits && !saving.isSaving)
-        } onChange: { [weak self] in
-            Task { @MainActor in
-                // A pane that was replaced since is no longer watched.
-                if let self, self.saving.map(ObjectIdentifier.init) == watched { self.updateSaveItemStyle() }
-            }
-        }
-        saveItem.isHidden = !showsSave
+        let canSave = saving?.canSave == true
+        saveItem.isHidden = saving?.showsSave != true
         saveItem.isEnabled = canSave
         saveItem.style = canSave ? .prominent : .plain
-        revertItem.isHidden = !canRevert
+        revertItem.isHidden = saving?.hasEdits != true || saving?.isSaving == true
     }
 
     static func saveCommand() -> NSMenuItem { .init(title: "Save", action: #selector(savePane), keyEquivalent: "s") }
@@ -245,11 +353,17 @@ class PaneSplitViewController: NSSplitViewController, NSToolbarDelegate, NSMenuI
         // would keep the window at that size.
         view.setFrameSize(NSSize(width: 760, height: 620))
         splitView.autosaveName = autosaveName
-        update()
+        paneObservation = withPortableContinuousObservation { [weak self] _ in self?.update() }
+    }
+
+    override func viewDidDisappear() {
+        super.viewDidDisappear()
+        windowModel.stop()
     }
 
     override func viewWillAppear() {
         super.viewWillAppear()
+        windowModel.start()
         guard let window = view.window, window.toolbar?.delegate !== self else { return }
         let toolbar = NSToolbar(identifier: autosaveName)
         toolbar.delegate = self

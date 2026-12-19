@@ -1,5 +1,5 @@
 {
-  "originHash": "b4ed061ad5bb08e3c0deb9d696762222857ce015291b7a4850291c35a13f234c",
+  "originHash": "67d6ed6480053d08452388da90d564430177f5835410837cfc7c175b288fbdfd",
   "pins": [
     {
       "identity": "abibridge",
@@ -44,6 +44,15 @@
       "state": {
         "revision": "96d782a576273b73b277b577943a2a25b00b919e",
         "version": "0.5.0"
+      }
+    },
+    {
+      "identity": "observationbridge",
+      "kind": "remoteSourceControl",
+      "location": "https://github.com/lynnswap/ObservationBridge.git",
+      "state": {
+        "revision": "94db6f2af6c897e0b383a8c3adf0a864af66230a",
+        "version": "0.17.1"
       }
     },
     {

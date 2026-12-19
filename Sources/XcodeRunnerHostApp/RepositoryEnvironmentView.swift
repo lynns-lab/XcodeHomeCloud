@@ -9,89 +9,176 @@ private extension RepositoryKeyKind {
     var singular: String { self == .secret ? "Secret" : "Variable" }
 }
 
+@MainActor @Observable
+final class RepositoryEnvironmentModel {
+    let repository: GitHubRepository
+    var github = false
+    var kind = RepositoryKeyKind.secret
+    var environment: String?
+    private(set) var environments: [String] = []
+    private(set) var scopeError: String?
+    private let scopes = RefreshTask()
+    private(set) var entries: RepositoryEntriesModel?
+    @ObservationIgnored private var active = false
+
+    init(repository: GitHubRepository) { self.repository = repository }
+
+    var actions: Bool { github || !repository.allowsNativeRunner }
+
+    func update(using model: OverviewModel) {
+        let scope = actions ? environment : nil
+        if !active || actions != (entries?.github != nil) {
+            scopes.stop()
+            if actions {
+                scopes.start { [weak self, repository] in
+                    do {
+                        let names = try await GitHubActionsEnvironment(repository: repository).environments()
+                        guard !Task.isCancelled, let self else { return }
+                        if let environment, !names.contains(environment) { self.environment = nil }
+                        environments = names
+                        scopeError = nil
+                    } catch {
+                        if !Task.isCancelled { self?.scopeError = "Could not load GitHub environments. Repository scope is still available." }
+                    }
+                }
+            }
+        }
+        if entries?.kind != kind || actions != (entries?.github != nil) || entries?.scope != scope {
+            entries?.stop()
+            entries = RepositoryEntriesModel(repository: repository, kind: kind, actions: actions, scope: scope)
+        } else if active { return }
+        active = true
+        entries?.refresh(using: model)
+    }
+
+    func stop() {
+        active = false
+        scopes.stop()
+        entries?.stop()
+    }
+}
+
 struct RepositoryEnvironmentView: View {
     let model: OverviewModel
-    let repository: GitHubRepository
-    @State private var github = false
-    @State private var kind = RepositoryKeyKind.secret
-    @State private var environment: String?
-    @State private var environments: [String] = []
-    @State private var scopeError: String?
-    @State private var signing = false
-
-    private var actions: Bool { github || !repository.allowsNativeRunner }
+    @Bindable var environment: RepositoryEnvironmentModel
+    private var repository: GitHubRepository { environment.repository }
+    @State private var signing: SigningModel?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text(repository.fullName).font(.title2.bold()).textSelection(.enabled)
             if repository.allowsNativeRunner {
-                Picker("Storage", selection: $github) {
+                Picker("Storage", selection: $environment.github) {
                     Text("XcodeHomeRunner").tag(false)
                     Text("GitHub Actions").tag(true)
                 }.pickerStyle(.segmented)
             }
-            if actions {
-                Picker("GitHub Actions", selection: $environment) {
+            if environment.actions {
+                Picker("GitHub Actions", selection: $environment.environment) {
                     Text("Repository").tag(String?.none)
-                    ForEach(environments, id: \.self) { Text("Environment · " + $0).tag(Optional($0)) }
+                    ForEach(environment.environments, id: \.self) { Text("Environment · " + $0).tag(Optional($0)) }
                 }
-                if let scopeError { ErrorText(scopeError) }
+                if let scopeError = environment.scopeError { ErrorText(scopeError) }
                 Text("Uses GitHub CLI on this Mac. These values are for workflows running on GitHub Actions.")
                     .foregroundStyle(.secondary)
             } else {
                 Text("Saved in the Keychain on \(model.mac.object). Select this repository in New Run or pass --repository-environment \(repository.fullName) to the CLI.")
                     .foregroundStyle(.secondary).textSelection(.enabled)
             }
-            Picker("Entries", selection: $kind) {
+            Picker("Entries", selection: $environment.kind) {
                 ForEach(RepositoryKeyKind.allCases, id: \.self) { Text($0.title) }
             }.pickerStyle(.segmented).labelsHidden()
-            let destination = actions ? "GitHub Actions · " + (environment.map { "Environment · " + $0 } ?? "Repository") : "XcodeHomeRunner · " + model.mac.object
-            RepositoryEntriesView(model: model, repository: repository, kind: kind,
-                                  github: actions ? GitHubActionsEnvironment(repository: repository, environment: environment) : nil,
-                                  destination: destination)
-                .id([destination, kind.rawValue, environment == nil ? "repository" : "environment"])
+            if let entries = environment.entries {
+                RepositoryEntriesView(model: model, data: entries).id(ObjectIdentifier(entries))
+            }
             if repository.allowsNativeRunner {
                 Divider()
                 HStack {
-                    Button("Signing & TestFlight…", systemImage: "signature") { signing = true }
+                    Button("Signing & TestFlight…", systemImage: "signature") { signing = SigningModel() }
                     Text("Only for iOS releases").foregroundStyle(.secondary)
                 }
             }
         }
-        .sheet(isPresented: $signing) { RepositorySigningView(model: model, repository: repository) }
-        .task(id: actions) {
-            guard actions else { return }
-            do {
-                let names = try await GitHubActionsEnvironment(repository: repository).environments()
-                guard !Task.isCancelled else { return }
-                if let environment, !names.contains(environment) { self.environment = nil }
-                environments = names
-                scopeError = nil
-            } catch {
-                if !Task.isCancelled { scopeError = "Could not load GitHub environments. Repository scope is still available." }
-            }
+        .sheet(item: $signing) { RepositorySigningView(model: model, repository: repository, signing: $0) }
+    }
+}
+
+@MainActor @Observable
+final class RepositoryEntriesModel {
+    let repository: GitHubRepository
+    let kind: RepositoryKeyKind
+    let scope: String?
+    let github: GitHubActionsEnvironment?
+    var selection: String?
+    private(set) var entries: [RepositoryEntry] = []
+    private(set) var busy = false
+    private(set) var loaded = false
+    var error: String?
+    private let read = RefreshTask()
+
+    init(repository: GitHubRepository, kind: RepositoryKeyKind, actions: Bool, scope: String?) {
+        self.repository = repository
+        self.kind = kind
+        self.scope = scope
+        github = actions ? GitHubActionsEnvironment(repository: repository, environment: scope) : nil
+    }
+
+    func stop() { read.stop() }
+
+    func refresh(using model: OverviewModel) {
+        guard !busy else { return }
+        read.start { [weak self] in await self?.reload(using: model) }
+    }
+
+    private func reload(using model: OverviewModel, afterChange: Bool = false) async {
+        busy = true
+        defer { busy = false }
+        do {
+            let list: [RepositoryEntry]
+            if let github { list = try await github.list(kind) }
+            else { list = try await model.repositoryEntries(.init(repository: repository, kind: kind, action: .list)) }
+            try Task.checkCancellation()
+            entries = list
+            loaded = true
+            if !list.contains(where: { $0.name == selection }) { selection = nil }
+            error = nil
+        } catch {
+            if !Task.isCancelled { self.error = (afterChange ? "Saved. Refresh failed. " : "") + error.localizedDescription }
+        }
+    }
+
+    func change(_ action: RepositoryEnvironmentRequest.Action, using model: OverviewModel) async throws {
+        busy = true
+        defer { busy = false }
+        if let github {
+            try await github.change(kind, action)
+            await reload(using: model, afterChange: true)
+        } else {
+            entries = try await model.repositoryEntries(.init(repository: repository, kind: kind, action: action))
+            loaded = true
+            selection = nil
+            error = nil
         }
     }
 }
 
 private struct RepositoryEntriesView: View {
     let model: OverviewModel
-    let repository: GitHubRepository
-    let kind: RepositoryKeyKind
-    let github: GitHubActionsEnvironment?
-    let destination: String
-    @State private var entries: [RepositoryEntry] = []
-    @State private var selection: String?
+    @Bindable var data: RepositoryEntriesModel
+    private var repository: GitHubRepository { data.repository }
+    private var kind: RepositoryKeyKind { data.kind }
+    private var destination: String {
+        if data.github == nil { return "XcodeHomeRunner · " + model.mac.object }
+        return "GitHub Actions · " + (data.scope.map { "Environment · " + $0 } ?? "Repository")
+    }
     @State private var editing: RepositoryEntry?
     @State private var removing = false
-    @State private var busy = false
-    @State private var error: String?
 
-    private var selected: RepositoryEntry? { entries.first { $0.name == selection } }
+    private var selected: RepositoryEntry? { data.entries.first { $0.name == data.selection } }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Table(entries, selection: $selection) {
+            Table(data.entries, selection: $data.selection) {
                 TableColumn("Name") { entry in
                     Label(entry.name, systemImage: kind == .secret ? "key" : "textformat")
                         .font(.body.monospaced())
@@ -102,64 +189,36 @@ private struct RepositoryEntriesView: View {
                 }
             }
             .overlay {
-                if busy { ProgressView().controlSize(.small) }
-                else if entries.isEmpty && error == nil {
+                if !data.loaded && data.error == nil { ProgressView().controlSize(.small) }
+                else if data.entries.isEmpty && data.error == nil {
                     ContentUnavailableView("No \(kind.title)", systemImage: kind == .secret ? "key" : "textformat",
                                            description: Text(destination))
                 }
             }
-            if let error { ErrorText(error) }
+            if let error = data.error { ErrorText(error) }
             HStack {
                 Button("Add \(kind.singular)…", systemImage: "plus") { editing = .init(name: "", value: nil) }
                 Button(kind == .secret ? "Replace…" : "Edit…") { editing = selected }.disabled(selected == nil)
                 Button("Delete…", role: .destructive) { removing = true }.disabled(selected == nil)
-                    .confirmationDialog("Delete \(selection ?? "") from \(destination) for \(repository.fullName)?",
+                    .confirmationDialog("Delete \(data.selection ?? "") from \(destination) for \(repository.fullName)?",
                                         isPresented: $removing, titleVisibility: .visible) {
                         if let selected {
                             Button("Delete", role: .destructive) {
                                 Task {
-                                    do { try await change(.remove(selected.name)) }
-                                    catch { self.error = error.localizedDescription }
+                                    do { try await data.change(.remove(selected.name), using: model) }
+                                    catch { data.error = error.localizedDescription }
                                 }
                             }
                         }
                     }
                 Spacer()
-                Button("Refresh", systemImage: "arrow.clockwise") { Task { await reload() } }.labelStyle(.iconOnly)
+                Button("Refresh", systemImage: "arrow.clockwise") { data.refresh(using: model) }.labelStyle(.iconOnly)
             }
-            .disabled(busy)
+            .disabled(data.busy)
         }
-        .task { await reload() }
         .sheet(item: $editing) { entry in
             RepositoryEntryEditor(repository: repository.fullName, destination: destination, kind: kind,
-                                  entry: entry, onGitHub: github != nil, save: change)
-        }
-    }
-
-    private func reload(afterChange: Bool = false) async {
-        busy = true
-        defer { busy = false }
-        do {
-            if let github { entries = try await github.list(kind) }
-            else { entries = try await model.repositoryEntries(.init(repository: repository, kind: kind, action: .list)) }
-            error = nil
-        } catch {
-            self.error = (afterChange ? "Saved. Refresh failed. " : "") + error.localizedDescription
-            entries = []
-        }
-        selection = nil
-    }
-
-    private func change(_ action: RepositoryEnvironmentRequest.Action) async throws {
-        busy = true
-        defer { busy = false }
-        if let github {
-            try await github.change(kind, action)
-            await reload(afterChange: true)
-        } else {
-            entries = try await model.repositoryEntries(.init(repository: repository, kind: kind, action: action))
-            selection = nil
-            error = nil
+                                  entry: entry, onGitHub: data.github != nil) { try await data.change($0, using: model) }
         }
     }
 }
@@ -226,22 +285,35 @@ private struct RepositoryEntryEditor: View {
     }
 }
 
+@MainActor @Observable
+private final class SigningModel: Identifiable {
+    var remote: DistributionReport?
+    var error: String?
+    private let read = RefreshTask()
+
+    func start(_ model: OverviewModel) {
+        read.start { [weak self] in
+            do { self?.remote = try await model.distributionReport() }
+            catch { if !Task.isCancelled { self?.error = error.localizedDescription } }
+        }
+    }
+}
+
 private struct RepositorySigningView: View {
     let model: OverviewModel
     let repository: GitHubRepository
-    @State private var remote: DistributionReport?
-    @State private var error: String?
+    let signing: SigningModel
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
         VStack(alignment: .leading) {
             Text("Signing & TestFlight").font(.title2.bold())
-            if let error { ErrorText(error) }
-            else if model.localManager == nil && remote == nil { ProgressView() }
+            if let error = signing.error { ErrorText(error) }
+            else if model.localManager == nil && signing.remote == nil { ProgressView() }
             else {
                 SigningView(repository: repository, settings: model.localManager,
-                            remote: remote?.environments.first { $0.id == repository.id }) { request in
-                    remote = try await model.distributionReport(request)
+                            remote: signing.remote?.environments.first { $0.id == repository.id }) { request in
+                    signing.remote = try await model.distributionReport(request)
                 }
             }
             Spacer()
@@ -251,9 +323,6 @@ private struct RepositorySigningView: View {
             }
         }
         .padding().frame(width: 500, height: 470)
-        .task {
-            do { remote = try await model.distributionReport() }
-            catch { self.error = error.localizedDescription }
-        }
+        .onAppear { signing.start(model) }
     }
 }

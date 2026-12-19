@@ -47,10 +47,16 @@ final class AddMacModel {
     /// Whether the person chooses a Mac, which they do until a pairing starts.
     var isChoosingMac: Bool { connectingMac == nil && codeConfirmation == nil }
 
+    private let setupRead = RefreshTask()
+
     /// Lists the Macs that wait to pair until `stop()`.
-    func start() { macs.discoverPairableMacs() }
+    func start() {
+        macs.discoverPairableMacs()
+        if let thisMac { setupRead.start { await thisMac.refresh() } }
+    }
 
     func stop() {
+        setupRead.stop()
         pairing?.cancel()
         macs.stopDiscoveringPairableMacs()
     }

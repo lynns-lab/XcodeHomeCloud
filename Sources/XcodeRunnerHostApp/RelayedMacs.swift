@@ -16,6 +16,7 @@ final class RelayedMacs: MacList {
     private var settings: [HostPairing.ID: PairedMacSettings] = [:]
     /// Why the host refused the last change, or why it did not confirm it.
     private var requestError: String?
+    private var refreshError: String?
     private var discoveryError: String?
     private var discovering: Task<Void, Never>?
     /// The pairing that this dashboard started on the host. The host pairs for one dashboard at a time.
@@ -34,7 +35,7 @@ final class RelayedMacs: MacList {
     var relayIsOnline: Bool { hosts?.status(of: host) == .online }
     var listedMacs: [ListedMac] { report?.macs.map { ListedMac(id: $0.id, name: $0.name) } ?? [] }
     private var removalReport: String?
-    var paneMessage: String? { requestError ?? reportMessage }
+    var paneMessage: String? { requestError ?? refreshError ?? reportMessage }
     var reportMessage: String? {
         guard let removalReport, let message = report?.message, message.hasPrefix(removalReport) else { return report?.message }
         let rest = message.dropFirst(removalReport.count).drop(while: { $0 == "\n" })
@@ -85,11 +86,12 @@ final class RelayedMacs: MacList {
         self.report = report
     }
 
-    func watchSettings(of id: HostPairing.ID) async {
-        while hosts != nil {
-            // The host's own panes show whether it answers.
-            _ = try? await request(.read(refreshing: id))
-            do { try await Task.sleep(for: PairedMacs.settingsInterval) } catch { return }
+    func refresh(_ id: HostPairing.ID) async {
+        do {
+            try await request(.read(refreshing: id))
+            refreshError = nil
+        } catch {
+            if !Task.isCancelled { refreshError = error.localizedDescription }
         }
     }
 
