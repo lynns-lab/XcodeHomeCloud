@@ -1,5 +1,4 @@
 import AppKit
-import ObservationBridge
 
 /// A pane that a window's sidebar lists.
 struct SidebarRow: Equatable {
@@ -58,7 +57,7 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
 
     private let model: any PaneWindowModel
     private let outline = NSOutlineView()
-    private var observation: PortableObservationTracking.Token?
+    private var observation: WindowObservation?
     private var shownGroups: [SidebarGroup]?
     private var shownPane: AnyHashable?
     private var nodes: [Node] = []
@@ -89,7 +88,22 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
         scroll.autohidesScrollers = true
         scroll.documentView = outline
         view = scroll
-        observation = withPortableContinuousObservation { [weak self] _ in self?.update() }
+        observeSidebar()
+    }
+
+    override func viewWillAppear() {
+        super.viewWillAppear()
+        observeSidebar()
+    }
+
+    override func viewDidDisappear() {
+        super.viewDidDisappear()
+        observation = nil
+    }
+
+    private func observeSidebar() {
+        guard observation == nil else { return }
+        observation = WindowObservation { [weak self] in self?.update() }
     }
 
     /// Lists the current rows and selects the shown pane's row, then waits for either to change.

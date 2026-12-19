@@ -457,7 +457,7 @@ final class DashboardWindowModel: PaneWindowModel {
     private(set) var inventoryFailure: String?
     @ObservationIgnored var addRunner: () -> Void = {}
     @ObservationIgnored private var pairingObservation: PortableObservationTracking.Token?
-    @ObservationIgnored private var windowObservation: PortableObservationTracking.Token?
+    @ObservationIgnored private var windowObservation: WindowObservation?
     @ObservationIgnored private var endpoint: NWEndpoint?
     private let capacity = RefreshTask()
     private let managerSettings = RefreshTask()
@@ -490,7 +490,7 @@ final class DashboardWindowModel: PaneWindowModel {
 
     func start() {
         guard windowObservation == nil else { return }
-        windowObservation = withPortableContinuousObservation { [weak self] _ in self?.updateReads() }
+        windowObservation = WindowObservation { [weak self] in self?.updateReads() }
     }
 
     func stop() {
@@ -524,7 +524,7 @@ final class DashboardWindowModel: PaneWindowModel {
     }
 
     private func updateReads() {
-        guard let manager, let panes else { return }
+        guard let manager, manager == pairing.dashboardHost, let panes else { return }
         defer {
             if shownPane == .runs { browser.start(pairing: pairing, manager: manager) }
             else { browser.stop() }
@@ -665,7 +665,7 @@ final class DashboardSplitViewController: PaneSplitViewController, NavigationSta
 
     private weak var runStack: NavigationStackController?
     private var navigation: NavigationStackController?
-    private var runObservation: PortableObservationTracking.Token?
+    private var runObservation: WindowObservation?
     private weak var displayedJob: DashboardJob? {
         didSet {
             guard oldValue !== displayedJob else { return }
@@ -789,18 +789,20 @@ final class DashboardSplitViewController: PaneSplitViewController, NavigationSta
     func navigationStackController(_ controller: NavigationStackController, didShow viewController: NSViewController,
                                    operation: NavigationStackOperation, animated: Bool) {
         if transitioning === controller { transitioning = nil }
-        guard controller === runStack else { return }
+        guard controller === runStack,
+              let root = controller.viewControllers.first as? NSHostingController<RunsView>,
+              root.rootView.browser === model.browser else { return }
         model.browser.openedAction = (viewController as? NSHostingController<ActionsView>)?.rootView.page
         model.browser.openedRun = (viewController as? NSHostingController<RunsView>)?.rootView.selection
         if resetOnArrival {
             resetOnArrival = false
             resetHistory()
         }
-        if controller === navigation { observeRunPage() }
+        if controller === navigation, runObservation != nil { observeRunPage() }
     }
 
     private func observeRunPage() {
-        runObservation = withPortableContinuousObservation { [weak self] _ in
+        runObservation = WindowObservation { [weak self] in
             self?.updateToolbar()
             self?.updateDisplayedJob()
         }
@@ -835,6 +837,7 @@ final class DashboardSplitViewController: PaneSplitViewController, NavigationSta
 
     override func viewDidDisappear() {
         super.viewDidDisappear()
+        runObservation = nil
         for name in Self.visibilityNotifications {
             NotificationCenter.default.removeObserver(self, name: name, object: nil)
         }
@@ -847,7 +850,7 @@ final class DashboardSplitViewController: PaneSplitViewController, NavigationSta
         guard notification?.name != NSWindow.willBeginSheetNotification,
               let window = viewIfLoaded?.window, window.attachedSheet == nil,
               window.isVisible, !window.isMiniaturized, window.occlusionState.contains(.visible),
-              transitioning == nil, model.shownPane == .runs,
+              transitioning == nil, model.shownPane == .runs, page?.rootView.browser === model.browser,
               let id = selected else {
             displayedJob = nil
             return

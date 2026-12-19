@@ -1,5 +1,4 @@
 import DistributionKit
-import ObservationBridge
 import SwiftUI
 
 extension HostRun.State {
@@ -41,11 +40,10 @@ final class RunBrowser {
     private(set) var report: RunReport?
     private let lists = RefreshTask()
     private let jobs = RefreshTask()
-    @ObservationIgnored private var observation: PortableObservationTracking.Token?
+    @ObservationIgnored private var observation: WindowObservation?
     @ObservationIgnored private var sources: [ActionsView.Source] = []
     @ObservationIgnored private weak var watching: ActionPage?
     private(set) var actionPages: [ID: ActionPage] = [:]
-    @ObservationIgnored private var refreshActions: (() -> Void)?
     var openedAction: ActionPage?
     var openedRun: HostRun.ID?
     private(set) var results: [HostRun.ID: RunResults] = [:]
@@ -66,14 +64,15 @@ final class RunBrowser {
 
     func start(pairing: PairedMacs, manager: PairedMac) {
         guard observation == nil else { return }
-        refreshActions = { [weak self] in self?.update(pairing: pairing, manager: manager) }
-        observation = withPortableContinuousObservation { [weak self] _ in self?.refreshActions?() }
+        observation = WindowObservation { [weak self] in
+            guard pairing.dashboardHost == manager else { return }
+            self?.update(pairing: pairing, manager: manager)
+        }
     }
 
     func stop() {
         guard observation != nil else { return }
         observation = nil
-        refreshActions = nil
         sources = []
         watching = nil
         lists.stop()
@@ -85,7 +84,7 @@ final class RunBrowser {
         sources = []
         watching = nil
         for result in results.values { result.refresh() }
-        refreshActions?()
+        observation?.update()
     }
 
     /// The list and the navigation stack share the selection and jobs for this run.

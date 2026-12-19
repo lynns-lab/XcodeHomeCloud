@@ -4,6 +4,19 @@ import ObservationBridge
 import SwiftUI
 import XcodeRunnerGitHub
 
+/// ObservationBridge delivers the initial pass inline and can deliver a pending change
+/// after cancellation. Only the observation that still owns this callback may run it.
+@MainActor
+final class WindowObservation {
+    private var token: PortableObservationTracking.Token?
+    let update: @MainActor () -> Void
+
+    init(_ update: @escaping @MainActor () -> Void) {
+        self.update = update
+        token = withPortableContinuousObservation { [weak self] _ in self?.update() }
+    }
+}
+
 /// Each source has one reader. A new selection waits for the previous read to finish cancelling.
 /// Refresh wakes a sleeping poll. A read already in progress serves the same request.
 @MainActor
@@ -283,8 +296,8 @@ class PaneSplitViewController: NSSplitViewController, NSToolbarDelegate, NSMenuI
     /// The pane that `detail` shows. Nothing is shown before the view loads.
     private var shownPane: AnyHashable??
     private var controllers: [AnyHashable: NSViewController] = [:]
-    private var paneObservation: PortableObservationTracking.Token?
-    private var saveObservation: PortableObservationTracking.Token?
+    private var paneObservation: WindowObservation?
+    private var saveObservation: WindowObservation?
     /// What the toolbar's Save button saves: the shown pane's values, when it has any.
     private var saving: (any PaneSaving)?
     private let saveItem = NSToolbarItem(itemIdentifier: NSToolbarItem.Identifier("save-pane"))
@@ -325,8 +338,11 @@ class PaneSplitViewController: NSSplitViewController, NSToolbarDelegate, NSMenuI
             if let pane { controllers[pane] = controller }
             detail.show(controller, pairing: windowModel.pairing)
             saving = (controller as? any SavingPaneViewController)?.saving
-            saveObservation = withPortableContinuousObservation { [weak self] _ in self?.updateSaveItemStyle() }
+            saveObservation = nil
             didSelect(controller)
+        }
+        if saveObservation == nil {
+            saveObservation = WindowObservation { [weak self] in self?.updateSaveItemStyle() }
         }
         detail.makeRoomForNotice(windowModel.pairing.removalNotice != nil)
         title = detailTitle ?? windowModel.title
@@ -393,17 +409,25 @@ class PaneSplitViewController: NSSplitViewController, NSToolbarDelegate, NSMenuI
         // would keep the window at that size.
         view.setFrameSize(NSSize(width: 760, height: 620))
         splitView.autosaveName = autosaveName
-        paneObservation = withPortableContinuousObservation { [weak self] _ in self?.update() }
+        observePane()
+    }
+
+    private func observePane() {
+        guard paneObservation == nil else { return }
+        paneObservation = WindowObservation { [weak self] in self?.update() }
     }
 
     override func viewDidDisappear() {
         super.viewDidDisappear()
+        paneObservation = nil
+        saveObservation = nil
         windowModel.stop()
     }
 
     override func viewWillAppear() {
         super.viewWillAppear()
         windowModel.start()
+        observePane()
         guard let window = view.window, window.toolbar?.delegate !== self else { return }
         let toolbar = NSToolbar(identifier: autosaveName)
         toolbar.delegate = self

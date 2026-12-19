@@ -1,6 +1,5 @@
 import AppKit
 import Observation
-import ObservationBridge
 import SwiftUI
 import XcodeRunnerGitHub
 
@@ -51,7 +50,7 @@ final class HostWindowModel: PaneWindowModel {
     private(set) var history = RunReport(runs: [])
     private let capacity = RefreshTask()
     private let runs = RefreshTask()
-    @ObservationIgnored private var selection: PortableObservationTracking.Token?
+    @ObservationIgnored private var selection: WindowObservation?
     @ObservationIgnored var addMac: () -> Void = {}
     @ObservationIgnored private(set) lazy var panes = WindowPanes(
         mac: MacPaneModel(settings: settings),
@@ -77,7 +76,7 @@ final class HostWindowModel: PaneWindowModel {
 
     func start() {
         guard selection == nil else { return }
-        selection = withPortableContinuousObservation { [weak self] _ in
+        selection = WindowObservation { [weak self] in
             guard let self else { return }
             panes.select(shownPane, managed: pairing)
         }

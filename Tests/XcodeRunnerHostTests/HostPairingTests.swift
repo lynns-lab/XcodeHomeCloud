@@ -367,6 +367,12 @@ struct HostPairingTests {
         let run = HostRun(operation: operation, dashboard: shown.pairing)
         manager.operations.history.begin(run)
 
+        // Close before the main actor delivers the selection change.
+        let closed = DashboardWindowModel(pairing: dashboard, pane: .overview)
+        closed.start()
+        closed.pane = .runs
+        closed.stop()
+
         let window = DashboardWindowModel(pairing: dashboard, pane: .environments)
         let panes = try #require(window.panes)
         panes.environments.selectedEnvironment = .shared(.environment)
@@ -379,6 +385,8 @@ struct HostPairingTests {
             window.inventory(for: shown.id)?.last?.id == mac.id && window.browser.report?.runs.first?.id == run.id &&
                 window.sidebarGroups.last?.rows.last?.status?.warning?.contains("Could not check GitHub runners.") == true
         }
+        #expect(closed.browser.report == nil)
+        #expect(closed.inventory(for: shown.id) == nil)
         #expect(pane.report?.runnerScanError == "Unreadable")
         #expect(pane.draft?.runnerLabels == "edited")
         window.pane = .settings(.managedMac(mac.id))
@@ -2071,6 +2079,32 @@ struct HostPairingTests {
         center.status = .authorized
         await jobs.submit(plan, to: host).task?.value
         #expect(center.posted.map(\.id) == [job.id])
+    }
+
+    @Test func aPendingSelectionCannotAcknowledgeAJobAfterTheDashboardCloses() async throws {
+        _ = NSApplication.shared
+        let manager = PairedMac(pairing: HostPairing(id: UUID(), name: "Manager", key: Data()), hostID: UUID())
+        let pairing = try pairedDashboard(host: manager)
+        let model = DashboardWindowModel(pairing: pairing)
+        let content = DashboardSplitViewController(model: model)
+        let window = DashboardWindow(contentViewController: content)
+        defer {
+            content.viewDidDisappear()
+            window.contentViewController = nil
+            await pairing.shutDown()
+        }
+        let first = pairing.dashboardJobs.submit(RunPlan(scheme: "First"), to: manager)
+        content.openRun(first.id)
+        try await waitUntil { first.isDetailVisible }
+
+        let job = pairing.dashboardJobs.submit(RunPlan(scheme: "Reader"), to: manager)
+        model.browser.showSubmission(.mac(job.id))
+        content.viewDidDisappear()
+        await job.task?.value
+        #expect(job.isUnopenedFailure)
+        content.viewWillAppear()
+        content.viewDidAppear()
+        #expect(job.isDetailVisible && !job.isUnopenedFailure)
     }
 
     @Test func dismissingALocalFailureRemovesItsNotification() async throws {
@@ -3932,11 +3966,18 @@ struct HostPairingTests {
         }
         let variables = try await edit(.variable, .set("REGION", "test-region", replacing: false))
         #expect(variables.first?.value == "test-region")
+        let closed = HostWindowModel(settings: host)
+        closed.panes.environments.selectedEnvironment = .repository(repository.id)
+        closed.start()
+        closed.pane = .environments
+        closed.stop()
+
         let window = HostWindowModel(settings: host, pane: .environments)
         let environments = window.panes.environments
         environments.selectedEnvironment = .repository(repository.id)
         window.start()
         try await waitUntil { environments.repositoryEnvironment?.entries?.loaded == true }
+        #expect(closed.panes.environments.repositoryEnvironment == nil)
         let detail = try #require(environments.repositoryEnvironment)
         detail.kind = .variable
         try await waitUntil { detail.entries?.entries.first?.value == "test-region" }
