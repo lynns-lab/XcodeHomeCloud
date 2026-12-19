@@ -35,6 +35,14 @@ final class RelayedMacs: MacList {
     var pairedWith: MacReference { MacReference(name: hostName) }
     var relayIsOnline: Bool { hosts?.status(of: host) == .online }
     var listedMacs: [ListedMac] { report?.macs.map { ListedMac(id: $0.id, name: $0.name) } ?? [] }
+    /// The dashboard pairing and the management pairing have unrelated IDs. Only the manager's
+    /// authenticated list identifies this service as one of its runners.
+    func localRunner(_ service: HostManagement) -> UUID? {
+        guard let id = service.manager?.id, let mac = report?.macs.first(where: { $0.id == id }),
+              mac.hostID == nil || mac.hostID == service.hostID else { return nil }
+        return id
+    }
+
     private var removalReport: String?
     var paneMessage: String? { requestError ?? refreshError ?? reportMessage }
     var reportMessage: String? {

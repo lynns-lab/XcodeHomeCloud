@@ -16,7 +16,7 @@ struct RunnersView: View {
             if let inventory = model.inventory(for: manager.pairingID) {
                 RunnerList(inventory: inventory, history: model.runnerHistory,
                            host: manager.activity(sample: inventory.first),
-                           managed: manager.managedMacs, lastChecked: model.browser.staleSince) { model.pane = .settings($0) }
+                           model: model, managed: manager.managedMacs, lastChecked: model.browser.staleSince) { model.pane = .settings($0) }
             } else if notice == nil && model.waitingForManager {
                 ContentUnavailableView("Waiting for \(manager.name)", systemImage: "network")
             } else if notice == nil && model.loadingInventory {
@@ -72,6 +72,7 @@ private struct RunnerList: View {
     let inventory: [RunnerMacStatus]
     let history: RunReport
     let host: RunnerActivity
+    let model: DashboardWindowModel
     let managed: any MacList
     var lastChecked: Date?
     let open: (HostPane) -> Void
@@ -111,7 +112,7 @@ private struct RunnerList: View {
     }
 
     @ViewBuilder private func runnerRows(_ mac: RunnerMacStatus, runs: [RunsByRunner.Row]) -> some View {
-        let activity = mac.id.map { managed.runnerActivity(of: $0, sample: mac) } ?? host
+        let activity = mac.id.map { model.runnerActivity($0, sample: mac, managed: managed) } ?? host
         let status = activity.status
         LabeledContent {
             Text(activity.title).foregroundStyle(.secondary)

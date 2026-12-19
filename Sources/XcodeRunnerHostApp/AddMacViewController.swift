@@ -86,9 +86,9 @@ struct AddMacView: View {
         } footer: {
             switch model.role {
             case .manager:
-                Text("On the Mac to add, choose Settings… from the XcodeHomeRunner menu, then turn off Host under Roles to list it here.")
+                Text("On the Mac to add, open XcodeHomeRunner and select Settings, then turn off Host under Roles to list it here.")
             case .dashboard:
-                Text("On the Mac to show, choose Settings… from the XcodeHomeRunner menu, then choose Allow Dashboard… under Dashboards to list it here.")
+                Text("On the Mac to show, open XcodeHomeRunner and select Settings, then choose Allow Dashboard… under Dashboards to list it here.")
             }
         }
     }
@@ -112,8 +112,9 @@ struct AddMacView: View {
 
 /// Offers to make this Mac, which has no host, a runner of the host that the sheet pairs for.
 @MainActor
-private struct ThisMacSection: View {
+struct ThisMacSection: View {
     let setup: ThisMacSetup
+    var window: DashboardWindowModel? = nil
     @State private var isConfirming = false
 
     var body: some View {
@@ -131,7 +132,14 @@ private struct ThisMacSection: View {
                     Text("Setting up the host on this Mac…").foregroundStyle(.secondary)
                 }
             case .waiting:
-                Text("This Mac waits to pair. Select it above and choose Continue.").foregroundStyle(.secondary)
+                if let window {
+                    LabeledContent("This Mac waits to pair") {
+                        Button("Add Mac…", action: window.addRunner)
+                            .disabled(window.manager?.canAddManagedMac != true)
+                    }
+                } else {
+                    Text("This Mac waits to pair. Select it above and choose Continue.").foregroundStyle(.secondary)
+                }
             case .ended:
                 LabeledContent("This Mac does not wait to pair") {
                     Button("Wait Again") { setup.start() }

@@ -78,6 +78,8 @@ final class WindowPanes {
     let overview: OverviewModel
     let mac: MacPaneModel
     let manager: ManagerSource
+    let localRunner: UUID?
+    private let localPane: MacPaneModel?
     private let selectPage: @MainActor (DashboardPage) -> Void
     private var repositories: [RepositoryScope: OverviewModel] = [:]
     private var runners: [UUID: MacPaneModel] = [:]
@@ -94,7 +96,7 @@ final class WindowPanes {
         rotation.poll { [weak self] in
             guard let self else { return }
             let others = managed.listedMacs.filter {
-                $0.id != selectedRunner?.id && managed.settings(of: $0.id)?.publicVM == nil
+                $0.id != localRunner && $0.id != selectedRunner?.id && managed.settings(of: $0.id)?.publicVM == nil
             }
             guard !others.isEmpty else { return }
             nextRunner %= others.count
@@ -120,10 +122,13 @@ final class WindowPanes {
         await read.value
     }
 
-    init(manager: ManagerSource, addRunner: @escaping @MainActor () -> Void, select: @escaping @MainActor (DashboardPage) -> Void) {
+    init(manager: ManagerSource, localPane: MacPaneModel?, localRunner: UUID?,
+         addRunner: @escaping @MainActor () -> Void, select: @escaping @MainActor (DashboardPage) -> Void) {
         self.manager = manager
+        self.localRunner = localRunner
+        self.localPane = localPane
         selectPage = select
-        mac = manager.macPane { select(.runs) }
+        mac = manager.macPane(local: localPane) { select(.runs) }
         overview = OverviewModel(manager: manager, addMac: addRunner)
         environments = OverviewModel(manager: manager, addMac: {})
         environments.editsEnvironment = true
@@ -139,6 +144,7 @@ final class WindowPanes {
     }
 
     func runner(_ id: UUID) -> MacPaneModel {
+        if id == localRunner, let localPane { return localPane }
         if let model = runners[id] { return model }
         let model = manager.runnerPane(id, select: selectPage)
         runners[id] = model
@@ -149,7 +155,7 @@ final class WindowPanes {
         let managed = manager.managedMacs
         let ids = Set(managed.listedMacs.map(\.id))
         for id in reads.keys where !ids.contains(id) { reads.removeValue(forKey: id)?.cancel() }
-        if case .managedMac(let id) = pane, ids.contains(id), managed.settings(of: id)?.publicVM == nil {
+        if case .managedMac(let id) = pane, id != localRunner, ids.contains(id), managed.settings(of: id)?.publicVM == nil {
             if selectedRunner?.id != id {
                 let updates = RefreshTask()
                 selectedRunner = (id, updates)
@@ -329,7 +335,7 @@ class PaneSplitViewController: NSSplitViewController, NSToolbarDelegate, NSMenuI
             shownPane = pane
             let controller = pane.flatMap { controllers[$0] } ?? makePaneViewController()
             if let pane { controllers[pane] = controller }
-            detail.show(controller, pairing: model.pairing)
+            detail.show(controller, pairing: model.noticePairing)
             saving = (controller as? any SavingPaneViewController)?.saving
             saveObservation = nil
             didSelect(controller)
@@ -337,7 +343,7 @@ class PaneSplitViewController: NSSplitViewController, NSToolbarDelegate, NSMenuI
         if saveObservation == nil {
             saveObservation = WindowObservation { [weak self] in self?.updateSaveItemStyle() }
         }
-        detail.makeRoomForNotice(model.pairing.removalNotice != nil)
+        detail.makeRoomForNotice(model.noticePairing.removalNotice != nil)
         title = detailTitle ?? model.title
     }
 

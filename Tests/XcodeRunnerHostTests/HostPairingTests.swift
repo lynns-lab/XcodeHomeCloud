@@ -856,7 +856,7 @@ struct HostPairingTests {
         try await waitUntil { runner.management.managementPort != nil }
         await manager.managedMacs.checkStatus(of: mac.id, at: try local(runner.management.managementPort))
         runner.runnerScanError = "Unreadable"
-        let window = DashboardWindowModel(settings: manager, pane: .environments)
+        let window = serviceWindow(manager, pane: .environments)
         let panes = try #require(window.panes)
         #expect(panes.overview.localManager === manager)
         #expect(window.sidebarGroups.first?.rows.map(\.title) == ["Runs", "Environments", "Settings"])
@@ -2681,8 +2681,8 @@ struct HostPairingTests {
         #expect(dashboard.dashboardHost == keep)
         let window = DashboardWindowModel(pairing: dashboard)
         #expect(window.title == "Runs")
-        #expect(window.pairing.removalNotice?.contains("In Settings on Former Host, remove Dashboard under Dashboards.") == true)
-        window.pairing.dismissRemovalNotice()
+        #expect(window.noticePairing.removalNotice?.contains("In Settings on Former Host, remove Dashboard under Dashboards.") == true)
+        window.noticePairing.dismissRemovalNotice()
         #expect(dashboard.removalNotice == nil)
         #expect(try JSONDecoder().decode([PairedMac].self, from: #require(store.read())) == [keep])
     }
@@ -3542,7 +3542,7 @@ struct HostPairingTests {
         defer { try? FileManager.default.removeItem(at: root) }
         let settings = managedMac(at: root)
         settings.runnerScanError = "Could not read the folder."
-        let sidebar = SidebarViewController(model: DashboardWindowModel(settings: settings))
+        let sidebar = SidebarViewController(model: serviceWindow(settings))
         let window = NSWindow(contentViewController: sidebar)
         defer { window.contentViewController = nil }
         window.setContentSize(NSSize(width: 220, height: 400))
@@ -3783,7 +3783,7 @@ struct HostPairingTests {
         try await waitUntil { !pane.isSaving }
         #expect(pane.publicVM?.details?.storage?.pending?.path == newFolder)
         #expect(!pane.canEditPublicStorage && !pane.hasEdits)
-        let hostModel = DashboardWindowModel(settings: host)
+        let hostModel = serviceWindow(host)
         #expect(hostModel.sidebarGroups.last?.title == "Runners")
         #expect(hostModel.sidebarGroups.last?.rows.map(\.title) == ["All Runners", HostPane.macName, mac.name])
         #expect(host.managedMacs.nativeMacs.isEmpty)
@@ -4345,14 +4345,14 @@ struct HostPairingTests {
         }
         let variables = try await edit(.variable, .set("REGION", "test-region", replacing: false))
         #expect(variables.first?.value == "test-region")
-        let closed = DashboardWindowModel(settings: host)
+        let closed = serviceWindow(host)
         let closedPanes = try #require(closed.panes)
         closedPanes.environments.selectedEnvironment = .repository(repository.id)
         closed.start()
         closed.pane = .settings(.environments)
         closed.stop()
 
-        let window = DashboardWindowModel(settings: host, pane: .environments)
+        let window = serviceWindow(host, pane: .environments)
         let environments = try #require(window.panes?.environments)
         environments.selectedEnvironment = .repository(repository.id)
         window.start()
@@ -6415,7 +6415,7 @@ struct HostPairingTests {
         #expect(slots.reason?.contains(storage.directory.path(percentEncoded: false)) == true)
         #expect(HostSettingsReport(host).runnerSlots == slots)
         #expect(HostSettingsReport(host).runnerUnavailableReason == slots.reason)
-        #expect(DashboardWindowModel(settings: host).sidebarGroups.last?.rows.last?.status?.warning == slots.reason)
+        #expect(serviceWindow(host).sidebarGroups.last?.rows.last?.status?.warning == slots.reason)
         try await host.pool.configure(maximumConcurrentJobs: 1)
         try await host.pool.withSlot {
             let failure = await #expect(throws: HostAvailability.self) {
@@ -6730,7 +6730,7 @@ struct HostPairingTests {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let settings = HostSettingsModel(installation: HostInstallation(homeDirectory: root), managedMacs: macs, installedXcodes: { [] })
-        let window = DashboardWindowModel(settings: settings, pane: .managedMac(mac.id))
+        let window = serviceWindow(settings, pane: .managedMac(mac.id))
         let pane = try #require(window.panes?.runner(mac.id))
         pane.remove()
         try await waitUntil { !pane.isRemoving }
@@ -6739,9 +6739,9 @@ struct HostPairingTests {
         #expect(macs.message?.contains("Managed could not remove the pairing") == true)
         window.pane = .settings(.overview)
         macs.reload()
-        #expect(window.pairing.removalNotice?.contains("In Settings on Managed, turn on Host and choose Stop Management.") == true)
-        window.pairing.dismissRemovalNotice()
-        #expect(window.pairing.removalNotice == nil)
+        #expect(window.noticePairing.removalNotice?.contains("In Settings on Managed, turn on Host and choose Stop Management.") == true)
+        window.noticePairing.dismissRemovalNotice()
+        #expect(window.noticePairing.removalNotice == nil)
         #expect(macs.message?.contains("Managed could not remove the pairing") == true)
         #expect(management.manager?.id == mac.id)
 

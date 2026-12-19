@@ -653,7 +653,7 @@ struct RunsView: View {
                 }
                 Spacer()
                 if job.task == nil {
-                    Button("Run Again…") { present(job.plan) }
+                    Button("Run Again…") { present(job.plan) }.disabled(manager.managedBy != nil)
                     Button("Dismiss") {
                         jobs.dismiss(job)
                         if browser.selection == .submitted(.mac(job.id)) { browser.selection = .none }
@@ -679,6 +679,10 @@ struct RunsView: View {
 
     var body: some View {
         VStack(spacing: 0) {
+            if let host = manager.managedBy {
+                Text("This Mac shows its own runs. View and start runs for the group on \(host).")
+                    .foregroundStyle(.secondary).padding()
+            }
             if !pending.isEmpty {
                 ScrollView {
                     ForEach(pending, content: pendingJob)
@@ -826,6 +830,7 @@ struct RunsView: View {
                 } else {
                     ContentUnavailableView("No matching runs", systemImage: "play.rectangle",
                         description: browser.source == .github ? Text("Change the filters or refresh to check GitHub. \(range)") :
+                            manager.managedBy != nil ? Text("Change the filters to see other runs. \(range)") :
                             Text("Change the filters or press ⌘N to start a run. \(range)"))
                 }
             }.frame(minWidth: 290, maxWidth: .infinity, maxHeight: .infinity)
@@ -947,7 +952,8 @@ struct RunsView: View {
                 }
             }
             let job = jobs.jobs.first { $0.id == run.id }
-            RunResultsView(run: run, submitter: manager.submitterID, job: job, result: browser.results[run.id], rerun: present)
+            RunResultsView(run: run, submitter: manager.submitterID, job: job, result: browser.results[run.id],
+                           rerun: manager.managedBy == nil ? present : nil)
         }.formStyle(.grouped).textSelection(.enabled)
     }
 }

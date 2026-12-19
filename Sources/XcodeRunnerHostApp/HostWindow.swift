@@ -43,6 +43,7 @@ enum HostPane: Hashable {
 
 extension ManagerSource {
     var name: String { remoteHost?.name ?? HostPane.macName }
+    var managedBy: String? { localSettings?.management.manager?.name }
     var pairingID: HostPairing.ID? { remoteHost?.id }
 
     var remoteHost: PairedMac? {
@@ -73,9 +74,9 @@ extension ManagerSource {
         }
     }
 
-    func macPane(removed: @escaping @MainActor () -> Void) -> MacPaneModel {
+    func macPane(local: MacPaneModel?, removed: @escaping @MainActor () -> Void) -> MacPaneModel {
         switch self {
-        case .local(let settings): MacPaneModel(settings: settings)
+        case .local(let settings): local ?? MacPaneModel(settings: settings)
         case .remote(let hosts, let host): MacPaneModel(macs: hosts, id: host.id, removed: removed)
         }
     }
@@ -193,14 +194,6 @@ extension ManagerSource {
         guard case .remote = self else { return nil }
         return managedMacs.paneMessage
     }
-}
-
-@MainActor
-func makeHostWindowController(settings: HostSettingsModel) -> NSWindowController {
-    makePaneWindowController(
-        content: DashboardSplitViewController(model: DashboardWindowModel(settings: settings)),
-        autosaveName: "XcodeHomeRunnerDashboard"
-    )
 }
 
 #if DEBUG

@@ -74,6 +74,7 @@ final class DashboardJobs: NSObject {
     private(set) var jobs: [DashboardJob] = []
     private(set) var indexRevision = 0
     @ObservationIgnored var notifications: RunNotifications?
+    weak var localService: HostManagement?
 
     override init() {
         super.init()
@@ -106,8 +107,9 @@ final class DashboardJobs: NSObject {
     }
 
     func keepJobs(for host: PairedMac?) {
-        removeJobs { $0.host.id != host?.id && $0.task == nil }
-        for job in jobs where job.host.id != host?.id {
+        let local = localService?.hostID
+        removeJobs { $0.id.dashboard != local && $0.id.dashboard != host?.id && $0.task == nil }
+        for job in jobs where job.id.dashboard != local && job.id.dashboard != host?.id {
             job.stop()
             Task { [weak self] in
                 await job.finish()
@@ -612,7 +614,7 @@ struct RunResultsView: View {
     let submitter: UUID
     let job: DashboardJob?
     let result: RunResults?
-    let rerun: (RunPlan) -> Void
+    let rerun: ((RunPlan) -> Void)?
     private var local: LocalRun? { result?.local }
     private var error: String? { result?.error }
 
@@ -624,7 +626,7 @@ struct RunResultsView: View {
             if run.id.dashboard != submitter {
                 Text("Logs and result files stay on \(run.submittingMac(for: submitter)).").foregroundStyle(.secondary)
             } else {
-                if let plan = job?.plan ?? local?.plan, job?.task == nil {
+                if let rerun, let plan = job?.plan ?? local?.plan, job?.task == nil {
                     Button("Run Again…", systemImage: "arrow.clockwise") { rerun(plan) }
                 }
                 if let job {

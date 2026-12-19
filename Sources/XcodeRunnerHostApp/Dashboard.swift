@@ -38,10 +38,10 @@ struct RunMenu {
         return inProgress.isEmpty ? .idle : .active
     }
 
-    @MainActor init(jobs: [DashboardJob], pairingID: HostPairing.ID?) {
+    @MainActor init(jobs: [DashboardJob], pairingID: HostPairing.ID?, localID: UUID?) {
         var active: [Item] = []
         var unopened: [Item] = []
-        for job in jobs where job.id.dashboard == pairingID && job.plan.action != .archive {
+        for job in jobs where (job.id.dashboard == pairingID || job.id.dashboard == localID) && job.plan.action != .archive {
             guard job.task != nil || job.isUnopenedFailure else { continue }
             let item = Item(id: job.id, title: job.title, status: job.status)
             if job.isUnopenedFailure { unopened.append(item) }
@@ -76,7 +76,7 @@ struct RunMenu {
 }
 
 extension PairedMacs {
-    var runMenu: RunMenu { RunMenu(jobs: dashboardJobs.jobs, pairingID: dashboardHost?.id) }
+    var runMenu: RunMenu { RunMenu(jobs: dashboardJobs.jobs, pairingID: dashboardHost?.id, localID: dashboardJobs.localService?.hostID) }
 
     func observeStatusButton(_ button: NSButton) -> PortableObservationTracking.Token {
         withPortableContinuousObservation { [weak self, weak button] _ in
@@ -91,6 +91,73 @@ extension PairedMacs {
     }
 }
 
+@MainActor @Observable
+final class DashboardLogin {
+    private(set) var enabled = false
+    let setup = ThisMacSetup.forSheet(role: .manager)
+
+    // macOS uses notRegistered both on first launch and after the person removes the login item.
+    private static let didSetUpLoginItem = "didSetUpDashboardLoginItem"
+
+    /// A Mac promoted to a host starts from its LaunchAgent. An old dashboard login item can still open this copy.
+    static func retireLoginItemForHost() {
+        guard UserDefaults.standard.bool(forKey: didSetUpLoginItem) else { return }
+        let service = SMAppService.mainApp
+        let status = service.status
+        guard status == .enabled || status == .requiresApproval else { return }
+        do { try service.unregister() } catch {
+            NSLog("Could not remove the dashboard login item: %@", error.localizedDescription)
+        }
+    }
+
+    func setUpLoginItem() {
+        guard !UserDefaults.standard.bool(forKey: Self.didSetUpLoginItem) else { return }
+        do {
+            try registerLoginItemIfNeeded()
+            UserDefaults.standard.set(true, forKey: Self.didSetUpLoginItem)
+        } catch {
+            NSLog("Could not register the dashboard to open at login: %@", error.localizedDescription)
+        }
+    }
+
+    func refreshLoginItem() {
+        enabled = SMAppService.mainApp.status == .enabled
+    }
+
+    private func registerLoginItemIfNeeded() throws {
+        switch SMAppService.mainApp.status {
+        case .enabled, .requiresApproval: break
+        default: try SMAppService.mainApp.register()
+        }
+    }
+
+    func changeOpenAtLogin(_ open: Bool) {
+        let service = SMAppService.mainApp
+        do {
+            if open {
+                try registerLoginItemIfNeeded()
+                if service.status == .requiresApproval { SMAppService.openSystemSettingsLoginItems() }
+            } else {
+                try service.unregister()
+            }
+            UserDefaults.standard.set(true, forKey: Self.didSetUpLoginItem)
+        } catch {
+            NSApp.presentError(error)
+        }
+        refreshLoginItem()
+    }
+}
+
+@MainActor
+struct DashboardLoginToggle: View {
+    let login: DashboardLogin
+
+    var body: some View {
+        Toggle("Open dashboard at login", isOn: Binding(get: { login.enabled }, set: login.changeOpenAtLogin))
+            .onAppear { login.refreshLoginItem() }
+    }
+}
+
 /// The app opened without a host: a menu bar item and a window that show the host paired with this Mac.
 ///
 /// It creates no runner folders or execution pool, registers no runners, and keeps only its pairing in the Keychain.
@@ -99,10 +166,7 @@ extension PairedMacs {
 final class Dashboard: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenuItemValidation {
     private let pairing: PairedMacs
     private var windowController: NSWindowController?
-    private var settingsWindow: NSWindow?
-    private lazy var openAtLogin = NSButton(
-        checkboxWithTitle: "Open dashboard at login", target: self, action: #selector(changeOpenAtLogin(_:))
-    )
+    private lazy var login = DashboardLogin()
     private var content: DashboardSplitViewController? { windowController?.contentViewController as? DashboardSplitViewController }
     private var statusItem: NSStatusItem?
     /// Shows the most recent status when the menu opens.
@@ -119,7 +183,7 @@ final class Dashboard: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenuIt
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        setUpLoginItem()
+        login.setUpLoginItem()
         installMainMenu()
         installStatusItem()
         pairing.start()
@@ -156,10 +220,8 @@ final class Dashboard: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenuIt
 
     private func showWindow(_ select: ((DashboardSplitViewController) -> Void)?) {
         if windowController == nil {
-            windowController = makePaneWindowController(
-                content: DashboardSplitViewController(model: DashboardWindowModel(pairing: pairing)),
-                autosaveName: "XcodeHomeRunnerDashboard"
-            )
+            let model = DashboardWindowModel(pairing: pairing, login: login)
+            windowController = makePaneWindowController(content: DashboardSplitViewController(model: model), autosaveName: model.autosaveName)
             NotificationCenter.default.addObserver(
                 self, selector: #selector(windowWillClose(_:)), name: NSWindow.willCloseNotification,
                 object: windowController?.window
@@ -178,87 +240,15 @@ final class Dashboard: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenuIt
     }
 
     @objc private func windowWillClose(_ notification: Notification) {
-        let windows = [windowController?.window, settingsWindow].compactMap { $0 }
-        let closing = notification.object as? NSWindow
-        if !windows.contains(where: { $0 !== closing && $0.isVisible }) {
-            NSApplication.shared.setActivationPolicy(.accessory)
-        }
-    }
-
-    // macOS uses notRegistered both on first launch and after the person removes the login item.
-    private static let didSetUpLoginItem = "didSetUpDashboardLoginItem"
-
-    /// A Mac promoted to a host starts from its LaunchAgent. An old dashboard login item can still open this copy.
-    static func retireLoginItemForHost() {
-        guard UserDefaults.standard.bool(forKey: didSetUpLoginItem) else { return }
-        let service = SMAppService.mainApp
-        let status = service.status
-        guard status == .enabled || status == .requiresApproval else { return }
-        do { try service.unregister() } catch {
-            NSLog("Could not remove the dashboard login item: %@", error.localizedDescription)
-        }
-    }
-
-    private func setUpLoginItem() {
-        guard !UserDefaults.standard.bool(forKey: Self.didSetUpLoginItem) else { return }
-        do {
-            try registerLoginItemIfNeeded()
-            UserDefaults.standard.set(true, forKey: Self.didSetUpLoginItem)
-        } catch {
-            NSLog("Could not register the dashboard to open at login: %@", error.localizedDescription)
-        }
+        NSApplication.shared.setActivationPolicy(.accessory)
     }
 
     func applicationDidBecomeActive(_ notification: Notification) {
-        if settingsWindow?.isVisible == true { refreshLoginItem() }
-    }
-
-    private func refreshLoginItem() {
-        openAtLogin.state = SMAppService.mainApp.status == .enabled ? .on : .off
-    }
-
-    private func registerLoginItemIfNeeded() throws {
-        switch SMAppService.mainApp.status {
-        case .enabled, .requiresApproval: break
-        default: try SMAppService.mainApp.register()
-        }
-    }
-
-    @objc private func changeOpenAtLogin(_ sender: NSButton) {
-        let service = SMAppService.mainApp
-        do {
-            if sender.state == .on {
-                try registerLoginItemIfNeeded()
-                if service.status == .requiresApproval { SMAppService.openSystemSettingsLoginItems() }
-            } else {
-                try service.unregister()
-            }
-            UserDefaults.standard.set(true, forKey: Self.didSetUpLoginItem)
-        } catch {
-            NSApp.presentError(error)
-        }
-        refreshLoginItem()
+        login.refreshLoginItem()
     }
 
     @objc private func showSettings(_ sender: Any?) {
-        if settingsWindow == nil {
-            let stack = NSStackView(views: [openAtLogin])
-            stack.edgeInsets = NSEdgeInsets(top: 20, left: 24, bottom: 20, right: 24)
-            let window = NSWindow(contentRect: NSRect(origin: .zero, size: stack.fittingSize),
-                                  styleMask: [.titled, .closable], backing: .buffered, defer: false)
-            window.title = "Dashboard Settings"
-            window.contentView = stack
-            window.isReleasedWhenClosed = false
-            window.center()
-            settingsWindow = window
-            NotificationCenter.default.addObserver(
-                self, selector: #selector(windowWillClose(_:)), name: NSWindow.willCloseNotification, object: window
-            )
-        }
-        refreshLoginItem()
-        NSApp.setActivationPolicy(.regular)
-        NSApp.activate()
-        settingsWindow?.makeKeyAndOrderFront(nil)
+        showWindow { $0.selectSettings(sender) }
     }
 
     private func installStatusItem() {
@@ -285,12 +275,11 @@ final class Dashboard: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenuIt
                     .withSymbolConfiguration(.init(paletteColors: [connection.tint]))
             }
         } else {
-            statusMenu.addItem(withTitle: "Open Dashboard…", action: #selector(showHost(_:)), keyEquivalent: "").target = self
+            statusMenu.addItem(withTitle: "Open XcodeHomeRunner…", action: #selector(showHost(_:)), keyEquivalent: "").target = self
         }
         pairing.runMenu.addItems(to: statusMenu, target: self, action: #selector(showMenuRun(_:)))
         statusMenu.addItem(.separator())
         pairing.dashboardJobs.notifications?.addMenu(to: statusMenu)
-        statusMenu.addItem(withTitle: "Settings…", action: #selector(showSettings(_:)), keyEquivalent: ",").target = self
         statusMenu.addItem(.separator())
         statusMenu.addItem(
             withTitle: "Quit XcodeHomeRunner", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"
@@ -442,6 +431,7 @@ enum DashboardPage: Hashable {
 /// The host ID invalidates the displayed controller when a command changes the pairing.
 struct DashboardPane: Hashable {
     let host: HostPairing.ID?
+    let localRunner: UUID?
     let pane: DashboardPage
 }
 
@@ -455,7 +445,7 @@ final class DashboardWindowModel {
     private(set) var runnerSamples: [RunnerMacStatus]?
     private var inventorySession: UUID?
     private(set) var inventoryFailure: String?
-    @ObservationIgnored var addRunner: () -> Void = {}
+    @ObservationIgnored var addRunner: @MainActor () -> Void = {}
     @ObservationIgnored private var pairingObservation: WindowObservation?
     @ObservationIgnored private var windowObservation: WindowObservation?
     @ObservationIgnored private var location: ManagerSource.Location?
@@ -463,32 +453,121 @@ final class DashboardWindowModel {
     private let managerSettings = RefreshTask()
     private let history = RefreshTask()
 
-    init(settings: HostSettingsModel, pane: HostPane? = nil) {
-        pairing = settings.managedMacs
-        self.pane = pane.map(DashboardPage.settings) ?? .runs
-        use(.local(settings))
+    let login: DashboardLogin?
+    let service: HostSettingsModel?
+    private let localPane: MacPaneModel?
+    private let localSlots = RefreshTask()
+    let autosaveName = "XcodeHomeRunnerDashboard"
+    @ObservationIgnored var pairHost: @MainActor () -> Void = {}
+
+    private enum Destination {
+        case automatic
+        case local
+        case paired(UUID)
     }
 
-    init(pairing: PairedMacs, pane: HostPane? = nil) {
+    private var destination = Destination.automatic
+    private var managementID: UUID?
+
+    init(pairing: PairedMacs, service: HostSettingsModel? = nil, login: DashboardLogin? = nil, pane: HostPane? = nil) {
         self.pairing = pairing
+        self.service = service
+        self.login = login
+        localPane = service.map(MacPaneModel.init(settings:))
         self.pane = pane.map(DashboardPage.settings) ?? .runs
-        pairingObservation = WindowObservation { [weak self, pairing] in
-            guard let self, manager?.remoteHost != pairing.dashboardHost else { return }
-            stopReads()
-            runnerSamples = nil
-            inventorySession = nil
-            inventoryFailure = nil
-            browser = RunBrowser()
-            use(pairing.dashboardHost.map { .remote(pairing, $0) })
+        pairing.dashboardJobs.localService = service?.management
+        pairingObservation = WindowObservation { [weak self] in self?.updateManager() }
+    }
+
+    var noticePairing: PairedMacs {
+        if pairing.removalNotice != nil { return pairing }
+        return manager?.localSettings?.managedMacs ?? pairing
+    }
+
+    private var matchingRunner: UUID? {
+        guard let service, let host = pairing.dashboardHost else { return nil }
+        return pairing.macsManaged(by: host.id).localRunner(service.management)
+    }
+
+    var canPairHost: Bool { service == nil || service?.management.manager != nil }
+    var showingPairedHost: Bool { manager?.remoteHost != nil }
+
+    func showPairedHost() {
+        guard let host = pairing.dashboardHost else { return }
+        destination = .paired(host.id)
+        updateManager()
+        pane = .runs
+    }
+
+    func showThisMac() {
+        guard service != nil else { return }
+        destination = .local
+        updateManager()
+        pane = .settings(.mac)
+    }
+
+    func showSubmitter(_ id: UUID) -> Bool {
+        if service?.management.hostID == id {
+            destination = .local
+        } else if pairing.dashboardHost?.id == id {
+            destination = .paired(id)
+        } else {
+            return false
+        }
+        updateManager()
+        return true
+    }
+
+    private func updateManager() {
+        let host = pairing.dashboardHost
+        if managementID != service?.management.manager?.id {
+            managementID = service?.management.manager?.id
+            destination = .automatic
+        }
+        let runner = matchingRunner
+        let remote: Bool
+        switch destination {
+        case .automatic: remote = service == nil || runner != nil
+        case .local: remote = false
+        case .paired(let id):
+            guard host?.id == id else {
+                destination = .automatic
+                updateManager()
+                return
+            }
+            remote = true
+        }
+        let source: ManagerSource? = remote ? host.map { .remote(pairing, $0) } : service.map(ManagerSource.local)
+        let localRunner = remote ? runner : nil
+        guard manager?.remoteHost != source?.remoteHost || (manager == nil) != (source == nil) ||
+              panes?.localRunner != localRunner else { return }
+        let wasLocal = showingThisMac
+        stopReads()
+        localSlots.stop()
+        runnerSamples = nil
+        inventorySession = nil
+        inventoryFailure = nil
+        browser = RunBrowser()
+        panes = source.map { source in
+            WindowPanes(manager: source, localPane: localPane, localRunner: localRunner,
+                        addRunner: { [weak self] in self?.addRunner() }, select: { [weak self] in self?.pane = $0 })
+        }
+        if wasLocal, let localRunner { pane = .settings(.managedMac(localRunner)) }
+        if wasLocal, !remote { pane = .settings(.mac) }
+        if windowObservation != nil { startLocalSlots() }
+    }
+
+    private var showingThisMac: Bool {
+        switch pane {
+        case .settings(.mac): service != nil && !showingPairedHost
+        case .settings(.managedMac(let id)): panes?.localRunner == id
+        default: false
         }
     }
 
-    let autosaveName = "XcodeHomeRunnerDashboard"
-
-    private func use(_ manager: ManagerSource?) {
-        panes = manager.map { source in
-            WindowPanes(manager: source, addRunner: { [weak self] in self?.addRunner() },
-                        select: { [weak self] in self?.pane = $0 })
+    private func startLocalSlots() {
+        if let service, panes?.localRunner != nil {
+            localSlots.poll { _ = await service.readRunnerSlots() }
         }
     }
 
@@ -496,11 +575,19 @@ final class DashboardWindowModel {
 
     func start() {
         guard windowObservation == nil else { return }
+        if pairing.dashboardUpdates == nil {
+            managerSettings.poll { [pairing] in
+                if let host = pairing.dashboardHost { await pairing.refresh(host.id) }
+            }
+        }
+        startLocalSlots()
         windowObservation = WindowObservation { [weak self] in self?.updateReads() }
     }
 
     func stop() {
         windowObservation = nil
+        localSlots.stop()
+        managerSettings.stop()
         stopReads()
     }
 
@@ -510,7 +597,6 @@ final class DashboardWindowModel {
         panes?.stop()
         browser.stop()
         capacity.stop()
-        managerSettings.stop()
         history.stop()
     }
 
@@ -546,7 +632,6 @@ final class DashboardWindowModel {
 
     private func updateReads() {
         guard let manager, let panes else { return }
-        let host = manager.remoteHost
         guard manager.isCurrent else { return }
         defer {
             if shownPane == .runs { browser.start(manager: manager, jobs: pairing.dashboardJobs) }
@@ -554,6 +639,11 @@ final class DashboardWindowModel {
         }
         guard let address = manager.location else {
             if location != nil { stopReads() }
+            if let id = panes.localRunner, settingsPane == .managedMac(id) {
+                panes.select(.managedMac(id))
+            } else {
+                panes.select(nil)
+            }
             if let message = connectionFailure {
                 inventoryFailure = message
                 browser.failure = message
@@ -563,10 +653,6 @@ final class DashboardWindowModel {
         if address != location {
             stopReads()
             location = address
-            // The embedded dashboard has no menu bar status reader.
-            if let host, pairing.dashboardUpdates == nil {
-                managerSettings.poll { [pairing] in await pairing.refresh(host.id) }
-            }
             capacity.poll { [weak self] in
                 do {
                     try await manager.readCapacity(showSamples: { self?.runnerSamples = $0 },
@@ -585,6 +671,7 @@ final class DashboardWindowModel {
 
     func refresh() {
         (pairing.dashboardUpdates ?? managerSettings).refresh()
+        localSlots.refresh()
         capacity.refresh()
         panes?.refreshRunners()
         history.refresh()
@@ -601,7 +688,19 @@ final class DashboardWindowModel {
 
     func inventory(for host: UUID?) -> [RunnerMacStatus]? {
         guard let manager, manager.pairingID == host else { return nil }
-        return manager.inventory(samples: runnerSamples, session: inventorySession, failed: inventoryFailure != nil)
+        var inventory = manager.inventory(samples: runnerSamples, session: inventorySession, failed: inventoryFailure != nil)
+        if let service, let id = panes?.localRunner, let index = inventory?.firstIndex(where: { $0.id == id }) {
+            inventory?[index] = RunnerMacStatus(id: id, name: service.management.name, slots: service.runnerSlots, publicVM: service.publicVM)
+        }
+        return inventory
+    }
+
+    func runnerActivity(_ id: UUID, sample: RunnerMacStatus?, managed: any MacList) -> RunnerActivity {
+        if id == panes?.localRunner, let service {
+            return RunnerActivity(sample: sample, report: HostSettingsReport(service))
+        }
+        let runner = managed.listedMacs.first { $0.id == id }
+        return managed.runnerActivity(of: id, sample: sample ?? runner.map { managed.runnerStatus(of: $0) })
     }
 
     var runnerHistory: RunReport {
@@ -619,7 +718,7 @@ final class DashboardWindowModel {
         let managed = manager.managedMacs
         let live = inventory(for: manager.pairingID)
         let activity = manager.activity(sample: live?.first)
-        func pane(_ page: DashboardPage) -> DashboardPane { DashboardPane(host: manager.pairingID, pane: page) }
+        func pane(_ page: DashboardPage) -> DashboardPane { DashboardPane(host: manager.pairingID, localRunner: panes?.localRunner, pane: page) }
         var general = [SidebarRow(pane: pane(.runs), title: "Runs", icon: .symbol("play.rectangle"))]
         for item in [HostPane.environments, .overview] {
             general.append(SidebarRow(pane: pane(.settings(item)), title: item.title(in: manager), icon: item.icon))
@@ -628,17 +727,17 @@ final class DashboardWindowModel {
             name: manager.name, activity: activity, managed: managed, pane: { pane(.settings($0)) }
         ) { mac in
             let sample = live?.first { $0.id == mac.id }
-            guard managed.relayIsOnline || (sample != nil && inventoryFailure == nil) else {
+            guard mac.id == panes?.localRunner || managed.relayIsOnline || (sample != nil && inventoryFailure == nil) else {
                 return RunnerActivity(sample: nil, report: nil, connection: activity.connection)
             }
-            return managed.runnerActivity(of: mac.id, sample: sample ?? managed.runnerStatus(of: mac))
+            return runnerActivity(mac.id, sample: sample, managed: managed)
         }
     }
 
-    var selectedPane: DashboardPane? { manager.map { DashboardPane(host: $0.pairingID, pane: shownPane) } }
+    var selectedPane: DashboardPane? { manager.map { DashboardPane(host: $0.pairingID, localRunner: panes?.localRunner, pane: shownPane) } }
 
     func containsPane(_ key: DashboardPane) -> Bool {
-        guard let manager, key.host == manager.pairingID else { return false }
+        guard let manager, key.host == manager.pairingID, key.localRunner == panes?.localRunner else { return false }
         if case .settings(.managedMac(let id)) = key.pane {
             return manager.managedMacs.listedMacs.contains { $0.id == id }
         }
@@ -659,11 +758,10 @@ final class DashboardWindowModel {
 @MainActor
 final class DashboardSplitViewController: PaneSplitViewController, NavigationStackControllerDelegate, NSSearchFieldDelegate {
     private var pairing: PairedMacs { model.pairing }
-    private let canPairHost: @MainActor () -> Bool
 
-    init(model: DashboardWindowModel, canPairHost: @escaping @MainActor () -> Bool = { true }) {
-        self.canPairHost = canPairHost
+    override init(model: DashboardWindowModel) {
         super.init(model: model)
+        model.pairHost = { [weak self] in self?.showMacOnDashboard(nil) }
         model.addRunner = { [weak self] in self?.addRunner() }
     }
 
@@ -694,7 +792,7 @@ final class DashboardSplitViewController: PaneSplitViewController, NavigationSta
 
     override func makePaneViewController() -> NSViewController {
         guard let panes = model.panes else {
-            return NoMacsViewController(pairing: pairing, canPairHost: canPairHost) { [weak self] in self?.showMacOnDashboard(nil) }
+            return NoMacsViewController(model: model)
         }
         let manager = panes.manager
         switch model.shownPane {
@@ -707,7 +805,7 @@ final class DashboardSplitViewController: PaneSplitViewController, NavigationSta
             runStack = stack
             resetOnArrival = false
             return stack
-        case .settings(.overview): return OverviewViewController(model: panes.overview)
+        case .settings(.overview): return OverviewViewController(model: panes.overview, window: model)
         case .settings(.repositories(let scope)): return OverviewViewController(model: panes.repositories(scope))
         case .settings(.mac): return MacViewController(model: panes.mac)
         case .settings(.managedMac(let id)): return MacViewController(model: panes.runner(id))
@@ -738,7 +836,7 @@ final class DashboardSplitViewController: PaneSplitViewController, NavigationSta
 
     // Both pages are on screen during a swipe, so the window owns the one draft for either page.
     private func presentRun(_ plan: RunPlan) {
-        guard let manager = model.manager, let runs, runSheet == nil else { return }
+        guard let manager = model.manager, manager.managedBy == nil, let runs, runSheet == nil else { return }
         // Dismissal can deliver didEndSheet synchronously, so select the new run first.
         let archive = ArchiveModel(manager: manager)
         let sheet = NSHostingController(rootView: NewRunView(plan: plan, archive: archive, archived: { [weak self] id in
@@ -763,8 +861,8 @@ final class DashboardSplitViewController: PaneSplitViewController, NavigationSta
     }
 
     func openRun(_ id: HostRun.ID?) {
-        guard let manager = model.manager else { return }
-        if let id, id.dashboard != manager.submitterID { return }
+        if let id, !model.showSubmitter(id.dashboard) { return }
+        guard model.manager != nil else { return }
         model.browser.showSubmission(id.map(RunBrowser.ID.mac))
         showRuns()
     }
@@ -933,6 +1031,7 @@ final class DashboardSplitViewController: PaneSplitViewController, NavigationSta
         forward.isEnabled = navigation?.canGoForward == true
         refresh.isHidden = host == nil || (navigation == nil && model.shownPane != .settings(.runners))
         newRun.isHidden = runs == nil
+        newRun.isEnabled = host?.managedBy == nil
         filter.isHidden = runs == nil || back.isEnabled
         search.isHidden = filter.isHidden
         let query = runs?.search ?? ""
@@ -973,7 +1072,7 @@ final class DashboardSplitViewController: PaneSplitViewController, NavigationSta
         case #selector(goBack): back.isEnabled
         case #selector(goForward): forward.isEnabled
         case #selector(refreshPage): !refresh.isHidden && refresh.isEnabled
-        case #selector(startRun): !newRun.isHidden && runSheet == nil
+        case #selector(startRun): !newRun.isHidden && newRun.isEnabled && runSheet == nil
         case #selector(findRuns): !search.isHidden
         default: super.validateMenuItem(item)
         }
@@ -986,8 +1085,12 @@ final class DashboardSplitViewController: PaneSplitViewController, NavigationSta
     static func forwardCommand() -> NSMenuItem { .init(title: "Forward", action: #selector(goForward), keyEquivalent: "]") }
 
     override var windowCommands: [NSMenuItem] {
-        return super.windowCommands + [Self.newRunCommand(), Self.refreshCommand(), Self.findCommand(), Self.backCommand(), Self.forwardCommand()]
+        let settings = NSMenuItem(title: "Settings…", action: #selector(selectSettings), keyEquivalent: ",")
+        return super.windowCommands + [settings, Self.newRunCommand(), Self.refreshCommand(), Self.findCommand(),
+                                       Self.backCommand(), Self.forwardCommand()]
     }
+
+    @objc func selectSettings(_ sender: Any?) { model.pane = .settings(.overview) }
 
     func showRuns() {
         model.pane = .runs
@@ -996,7 +1099,7 @@ final class DashboardSplitViewController: PaneSplitViewController, NavigationSta
     }
 
     @objc func showMacOnDashboard(_ sender: Any?) {
-        guard canPairHost(), !isAddingMac, pairing.macs.isEmpty else { return }
+        guard model.canPairHost, !isAddingMac, pairing.macs.isEmpty else { return }
         presentAddMacSheet(for: pairing) { [model] _ in model.pane = .runs }
     }
 
@@ -1009,9 +1112,8 @@ final class DashboardSplitViewController: PaneSplitViewController, NavigationSta
 /// The dashboard's pane while it shows no host.
 @MainActor
 final class NoMacsViewController: NSHostingController<NoMacsView> {
-    /// - Parameter addMac: Pairs the dashboard with a Mac that runs a host.
-    init(pairing: PairedMacs, canPairHost: @escaping @MainActor () -> Bool, addMac: @escaping @MainActor () -> Void) {
-        super.init(rootView: NoMacsView(pairing: pairing, canPairHost: canPairHost, addMac: addMac, removal: PairingRemoval()))
+    init(model: DashboardWindowModel) {
+        super.init(rootView: NoMacsView(pairing: model.pairing, login: model.login, addMac: model.pairHost))
         sizingOptions = []
     }
 
@@ -1040,40 +1142,49 @@ final class PairingRemoval {
 @MainActor
 struct NoMacsView: View {
     let pairing: PairedMacs
-    let canPairHost: @MainActor () -> Bool
+    let login: DashboardLogin?
     let addMac: @MainActor () -> Void
 
-    let removal: PairingRemoval
 
     var body: some View {
         ContentUnavailableView {
             Label(pairing.hasLegacyHosts ? "Choose Your Host" : "No Paired Host", systemImage: "desktopcomputer")
         } description: {
             if let recovery = pairing.legacyHostMessage { Text(recovery) }
-            else if canPairHost() {
+            else {
                 Text("On the host Mac, open XcodeHomeRunner → Settings → Dashboards and choose Allow Dashboard…")
                 Text("Within five minutes, choose Pair Host here. Check the code on both Macs, then select Runs and click + in the toolbar.")
             }
-            else { Text("Open Settings to manage the runners on this host.") }
             if let message = pairing.paneMessage { ErrorText(message) }
         } actions: {
             if pairing.hasLegacyHosts {
-                Menu(!removal.checking ? "Disconnect Host…" : "Checking runs…") {
-                    ForEach(pairing.macs) { mac in
-                        Button("\(mac.name) (\(mac.id.uuidString))") { removal.check(mac, in: pairing) }
-                    }
-                }
-                .disabled(removal.checking || pairing.isDisconnectingLegacyHost)
-                .confirmationDialog("Disconnect \(removal.confirmation?.mac.name ?? "Host")?", isPresented: Binding(
-                    get: { removal.confirmation != nil }, set: { if !$0 { removal.confirmation = nil } }
-                ), presenting: removal.confirmation) { confirmation in
-                    Button("Disconnect", role: .destructive) { Task { await pairing.remove(confirmation.mac.id) } }
-                } message: { confirmation in
-                    Text(confirmation.message)
-                }
-            } else if canPairHost(), pairing.macs.isEmpty {
+                DisconnectHostMenu(pairing: pairing)
+            } else if pairing.macs.isEmpty {
                 Button("Pair Host…", action: addMac).buttonStyle(.borderedProminent)
             }
+            if let login { DashboardLoginToggle(login: login) }
+        }
+    }
+}
+
+@MainActor
+struct DisconnectHostMenu: View {
+    let pairing: PairedMacs
+    @State private var removal = PairingRemoval()
+
+    var body: some View {
+        Menu(!removal.checking ? "Disconnect Host…" : "Checking runs…") {
+            ForEach(pairing.macs) { mac in
+                Button("\(mac.name) (\(mac.id.uuidString))") { removal.check(mac, in: pairing) }
+            }
+        }
+        .disabled(removal.checking || pairing.isDisconnectingLegacyHost)
+        .confirmationDialog("Disconnect \(removal.confirmation?.mac.name ?? "Host")?", isPresented: Binding(
+            get: { removal.confirmation != nil }, set: { if !$0 { removal.confirmation = nil } }
+        ), presenting: removal.confirmation) { confirmation in
+            Button("Disconnect", role: .destructive) { Task { await pairing.remove(confirmation.mac.id) } }
+        } message: { confirmation in
+            Text(confirmation.message)
         }
     }
 }

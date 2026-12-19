@@ -367,63 +367,6 @@ final class OverviewModel: PaneSaving {
 
     // MARK: Other Macs
 
-    var managedMacCount: Int { manager.managedMacs.listedMacs.count }
-
     /// Pairs the Mac with a Mac for it to manage.
     func addManagedMac() { pairManagedMac() }
-
-    /// This Mac's pairings with the Macs that manage and show it. Another Mac's pairings are changed on that Mac.
-    var management: HostManagement? {
-        manager.localSettings?.management
-    }
-
-    // MARK: Roles
-
-    /// Whether this Mac is a host, which signs in to GitHub and registers runners for itself and the Macs that it
-    /// manages. It is none once a host on another Mac manages it, or while it waits for one. A host on a dashboard
-    /// has no roles here, because they are changed on that Mac.
-    var isHost: Bool? {
-        guard let management else { return nil }
-        return management.manager == nil && management.pairingWindow?.role != .manager
-    }
-
-    /// Whether this Mac can stop being a host now. A Mac that manages Macs cannot, and one wait for a Mac runs at a
-    /// time.
-    var canStopHosting: Bool {
-        guard let settings = manager.localSettings else { return false }
-        return settings.canAllowManagement && settings.management.pairingWindow == nil
-    }
-
-    /// Waits for a host on another Mac to pair with this Mac and manage it.
-    func stopHosting() {
-        guard canStopHosting else { return }
-        management?.allowManagement()
-    }
-
-    /// Makes this Mac a host again: it stops waiting for a host, or ends its management by one.
-    func becomeHost() {
-        guard let management else { return }
-        if management.manager != nil { management.stopManagement() } else { management.cancelPairing() }
-    }
-
-    /// Whether this Mac is a runner, which takes jobs. A host that is none still registers the runners of the Macs
-    /// that it manages.
-    var isRunner: Bool? {
-        manager.localSettings.map { !$0.isPaused }
-    }
-
-    /// Resumes or pauses this Mac, which starts or stops its runner services without changing their registrations.
-    func setRunner(_ isRunner: Bool) {
-        manager.localSettings?.setPaused(!isRunner)
-    }
-
-    /// Why this Mac did not pause or resume.
-    var runnerError: String? {
-        manager.localSettings?.pauseError
-    }
-
-    /// What this Mac's last changes to the Macs that it manages left to tell.
-    var managedMacsMessage: String? {
-        manager.localSettings?.managedMacs.paneMessage
-    }
 }
