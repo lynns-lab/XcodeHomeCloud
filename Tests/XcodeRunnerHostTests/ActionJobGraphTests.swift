@@ -312,7 +312,5 @@ struct ActionJobGraphTests {
         #expect(details.selectedJob?.name == "Renamed")
         #expect(details.selectedDependencies == nil)
         #expect(details.dependencies?.notice == "Dependencies are unavailable. GitHub couldn’t find the workflow file at this commit.")
-        await details.watch { _ in .actionJobs(jobs, dependencies: .unavailable(GitHubClient.WorkflowFailure.unavailable.rawValue)) }
-        #expect(details.dependencies?.notice == "Dependencies are unavailable. The manager couldn’t read the workflow file from GitHub.")
     }
 }

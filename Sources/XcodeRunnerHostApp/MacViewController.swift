@@ -525,7 +525,7 @@ private struct RemovalSection: View {
             HStack {
                 Spacer()
                 if model.checkingRemoval { ProgressView("Checking runs…").controlSize(.small) }
-                Button(model.isRemoving ? "Removing…" : "Remove Pairing…", role: .destructive) { model.checkRemoval() }
+                Button(model.isRemoving ? "Removing…" : "Remove Runner…", role: .destructive) { model.checkRemoval() }
                     .disabled(!model.canRemove || model.checkingRemoval || model.isRemoving)
                     .accessibilityIdentifier("remove-mac")
             }

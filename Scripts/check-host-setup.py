@@ -270,7 +270,7 @@ let package = Package(name: "Probe", products: [.library(name: "Probe", targets:
     guide = f"the GitHub App is installed on {repository} with Contents: read permission."
     forbidden = f"fatal: unable to access '{url}/': The requested URL returned error: 403"
     rpc_forbidden = "error: RPC failed; HTTP 403 curl 22 The requested URL returned error: 403"
-    relay_reason = "Sign in to GitHub on the managing host to fetch private packages."
+    relay_reason = "Sign in to GitHub on the manager to fetch private packages."
 
     def build_with_dependency(environment, *arguments, quiet=False):
         return subprocess.run(

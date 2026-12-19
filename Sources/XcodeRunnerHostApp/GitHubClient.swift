@@ -600,7 +600,7 @@ struct GitHubClient: Sendable {
         case decoding = "The workflow file couldn’t be decoded."
         case unsupported = "The workflow file uses an unsupported or invalid job definition."
         case paused = "GitHub’s rate limit paused the workflow file request."
-        case unavailable = "The host couldn’t read the workflow file from GitHub."
+        case unavailable = "The manager couldn’t read the workflow file from GitHub."
     }
 
     func workflowJobs(in repository: Int, file: WorkflowFile, accessToken: String,

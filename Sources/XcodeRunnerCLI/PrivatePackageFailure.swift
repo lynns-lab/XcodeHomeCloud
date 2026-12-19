@@ -292,7 +292,7 @@ final class PrivatePackageFailure: Sendable {
     }
 
     private static func isRelayRejection(_ line: Substring) -> Bool {
-        line.hasSuffix(": Sign in to GitHub on the managing host to fetch private packages.")
+        line.hasSuffix(": Sign in to GitHub on the manager to fetch private packages.")
     }
 
     private static func isRelay502(_ line: Substring, relayOrigins: [String]) -> Bool {

@@ -143,7 +143,7 @@ struct ThisMacSection: View {
                     Text("Select this Mac above and choose Continue to pair it with the manager.").foregroundStyle(.secondary)
                 }
             case .ended:
-                LabeledContent("Pairing ended") {
+                LabeledContent("No longer waiting for a manager") {
                     Button("Wait Again") { setup.start() }
                 }
             case .managed:

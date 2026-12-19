@@ -2355,6 +2355,12 @@ struct HostPairingTests {
         #expect(headers.status == 200)
         #expect(received.suffix(from: newline + 1) == body)
 
+        try FileManager.default.removeItem(at: config)
+        let refusal = try await #require(throws: HostSettingsError.self) {
+            try await fetch.transfer(to: endpoint, manager: mac.pairing, input: input, output: output)
+        }
+        #expect(refusal.message == "Sign in to GitHub on the manager to fetch private packages.")
+
         await runner.github.shutDown()
         await runner.management.shutDown()
         await host.managedMacs.shutDown()

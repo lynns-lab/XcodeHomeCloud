@@ -18,9 +18,6 @@ struct ActionJobGraph: Codable, Equatable, Sendable {
     var notice: String? {
         guard let reason else { return nil }
         let message = jobs.isEmpty ? "Dependencies are unavailable." : "Some dependencies are unavailable."
-        if reason == GitHubClient.WorkflowFailure.unavailable.rawValue {
-            return "\(message) The manager couldn’t read the workflow file from GitHub."
-        }
         return "\(message) \(reason)"
     }
 
