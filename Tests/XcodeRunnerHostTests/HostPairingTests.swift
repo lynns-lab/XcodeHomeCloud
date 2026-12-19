@@ -5367,6 +5367,53 @@ struct HostPairingTests {
         #expect(store.read() == bytes)
     }
 
+    @Test(arguments: [true, false])
+    func managementConfirmationsCountEachGrantedSubmissionOnce(runsOnSubmitter: Bool) async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (host, _, shown, endpoint, directory) = try await hostAndCheckout(at: root)
+        let worker = managedMac(named: "Mini", at: root.appending(path: "Runner"), operationTool: try operationTool(at: root))
+        worker.storageDidBecomeAvailable(try worker.installation.initializeStorage())
+        try await worker.pool.configure(maximumConcurrentJobs: 1)
+        try await host.pool.configure(maximumConcurrentJobs: 1)
+        host.setPaused(runsOnSubmitter)
+        worker.setPaused(!runsOnSubmitter)
+        let runner = try await pair(host.managedMacs, with: worker.management)
+        let client = PairedMacs(store: MemorySecretStore(), name: "Mini", role: .dashboard, browses: false)
+        worker.management.attachDashboard(client)
+        host.management.start()
+        let observer = try pairedDashboard(host: shown)
+        defer {
+            await observer.shutDown()
+            await client.shutDown()
+            await host.management.shutDown()
+            await host.managedMacs.shutDown()
+            await worker.management.shutDown()
+        }
+        try await waitUntil { worker.management.managementPort != nil }
+        await host.managedMacs.checkStatus(of: runner.id, at: try local(worker.management.managementPort))
+        let granted = try #require(client.grantedHost)
+        try await waitUntil { host.management.ports[granted.id] != nil }
+        let address = try local(host.management.ports[granted.id])
+        await client.checkStatus(of: granted.id, at: address)
+        await observer.checkStatus(of: shown.id, at: endpoint)
+        let source = directory.appending(path: "App/Package.swift")
+        try Data().write(to: source)
+        let job = client.dashboardJobs.submit(RunPlan(action: .test, source: source, scheme: "App"), to: granted,
+                                              installation: worker.installation, endpoint: { _ in address })
+        defer { job.stop() }
+        try await waitUntil { job.output.contains("started") || job.task == nil }
+        try #require(job.output.contains("started"))
+        #expect(worker.runsFromManager.count == (runsOnSubmitter ? 1 : 0))
+        #expect(worker.management.stopManagementConsequence.hasPrefix("1 run will stop. The host"))
+        let expected = runsOnSubmitter ? "1 run on Mini may stop." : "1 run may stop."
+        #expect(await host.managedMacs.removalImpact(of: runner.listed) == expected)
+        #expect(await observer.macsManaged(by: shown.id).removalImpact(of: runner.listed) == expected)
+        await worker.management.stopManagement()
+        await job.task?.value
+        #expect(job.task == nil && !host.authorizesDashboard(granted.id))
+    }
+
     @Test func quittingAManagedMacCountsItsOwnForwardedRunOnce() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

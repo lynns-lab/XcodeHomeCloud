@@ -642,6 +642,13 @@ final class PairedMacs: MacList {
         return grant
     }
 
+    func identifySubmitters(in report: inout RunReport) {
+        for index in report.runs.indices where report.runs[index].finishedAt == nil {
+            let dashboard = report.runs[index].id.dashboard
+            report.runs[index].submittingRunnerID = macs.first { activeGrant(for: $0)?.id == dashboard }?.id
+        }
+    }
+
     var runnerDashboards: [HostPairing] {
         macs.compactMap { activeGrant(for: $0)?.pairing(named: $0.name) }
     }

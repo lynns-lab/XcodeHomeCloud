@@ -596,7 +596,11 @@ final class HostManagement {
 
     var stopManagementConsequence: String {
         let pairing = "The host can no longer connect to this Mac, which becomes a host itself. To have that host manage it again, pair the Macs again."
-        return [settings?.workFromManager().message(), pairing].compactMap { $0 }.joined(separator: " ")
+        let submitted = dashboardClient?.dashboardJobs.activeJobs.filter { $0.id.dashboard == dashboardGrant?.id } ?? []
+        var work = settings?.workFromManager(excluding: submitted.map(\.id.submission)) ?? InterruptedWork()
+        work.runs += submitted.count(where: \.canStop)
+        work.transfers += submitted.count { $0.stage == .receiving && $0.task?.isCancelled == false }
+        return [work.message(), pairing].compactMap { $0 }.joined(separator: " ")
     }
 
     func removalConsequence(of dashboard: HostPairing) -> String {
