@@ -14,6 +14,11 @@ struct CompilerJobID: Codable, Hashable, Sendable {
 struct CompilerManifest: Codable, Sendable {
     let job: CompilerJobID
     let keys: Set<CacheKey>
+
+    static func fits(_ manifests: [CompilerManifest], adding entries: Int? = nil) -> Bool {
+        manifests.count + (entries == nil ? 0 : 1) <= 64
+            && manifests.reduce(entries ?? 0) { $0 + $1.keys.count } <= SharedCompilerCache.entryLimit
+    }
 }
 
 enum CompilerRequest: Codable, Sendable {
@@ -316,8 +321,7 @@ final class SharedCompilerCache {
 
     private func receive(_ scope: CompilerScope, manifests: [CompilerManifest], paired: () -> Bool = { true },
                          collect: (Set<CacheKey>) async throws -> [CacheKey: Data]) async throws {
-        guard let settings, let store, accepts(scope), paired(), manifests.count <= 64,
-              manifests.reduce(0, { $0 + $1.keys.count }) <= Self.entryLimit else { throw HostLinkError.rejected }
+        guard let settings, let store, accepts(scope), paired(), CompilerManifest.fits(manifests) else { throw HostLinkError.rejected }
         var approved = Set<CacheKey>()
         for manifest in manifests {
             if try await settings.github.compilerAccess(manifest.job, in: scope, completed: true) == .contribute {
@@ -334,11 +338,14 @@ final class SharedCompilerCache {
     private func enqueue(_ scope: CompilerScope, manager: HostPairing?, job: CompilerJobID, values: [CacheKey: Data]) {
         guard currentManager == manager else { return }
         let size = values.reduce(0) { $0 + $1.key.digest.count + $1.value.count }
-        if queuedBytes + size > Self.batchLimit || queue.contains(where: {
-            $0.manifests.count >= 64 || $0.manifests.reduce(0) { $0 + $1.keys.count } + values.count > Self.entryLimit
-        }) {
+        func hasRoom() -> Bool {
+            let batch = queue.first { $0.manager == manager && $0.scope == scope }
+            return queuedBytes + size <= Self.batchLimit
+                && CompilerManifest.fits(batch?.manifests ?? [], adding: values.count)
+        }
+        if !hasRoom() {
             flush()
-            if queuedBytes + size > Self.batchLimit {
+            guard hasRoom() else {
                 Self.log.notice("Compiler cache upload queue is full. Skipped one job.")
                 return
             }

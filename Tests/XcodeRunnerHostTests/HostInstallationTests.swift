@@ -40,6 +40,16 @@ struct HostInstallationTests {
         #expect(try await store.read(action, in: scope) == value)
     }
 
+    @Test func compilerOffersStayWithinTheReceiversLimitsWhileAnotherUploadIsInFlight() {
+        let job = CompilerJobID(run: 1, runner: 2, name: "runner")
+        let manifest = CompilerManifest(job: job, keys: [CacheKey(.action, hashing: Data("task".utf8))])
+        let waiting = Array(repeating: manifest, count: 64)
+        #expect(CompilerManifest.fits(waiting))
+        #expect(!CompilerManifest.fits(waiting, adding: 1))
+        #expect(!CompilerManifest.fits([manifest], adding: SharedCompilerCache.entryLimit))
+        #expect(CompilerManifest.fits([], adding: SharedCompilerCache.entryLimit))
+    }
+
     @Test func compilerSessionStagesOnlyCompleteJobsAndFallsBackOnDisconnect() async throws {
         let value = Data("result".utf8)
         let key = CacheKey(.action, hashing: Data("key".utf8))
