@@ -89,7 +89,8 @@ struct MacPaneView: View {
 
 extension HostExecutionPool.Status {
     var usage: String {
-        let usage = "\(usedSlots) in use"
+        let shared = configuration.macOSJobs == nil && configuration.checkJobs == nil
+        let usage = shared ? "\(usedSlots) in use by all jobs" : "\(usedSlots) in use"
         return waitingJobCount > 0 ? "\(usage) · \(waitingJobCount) waiting" : usage
     }
 }

@@ -935,13 +935,15 @@ struct HostSettingsTests {
         #expect(slots == RunnerSlots(state: "available", available: 1, limit: 2, active: 0, waiting: 1))
         #expect(slots.activity == "0 running · 1 waiting")
         #expect(slots.runnerDetail == "0 of 2 in use · 1 waiting")
+        await host.refreshPoolStatus()
+        #expect(host.poolStatus?.usage == "0 in use by all jobs · 1 waiting")
         let spare = try #require(try await pool.reserveAvailableSlot())
         try await spare.withDescriptor { _ in
             let next = try #require(try await pool.reserve(older))
             try await next.withDescriptor { _ in
                 await host.refreshPoolStatus()
                 let usage = await host.poolStatus?.usage
-                #expect(usage == "2 in use")
+                #expect(usage == "2 in use by all jobs")
                 #expect(await host.readRunnerSlots().runnerDetail == "2 of 2 in use")
             }
         }
