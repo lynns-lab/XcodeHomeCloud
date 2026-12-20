@@ -69,19 +69,25 @@ private struct MacRunStatus {
     let active: Bool
     private let localTitle: String?
 
+    @MainActor init(_ job: DashboardJob) {
+        active = job.task != nil
+        if !active, let exit = job.commandExit {
+            state = exit.code == 0 ? .succeeded : .failed
+            skipped = job.workflowSkipped
+            localTitle = job.exitCode == nil ? nil : job.status
+        } else {
+            state = active ? .running : (job.issue == nil ? .interrupted : .failed)
+            skipped = false
+            localTitle = job.status
+        }
+    }
+
     @MainActor init(_ run: HostRun, job: DashboardJob?) {
-        let finishedJob = run.finishedAt == nil && job?.task == nil ? job : nil
-        active = run.finishedAt == nil && finishedJob == nil
-        if let finishedJob, run.exitCode == nil {
-            if let code = finishedJob.exitCode {
-                state = code == 0 ? .succeeded : .failed
-            } else {
-                state = finishedJob.issue == nil ? .interrupted : .failed
-            }
-            skipped = finishedJob.workflowSkipped
-            localTitle = finishedJob.status
+        if run.finishedAt == nil, let job, job.task == nil {
+            self = MacRunStatus(job)
             return
         }
+        active = run.finishedAt == nil
         // The manager can record an interrupted transfer after the command exited.
         state = run.exitCode.map { $0 == 0 ? .succeeded : .failed } ?? run.state
         skipped = state == .succeeded && run.workflowSkipped == true
@@ -105,14 +111,6 @@ private struct MacRunStatus {
     @MainActor var label: some View {
         Label(title, systemImage: skipped ? "forward.end.circle" : state.symbol)
             .foregroundStyle(skipped ? Color.secondary : state.tint)
-    }
-}
-
-private extension DashboardJob {
-    var runStatus: some View {
-        let state: HostRun.State = task != nil ? .running : exitCode == 0 ? .succeeded : .failed
-        return Label(status, systemImage: workflowSkipped ? "forward.end.circle" : state.symbol)
-            .foregroundStyle(workflowSkipped ? Color.secondary : state.tint)
     }
 }
 
@@ -272,7 +270,7 @@ final class RunBrowser {
                           revision: job == nil ? local.indexRevision : 0)
         }
         for job in local.jobs where job.task == nil && report?.runs.contains(where: { $0.id == job.id }) != true {
-            include(job.id, failed: job.exitCode != 0, finished: true, job: job)
+            include(job.id, failed: MacRunStatus(job).state == .failed, finished: true, job: job)
         }
         func includeRun(_ run: HostRun, job: DashboardJob?) {
             let status = MacRunStatus(run, job: job)
@@ -322,8 +320,8 @@ final class RunBrowser {
             switch (self, item) {
             case (.all, _): true
             case (.active, .pending(let job)): job.task != nil
-            case (.succeeded, .pending(let job)): job.task == nil && job.exitCode == 0 && !job.workflowSkipped
-            case (.failed, .pending(let job)): job.task == nil && job.exitCode != 0
+            case (.succeeded, .pending(let job)): MacRunStatus(job).succeeded
+            case (.failed, .pending(let job)): MacRunStatus(job).failed
             case (.attention, .pending(let job)): job.issue != nil || job.warning != nil
             case (.active, .mac(let run, let job)): MacRunStatus(run, job: job).active
             case (.succeeded, .mac(let run, let job)): MacRunStatus(run, job: job).succeeded
@@ -414,8 +412,9 @@ final class RunBrowser {
             case .distribution(let run):
                 return Row(status: run.status, title: run.title, repository: run.plan.environment.repository, context: run.runner)
             case .pending(let job):
-                return Row(status: job.status, title: job.title, repository: job.projectName ?? job.host.name,
-                           context: job.status, issue: job.issue, isUnopenedFailure: job.isUnopenedFailure)
+                let status = MacRunStatus(job).title
+                return Row(status: status, title: job.title, repository: job.projectName ?? job.host.name,
+                           context: status, issue: job.issue, isUnopenedFailure: job.isUnopenedFailure)
             case .mac(let run, let job):
                 return Row(status: MacRunStatus(run, job: job).title, title: run.title, repository: run.project,
                            context: [run.dashboard, run.runner].compactMap { $0 }.joined(separator: " → "),
@@ -778,7 +777,7 @@ struct RunsList: View {
                     let state = run.listState
                     Image(systemName: state.symbol).foregroundStyle(state.tint).accessibilityLabel(row.status)
                 case .pending(let job):
-                    job.runStatus.labelStyle(.iconOnly)
+                    MacRunStatus(job).label.labelStyle(.iconOnly)
                 case .mac(let run, let job):
                     MacRunStatus(run, job: job).label.labelStyle(.iconOnly)
                 case .github(let action):
@@ -904,7 +903,7 @@ struct RunsView: View {
         Form {
             Section {
                 LabeledContent {
-                    job.runStatus
+                    MacRunStatus(job).label
                 } label: {
                     Text(job.title).font(.headline)
                     if let project = job.projectName { Text(project) }

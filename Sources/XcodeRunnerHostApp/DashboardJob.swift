@@ -201,11 +201,14 @@ final class DashboardJob: Identifiable {
     private(set) var status = "Preparing checkout…"
     private(set) var task: Task<Void, Never>?
     private(set) var issue: String?
+    // The command can succeed even when receiving or saving its results subsequently throws.
+    private(set) var commandExit: (code: Int32, workflowSkipped: Bool?)?
     private(set) var exitCode: Int32?
-    private(set) var workflowSkipped = false
+    var workflowSkipped: Bool { commandExit?.code == 0 && commandExit?.workflowSkipped == true }
     private(set) var warning: String?
     private(set) var stage: RemoteOperationProgress.ResultStage?
     var collecting: Bool { stage != nil }
+    var transferStopped: Bool { collecting && task == nil && exitCode == nil }
     var canStop: Bool { !collecting && task?.isCancelled == false }
     private let console = Mutex(Data())
 
@@ -289,8 +292,6 @@ final class DashboardJob: Identifiable {
     func start(installation: HostInstallation = .init(), local: HostSettingsModel? = nil,
                endpoint: @escaping @Sendable (PairedMac) async throws -> NWEndpoint = RemoteOperationClient.find) {
         task = Task {
-            // The command can succeed even when receiving or saving its results subsequently throws.
-            var commandExit: (code: Int32, workflowSkipped: Bool?)?
             var listener: Task<Void, Never>?
             do {
                 let input = try plan.invocation()
@@ -319,7 +320,7 @@ final class DashboardJob: Identifiable {
                     outputDirectory: checkout.root.appending(path: "XcodeRunnerOutput"),
                     repositoryEnvironment: plan.repositoryEnvironment, endpoint: destination,
                     submissionID: id.submission,
-                    exited: { commandExit = ($0, $1) },
+                    exited: { self.commandExit = ($0, $1) },
                     resultStage: { stage in
                         self.stage = stage
                         self.status = stage == .receiving ? "Receiving results…" : "Saving results…"
@@ -337,7 +338,6 @@ final class DashboardJob: Identifiable {
                         }
                     })
                 exitCode = code
-                workflowSkipped = code == 0 && commandExit?.workflowSkipped == true
                 if code != 0 { status = "Failed (exit \(code))" }
                 else if workflowSkipped { status = "Skipped" }
                 else { status = plan.action == .workflow ? "Workflow finished" : "Succeeded" }
@@ -500,6 +500,7 @@ struct JobStatusView: View {
                 }
             }
             if let issue = job.issue { Text(issue).foregroundStyle(.red) }
+            else if run == nil && job.transferStopped { Text("Transfer stopped") }
             if let warning = job.warning { Text(warning).foregroundStyle(.orange) }
             DisclosureGroup("Console") {
                 TimelineView(.periodic(from: .now, by: 1)) { _ in
@@ -625,8 +626,7 @@ struct RunResultsView: View {
     private var local: LocalRun? { result?.local }
     private var error: String? { result?.error }
     private var transferStopped: Bool {
-        (run.state == .interrupted && run.exitCode != nil) ||
-            (job?.collecting == true && job?.task == nil && job?.exitCode == nil)
+        (run.state == .interrupted && run.exitCode != nil) || job?.transferStopped == true
     }
 
     var body: some View {

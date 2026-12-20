@@ -7271,7 +7271,16 @@ struct HostPairingTests {
                               installation: .init(homeDirectory: root), endpoint: { _ in endpoint })
         await job.task?.value
         let report = await host.operations.history.report()
-        #expect(report.runs.first(where: { $0.id == job.id })?.state == .succeeded)
+        var previous = try #require(report.runs.first { $0.id == job.id })
+        #expect(previous.state == .succeeded)
+        previous.finishedAt = nil
+        previous.state = .running
+        previous.exitCode = nil
+        let stale = RunBrowser.Item.mac(previous, job: job)
+        #expect(stale.row.status == "Success")
+        #expect(RunBrowser.Filter.succeeded.includes(stale))
+        #expect(!RunBrowser.Filter.failed.includes(stale))
+        #expect(RunBrowser.Item.pending(job).row.status == "Success")
         jobs.trimCompleted(for: shown.id, report: report)
         let issue = try #require(job.issue)
         #expect(issue.contains("InfoAlias"))
