@@ -52,7 +52,7 @@ import XcodeRunnerHostProtocol
                         var request = VMReport()
                         request.cache = operation
                         try await control.send(request, limit: VMWire.cacheLimit)
-                        let response = try await control.receive(VMCacheReply.self, timeout: .seconds(30), limit: VMWire.cacheLimit)
+                        let response = try await control.receive(VMCacheReply.self, timeout: ContinuousClock.now.duration(to: deadline), limit: VMWire.cacheLimit)
                         try await wire.send(response, limit: VMWire.cacheLimit)
                     }
                 }

@@ -29,6 +29,54 @@ enum CompilerReply: Codable, Sendable {
     case missing(Set<CacheKey>)
 }
 
+/// Keep one authenticated connection for a job's misses. The stream serializes concurrent Xcode lookups.
+private final class CompilerReader: Sendable {
+    private struct Lookup: Sendable {
+        let key: CacheKey
+        let reply: AsyncStream<Data?>.Continuation
+    }
+    private let requests: AsyncStream<Lookup>.Continuation
+    private let connection: Task<Void, Never>
+
+    init(manager: HostPairing, scope: CompilerScope) {
+        let (stream, requests) = AsyncStream<Lookup>.makeStream()
+        self.requests = requests
+        connection = Task {
+            let endpoint = NWEndpoint.service(name: PackageFetch.serviceName(manager.id), type: HostLink.managementService,
+                                              domain: "local.", interface: nil)
+            do {
+                try await HostLink.exchange(with: endpoint, key: manager.managerKey, identity: manager.id.uuidString) { exchange in
+                    for await lookup in stream {
+                        defer { lookup.reply.finish() }
+                        try await exchange.send(.compilerCache(.read(scope, lookup.key)))
+                        guard case .compilerCache(.data(let value)) = try await exchange.receive() else {
+                            throw HostLinkError.unexpectedReply
+                        }
+                        lookup.reply.yield(value)
+                    }
+                }
+            } catch {
+                requests.finish()
+                for await lookup in stream { lookup.reply.finish() }
+            }
+        }
+    }
+
+    func read(_ key: CacheKey) async throws -> Data? {
+        let (response, reply) = AsyncStream<Data?>.makeStream()
+        guard case .enqueued = requests.yield(Lookup(key: key, reply: reply)) else { throw HostLinkError.rejected }
+        return try await HostLink.within(.seconds(4)) {
+            for await value in response { return value }
+            throw HostLinkError.unexpectedReply
+        }
+    }
+
+    deinit {
+        requests.finish()
+        connection.cancel()
+    }
+}
+
 /// A session belongs to one listener job. Guest messages have no authority to select a scope or grant write access.
 actor CompilerSession {
     private let read: @Sendable (CacheKey) async throws -> Data?
@@ -44,8 +92,6 @@ actor CompilerSession {
         self.read = read
         self.submit = submit
     }
-
-    nonisolated var writable: Bool { submit != nil }
 
     func handle(_ operation: CacheOperation) async -> Data? {
         guard !ended, !failed else { return nil }
@@ -83,7 +129,57 @@ actor CompilerSession {
     nonisolated func serve(repository: Int, storage: HostInstallation.Storage?) async -> CompilerService? {
         guard let directory = storage?.compilationCacheDirectory.appending(component: String(repository)) else { return nil }
         do {
-            return try await CompilerService.start(root: directory) { [self] in await handle($0) }
+            return try await CompilerService.start(root: directory) { [self] in await handle($0.operation) }
+        } catch {
+            SharedCompilerCache.log.notice("Compiler cache socket unavailable. Continuing with the local cache.")
+            return nil
+        }
+    }
+}
+
+/// The first lookup binds the job to one authenticated scope until the listener exits.
+actor CompilerJobSession {
+    private let open: @Sendable (Int64) async -> CompilerSession?
+    private var opening: Task<CompilerSession?, Never>?
+    private var disconnected = false
+    private var ended = false
+
+    init(open: @escaping @Sendable (Int64) async -> CompilerSession?) { self.open = open }
+
+    func handle(_ message: CacheMessage) async -> Data? {
+        guard !ended, !disconnected, let run = message.runID, run > 0 else { return nil }
+        if opening == nil { opening = Task { await open(run) } }
+        // A slow volume or an API lookup can outlive cancellation. Never make the VM wait for it.
+        let (responses, continuation) = AsyncStream<Data?>.makeStream()
+        let task = Task { [opening] in
+            let result = await opening?.value?.handle(message.operation)
+            continuation.yield(result)
+            continuation.finish()
+        }
+        let timeout = Task {
+            do { try await Task.sleep(for: .seconds(5)) } catch { return }
+            continuation.finish()
+        }
+        defer {
+            timeout.cancel()
+            task.cancel()
+        }
+        for await value in responses { return value }
+        disconnected = true
+        opening?.cancel()
+        SharedCompilerCache.log.notice("Compiler cache timed out. Continuing locally.")
+        return nil
+    }
+
+    func finish() async {
+        ended = true
+        if !disconnected { await opening?.value?.finish() }
+    }
+
+    nonisolated func serve(repository: Int, storage: HostInstallation.Storage?) async -> CompilerService? {
+        guard let directory = storage?.compilationCacheDirectory.appending(component: String(repository)) else { return nil }
+        do {
+            return try await CompilerService.start(root: directory, github: true) { [self] in await handle($0) }
         } catch {
             SharedCompilerCache.log.notice("Compiler cache socket unavailable. Continuing with the local cache.")
             return nil
@@ -97,6 +193,8 @@ final class SharedCompilerCache {
     nonisolated static let entryLimit = 100_000
     nonisolated static let batchLimit = 256 * 1024 * 1024
     private weak var settings: HostSettingsModel?
+    private let dedicatedManager: HostPairing?
+    private var currentManager: HostPairing? { dedicatedManager ?? settings?.management.manager }
     private var store: CompilerStore?
     private var queue: [Batch] = []
     private var queuedBytes = 0
@@ -110,7 +208,12 @@ final class SharedCompilerCache {
         var manifests: [CompilerManifest] = []
     }
 
-    init(settings: HostSettingsModel) { self.settings = settings }
+    init(settings: HostSettingsModel) {
+        self.settings = settings
+        dedicatedManager = nil
+    }
+
+    init(manager: HostPairing) { dedicatedManager = manager }
     func attach(_ storage: HostInstallation.Storage) { store = CompilerStore(storage: storage) }
 
     private func accepts(_ scope: CompilerScope) -> Bool {
@@ -119,8 +222,8 @@ final class SharedCompilerCache {
     }
 
     func open(repository: Int, isPublic: Bool, job: CompilerJobID?) async -> CompilerSession? {
-        guard let settings, store != nil else { return nil }
-        let manager = settings.management.manager
+        let manager = currentManager
+        guard manager != nil || store != nil else { return nil }
         do {
             let grant = try await request(.open(repository: repository, isPublic: isPublic, job: job), manager: manager)
             guard case .available(let scope, let writable) = grant,
@@ -129,7 +232,12 @@ final class SharedCompilerCache {
             if writable, let job {
                 submit = { [weak self] values in await self?.enqueue(scope, manager: manager, job: job, values: values) }
             } else { submit = nil }
+            let reader = manager.map { CompilerReader(manager: $0, scope: scope) }
             return CompilerSession(read: { [weak self] key in
+                if let reader {
+                    guard await self?.currentManager == manager else { throw HostLinkError.rejected }
+                    return try await reader.read(key)
+                }
                 guard let self, case .data(let result) = try await self.request(.read(scope, key), manager: manager) else {
                     throw HostLinkError.unexpectedReply
                 }
@@ -142,7 +250,7 @@ final class SharedCompilerCache {
     }
 
     private func request(_ message: CompilerRequest, manager: HostPairing?) async throws -> CompilerReply {
-        guard let settings, settings.management.manager == manager else { throw HostLinkError.rejected }
+        guard currentManager == manager else { throw HostLinkError.rejected }
         if let manager {
             let reply = try await manager.sendToManager(.compilerCache(message), timeout: .seconds(3))
             guard case .compilerCache(let result) = reply else { throw HostLinkError.unexpectedReply }
@@ -175,6 +283,18 @@ final class SharedCompilerCache {
     /// Called only by the reverse service authenticated with a managed runner's pairing key.
     func respond(to request: CompilerRequest, paired: () -> Bool, reply: @Sendable (HostLinkReply) async throws -> Void,
                  next: @escaping @Sendable () async throws -> HostLinkRequest) async throws {
+        if case .read(let scope, let first) = request {
+            var key = first
+            while paired() {
+                let result = try await local(.read(scope, key))
+                guard paired() else { throw HostLinkError.rejected }
+                try await reply(.compilerCache(result))
+                guard case .compilerCache(.read(let requested, let nextKey)) = try await HostLink.within(.seconds(300), next),
+                      requested == scope else { throw HostLinkError.unexpectedReply }
+                key = nextKey
+            }
+            return
+        }
         guard case .offer(let scope, let manifests) = request else {
             let result = try await local(request)
             guard paired() else { throw HostLinkError.rejected }
@@ -215,7 +335,7 @@ final class SharedCompilerCache {
     }
 
     private func enqueue(_ scope: CompilerScope, manager: HostPairing?, job: CompilerJobID, values: [CacheKey: Data]) {
-        guard let settings, settings.management.manager == manager else { return }
+        guard currentManager == manager else { return }
         let size = values.reduce(0) { $0 + $1.key.digest.count + $1.value.count }
         if queuedBytes + size > Self.batchLimit || queue.contains(where: {
             $0.manifests.count >= 64 || $0.manifests.reduce(0) { $0 + $1.keys.count } + values.count > Self.entryLimit
@@ -270,7 +390,7 @@ final class SharedCompilerCache {
     }
 
     private func send(_ batch: Batch) async throws {
-        guard let settings, settings.management.manager == batch.manager else { throw HostLinkError.rejected }
+        guard currentManager == batch.manager else { throw HostLinkError.rejected }
         if let manager = batch.manager {
             let endpoint = NWEndpoint.service(name: PackageFetch.serviceName(manager.id), type: HostLink.managementService,
                                               domain: "local.", interface: nil)

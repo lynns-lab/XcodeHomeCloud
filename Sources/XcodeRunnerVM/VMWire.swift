@@ -7,12 +7,8 @@ import XcodeRunnerHostProtocol
 
 package enum VMTask: Codable, Sendable {
     case sealCache, writeMarkers, checkIsolation
-    case run(jit: String, cache: VMCacheAccess? = nil)
-    case networkJob(jit: String, repositoryID: Int, policy: VMNetworkPolicy, cache: VMCacheAccess? = nil)
-}
-
-package enum VMCacheAccess: String, Codable, Sendable {
-    case readOnly, contribute
+    case run(jit: String, cache: Bool? = nil)
+    case networkJob(jit: String, repositoryID: Int, policy: VMNetworkPolicy, cache: Bool? = nil)
 }
 
 package struct VMCacheReply: Codable, Sendable {
@@ -45,7 +41,7 @@ package struct VMReport: Codable, Sendable {
     package var supportsClockResync: Bool?
     package var supportsRelease: Bool?
     package var supportsReleaseRoutes: Bool?
-    package var cache: CacheOperation?
+    package var cache: CacheMessage?
 }
 
 /// The guest gets one job after preflight. No path, executable or physical Mac operation is selected by the guest.

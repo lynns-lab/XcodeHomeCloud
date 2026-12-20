@@ -560,11 +560,18 @@ struct GitHubClient: Sendable {
             struct Source: Decodable { let id: Int }
             let id: Int64
             let head_branch: String?
+            let head_sha: String
             let head_repository: Source?
             let event: String
             let run_attempt: Int
         }
-        struct Branch: Decodable { let name: String; let protected: Bool }
+        struct Branch: Decodable {
+            struct Commit: Decodable { let sha: String }
+            let name: String
+            let protected: Bool
+            let commit: Commit
+        }
+        struct Comparison: Decodable { let status: String }
         struct Job: Decodable {
             let runner_id: Int?
             let runner_name: String?
@@ -582,11 +589,16 @@ struct GitHubClient: Sendable {
               scope.isPublic ? repo.visibility == "public" : ["private", "internal"].contains(repo.visibility) else { return .denied }
         guard run.event == "push", run.head_repository?.id == scope.repository,
               run.head_branch == repo.default_branch else { return .read }
-        if scope.isPublic {
-            let branch: Branch = try await api(path: "\(base)/branches/\(repo.default_branch)", accessToken: token, cachePolicy: fresh)
-            guard branch.name == repo.default_branch, branch.protected else { return .read }
-        }
         if !completed { return .contribute }
+        let branch: Branch = try await api(path: "\(base)/branches/\(repo.default_branch)", accessToken: token, cachePolicy: fresh)
+        guard branch.name == repo.default_branch, !scope.isPublic || branch.protected else { return .read }
+        // A tag can be named after the branch. Only accept code that actually landed on that branch.
+        if run.head_sha != branch.commit.sha {
+            let comparison: Comparison = try await api(
+                path: "\(base)/compare/\(run.head_sha)...\(branch.commit.sha)", accessToken: token, cachePolicy: fresh
+            )
+            guard comparison.status == "ahead" else { return .read }
+        }
         let jobs: [Job] = try await pages(path: "\(runPath)/attempts/\(run.run_attempt)/jobs", accessToken: token, cachePolicy: fresh) {
             try JSONDecoder().decode(Jobs.self, from: $0).jobs
         }

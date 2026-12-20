@@ -1329,21 +1329,24 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
                         self.settings.github.reservations.finish(directory.url)
                         capacity?.finishedSession(name)
                         self.runners[directory.url]?.state = .listening
-                    }, run: { slot, runID, registered, launched in
+                    }, run: { slot, registered, launched in
                         try await set.runNativeJob(name: name, workFolder: workFolder, registered: registered) { configuration, runner in
                             try await self.requireJobStorage()
                             let runtime = try await Self.jobRuntime(in: directory.url, pinsXcode: pinnedDeveloperDirectory != nil, installation: self.installation)
                             if pinnedDeveloperDirectory != nil { try await validateXcode() }
                             let id = registration.repositoryID
-                            let job = runID.map { CompilerJobID(run: $0, runner: runner, name: name) }
-                            let session = await self.settings.sharedCompilerCache.open(repository: id, isPublic: false, job: job)
-                            let service = await session?.serve(repository: id, storage: self.settings.operations.storage)
+                            let cache = self.settings.sharedCompilerCache
+                            let session = CompilerJobSession { run in
+                                let job = CompilerJobID(run: run, runner: runner, name: name)
+                                return await cache.open(repository: id, isPublic: false, job: job)
+                            }
+                            let service = await session.serve(repository: id, storage: self.settings.operations.storage)
                             defer {
                                 withExtendedLifetime(service) {}
-                                Task { await session?.finish() }
+                                Task { await session.finish() }
                             }
                             try await self.launchJob(runtime, name: directory.name, configuration: configuration,
-                                                     slot: slot, cacheSocket: service?.socket, pinnedDeveloperDirectory: pinnedDeveloperDirectory, launched: launched)
+                                                     slot: slot, cache: service, pinnedDeveloperDirectory: pinnedDeveloperDirectory, launched: launched)
                         }
                     })
                 } catch {
@@ -1457,7 +1460,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
         return result
     }
 
-    private func launchJob(_ directory: URL, name: String, configuration: String, slot: Int32, cacheSocket: URL?, pinnedDeveloperDirectory: String?,
+    private func launchJob(_ directory: URL, name: String, configuration: String, slot: Int32, cache: CompilerService?, pinnedDeveloperDirectory: String?,
                            launched: @MainActor @Sendable () -> Void) async throws {
         try await requireJobStorage()
         let log = logs.appending(path: name + ".log")
@@ -1474,7 +1477,11 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
         options.inheritOwnership(lockDescriptor, slot)
         options.teardownSequence = [.gracefulShutDown(allowedDurationToNextStep: .seconds(50))]
         var jobEnvironment = environment
-        jobEnvironment[CompilerService.variable] = cacheSocket?.path
+        if let cache, jobEnvironment["ACTIONS_RUNNER_HOOK_JOB_STARTED"] == nil,
+           ProcessInfo.processInfo.environment["ACTIONS_RUNNER_HOOK_JOB_STARTED"] == nil {
+            jobEnvironment[CompilerService.variable] = cache.socket.path
+            jobEnvironment["ACTIONS_RUNNER_HOOK_JOB_STARTED"] = cache.startHook.path
+        }
         installation.configureGitTransport(in: &jobEnvironment)
         if let pinnedDeveloperDirectory {
             jobEnvironment["DEVELOPER_DIR"] = pinnedDeveloperDirectory

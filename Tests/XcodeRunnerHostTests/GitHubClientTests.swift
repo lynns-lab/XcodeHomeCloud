@@ -45,13 +45,17 @@ struct GitHubClientTests {
         let scope = CompilerScope(repository: 7, owner: 2, isPublic: true)
         let job = CompilerJobID(run: 8, runner: 11, name: "vm")
         func access(event: String = "push", owner: Int = 2, protected: Bool = true, runner: Int = 11,
+                    head: String = "current",
                     conclusion: String = "success") async throws -> GitHubClient.CompilerAccess {
             let path = "/repositories/7"
             let transport = GitHubTestTransport([
                 .init(path: path + "/actions/runs/8",
-                      body: #"{"id":8,"run_attempt":2,"event":"\#(event)","head_repository":{"id":7},"head_branch":"main"}"#),
+                      body: #"{"id":8,"run_attempt":2,"event":"\#(event)","head_repository":{"id":7},"head_branch":"main","head_sha":"current"}"#),
                 .init(path: path, body: #"{"id":7,"visibility":"public","owner":{"id":\#(owner)},"default_branch":"main"}"#),
-                .init(path: path + "/branches/main", body: #"{"name":"main","protected":\#(protected)}"#),
+                .init(path: path + "/branches/main", body: #"{"name":"main","protected":\#(protected),"commit":{"sha":"\#(head)"}}"#),
+            ] + (head == "current" ? [] : [
+                .init(path: path + "/compare/current...\(head)", body: #"{"status":"diverged"}"#)
+            ]) + [
                 .init(path: path + "/actions/runs/8/attempts/2/jobs",
                       body: #"{"jobs":[{"runner_id":\#(runner),"runner_name":"vm","status":"completed","conclusion":"\#(conclusion)"}]}"#)
             ])
@@ -63,6 +67,7 @@ struct GitHubClientTests {
         #expect(try await access(owner: 3) == .denied)
         #expect(try await access(protected: false) == .read)
         #expect(try await access(runner: 12) == .read)
+        #expect(try await access(head: "unrelated") == .read)
         #expect(try await access(conclusion: "failure") == .read)
     }
 
@@ -456,7 +461,7 @@ struct GitHubClientTests {
                     observed.yield(())
                     return true
                 }, whileAuthorized: { #expect($0 == .acceptJob) },
-                begin: {}, finish: {}, run: { _, _, registered, launched in
+                begin: {}, finish: {}, run: { _, registered, launched in
                     registered(9)
                     launched()
                     launch.yield(())
@@ -591,7 +596,7 @@ struct GitHubClientTests {
                 trace: .init(timeline: GitHubJobTimeline(logsDirectory: directory), repositoryID: 1, workload: .macOS, listener: .init(name: "runner")),
                 hasCapacity: { !controls.isPaused }, isolatedGuest: true, stopWhenIdle: { controls.isPaused },
                 workerIsRunning: { scenario != .assignedBeforeHook },
-                whileAuthorized: { _ in }, begin: { try controls.checkAdmission() }, finish: { retired = true }, run: { _, _, registered, launched in
+                whileAuthorized: { _ in }, begin: { try controls.checkAdmission() }, finish: { retired = true }, run: { _, registered, launched in
                     if scenario == .recovered {
                         await controls.apply(.init(id: UUID(), operation: .setPaused(true)))
                         #expect(controls.isPaused)
@@ -644,7 +649,7 @@ struct GitHubClientTests {
                 hasCapacity: { capacity.offered.contains("runner") }, workerIsRunning: { false },
                 whileAuthorized: { _ in throw CancellationError() },
                 begin: { Issue.record("A discarded response started admission") }, finish: {},
-                run: { _, _, _, _ in Issue.record("A discarded response launched a runner") })
+                run: { _, _, _ in Issue.record("A discarded response launched a runner") })
         }
         await timeline.flush()
         let entries = try timelineEntries(at: directory.appending(path: "github-job-timeline.jsonl"))
@@ -717,7 +722,7 @@ struct GitHubClientTests {
                 hasCapacity: { true }, workerIsRunning: { false },
                 whileAuthorized: { #expect($0 == .checkConnection) },
                 begin: { Issue.record("Unexpected reservation during label migration") }, finish: {},
-                run: { _, _, _, _ in Issue.record("Unexpected job during label migration") })
+                run: { _, _, _ in Issue.record("Unexpected job during label migration") })
             #expect(await transport.requests.last?.value(forHTTPHeaderField: "X-ScaleSetMaxCapacity") == "0")
             await timeline.flush()
             let entries = try timelineEntries(at: directory.appending(path: "github-job-timeline.jsonl"))
@@ -930,9 +935,9 @@ struct GitHubClientTests {
             let job = try await guest.receive(VMTask.self, timeout: .seconds(5))
             guard case .run("one-job", let access) = job else { throw HostLinkError.unexpectedReply }
             if !startupFailure {
-                #expect(access == .readOnly)
+                #expect(access == true)
                 var query = VMReport()
-                query.cache = .read(key)
+                query.cache = CacheMessage(.read(key), runID: 18)
                 try await guest.send(query)
                 let answer = try await guest.receive(VMCacheReply.self, timeout: .seconds(5), limit: VMWire.cacheLimit)
                 #expect(answer.value == output)
@@ -950,7 +955,11 @@ struct GitHubClientTests {
                 try slot.consume(1)
                 try await VMImage.dispatchJob(on: host, set: set, name: "runner", openCache: { runner in
                     #expect(runner == 9)
-                    return startupFailure ? nil : CompilerSession(read: { $0 == key ? output : nil }, submit: nil)
+                    guard !startupFailure else { return nil }
+                    return CompilerJobSession { run in
+                        #expect(run == 18)
+                        return CompilerSession(read: { $0 == key ? output : nil }, submit: nil)
+                    }
                 }, registered: { #expect($0 == 9) }, launched: {
                     #expect(activities.active == 1)
                 }, retire: {

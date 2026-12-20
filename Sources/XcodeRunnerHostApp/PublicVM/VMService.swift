@@ -368,6 +368,7 @@ extension VMImage {
         // The heartbeat retries transient failures, but cannot acquire a new pairing key.
         guard manager?.needsPairing != true else { throw HostLinkError.rejected }
         let installation = settings?.installation ?? HostInstallation()
+        let cache = settings?.sharedCompilerCache ?? manager.map { SharedCompilerCache(manager: $0) }
         let controls = PublicRunnerControls(installation: installation, storage: storage, pinnedRepositoryID: repositoryID)
         try storage.checkActive()
         var image = try VMImage(root: storage.directory)
@@ -609,19 +610,18 @@ extension VMImage {
                                 try await slot.claim(id, name: registration.repository)
                             },
                             finish: { slot.release() },
-                            run: { _, runID, registered, launched in
+                            run: { _, registered, launched in
                                 // GitHub has assigned the job. Draining stops the next claim, never this handoff.
                                 try slot.consume(id)
                                 handedOff = true
                                 try await listener.resumeForJob()
-                                try await Self.dispatchJob(on: wire, set: set, name: name,
-                                                           openCache: { runner in
-                                    guard let runID else { return nil }
-                                    return await settings?.sharedCompilerCache.open(
-                                        repository: id, isPublic: true, job: CompilerJobID(run: runID, runner: runner, name: name)
-                                    )
-                                }, registered: registered, launched: launched,
-                                                           retire: { try await listener.retire() }) {
+                                try await Self.dispatchJob(on: wire, set: set, name: name, openCache: { runner in
+                                    guard let cache else { return nil }
+                                    return CompilerJobSession { run in
+                                        let job = CompilerJobID(run: run, runner: runner, name: name)
+                                        return await cache.open(repository: id, isPublic: true, job: job)
+                                    }
+                                }, registered: registered, launched: launched, retire: { try await listener.retire() }) {
                                     try await check(.acceptJob).map { (id, $0) }
                                 }
                             }
@@ -755,16 +755,16 @@ extension VMImage {
 
     static func dispatchJob(
         on wire: VMWire, set: GitHubRunnerScaleSet, name: String,
-        openCache: @MainActor (Int) async -> CompilerSession? = { _ in nil },
+        openCache: @MainActor (Int) -> CompilerJobSession? = { _ in nil },
         registered: (Int) -> Void, launched: () -> Void,
         retire: @escaping @MainActor @Sendable () async throws -> Void, authorize: () async throws -> (Int, VMNetworkPolicy)?
     ) async throws {
         let configuration = try await set.configuration(name: name, workFolder: "_work")
         registered(configuration.runner.id)
         try await withCleanup {
-            let session = await openCache(configuration.runner.id)
+            let session = openCache(configuration.runner.id)
             defer { Task { await session?.finish() } }
-            let access: VMCacheAccess? = session.map { $0.writable ? .contribute : .readOnly }
+            let access = session != nil
             if let (id, policy) = try await authorize() {
                 let task = VMTask.networkJob(jit: configuration.encodedJITConfig, repositoryID: id, policy: policy, cache: access)
                 try await wire.send(task, limit: VMWire.jobLimit)

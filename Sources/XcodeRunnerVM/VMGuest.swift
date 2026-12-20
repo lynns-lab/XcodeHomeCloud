@@ -260,7 +260,8 @@ package enum VMGuest {
         process.executableURL = directory.appending(path: "bin/Runner.Listener")
         process.arguments = ["run"]
         let hook = home.appending(path: "started.sh")
-        let script = "#!/bin/bash\nexec /Applications/XcodeHomeRunner.app/Contents/Helpers/xcode-runner host vm agent --worker-started\n"
+        let pickup = service.map { "\($0.startHook.path) || true\n" } ?? ""
+        let script = "#!/bin/bash\n\(pickup)exec /Applications/XcodeHomeRunner.app/Contents/Helpers/xcode-runner host vm agent --worker-started\n"
         try script.write(to: hook, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: hook.path)
         process.environment = [
@@ -345,20 +346,20 @@ package enum VMGuest {
 /// even when the Swift actor is re-entered by another compiler task.
 private actor GuestCompilerCache {
     let wire: VMWire
-    let access: VMCacheAccess?
+    let access: Bool?
     private var closed = false
     private var busy = false
     private var waiting: [CheckedContinuation<Void, Never>] = []
 
-    init(wire: VMWire, access: VMCacheAccess?) {
+    init(wire: VMWire, access: Bool?) {
         self.wire = wire
         self.access = access
     }
 
     func start() async -> CompilerService? {
-        guard access != nil else { return nil }
+        guard access == true else { return nil }
         do {
-            return try await CompilerService.start(root: VMGuest.cache.appending(component: "CAS")) { [self] in
+            return try await CompilerService.start(root: VMGuest.cache.appending(component: "CAS"), github: true) { [self] in
                 await request($0)
             }
         } catch {
@@ -377,8 +378,7 @@ private actor GuestCompilerCache {
         else { waiting.removeFirst().resume() }
     }
 
-    private func request(_ operation: CacheOperation) async -> Data? {
-        if case .stage = operation, access != .contribute { return nil }
+    private func request(_ operation: CacheMessage) async -> Data? {
         guard !closed else { return nil }
         await acquire()
         defer { release() }

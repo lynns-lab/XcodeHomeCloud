@@ -42,12 +42,46 @@ package enum CacheOperation: Codable, Sendable {
     case stage(CacheKey, Data)
 }
 
-package typealias CacheExchange = @Sendable (CacheOperation) async -> Data?
+package struct CacheMessage: Codable, Sendable {
+    package let operation: CacheOperation
+    package let runID: Int64?
+    package init(_ operation: CacheOperation, runID: Int64? = nil) {
+        self.operation = operation
+        self.runID = runID
+    }
+}
+
+package typealias CacheExchange = @Sendable (CacheMessage) async -> Data?
+
+/// GitHub can hand a registered listener a different job than the one that caused it to launch.
+/// This hook supplies a lookup hint only. The manager verifies contributions against GitHub.
+private actor Pickup {
+    private let file: URL
+    private var job: (run: Int64, branchPush: Bool)?
+
+    init(file: URL) { self.file = file }
+
+    func message(_ operation: CacheOperation) -> CacheMessage? {
+        if job == nil {
+            let descriptor = open(file.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+            guard descriptor >= 0 else { return nil }
+            let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+            guard let data = try? handle.read(upToCount: 128) else { return nil }
+            let fields = String(decoding: data, as: UTF8.self).split(separator: " ")
+            guard fields.count == 2, let run = Int64(fields[0]), run > 0 else { return nil }
+            job = (run, fields[1] == "branch")
+        }
+        guard let job else { return nil }
+        if case .stage = operation, !job.branchPush { return nil }
+        return CacheMessage(operation, runID: job.run)
+    }
+}
 
 /// A local socket owned by a single job. No TCP endpoint or extra listening port on the Mac.
 package final class CompilerService: Sendable {
     package static let variable = "XCODE_RUNNER_CACHE_SOCKET"
     package let socket: URL
+    package var startHook: URL { socket.deletingLastPathComponent().appending(component: "started.sh") }
     private let server: GRPCServer<HTTP2ServerTransport.Posix>
     private let serving: Task<Void, Error>
 
@@ -62,11 +96,30 @@ package final class CompilerService: Sendable {
         serving = Task { try await server.serve() }
     }
 
-    package static func start(root: URL, exchange: @escaping CacheExchange) async throws -> CompilerService {
+    package static func start(root: URL, github: Bool = false, exchange: @escaping CacheExchange) async throws -> CompilerService {
         // The per-user temporary directory plus a UUID can exceed sockaddr_un.sun_path.
         let folder = URL(filePath: "/private/tmp").appending(component: "xhr-" + UUID().uuidString)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
-        let service = CompilerService(folder: folder, root: root, exchange: exchange)
+        let file = folder.appending(component: "job")
+        let pickup = github ? Pickup(file: file) : nil
+        let service = CompilerService(folder: folder, root: root) { request in
+            guard let pickup else { return await exchange(request) }
+            guard let message = await pickup.message(request.operation) else { return nil }
+            return await exchange(message)
+        }
+        if github {
+            let script = """
+            #!/bin/bash
+            case "$GITHUB_EVENT_NAME/$GITHUB_REF" in
+                push/refs/heads/*) mode=branch ;;
+                pull_request/*) mode=read ;;
+                *) exit 0 ;;
+            esac
+            printf '%s %s' "$GITHUB_RUN_ID" "$mode" > '\(file.path)' || true
+            """
+            try script.write(to: service.startHook, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: service.startHook.path)
+        }
         _ = try await service.server.listeningAddress
         return service
     }
@@ -127,7 +180,7 @@ private struct Endpoints: RegistrableRPCService {
     private func lookup(_ key: CacheKey) async -> CompilerResult {
         var response = CompilerResult()
         response.outcome = 1 // Not found. Xcode compiles locally.
-        if key.digest.count == SHA256.byteCount, let data = await exchange(.read(key)), key.accepts(data) {
+        if key.digest.count == SHA256.byteCount, let data = await exchange(CacheMessage(.read(key))), key.accepts(data) {
             response.outcome = 2
             response.payload = data
         }
@@ -135,7 +188,7 @@ private struct Endpoints: RegistrableRPCService {
     }
 
     private func record(_ request: CompilerEntry) async -> CompilerSaved {
-        _ = await exchange(.stage(CacheKey(.action, hashing: request.key), request.value))
+        _ = await exchange(CacheMessage(.stage(CacheKey(.action, hashing: request.key), request.value)))
         return CompilerSaved()
     }
 
@@ -157,7 +210,7 @@ private struct Endpoints: RegistrableRPCService {
         }
         let data = try object.serializedData()
         let key = CacheKey(.object, hashing: data)
-        if key.accepts(data) { _ = await exchange(.stage(key, data)) }
+        if key.accepts(data) { _ = await exchange(CacheMessage(.stage(key, data))) }
         var response = CompilerSaved()
         response.identifier.data = key.digest
         return response

@@ -217,7 +217,7 @@ struct BuildOptions: ParsableArguments {
         // The namespace isolates repositories. Remap paths within each namespace, including private dashboard checkouts.
         let publicCache = processEnvironment["XCODE_RUNNER_PUBLIC_CACHE"]
         let socket = processEnvironment["XCODE_RUNNER_CACHE_SOCKET"]
-        let usesPublicCache = publicCache != nil && socket != nil && (compilationCache == nil || compilationCache == publicCache)
+        let usesPublicCache = publicCache != nil && (compilationCache == nil || compilationCache == publicCache)
         let usesRepositoryMapping = isDashboardJob ? dashboardNamespace != nil : host != nil || usesPublicCache
         let checkoutRoot: URL?
         if let dashboardCheckout {
@@ -241,7 +241,7 @@ struct BuildOptions: ParsableArguments {
                 throw ValidationError("GITHUB_REPOSITORY_ID must be a positive integer to select the runner's repository compilation cache.")
             }
             cache = CompilationCache(directory: host.storage.compilationCacheDirectory, namespace: String(identifier))
-        } else if let publicCache, socket != nil {
+        } else if let publicCache {
             cache = CompilationCache(directory: Self.url(publicCache))
         } else {
             cache = nil
