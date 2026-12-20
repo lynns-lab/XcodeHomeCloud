@@ -794,8 +794,12 @@ extension VMImage {
                 let description = String(message.unicodeScalars.prefix(512).filter { !CharacterSet.controlCharacters.contains($0) })
                 throw HostSettingsError("The guest Actions listener could not start. \(description)")
             }
-            guard outcome.exitStatus == 0 else {
+            guard let status = outcome.exitStatus else {
                 throw HostSettingsError("The guest Actions listener failed.")
+            }
+            if status != 0 {
+                // The guest reports only the termination status, which is a signal number after an uncaught signal.
+                throw HostSettingsError("The guest Actions listener ended with status \(status).")
             }
         } cleanup: {
             try await withCleanup {

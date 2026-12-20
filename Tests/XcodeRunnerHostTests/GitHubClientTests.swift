@@ -259,6 +259,86 @@ struct GitHubClientTests {
         }
     }
 
+    @Test func actionRunsReadTheLatestAttemptTimesAndOriginalActorIndependently() async throws {
+        let transport = GitHubTestTransport([
+            .init(path: "/repositories/7/actions/runs", body: """
+                {"workflow_runs":[
+                  {"id":8,"run_number":4,"run_attempt":2,"event":"push","head_sha":"abc123",
+                   "status":"completed","conclusion":"success","created_at":"2026-01-01T01:00:00Z",
+                   "run_started_at":"2026-01-03T01:00:00Z","updated_at":"2026-01-03T01:21:38Z",
+                   "actor":{"login":"author"},"triggering_actor":{"login":"maintainer"},
+                   "html_url":"https://github.com/owner/Project/actions/runs/8"},
+                  {"id":7,"run_number":3,"event":"push","head_sha":"def456","created_at":"2026-01-02T01:00:00Z",
+                   "run_started_at":"invalid","updated_at":"2026-01-02T01:05:00Z","actor":{"login":"dev"},
+                   "html_url":"https://github.com/owner/Project/actions/runs/7"},
+                  {"id":6,"run_number":2,"event":"push","head_sha":"def456","created_at":"2026-01-02T00:00:00Z",
+                   "run_started_at":"2026-01-02T00:00:00Z","updated_at":"invalid","actor":{"login":"bot"},
+                   "html_url":"https://github.com/owner/Project/actions/runs/6"},
+                  {"id":5,"run_number":1,"event":"push","head_sha":"abc123","created_at":"2026-01-01T00:00:00Z",
+                   "run_started_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:02:00Z","actor":{"id":42},
+                   "html_url":"https://github.com/owner/Project/actions/runs/5"},
+                  {"id":4,"run_number":1,"event":"schedule","head_sha":"abc123","created_at":"2025-12-31T00:00:00Z",
+                   "actor":null,"html_url":"https://github.com/owner/Project/actions/runs/4"}
+                ]}
+                """)
+        ])
+        let result = try await transport.client.actions(in: 7, attempt: nil, accessToken: "fixture",
+                                                        quota: .init(), previous: nil)
+        guard case .runs(let page) = result else { throw HostLinkError.unexpectedReply }
+        let runs = page.contents
+        #expect(runs.map(\.id) == [8, 7, 6, 5, 4])
+        #expect(runs.map { $0.runStartedAt?.ISO8601Format() } == [
+            "2026-01-03T01:00:00Z", nil, "2026-01-02T00:00:00Z", "2026-01-01T00:00:00Z", nil
+        ])
+        #expect(runs.map { $0.updatedAt?.ISO8601Format() } == [
+            "2026-01-03T01:21:38Z", "2026-01-02T01:05:00Z", nil, "2026-01-01T00:02:00Z", nil
+        ])
+        #expect(runs.map { $0.actor?.login } == ["author", "dev", "bot", nil, nil])
+    }
+
+    @Test func actionRunsRemainCompatibleWithPeersWithoutTimingsOrActors() throws {
+        struct PreviousRun: Codable, Equatable {
+            let id: Int64
+            let name: String?
+            let displayTitle: String?
+            let runNumber: Int
+            let runAttempt: Int?
+            let event: String
+            let headBranch: String?
+            let headSha: String
+            let status: String?
+            let conclusion: String?
+            let createdAt: Date
+            let htmlUrl: URL
+        }
+        enum PreviousReply: Codable {
+            case actionRuns([PreviousRun], refreshAfter: TimeInterval?, readAt: Date?)
+        }
+        let encoder = JSONEncoder()
+        let decoder = JSONDecoder()
+        let checked = Date(timeIntervalSinceReferenceDate: 100)
+        let run = PreviousRun(id: 8, name: "CI", displayTitle: "Build", runNumber: 4, runAttempt: 2,
+                              event: "push", headBranch: "main", headSha: "abc123", status: "completed",
+                              conclusion: "success", createdAt: checked.addingTimeInterval(-60),
+                              htmlUrl: URL(string: "https://github.com/owner/Project/actions/runs/8")!)
+        let old = PreviousReply.actionRuns([run], refreshAfter: 30, readAt: checked)
+        guard case .actionRuns(let runs, 30, checked) =
+            try decoder.decode(HostLinkReply.self, from: encoder.encode(old)) else { throw HostLinkError.unexpectedReply }
+        var current = try #require(runs.first)
+        #expect(current.runStartedAt == nil && current.updatedAt == nil && current.actor == nil)
+
+        current.runStartedAt = checked.addingTimeInterval(-20)
+        current.updatedAt = checked
+        current.actor = .init(login: "author")
+        let data = try encoder.encode(HostLinkReply.actionRuns([current], refreshAfter: 30, readAt: checked))
+        guard case .actionRuns(let previous, 30, checked) = try decoder.decode(PreviousReply.self, from: data),
+              case .actionRuns(let updated, _, _) = try decoder.decode(HostLinkReply.self, from: data) else {
+            throw HostLinkError.unexpectedReply
+        }
+        #expect(previous == [run])
+        #expect(updated == [current])
+    }
+
     @Test func actionJobsReadEachTimestampIndependently() async throws {
         let path = "/repositories/7/actions/runs/8/attempts/2"
         let transport = GitHubTestTransport([
@@ -915,7 +995,12 @@ struct GitHubClientTests {
 
     #if arch(arm64)
     @available(macOS 27, *)
-    @MainActor @Test(arguments: [false, true]) func onlyTheSingleJobConfigurationCrossesTheGuestSocket(startupFailure: Bool) async throws {
+    @MainActor @Test(arguments: [
+        (VMReport(exitStatus: 0), nil),
+        (VMReport(exitStatus: 4), "The guest Actions listener ended with status 4."),
+        (VMReport(error: "Proxy unavailable"), "The guest Actions listener could not start. Proxy unavailable")
+    ])
+    func onlyTheSingleJobConfigurationCrossesTheGuestSocket(report: VMReport, expectedError: String?) async throws {
         let activities = RunActivityCounter()
         let sets = "/_apis/runtime/runnerscalesets"
         let transport = GitHubTestTransport([
@@ -948,7 +1033,7 @@ struct GitHubClientTests {
         let agent = Task {
             let job = try await guest.receive(VMTask.self, timeout: .seconds(5))
             guard case .run("one-job", let access) = job else { throw HostLinkError.unexpectedReply }
-            if !startupFailure {
+            if report.error == nil {
                 #expect(access == true)
                 try await cacheGuest.send(CacheMessage(.read(key), runID: 18))
                 let answer = try await cacheGuest.receive(VMCacheReply.self, timeout: .seconds(5), limit: VMWire.cacheLimit)
@@ -958,7 +1043,7 @@ struct GitHubClientTests {
                 _ = write(cacheGuest.fd, "{", 1)
                 shutdown(cacheGuest.fd, SHUT_WR)
             }
-            try await guest.send(startupFailure ? VMReport(error: "Proxy unavailable") : VMReport(exitStatus: 0))
+            try await guest.send(report)
         }
         defer { agent.cancel() }
         var retired = false
@@ -971,7 +1056,7 @@ struct GitHubClientTests {
                 try slot.consume(1)
                 try await VMImage.dispatchJob(on: host, set: set, name: "runner", cacheWire: cacheHost, openCache: { runner in
                     #expect(runner == 9)
-                    guard !startupFailure else { return nil }
+                    guard report.error == nil else { return nil }
                     return CompilerJobSession { run in
                         #expect(run == 18)
                         return CompilerSession(read: { $0 == key ? output : nil }, submit: nil)
@@ -984,9 +1069,9 @@ struct GitHubClientTests {
                     retired = true
                 }, authorize: { nil })
             }
-            #expect(!startupFailure)
-        } catch let error as HostSettingsError where startupFailure {
-            #expect(error.message.contains("Proxy unavailable"))
+            #expect(expectedError == nil)
+        } catch let error as HostSettingsError {
+            #expect(error.message == expectedError)
         }
         try await agent.value
         #expect(retired)

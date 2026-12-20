@@ -248,23 +248,17 @@ struct GitHubHostSettingsTests {
         #expect(duration("completed", "success", from: end, to: end) == .zero)
     }
 
-    @Test func runDurationUsesTheLastJobOfTheFirstCompletedAttempt() async {
-        let details = ActionDetails()
-        let run = action(7, conclusion: "cancelled")
-        let end = run.createdAt.addingTimeInterval(365)
-        let job = ActionJob(id: 1, name: "Build", status: "completed", conclusion: "cancelled", htmlUrl: nil, steps: nil,
-                            startedAt: run.createdAt.addingTimeInterval(5), completedAt: end)
-        var other = ActionJob(id: 2, name: "Check", status: "completed", conclusion: "success", htmlUrl: nil, steps: nil)
-        await details.watch(attempt: 1) { _ in .actionJobs([job, other], status: "completed") }
-        #expect(details.estimatedDuration(for: run) == nil)
-        other.completedAt = end.addingTimeInterval(-20)
-        await details.watch(attempt: 1) { _ in .actionJobs([job, other]) }
-        #expect(details.estimatedDuration(for: run) == nil)
-        #expect(details.estimatedDuration(for: action(7)) == nil)
-        await details.watch(attempt: 1) { _ in .actionJobs([job, other], status: "completed") }
-        #expect(details.estimatedDuration(for: run) == "6m 5s")
-        await details.watch(attempt: 2) { _ in .actionJobs([job], status: "completed") }
-        #expect(details.estimatedDuration(for: action(7, attempt: 2, conclusion: "success")) == nil)
+    @Test func runDurationRequiresBothTimesInOrder() {
+        var run = action(7, conclusion: "failure")
+        let start = run.createdAt.addingTimeInterval(30)
+        run.updatedAt = start
+        #expect(run.duration == nil)
+        run.runStartedAt = start
+        #expect(run.duration == "0s")
+        run.updatedAt = start.addingTimeInterval(-1)
+        #expect(run.duration == nil)
+        run.updatedAt = nil
+        #expect(run.duration == nil)
     }
 
     @Test func jobRunnersIdentifyOnlyOneKnownMac() throws {
@@ -317,6 +311,12 @@ struct GitHubHostSettingsTests {
         await details.watch(attempt: 1) { _ in .actionJobs([build, test]) }
         #expect(details.selectedJobID == nil)
         details.selectedJobID = test.id
+        var listed = action(7)
+        listed.updatedAt = listed.createdAt
+        var updated = listed
+        updated.updatedAt = listed.createdAt.addingTimeInterval(10)
+        #expect(!details.listChanged(from: listed, to: updated))
+        #expect(details.selectedJobID == test.id)
         await details.watch(attempt: 1) { _ in .actionJobs([running, failed, build]) }
         #expect(details.selectedJob?.id == test.id)
         #expect(details.selectedJob?.steps?.first?.name == "Checkout")
@@ -452,17 +452,14 @@ struct GitHubHostSettingsTests {
         let details = ActionDetails()
         let running = action(7)
         let updated = action(7, attempt: attempt, conclusion: attempt == 1 ? "success" : nil)
-        let build = ActionJob(id: 1, name: "Build", status: "completed", conclusion: "success", htmlUrl: nil, steps: nil,
-                              completedAt: running.createdAt.addingTimeInterval(20))
-        let test = ActionJob(id: 2, name: "Test", status: "completed", conclusion: "success", htmlUrl: nil, steps: nil,
-                             completedAt: running.createdAt.addingTimeInterval(80))
+        let build = ActionJob(id: 1, name: "Build", status: "completed", conclusion: "success", htmlUrl: nil, steps: nil)
+        let test = ActionJob(id: 2, name: "Test", status: "completed", conclusion: "success", htmlUrl: nil, steps: nil)
         let start = Date.now
         var now = start
         var requests: [Date] = []
         await details.watch(attempt: running.runAttempt, now: { now }, sleepUntil: { deadline in
             now.addTimeInterval(3)
             #expect(!details.listChanged(from: running, to: updated))
-            #expect(details.estimatedDuration(for: updated) == nil)
             now = deadline
         }) { number in
             requests.append(now)
@@ -471,7 +468,7 @@ struct GitHubHostSettingsTests {
             return .actionJobs([build, test], status: "completed", conclusion: "success")
         }
         #expect(requests == [start, start.addingTimeInterval(10)])
-        #expect(details.estimatedDuration(for: updated) == (attempt == 1 ? "1m 20s" : nil))
+        #expect(details.jobs?.map(\.id) == [build.id, test.id])
     }
 
     @Test func aManualRefreshDuringAnAutomaticReadKeepsCheckingAfterAFailure() async {
@@ -571,9 +568,9 @@ struct GitHubHostSettingsTests {
     }
 
     private func action(_ id: Int64, attempt: Int? = 1, status: String = "in_progress", conclusion: String? = nil,
-                        title: String? = nil, branch: String? = nil) -> ActionRun {
+                        title: String? = nil, branch: String? = nil, event: String = "pull_request") -> ActionRun {
         ActionRun(id: id, name: "CI", displayTitle: title, runNumber: Int(id), runAttempt: attempt,
-                  event: "pull_request", headBranch: branch, headSha: "abcdef123456",
+                  event: event, headBranch: branch, headSha: "abcdef123456",
                   status: conclusion == nil ? status : "completed", conclusion: conclusion,
                   createdAt: Date(timeIntervalSince1970: Double(id)), htmlUrl: URL(string: "https://github.com/owner/App")!)
     }
@@ -593,6 +590,44 @@ struct GitHubHostSettingsTests {
         #expect(fallback.row.title == "CI #8")
         #expect(fallback.row.workflow == nil)
         #expect(fallback.row.context == "abcdef1")
+    }
+
+    @Test func actionRowsShowAndSearchOnlyCompletedRunDurations() {
+        let source = actionSources[0]
+        func item(_ run: ActionRun) -> RunBrowser.Item { .github(.init(source: source, run: run)) }
+        let start = Date(timeIntervalSince1970: 100)
+        var rerun = action(7, attempt: 2, conclusion: "success")
+        #expect(item(rerun).row.duration == nil)
+        rerun.runStartedAt = start
+        rerun.updatedAt = start.addingTimeInterval(1298)
+        rerun.actor = .init(login: "author")
+        let completed = item(rerun)
+        #expect(rerun.duration == "21m 38s")
+        #expect(completed.row.duration == rerun.duration)
+        #expect(completed.row.fields(source: .github, date: completed.date).contains("Duration 21m 38s"))
+        #expect(completed.matches("Duration 21m 38s"))
+        #expect(!completed.matches("author"))
+
+        for var run in [action(8), action(9, conclusion: "skipped")] {
+            run.runStartedAt = start
+            run.updatedAt = rerun.updatedAt
+            #expect(item(run).row.duration == nil)
+            #expect(!item(run).matches("Duration"))
+        }
+    }
+
+    @Test func actionRunDetailsNameTheActorExceptForScheduledRuns() {
+        var push = action(7, branch: "main", event: "push")
+        #expect(push.origin == "Triggered via push · main")
+        push.actor = .init(login: "author")
+        #expect(push.origin == "Triggered via push by author · main")
+        var manual = action(8, branch: "release", event: "workflow_dispatch")
+        #expect(manual.origin == "Manually run · release")
+        manual.actor = push.actor
+        #expect(manual.origin == "Manually run by author · release")
+        var scheduled = action(9, branch: "main", event: "schedule")
+        scheduled.actor = push.actor
+        #expect(scheduled.origin == "Scheduled · main")
     }
 
     @MainActor private final class ActionReads {

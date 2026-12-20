@@ -60,9 +60,9 @@ jobs:
           # Start each new main cache from the VM seed so PRs don't download
           # compiler outputs accumulated across previous revisions.
           lookup-only: ${{ github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}
-          key: package-cas-v1-${{ steps.compiler.outputs.version }}-${{ hashFiles('Package.resolved') }}-${{ github.sha }}
+          key: package-cas-v2-${{ steps.compiler.outputs.version }}-${{ hashFiles('Package.resolved') }}-${{ github.sha }}
           restore-keys: |
-            package-cas-v1-${{ steps.compiler.outputs.version }}-${{ hashFiles('Package.resolved') }}-
+            package-cas-v2-${{ steps.compiler.outputs.version }}-${{ hashFiles('Package.resolved') }}-
       - name: Build XcodeHomeRunner and the standalone CLI from this checkout
         id: build
         if: github.event_name != 'push' || steps.cache.outputs.cache-matched-key == ''
