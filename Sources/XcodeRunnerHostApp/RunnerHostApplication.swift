@@ -1292,7 +1292,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
                     defer { settings.github.reservations.finish(directory.url) }
                     set = try await GitHubRunnerScaleSet.connect(grant: grant, name: name, labels: labels,
                                                                owner: name, sessionFile: directory.url.appending(path: ".xcode-home-runner-session.json"),
-                                                               renewGrant: renew, transport: transport)
+                                                               renewGrant: renew, sessionStorage: settings.operations.storage, transport: transport)
                 }
                 let capacity = githubCapacity[kind]
                 capacity?.labels[name] = set.needsLabelRefresh ? nil : Set((set.labels + [name]).map { $0.lowercased() })
@@ -1312,11 +1312,11 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
                         return try Self.jobWorker(inGroup: group) != nil
                     }, whileAuthorized: { access in
                         try Task.checkCancellation()
-                        try await self.requireJobStorage()
                         guard !self.installation.isPaused(), try !directory.isRemoved(),
                               try directory.unregisteringRepository() == nil else { throw CancellationError() }
                         _ = try await self.authorization(registration.repositoryID, access)
                         if access == .acceptJob { try await validateXcode() }
+                        try await self.requireJobStorage()
                         try Task.checkCancellation()
                     }, begin: {
                         guard try directory.jobRegistration() == registration else { throw CancellationError() }

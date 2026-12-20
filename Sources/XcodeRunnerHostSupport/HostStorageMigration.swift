@@ -23,7 +23,10 @@ extension HostInstallation {
         let physical = try resolved.compilerCanonicalURL()
         try await withStorageLock {
             if let active = try activeStorageForChange(), physical != active.directory {
-                _ = try migrationSources(from: active, to: Storage(directory: physical))
+                // A request can be saved while the selected disk is offline. Migration repeats the check at launch.
+                if try active.volumeUUID == nil || migrationItemExists(at: active.directory) {
+                    _ = try migrationSources(from: active, to: Storage(directory: physical))
+                }
             }
             try Data(physical.path(percentEncoded: false).utf8).write(to: requestedStorageRecord, options: .atomic)
         }

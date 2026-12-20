@@ -65,8 +65,15 @@ struct HostStorageMigrationTests {
         #expect(try installation.requestedStorageDirectory() == nil)
     }
 
-    @Test(.timeLimit(.minutes(1))) func waitsForSavedStorageAndLeavesLaterSelectionsForNextLaunch() async throws {
-        let (root, installation, source) = try fixture()
+    @Test(.timeLimit(.minutes(1)), arguments: [false, true])
+    func waitsForSavedStorageAndLeavesLaterSelectionsForNextLaunch(managed: Bool) async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        let installation = HostInstallation(homeDirectory: root.appending(path: "Home"))
+        let directory = root.appending(path: "First")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let uuid = try #require(directory.resourceValues(forKeys: [.volumeUUIDStringKey]).volumeUUIDString)
+        try await installation.initializeStorage(on: managed ? uuid : nil, at: directory)
+        let source = try #require(try installation.storage())
         defer { try? FileManager.default.removeItem(at: root) }
         let retained = Data("retained build output".utf8)
         try retained.write(to: source.buildDirectory.appending(path: "output"))

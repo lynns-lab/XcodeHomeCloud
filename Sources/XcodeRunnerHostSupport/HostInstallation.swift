@@ -233,6 +233,7 @@ package struct HostInstallation: Sendable {
                 throw ConfigurationError.unsafeStorage("Mount the disk and make sure \(existing.path) exists.")
             }
             let type = withUnsafeBytes(of: info.f_fstypename) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
+            if expected != nil, info.f_flags & UInt32(MNT_RDONLY) != 0 { throw POSIXError(.EROFS) }
             guard type == "apfs", info.f_flags & UInt32(MNT_LOCAL | MNT_IGNORE_OWNERSHIP) == UInt32(MNT_LOCAL),
                   let uuid = identity else {
                 throw ConfigurationError.unsafeStorage("Choose a local APFS volume with ownership enabled.")
