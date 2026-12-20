@@ -166,6 +166,15 @@ extension PackageFetch {
         }
     }
 
+    /// Answers the fetch with HTTP 403 and `reason` as its text. Git prints both, and the CLI on the runner adds its
+    /// guidance for the status, whatever `reason` says.
+    func sendDenial(_ reason: String, reply: @escaping @Sendable (HostLinkReply) async throws -> Void) async throws {
+        let body = Data(reason.utf8)
+        try await reply(.packageResponse(.init(status: 403, length: Int64(body.count), contentType: "text/plain; charset=utf-8")))
+        try await reply(.packageData(body))
+        try await reply(.packageEnd)
+    }
+
     @concurrent func sendResponse(
         to request: URLRequest, reply: @escaping @Sendable (HostLinkReply) async throws -> Void
     ) async throws {

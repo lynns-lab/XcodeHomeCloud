@@ -1221,7 +1221,11 @@ extension GitHubHostSettings {
         let relay: Relay
         do { relay = try JSONDecoder().decode(Relay.self, from: Data(contentsOf: file)) }
         catch CocoaError.fileReadNoSuchFile {
-            throw HostSettingsError(packageAccessError ?? "Sign in to GitHub on the manager to fetch private packages.")
+            // A relay that could not start is this manager's failure. A manager without a sign-in denies the fetch.
+            if let packageAccessError { throw HostSettingsError(packageAccessError) }
+            try await reply(.completed)
+            _ = try await fetch.receiveBody(next: next)
+            return try await fetch.sendDenial("Sign in to GitHub on the manager to fetch private packages.", reply: reply)
         }
         let base = URL(string: "http://127.0.0.1:\(relay.port)")!
         let repository = base.appending(path: fetch.repository + ".git")

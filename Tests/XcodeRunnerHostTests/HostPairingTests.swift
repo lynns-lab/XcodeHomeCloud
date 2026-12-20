@@ -2355,11 +2355,25 @@ struct HostPairingTests {
         #expect(headers.status == 200)
         #expect(received.suffix(from: newline + 1) == body)
 
+        // A manager that is not signed in answers with a status, which Git on the runner reports whatever the text says.
         try FileManager.default.removeItem(at: config)
-        let refusal = try await #require(throws: HostSettingsError.self) {
-            try await fetch.transfer(to: endpoint, manager: mac.pairing, input: input, output: output)
+        let answered = try Int(output.offset())
+        try await fetch.transfer(to: endpoint, manager: mac.pairing, input: input, output: output)
+        let denial = try Data(contentsOf: result).dropFirst(answered)
+        let end = try #require(denial.firstIndex(of: 10))
+        #expect(try JSONDecoder().decode(PackageFetch.Response.self, from: denial[..<end]).status == 403)
+        let reason = "Sign in to GitHub on the manager to fetch private packages."
+        #expect(String(decoding: denial.suffix(from: end + 1), as: UTF8.self) == reason)
+
+        // An earlier manager refused the request instead. The fetch fails with its reason.
+        let (earlier, refusing) = try await listener(key: mac.pairing.managerKey, identity: mac.id.uuidString) { _, reply, _ in
+            try await reply(.refused(reason))
         }
-        #expect(refusal.message == "Sign in to GitHub on the manager to fetch private packages.")
+        defer { earlier.cancel() }
+        let refusal = try await #require(throws: HostSettingsError.self) {
+            try await fetch.transfer(to: refusing, manager: mac.pairing, input: input, output: output)
+        }
+        #expect(refusal.message == reason)
 
         await runner.github.shutDown()
         await runner.management.shutDown()

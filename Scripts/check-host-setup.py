@@ -296,7 +296,7 @@ let package = Package(name: "Probe", products: [.library(name: "Probe", targets:
                             ("fatal: unable to access 'https://github.com/': Could not resolve host: github.com", 0),
                             (f"fatal: repository '{url}/' not found", 1)]:
         check_failure(build_with_dependency({**environment, "FIXTURE_GIT_FAILURE": error}), error, expected)
-    for error in (rpc_forbidden, "fatal: unable to get password from user", f"fatal: remote error: {relay_reason}"):
+    for error in (rpc_forbidden, "fatal: unable to get password from user"):
         check_failure(build_with_dependency({**environment, "FIXTURE_GIT_FAILURE": error}), error, 0, unknown_server=1)
     original_manifest = manifest.read_text()
     alternate_url = url.replace("https://github.com/", "https://GitHub.com:443/")
@@ -447,10 +447,15 @@ let package = Package(name: "{name}", products: [.library(name: "{name}", target
     ambiguous = build_with_dependency({**environment, **spare_rewrite, "FIXTURE_GIT_FAILURE": authentication}, *derived)
     assert f"Updating from {url}" in ambiguous.stdout and f"Updating from {spare_url}" in ambiguous.stdout, ambiguous.stdout
     check_failure(ambiguous, authentication, 0, unidentified=1)
+    # A manager that is not signed in denies the fetch with a status. Git prints the manager's reason before it.
+    denial = f"remote: {relay_reason}\n{loopback_error}"
+    denied = build_with_dependency({**environment, **spare_rewrite, "FIXTURE_GIT_FAILURE": denial}, *derived)
+    check_failure(denied, loopback_error, 1)
+    # An earlier manager refused in words alone, which the relay passes on as a gateway error.
     relay_status = loopback_error.replace("403", "502")
-    rejection = f"remote: {relay_reason}\n{relay_status}"
-    rejected = build_with_dependency({**environment, **spare_rewrite, "FIXTURE_GIT_FAILURE": rejection}, *derived)
-    check_failure(rejected, relay_status, 1)
+    refusal = f"remote: Error: {relay_reason}\n{relay_status}"
+    refused = build_with_dependency({**environment, **spare_rewrite, "FIXTURE_GIT_FAILURE": refusal}, *derived)
+    check_failure(refused, relay_status, 0)
     quiet = build_with_dependency({**environment, **spare_rewrite, "FIXTURE_GIT_FAILURE": forbidden}, *derived, quiet=True)
     check_failure(quiet, "fetch updates from remote repositories:", 0, quiet_hint=1)
 
