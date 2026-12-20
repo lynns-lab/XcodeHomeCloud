@@ -630,7 +630,7 @@ struct GitHubClientTests {
     }
 
     enum LabelChange: CaseIterable {
-        case idle, busy, stalePublicOffer, staleXcodeOffer, staleXcodeAssignment, staleXcodeOrphan
+        case idle, busy, stalePublicOffer, staleReleaseOffer, staleXcodeOffer, staleXcodeAssignment, staleXcodeOrphan
     }
 
     @Test(arguments: LabelChange.allCases)
@@ -640,11 +640,21 @@ struct GitHubClientTests {
         let requiresNewQueue = change != .idle && change != .busy
         let hasActiveRunner = change == .busy || change == .staleXcodeAssignment
         let hasOrphan = change == .staleXcodeOrphan
-        let oldLabel = change == .stalePublicOffer ? PublicRunnerStatus.label : requiresNewQueue ? "ios-simulator-27.2" : "old"
-        let old = #"{"id":1,"labels":[{"type":"System","name":"\#(oldLabel)"}]}"#
-        let fresh = #"{"id":2,"labels":[{"type":"System","name":"new"}]}"#
+        let oldLabels: [String] = switch change {
+        case .stalePublicOffer: [PublicRunnerStatus.label]
+        case .staleReleaseOffer: [PublicRunnerStatus.label, "xcode-runnerkit-pypi", "xcode-runnerkit-release"]
+        case .idle, .busy: ["old"]
+        default: ["ios-simulator-27.2"]
+        }
+        let newLabel = change == .staleReleaseOffer ? PublicRunnerStatus.label : "new"
+        func scaleSet(_ id: Int, _ labels: [String]) -> String {
+            let values = labels.map { #"{"type":"System","name":"\#($0)"}"# }.joined(separator: ",")
+            return #"{"id":\#(id),"labels":[\#(values)]}"#
+        }
+        let old = scaleSet(1, oldLabels)
+        let fresh = scaleSet(2, [newLabel])
         let assigned = change == .staleXcodeAssignment ? 1 : 0
-        let available = change == .staleXcodeOffer || change == .stalePublicOffer ? 1 : 0
+        let available = [.staleXcodeOffer, .stalePublicOffer, .staleReleaseOffer].contains(change) ? 1 : 0
         let registered = hasActiveRunner || hasOrphan ? 1 : 0
         var replies: [GitHubTestTransport.Reply] = [
             .init(path: "/actions/runner-registration", body: #"{"url":"https://example.com","token":"admin"}"#),
@@ -672,7 +682,7 @@ struct GitHubClientTests {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
         defer { try? FileManager.default.removeItem(at: directory) }
         let session = directory.appending(path: "session.json")
-        let set = try await GitHubRunnerScaleSet.connect(grant: grant, name: "runner", labels: ["new"], owner: "runner",
+        let set = try await GitHubRunnerScaleSet.connect(grant: grant, name: "runner", labels: [newLabel], owner: "runner",
             sessionFile: session, renewGrant: { grant }, transport: { try await transport.send($0) })
         if hasActiveRunner {
             let timeline = GitHubJobTimeline(logsDirectory: directory)
@@ -687,7 +697,7 @@ struct GitHubClientTests {
             let entries = try timelineEntries(at: directory.appending(path: "github-job-timeline.jsonl"))
             let poll = try #require(entries.first { $0["event"] as? String == "pollSent" })
             let listener = try #require(poll["listener"] as? [String: Any])
-            #expect(listener["labels"] as? [String] == [oldLabel])
+            #expect(listener["labels"] as? [String] == oldLabels)
             #expect(poll["capacity"] as? Int == 0)
             #expect(poll["capacityReason"] as? String == "refreshingLabels")
         }
