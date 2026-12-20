@@ -30,7 +30,7 @@ A dashboard pairs with one manager at a time. To switch managers, disconnect the
 
 ## Review GitHub Actions
 
-Open **Runs** to see dashboard and CLI submissions alongside the 30 most recent GitHub Actions runs for each selected repository. Filter by source or status, or search by title, repository, branch, commit or event. A branch symbol marks a GitHub run. Select it to see the workflow, trigger, branch and status. The attempt number appears on reruns. For a completed first attempt, **Total duration** in the details measures the time from run creation to the last job’s finish.
+Open **Runs** to see dashboard and CLI submissions alongside the 30 most recent GitHub Actions runs for each selected repository. Filter by source or status, or search by title, repository, branch, commit or event. A branch symbol marks a GitHub run. Select it to see the workflow, trigger, branch and status. The attempt number appears on reruns. **Total duration** appears once the job details confirm that the first attempt has finished. It measures the time from run creation to the last job’s finish.
 
 Expand a job to see its steps. The first failed job opens automatically. If the workflow has a dependency graph, select a job in the graph to see its steps below. The job shows the Mac’s name when the dashboard can identify it. Control-click the job and choose **Copy Runner Name** for the registration name or **View job log** to read the log on GitHub. To open the workflow run, choose **Open run on GitHub** in the detail toolbar.
 

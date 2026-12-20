@@ -224,7 +224,8 @@ final class ActionDetails {
 
     /// The list has no finish time, and createdAt predates a rerun. Only the first attempt can be estimated.
     func estimatedDuration(for run: ActionRun) -> String? {
-        guard run.runAttempt == 1, attempt == run.runAttempt, (attemptStatus?.status ?? run.status) == "completed",
+        // The list can finish before the next jobs read includes the last dependent jobs.
+        guard run.runAttempt == 1, attempt == run.runAttempt, attemptStatus?.status == "completed",
               let jobs, jobs.allSatisfy({ $0.status == "completed" && ($0.completedAt != nil || $0.conclusion == "skipped") }),
               let end = jobs.compactMap(\.completedAt).max(), end >= run.createdAt else { return nil }
         return Duration.seconds(end.timeIntervalSince(run.createdAt)).runTime

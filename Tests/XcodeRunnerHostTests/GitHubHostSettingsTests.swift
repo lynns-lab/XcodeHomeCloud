@@ -218,13 +218,15 @@ struct GitHubHostSettingsTests {
         let job = ActionJob(id: 1, name: "Build", status: "completed", conclusion: "cancelled", htmlUrl: nil, steps: nil,
                             startedAt: run.createdAt.addingTimeInterval(5), completedAt: end)
         var other = ActionJob(id: 2, name: "Check", status: "completed", conclusion: "success", htmlUrl: nil, steps: nil)
-        await details.watch(attempt: 1) { _ in .actionJobs([job, other]) }
+        await details.watch(attempt: 1) { _ in .actionJobs([job, other], status: "completed") }
         #expect(details.estimatedDuration(for: run) == nil)
         other.completedAt = end.addingTimeInterval(-20)
         await details.watch(attempt: 1) { _ in .actionJobs([job, other]) }
-        #expect(details.estimatedDuration(for: run) == "6m 5s")
+        #expect(details.estimatedDuration(for: run) == nil)
         #expect(details.estimatedDuration(for: action(7)) == nil)
-        await details.watch(attempt: 2) { _ in .actionJobs([job]) }
+        await details.watch(attempt: 1) { _ in .actionJobs([job, other], status: "completed") }
+        #expect(details.estimatedDuration(for: run) == "6m 5s")
+        await details.watch(attempt: 2) { _ in .actionJobs([job], status: "completed") }
         #expect(details.estimatedDuration(for: action(7, attempt: 2, conclusion: "success")) == nil)
     }
 
@@ -403,20 +405,26 @@ struct GitHubHostSettingsTests {
         let details = ActionDetails()
         let running = action(7)
         let updated = action(7, attempt: attempt, conclusion: attempt == 1 ? "success" : nil)
+        let build = ActionJob(id: 1, name: "Build", status: "completed", conclusion: "success", htmlUrl: nil, steps: nil,
+                              completedAt: running.createdAt.addingTimeInterval(20))
+        let test = ActionJob(id: 2, name: "Test", status: "completed", conclusion: "success", htmlUrl: nil, steps: nil,
+                             completedAt: running.createdAt.addingTimeInterval(80))
         let start = Date.now
         var now = start
         var requests: [Date] = []
         await details.watch(attempt: running.runAttempt, now: { now }, sleepUntil: { deadline in
             now.addTimeInterval(3)
             #expect(!details.listChanged(from: running, to: updated))
+            #expect(details.estimatedDuration(for: updated) == nil)
             now = deadline
         }) { number in
             requests.append(now)
             #expect(number == (requests.count == 1 ? 1 : attempt))
-            if requests.count == 1 { return .actionJobs([], status: "in_progress", refreshAfter: 10) }
-            return .actionJobs([], status: "completed", conclusion: "success")
+            if requests.count == 1 { return .actionJobs([build], status: "in_progress", refreshAfter: 10) }
+            return .actionJobs([build, test], status: "completed", conclusion: "success")
         }
         #expect(requests == [start, start.addingTimeInterval(10)])
+        #expect(details.estimatedDuration(for: updated) == (attempt == 1 ? "1m 20s" : nil))
     }
 
     @Test func aManualRefreshDuringAnAutomaticReadKeepsCheckingAfterAFailure() async {
