@@ -20,7 +20,7 @@ final class ThisMacSetup {
         case failed(String)
     }
 
-    /// Settings and the Add Runner sheet share the installation and the service's current pairing state.
+    /// General and the Add Runner sheet share the installation and the service's current pairing state.
     private static var started: ThisMacSetup?
     /// Whether this setup installed the service.
     private var isInstalled = false
@@ -47,7 +47,7 @@ final class ThisMacSetup {
         phase = .offered
     }
 
-    /// Offers setup in Add Runner only on a dashboard. Macs with the service already installed pair in Settings.
+    /// Offers setup in Add Runner only on a dashboard. Macs with the service already installed pair in General.
     static func forSheet(role: PairingRole) -> ThisMacSetup? {
         guard role == .manager else { return nil }
         if let started { return started }
@@ -85,7 +85,7 @@ final class ThisMacSetup {
         }
     }
 
-    /// The sheet can open over Settings. Closing it must not stop updates to the section underneath.
+    /// The sheet can open over General. Closing it must not stop updates to the section underneath.
     func sectionAppeared() {
         visibleSections += 1
         if isInstalled, phase != .installing { watchPairing() }

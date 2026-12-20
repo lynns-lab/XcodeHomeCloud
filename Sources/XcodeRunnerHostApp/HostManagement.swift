@@ -88,7 +88,7 @@ final class HostManagement {
 
     var errorMessage: String? { errorMessage(for: nil) }
 
-    /// Commands ask for all errors. Settings shows each error in the section for that pairing.
+    /// Commands ask for all errors. General shows each error in the section for that pairing.
     func errorMessage(for role: PairingRole?) -> String? {
         var errors: [String] = []
         if let pairingError, role == nil || role == pairingError.role { errors.append(pairingError.message) }

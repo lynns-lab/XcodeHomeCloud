@@ -16,13 +16,13 @@ The installer places the app in `~/Applications` and starts the XcodeHomeRunner 
 
 On a managed native runner, open XcodeHomeRunner to see the manager and its runners. The group appears the first time the manager connects after both Macs update. You don't need to pair again or approve another dashboard. You can still change **Take new jobs** on the runner while the manager is offline.
 
-If the runner already had a dashboard pairing with that manager, the window uses it so you can still open your previous results. Choosing **Disconnect Manager…** in **Settings** leaves the group available through management. A separate dashboard pairing stays in effect until you disconnect it. The CLI continues to use its existing destination.
+If the runner already had a dashboard pairing with that manager, the window uses it so you can still open your previous results. Choosing **Disconnect Manager…** in **General → This Mac** leaves the group available through management. A separate dashboard pairing stays in effect until you disconnect it. The CLI continues to use its existing destination.
 
 Removing the runner from the manager’s list revokes automatic dashboard access. If you choose **Stop Management** on the runner, it asks the manager to revoke that access and deletes its local pairing even if the manager is offline. The runner stays in the manager’s list until you remove it there. If the manager was unreachable, it still accepts the old credential until you remove the runner.
 
 For a separate dashboard, put XcodeHomeRunner.app in `/Applications` and open it. Both Macs need local network access for Bonjour.
 
-1. On the manager, open **Settings → Dashboards → Allow Dashboard…**.
+1. On the manager, open **General → Dashboards → Allow Dashboard…**.
 2. Within five minutes, choose **File → Pairing → Pair Manager…** on the dashboard. Select the manager and click **Continue**.
 3. Compare the six-digit codes. If they match, choose **Pair** on the dashboard and **Allow** on the manager.
 
@@ -96,7 +96,7 @@ Update XcodeHomeRunner on the dashboard, manager and private runners. The GitHub
 
 ### Set up signing
 
-1. Save the repository under **Repositories → Private**. In **Environments**, select the repository and choose **Signing & TestFlight → Set Up Signing**. You can do this from a paired dashboard or on the manager.
+1. Save the repository under **Private Repositories**. In **Environments**, select the repository and choose **Signing & TestFlight → Set Up Signing**. You can do this from a paired dashboard or on the manager.
 2. Enter a trusted branch, the path to the project or workspace from the repository root, the shared scheme and the marketing version. The scheme must archive an iOS app in Release. Leave the build number blank to allocate the next integer. The app and its extensions must use the supplied `CURRENT_PROJECT_VERSION`.
 3. Enter the team ID and bundle ID. Choose the Apple Distribution identity and private key in a password-protected .p12 and select the App Store provisioning profiles for all bundles together. Replacing a certificate requires matching profiles.
 4. Enter the numeric Apple ID from App Store Connect, the team API key ID and issuer ID. Select the .p8 and save. The key needs permission to read build status and upload the app.
@@ -119,7 +119,7 @@ The manager verifies the archive digest, exports a signed IPA and checks the sig
 
 ## Pair additional runners
 
-Follow the [installation steps](#install) on each additional runner. In the runner’s **Settings → This Mac · Roles**, turn off **Manager**. Within five minutes, choose **Add Runner…** in the manager’s settings, select the runner and click **Continue**. If the codes match, choose **Pair** on the manager and **Allow** on the runner.
+Follow the [installation steps](#install) on each additional runner. In the runner’s **General → This Mac**, turn off **Manager**. Within five minutes, choose **Add Runner…** in **General** on the manager, select the runner and click **Continue**. If the codes match, choose **Pair** on the manager and **Allow** on the runner.
 
 ## Install the same Xcode on several runners
 
@@ -171,9 +171,9 @@ Only private repositories can run Actions jobs directly on a Mac. Disable fork P
 
 Upgrade the manager and its managed runners together. Native listeners cannot accept work through a peer that predates the private-repository check. Stop any separately installed runner services before making a repository public.
 
-1. On the manager or a paired dashboard, open **Settings → GitHub** and choose **Connect GitHub…**. Enter the code from the app on GitHub’s device page.
-2. Choose **Add Organization…** in Settings for an organization. For a personal account, open **Repositories → Private** or **Repositories → Public** in the sidebar and choose **Add Repositories on GitHub…**. Install the [XcodeHomeRunner GitHub App](https://github.com/apps/xcodehomerunner) and select the repositories. An organization owner may need to approve the installation.
-3. Click the **Repositories → Private** or **Repositories → Public**, reload the list, select repositories and choose **Save**. Each list saves its own changes. Select a Mac under **Runners** to change that Mac’s settings. Managing runners requires repository administration access.
+1. On the manager or a paired dashboard, open **General → GitHub** and choose **Connect GitHub…**. Enter the code from the app on GitHub’s device page.
+2. Choose **Add Organization…** in **General** for an organization. For a personal account, open **Private Repositories** or **Public Repositories** in the sidebar and choose **Add Repositories on GitHub…**. Install the [XcodeHomeRunner GitHub App](https://github.com/apps/xcodehomerunner) and select the repositories. An organization owner may need to approve the installation.
+3. Open **Private Repositories** or **Public Repositories**, reload the list, select repositories and choose **Save**. Each list saves its own changes. Select a Mac under **Runners** to change that Mac’s settings. Managing runners requires repository administration access.
 
 ### Configure a workflow
 
@@ -285,7 +285,7 @@ With an updated guest agent, the service pauses each guest after preflight and r
 
 ### Accept public jobs
 
-1. Update the manager and dashboard first. Pair additional runners before attaching their images. In **Repositories → Public**, select the repositories and choose **Save**. Require approval for all external contributors on GitHub. Review the workflow and code before approval. Use read-only tokens and avoid privileged triggers that check out untrusted code.
+1. Update the manager and dashboard first. Pair additional runners before attaching their images. In **Public Repositories**, select the repositories and choose **Save**. Require approval for all external contributors on GitHub. Review the workflow and code before approval. Use read-only tokens and avoid privileged triggers that check out untrusted code.
 2. [Set up the image](#prepare-the-guest) if you have not registered one yet. To replace a registered template, drain jobs, stop the service and run `"$runner" host vm attach --image "$image"` on that Mac. Restart the service.
 3. Under **Runners**, select the Mac and set **Concurrency → Public VMs** to 1 or 2. Choose **Save** to enable public jobs. The CLI equivalent for one guest is `xcode-runner host configure --vm-count 1`. For a public-only Mac, leave slot sharing off and set the three native limits to zero. Keep the manager running. Selecting **Off** keeps the image and lets running jobs finish.
 

@@ -23,18 +23,14 @@ struct SidebarGroup: Equatable {
     @MainActor static func runners(
         name: String, activity: RunnerActivity, managed: any MacList, pane: (HostPane) -> DashboardPane,
         runner: (ListedMac) -> RunnerActivity
-    ) -> [SidebarGroup] {
-        let repositories = SidebarGroup(title: "Repositories", rows: [
-            SidebarRow(pane: pane(.repositories(.privateRunners)), title: "Private", icon: .symbol("lock")),
-            SidebarRow(pane: pane(.repositories(.publicRunners)), title: "Public", icon: .symbol("globe")),
-        ])
+    ) -> SidebarGroup {
         let overview = SidebarRow(pane: pane(.runners), title: "All Runners", icon: HostPane.runners.icon)
         let first = SidebarRow(pane: pane(.mac), title: name, icon: HostPane.mac.icon, status: activity.sidebarStatus)
         let runners = managed.listedMacs.map { mac in
             SidebarRow(pane: pane(.managedMac(mac.id)), title: mac.name, icon: HostPane.mac.icon,
                        status: runner(mac).sidebarStatus)
         }
-        return [repositories, SidebarGroup(title: "Runners", rows: [overview, first] + runners)]
+        return SidebarGroup(title: "Runners", rows: [overview, first] + runners)
     }
 }
 
@@ -243,9 +239,9 @@ private final class SidebarCellView: NSTableCellView {
             icon.centerYAnchor.constraint(equalTo: centerYAnchor),
             icon.widthAnchor.constraint(lessThanOrEqualToConstant: 24),
             icon.heightAnchor.constraint(lessThanOrEqualToConstant: 24),
-            content.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 34),
+            content.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 30),
             content.centerYAnchor.constraint(equalTo: centerYAnchor),
-            content.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -4),
+            content.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -2),
         ])
     }
 

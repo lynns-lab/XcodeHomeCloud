@@ -500,8 +500,8 @@ final class PairedMacs: MacList {
 
     func showRemovalNotice(for mac: RemovedMac, named macName: String) {
         let instruction = switch mac {
-        case .host: "In Settings on \(macName), remove \(name) under Dashboards."
-        case .runner: "In Settings on \(macName), turn on Manager and choose Stop Management."
+        case .host: "In General on \(macName), remove \(name) under Dashboards."
+        case .runner: "In General on \(macName), turn on Manager and choose Stop Management."
         }
         removalNotices.append((mac, "Couldn’t confirm disconnection from \(macName). \(instruction)"))
     }

@@ -762,7 +762,7 @@ final class DashboardWindowModel {
 
     var shownPane: DashboardPage {
         if case .settings(.managedMac(let id)) = pane, let manager,
-           !manager.managedMacs.listedMacs.contains(where: { $0.id == id }) { return .settings(.overview) }
+           !manager.managedMacs.listedMacs.contains(where: { $0.id == id }) { return .settings(.general) }
         return pane
     }
 
@@ -776,16 +776,16 @@ final class DashboardWindowModel {
             activity.connection = .unreachable(connectionFailure)
         }
         func pane(_ page: DashboardPage) -> DashboardPane { key(for: page, in: panes) }
-        var general = [SidebarRow(pane: pane(.runs), title: "Runs", icon: .symbol("play.rectangle"))]
-        for item in [HostPane.environments, .overview] {
-            general.append(SidebarRow(pane: pane(.settings(item)), title: item.title(in: manager), icon: item.icon))
-        }
-        return [SidebarGroup(title: nil, rows: general)] + SidebarGroup.runners(
+        let runs = SidebarRow(pane: pane(.runs), title: "Runs", icon: .symbol("play.rectangle"))
+        let settings: [HostPane] = [.general, .repositories(.privateRunners), .repositories(.publicRunners), .environments]
+        let rows = settings.map { SidebarRow(pane: pane(.settings($0)), title: $0.title(in: manager), icon: $0.icon) }
+        let runners = SidebarGroup.runners(
             name: manager.name, activity: activity, managed: managed, pane: { pane(.settings($0)) }
         ) { mac in
             let sample = live?.first { $0.id == mac.id }
             return runnerActivity(mac.id, sample: sample, managed: managed)
         }
+        return [SidebarGroup(title: nil, rows: [runs]), SidebarGroup(title: "Settings", rows: rows), runners]
     }
 
     private func key(for page: DashboardPage, in panes: WindowPanes) -> DashboardPane {
@@ -866,7 +866,7 @@ final class DashboardSplitViewController: PaneSplitViewController, NavigationSta
             runStack = stack
             resetOnArrival = false
             return stack
-        case .settings(.overview): return OverviewViewController(model: panes.overview, window: model)
+        case .settings(.general): return OverviewViewController(model: panes.general, window: model)
         case .settings(.repositories(let scope)): return OverviewViewController(model: panes.repositories(scope))
         case .settings(.mac): return MacViewController(model: panes.mac)
         case .settings(.managedMac(let id)): return MacViewController(model: panes.runner(id))
@@ -1166,7 +1166,7 @@ final class DashboardSplitViewController: PaneSplitViewController, NavigationSta
                                        Self.backCommand(), Self.forwardCommand()]
     }
 
-    @objc func selectSettings(_ sender: Any?) { model.pane = .settings(.overview) }
+    @objc func selectSettings(_ sender: Any?) { model.pane = .settings(.general) }
 
     func showRuns() {
         model.pane = .runs
@@ -1229,7 +1229,7 @@ struct NoMacsView: View {
         } description: {
             if let recovery = pairing.legacyHostMessage { Text(recovery) }
             else {
-                Text("On the manager, open XcodeHomeRunner → Settings → Dashboards and choose Allow Dashboard…")
+                Text("On the manager, open General → Dashboards in XcodeHomeRunner and choose Allow Dashboard…")
                 Text("Within five minutes, choose Pair Manager here. If the codes match, choose Pair here and Allow on the manager. To submit a run, select Runs and click + in the toolbar.")
             }
             if let message = pairing.pairingMessage { ErrorText(message) }

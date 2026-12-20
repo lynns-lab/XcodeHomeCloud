@@ -33,7 +33,7 @@ struct RepositoryEdits: Codable, Sendable {
     }
 }
 
-/// One repository's runners on a manager and the Macs it manages, as Settings shows them.
+/// One repository's runners on a manager and the Macs it manages.
 struct RepositoryRunnerReport: Codable, Equatable, Identifiable, Sendable {
     let id: Int
     let fullName: String

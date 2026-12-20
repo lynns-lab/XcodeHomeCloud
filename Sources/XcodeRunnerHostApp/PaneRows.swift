@@ -364,7 +364,7 @@ extension MacConnection {
         switch role {
         case .manager: "If you chose Stop Management on \(macName), remove it here."
         case .dashboard where viaManagement:
-            "If you removed this runner on \(macName), choose Stop Management in Settings on this Mac."
+            "If you removed this runner on \(macName), choose Stop Management in General on this Mac."
         case .dashboard: "If you removed this Mac under Dashboards on \(macName), remove it here."
         }
     }

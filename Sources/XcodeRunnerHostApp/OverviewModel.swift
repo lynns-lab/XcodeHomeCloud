@@ -189,7 +189,7 @@ enum ManagerSource {
     }
 }
 
-/// What the Settings pane shows and does for a Mac: this Mac in its own window, or a manager on a dashboard. It has the
+/// Settings for a Mac: this Mac in its own window, or a manager on a dashboard. It has the
 /// Mac's roles, GitHub sign-in, repositories, and pairings.
 @MainActor @Observable
 final class OverviewModel: PaneSaving {

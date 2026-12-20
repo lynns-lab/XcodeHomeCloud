@@ -86,9 +86,9 @@ struct AddMacView: View {
         } footer: {
             switch model.role {
             case .manager:
-                Text("On the runner, open XcodeHomeRunner settings and turn off Manager under Roles. The runner will appear here.")
+                Text("On the runner, open General in XcodeHomeRunner and turn off Manager under This Mac. The runner will appear here.")
             case .dashboard:
-                Text("On the manager, open XcodeHomeRunner settings and choose Allow Dashboard… under Dashboards. The manager will appear here.")
+                Text("On the manager, open General → Dashboards in XcodeHomeRunner and choose Allow Dashboard…. The manager will appear here.")
             }
         }
     }

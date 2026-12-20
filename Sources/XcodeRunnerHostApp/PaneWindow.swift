@@ -76,7 +76,7 @@ final class RefreshTask {
 final class WindowPanes {
     let id = UUID()
     let environments: OverviewModel
-    let overview: OverviewModel
+    let general: OverviewModel
     let mac: MacPaneModel
     let manager: ManagerSource
     var localRunner: UUID?
@@ -130,7 +130,7 @@ final class WindowPanes {
         self.localPane = localPane
         selectPage = select
         mac = manager.macPane(local: localPane) { select(.runs) }
-        overview = OverviewModel(manager: manager, addMac: addRunner)
+        general = OverviewModel(manager: manager, addMac: addRunner)
         environments = OverviewModel(manager: manager, addMac: {})
         environments.editsEnvironment = true
         environments.showRunners = { select(.settings(.runners)) }
@@ -364,7 +364,7 @@ class PaneSplitViewController: NSSplitViewController, NSToolbarDelegate, NSMenuI
         self.model = model
         super.init(nibName: nil, bundle: nil)
         let sidebarItem = NSSplitViewItem(sidebarWithViewController: SidebarViewController(model: model))
-        sidebarItem.minimumThickness = 180
+        sidebarItem.minimumThickness = 190
         sidebarItem.maximumThickness = 320
         sidebarItem.preferredThicknessFraction = 0.21
         let detailItem = NSSplitViewItem(viewController: detail)

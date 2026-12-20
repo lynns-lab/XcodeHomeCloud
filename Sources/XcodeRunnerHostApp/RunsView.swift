@@ -814,7 +814,7 @@ private struct WorkflowSetup: View {
         } else if report?.accountLogin == nil {
             ContentUnavailableView {
                 Label("Connect GitHub", systemImage: "arrow.triangle.branch")
-            } actions: { Button("Open Settings") { model.pane = .settings(.overview) } }
+            } actions: { Button("Open General") { model.pane = .settings(.general) } }
         } else {
             ContentUnavailableView {
                 Label("Select repositories", systemImage: "folder")
@@ -822,7 +822,7 @@ private struct WorkflowSetup: View {
                 Button("Private Repositories") { model.pane = .settings(.repositories(.privateRunners)) }
                 Button("Public Repositories") { model.pane = .settings(.repositories(.publicRunners)) }
                 if report?.repositories(in: .other).isEmpty == false {
-                    Button("Other Repositories") { model.pane = .settings(.overview) }
+                    Button("Other Repositories") { model.pane = .settings(.general) }
                 }
             }
         }

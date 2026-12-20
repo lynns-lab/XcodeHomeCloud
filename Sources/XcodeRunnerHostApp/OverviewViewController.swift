@@ -4,7 +4,7 @@ import SwiftUI
 import XcodeRunnerHostProtocol
 import XcodeRunnerHostSupport
 
-/// The Settings pane: a Mac's roles, GitHub sign-in, repositories, and pairings with other Macs.
+/// General and the repository panes: a Mac's roles, GitHub sign-in, repositories, and pairings with other Macs.
 @MainActor
 final class OverviewViewController: NSHostingController<OverviewView>, SavingPaneViewController {
     let saving: any PaneSaving
