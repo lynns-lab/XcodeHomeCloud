@@ -10,7 +10,7 @@ enum HostPane: Hashable {
     case general
     case environments
     case runners
-    case repositories(RepositoryPane)
+    case repositories(RepositoryScope)
     /// The displayed manager’s runner services and execution settings, listed under Runners.
     case mac
     /// A managed runner, listed under Runners.
@@ -34,6 +34,7 @@ enum HostPane: Hashable {
         case .runners: .symbol("server.rack")
         case .repositories(.privateRunners): .symbol("lock")
         case .repositories(.publicRunners): .symbol("globe")
+        case .repositories(.other): .symbol("folder")
         case .mac, .managedMac: .symbol("desktopcomputer")
         }
     }

@@ -1917,7 +1917,7 @@ struct GitHubHostSettingsTests {
         ]
         let transport = GitHubTestTransport(listing + [
             .init(path: "/user/installations", body: #"{"message":"Network unavailable"}"#, status: 503),
-        ] + listing)
+        ] + listing + listing)
         let client = await transport.client
         let model = GitHubHostSettings(installation: installation, pool: HostExecutionPool(directory: installation.poolDirectory),
             client: client, authentication: GitHubAuthentication(clientID: "app", client: client, store: store))
@@ -1933,7 +1933,9 @@ struct GitHubHostSettingsTests {
         #expect(try Data(contentsOf: record) == unreadable)
         let message = try #require(model.report.configurationReadError)
         let settings = HostSettingsModel(installation: installation, github: model, installedXcodes: { [] })
-        let pane = OverviewModel(manager: .local(settings), pane: .repositories(.privateRunners))
+        let window = serviceWindow(settings)
+        let panes = try #require(window.panes)
+        let pane = panes.repositories(.privateRunners)
         pane.selection = [choice.id]
         #expect(!pane.canSave)
         pane.revert()
@@ -1962,20 +1964,42 @@ struct GitHubHostSettingsTests {
         #expect(report.savedRepositoryIDs == [saved.id])
         #expect(model.selectedRepositoryIDs == [saved.id])
         #expect(report.updating([choice.id], from: failed) == [saved.id])
-        #expect(pane.selection == [saved.id])
+        let other = panes.repositories(.other)
+        let row = try #require(window.sidebarGroups[2].rows.first { $0.title == "Other" })
+        #expect(pane.selection.isEmpty)
+        #expect(other.selection == [saved.id])
         pane.selection = [choice.id]
-        #expect(pane.canSave)
+        other.selection = []
         pane.revert()
-        #expect(pane.selection == [saved.id])
+        #expect(pane.selection.isEmpty && other.hasEdits)
         model.storageIsReady = false
         pane.selection = [choice.id]
+        try #require(pane.canSave)
         pane.save()
         try await waitUntil { !pane.isSaving && !model.isSavingSelection }
-        #expect(!pane.hasEdits)
+        #expect(!pane.hasEdits && other.hasEdits)
+        expected.repositories.append(choice)
+        #expect(try GitHubHostConfiguration.load(from: record) == expected)
+
+        window.select(row.pane)
+        #expect(window.title == "Other Repositories")
+        try #require(other.canSave)
+        other.save()
+        try await waitUntil { !other.isSaving && !model.isSavingSelection }
         expected.repositories = [choice]
         expected.viewOnly = []
         expected.unlinkedRepositories = [saved, removed]
         #expect(try GitHubHostConfiguration.load(from: record) == expected)
+        #expect(!window.containsPane(row.pane))
+        #expect(window.shownPane == .settings(.general))
+
+        // An inaccessible registration alone brings Other back, with no switches to save.
+        model.storageIsReady = true
+        await model.synchronize()
+        #expect(window.containsPane(row.pane))
+        #expect(other.repositories.isEmpty && !other.showsSave && other.canRetryRegistration)
+        #expect(other.unlisted.map(\.id) == [saved.id, removed.id])
+        #expect(pane.unlisted.isEmpty)
     }
 
     @Test func unreadableSettingsBlockCachedActionsUntilReload() async throws {

@@ -821,6 +821,9 @@ private struct WorkflowSetup: View {
             } actions: {
                 Button("Private Repositories") { model.pane = .settings(.repositories(.privateRunners)) }
                 Button("Public Repositories") { model.pane = .settings(.repositories(.publicRunners)) }
+                if let report, report.configurationReadError == nil, !report.repositories(in: .other).isEmpty {
+                    Button("Other Repositories") { model.pane = .settings(.repositories(.other)) }
+                }
             }
         }
     }

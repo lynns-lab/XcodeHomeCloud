@@ -3,6 +3,16 @@ import XcodeRunnerGitHub
 import XcodeRunnerHostProtocol
 import XcodeRunnerHostSupport
 
+extension RepositoryScope {
+    var title: String {
+        switch self {
+        case .privateRunners: "Private Repositories"
+        case .publicRunners: "Public Repositories"
+        case .other: "Other Repositories"
+        }
+    }
+}
+
 /// Apply only the switches changed in this pane, against the manager's latest installation.
 struct RepositoryEdits: Codable, Sendable {
     let scope: RepositoryScope
@@ -10,7 +20,7 @@ struct RepositoryEdits: Codable, Sendable {
     let added: Set<Int>
     let removed: Set<Int>
 
-    func applying(to report: GitHubReport, selection: Set<Int>? = nil) throws -> Set<Int> {
+    func applying(to report: GitHubReport) throws -> Set<Int> {
         if let error = report.configurationReadError { throw HostSettingsError(error) }
         guard report.accountLogin == login, report.managerName == nil else {
             throw HostSettingsError("The GitHub account changed. Review the repositories before saving.")
@@ -19,7 +29,7 @@ struct RepositoryEdits: Codable, Sendable {
         guard added.union(removed).isSubset(of: eligible), added.isDisjoint(with: removed) else {
             throw HostSettingsError("The available repositories changed. Reload and review the selection.")
         }
-        return (selection ?? report.savedRepositoryIDs).union(added).subtracting(removed)
+        return report.savedRepositoryIDs.union(added).subtracting(removed)
     }
 }
 
@@ -91,6 +101,24 @@ struct GitHubReport: Codable, Equatable, Sendable {
 
     func repositories(in scope: RepositoryScope) -> [GitHubRepository] {
         selectableRepositories.filter { RepositoryScope($0) == scope }
+    }
+
+    func displayedRepositories(in scope: RepositoryScope) -> [GitHubRepository] {
+        let choices = repositories(in: scope)
+        guard accountLogin == nil else { return choices }
+        let registrations = Set(runnerStatuses.map(\.id))
+        return choices.filter { registrations.contains($0.id) }
+    }
+
+    var unlistedRegistrations: [RepositoryRunnerReport] {
+        guard !runnerStatuses.isEmpty else { return [] }
+        let listed = Set(selectableRepositories.map(\.id))
+        return runnerStatuses.filter { !listed.contains($0.id) }
+    }
+
+    var hasOtherRepositories: Bool {
+        guard managerName == nil, configurationReadError == nil else { return false }
+        return !displayedRepositories(in: .other).isEmpty || !unlistedRegistrations.isEmpty
     }
 
     func environmentRepositories(in scope: RepositoryScope) -> [GitHubRepository] {

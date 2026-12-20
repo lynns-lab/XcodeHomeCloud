@@ -763,9 +763,7 @@ final class DashboardWindowModel {
     }
 
     var shownPane: DashboardPage {
-        if case .settings(.managedMac(let id)) = pane, let manager,
-           !manager.managedMacs.listedMacs.contains(where: { $0.id == id }) { return .settings(.general) }
-        return pane
+        panes?.contains(pane) == false ? .settings(.general) : pane
     }
 
     var sidebarGroups: [SidebarGroup] {
@@ -783,10 +781,14 @@ final class DashboardWindowModel {
         }
         let runs = SidebarRow(pane: pane(.runs), title: "Runs", icon: .symbol("play.rectangle"))
         let settings = SidebarGroup(title: "Settings", rows: [row(.general), row(.environments)])
-        let repositories = SidebarGroup(title: "Repositories", rows: [
+        var repositoryRows = [
             row(.repositories(.privateRunners), title: "Private"),
             row(.repositories(.publicRunners), title: "Public"),
-        ])
+        ]
+        if panes.contains(.settings(.repositories(.other))) {
+            repositoryRows.append(row(.repositories(.other), title: "Other"))
+        }
+        let repositories = SidebarGroup(title: "Repositories", rows: repositoryRows)
         let runners = SidebarGroup.runners(
             name: manager.name, activity: activity, managed: managed, pane: { pane(.settings($0)) }
         ) { mac in
@@ -805,10 +807,7 @@ final class DashboardWindowModel {
 
     func containsPane(_ key: DashboardPane) -> Bool {
         guard let panes, key == self.key(for: key.pane, in: panes) else { return false }
-        if case .settings(.managedMac(let id)) = key.pane {
-            return panes.manager.managedMacs.listedMacs.contains { $0.id == id }
-        }
-        return true
+        return panes.contains(key.pane)
     }
 
     func select(_ row: DashboardPane) {

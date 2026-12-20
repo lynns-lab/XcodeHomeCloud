@@ -82,7 +82,7 @@ final class WindowPanes {
     var localRunner: UUID?
     private let localPane: MacPaneModel?
     private let selectPage: @MainActor (DashboardPage) -> Void
-    @ObservationIgnored private var repositories: [RepositoryPane: OverviewModel] = [:]
+    @ObservationIgnored private var repositories: [RepositoryScope: OverviewModel] = [:]
     @ObservationIgnored private var runners: [UUID: MacPaneModel] = [:]
     @ObservationIgnored private var activity: MacPaneModel?
     private let rotation = RefreshTask()
@@ -135,7 +135,15 @@ final class WindowPanes {
         environments.showRunners = { select(.settings(.runners)) }
     }
 
-    func repositories(_ scope: RepositoryPane) -> OverviewModel {
+    func contains(_ page: DashboardPage) -> Bool {
+        switch page {
+        case .settings(.managedMac(let id)): manager.managedMacs.listedMacs.contains { $0.id == id }
+        case .settings(.repositories(.other)): manager.github?.hasOtherRepositories == true
+        default: true
+        }
+    }
+
+    func repositories(_ scope: RepositoryScope) -> OverviewModel {
         if let model = repositories[scope] { return model }
         let model = OverviewModel(manager: manager, pane: .repositories(scope))
         model.showRunners = { [selectPage] in selectPage(.settings(.runners)) }

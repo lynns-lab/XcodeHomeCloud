@@ -1,7 +1,6 @@
 import AppKit
 import ParameterStoreKit
 import SwiftUI
-import XcodeRunnerGitHub
 import XcodeRunnerHostProtocol
 import XcodeRunnerHostSupport
 
@@ -202,7 +201,7 @@ struct OverviewView: View {
         let matches = { (name: String) in
             (currentOwner.isEmpty || name.hasPrefix(currentOwner + "/")) && (model.query.isEmpty || name.localizedStandardContains(model.query))
         }
-        let filtered = choices.filter { isSignedIn ? matches($0.fullName) : statuses[$0.id] != nil }
+        let filtered = choices.filter { !isSignedIn || matches($0.fullName) }
         let unavailable = unlisted.filter { !isSignedIn || matches($0.fullName) }
         if isSignedIn {
             Section {
@@ -213,7 +212,9 @@ struct OverviewView: View {
                     if model.connection == nil, github.isSavingSelection || github.isSynchronizing {
                         ProgressView().controlSize(.small).accessibilityLabel("Synchronizing runner registrations")
                     }
-                    Text("\(selection.count) of \(choices.count) selected").foregroundStyle(.secondary)
+                    if !choices.isEmpty {
+                        Text("\(selection.count) of \(choices.count) selected").foregroundStyle(.secondary)
+                    }
                 }
                 githubActionError
                 if !owners.isEmpty {
@@ -234,13 +235,13 @@ struct OverviewView: View {
                 if model.canRetryRegistration {
                     Button("Retry Registration") { model.retryRegistration() }
                 }
-                if model.repositoryPane == .publicRunners, let runners = model.publicRunners,
+                if model.scope == .publicRunners, let runners = model.publicRunners,
                    !runners.contains(where: { ($0.details?.vmCount ?? 1) > 0 }) {
                     LabeledContent("No public VMs configured") {
                         if let show = model.showRunners { Button("All Runners", action: show) }
                     }
                 }
-                if let warning = github.queueAccessWarning, model.repositoryPane == .privateRunners { ErrorText(warning) }
+                if let warning = github.queueAccessWarning, model.scope == .privateRunners { ErrorText(warning) }
                 if filtered.isEmpty && unavailable.isEmpty && !github.isLoadingRepositories {
                     Text(owners.isEmpty ? "Add repositories on GitHub, then reload this list." : "No matching repositories.")
                         .foregroundStyle(.secondary)
@@ -268,9 +269,8 @@ struct OverviewView: View {
                 .animation(.default, value: github.isLoadingRepositories)
             }
         }
-        let eligible = filtered.filter { RepositoryScope($0) != .other }
         ForEach([true, false], id: \.self) { enabled in
-            let group = eligible.filter { selection.contains($0.id) == enabled }
+            let group = filtered.filter { selection.contains($0.id) == enabled }
             if !group.isEmpty {
                 Section("\(enabled ? "Enabled" : "Disabled") (\(group.count))") {
                     ForEach(group) { repository in
@@ -279,22 +279,18 @@ struct OverviewView: View {
                 }
             }
         }
-        if !eligible.isEmpty {
+        if !filtered.isEmpty, model.scope != .other {
             Section {
             } footer: {
-                if model.repositoryPane == .publicRunners {
+                if model.scope == .publicRunners {
                     Text("Public jobs require a single-use VM and approval for all external contributors on GitHub.")
                 } else {
                     Text("Selected private repositories use native runners on your Macs.")
                 }
             }
         }
-        let other = filtered.filter { RepositoryScope($0) == .other }
-        if !other.isEmpty || !unavailable.isEmpty {
-            Section("Other Repositories") {
-                ForEach(other) { repository in
-                    repositoryToggle(repository, selected: selection.contains(repository.id), github: github, status: statuses[repository.id])
-                }
+        if !unavailable.isEmpty {
+            Section {
                 ForEach(unavailable) { status in
                     LabeledContent(status.fullName) { registrationStatus(status) }
                 }
@@ -318,7 +314,7 @@ struct OverviewView: View {
                 Text(state)
             } else if repository.visibility == "internal" {
                 Text("Internal · Native execution disabled")
-            } else if RepositoryScope(repository) == .other {
+            } else if model.scope == .other {
                 Text("Visibility unverified · Runner registration unavailable")
             }
             if let status { registrationStatus(status) }

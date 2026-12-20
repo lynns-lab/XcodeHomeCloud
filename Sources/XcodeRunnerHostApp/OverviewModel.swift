@@ -174,29 +174,10 @@ enum ManagerSource {
         }
     }
 
-    func applyRepositorySelection(_ selection: [RepositoryEdits]) async {
+    func applyRepositorySelection(_ selection: RepositoryEdits?) async {
         switch self {
         case .local(let settings): settings.github.applyRepositorySelection(selection)
         case .remote(let hosts, let host): await hosts.applyRepositorySelection(selection, of: host.id)
-        }
-    }
-}
-
-/// The window groups repositories by pane. The manager still checks edits against each registration scope.
-enum RepositoryPane {
-    case privateRunners, publicRunners
-
-    var title: String {
-        switch self {
-        case .privateRunners: "Private Repositories"
-        case .publicRunners: "Public Repositories"
-        }
-    }
-
-    var scopes: [RepositoryScope] {
-        switch self {
-        case .privateRunners: [.privateRunners, .other]
-        case .publicRunners: [.publicRunners]
         }
     }
 }
@@ -207,8 +188,8 @@ final class OverviewModel: PaneSaving {
     let manager: ManagerSource
     let pane: HostPane
 
-    var repositoryPane: RepositoryPane? {
-        if case .repositories(let pane) = pane { pane } else { nil }
+    var scope: RepositoryScope? {
+        if case .repositories(let scope) = pane { scope } else { nil }
     }
 
     enum EnvironmentSelection: Hashable {
@@ -248,7 +229,7 @@ final class OverviewModel: PaneSaving {
     var showRunners: (@MainActor () -> Void)?
 
     func publicAvailability(for id: Int) -> String? {
-        guard repositoryPane == .publicRunners, let publicRunners else { return nil }
+        guard scope == .publicRunners, let publicRunners else { return nil }
         let matches = publicRunners.filter {
             ($0.details?.vmCount ?? 1) > 0 && ($0.repositoryID == id || $0.details?.repositories?.contains(where: { $0.id == id }) == true)
         }
@@ -313,14 +294,12 @@ final class OverviewModel: PaneSaving {
     }
 
     var repositories: [GitHubRepository] {
-        guard let github, let repositoryPane else { return [] }
-        return repositoryPane.scopes.flatMap { github.repositories(in: $0) }
+        guard let scope else { return [] }
+        return github?.displayedRepositories(in: scope) ?? []
     }
 
     var unlisted: [RepositoryRunnerReport] {
-        guard repositoryPane == .privateRunners, let github else { return [] }
-        let listed = Set(github.selectableRepositories.map(\.id))
-        return github.runnerStatuses.filter { !listed.contains($0.id) }
+        scope == .other ? github?.unlistedRegistrations ?? [] : []
     }
 
     private var visibleIDs: Set<Int> { Set(repositories.map(\.id)) }
@@ -334,8 +313,13 @@ final class OverviewModel: PaneSaving {
         }
     }
 
+    private var canManageRepositories: Bool {
+        guard scope != nil, let github else { return false }
+        return github.accountLogin != nil && github.managerName == nil && github.configurationReadError == nil
+    }
+
     var canRetryRegistration: Bool {
-        guard repositoryPane != nil, showsSave, let github, !github.isBusy,
+        guard canManageRepositories, let github, !github.isBusy,
               !isSaving, !github.isLoadingRepositories, !manager.isWaitingForGitHub, selection == savedSelection else { return false }
         if github.errorMessage != nil { return true }
         let visible = visibleIDs.union(unlisted.map(\.id))
@@ -360,8 +344,7 @@ final class OverviewModel: PaneSaving {
             guard case .shared = selectedEnvironment else { return false }
             return jobOptions != nil
         case .repositories:
-            guard let github else { return false }
-            return github.accountLogin != nil && github.managerName == nil && github.configurationReadError == nil
+            return canManageRepositories && (scope != .other || !repositories.isEmpty)
         default: return false
         }
     }
@@ -394,7 +377,7 @@ final class OverviewModel: PaneSaving {
 
     func retryRegistration() {
         guard canRetryRegistration else { return }
-        apply([])
+        apply(nil)
     }
 
     func save() {
@@ -403,19 +386,14 @@ final class OverviewModel: PaneSaving {
             draft.save.start([.jobOptions]) { [manager] _ in
                 await draft.saveJobOptions { try await manager.saveJobOptions($0) }
             }
-        } else if let repositoryPane, let github, let login = github.accountLogin {
-            let added = selection.subtracting(savedSelection)
-            let removed = savedSelection.subtracting(selection)
-            let edits = repositoryPane.scopes.compactMap { scope -> RepositoryEdits? in
-                let ids = Set(github.repositories(in: scope).map(\.id))
-                guard !ids.isDisjoint(with: added) || !ids.isDisjoint(with: removed) else { return nil }
-                return RepositoryEdits(scope: scope, login: login, added: added.intersection(ids), removed: removed.intersection(ids))
-            }
-            apply(edits)
+        } else if let scope, let login = github?.accountLogin {
+            let selected = selection
+            let saved = savedSelection
+            apply(RepositoryEdits(scope: scope, login: login, added: selected.subtracting(saved), removed: saved.subtracting(selected)))
         }
     }
 
-    private func apply(_ edits: [RepositoryEdits]) {
+    private func apply(_ edits: RepositoryEdits?) {
         draft?.save.start([.repositories]) { [manager] _ in
             await manager.applyRepositorySelection(edits)
         }

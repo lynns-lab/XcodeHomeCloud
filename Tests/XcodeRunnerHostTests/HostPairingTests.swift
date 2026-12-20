@@ -3946,16 +3946,20 @@ struct HostPairingTests {
         #expect(settings.github?.addOrganizationURL == URL(string: "https://github.com/apps/host-app/installations/new"))
         await dashboard.reloadRepositories(of: shown.id)
         #expect(settings.github?.selectableRepositories == [repository, privateRepo, organizationRepository, publicRepo])
-        let panes = try #require(DashboardWindowModel(pairing: dashboard).panes)
+        let window = DashboardWindowModel(pairing: dashboard)
+        let panes = try #require(window.panes)
         let native = panes.repositories(.privateRunners)
         let isolated = panes.repositories(.publicRunners)
+        let other = panes.repositories(.other)
+        #expect(window.sidebarGroups[2].rows.map(\.title) == ["Private", "Public", "Other"])
         #expect(panes.general.repositories.isEmpty && !panes.general.showsSave)
-        #expect(native.showsSave && isolated.showsSave)
-        #expect(native.repositories == [privateRepo, repository, organizationRepository])
+        #expect(native.showsSave && isolated.showsSave && other.showsSave)
+        #expect(native.repositories == [privateRepo])
         #expect(isolated.repositories == [publicRepo])
-        native.selection = [organizationRepository.id]
-        native.save()
-        let reopened = OverviewModel(manager: .remote(dashboard, shown), pane: .repositories(.privateRunners))
+        #expect(other.repositories == [repository, organizationRepository])
+        other.selection = [organizationRepository.id]
+        other.save()
+        let reopened = OverviewModel(manager: .remote(dashboard, shown), pane: .repositories(.other))
         #expect(reopened.isSaving)
         try await waitUntil { !reopened.isSaving }
         // The reply acknowledges the write before the dashboard has read the result of runner registration.
@@ -3963,7 +3967,9 @@ struct HostPairingTests {
         #expect(settings.githubError == nil)
         #expect(settings.github?.savedRepositoryIDs == [organizationRepository.id])
         let record = host.installation.hostRoot.appending(path: "github-host.json")
-        #expect(try GitHubHostConfiguration.load(from: record).repositories == [organizationRepository])
+        let saved = try GitHubHostConfiguration.load(from: record)
+        #expect(saved.repositories == [organizationRepository])
+        #expect(saved.viewOnly == [organizationRepository.id])
         // The manager's own window shows the selection, as it does for any change it did not make.
         #expect(host.github.selectedRepositoryIDs == [organizationRepository.id])
         // The manager reports what registering the runners waits for, as its own Apply does.
@@ -4005,32 +4011,21 @@ struct HostPairingTests {
         try await waitUntil { !isolated.isSaving && !host.github.isSavingSelection }
         await dashboard.checkStatus(of: shown.id, at: endpoint)
         #expect(host.github.savedRepositoryIDs == [repository.id, publicRepo.id])
-        #expect(native.selection == [repository.id, privateRepo.id] && native.hasEdits)
+        #expect(native.selection == [privateRepo.id] && native.hasEdits)
         #expect(!isolated.hasEdits)
-        #expect(reopened.selection == native.selection)
+        #expect(reopened.selection == [repository.id])
         let invalid = RepositoryEdits(scope: .privateRunners, login: "owner", added: [], removed: [publicRepo.id])
         #expect(throws: HostSettingsError.self) { try invalid.applying(to: host.github.report) }
-        // One save includes both registration scopes and leaves the public selection alone.
-        native.selection.insert(organizationRepository.id)
+        // Saving Private leaves a pending change in Other alone.
+        other.selection.insert(organizationRepository.id)
         native.save()
         try await waitUntil { !native.isSaving && !host.github.isSavingSelection }
         #expect(settings.githubError == nil && !native.hasEdits)
-        #expect(host.github.savedRepositoryIDs == [repository.id, privateRepo.id, organizationRepository.id, publicRepo.id])
-        #expect(try GitHubHostConfiguration.load(from: record).viewOnly.contains(organizationRepository.id))
+        #expect(host.github.savedRepositoryIDs == [repository.id, privateRepo.id, publicRepo.id])
         #expect(host.github.selectedPublicRepositories == [publicRepo])
-
-        // A rejected second scope must not leave the acknowledged first edit in the draft.
-        let remove = RepositoryEdits(scope: .privateRunners, login: "owner", added: [], removed: [privateRepo.id])
-        let stale = RepositoryEdits(scope: .other, login: "owner", added: [], removed: [publicRepo.id])
-        native.selection.remove(privateRepo.id)
-        await dashboard.applyRepositorySelection([remove, stale], of: shown.id)
-        #expect(settings.githubError?.contains("Private repository changes were saved") == true)
-        #expect(!native.hasEdits)
-        #expect(host.github.savedRepositoryIDs == [repository.id, organizationRepository.id, publicRepo.id])
-        await dashboard.checkStatus(of: shown.id, at: endpoint)
-        native.selection.insert(privateRepo.id)
-        native.save()
-        try await waitUntil { !native.isSaving && !host.github.isSavingSelection }
+        #expect(other.hasEdits)
+        other.revert()
+        #expect(other.selection == [repository.id])
 
         #expect(panes.general.accountErrors.isEmpty)
         panes.general.signOut(confirmedLogin: "previous-account")
@@ -4054,6 +4049,7 @@ struct HostPairingTests {
         environments.updateEnvironment(visible: false)
         #expect(environments.repositoryEnvironment?.login == "owner")
         await dashboard.signOut(of: shown.id, confirmedLogin: "owner")
+        #expect(window.sidebarGroups[2].rows.map(\.title) == ["Private", "Public"])
         #expect(settings.github?.accountLogin == nil)
         environments.updateEnvironment(visible: false)
         #expect(environments.repositoryEnvironment == nil)
