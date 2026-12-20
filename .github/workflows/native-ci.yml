@@ -3,6 +3,9 @@ name: Xcode CI
 on:
   push:
     branches: [main]
+    paths:
+      - Package.resolved
+      - .github/workflows/native-ci.yml
   pull_request:
     branches: [main]
     types: [opened, synchronize, reopened, closed]
@@ -41,12 +44,7 @@ jobs:
         id: compiler
         run: |
           version=$(xcodebuild -version | shasum -a 256 | cut -d ' ' -f 1)
-          # Git trees include renames and file modes. A docs-only merge can
-          # reuse the same build without downloading the cache on main.
-          inputs=$(git ls-tree -z HEAD -- Package.swift App Sources Tests skills .swiftpm \
-            XcodeRunnerKit.xcworkspace Scripts .github/workflows/native-ci.yml | shasum -a 256 | cut -d ' ' -f 1)
           echo "version=$version" >> "$GITHUB_OUTPUT"
-          echo "inputs=$inputs" >> "$GITHUB_OUTPUT"
       # Only the compiler store from public sources crosses guest boundaries.
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: cache
@@ -55,12 +53,12 @@ jobs:
           # Start each new main cache from the VM seed so PRs don't download
           # compiler outputs accumulated across previous revisions.
           lookup-only: ${{ github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}
-          key: package-cas-v1-${{ steps.compiler.outputs.version }}-${{ hashFiles('Package.resolved') }}-${{ steps.compiler.outputs.inputs }}
+          key: package-cas-v1-${{ steps.compiler.outputs.version }}-${{ hashFiles('Package.resolved') }}-${{ github.sha }}
           restore-keys: |
             package-cas-v1-${{ steps.compiler.outputs.version }}-${{ hashFiles('Package.resolved') }}-
       - name: Build XcodeHomeRunner and the standalone CLI from this checkout
         id: build
-        if: github.event_name != 'push' || steps.cache.outputs.cache-hit != 'true'
+        if: github.event_name != 'push' || steps.cache.outputs.cache-matched-key == ''
         run: |
           if [[ ! -d "$RUNNER_TEMP/PackageCAS" && -d "${XCODE_RUNNER_PUBLIC_CACHE:-}" ]]; then
             ditto "$XCODE_RUNNER_PUBLIC_CACHE" "$RUNNER_TEMP/PackageCAS"
@@ -87,7 +85,7 @@ jobs:
           if-no-files-found: ignore
       - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: >-
-          success() && github.ref == 'refs/heads/main' &&
+          steps.checks.outcome == 'success' && github.ref == 'refs/heads/main' &&
           (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
           steps.cache.outputs.cache-hit != 'true'
         with:
