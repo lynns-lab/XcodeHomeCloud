@@ -40,6 +40,7 @@ struct ActionJobLayoutTests {
         try #require(layout.columns.map { $0.map(\.id) } == [[.job(1)], [test], [publish]])
         #expect(layout.edges == [.init(from: .job(1), to: test), .init(from: test, to: publish)])
         #expect(layout.columns[1].first?.needs == ["Build"])
+        #expect(test.accessibilityValue(needs: ["Build"]) == "Needs Build.")
         #expect(layout.columns.last?.first?.needs == ["test"])
         #expect(layout.connected(to: test) == [.job(1), test, publish])
     }
@@ -62,6 +63,9 @@ struct ActionJobLayoutTests {
         #expect(partial.edges == [.init(from: .job(1), to: .job(2)), .init(from: .job(2), to: report),
                                   .init(from: report, to: .job(4))])
         #expect(partial.connected(to: report) == [.job(2), report, .job(4)])
+        let box = try #require(partial.columns[2].first)
+        #expect(box.id.accessibilityValue(needs: box.needs) == "Jobs not matched. Needs Test.")
+        #expect(report.accessibilityValue(needs: []) == "Jobs not matched.")
         #expect(partial.columns.last?.first?.needs == ["report"])
     }
 
@@ -195,7 +199,7 @@ struct ActionJobLayoutTests {
         details.activate(.job(matrix.jobs[0].id))
         #expect(details.selectedJob?.id == 2)
         #expect(details.expandedMatrices == ["test"])
-        let entry = try #require(details.selectedDependencies?.neededBy.last)
+        let entry = try #require(details.dependencies(of: matrix.jobs[0].id)?.neededBy.last)
         details.selectDependency(entry)
         #expect(details.selectedJobID == 5)
         #expect(details.expandedMatrices == ["test", "package"])

@@ -394,7 +394,6 @@ class PaneSplitViewController: NSSplitViewController, NSToolbarDelegate, NSMenuI
 
     func makeListViewController() -> NSViewController? { nil }
 
-    var detailTitle: String? { nil }
     var navigationItems: [NSToolbarItem] { [] }
     var listItems: [NSToolbarItem] { [] }
     var actionItems: [NSToolbarItem] { [] }
@@ -420,7 +419,7 @@ class PaneSplitViewController: NSSplitViewController, NSToolbarDelegate, NSMenuI
         let hidden = model.noticePairing.removalNotice == nil && model.issues.isEmpty
         if status.isHidden != hidden { status.isHidden = hidden }
         updateSidebarItems()
-        title = detailTitle ?? model.title
+        title = model.title
     }
 
     private func makeListItem() -> NSSplitViewItem? {

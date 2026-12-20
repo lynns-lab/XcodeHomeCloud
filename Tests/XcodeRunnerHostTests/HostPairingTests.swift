@@ -990,13 +990,13 @@ struct HostPairingTests {
         pairing.browsingStateChanged(.waiting(.posix(.ENETDOWN)))
         #expect(pairing.endpoint(for: shown) == nil)
         #expect(window.connectionFailure != nil)
-        try await waitUntil { !page.details.isWatching }
+        try await waitUntil { browser.watching == nil }
         #expect(page.details.jobs?.first?.id == 2)
         #expect(window.jobReadFailure(for: page) == nil)
         pairing.browsingStateChanged(.ready)
         await pairing.checkStatus(of: shown.id, at: server.endpoint)
         #expect(window.connectionFailure == nil)
-        try await waitUntil { page.details.isWatching }
+        try await waitUntil { browser.watching === page }
         #expect(window.jobReadFailure(for: page) == nil)
 
         // The list learns of another attempt while this page is off the stack.
@@ -1005,7 +1005,7 @@ struct HostPairingTests {
         browser.refresh()
         try await waitUntil {
             guard case .github(let item) = browser.history(in: sources).rows.first else { return false }
-            return item.run.runAttempt == 3 && !page.details.isWatching
+            return item.run.runAttempt == 3 && browser.watching == nil
         }
         pairing.browsingStateChanged(.waiting(.posix(.ENETDOWN)))
         browser.openedAction = page
@@ -1043,11 +1043,7 @@ struct HostPairingTests {
         let sources = ActionsView.Source.selected(in: pairing.settings(of: shown.id)?.github)
         let browser = RunBrowser()
         browser.selection = .none
-        let newer = Date.now.addingTimeInterval(-600)
-        await browser.watchActions(sources) { repository in
-            let readAt = repository == 1 ? newer.addingTimeInterval(-600) : newer
-            return .actionRuns([Self.workflow(attempt: 1)], readAt: readAt)
-        }
+        await browser.watchActions(sources) { _ in .actionRuns([Self.workflow(attempt: 1)]) }
         await browser.watchActions(sources) { _ in throw HostSettingsError("Unavailable") }
 
         pairing.browsingStateChanged(.waiting(.posix(.ENETDOWN)))
@@ -1055,7 +1051,6 @@ struct HostPairingTests {
         defer { browser.stop() }
         #expect(browser.history(in: sources).rows.count == 2)
         #expect(browser.actionErrors(in: sources).count == 2)
-        #expect(browser.oldestActionRead == newer.addingTimeInterval(-600))
         #expect(browser.nextActionCheck == nil)
 
         // The Mac filter still requests no lists, even as the saved selection changes.
@@ -1067,17 +1062,14 @@ struct HostPairingTests {
         await pairing.refresh(shown.id)
         try await waitUntil { browser.actionErrors(in: sources).count == 1 }
         #expect(browser.actionErrors(in: sources) == ["owner/Library: Unavailable"])
-        #expect(browser.oldestActionRead == newer)
 
         try manager.github.saveSelection([])
         await pairing.refresh(shown.id)
         try await waitUntil { browser.actionErrors(in: sources).isEmpty }
-        #expect(browser.oldestActionRead == nil)
         try manager.github.saveSelection([1, 2])
         await pairing.refresh(shown.id)
         browser.source = .all
         #expect(browser.history(in: sources).rows.isEmpty)
-        #expect(browser.oldestActionRead == nil)
     }
 
     @Test func refreshesDuringAPollReadOnceMoreWithoutWaitingForTheInterval() async throws {
@@ -2709,7 +2701,7 @@ struct HostPairingTests {
         let content = DashboardSplitViewController(model: model)
         let window = NSWindow(contentViewController: content)
         defer { window.contentViewController = nil }
-        let search = try #require(content.actionItems.compactMap { $0 as? NSSearchToolbarItem }.first)
+        let search = try #require(content.listItems.compactMap { $0 as? NSSearchToolbarItem }.first)
         let addRunner = try #require(content.actionItems.first { $0.itemIdentifier == .init("add-mac") })
         #expect(addRunner.isHidden)
         #expect(content.splitViewItems.map(\.behavior) == [.sidebar, .contentList, .default])
@@ -2717,7 +2709,8 @@ struct HostPairingTests {
         let items = content.toolbarDefaultItemIdentifiers(toolbar)
         #expect(!items.contains(.init("refresh")))
         let separator = try #require(items.firstIndex(of: .init("list-tracking-separator")))
-        #expect(items.prefix(separator).suffix(2) == [.init("newRun"), .init("filter")])
+        #expect(items.prefix(separator).suffix(3) == [.init("newRun"), .init("filter"), .init("search")])
+        #expect(items.suffix(from: separator).contains([.init("openRunOnGitHub"), .init("stopRun"), .init("runAgain")]))
         #expect(items.last == .init("save-pane"))
         #expect(content.validateMenuItem(DashboardSplitViewController.refreshCommand()))
         search.searchField.stringValue = "Reader"
@@ -2735,16 +2728,16 @@ struct HostPairingTests {
         #expect(content.splitViewItems.count == 3)
         let operation = RemoteOperation(repository: "App", name: "Reader", directory: "", command: .xcode(.init(.build)))
         let run = HostRun(operation: operation, dashboard: pairing)
-        content.showRun(run.id, title: run.title)
-        try await waitUntil { content.title == run.title }
+        content.showRun(run.id)
+        try await waitUntil { content.title == "Runs" && model.browser.openedRun == run.id }
         #expect(search.isHidden)
         #expect(content.splitViewItems.count == 2)
         content.goBack(nil)
-        try await waitUntil { content.title == "Runs" }
+        try await waitUntil { content.title == "Runs" && model.browser.openedRun == nil }
         #expect(!search.isHidden && search.searchField.stringValue == "Reader")
         #expect(content.splitViewItems.count == 3)
         content.goForward(nil)
-        try await waitUntil { content.title == run.title }
+        try await waitUntil { content.title == "Runs" && model.browser.openedRun == run.id }
 
         model.pane = .settings(.environments)
         try await waitUntil { content.title == "Environments" }
@@ -2753,13 +2746,13 @@ struct HostPairingTests {
         let environments = try #require(detail.children.first as? EnvironmentsController)
         model.panes?.environments.selectedEnvironment = .shared(.environment)
         model.pane = .runs
-        try await waitUntil { content.title == run.title }
+        try await waitUntil { content.title == "Runs" && model.browser.openedRun == run.id }
         model.pane = .settings(.environments)
         try await waitUntil { detail.children.first === environments }
         #expect(environments.rootView.model.selectedEnvironment == .shared(.environment))
         #expect(content.splitViewItems.first?.bottomAlignedAccessoryViewControllers.count == 1)
         content.openRun(run.id)
-        try await waitUntil { content.title == "Runs" }
+        try await waitUntil { content.title == "Runs" && model.browser.openedRun == nil }
         #expect(!content.validateMenuItem(DashboardSplitViewController.backCommand()))
 
         let other = HostPairing(id: UUID(), name: "Other", key: Data(repeating: 2, count: 32))
@@ -2799,8 +2792,8 @@ struct HostPairingTests {
         #expect(hidden.rows.map(\.id) == [.mac(other.id)])
         #expect(hidden.visibleID == nil && hidden.current?.id == .mac(submitted.id))
         #expect(hidden.current?.row.context == "Laptop → Mini")
-        #expect(hidden.current?.row.duration == "2:05")
-        #expect(hidden.current?.row.cache == "Cache hits \(cache.percent)")
+        #expect(hidden.current?.row.duration == "2m 5s")
+        #expect(hidden.current?.matches("Cache hits \(cache.percent)") == true)
         browser.filter = .failed
         browser.search = "Mini"
         #expect(browser.history(in: []).visibleID == .mac(submitted.id))
@@ -2829,6 +2822,85 @@ struct HostPairingTests {
         run.state = .succeeded
         run.workflowSkipped = true
         #expect(!RunBrowser.Filter.succeeded.includes(.mac(run, job: nil)))
+    }
+
+    enum MacRunCase: CaseIterable {
+        case succeeded, failed, interruptedAfterExit, interruptedBeforeExit
+        case active, finishedLocally, localError, stoppedAfterExit, stoppedBeforeExit
+    }
+
+    @Test(arguments: MacRunCase.allCases)
+    func macRunStatus(_ row: MacRunCase) {
+        let dashboard = HostPairing(id: UUID(), name: "Laptop", key: Data())
+        let operation = RemoteOperation(repository: "App", name: "App", directory: "", command: .xcode(.init(.build)))
+        var run = HostRun(operation: operation, dashboard: dashboard)
+        run.state = .running
+        let running = run
+        let error = DashboardJob.Phase.failed("Invalid result bundle.", exitCode: 0)
+
+        func check(_ local: DashboardJob.Phase?, _ title: String, _ state: HostRun.State,
+                   code: Int32? = nil, transferStopped: Bool = false) {
+            let status = MacRunStatus(run, local: local)
+            #expect(status.title == title)
+            #expect(status.state == state)
+            #expect(status.visibleExitCode == code)
+            #expect(status.transferStopped == transferStopped)
+            #expect(status.active == (state == .running || state == .collecting))
+            #expect(status.succeeded == (title == "Success"))
+            #expect(status.failed == (state == .failed || state == .interrupted))
+        }
+
+        switch row {
+        case .succeeded:
+            run.record(.operation(.exited(0)))
+            run.record(.operation(.finished()))
+            check(error, "Success", .succeeded)
+            run.workflowSkipped = true
+            check(nil, "Skipped", .succeeded)
+        case .failed:
+            run.record(.refused("No runner available."))
+            check(nil, "Failure", .failed)
+            run = running
+            run.record(.operation(.exited(0)))
+            run.record(.refused("Invalid result bundle."))
+            check(error, "Failure", .failed, code: 0)
+            run = running
+            run.record(.operation(.exited(65)))
+            run.record(.operation(.finished()))
+            check(.finished(0, skipped: false), "Failure", .failed, code: 65)
+        case .interruptedAfterExit:
+            run.state = .interrupted
+            run.finishedAt = .now
+            run.exitCode = 0
+            check(error, "Success", .succeeded, transferStopped: true)
+            run.workflowSkipped = true
+            check(nil, "Skipped", .succeeded, transferStopped: true)
+            run.workflowSkipped = false
+            run.exitCode = 65
+            check(nil, "Failure", .failed, code: 65, transferStopped: true)
+        case .interruptedBeforeExit:
+            run.state = .interrupted
+            run.finishedAt = .now
+            check(error, "Interrupted", .interrupted)
+        case .active:
+            check(nil, "In progress", .running)
+            run.record(.operation(.exited(0)))
+            check(.running("Receiving results…"), "Collecting", .collecting)
+        case .finishedLocally:
+            check(.finished(0, skipped: false), "Success", .succeeded)
+            check(.finished(0, skipped: true), "Skipped", .succeeded)
+            check(.finished(65, skipped: false), "Failure", .failed, code: 65)
+        case .localError:
+            check(error, "Could not complete run", .failed, code: 0)
+            check(.failed("Disconnected.", exitCode: nil), "Could not complete run", .failed)
+            check(.failed("Disconnected.", exitCode: 65), "Could not complete run", .failed, code: 65)
+        case .stoppedAfterExit:
+            check(.stopped(exitCode: 0, skipped: false), "Success", .succeeded, transferStopped: true)
+            check(.stopped(exitCode: 0, skipped: true), "Skipped", .succeeded, transferStopped: true)
+            check(.stopped(exitCode: 65, skipped: false), "Failure", .failed, code: 65, transferStopped: true)
+        case .stoppedBeforeExit:
+            check(.stopped(exitCode: nil, skipped: false), "Stopped", .interrupted)
+        }
     }
 
     private func pairedDashboard(host: PairedMac, store: MemorySecretStore = .init()) throws -> PairedMacs {
@@ -2992,6 +3064,44 @@ struct HostPairingTests {
         center.status = .authorized
         await jobs.submit(plan, to: host).task?.value
         #expect(center.posted.map(\.id) == [job.id])
+    }
+
+    @Test func runToolbarFollowsTheDisplayedJob() async throws {
+        _ = NSApplication.shared
+        let manager = PairedMac(pairing: HostPairing(id: UUID(), name: "Manager", key: Data()), hostID: UUID())
+        let pairing = try pairedDashboard(host: manager)
+        let model = DashboardWindowModel(pairing: pairing)
+        let content = DashboardSplitViewController(model: model)
+        let window = DashboardWindow(contentViewController: content)
+        defer {
+            content.viewDidDisappear()
+            window.contentViewController = nil
+            await pairing.shutDown()
+        }
+        let stop = try #require(content.actionItems.first { $0.itemIdentifier == .init("stopRun") })
+        let again = try #require(content.actionItems.first { $0.itemIdentifier == .init("runAgain") })
+        let job = pairing.dashboardJobs.submit(RunPlan(scheme: "Reader"), to: manager)
+        content.openRun(job.id)
+        content.viewDidAppear()
+        #expect(!stop.isHidden && again.isHidden)
+        let task = try #require(job.task)
+        let stopAction = try #require(stop.action)
+        try #require(content.tryToPerform(stopAction, with: stop))
+        #expect(task.isCancelled)
+        await task.value
+        try await waitUntil { stop.isHidden && !again.isHidden }
+
+        content.showRun(job.id)
+        try await waitUntil { model.browser.openedRun == job.id }
+        model.browser.selection = .none
+        let repeatAction = try #require(again.action)
+        try #require(content.tryToPerform(repeatAction, with: again))
+        let sheet = try #require(content.presentedViewControllers?.first as? NSHostingController<NewRunView>)
+        #expect(sheet.rootView.plan.scheme == "Reader")
+        try sheet.rootView.finish(nil)
+        try await waitUntil { window.attachedSheet == nil }
+        content.goBack(nil)
+        try await waitUntil { model.browser.openedRun == nil && stop.isHidden && again.isHidden }
     }
 
     @Test func aPendingSelectionCannotAcknowledgeAJobAfterTheDashboardCloses() async throws {
@@ -5432,6 +5542,13 @@ struct HostPairingTests {
         browser.filter = .all
         let report = await host.operations.history.report()
         #expect(report.runs.first?.id == job.id)
+        var previous = try #require(report.runs.first)
+        previous.finishedAt = nil
+        previous.exitCode = nil
+        previous.state = .running
+        browser.show(RunReport(runs: [previous]), selectionAtRequest: pending.selection)
+        browser.failure = "Offline"
+        #expect(browser.history(in: [], jobs: jobs.jobs, submitter: shown.id).inProgress.isEmpty)
         browser.show(report, selectionAtRequest: pending.selection)
         let arrived = browser.history(in: [], jobs: jobs.jobs, submitter: shown.id)
         #expect(arrived.rows.count { $0.id == .mac(job.id) } == 1)
@@ -5439,7 +5556,7 @@ struct HostPairingTests {
         #expect(arrived.submissionMessage == nil)
         job.isDetailVisible = true
         #expect(!job.isUnopenedFailure && dashboard.runMenu.icon == .idle)
-        #expect(browser.history(in: [], jobs: jobs.jobs).current?.row.status == "Failed")
+        #expect(browser.history(in: [], jobs: jobs.jobs).current?.row.status == "Failure")
         let file = LocalRun.file(for: job.id, in: installation)
         let local = try JSONDecoder().decode(LocalRun.self, from: Data(contentsOf: file))
         #expect(!local.usedCommandLine)
@@ -6141,7 +6258,7 @@ struct HostPairingTests {
             #expect(center.posted.map(\.id) == [run.id])
             #expect(center.posted.first?.body == (skipped ? "Skipped." : "Succeeded."))
             let pending = RunBrowser.Item.pending(run)
-            #expect(pending.row.status == (skipped ? "Skipped" : "Workflow finished"))
+            #expect(pending.row.status == (skipped ? "Skipped" : "Success"))
             #expect(RunBrowser.Filter.succeeded.includes(pending) == !skipped)
             #expect(!RunBrowser.Filter.failed.includes(pending))
             #expect(dashboard.runMenu.icon == .idle && !run.isUnopenedFailure)
@@ -6827,7 +6944,8 @@ struct HostPairingTests {
         try await send(.operation(.exited(0)))
         await #expect(throws: HostLinkError.timedOut) { try await send(.operation(.finished())) }
         history.interrupt(run.id)
-        #expect(await history.report().runs.first?.state == .interrupted)
+        let recorded = try #require(await history.report().runs.first)
+        #expect(recorded.state == .interrupted && recorded.exitCode == 0)
     }
 
     @Test func aRetriedSubmissionReplacesTheInterruptedTransferInHistory() async throws {
@@ -7215,7 +7333,16 @@ struct HostPairingTests {
                               installation: .init(homeDirectory: root), endpoint: { _ in endpoint })
         await job.task?.value
         let report = await host.operations.history.report()
-        #expect(report.runs.first(where: { $0.id == job.id })?.state == .succeeded)
+        var previous = try #require(report.runs.first { $0.id == job.id })
+        #expect(previous.state == .succeeded)
+        previous.finishedAt = nil
+        previous.state = .running
+        previous.exitCode = nil
+        let stale = RunBrowser.Item.mac(previous, job: job)
+        #expect(stale.row.status == "Could not complete run")
+        #expect(!RunBrowser.Filter.succeeded.includes(stale))
+        #expect(RunBrowser.Filter.failed.includes(stale))
+        #expect(RunBrowser.Item.pending(job).row.status == "Could not complete run")
         jobs.trimCompleted(for: shown.id, report: report)
         let issue = try #require(job.issue)
         #expect(issue.contains("InfoAlias"))
@@ -7232,11 +7359,11 @@ struct HostPairingTests {
         let history = browser.history(in: [], jobs: jobs.jobs)
         #expect(history.visibleID == .mac(job.id))
         let item = try #require(history.current)
-        #expect(item.row.status == "Succeeded")
+        #expect(item.row.status == "Success")
         #expect(item.row.issue == issue && item.row.isUnopenedFailure)
         job.isDetailVisible = true
         #expect(dashboard.runMenu.icon == .idle)
-        #expect(item.row.status == "Succeeded")
+        #expect(item.row.status == "Success")
         #expect(item.row.issue == issue && !item.row.isUnopenedFailure)
         await host.management.shutDown()
     }
