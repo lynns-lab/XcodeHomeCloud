@@ -238,7 +238,7 @@ def run(engine, checkout, output, file, event, repository, sha, ref, base, prese
         if outcome == 'skipped' and 'id' not in repo['owner']:
             missing = 'github.repository_owner_id' if 'id' in repo else 'github.repository_id and github.repository_owner_id'
             summary['message'] = (f'The manager could not determine {missing} for {repository}. '
-                                  'Check job conditions and reload the GitHub App repository list on the manager.')
+                                  'Check job conditions and run `xcode-runner host github reload` to refresh the repository list.')
         if failure and not any(j['status'] == 'failure' for j in jobs.values()):
             summary['message'] = failure
         (job / 'summary.json').write_text(json.dumps(summary, ensure_ascii=False) + '\n')

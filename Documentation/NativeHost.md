@@ -77,9 +77,11 @@ The dashboard and CLI index returned files in the submitting Mac’s caches. If 
 
 ## Repository secrets and variables
 
-In **Environments**, select a saved repository in the middle column. Choose the storage destination, then **Secrets** or **Variables**. You can replace a secret without displaying its previous value. Variables are visible. Signing is optional and separate.
+In **Environments**, select a saved repository in the middle column. The window title shows its name. In the toolbar above the table, choose the storage destination and **Secrets** or **Variables**. Click **+** to add an entry. Use the pencil on a row to replace a secret or edit a variable, or the trash button to delete it. Saving in the sheet updates the selected store immediately. You can see variable values, but you can’t read back a secret.
 
-- **GitHub Actions** uses the GitHub CLI signed in on the Mac where you edit the value. Install `gh` in `/opt/homebrew/bin` or `/usr/local/bin` and run `gh auth login` with access to the repository. Select **Repository** or an existing GitHub environment. Public repositories offer this destination only.
+The table refreshes when you select a repository or return to the app. Choose **View → Refresh** (⌘R) to check for changes at any time.
+
+- **GitHub Actions** uses the GitHub CLI signed in on the Mac where you edit the value. Install `gh` in `/opt/homebrew/bin` or `/usr/local/bin` and run `gh auth login` with access to the repository. Choose **Repository** under **GitHub Actions** in the storage menu. To use an existing GitHub environment, open the menu again and choose its name. Public repositories use GitHub Actions only.
 - **XcodeHomeRunner** stores a private repository’s values in the manager’s Keychain. Paired dashboards and managed native runners can edit and use them. The stores are independent. Enter a value in each store if both need it.
 
 For a trusted private checkout, select **Repository environment** in **New Run** or pass `--repository-environment OWNER/REPO` to a remote build, test or `workflow run`. Candidate native runners can use variables to evaluate workflow conditions and labels. The manager verifies the selected repository’s identity and private visibility with GitHub before providing secrets to the assigned runner. The option defaults to off. GitHub jobs, public VMs and archives never receive these values through this option.
@@ -96,7 +98,7 @@ Update XcodeHomeRunner on the dashboard, manager and private runners. The GitHub
 
 ### Set up signing
 
-1. Save the repository under **Repositories → Private**. In **Environments**, select the repository and choose **Signing & TestFlight → Set Up Signing**. You can do this from a paired dashboard or on the manager.
+1. Save the repository under **Repositories → Private**. In **Environments**, select the repository, click **Signing & TestFlight…** in the toolbar and choose **Set Up Signing…**. You can do this from a paired dashboard or on the manager.
 2. Enter a trusted branch, the path to the project or workspace from the repository root, the shared scheme and the marketing version. The scheme must archive an iOS app in Release. Leave the build number blank to allocate the next integer. The app and its extensions must use the supplied `CURRENT_PROJECT_VERSION`.
 3. Enter the team ID and bundle ID. Choose the Apple Distribution identity and private key in a password-protected .p12 and select the App Store provisioning profiles for all bundles together. Replacing a certificate requires matching profiles.
 4. Enter the numeric Apple ID from App Store Connect, the team API key ID and issuer ID. Select the .p8 and save. The key needs permission to read build status and upload the app.
@@ -109,7 +111,7 @@ Every paired dashboard and managed native runner can change the configuration an
 
 Choose **Runs → + → Archive**, select the repository and review the branch, commit, team and build number. The manager downloads the pinned GitHub source archive. Local edits, Git history and submodule contents are absent. The selected private runner must be able to resolve the app’s dependencies.
 
-Open the run in **Runs** on a dashboard or under **Environments → Signing & TestFlight → Archives** on the manager. **Waiting for a runner** changes to **Archiving** when a runner accepts the job. The details show which Mac took it. Choose **Cancel Archive** while waiting or building. During **Preparing upload**, choose **Cancel Upload** to keep the archive for a later retry. Once **Uploading** appears, you can no longer cancel.
+On a dashboard, open the run in **Runs**. On the manager, select the repository in **Environments**, click **Signing & TestFlight…** in the toolbar and open the run under **Archives**. **Waiting for a runner** changes to **Archiving** when a runner accepts the job. The details show which Mac took it. Choose **Cancel Archive** while waiting or building. During **Preparing upload**, choose **Cancel Upload** to keep the archive for a later retry. Once **Uploading** appears, you can no longer cancel.
 
 If an archive command fails, choose **View Output** in the run details. The manager keeps up to the last 64 KiB of that command’s output for the archive retention period. Anyone who can view the run can read this output, so keep secrets out of build scripts’ messages. Signing, export and upload logs are excluded.
 
@@ -161,7 +163,7 @@ The manager looks up the checkout in the latest repository list from its GitHub 
 
 The simulated `github.event.repository` includes `full_name`, `name`, `owner.login` and `default_branch`. The manager adds numeric `id` and `owner.id` and the boolean `private` flag when available. For `pull_request`, the head and base refer to the same repository. The simulation has no PR number.
 
-If the manager cannot find an ID, the corresponding context value is empty. Other jobs can still run. If all jobs skip, the command exits with status 0 and reports `skipped`. The text result and the `message` field in `--json` and `summary.json` identify any missing IDs. Check the app’s access and [reload the repository list](#connect-github) on the manager. Update the manager and runners together and install the matching engine on each runner. Older runners can skip jobs without this message.
+If the manager cannot find an ID, the corresponding context value is empty. Other jobs can still run. If all jobs skip, the command exits with status 0 and reports `skipped`. The text result and the `message` field in `--json` and `summary.json` identify any missing IDs. Check the app’s access and [refresh the repository list](#connect-github) with ⌘R or `xcode-runner host github reload`. Update the manager and runners together and install the matching engine on each runner. Older runners can skip jobs without this message.
 
 Jobs run serially on one Mac against the submitted checkout. For local workflow inputs, see [Repository secrets and variables](#repository-secrets-and-variables). Use GitHub Actions for the `xcode-runnerkit-public` VM label, GitHub-stored secrets, a full GitHub webhook payload or cross-run concurrency. Results are in `XcodeRunnerOutput/<run ID>/`, including `summary.json`, `workflow.log` and uploaded artifacts.
 
@@ -172,8 +174,12 @@ Only private repositories can run Actions jobs directly on a Mac. Disable fork P
 Upgrade the manager and its managed runners together. Native listeners cannot accept work through a peer that predates the private-repository check. Stop any separately installed runner services before making a repository public.
 
 1. On the manager or a paired dashboard, open **General → GitHub** and choose **Connect GitHub…**. Enter the code from the app on GitHub’s device page.
-2. Choose **Add Organization…** in **General** for an organization. For a personal account, open **Repositories → Private** or **Repositories → Public** in the sidebar and choose **Add Repositories on GitHub…**. Install the [XcodeHomeRunner GitHub App](https://github.com/apps/xcodehomerunner) and select the repositories. An organization owner may need to approve the installation.
-3. Under **Repositories**, open **Private** or **Public**, reload the list, select repositories and choose **Save**. **Other** appears when a repository is internal, its visibility is unverified, or the app can no longer reach a runner registration. Each list saves its own changes. Select a Mac under **Runners** to change that Mac’s settings. Managing runners requires repository administration access.
+2. Open **Private** or **Public** under **Repositories** in the sidebar. Click **+** in the toolbar and choose **Add Repositories on GitHub…** or **Add Organization…**. Install the [XcodeHomeRunner GitHub App](https://github.com/apps/xcodehomerunner) and select the repositories. An organization owner may need to approve the installation.
+3. When you return from GitHub, the list refreshes automatically. Turn on the repositories you want and choose **Save**. Each list saves its own changes. Managing runners requires repository administration access.
+
+The list also refreshes when you open it or choose **View → Refresh** (⌘R). Press **⌘F** to search by owner or repository name. If the list has more than one owner, use the filter beside **+** to choose one.
+
+**Other** appears for internal repositories, repositories with unverified visibility and runner registrations whose repositories are no longer listed. If the repository is still listed, its registration stays in that repository’s pane. Click a warning in the toolbar for problems that affect the list, or a message on a row for details about that repository.
 
 ### Configure a workflow
 
@@ -360,7 +366,9 @@ To move a VM template, enter an absolute path in **VM Image → New folder** and
 
 If a GitHub runner needs attention, check **GitHub Runners** on that Mac’s pane. Expand **Environment labels** to copy the detected labels. To run your first macOS build, give **macOS builds and tests** at least one slot under **Jobs** and save the change.
 
-Open **Environments** to edit shared **Build Settings** and **Environment Variables** on the manager. These values are shared with runners. Keep secrets out of both tables. `xcode-runner` commands started by the service use these defaults. Override them with `--setting` or `--environment`. Use `--developer-directory` or `DEVELOPER_DIR` to override the runner’s Xcode for a job.
+In **Environments**, select **Build Settings** or **Environment Variables** under **Shared · xcodebuild**. Click **+** in the toolbar to add a row, the pencil to edit it or the trash button to delete it. Choose **Done** in the editor, then **Save** in the toolbar to apply your changes to both shared tables. The manager shares these values with runners. Keep secrets out of both tables.
+
+`xcode-runner` commands started by the service use these defaults. Override them with `--setting` or `--environment`. Use `--developer-directory` or `DEVELOPER_DIR` to override the runner’s Xcode for a job.
 
 Use `host runners --text` for a workload summary. The default `host runners` output is JSON with names, IDs, free slots and workload counts when the runner reports them. Use `"$runner" host status --mac NAME` for one managed runner, or omit `--mac` for the paired manager. Use `--local` for the service on the current Mac.
 

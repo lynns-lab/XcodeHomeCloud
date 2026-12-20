@@ -484,7 +484,7 @@ struct HostControl: AsyncParsableCommand {
             }
             let matches = choices.filter { $0.fullName.caseInsensitiveCompare(repository) == .orderedSame }
             guard matches.count == 1, let choice = matches.first else {
-                throw HostSettingsError("Reload GitHub repositories and check the name and visibility of \(repository).")
+                throw HostSettingsError("Run `xcode-runner host github reload` and check the name and visibility of \(repository).")
             }
             if action == .add, report.changedVisibility.contains(choice.id) {
                 throw HostSettingsError("Repository visibility changed. Remove \(choice.fullName) and add it again with --visibility \(visibility.rawValue) to authorize jobs.")
