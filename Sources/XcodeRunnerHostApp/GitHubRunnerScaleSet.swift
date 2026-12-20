@@ -157,6 +157,11 @@ package struct GitHubRunnerScaleSet: Sendable {
             holds.contains { $0.offer.runID == job.runID && $0.offer.name == job.name && $0.until > now() }
         }
 
+        /// A lookup can return just the request ID. A held job keeps the details of the offer that started its hold.
+        fileprivate func details(of job: AvailableJob) -> Offer.Details? {
+            holds.first { $0.job.matches(job) }?.job.details
+        }
+
         fileprivate func keepAvailable(_ available: [AvailableJob]) {
             holds.removeAll { hold in !available.contains(where: hold.job.matches) }
         }
@@ -785,7 +790,9 @@ package struct GitHubRunnerScaleSet: Sendable {
                 }
             }
             var deferred: [AvailableJob] = []
-            for job in offers.sorted(by: { age($0.details) < age($1.details) }) {
+            // A job that waited keeps its queue time and identity, and with them its place among older jobs.
+            let described = offers.map { (job: $0, details: waits?.details(of: $0) ?? $0.details) }
+            for (job, details) in described.sorted(by: { age($0.details) < age($1.details) }) {
                 // A truncated message and the lookup can both contain this offer.
                 if deferred.contains(where: job.matches) { continue }
                 if try await waits?.shouldWait(job, trace: trace) == true {
@@ -793,7 +800,7 @@ package struct GitHubRunnerScaleSet: Sendable {
                     capacity?.withdrawHeldJobs(for: trace.listener.name)
                     continue
                 }
-                try await start(job.runnerRequestId, details: job.details, source: job.source, pollID: pollID)
+                try await start(job.runnerRequestId, details: details, source: job.source, pollID: pollID)
                 return
             }
         }

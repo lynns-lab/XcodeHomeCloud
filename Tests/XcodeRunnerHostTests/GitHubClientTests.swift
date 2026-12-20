@@ -962,6 +962,12 @@ struct GitHubClientTests {
         #expect(asked == ["slow", "next", "next"])
         #expect(deadlines == [.seconds(20), .seconds(30)])
         #expect(acquired == [8])
+        // The job that waited is admitted with the details of its offer, also when the lookup returns none.
+        let entries = try timelineEntries(at: root.appending(path: "github-job-timeline.jsonl"))
+        let admission = try #require(entries.first { $0["event"] as? String == "admissionQueued" })
+        #expect(admission["workflowRunID"] as? Int == 43)
+        #expect(admission["jobDisplayName"] as? String == "next")
+        #expect(admission["queueTime"] as? String == "2026-12-20T10:00:00.000Z")
     }
 
     enum OfferScenario: CaseIterable { case released, timeout, assigned, count, missingName, emptyName, missingRun, zeroRun, missingTime }
