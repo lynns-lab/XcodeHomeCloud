@@ -511,6 +511,7 @@ package struct GitHubRunnerScaleSet: Sendable {
         private(set) var started = false
         private var wasAssigned = false
         private var pickupRead: Task<Void, Never>?
+        private var guestExitDeadline: Task<Void, Never>?
         private var needsPickupRead = false
         private var assignmentRevision = 0
 
@@ -647,7 +648,14 @@ package struct GitHubRunnerScaleSet: Sendable {
                         guard workerJob.matches(JobIdentity(event)) else { continue }
                     }
                     started = true
-                    if isolatedGuest { current?.cancel() }
+                    // GitHub can finish first. Give the guest time to confirm its cache upload and
+                    // report the listener exit status, but still retire a stuck worker.
+                    if isolatedGuest, guestExitDeadline == nil, let current {
+                        guestExitDeadline = Task {
+                            do { try await Task.sleep(for: .seconds(10)) } catch { return }
+                            current.cancel()
+                        }
+                    }
                 }
                 let withdrawn = events.contains { $0.messageType == "JobCompleted" && pending.matches(JobIdentity($0)) }
                 if !started, workerJob.isEmpty, withdrawn { current?.cancel() }
@@ -748,6 +756,7 @@ package struct GitHubRunnerScaleSet: Sendable {
                     $0.outcome = outcome
                 }
                 ended = true
+                guestExitDeadline?.cancel()
                 pickupRead?.cancel()
                 await pickupRead?.value
             }

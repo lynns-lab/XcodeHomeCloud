@@ -697,11 +697,14 @@ struct GitHubClientTests {
     }
     #endif
 
-    enum GuestCompletion: CaseIterable { case recovered, recoveredWithoutRunner, batched, differentPickup, assignedBeforeHook, delayedAssignment, requestOnly, mixed }
+    enum GuestCompletion: CaseIterable { case responsive, recovered, recoveredWithoutRunner, batched, differentPickup, assignedBeforeHook, delayedAssignment, requestOnly, mixed }
 
-    @MainActor @Test(arguments: GuestCompletion.allCases) func gitHubCompletionRetiresAnUnresponsiveGuest(_ scenario: GuestCompletion) async throws {
+    @MainActor @Test(arguments: GuestCompletion.allCases) func gitHubCompletionAllowsAnOrderlyExitAndRetiresUnresponsiveGuests(_ scenario: GuestCompletion) async throws {
         let cleanupFails = scenario == .differentPickup
+        let (completed, acknowledge) = AsyncStream<Void>.makeStream()
         let recovered = [.recovered, .recoveredWithoutRunner, .batched].contains(scenario)
+        // An unrelated completion must not start the exit deadline before the matching event.
+        let unrelated = [.differentPickup, .assignedBeforeHook, .recovered].contains(scenario)
         let (started, launch) = AsyncStream<Void>.makeStream()
         let sets = "/_apis/runtime/runnerscalesets"
         let job = UUID().uuidString
@@ -720,9 +723,9 @@ struct GitHubClientTests {
         case .delayedAssignment:
             assignment = #"[{"messageType":"JobStarted","runnerId":9,"runnerRequestId":77}]"#
             event = #"[{"messageType":"JobAssigned","runnerId":9,"runnerRequestId":0,"jobId":"\#(job)"},{"messageType":"JobCompleted","runnerRequestId":0,"jobId":"\#(job)"}]"#
-        case .requestOnly, .mixed:
+        case .responsive, .requestOnly, .mixed:
             assignment = #"[{"messageType":"JobStarted","runnerRequestId":7}]"#
-            event = scenario == .requestOnly ? #"[{"messageType":"JobCompleted","runnerRequestId":7}]"#
+            event = scenario != .mixed ? #"[{"messageType":"JobCompleted","runnerRequestId":7}]"#
                 : #"[{"messageType":"JobCompleted","runnerRequestId":0,"jobId":"\#(previous)"}]"#
         case .batched:
             assignment = "[]"
@@ -754,10 +757,12 @@ struct GitHubClientTests {
             .init(path: "/queue", body: #"{"messageId":2,"body":\#(assigned)}"#, beforeReply: {
                 for await _ in started { break }
             }),
-            .init(path: "/queue/2", body: "", beforeReply: { try? await Task.sleep(for: .milliseconds(100)) }),
+            .init(path: "/queue/2", body: "", beforeReply: {
+                if unrelated { try? await Task.sleep(for: .seconds(11)) }
+            }),
             .init(path: "/queue", body: #"{"messageId":3,"body":\#(message)}"#),
-            .init(path: "/queue/3", body: ""),
-            .init(path: "/queue", body: "", status: 202, beforeReply: { try? await Task.sleep(for: .seconds(10)) }),
+            .init(path: "/queue/3", body: "", beforeReply: { acknowledge.finish() }),
+            .init(path: "/queue", body: "", status: 202, beforeReply: { try? await Task.sleep(for: .seconds(20)) }),
         ])
         let directory = URL.temporaryDirectory.appending(path: UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
@@ -782,7 +787,12 @@ struct GitHubClientTests {
                     registered(9)
                     launched()
                     launch.yield(())
-                    do { try await Task.sleep(for: .seconds(5)) }
+                    if scenario == .responsive {
+                        for await _ in completed { }
+                        #expect(!Task.isCancelled)
+                        return
+                    }
+                    do { try await Task.sleep(for: .seconds(25)) }
                     catch {
                         if cleanupFails { throw HostSettingsError("Failed to remove registration") }
                         throw URLError(.cancelled)
