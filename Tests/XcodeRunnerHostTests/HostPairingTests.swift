@@ -2855,28 +2855,84 @@ struct HostPairingTests {
         run.state = .succeeded
         run.workflowSkipped = true
         #expect(!RunBrowser.Filter.succeeded.includes(.mac(run, job: nil)))
-        run.state = .interrupted
-        run.exitCode = 0
-        #expect(RunBrowser.Item.mac(run, job: nil).row.status == "Skipped")
-        #expect(MacRunStatus(run, job: nil).visibleExitCode == nil)
-        run.workflowSkipped = false
-        run.exitCode = 65
-        #expect(RunBrowser.Item.mac(run, job: nil).row.status == "Failure")
     }
 
-    @Test func refusingResultsAfterASuccessfulCommandFailsTheRun() {
+    enum MacRunCase: CaseIterable {
+        case succeeded, failed, interruptedAfterExit, interruptedBeforeExit
+        case active, finishedLocally, localError, stoppedAfterExit, stoppedBeforeExit
+    }
+
+    @Test(arguments: MacRunCase.allCases)
+    func macRunStatus(_ row: MacRunCase) {
         let dashboard = HostPairing(id: UUID(), name: "Laptop", key: Data())
         let operation = RemoteOperation(repository: "App", name: "App", directory: "", command: .xcode(.init(.build)))
         var run = HostRun(operation: operation, dashboard: dashboard)
-        run.record(.operation(.exited(0)))
-        #expect(RunBrowser.Item.mac(run, job: nil).row.status == "Collecting")
-        #expect(MacRunStatus(run, job: nil).visibleExitCode == 0)
-        run.record(.refused("Invalid result bundle."))
-        let item = RunBrowser.Item.mac(run, job: nil)
-        #expect(MacRunStatus(run, job: nil).visibleExitCode == 0)
-        #expect(item.row.status == "Failure")
-        #expect(RunBrowser.Filter.failed.includes(item))
-        #expect(!RunBrowser.Filter.succeeded.includes(item))
+        run.state = .running
+        let running = run
+        let error = DashboardJob.Phase.failed("Invalid result bundle.", exitCode: 0)
+
+        func check(_ local: DashboardJob.Phase?, _ title: String, _ state: HostRun.State,
+                   code: Int32? = nil, transferStopped: Bool = false) {
+            let status = MacRunStatus(run, local: local)
+            #expect(status.title == title)
+            #expect(status.state == state)
+            #expect(status.visibleExitCode == code)
+            #expect(status.transferStopped == transferStopped)
+            #expect(status.active == (state == .running || state == .collecting))
+            #expect(status.succeeded == (title == "Success"))
+            #expect(status.failed == (state == .failed || state == .interrupted))
+        }
+
+        switch row {
+        case .succeeded:
+            run.record(.operation(.exited(0)))
+            run.record(.operation(.finished()))
+            check(error, "Success", .succeeded)
+            run.workflowSkipped = true
+            check(nil, "Skipped", .succeeded)
+        case .failed:
+            run.record(.refused("No runner available."))
+            check(nil, "Failure", .failed)
+            run = running
+            run.record(.operation(.exited(0)))
+            run.record(.refused("Invalid result bundle."))
+            check(error, "Failure", .failed, code: 0)
+            run = running
+            run.record(.operation(.exited(65)))
+            run.record(.operation(.finished()))
+            check(.finished(0, skipped: false), "Failure", .failed, code: 65)
+        case .interruptedAfterExit:
+            run.state = .interrupted
+            run.finishedAt = .now
+            run.exitCode = 0
+            check(error, "Success", .succeeded, transferStopped: true)
+            run.workflowSkipped = true
+            check(nil, "Success", .succeeded, transferStopped: true)
+            run.workflowSkipped = false
+            run.exitCode = 65
+            check(nil, "Failure", .failed, code: 65, transferStopped: true)
+        case .interruptedBeforeExit:
+            run.state = .interrupted
+            run.finishedAt = .now
+            check(error, "Interrupted", .interrupted)
+        case .active:
+            check(nil, "In progress", .running)
+            run.record(.operation(.exited(0)))
+            check(.running("Receiving results…"), "Collecting", .collecting)
+        case .finishedLocally:
+            check(.finished(0, skipped: false), "Success", .succeeded)
+            check(.finished(0, skipped: true), "Skipped", .succeeded)
+            check(.finished(65, skipped: false), "Failure", .failed, code: 65)
+        case .localError:
+            check(error, "Could not complete run", .failed, code: 0)
+            check(.failed("Disconnected.", exitCode: nil), "Could not complete run", .failed)
+            check(.failed("Disconnected.", exitCode: 65), "Could not complete run", .failed, code: 65)
+        case .stoppedAfterExit:
+            check(.stopped(exitCode: 0), "Success", .succeeded, transferStopped: true)
+            check(.stopped(exitCode: 65), "Failure", .failed, code: 65, transferStopped: true)
+        case .stoppedBeforeExit:
+            check(.stopped(exitCode: nil), "Stopped", .interrupted)
+        }
     }
 
     private func pairedDashboard(host: PairedMac, store: MemorySecretStore = .init()) throws -> PairedMacs {
@@ -2929,22 +2985,22 @@ struct HostPairingTests {
     func runNotificationContentAndExclusions(preference: RunNotification.Preference) throws {
         let id = HostRun.ID(dashboard: UUID(), submission: UUID())
         let title = "Test · Reader"
-        let outcomes: [(Int32?, Bool, String)] = [
-            (0, false, "Succeeded."),
-            (65, false, "Failed (exit 65)."),
-            (nil, true, "Could not complete run."),
-            (0, true, "Succeeded, but there was a problem with its results."),
-            (65, true, "Failed (exit 65)."),
+        let outcomes: [(DashboardJob.Phase, Bool, String)] = [
+            (.finished(0, skipped: false), false, "Succeeded."),
+            (.finished(65, skipped: false), true, "Failed (exit 65)."),
+            (.failed("Disconnected.", exitCode: nil), true, "Could not complete run."),
+            (.failed("Invalid result bundle.", exitCode: 0), true, "Could not complete run. Exit code 0."),
+            (.failed("Disconnected.", exitCode: 65), true, "Could not complete run. Exit code 65."),
         ]
-        for (code, issue, body) in outcomes {
+        for (phase, failed, body) in outcomes {
             func notification(_ action: RunPlan.Action = .test, cancelled: Bool = false, visible: Bool = false) -> RunNotification? {
                 RunNotification(preference: preference, id: id, title: title, action: action,
-                                exitCode: code, workflowSkipped: false, hasIssue: issue, isCancelled: cancelled, isDetailVisible: visible)
+                                status: MacRunStatus(phase), isCancelled: cancelled, isDetailVisible: visible)
             }
             #expect(notification(.archive) == nil)
             #expect(notification(cancelled: true) == nil)
             #expect(notification(visible: true) == nil)
-            if preference == .off || (preference == .failures && code == 0 && !issue) {
+            if preference == .off || (preference == .failures && !failed) {
                 #expect(notification() == nil)
             } else {
                 let notice = try #require(notification())
@@ -2957,17 +3013,13 @@ struct HostPairingTests {
         }
     }
 
-    @Test(arguments: RunNotification.Preference.allCases, [false, true])
-    func skippedWorkflowNotifications(preference: RunNotification.Preference, hasIssue: Bool) {
+    @Test(arguments: RunNotification.Preference.allCases)
+    func skippedWorkflowNotifications(preference: RunNotification.Preference) {
         let id = HostRun.ID(dashboard: UUID(), submission: UUID())
         let notice = RunNotification(preference: preference, id: id, title: "Workflow · ci.yml",
-                                     action: .workflow, exitCode: 0, workflowSkipped: true, hasIssue: hasIssue,
+                                     action: .workflow, status: MacRunStatus(.finished(0, skipped: true)),
                                      isCancelled: false, isDetailVisible: false)
-        if preference == .off || (preference == .failures && !hasIssue) {
-            #expect(notice == nil)
-        } else {
-            #expect(notice?.body == (hasIssue ? "Skipped, but there was a problem with its results." : "Skipped."))
-        }
+        #expect(notice?.body == (preference == .all ? "Skipped." : nil))
     }
 
     @Test func runNotificationPermissionIsRequestedOnlyWhenEnablingNotifications() async throws {
@@ -5490,10 +5542,7 @@ struct HostPairingTests {
         previous.state = .running
         browser.show(RunReport(runs: [previous]), selectionAtRequest: pending.selection)
         browser.failure = "Offline"
-        let stale = browser.history(in: [], jobs: jobs.jobs, submitter: shown.id)
-        #expect(stale.current?.row.status == "Failure")
-        #expect(MacRunStatus(previous, job: job).visibleExitCode == 3)
-        #expect(stale.inProgress.isEmpty)
+        #expect(browser.history(in: [], jobs: jobs.jobs, submitter: shown.id).inProgress.isEmpty)
         let retained = browser.runnerHistory(jobs: jobs.jobs)
         #expect(retained.warning == nil)
         #expect(retained.runs.isEmpty && browser.report?.runs.first?.id == job.id)
@@ -6206,7 +6255,7 @@ struct HostPairingTests {
             #expect(center.posted.map(\.id) == [run.id])
             #expect(center.posted.first?.body == (skipped ? "Skipped." : "Succeeded."))
             let pending = RunBrowser.Item.pending(run)
-            #expect(pending.row.status == (skipped ? "Skipped" : "Workflow finished"))
+            #expect(pending.row.status == (skipped ? "Skipped" : "Success"))
             #expect(RunBrowser.Filter.succeeded.includes(pending) == !skipped)
             #expect(!RunBrowser.Filter.failed.includes(pending))
             #expect(dashboard.runMenu.icon == .idle && !run.isUnopenedFailure)
@@ -6894,11 +6943,6 @@ struct HostPairingTests {
         history.interrupt(run.id)
         let recorded = try #require(await history.report().runs.first)
         #expect(recorded.state == .interrupted && recorded.exitCode == 0)
-        let item = RunBrowser.Item.mac(recorded, job: nil)
-        #expect(item.row.status == "Success")
-        #expect(MacRunStatus(recorded, job: nil).visibleExitCode == nil)
-        #expect(RunBrowser.Filter.succeeded.includes(item))
-        #expect(!RunBrowser.Filter.failed.includes(item))
     }
 
     @Test func aRetriedSubmissionReplacesTheInterruptedTransferInHistory() async throws {
@@ -7295,15 +7339,15 @@ struct HostPairingTests {
         previous.state = .running
         previous.exitCode = nil
         let stale = RunBrowser.Item.mac(previous, job: job)
-        #expect(stale.row.status == "Success")
-        #expect(RunBrowser.Filter.succeeded.includes(stale))
-        #expect(!RunBrowser.Filter.failed.includes(stale))
-        #expect(RunBrowser.Item.pending(job).row.status == "Success")
+        #expect(stale.row.status == "Could not complete run")
+        #expect(!RunBrowser.Filter.succeeded.includes(stale))
+        #expect(RunBrowser.Filter.failed.includes(stale))
+        #expect(RunBrowser.Item.pending(job).row.status == "Could not complete run")
         jobs.trimCompleted(for: shown.id, report: report)
         let issue = try #require(job.issue)
         #expect(issue.contains("InfoAlias"))
         #expect(center.posted.map(\.id) == [job.id])
-        #expect(center.posted.first?.body == "Succeeded, but there was a problem with its results.")
+        #expect(center.posted.first?.body == "Could not complete run. Exit code 0.")
         #expect(job.isUnopenedFailure && dashboard.runMenu.icon == .failure)
         #expect(dashboard.runMenu.failures.first?.status == "Could not complete run")
         let browser = RunBrowser()

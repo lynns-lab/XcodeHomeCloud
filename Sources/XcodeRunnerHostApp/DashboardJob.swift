@@ -198,17 +198,28 @@ final class DashboardJob: Identifiable {
             if task == nil { notifications?.remove(for: id) }
         }
     }
-    private(set) var status = "Preparing checkout…"
+
+    enum Phase: Sendable {
+        case running(String)
+        case finished(Int32, skipped: Bool)
+        case failed(String, exitCode: Int32?)
+        case stopped(exitCode: Int32?)
+    }
+
+    private(set) var phase = Phase.running("Preparing checkout…")
+    var status: String { MacRunStatus(phase).summary }
+    var exitCode: Int32? {
+        if case .finished(let code, _) = phase { return code }
+        return nil
+    }
+    var issue: String? {
+        if case .failed(let issue, _) = phase { return issue }
+        return nil
+    }
     private(set) var task: Task<Void, Never>?
-    private(set) var issue: String?
-    // The command can succeed even when receiving or saving its results subsequently throws.
-    private(set) var commandExit: (code: Int32, workflowSkipped: Bool?)?
-    private(set) var exitCode: Int32?
-    var workflowSkipped: Bool { commandExit?.code == 0 && commandExit?.workflowSkipped == true }
     private(set) var warning: String?
     private(set) var stage: RemoteOperationProgress.ResultStage?
     var collecting: Bool { stage != nil }
-    var transferStopped: Bool { collecting && task == nil && exitCode == nil }
     var canStop: Bool { !collecting && task?.isCancelled == false }
     private let console = Mutex(Data())
 
@@ -232,7 +243,7 @@ final class DashboardJob: Identifiable {
 
     func stop() {
         guard canStop else { return }
-        status = "Stopping…"
+        phase = .running("Stopping…")
         task?.cancel()
     }
 
@@ -292,6 +303,9 @@ final class DashboardJob: Identifiable {
     func start(installation: HostInstallation = .init(), local: HostSettingsModel? = nil,
                endpoint: @escaping @Sendable (PairedMac) async throws -> NWEndpoint = RemoteOperationClient.find) {
         task = Task {
+            // Receiving or saving results can fail after the command has exited.
+            var commandExit: (code: Int32, workflowSkipped: Bool?)?
+            let completion: Phase
             var listener: Task<Void, Never>?
             do {
                 let input = try plan.invocation()
@@ -320,16 +334,16 @@ final class DashboardJob: Identifiable {
                     outputDirectory: checkout.root.appending(path: "XcodeRunnerOutput"),
                     repositoryEnvironment: plan.repositoryEnvironment, endpoint: destination,
                     submissionID: id.submission,
-                    exited: { self.commandExit = ($0, $1) },
+                    exited: { commandExit = ($0, $1) },
                     resultStage: { stage in
                         self.stage = stage
-                        self.status = stage == .receiving ? "Receiving results…" : "Saving results…"
+                        self.phase = .running(stage == .receiving ? "Receiving results…" : "Saving results…")
                     },
                     received: { [plan] folders in try LocalRun(folders: folders, plan: plan).save(to: file) },
                     progress: { text in
                         Task { @MainActor in
                             if text.hasPrefix("Warning:") { self.warning = text }
-                            else if !self.collecting, self.task?.isCancelled == false { self.status = text }
+                            else if !self.collecting, self.task?.isCancelled == false { self.phase = .running(text) }
                         }
                     }, output: { bytes in
                         self.console.withLock { buffer in
@@ -337,22 +351,19 @@ final class DashboardJob: Identifiable {
                             if buffer.count > 32_768 { buffer.removeFirst(buffer.count - 32_768) }
                         }
                     })
-                exitCode = code
-                if code != 0 { status = "Failed (exit \(code))" }
-                else if workflowSkipped { status = "Skipped" }
-                else { status = plan.action == .workflow ? "Workflow finished" : "Succeeded" }
+                completion = .finished(code, skipped: commandExit?.workflowSkipped == true)
             } catch {
-                status = Task.isCancelled ? "Stopped" : "Could not complete run"
-                if !Task.isCancelled { issue = error.localizedDescription }
+                completion = Task.isCancelled ? .stopped(exitCode: commandExit?.code)
+                    : .failed(error.localizedDescription, exitCode: commandExit?.code)
             }
             listener?.cancel()
             await listener?.value
+            phase = completion
             task = nil
-            let failed = issue != nil || (exitCode != nil && exitCode != 0)
-            isUnopenedFailure = failed && !Task.isCancelled && !isDetailVisible && plan.action != .archive
+            let status = MacRunStatus(completion)
+            isUnopenedFailure = status.failed && !Task.isCancelled && !isDetailVisible && plan.action != .archive
             if let notifications, let notification = RunNotification(
-                preference: notifications.preference, id: id, title: title, action: plan.action,
-                exitCode: commandExit?.code, workflowSkipped: commandExit?.workflowSkipped == true, hasIssue: issue != nil,
+                preference: notifications.preference, id: id, title: title, action: plan.action, status: status,
                 isCancelled: Task.isCancelled, isDetailVisible: isDetailVisible
             ) {
                 await notifications.post(notification)
@@ -500,7 +511,6 @@ struct JobStatusView: View {
                 }
             }
             if let issue = job.issue { Text(issue).foregroundStyle(.red) }
-            else if run == nil && job.transferStopped { Text("Transfer stopped") }
             if let warning = job.warning { Text(warning).foregroundStyle(.orange) }
             DisclosureGroup("Console") {
                 TimelineView(.periodic(from: .now, by: 1)) { _ in
@@ -623,15 +633,13 @@ struct RunResultsView: View {
     let submitter: UUID
     let job: DashboardJob?
     let result: RunResults?
+    let transferStopped: Bool
     private var local: LocalRun? { result?.local }
     private var error: String? { result?.error }
-    private var transferStopped: Bool {
-        (run.state == .interrupted && run.exitCode != nil) || job?.transferStopped == true
-    }
 
     var body: some View {
         Section("Results") {
-            if transferStopped && job?.issue == nil { Text("Transfer stopped") }
+            if transferStopped { Text("Transfer stopped") }
             if error == nil, let instructions = run.stopInstructions(for: submitter, hasDashboardJob: job != nil, local: local) {
                 Text(instructions).foregroundStyle(.secondary)
             }
@@ -652,7 +660,7 @@ struct RunResultsView: View {
                     ForEach(result?.folders ?? [], id: \.folder) { folder in
                         ResultFolderView(model: folder)
                     }
-                } else if !transferStopped, run.finishedAt != nil && job?.task == nil && error == nil {
+                } else if !transferStopped, run.finishedAt != nil && job?.task == nil && job?.issue == nil && error == nil {
                     Text("No results were found for this run. In Finder, check XcodeRunnerOutput in your checkout or the output folder you chose.")
                         .foregroundStyle(.secondary)
                 }

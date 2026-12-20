@@ -33,17 +33,15 @@ struct RunNotification: Equatable, Sendable {
     let body: String
 
     init?(preference: Preference, id: HostRun.ID, title: String, action: RunPlan.Action,
-          exitCode: Int32?, workflowSkipped: Bool, hasIssue: Bool, isCancelled: Bool, isDetailVisible: Bool) {
-        guard preference != .off, action != .archive, !isCancelled, !isDetailVisible else { return nil }
+          status: MacRunStatus, isCancelled: Bool, isDetailVisible: Bool) {
+        guard preference != .off, action != .archive, !isCancelled, !isDetailVisible,
+              preference == .all || status.failed else { return nil }
         self.id = id
         self.title = title
-        switch exitCode {
-        case nil: body = "Could not complete run."
-        case 0:
-            guard hasIssue || preference == .all else { return nil }
-            let outcome = workflowSkipped ? "Skipped" : "Succeeded"
-            body = hasIssue ? "\(outcome), but there was a problem with its results." : "\(outcome)."
-        case let code?: body = "Failed (exit \(code))."
+        if let title = status.localTitle, let code = status.visibleExitCode {
+            body = "\(title). Exit code \(code)."
+        } else {
+            body = "\(status.summary)."
         }
     }
 }
