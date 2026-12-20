@@ -100,7 +100,17 @@ struct HostStorageMigrationTests {
         #expect(try installation.storage()?.directory == source.directory)
         #expect(try installation.requestedStorageDirectory() == physicalTarget)
         #expect(try FileManager.default.contentsOfDirectory(atPath: target.path(percentEncoded: false)).isEmpty)
-        #expect(try await installation.prepareStorageForLaunch().directory == physicalTarget)
+        let moved = try await installation.prepareStorageForLaunch()
+        #expect(moved.directory == physicalTarget)
+        #expect(moved.volumeUUID == source.volumeUUID)
+        if managed {
+            let record = installation.hostRoot.appending(path: "storage-directory")
+            try FileManager.default.removeItem(at: record)
+            #expect(try await installation.prepareStorageForLaunch().volumeUUID == uuid)
+            try FileManager.default.removeItem(at: record)
+            let restored = try await installation.initializeStorage(on: nil, at: nil)
+            #expect(restored?.volumeUUID == uuid)
+        }
     }
 
     @Test(.timeLimit(.minutes(1))) func waitingForUnavailableStorageCanBeCancelled() async throws {

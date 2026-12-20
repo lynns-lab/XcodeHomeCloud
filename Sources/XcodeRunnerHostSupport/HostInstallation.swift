@@ -259,7 +259,7 @@ package struct HostInstallation: Sendable {
             guard lstat(directory.path, &root) == 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
             _ = try Self.protectedVolume(containing: directory, expected: volumeUUID)
             guard root.st_mode & S_IFMT == S_IFDIR, root.st_uid == geteuid() else {
-                throw ConfigurationError.wrongVolume(directory)
+                throw ConfigurationError.unsafeStorage("Use a folder owned by this account at \(directory.path).")
             }
             try checkJobFolders(on: root.st_dev, checkOwner: true)
         }
@@ -300,15 +300,18 @@ package struct HostInstallation: Sendable {
     @discardableResult
     @concurrent package func initializeStorage(on volumeUUID: String?, at directory: URL?) async throws -> Storage? {
         try await withStorageLock {
-            let requested = try requestedStorageDirectory()
-            if let requested, let directory { try Storage(directory: requested).requireMatchingDirectory(directory) }
+            let requested = try requestedStorage()
+            if let requested, let directory { try requested.requireMatchingDirectory(directory) }
             if let existing = try storage() {
                 if let directory { try existing.requireMatchingDirectory(directory) }
                 return nil
             }
-            return try commitStorageDirectory(directory ?? requested ?? defaultStorageDirectory,
+            if let saved = requested?.volumeUUID, let volumeUUID, saved != volumeUUID, let requested {
+                throw ConfigurationError.wrongVolume(requested.directory)
+            }
+            return try commitStorageDirectory(directory ?? requested?.directory ?? defaultStorageDirectory,
                                               creatingParent: directory == nil && requested == nil,
-                                              volumeUUID: volumeUUID, initialSetup: true)
+                                              volumeUUID: requested?.volumeUUID ?? volumeUUID, initialSetup: true)
         }
     }
 

@@ -5,9 +5,11 @@ extension HostInstallation {
     private var requestedStorageRecord: URL { hostRoot.appending(path: "requested-storage-directory") }
     private var migrationRecord: URL { hostRoot.appending(path: "storage-migration.json") }
 
-    package func requestedStorageDirectory() throws -> URL? {
-        try readStorage(from: requestedStorageRecord)?.directory
+    func requestedStorage() throws -> Storage? {
+        try readStorage(from: requestedStorageRecord)
     }
+
+    package func requestedStorageDirectory() throws -> URL? { try requestedStorage()?.directory }
 
     @concurrent package func requestStorageDirectory(_ directory: URL) async throws -> URL {
         let resolved = directory.resolvingSymlinksInPath()
@@ -39,14 +41,14 @@ extension HostInstallation {
 
     // The service calls this only after obtaining ownership of its runners, before starting services.
     @concurrent package func prepareStorageForLaunch() async throws -> Storage {
-        try await withStorageLock { try prepareStorageWhileLocked(requested: readStorage(from: requestedStorageRecord)) }
+        try await withStorageLock { try prepareStorageWhileLocked(requested: requestedStorage()) }
     }
 
     @concurrent package func waitForStorageForLaunch(
         onRetry: @Sendable () async -> Void = {},
         onUnavailable: @Sendable (any Error) async -> Void
     ) async throws -> Storage {
-        let requested = try await withStorageLock { try readStorage(from: requestedStorageRecord) }
+        let requested = try await withStorageLock { try requestedStorage() }
         while true {
             do { return try await withStorageLock { try prepareStorageWhileLocked(requested: requested) } }
             catch {
@@ -95,7 +97,13 @@ extension HostInstallation {
             try validateHostedWorkDirectories(storage: migrated)
             return migrated
         }
-        let prepared = try prepareStorageDirectory(at: active == nil ? requested?.directory : nil, creatingParent: requested == nil)
+        let prepared: Storage
+        if active == nil, let requested {
+            prepared = try commitStorageDirectory(requested.directory, creatingParent: false,
+                                                  volumeUUID: requested.volumeUUID, initialSetup: true)
+        } else {
+            prepared = try prepareStorageDirectory(at: nil, creatingParent: requested == nil)
+        }
         try validateHostedWorkDirectories(storage: prepared)
         return prepared
     }

@@ -235,6 +235,7 @@ struct RunnerDisk: Hashable, Sendable {
         if !exists, errno != ENOENT { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
         if exists {
             guard folder.st_mode & S_IFMT == S_IFDIR, folder.st_dev == root.st_dev,
+                  folder.st_mode & 0o022 == 0 || folder.st_mode & 0o1000 != 0,
                   needsOwnership || folder.st_uid == geteuid() else {
                 throw HostSettingsError("Choose a different disk or move the existing item at \(directory.path).")
             }
