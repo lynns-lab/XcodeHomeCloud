@@ -74,6 +74,7 @@ struct HostInstallationTests {
         let value = try lookup.serializedData()
         let manifest: Set<CacheKey> = [key, action]
         #expect(try await store.missing(manifest, in: scope) == manifest)
+        #expect(try await store.commit([:], jobs: [manifest], in: scope) == 1)
         var parent = object
         var reference = CompilerBlob()
         reference.data = key.digest
@@ -93,6 +94,7 @@ struct HostInstallationTests {
         #expect(skipped == 1)
         #expect(try await store.read(invalid, in: scope) == nil)
         #expect(try await store.missing(manifest, in: scope).isEmpty)
+        #expect(try await store.commit([:], jobs: [manifest], in: scope) == 0)
         #expect(try await CompilerStore(storage: storage).read(key, in: scope) == bytes)
         let other = CompilerScope(repository: 3, owner: 2, isPublic: false)
         for isolated in [other, .init(repository: 5, owner: 2, isPublic: true), .init(repository: 3, owner: 4, isPublic: true)] {
@@ -174,12 +176,23 @@ struct HostInstallationTests {
         lookup.entries = ["value": key.digest]
         try await store.commit([key: data, action: try lookup.serializedData()], expecting: [key, action], in: scope)
         var connection: OpaquePointer?
-        try #require(sqlite3_open(cache.appending(path: "Shared/Public/\(scope.filename)").path, &connection) == SQLITE_OK)
-        defer { sqlite3_close(connection) }
+        let database = cache.appending(path: "Shared/Public/\(scope.filename)")
+        try #require(sqlite3_open(database.path, &connection) == SQLITE_OK)
         try #require(sqlite3_exec(connection, "UPDATE entries SET payload=X'01' WHERE kind=1", nil, nil, nil) == SQLITE_OK)
+        sqlite3_close(connection)
         #expect(try await store.read(key, in: scope) == nil)
         #expect(try await store.read(action, in: scope) == nil)
         #expect(try await store.missing([key, action], in: scope) == [key, action])
+        try await store.commit([key: data], expecting: [key], in: scope)
+        #expect(try await store.read(key, in: scope) == data)
+        // Damage the first table's B-tree page without touching the database header or application ID.
+        let contents = try Data(contentsOf: database)
+        let pageSize = Int(contents[16]) * 256 + Int(contents[17])
+        let handle = try FileHandle(forWritingTo: database)
+        try handle.seek(toOffset: UInt64(pageSize == 1 ? 65536 : pageSize))
+        try handle.write(contentsOf: Data([0xff]))
+        try handle.close()
+        #expect(try await store.read(key, in: scope) == nil)
         try await store.commit([key: data], expecting: [key], in: scope)
         #expect(try await store.read(key, in: scope) == data)
     }

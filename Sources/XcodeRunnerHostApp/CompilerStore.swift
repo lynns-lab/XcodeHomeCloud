@@ -82,12 +82,20 @@ actor CompilerStore {
         }
         if write, try freeBytes(directory) < RunnerStorageSample.lowSpaceBytes { throw POSIXError(.ENOSPC) }
         if !exists { try createDatabase(at: file) }
-        let result = try connected(to: file, create: false) { db in
-            guard try isCache(db) else { throw HostSettingsError("Unexpected file in the shared compiler cache.") }
-            return try body(db)
+        do {
+            let result = try connected(to: file, create: false) { db in
+                guard try isCache(db) else { throw HostSettingsError("Unexpected file in the shared compiler cache.") }
+                return try body(db)
+            }
+            lastUse[file.path] = Date()
+            return result
+        } catch is CorruptDatabase {
+            // Only SQLite's explicit corruption result warrants retiring a marked cache.
+            try discard(file)
+            Self.log.notice("Retired a damaged shared compiler database.")
+            if write { throw Incomplete() }
+            return nil
         }
-        lastUse[file.path] = Date()
-        return result
     }
 
     private func createDatabase(at file: URL) throws {
@@ -181,8 +189,11 @@ actor CompilerStore {
         guard sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK else { throw failure(db) }
     }
 
-    private func failure(_ db: OpaquePointer) -> HostSettingsError {
-        HostSettingsError("Shared compiler cache I/O failed (\(sqlite3_errcode(db))).")
+    private struct CorruptDatabase: Error {}
+
+    private func failure(_ db: OpaquePointer) -> any Error {
+        if sqlite3_errcode(db) == SQLITE_CORRUPT { return CorruptDatabase() }
+        return HostSettingsError("Shared compiler cache I/O failed (\(sqlite3_errcode(db))).")
     }
 
     private func statement<T>(_ db: OpaquePointer, _ sql: String, _ body: (OpaquePointer) throws -> T) throws -> T {
@@ -272,7 +283,10 @@ actor CompilerStore {
     }
 
     func commit(_ entries: [CacheKey: Data], expecting manifest: Set<CacheKey>, in scope: CompilerScope) throws {
-        guard !entries.isEmpty else { return }
+        if entries.isEmpty {
+            guard try missing(manifest, in: scope).isEmpty else { throw Incomplete() }
+            return
+        }
         guard entries.allSatisfy({ manifest.contains($0.key) && $0.key.accepts($0.value) }) else {
             throw Incomplete()
         }
