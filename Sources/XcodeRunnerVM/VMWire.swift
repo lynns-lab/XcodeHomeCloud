@@ -1,4 +1,5 @@
 #if arch(arm64)
+import CompilerCacheKit
 import Darwin
 import Foundation
 import Virtualization
@@ -6,8 +7,24 @@ import XcodeRunnerHostProtocol
 
 package enum VMTask: Codable, Sendable {
     case sealCache, writeMarkers, checkIsolation
-    case run(jit: String)
-    case networkJob(jit: String, repositoryID: Int, policy: VMNetworkPolicy)
+    case run(jit: String, cache: Bool? = nil)
+    case networkJob(jit: String, repositoryID: Int, policy: VMNetworkPolicy, cache: Bool? = nil)
+}
+
+package enum VMCacheRequest: Codable, Sendable {
+    case exchange(CacheMessage)
+    case finish
+}
+
+package struct VMCacheReply: Codable, Sendable {
+    package let value: Data?
+    package let available: Bool
+    package let acceptsWrites: Bool
+    package init(_ value: Data?, available: Bool, acceptsWrites: Bool) {
+        self.available = available
+        self.value = value
+        self.acceptsWrites = acceptsWrites
+    }
 }
 
 struct VMReleaseRequest: Codable, Sendable {
@@ -43,11 +60,17 @@ package struct VMWire: Sendable {
     package static let control: UInt32 = 7403
     package static let worker: UInt32 = 7405
     static let authorization: UInt32 = 7406
+    static let compiler: UInt32 = 7407
     static let appleBase: UInt32 = 7410
     package let fd: Int32
 
     package init(_ fd: Int32) throws {
         self.fd = fd
+        // Large compiler replies may exceed the socket send buffer even with MSG_DONTWAIT.
+        let flags = fcntl(fd, F_GETFL)
+        guard flags >= 0, fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0 else {
+            throw POSIXError(.init(rawValue: errno) ?? .EIO)
+        }
         var enabled: Int32 = 1
         guard setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &enabled, socklen_t(MemoryLayout<Int32>.size)) == 0 else {
             throw POSIXError(.init(rawValue: errno) ?? .EIO)
@@ -62,29 +85,45 @@ package struct VMWire: Sendable {
     package static let messageLimit = 256 * 1024
     // Only the supervisor-to-worker frame carries both a full policy and a full GitHub JIT configuration.
     package static let jobLimit = messageLimit * 2
+    // Base64 may contain escaped slashes. Only the running job uses these larger frames.
+    package static let cacheLimit = CacheKey.maxBytes * 2
 
     static func encoded(_ message: some Encodable, limit: Int = messageLimit) throws -> Data {
-        var bytes = try JSONEncoder().encode(message)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .withoutEscapingSlashes
+        var bytes = try encoder.encode(message)
         bytes.append(10)
         guard bytes.count <= limit else { throw HostSettingsError("The message exceeds the VM control connection limit.") }
         return bytes
     }
 
-    package func send(_ message: some Encodable, limit: Int = messageLimit) async throws {
+    package func send(_ message: some Encodable, limit: Int = messageLimit,
+                      deadline: ContinuousClock.Instant = .now + .seconds(10)) async throws {
         var bytes = try Self.encoded(message, limit: limit)
-        let deadline = ContinuousClock.now + .seconds(10)
         while !bytes.isEmpty {
             try Task.checkCancellation()
+            guard ContinuousClock.now < deadline else { throw HostSettingsError("Timed out writing to the VM.") }
             let n = bytes.withUnsafeBytes { Darwin.send(fd, $0.baseAddress, $0.count, MSG_DONTWAIT) }
             if n > 0 { bytes.removeFirst(n) }
-            else if n < 0, errno == EAGAIN, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(25)) }
+            else if n < 0, errno == EAGAIN { await waitFor(Int16(POLLOUT)) }
+            else if n < 0, errno == EINTR { continue }
             else { throw HostSettingsError("Failed to send a VM message.") }
+        }
+    }
+
+    private func waitFor(_ events: Int16) async {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .utility).async {
+                var event = pollfd(fd: fd, events: events, revents: 0)
+                _ = poll(&event, 1, 250)
+                continuation.resume()
+            }
         }
     }
 
     package func receive<T: Decodable>(_ type: T.Type, timeout: Duration?, limit: Int = messageLimit) async throws -> T {
         var bytes = Data()
-        var buffer = [UInt8](repeating: 0, count: 4096)
+        var buffer = [UInt8](repeating: 0, count: limit == Self.cacheLimit ? 65536 : 4096)
         let deadline = timeout.map { ContinuousClock.now + $0 }
         while bytes.count < limit {
             if let deadline, ContinuousClock.now >= deadline { break }
@@ -94,7 +133,12 @@ package struct VMWire: Sendable {
                 bytes.append(contentsOf: buffer.prefix(n))
                 if bytes.last == 10 { return try JSONDecoder().decode(type, from: bytes) }
             } else if n < 0, errno == EAGAIN {
-                try await Task.sleep(for: .milliseconds(100))
+                if limit == Self.cacheLimit {
+                    // A compiler can issue hundreds of successive lookups. Wake when a reply arrives.
+                    await waitFor(Int16(POLLIN))
+                } else {
+                    try await Task.sleep(for: .milliseconds(100))
+                }
             } else { throw HostSettingsError("The VM closed its control connection.") }
         }
         throw HostSettingsError("The VM exceeded its message limit or deadline.")
@@ -106,6 +150,27 @@ package struct VMWire: Sendable {
     package private(set) var guest: VMGuestInfo?
     private var clock: VZVirtioSocketConnection?
     private var control: VZVirtioSocketConnection?
+    private var compiler: VZVirtioSocketConnection?
+
+    /// A partial cache frame must never consume a byte of the job's status or JIT configuration.
+    func relayCompiler(to host: VMWire) async {
+        do {
+            while compiler == nil { try await Task.sleep(for: .milliseconds(100)) }
+            guard let compiler else { return }
+            defer { compiler.close() }
+            let guest = try VMWire(compiler.fileDescriptor)
+            while !Task.isCancelled {
+                let request = try await guest.receive(VMCacheRequest.self, timeout: nil, limit: VMWire.cacheLimit)
+                try await host.send(request, limit: VMWire.cacheLimit)
+                let reply = try await host.receive(VMCacheReply.self, timeout: .seconds(20), limit: VMWire.cacheLimit)
+                try await guest.send(reply, limit: VMWire.cacheLimit)
+                if case .finish = request { return }
+            }
+        } catch {
+            // Cache disconnects (including normal guest exit) leave the control and clock sockets running.
+            shutdown(host.fd, SHUT_RDWR)
+        }
+    }
 
     var onStart: (() -> Void)?
     package private(set) var workerStarted = false
@@ -169,6 +234,7 @@ package struct VMWire: Sendable {
             device.setSocketListener(listener, forPort: VMEgress.port)
             device.setSocketListener(listener, forPort: VMWire.worker)
             device.setSocketListener(listener, forPort: VMWire.authorization)
+            device.setSocketListener(listener, forPort: VMWire.compiler)
         }
         listener.delegate = self
         device.setSocketListener(listener, forPort: VMWire.clock)
@@ -191,6 +257,8 @@ package struct VMWire: Sendable {
             }
         case VMWire.control where control == nil:
             control = connection
+        case VMWire.compiler where compiler == nil:
+            compiler = connection
         case VMWire.worker where !workerStarted:
             workerStarted = true
             onStart?()
