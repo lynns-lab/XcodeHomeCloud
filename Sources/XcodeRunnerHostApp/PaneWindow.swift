@@ -136,7 +136,6 @@ final class WindowPanes {
         mac = manager.macPane(local: localPane) { select(.runs) }
         general = OverviewModel(manager: manager, pane: .general)
         environments = OverviewModel(manager: manager, pane: .environments)
-        environments.showRunners = { select(.settings(.runners)) }
     }
 
     func contains(_ page: DashboardPage) -> Bool {
@@ -150,7 +149,6 @@ final class WindowPanes {
     func repositories(_ scope: RepositoryScope) -> OverviewModel {
         if let model = repositories[scope] { return model }
         let model = OverviewModel(manager: manager, pane: .repositories(scope))
-        model.showRunners = { [selectPage] in selectPage(.settings(.runners)) }
         repositories[scope] = model
         return model
     }

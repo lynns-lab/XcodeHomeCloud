@@ -23,7 +23,7 @@ enum RunnerProvisioningProblem: Sendable, Equatable {
         case .individualServices(let count): "\(count) runner(s) use an individual service and were left unchanged."
         case .unhostedRegistrations(let count): "\(count) registration(s) have not opted in to XcodeHomeRunner and were left unchanged."
         case .repositoryInaccessible:
-            "This repository is no longer accessible to the GitHub App. Check its installation and permissions, then reload repositories."
+            "This repository is no longer accessible to the GitHub App. Check its installation and permissions, then refresh the repository list."
         case .failed(let description): description
         }
     }

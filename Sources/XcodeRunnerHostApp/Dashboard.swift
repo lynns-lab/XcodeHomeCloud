@@ -1100,9 +1100,7 @@ final class DashboardSplitViewController: PaneSplitViewController, NavigationSta
     private lazy var newRun = button("newRun", "New Run…", "plus", #selector(startRun))
     private lazy var search: NSSearchToolbarItem = {
         let item = NSSearchToolbarItem(itemIdentifier: .init("search"))
-        item.label = "Search Runs"
         item.preferredWidthForSearchField = 200
-        item.searchField.placeholderString = "Search Runs"
         item.searchField.delegate = self
         return item
     }()
@@ -1129,9 +1127,72 @@ final class DashboardSplitViewController: PaneSplitViewController, NavigationSta
         return item
     }()
 
+    private var repositoryPane: OverviewModel? {
+        guard case .settings(.repositories(let scope)) = model.shownPane else { return nil }
+        return model.panes?.repositories(scope)
+    }
+
+    private lazy var ownerFilter: NSMenuToolbarItem = {
+        let item = NSMenuToolbarItem(itemIdentifier: .init("repository-owner"))
+        item.label = "Filter by Owner"
+        item.image = NSImage(systemSymbolName: "line.3.horizontal.decrease", accessibilityDescription: item.label)
+        item.isBordered = true
+        item.showsIndicator = false
+        return item
+    }()
+
+    private lazy var addRepositories: NSMenuToolbarItem = {
+        let item = NSMenuToolbarItem(itemIdentifier: .init("add-repositories"))
+        item.label = "Add Repositories"
+        item.image = NSImage(systemSymbolName: "plus", accessibilityDescription: item.label)
+        item.isBordered = true
+        let menu = NSMenu()
+        menu.addItem(withTitle: "Add Repositories on GitHub…", action: #selector(addOnGitHub), keyEquivalent: "").target = self
+        let organization = menu.addItem(withTitle: "Add Organization…", action: #selector(addOrganization), keyEquivalent: "")
+        organization.target = self
+        organization.setAccessibilityIdentifier("add-github-organization")
+        item.menu = menu
+        return item
+    }()
+
+    private lazy var repositoryWarning = button("repository-warning", "Repository Issue", "exclamationmark.triangle",
+                                                #selector(showRepositoryIssue))
+
+    private func updateRepositoryTools(_ pane: OverviewModel?) {
+        let owners = pane?.owners ?? []
+        let owner = pane?.selectedOwner ?? ""
+        ownerFilter.isHidden = owners.count < 2
+        if !ownerFilter.isHidden {
+            ownerFilter.style = owner.isEmpty ? .plain : .prominent
+            ownerFilter.toolTip = owner.isEmpty ? "Filter by Owner" : "Owner · " + owner
+            let menu = NSMenu()
+            for name in [""] + owners {
+                let item = menu.addItem(withTitle: name.isEmpty ? "All Owners" : name, action: #selector(filterOwner), keyEquivalent: "")
+                item.state = name == owner ? .on : .off
+                item.representedObject = name
+                item.target = self
+            }
+            ownerFilter.menu = menu
+        }
+        addRepositories.isHidden = pane == nil
+        let messages = repositoryPane?.repositoryMessages ?? []
+        repositoryWarning.isHidden = messages.isEmpty
+        repositoryWarning.visibilityPriority = .high
+        repositoryWarning.toolTip = messages.joined(separator: "\n")
+    }
+
+    @objc private func filterOwner(_ sender: NSMenuItem) {
+        if let owner = sender.representedObject as? String { repositoryPane?.owner = owner }
+    }
+
+    @objc private func addOnGitHub() { repositoryPane?.manager.addRepositories() }
+    @objc private func addOrganization() { repositoryPane?.manager.addRepositories(organization: true) }
+
+    @objc private func showRepositoryIssue() { repositoryPane?.showingIssue = true }
+
     override var navigationItems: [NSToolbarItem] { [back, forward] }
     override var listItems: [NSToolbarItem] { runs == nil ? [] : [newRun, filter] }
-    override var actionItems: [NSToolbarItem] { [search, addRunnerItem] }
+    override var actionItems: [NSToolbarItem] { [search, ownerFilter, addRepositories, repositoryWarning, addRunnerItem] }
 
     private func updateToolbar() {
         if let navigation, transitioning === navigation { return }
@@ -1152,8 +1213,14 @@ final class DashboardSplitViewController: PaneSplitViewController, NavigationSta
         addRunnerItem.isHidden = model.shownPane != .settings(.runners)
         addRunnerItem.isEnabled = !addRunnerItem.isHidden && host?.runnerPairing != nil
         newRun.isEnabled = host?.managedBy == nil
-        search.isHidden = runs == nil || fullWidth
-        let query = runs?.search ?? ""
+        let repositories = repositoryPane.flatMap { $0.canManageRepositories ? $0 : nil }
+        updateRepositoryTools(repositories)
+        search.isHidden = (runs == nil || fullWidth) && repositories == nil
+        let label = repositories == nil ? "Search Runs" : "Search Repositories"
+        search.label = label
+        search.searchField.placeholderString = label
+        search.searchField.setAccessibilityIdentifier(repositories == nil ? nil : "repository-search")
+        let query = repositories?.query ?? runs?.search ?? ""
         if search.searchField.stringValue != query { search.searchField.stringValue = query }
         let selected = runs?.filter ?? .all
         let source = runs?.source ?? .all
@@ -1169,7 +1236,8 @@ final class DashboardSplitViewController: PaneSplitViewController, NavigationSta
     }
 
     func controlTextDidChange(_ obj: Notification) {
-        runs?.search = search.searchField.stringValue
+        if let repositoryPane { repositoryPane.query = search.searchField.stringValue }
+        else { runs?.search = search.searchField.stringValue }
     }
 
     @objc private func filterRuns(_ sender: NSMenuItem) {
@@ -1184,7 +1252,7 @@ final class DashboardSplitViewController: PaneSplitViewController, NavigationSta
         model.refresh()
     }
     @objc private func startRun(_ sender: Any?) { presentRun(RunPlan()) }
-    @objc private func findRuns(_ sender: Any?) { search.beginSearchInteraction() }
+    @objc private func findInPane(_ sender: Any?) { search.beginSearchInteraction() }
 
     override func validateMenuItem(_ item: NSMenuItem) -> Bool {
         switch item.action {
@@ -1192,14 +1260,14 @@ final class DashboardSplitViewController: PaneSplitViewController, NavigationSta
         case #selector(goForward): forward.isEnabled
         case #selector(refreshPage): model.manager != nil
         case #selector(startRun): runs != nil && newRun.isEnabled && runSheet == nil
-        case #selector(findRuns): !search.isHidden
+        case #selector(findInPane): !search.isHidden
         default: super.validateMenuItem(item)
         }
     }
 
     static func newRunCommand() -> NSMenuItem { .init(title: "New Run…", action: #selector(startRun), keyEquivalent: "n") }
     static func refreshCommand() -> NSMenuItem { .init(title: "Refresh", action: #selector(refreshPage), keyEquivalent: "r") }
-    static func findCommand() -> NSMenuItem { .init(title: "Find…", action: #selector(findRuns), keyEquivalent: "f") }
+    static func findCommand() -> NSMenuItem { .init(title: "Find…", action: #selector(findInPane), keyEquivalent: "f") }
     static func backCommand() -> NSMenuItem { .init(title: "Back", action: #selector(goBack), keyEquivalent: "[") }
     static func forwardCommand() -> NSMenuItem { .init(title: "Forward", action: #selector(goForward), keyEquivalent: "]") }
 

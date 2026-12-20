@@ -205,7 +205,7 @@ final class GitHubHostSettings {
         } catch {
             savedConfiguration = nil
             configurationReadError = "XcodeHomeRunner could not read github-host.json. \(error.localizedDescription) "
-                + "Check the file’s permissions and contents on that Mac, then choose Reload."
+                + "Check the file’s permissions and contents on that Mac, then choose View → Refresh."
         }
         selectedRepositoryIDs = savedRepositoryIDs
     }
@@ -343,8 +343,8 @@ final class GitHubHostSettings {
         return page
     }
 
-    func installApp() {
-        do { try openBrowser(installationURL) }
+    func installApp(organization: Bool = false) {
+        do { try openBrowser(organization ? app.installationURL : installationURL) }
         catch { errorMessage = error.localizedDescription }
     }
 
@@ -499,7 +499,7 @@ final class GitHubHostSettings {
             }
             next.repositories = try selectedIDs.sorted().map { id in
                 guard let repository = available[id] else {
-                    throw CocoaError(.fileReadUnknown, userInfo: [NSLocalizedDescriptionKey: "Reload repositories before applying their selection."])
+                    throw CocoaError(.fileReadUnknown, userInfo: [NSLocalizedDescriptionKey: "Refresh the repository list before saving your selection."])
                 }
                 return repository
             }

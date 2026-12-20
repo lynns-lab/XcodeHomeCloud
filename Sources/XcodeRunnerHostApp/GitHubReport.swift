@@ -27,7 +27,7 @@ struct RepositoryEdits: Codable, Sendable {
         }
         let eligible = Set(report.repositories(in: scope).map(\.id))
         guard added.union(removed).isSubset(of: eligible), added.isDisjoint(with: removed) else {
-            throw HostSettingsError("The available repositories changed. Reload and review the selection.")
+            throw HostSettingsError("The available repositories changed. Refresh the list and review the selection.")
         }
         return report.savedRepositoryIDs.union(added).subtracting(removed)
     }

@@ -3917,6 +3917,8 @@ struct HostPairingTests {
         dashboard.addRepositories(to: shown.id)
         #expect(opened.last == URL(string: "https://github.com/settings/installations/10")!)
         #expect(settings.github?.addOrganizationURL == URL(string: "https://github.com/apps/host-app/installations/new"))
+        dashboard.addRepositories(to: shown.id, organization: true)
+        #expect(opened.last == settings.github?.addOrganizationURL)
         await dashboard.reloadRepositories(of: shown.id)
         #expect(settings.github?.selectableRepositories == [repository, privateRepo, organizationRepository, publicRepo])
         let window = DashboardWindowModel(pairing: dashboard)

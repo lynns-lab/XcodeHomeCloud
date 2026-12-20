@@ -127,10 +127,10 @@ enum ManagerSource {
     }
 
     /// Opens the page that chooses the GitHub App's repositories. A manager's page opens in this Mac's browser.
-    func addRepositories() {
+    func addRepositories(organization: Bool = false) {
         switch self {
-        case .local(let settings): settings.github.installApp()
-        case .remote(let hosts, let host): hosts.addRepositories(to: host.id)
+        case .local(let settings): settings.github.installApp(organization: organization)
+        case .remote(let hosts, let host): hosts.addRepositories(to: host.id, organization: organization)
         }
     }
 
@@ -224,26 +224,44 @@ final class OverviewModel: PaneSaving {
         repositoryEnvironment?.update(using: self, refresh: refresh)
     }
 
+    var showingIssue = false
     var query = ""
     var owner = ""
-    var showRunners: (@MainActor () -> Void)?
+    var owners: [String] {
+        let names = repositories.map(\.fullName) + unlisted.map(\.fullName)
+        return Set(names.map { String($0.prefix { $0 != "/" }) }).sorted()
+    }
 
-    func publicAvailability(for id: Int) -> String? {
-        guard scope == .publicRunners, let publicRunners else { return nil }
-        let matches = publicRunners.filter {
-            ($0.details?.vmCount ?? 1) > 0 && ($0.repositoryID == id || $0.details?.repositories?.contains(where: { $0.id == id }) == true)
+    var selectedOwner: String { owners.contains(owner) ? owner : "" }
+
+    var needsPublicVM: Bool {
+        guard scope == .publicRunners, !selection.isEmpty, let publicRunners else { return false }
+        return publicRunners.allSatisfy { $0.details?.vmCount == 0 }
+    }
+
+    var repositoryMessages: [String] {
+        guard let github else { return [] }
+        var messages = [manager.githubActionError, github.configurationReadError]
+        // Saving can also return the individual registration errors together in the summary.
+        let errors = github.runnerStatuses.compactMap(\.errorMessage).joined(separator: "\n")
+        if let error = github.errorMessage, error != errors {
+            messages.append(!errors.isEmpty && error.hasSuffix("\n" + errors) ? String(error.dropLast(errors.count + 1)) : error)
         }
-        guard !matches.isEmpty else { return "Waiting for a VM runner" }
-        let ready = matches.reduce(0) { total, vm in
-            guard vm.state != .offline, vm.details?.isPaused != true else { return total }
-            let repository = vm.details?.repositories?.first { $0.id == id }
-            return total + (repository?.readyCount ?? (repository?.error == nil ? vm.readyCount : 0))
+        if scope == .privateRunners { messages.append(github.queueAccessWarning) }
+        if needsPublicVM { messages.append("No public VMs configured") }
+        var seen = Set<String>()
+        return messages.compactMap { $0 }.filter { seen.insert($0).inserted }
+    }
+
+    var publicRepositoryErrors: [Int: String] {
+        guard scope == .publicRunners, let publicRunners else { return [:] }
+        var errors: [Int: String] = [:]
+        for runner in publicRunners where runner.details?.vmCount != 0 {
+            for repository in runner.details?.repositories ?? [] {
+                if let error = repository.error { errors[repository.id] = error }
+            }
         }
-        if ready > 0 { return ready == 1 ? "1 VM ready" : "\(ready) VMs ready" }
-        let errors = matches.compactMap { vm in vm.details?.repositories?.first { $0.id == id }?.error }
-        return errors.first ?? matches.map {
-            $0.state == .waitingForJob ? "Waiting for a VM listener" : $0.state.rawValue
-        }.sorted().first
+        return errors
     }
 
     init(manager: ManagerSource, pane: HostPane) {
@@ -310,7 +328,7 @@ final class OverviewModel: PaneSaving {
         }
     }
 
-    private var canManageRepositories: Bool {
+    var canManageRepositories: Bool {
         guard scope != nil, let github else { return false }
         return github.accountLogin != nil && github.managerName == nil && github.configurationReadError == nil
     }

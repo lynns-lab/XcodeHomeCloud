@@ -29,31 +29,36 @@ struct OverviewView: View {
         if model.pane == .general {
             general
         } else if model.waitingForSettings {
-            ContentUnavailableView("Waiting for \(model.manager.name)", systemImage: "network")
+            Color.clear
         } else if let github = model.github {
-            if let manager = github.managerName {
-                ContentUnavailableView("Managed by \(manager)", systemImage: "desktopcomputer")
-            } else {
-                Form {
-                    if github.accountLogin == nil {
-                        Button("Connect GitHub in General…") { window.pane = .settings(.general) }
+            repositories(github)
+                .alert(model.repositoryMessages.first ?? "", isPresented: $model.showingIssue) {
+                    if model.needsPublicVM {
+                        Button("All Runners") { window.pane = .settings(.runners) }
                     }
-                    if let error = github.configurationReadError {
-                        Section {
-                            ErrorText("Cannot save your repository selection. \(error)")
-                            Button("Reload", systemImage: "arrow.clockwise") { window.refresh() }
-                                .disabled(!github.canReloadRepositories || model.manager.isWaitingForGitHub)
-                                .accessibilityIdentifier("reload-repositories")
-                            githubActionError
-                            if let error = github.errorMessage, github.accountLogin != nil { ErrorText(error) }
-                        }
-                    } else if github.accountLogin != nil || !github.runnerStatuses.isEmpty {
-                        repositories(github).disabled(model.manager.isWaitingForGitHub)
-                    }
+                    if model.canRetryRegistration { Button("Retry Registration") { model.retryRegistration() } }
+                    Button("OK", role: .cancel) {}
+                } message: {
+                    Text(model.repositoryMessages.dropFirst().joined(separator: "\n\n"))
                 }
-                .disabled(model.connection != nil)
-                .formStyle(.grouped)
+        }
+    }
+
+    @ViewBuilder private func repositories(_ github: GitHubReport) -> some View {
+        if let manager = github.managerName {
+            ContentUnavailableView("Managed by \(manager)", systemImage: "desktopcomputer")
+        } else if github.configurationReadError != nil {
+            ContentUnavailableView("Cannot Read Repository Settings", systemImage: "exclamationmark.triangle")
+        } else if github.accountLogin == nil && github.runnerStatuses.isEmpty {
+            if github.hasRestored && !github.isBusy {
+                ContentUnavailableView {
+                    Label("GitHub Not Connected", systemImage: "person.crop.circle.badge.exclamationmark")
+                } actions: {
+                    Button("Connect GitHub in General…") { window.pane = .settings(.general) }
+                }
             }
+        } else {
+            RepositoryList(model: model, github: github, window: window)
         }
     }
 
@@ -123,10 +128,6 @@ struct OverviewView: View {
         }
     }
 
-    @ViewBuilder private var githubActionError: some View {
-        if let error = model.manager.githubActionError, error != model.github?.errorMessage { ErrorText(error) }
-    }
-
     /// A managed runner can sign out of an earlier account stored in its Keychain.
     /// Only the manager needs to sign in.
     private func account(_ github: GitHubReport) -> some View {
@@ -182,151 +183,71 @@ struct OverviewView: View {
             }
         }
     }
-
-    @ViewBuilder private func repositories(_ github: GitHubReport) -> some View {
-        let isSignedIn = github.accountLogin != nil
-        let statuses = Dictionary(github.runnerStatuses.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-        let choices = model.repositories
-        let unlisted = model.unlisted
-        let selection = model.selection
-        let owners = Set(choices.map(\.ownerName) + unlisted.map { String($0.fullName.prefix { $0 != "/" }) }).sorted()
-        let currentOwner = owners.contains(model.owner) ? model.owner : ""
-        let matches = { (name: String) in
-            (currentOwner.isEmpty || name.hasPrefix(currentOwner + "/")) && (model.query.isEmpty || name.localizedStandardContains(model.query))
-        }
-        let filtered = choices.filter { !isSignedIn || matches($0.fullName) }
-        let unavailable = unlisted.filter { !isSignedIn || matches($0.fullName) }
-        if isSignedIn {
-            Section {
-                HStack {
-                    Button("Add Repositories on GitHub…") { model.manager.addRepositories() }
-                        .disabled(github.isBusy)
-                    Spacer()
-                    if model.connection == nil, github.isSavingSelection || github.isSynchronizing {
-                        ProgressView().controlSize(.small).accessibilityLabel("Synchronizing runner registrations")
-                    }
-                    if !choices.isEmpty {
-                        Text("\(selection.count) of \(choices.count) selected").foregroundStyle(.secondary)
-                    }
-                }
-                githubActionError
-                if !owners.isEmpty {
-                    TextField("Search repositories", text: $model.query, prompt: Text("Owner or repository name"))
-                        .accessibilityIdentifier("repository-search")
-                    Picker("Owner", selection: Binding(get: { currentOwner }, set: { model.owner = $0 })) {
-                        Text("All Owners").tag("")
-                        ForEach(owners, id: \.self) { name in
-                            Text(name == github.accountLogin ? "\(name) · Personal" : name).tag(name)
-                        }
-                    }
-                    Link("Add Organization…", destination: github.addOrganizationURL)
-                    if let url = github.ownerSettings[currentOwner] {
-                        Link("Manage \(currentOwner) on GitHub…", destination: url)
-                    }
-                }
-                if let error = github.errorMessage { ErrorText(error) }
-                if model.canRetryRegistration {
-                    Button("Retry Registration") { model.retryRegistration() }
-                }
-                if model.scope == .publicRunners, let runners = model.publicRunners,
-                   !runners.contains(where: { ($0.details?.vmCount ?? 1) > 0 }) {
-                    LabeledContent("No public VMs configured") {
-                        if let show = model.showRunners { Button("All Runners", action: show) }
-                    }
-                }
-                if let warning = github.queueAccessWarning, model.scope == .privateRunners { ErrorText(warning) }
-                if filtered.isEmpty && unavailable.isEmpty && !github.isLoadingRepositories {
-                    Text(owners.isEmpty ? "Add repositories on GitHub, then reload this list." : "No matching repositories.")
-                        .foregroundStyle(.secondary)
-                }
-            } header: {
-                HStack {
-                    Text("GitHub Actions")
-                    Spacer()
-                    // The list reloads in place, so its progress takes the button's place.
-                    if github.isLoadingRepositories && model.connection == nil {
-                        ProgressView()
-                            .controlSize(.mini)
-                            .accessibilityLabel("Loading repositories")
-                            .transition(.opacity)
-                    } else {
-                        Button("Reload", systemImage: "arrow.clockwise") { window.refresh() }
-                            .labelStyle(.iconOnly)
-                            .buttonStyle(.borderless)
-                            .disabled(!github.canReloadRepositories)
-                            .help("Reload the repositories that the app is installed on")
-                            .accessibilityIdentifier("reload-repositories")
-                            .transition(.opacity)
-                    }
-                }
-                .animation(.default, value: github.isLoadingRepositories)
-            }
-        }
-        ForEach([true, false], id: \.self) { enabled in
-            let group = filtered.filter { selection.contains($0.id) == enabled }
-            if !group.isEmpty {
-                Section("\(enabled ? "Enabled" : "Disabled") (\(group.count))") {
-                    ForEach(group) { repository in
-                        repositoryToggle(repository, selected: selection.contains(repository.id), github: github, status: statuses[repository.id])
-                    }
-                }
-            }
-        }
-        if !filtered.isEmpty, model.scope != .other {
-            Section {
-            } footer: {
-                if model.scope == .publicRunners {
-                    Text("Public jobs require a single-use VM and approval for all external contributors on GitHub.")
-                } else {
-                    Text("Selected private repositories use native runners on your Macs.")
-                }
-            }
-        }
-        if !unavailable.isEmpty {
-            Section {
-                ForEach(unavailable) { status in
-                    LabeledContent(status.fullName) { registrationStatus(status) }
-                }
-            }
-        }
-    }
-
-    private func repositoryToggle(
-        _ repository: GitHubRepository, selected: Bool, github: GitHubReport, status: RepositoryRunnerReport?
-    ) -> some View {
-        Toggle(isOn: Binding(
-            get: { selected },
-            set: { selected in
-                if selected { model.selection.insert(repository.id) } else { model.selection.remove(repository.id) }
-            }
-        )) {
-            Text(repository.fullName)
-            if github.changedVisibility.contains(repository.id) {
-                Text("Visibility changed. Deselect and save, then select again to authorize jobs.")
-            } else if github.savedRepositoryIDs.contains(repository.id), let state = model.publicAvailability(for: repository.id) {
-                Text(state)
-            } else if repository.visibility == "internal" {
-                Text("Internal · Native execution disabled")
-            } else if model.scope == .other {
-                Text("Visibility unverified · Runner registration unavailable")
-            }
-            if let status { registrationStatus(status) }
-        }
-        .disabled(model.isSavingRepositories || github.isBusy || github.accountLogin == nil)
-    }
-
-    /// Pending changes and errors that affect this repository's selection.
-    @ViewBuilder
-    private func registrationStatus(_ status: RepositoryRunnerReport) -> some View {
-        if status.isUnlinked && status.registeredCount > 0 { Text("Removing…").font(.callout).foregroundStyle(.secondary) }
-        if let error = status.errorMessage { ErrorText(error) }
-    }
-
-
 }
 
-extension GitHubRepository {
-    var ownerName: String { String(fullName.prefix { $0 != "/" }) }
+private struct RepositoryList: View {
+    let model: OverviewModel
+    let github: GitHubReport
+    let window: DashboardWindowModel
+
+    var body: some View {
+        let owner = model.selectedOwner
+        let query = model.query
+        let matches = { (name: String) in
+            (owner.isEmpty || name.hasPrefix(owner + "/")) && (query.isEmpty || name.localizedStandardContains(query))
+        }
+        let repositories = model.repositories.filter { matches($0.fullName) }
+        let unlisted = model.unlisted.filter { matches($0.fullName) }
+        let statuses = Dictionary(github.runnerStatuses.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let vmErrors = model.publicRepositoryErrors
+        let selection = model.selection
+        Form {
+            Section {
+                ForEach(repositories) { repository in
+                    let id = repository.id
+                    LabeledContent(repository.fullName) {
+                        if github.changedVisibility.contains(id) {
+                            StatusDetails(title: "Visibility changed", messages: [
+                                "Deselect and save, then select again to authorize jobs."
+                            ])
+                        } else if let error = statuses[id]?.errorMessage ?? (selection.contains(id) ? vmErrors[id] : nil) {
+                            StatusDetails(title: error, messages: [error])
+                        } else if model.scope == .other && repository.visibility != "internal" {
+                            Text("Visibility unverified")
+                        }
+                        Toggle(repository.fullName, isOn: Binding(
+                            get: { selection.contains(id) },
+                            set: { if $0 { model.selection.insert(id) } else { model.selection.remove(id) } }
+                        ))
+                        .toggleStyle(.switch)
+                        .labelsHidden()
+                        .disabled(model.connection != nil || model.isSavingRepositories || github.isSavingSelection || github.accountLogin == nil)
+                    }
+                }
+                ForEach(unlisted) { status in
+                    LabeledContent(status.fullName) {
+                        if let error = status.errorMessage { StatusDetails(title: error, messages: [error]) }
+                    }
+                }
+            } footer: {
+                if github.accountLogin == nil {
+                    Button("Connect GitHub in General…") { window.pane = .settings(.general) }
+                } else if model.canRetryRegistration && model.repositoryMessages.isEmpty {
+                    Button("Retry Registration") { model.retryRegistration() }
+                }
+            }
+        }
+        .formStyle(.grouped)
+        .overlay {
+            if repositories.isEmpty && unlisted.isEmpty {
+                if !query.isEmpty || !owner.isEmpty {
+                    ContentUnavailableView("No Matching Repositories", systemImage: "magnifyingglass")
+                } else if !github.isLoadingRepositories && !model.manager.isWaitingForGitHub && model.repositoryMessages.isEmpty {
+                    ContentUnavailableView("No Repositories", systemImage: "folder")
+                }
+            }
+        }
+    }
 }
 
 @MainActor

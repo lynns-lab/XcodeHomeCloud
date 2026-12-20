@@ -1958,11 +1958,14 @@ struct GitHubHostSettingsTests {
             Issue.record("Saved a new selection over unreadable GitHub settings.")
         } catch let error as HostSettingsError {
             #expect(error.message.contains("github-host.json"))
-            #expect(error.message.contains("Reload"))
+            #expect(error.message.contains("View → Refresh"))
         }
         #expect(try Data(contentsOf: record) == unreadable)
         let message = try #require(model.report.configurationReadError)
-        let settings = HostSettingsModel(installation: installation, github: model, installedXcodes: { [] })
+        let settings = HostSettingsModel(installation: installation, github: model,
+            management: HostManagement(store: MemorySecretStore(), name: "Manager", advertises: false),
+            managedMacs: PairedMacs(store: MemorySecretStore(), name: "Manager", role: .manager, browses: false),
+            installedXcodes: { [] })
         let window = serviceWindow(settings)
         let panes = try #require(window.panes)
         let pane = panes.repositories(.privateRunners)
