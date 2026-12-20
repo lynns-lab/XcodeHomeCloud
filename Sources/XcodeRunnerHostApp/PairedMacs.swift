@@ -469,10 +469,19 @@ final class PairedMacs: MacList {
     /// The dashboard reaches the runners through its paired manager.
     private var relayed: [HostPairing.ID: RelayedMacs] = [:]
     private(set) var pairingMessage: String? {
-        didSet { removalReport = nil }
+        didSet { unconfirmedRemoval = nil }
     }
+
+    /// A Mac that this Mac removed without telling it. The Mac keeps accepting this Mac until the person ends the
+    /// pairing there.
+    struct UnconfirmedRemoval: Codable, Equatable, Sendable {
+        let mac: HostPairing.ID
+        /// What `message` starts with about the removal.
+        let report: String
+    }
+
     // Commands and relayed replies include the latest outcome even after the window dismisses it.
-    private var removalReport: String?
+    private(set) var unconfirmedRemoval: UnconfirmedRemoval?
 
     enum RemovedMac {
         case host(hostID: UUID)
@@ -509,7 +518,7 @@ final class PairedMacs: MacList {
     private var localNetworkDenial: (any Error)? { browsingError.flatMap { HostLink.isLocalNetworkDenial($0) ? $0 : nil } }
     var paneMessage: String? { browsingError.map(Self.browsingProblem) }
     var message: String? {
-        let messages = [pairingMessage ?? removalReport, paneMessage].compactMap { $0 }
+        let messages = [pairingMessage ?? unconfirmedRemoval?.report, paneMessage].compactMap { $0 }
         return messages.isEmpty ? nil : messages.joined(separator: "\n")
     }
     private(set) var discoveryMessage: String?
@@ -1248,7 +1257,7 @@ final class PairedMacs: MacList {
             if saved != next { try save(next) }
             updatePairings(next)
             pairingMessage = nil
-            removalReport = notice
+            unconfirmedRemoval = notice.map { UnconfirmedRemoval(mac: id, report: $0) }
             if notice != nil {
                 let removed: RemovedMac = role == .manager ? .runner(hostID: mac.hostID) : .host(hostID: mac.hostID)
                 showRemovalNotice(for: removed, named: mac.name)
@@ -1774,15 +1783,6 @@ final class PairedMacs: MacList {
         case .manager: "It accepts this Mac as its manager until you choose Stop Management on it."
         case .dashboard: "It accepts this Mac as a dashboard until you remove this Mac under Dashboards on it."
         }
-    }
-
-    /// The manager sends the pairing outcome and any unrelated settings errors in a single message, in that order.
-    static func removalNotice(for runner: String, in message: String) -> String? {
-        let missingKey = missingKeyNotice(on: runner, role: .manager)
-        if message.hasPrefix(missingKey) { return missingKey }
-        guard message.hasPrefix("\(runner) could not be told: "),
-              let end = message.range(of: remainingAccess(for: .manager)) else { return nil }
-        return String(message[..<end.upperBound])
     }
 
     private func save(_ macs: [PairedMac]) throws {

@@ -112,13 +112,11 @@ final class PrivatePackageFailure: Sendable {
         var failures = Failures()
         var updating: Set<String> = []
         var readingUpdateErrors = false
-        var remoteRejected = false
         var updateFailures = Failures()
         for try await line in file.bytes.lines {
             if line == "Command line invocation:" || line == "Resolve Package Graph" {
                 resolving = false
                 readingUpdateErrors = false
-                remoteRejected = false
                 candidate = nil
                 failures = Failures()
                 updating.removeAll()
@@ -128,14 +126,12 @@ final class PrivatePackageFailure: Sendable {
             if line.hasPrefix(resolutionError) {
                 resolving = true
                 readingUpdateErrors = false
-                remoteRejected = false
                 candidate = nil
                 failures = Failures()
                 continue
             }
             if line.hasPrefix("Updating from ") {
                 updating.insert(String(line.dropFirst("Updating from ".count)))
-                remoteRejected = false
                 continue
             }
             let indentation = line.prefix(while: \.isWhitespace).count
@@ -152,19 +148,16 @@ final class PrivatePackageFailure: Sendable {
                     readingUpdateErrors = true
                 }
                 candidate = nil
-                remoteRejected = false
                 continue
             }
             if indentation == 0 {
                 resolving = false
                 readingUpdateErrors = false
                 candidate = nil
-                remoteRejected = false
                 continue
             }
             if resolving, let header = detail.wholeMatch(of: #/Failed to (?:clone|fetch) repository (\S+):/#) {
                 candidate = repository(in: header.1).map { ($0, indentation) }
-                remoteRejected = false
                 continue
             }
             if resolving, detail.hasPrefix("github.com: Authentication failed because the credentials were rejected") {
@@ -173,13 +166,8 @@ final class PrivatePackageFailure: Sendable {
             }
             if let current = candidate, indentation <= current.indentation { candidate = nil }
             guard resolving || readingUpdateErrors else { continue }
-            let previousRejection = remoteRejected
-            remoteRejected = detail.hasPrefix("remote: ") && isRelayRejection(detail)
-            // Git prints the relay's rejection text before the HTTP error that names the repository.
-            if remoteRejected { continue }
             let repositoryNotFound = isRepositoryNotFound(detail)
             let authenticationFailed = isAuthenticationFailure(detail)
-                || (previousRejection && isRelay502(detail, relayOrigins: relayOrigins))
             guard authenticationFailed || repositoryNotFound else { continue }
             let remote = GitRemote(detail, relayOrigins: relayOrigins)
             if resolving, let current = candidate {
@@ -282,24 +270,12 @@ final class PrivatePackageFailure: Sendable {
             || line.hasPrefix("fatal: could not read Username for ")
             || line.hasPrefix("fatal: could not read Password for ")
             || line.hasPrefix("fatal: Authentication failed for ")
-            || isRelayRejection(line)
             || isRPCPermissionError(line)
             || line.wholeMatch(of: #/fatal: unable to access .+: The requested URL returned error: 40[13]/#) != nil
     }
 
     private static func isRPCPermissionError(_ line: Substring) -> Bool {
         line == "error: RPC failed; HTTP 403" || line.hasPrefix("error: RPC failed; HTTP 403 ")
-    }
-
-    private static func isRelayRejection(_ line: Substring) -> Bool {
-        line.hasSuffix(": Sign in to GitHub on the manager to fetch private packages.")
-    }
-
-    private static func isRelay502(_ line: Substring, relayOrigins: [String]) -> Bool {
-        guard let match = line.wholeMatch(of: #/fatal: unable to access '(http:\/\/[^']+)': The requested URL returned error: 502/#) else {
-            return false
-        }
-        return relayOrigins.contains { match.1.hasPrefix($0) }
     }
 
     private static func isRepositoryNotFound(_ line: Substring) -> Bool {

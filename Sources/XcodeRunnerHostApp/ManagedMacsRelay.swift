@@ -211,6 +211,9 @@ struct ManagedMacsReport: Codable, Equatable, Sendable {
     /// Native capacity and public VM status, starting with the manager.
     var runnerMacs: [RunnerMacStatus]
     let message: String?
+    /// The runner that the manager removed last, if the manager could not tell it. An earlier manager reported this
+    /// only in `message`.
+    var unconfirmedRemoval: PairedMacs.UnconfirmedRemoval?
     /// Whether the manager can pair with another Mac. Managed runners cannot add other runners.
     let canAddMacs: Bool
     let waitingMacs: [WaitingMac]
@@ -266,6 +269,7 @@ final class ManagedMacsRelay {
             },
             runnerMacs: [RunnerMacStatus(name: host.management.name, slots: host.runnerSlots, publicVM: host.publicVM)] + macs.listedMacs.map { macs.runnerStatus(of: $0) },
             message: notices.isEmpty ? nil : notices.joined(separator: "\n"),
+            unconfirmedRemoval: macs.unconfirmedRemoval,
             canAddMacs: host.canAddMacs, waitingMacs: macs.waitingMacs,
             discoveryMessage: macs.discoveryMessage, pairingAttempt: attempt,
             codeConfirmation: isPairing ? macs.codeConfirmation : nil, isPairing: isPairing,
