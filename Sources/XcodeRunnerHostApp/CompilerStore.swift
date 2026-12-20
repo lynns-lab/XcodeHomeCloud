@@ -57,7 +57,10 @@ actor CompilerStore {
         defer { sqlite3_close(connection) }
         guard code == SQLITE_OK, let connection else { throw HostSettingsError("Cannot open the shared compiler cache (\(code)).") }
         sqlite3_busy_timeout(connection, 500)
+        // Configure a new database before creating any tables. Evictions then release
+        // unused pages at commit without a separate full database rewrite.
         try execute(connection, """
+            PRAGMA auto_vacuum=FULL;
             CREATE TABLE IF NOT EXISTS entries (
                 owner INTEGER, repository INTEGER, kind INTEGER, digest BLOB, payload BLOB, inserted INTEGER,
                 PRIMARY KEY(owner,repository,kind,digest)
@@ -207,10 +210,14 @@ actor CompilerStore {
                     """)
                 // Compiler values are opaque. Evict entire repositories, never an individual referenced object.
                 while let victim = try statement(db, """
-                    SELECT owner,repository FROM usage WHERE (SELECT SUM(bytes) FROM usage) > \(quota)
+                    SELECT owner,repository FROM usage
+                    WHERE (SELECT (page_count - freelist_count) * page_size
+                           FROM pragma_page_count, pragma_freelist_count, pragma_page_size) > \(quota)
                     ORDER BY (bytes > \(quota)) DESC, updated, owner, repository LIMIT 1
                     """, { query -> (Int64, Int64)? in
-                        guard sqlite3_step(query) == SQLITE_ROW else { return nil }
+                        let step = sqlite3_step(query)
+                        if step == SQLITE_DONE { return nil }
+                        guard step == SQLITE_ROW else { throw failure(db) }
                         return (sqlite3_column_int64(query, 0), sqlite3_column_int64(query, 1))
                     }) {
                     try evict(db, owner: victim.0, repository: victim.1)

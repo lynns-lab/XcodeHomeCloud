@@ -15,7 +15,8 @@ struct HostInstallationTests {
         defer { try? FileManager.default.removeItem(at: root) }
         let installation = HostInstallation(homeDirectory: root.appending(path: "Home"))
         let storage = try installation.initializeStorage(at: root.appending(path: "Job data"))
-        let store = CompilerStore(storage: storage, quota: 192)
+        let budget = 128 * 1024
+        let store = CompilerStore(storage: storage, quota: Int64(budget))
         let scope = CompilerScope(repository: 3, owner: 2, isPublic: true)
         var object = CompilerObject()
         object.blob.data = Data("compiler result".utf8)
@@ -69,7 +70,7 @@ struct HostInstallationTests {
         }
         let neighbor = CompilerScope(repository: 4, owner: 2, isPublic: false)
         try await store.commit([action: value, key: bytes], expecting: manifest, in: neighbor)
-        object.blob.data = Data(repeating: 1, count: 256)
+        object.blob.data = Data(repeating: 1, count: budget + 1)
         let oversized = try object.serializedData()
         let bigKey = CacheKey(.object, hashing: oversized)
         try await store.commit([bigKey: oversized], expecting: [bigKey], in: other)
@@ -77,6 +78,17 @@ struct HostInstallationTests {
         #expect(try await store.read(action, in: other) == nil)
         #expect(try await store.read(action, in: neighbor) == value)
         #expect(try await store.read(action, in: scope) == value)
+        // These payloads fit the logical budget, but overflow it once stored in B-tree pages.
+        var small: [CacheKey: Data] = [:]
+        for index in 0..<115 {
+            object.blob.data = Data(repeating: UInt8(index), count: 1024)
+            let blob = try object.serializedData()
+            small[CacheKey(.object, hashing: blob)] = blob
+        }
+        try await store.commit(small, expecting: Set(small.keys), in: scope)
+        let file = storage.compilationCacheDirectory.appending(path: "Shared/Public/Entries.sqlite")
+        let allocated = try #require(file.resourceValues(forKeys: [.fileSizeKey]).fileSize)
+        #expect(allocated <= budget)
         try FileManager.default.moveItem(at: storage.directory, to: root.appending(component: "Moved"))
         await #expect(throws: (any Error).self) {
             try await store.commit([key: bytes], expecting: [key], in: scope)
