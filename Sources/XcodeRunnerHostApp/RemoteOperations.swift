@@ -411,8 +411,7 @@ final class RemoteOperations {
             } else {
                 values = localValues
             }
-            try await Self.requireStorage(storage)
-            try await Self.receiveCheckout(into: checkout, archive: archive, next: receive)
+            try await Self.receiveCheckout(into: checkout, archive: archive, storage: storage, next: receive)
         } catch let left as DashboardLeft {
             recordStop(operation, workload: workload, output: output, reason: Self.stopReason(for: left.reason))
             _ = cleanInBackground(folders, activity: activity)
@@ -578,10 +577,11 @@ final class RemoteOperations {
     ///
     /// Throws `DashboardLeft` when the connection ends first, and otherwise why this Mac could not keep the files.
     @concurrent private nonisolated static func receiveCheckout(
-        into checkout: URL, archive: URL, next: @Sendable () async throws -> HostLinkRequest
+        into checkout: URL, archive: URL, storage: HostInstallation.Storage, next: @Sendable () async throws -> HostLinkRequest
     ) async throws {
         var saving: Result<FileHandle, any Error>
         do {
+            try await requireStorage(storage)
             try FileManager.default.createDirectory(at: checkout, withIntermediateDirectories: true)
             guard FileManager.default.createFile(atPath: archive.path(percentEncoded: false), contents: nil) else {
                 throw CocoaError(.fileWriteUnknown, userInfo: [NSURLErrorKey: archive])

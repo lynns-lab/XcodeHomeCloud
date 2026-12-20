@@ -230,7 +230,18 @@ struct RunnerDisk: Hashable, Sendable {
         }
         let needsOwnership = fs.f_flags & UInt32(MNT_IGNORE_OWNERSHIP) != 0
         let needsProtection = root.st_mode & 0o022 != 0 && root.st_mode & 0o1000 == 0
-        let needsFolder = !FileManager.default.fileExists(atPath: directory.path) && access(mount.path, W_OK) != 0
+        var folder = stat()
+        let exists = lstat(directory.path, &folder) == 0
+        if !exists, errno != ENOENT { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
+        if exists {
+            guard folder.st_mode & S_IFMT == S_IFDIR, folder.st_dev == root.st_dev,
+                  needsOwnership || folder.st_uid == geteuid() else {
+                throw HostSettingsError("Choose a different disk or move the existing item at \(directory.path).")
+            }
+            let storage = HostInstallation.Storage(directory: directory)
+            try storage.checkJobFolders(on: root.st_dev, checkOwner: !needsOwnership)
+        }
+        let needsFolder = !exists && access(mount.path, W_OK) != 0
         if needsOwnership || needsProtection || needsFolder {
             // Hold the working directory on the selected volume across the privilege change.
             let script = #"""
@@ -257,7 +268,6 @@ struct RunnerDisk: Hashable, Sendable {
         }
         guard try Self.mounted(at: mount) == self else { throw HostSettingsError("Reconnect the selected disk.") }
         if mkdir(directory.path, 0o700) != 0, errno != EEXIST { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
-        var folder = stat()
         guard lstat(directory.path, &folder) == 0, folder.st_mode & S_IFMT == S_IFDIR, folder.st_uid == geteuid(),
               folder.st_dev == root.st_dev else {
             throw HostSettingsError("Use a folder owned by this account at \(directory.path).")

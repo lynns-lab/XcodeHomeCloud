@@ -19,7 +19,8 @@ extension HostInstallation {
             let active = try activeStorageForChange()
             var target = Storage(directory: physical)
             if active?.volumeUUID != nil {
-                let uuid = try Storage.protectedVolume(containing: physical)
+                let expected = active?.directory.path == physical.path ? active?.volumeUUID : nil
+                let uuid = try Storage.protectedVolume(containing: physical, expected: expected)
                 target = Storage(directory: physical, volumeUUID: uuid)
                 try target.checkSelectedVolume()
             }

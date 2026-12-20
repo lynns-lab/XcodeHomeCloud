@@ -342,7 +342,8 @@ struct BuildOptions: ParsableArguments {
                         while ancestor.path != "/", !FileManager.default.fileExists(atPath: ancestor.path) {
                             ancestor.deleteLastPathComponent()
                         }
-                        guard let physical = try ancestor.resourceValues(forKeys: [.canonicalPathKey]).canonicalPath,
+                        let resolved = ancestor.resolvingSymlinksInPath()
+                        guard let physical = try resolved.resourceValues(forKeys: [.canonicalPathKey]).canonicalPath,
                               URL(filePath: physical).pathComponents.starts(with: root) else { continue }
                     }
                     try storage.checkSelectedVolume()

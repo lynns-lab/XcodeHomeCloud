@@ -261,14 +261,18 @@ package struct HostInstallation: Sendable {
             guard root.st_mode & S_IFMT == S_IFDIR, root.st_uid == geteuid() else {
                 throw ConfigurationError.wrongVolume(directory)
             }
+            try checkJobFolders(on: root.st_dev, checkOwner: true)
+        }
+
+        package func checkJobFolders(on device: dev_t, checkOwner: Bool) throws {
             for location in [workDirectory, buildDirectory, compilationCacheDirectory, runnersDirectory, remotePackagesDirectory] {
                 var info = stat()
                 if lstat(location.path, &info) != 0 {
                     if errno == ENOENT { continue }
                     throw POSIXError(.init(rawValue: errno) ?? .EIO)
                 }
-                guard info.st_mode & S_IFMT == S_IFDIR, info.st_dev == root.st_dev,
-                      info.st_uid == geteuid(), info.st_mode & 0o022 == 0 else {
+                guard info.st_mode & S_IFMT == S_IFDIR, info.st_dev == device,
+                      !checkOwner || info.st_uid == geteuid(), info.st_mode & 0o022 == 0 else {
                     throw ConfigurationError.unsafeStorage("Use a private folder on the selected disk at \(location.path).")
                 }
             }
