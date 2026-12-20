@@ -1,8 +1,9 @@
 import AppKit
+import CompilerCacheKit
 import ComputeKit
 import CryptoKit
 import Dispatch
-import CompilerCacheKit
+import DistributionKit
 import Foundation
 import Network
 import Observation
@@ -5283,6 +5284,64 @@ struct HostPairingTests {
         environment.stop()
         try await entries.change(.set("REGION", "updated", replacing: true), using: model)
         #expect(entries.entries.first?.value == "updated")
+    }
+
+    @Test func unresolvedManagerPairingCannotSaveAReleaseKeyLocally() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let pairings = MemorySecretStore()
+        try pairings.write(Data("unreadable".utf8))
+        let host = managedMac(store: pairings, at: root)
+        let store = MemorySecretStore()
+        host.releaseKeys = ReleaseKeychain(store: store)
+        let request = ReleaseKeyRequest.add(name: "Notary", material: .notarization(
+            keyID: "TESTKEY", issuerID: UUID(), pem: Data(P256.Signing.PrivateKey().pemRepresentation.utf8)
+        ))
+        await #expect(throws: DecodingError.self) { try await ManagerSource.local(host).releaseKeys(request) }
+        #expect(store.writeCount == 0)
+    }
+
+    @Test func dashboardRegistersAReleaseKeyWithoutReceivingPrivateMaterial() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (host, _, shown, endpoint, _) = try await hostAndCheckout(at: root)
+        let store = MemorySecretStore()
+        host.releaseKeys = ReleaseKeychain(store: store)
+        let pairing = try pairedDashboard(host: shown)
+        defer { await pairing.shutDown(); await host.management.shutDown() }
+        await pairing.checkStatus(of: shown.id, at: endpoint)
+        let model = OverviewModel(manager: .remote(pairing, shown), pane: .environments)
+        let key = P256.Signing.PrivateKey()
+        var draft = ReleaseKeyEditorDraft()
+        draft.source = .notarization
+        draft.name = "Release"
+        draft.keyID = "TESTKEY"
+        draft.issuer = UUID().uuidString
+        draft.apiKey = Data(key.pemRepresentation.utf8)
+        try await model.keychain.save(draft.request(), using: model)
+        let reply = try await model.manager.releaseKeys(.list)
+        let entry = try #require(reply.keys.first)
+        #expect(model.selectedEnvironment == .releaseKey(entry.id))
+        #expect(model.environmentTitle == "Release")
+        #expect(entry.repositories.isEmpty)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .withoutEscapingSlashes
+        let json = String(decoding: try encoder.encode(reply), as: UTF8.self)
+        #expect(!json.contains(key.rawRepresentation.base64EncodedString()))
+        #expect(!json.contains(Data(key.pemRepresentation.utf8).base64EncodedString()))
+        #expect(store.writeCount == 1)
+        await #expect(throws: HostSettingsError.self) {
+            try await host.manageReleaseKeys(.remove(id: entry.id, revision: entry.revision), from: UUID())
+        }
+        let local = try await ManagerSource.local(host).releaseKeys(.list)
+        #expect(local.keys == reply.keys)
+        model.keychain.change(.remove(id: entry.id, revision: UUID()), using: model)
+        try await waitUntil { model.keychain.changeError != nil }
+        let manager = ManagerSource.local(host)
+        _ = try await manager.releaseKeys(.edit(id: entry.id, revision: entry.revision, name: "Updated", replacement: nil))
+        model.keychain.update(model.manager, visible: true, refresh: true)
+        try await waitUntil { model.environmentTitle == "Updated" }
+        #expect(model.keychain.changeError != nil)
     }
 
     @Test func repositoryEnvironmentStaysOnTheManagerUntilAnOptedInRun() async throws {

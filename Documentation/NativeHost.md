@@ -100,6 +100,22 @@ Trust the dashboard, native runners and the entire checkout, including local edi
 
 Each managed native runner holds a credential that lets it change repository secrets, manage GitHub settings and start runs. This includes a native runner that also runs public VMs. VM isolation keeps the credential on the physical Mac, out of reach of guests and public jobs. The dedicated public VM service clears this credential before starting guests. If it cannot read or update the pairing, startup stops and reports the error.
 
+## Manage release keys
+
+In **Environments → Manager Keychain**, click **Add Key…** on the manager or a paired dashboard. Give the key a name and choose a source.
+
+- **Manager Keychain** lists Developer ID Application identities already on the manager. Use the fingerprint to distinguish certificates with the same name.
+- **Developer ID Application (.p12)** installs a signing identity on the manager. Select the file and enter its password.
+- **App Store Connect (.p8)** saves a team API key for notarization. Select the private key file, then enter the issuer ID and key ID.
+
+New keys have no repository permissions. Select a key and check the saved private or public repositories under **Allowed Repositories**. Each change takes effect in the registry immediately. To see the keys assigned to a repository, select the repository and expand **Manager Keychain**. You can revoke a permission even after the repository leaves the selection.
+
+Use **Edit Key…** to replace a key for all its repositories. **Remove Key…** clears its permissions and deletes a saved notarization key. Keep a backup of your .p8 file. Signing identities stay installed because other apps may use them.
+
+Paired dashboards and managed native runners with dashboard access can add, replace and remove keys and change permissions. The manager returns only key details and permissions. Registration leaves GitHub secrets, release workflows and TestFlight settings unchanged.
+
+Repository permissions apply within the registry. Native jobs that run under the manager’s macOS account may use installed signing identities independently of those permissions. Run only trusted native jobs on that Mac.
+
 ## Archive a private iOS app for TestFlight
 
 Update XcodeHomeRunner on the dashboard, manager and private runners. The GitHub App needs **Contents: Read** on the selected private repository. Give at least one private runner an iOS slot under **Simulator jobs**. Public VM slots never take archive requests. Use compatible Xcode versions on the runner and the manager.
