@@ -130,7 +130,7 @@ package final class CompilerService: Sendable {
         let file = folder.appending(component: "job")
         let pickup = github ? Pickup(file: file) : nil
         let service = CompilerService(folder: folder, root: root, acceptsWrites: {
-            guard await pickup?.current()?.branchPush == true else { return false }
+            if let pickup, await pickup.current()?.branchPush != true { return false }
             return await acceptsWrites()
         }) { request in
             guard let pickup else { return await exchange(request) }
