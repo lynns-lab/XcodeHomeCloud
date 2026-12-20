@@ -58,6 +58,11 @@ struct GitHubHostSettingsTests {
         let repository = GitHubRepository(id: 1, fullName: "owner/Project")
         let previous = GitHubHostConfiguration(repositories: [repository])
         try previous.save(to: record)
+        let store = MemorySecretStore()
+        try store.write(JSONEncoder().encode(GitHubCredentials(
+            clientID: "app", account: GitHubAccount(id: 1, login: "owner"), accessToken: "expired",
+            refreshToken: nil, expiresAt: .distantPast, refreshExpiresAt: nil
+        )))
         let client = GitHubClient(transport: { request in
             if isCancelled { throw CancellationError() }
             let body = #"{"error":"incorrect_client_credentials","error_description":"The Client ID is incorrect."}"#
@@ -65,9 +70,11 @@ struct GitHubHostSettingsTests {
         })
         let model = GitHubHostSettings(detectEnvironment: { _ in .init(labels: []) },
             installation: installation, pool: HostExecutionPool(directory: installation.poolDirectory),
-            client: client, authentication: GitHubAuthentication(clientID: "app", client: client, store: MemorySecretStore()),
+            client: client, authentication: GitHubAuthentication(clientID: "app", client: client, store: store),
             openURL: { _ in Issue.record("Authorization should fail before opening a browser."); return false }
         )
+        await model.restore()
+        #expect(model.report.errorMessage?.contains("Could not load repositories") == true)
         model.signIn()
         try await waitForSignIn(model)
         #expect(try GitHubHostConfiguration.load(from: record) == previous)
@@ -75,6 +82,7 @@ struct GitHubHostSettingsTests {
         #expect(model.selectableRepositories == [repository])
         #expect(model.account == nil)
         #expect((model.errorMessage == nil) == isCancelled)
+        #expect(model.report.errorMessage?.contains("Could not load repositories") != true)
     }
 
     private func actionsHost(
@@ -1881,6 +1889,10 @@ struct GitHubHostSettingsTests {
         #expect(model.errorMessage?.contains("Sign in") == true)
         // The statuses from the rejected run stay visible after the refresh fails.
         #expect(model.runnerStatuses.first?.errorMessage?.contains("Bad credentials") == true)
+        #expect(model.report.registrationNeedsRetry)
+        store.remove()
+        await model.reloadRepositories()
+        #expect(model.report.errorMessage == nil)
     }
 
     @Test(arguments: ["private", "public", "internal"])
@@ -2006,7 +2018,10 @@ struct GitHubHostSettingsTests {
         )
         await model.restore()
         #expect(model.account == nil)
-        #expect(model.errorMessage != nil)
+        #expect(model.report.errorMessage?.contains("Could not load repositories") == true)
+        await model.signOut(confirmedLogin: "owner")
+        #expect(store.read() == nil)
+        #expect(model.report.errorMessage == nil)
     }
 
     @Test func unreadableSettingsBlockSelectionUntilReload() async throws {

@@ -168,6 +168,13 @@ final class GitHubHostSettings {
         return messages.isEmpty ? nil : messages.joined(separator: "\n")
     }
 
+    // A rejected request can leave an error after it has already cleared the account.
+    private func clearSignedOutErrors() {
+        listingError = nil
+        actionError = nil
+        registrationError = nil
+    }
+
     private(set) var isConnecting = false
     private(set) var isSynchronizing = false
     private(set) var isLoadingRepositories = false
@@ -363,7 +370,8 @@ final class GitHubHostSettings {
     func signIn(opensBrowser: Bool = true) {
         guard !isBusy else { return }
         isConnecting = true
-        actionError = nil
+        if account == nil { clearSignedOutErrors() }
+        else { actionError = nil }
         connectionTask = Task {
             defer { finishConnecting() }
             do {
@@ -425,8 +433,7 @@ final class GitHubHostSettings {
             await stopLocalPackageAccess()
             appAccess = GitHubAppAccess()
             runnerStatuses = []
-            registrationError = nil
-            actionError = nil
+            clearSignedOutErrors()
         } catch { actionError = "Could not disconnect GitHub: \(error.localizedDescription)" }
     }
 
@@ -434,8 +441,7 @@ final class GitHubHostSettings {
         guard canReloadRepositories else { return }
         if account == nil {
             readConfiguration()
-            listingError = nil
-            actionError = nil
+            clearSignedOutErrors()
             await restoreAccount()
             return
         }
