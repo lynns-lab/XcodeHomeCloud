@@ -1078,9 +1078,15 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
         }
     }
 
+    private func requireJobStorage() async throws {
+        guard let storage = settings.operations.storage else { throw HostSettingsError("Runner storage is unavailable.") }
+        try await RemoteOperations.requireStorage(storage)
+    }
+
     private func reconcile() async throws {
         settings.refreshPause()
         guard let root else { return }
+        try await requireJobStorage()
         let scan = try RunnerDirectory.scan(root)
         if let unreadable = scan.unreadable.first { throw unreadable.error }
         let removed = try scan.directories.filter { try $0.isRemoved() }
@@ -1244,6 +1250,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
                                                   workload: kind, listener: .init(name: registration.name))
             trace.record(.listenerConnecting)
             do {
+                try await requireJobStorage()
                 struct WorkSettings: Decodable { let workFolder: String }
                 let work = try directory.registration(as: WorkSettings.self).workFolder
                 let workFolder = URL(filePath: work, relativeTo: directory.url).standardizedFileURL.path(percentEncoded: false)
@@ -1299,6 +1306,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
                         return try Self.jobWorker(inGroup: group) != nil
                     }, whileAuthorized: { access in
                         try Task.checkCancellation()
+                        try await self.requireJobStorage()
                         guard !self.installation.isPaused(), try !directory.isRemoved(),
                               try directory.unregisteringRepository() == nil else { throw CancellationError() }
                         _ = try await self.authorization(registration.repositoryID, access)
@@ -1314,6 +1322,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
                         self.runners[directory.url]?.state = .listening
                     }, run: { slot, registered, launched in
                         try await set.runNativeJob(name: name, workFolder: workFolder, registered: registered) { configuration in
+                            try await self.requireJobStorage()
                             let runtime = try await Self.jobRuntime(in: directory.url, pinsXcode: pinnedDeveloperDirectory != nil, installation: self.installation)
                             if pinnedDeveloperDirectory != nil { try await validateXcode() }
                             try await self.launchJob(runtime, name: directory.name, configuration: configuration,
@@ -1433,6 +1442,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
 
     private func launchJob(_ directory: URL, name: String, configuration: String, slot: Int32, pinnedDeveloperDirectory: String?,
                            launched: @MainActor @Sendable () -> Void) async throws {
+        try await requireJobStorage()
         let log = logs.appending(path: name + ".log")
         let descriptor = open(log.path(percentEncoded: false), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0o600)
         guard descriptor >= 0 else {

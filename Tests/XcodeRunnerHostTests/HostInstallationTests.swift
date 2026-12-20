@@ -282,6 +282,8 @@ struct HostInstallationTests {
         let original = try String(contentsOf: record, encoding: .utf8)
         try Data(original.replacingOccurrences(of: uuid, with: other).utf8).write(to: record)
         let replaced = try #require(try installation.storage())
+        #expect(throws: HostInstallation.ConfigurationError.self) { try installation.runnerDirectories() }
+        #expect(throws: HostInstallation.ConfigurationError.self) { try installation.runnerDirectories(for: replaced) }
         await #expect(throws: HostInstallation.ConfigurationError.self) {
             try await RemoteOperations.requireStorage(replaced)
         }

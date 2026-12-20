@@ -54,7 +54,9 @@ package struct HostInstallation: Sendable {
 
     /// The runner installations of the saved storage, or the legacy folder before storage is configured.
     package func runnersRoot() throws -> URL {
-        try storage().map(runnersRoot(for:)) ?? legacyRunnersRoot
+        guard let storage = try storage() else { return legacyRunnersRoot }
+        try storage.checkSelectedVolume()
+        return runnersRoot(for: storage)
     }
 
     /// The runner folders of the saved storage.
@@ -64,7 +66,8 @@ package struct HostInstallation: Sendable {
 
     /// The runner folders of a storage.
     package func runnerDirectories(for storage: Storage) throws -> RunnerDirectoryScan {
-        try RunnerDirectory.scan(runnersRoot(for: storage))
+        try storage.checkSelectedVolume()
+        return try RunnerDirectory.scan(runnersRoot(for: storage))
     }
     private var storageRecord: URL { hostRoot.appending(path: "storage-directory") }
     private var buildServiceRecord: URL { hostRoot.appending(path: "build-service-path") }
@@ -220,14 +223,18 @@ package struct HostInstallation: Sendable {
             }
         }
 
-        package static func protectedVolume(containing existing: URL) throws -> String {
+        package static func protectedVolume(containing existing: URL, expected: String? = nil) throws -> String {
+            // The service keeps the URL across disconnects. Do not reuse its cached volume metadata.
+            let current = URL(filePath: existing.path, directoryHint: .isDirectory)
+            let identity = try current.resourceValues(forKeys: [.volumeUUIDStringKey]).volumeUUIDString
+            if let expected, expected != identity { throw ConfigurationError.wrongVolume(existing) }
             var info = statfs()
             guard statfs(existing.path, &info) == 0 else {
                 throw HostSettingsError("Mount the disk and make sure \(existing.path) exists.")
             }
             let type = withUnsafeBytes(of: info.f_fstypename) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
             guard type == "apfs", info.f_flags & UInt32(MNT_LOCAL | MNT_IGNORE_OWNERSHIP) == UInt32(MNT_LOCAL),
-                  let uuid = try existing.resourceValues(forKeys: [.volumeUUIDStringKey]).volumeUUIDString else {
+                  let uuid = identity else {
                 throw HostSettingsError("Choose a local APFS volume with ownership enabled.")
             }
             // Another account must not be able to replace the selected folder between jobs.
@@ -249,8 +256,8 @@ package struct HostInstallation: Sendable {
             // Report a missing disk separately so the service can wait for it to return.
             var root = stat()
             guard lstat(directory.path, &root) == 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
-            guard root.st_mode & S_IFMT == S_IFDIR, root.st_uid == geteuid(),
-                  try Self.protectedVolume(containing: directory) == volumeUUID else {
+            _ = try Self.protectedVolume(containing: directory, expected: volumeUUID)
+            guard root.st_mode & S_IFMT == S_IFDIR, root.st_uid == geteuid() else {
                 throw ConfigurationError.wrongVolume(directory)
             }
             for location in [workDirectory, buildDirectory, compilationCacheDirectory, runnersDirectory] {
