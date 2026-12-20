@@ -2858,9 +2858,25 @@ struct HostPairingTests {
         run.state = .interrupted
         run.exitCode = 0
         #expect(RunBrowser.Item.mac(run, job: nil).row.status == "Skipped")
+        #expect(MacRunStatus(run, job: nil).visibleExitCode == nil)
         run.workflowSkipped = false
         run.exitCode = 65
         #expect(RunBrowser.Item.mac(run, job: nil).row.status == "Failure")
+    }
+
+    @Test func refusingResultsAfterASuccessfulCommandFailsTheRun() {
+        let dashboard = HostPairing(id: UUID(), name: "Laptop", key: Data())
+        let operation = RemoteOperation(repository: "App", name: "App", directory: "", command: .xcode(.init(.build)))
+        var run = HostRun(operation: operation, dashboard: dashboard)
+        run.record(.operation(.exited(0)))
+        #expect(RunBrowser.Item.mac(run, job: nil).row.status == "Collecting")
+        #expect(MacRunStatus(run, job: nil).visibleExitCode == 0)
+        run.record(.refused("Invalid result bundle."))
+        let item = RunBrowser.Item.mac(run, job: nil)
+        #expect(MacRunStatus(run, job: nil).visibleExitCode == 0)
+        #expect(item.row.status == "Failure")
+        #expect(RunBrowser.Filter.failed.includes(item))
+        #expect(!RunBrowser.Filter.succeeded.includes(item))
     }
 
     private func pairedDashboard(host: PairedMac, store: MemorySecretStore = .init()) throws -> PairedMacs {
@@ -5475,7 +5491,8 @@ struct HostPairingTests {
         browser.show(RunReport(runs: [previous]), selectionAtRequest: pending.selection)
         browser.failure = "Offline"
         let stale = browser.history(in: [], jobs: jobs.jobs, submitter: shown.id)
-        #expect(stale.current?.row.status == "Failed (exit 3)")
+        #expect(stale.current?.row.status == "Failure")
+        #expect(MacRunStatus(previous, job: job).visibleExitCode == 3)
         #expect(stale.inProgress.isEmpty)
         let retained = browser.runnerHistory(jobs: jobs.jobs)
         #expect(retained.warning == nil)
@@ -6879,6 +6896,7 @@ struct HostPairingTests {
         #expect(recorded.state == .interrupted && recorded.exitCode == 0)
         let item = RunBrowser.Item.mac(recorded, job: nil)
         #expect(item.row.status == "Success")
+        #expect(MacRunStatus(recorded, job: nil).visibleExitCode == nil)
         #expect(RunBrowser.Filter.succeeded.includes(item))
         #expect(!RunBrowser.Filter.failed.includes(item))
     }

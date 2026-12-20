@@ -63,18 +63,20 @@ extension HostRun.State {
     }
 }
 
-private struct MacRunStatus {
+struct MacRunStatus {
     let state: HostRun.State
     let skipped: Bool
     let active: Bool
+    private let exitCode: Int32?
     private let localTitle: String?
 
     @MainActor init(_ job: DashboardJob) {
         active = job.task != nil
-        if !active, let exit = job.commandExit {
-            state = exit.code == 0 ? .succeeded : .failed
+        exitCode = job.commandExit?.code
+        if !active, let exitCode {
+            state = exitCode == 0 ? .succeeded : .failed
             skipped = job.workflowSkipped
-            localTitle = job.exitCode == nil ? nil : job.status
+            localTitle = nil
         } else {
             state = active ? .running : (job.issue == nil ? .interrupted : .failed)
             skipped = false
@@ -88,14 +90,20 @@ private struct MacRunStatus {
             return
         }
         active = run.finishedAt == nil
-        // The manager can record an interrupted transfer after the command exited.
-        state = run.exitCode.map { $0 == 0 ? .succeeded : .failed } ?? run.state
+        exitCode = run.exitCode
+        // A refused result bundle fails the run even if the command exited successfully.
+        if run.state == .interrupted, let exitCode {
+            state = exitCode == 0 ? .succeeded : .failed
+        } else {
+            state = run.state
+        }
         skipped = state == .succeeded && run.workflowSkipped == true
         localTitle = nil
     }
 
     var succeeded: Bool { !active && state == .succeeded && !skipped }
     var failed: Bool { !active && (state == .failed || state == .interrupted) }
+    var visibleExitCode: Int32? { state == .succeeded ? nil : exitCode }
 
     var title: String {
         if let localTitle { return localTitle }
@@ -900,15 +908,17 @@ struct RunsView: View {
     private var report: RunReport? { browser.report }
 
     private func pendingJob(_ job: DashboardJob) -> some View {
-        Form {
+        let status = MacRunStatus(job)
+        return Form {
             Section {
                 LabeledContent {
-                    MacRunStatus(job).label
+                    status.label
                 } label: {
                     Text(job.title).font(.headline)
                     if let project = job.projectName { Text(project) }
                 }
                 RunTiming(date: job.submittedAt, duration: nil, live: job.task != nil, origin: "Submitted by \(HostPane.macName)")
+                if let code = status.visibleExitCode { LabeledContent("Exit code", value: String(code)) }
             }
             Section("Results") {
                 JobStatusView(job: job, run: nil)
@@ -1009,7 +1019,7 @@ struct RunsView: View {
                 if let cache = run.compilationCache {
                     LabeledContent("Compilation cache hits", value: cache.summary).monospacedDigit()
                 }
-                if let code = run.exitCode, code != 0 { LabeledContent("Exit code", value: String(code)) }
+                if let code = status.visibleExitCode { LabeledContent("Exit code", value: String(code)) }
                 if run.cleanupWarning == true {
                     Label("Check the submitting Mac for a cleanup warning.", systemImage: "exclamationmark.triangle")
                 }
