@@ -1,6 +1,8 @@
+import ComputeKit
 import DistributionKit
 import SwiftUI
 import XcodeRunnerHostSupport
+import XcodeRunnerKit
 
 struct RunnersView: View {
     let model: DashboardWindowModel
@@ -9,9 +11,7 @@ struct RunnersView: View {
     var body: some View {
         Group {
             if let inventory = model.inventory(for: manager.pairingID) {
-                RunnerList(inventory: inventory, history: model.runnerHistory,
-                           host: manager.activity(sample: inventory.first),
-                           model: model, managed: manager.managedMacs, lastChecked: model.browser.staleSince) { model.pane = .settings($0) }
+                RunnerTable(model: model, manager: manager, inventory: inventory)
             } else if model.waitingForManager {
                 ContentUnavailableView("Waiting for \(manager.name)", systemImage: "network")
             } else if model.loadingInventory {
@@ -50,7 +50,7 @@ struct RunsByRunner {
             }
         }
         for run in history.runs where run.finishedAt == nil {
-            let title = "\(run.state.rawValue.capitalized) · \(run.title) · \(run.project) · from \(run.dashboard)"
+            let title = run.target == nil ? "\(run.title) · \(run.project)" : run.title
             add(Row(id: .mac(run.id), title: title, requestedAt: run.requestedAt),
                 on: run.runner, runnerID: run.runnerID, queued: run.state == .queued)
         }
@@ -63,86 +63,109 @@ struct RunsByRunner {
     }
 }
 
-private struct RunnerList: View {
-    let inventory: [RunnerMacStatus]
-    let history: RunReport
-    let host: RunnerActivity
+extension RunnerSlots.Workload {
+    var capacity: String {
+        let slots = limit == 0 ? "Off" : "\(active + (sharedVMJobs ?? 0)) of \(limit)"
+        return waiting > 0 ? "\(slots) · \(waiting) waiting" : slots
+    }
+}
+
+private struct RunnerTable: View {
     let model: DashboardWindowModel
-    let managed: any MacList
-    var lastChecked: Date?
-    let open: (HostPane) -> Void
+    let manager: ManagerSource
+    let inventory: [RunnerMacStatus]
+    @State private var selection: Row.ID?
+    @State private var collapsed: Set<Row.ID> = []
+
+    private enum Row: Identifiable {
+        case runner(RunnerMacStatus)
+        case run(RunsByRunner.Row)
+        case waiting
+        case unidentified
+
+        enum ID: Hashable {
+            case runner(HostPane)
+            case run(RunBrowser.ID)
+            case waiting
+            case unidentified
+        }
+
+        var id: ID {
+            switch self {
+            case .runner(let mac): .runner(mac.id.map(HostPane.managedMac) ?? .mac)
+            case .run(let run): .run(run.id)
+            case .waiting: .waiting
+            case .unidentified: .unidentified
+            }
+        }
+    }
 
     var body: some View {
-        let active = RunsByRunner(history, inventory: inventory)
-        Form {
-            if !active.waiting.isEmpty {
-                Section("Waiting for a Runner") {
-                    ForEach(active.waiting) { runRow($0) }
+        let active = RunsByRunner(model.runnerHistory, inventory: inventory)
+        Table(of: Row.self, selection: $selection) {
+            TableColumn("Runner") { row in
+                switch row {
+                case .runner(let mac):
+                    let activity = mac.id.map { model.runnerActivity($0, sample: mac, managed: manager.managedMacs) }
+                        ?? manager.activity(sample: mac)
+                    if let status = activity.sidebarStatus, let warning = status.warning,
+                       mac.id != nil || model.connectionFailure == nil {
+                        Label {
+                            Text(mac.name)
+                        } icon: {
+                            RunnerWarning(status: status, warning: warning)
+                        }
+                    } else {
+                        Text(mac.name)
+                    }
+                case .run(let run):
+                    Text("\(run.requestedAt, style: .timer) · \(run.title)")
+                        .monospacedDigit().lineLimit(1).help(run.title)
+                case .waiting: Text("Waiting for a Runner")
+                case .unidentified: Text("Runner Not Identified")
                 }
             }
-            if !active.unidentified.isEmpty {
-                Section("Runner Not Identified") {
-                    ForEach(active.unidentified) { runRow($0) }
+            .width(min: 150, ideal: 195)
+            TableColumn("Simulator") { capacity($0, .simulator) }.width(min: 63)
+            TableColumn("macOS") { capacity($0, .macOS) }.width(min: 48)
+            TableColumn("Short checks") { capacity($0, .checks) }.width(min: 78)
+            TableColumn("Public VMs") { row in
+                if case .runner(let mac) = row, let value = mac.publicVM?.availability {
+                    Text(value).monospacedDigit()
                 }
             }
+            .width(min: 78)
+        } rows: {
             ForEach(inventory) { mac in
-                Section { runnerRows(mac, runs: active.byRunner[mac.id] ?? []) }
+                group(.runner(mac), runs: active.byRunner[mac.id] ?? [])
             }
-        }.formStyle(.grouped)
-    }
-
-    private func runRow(_ run: RunsByRunner.Row) -> some View {
-        LabeledContent {
-            if let lastChecked {
-                Text("As of \(lastChecked.formatted(date: .omitted, time: .standard))")
-            } else {
-                Text(run.requestedAt, style: .timer).monospacedDigit()
-            }
-        } label: {
-            Text(run.title).lineLimit(1).help(run.title)
+            if !active.waiting.isEmpty { group(.waiting, runs: active.waiting) }
+            if !active.unidentified.isEmpty { group(.unidentified, runs: active.unidentified) }
+        }
+        .contextMenu(forSelectionType: Row.ID.self) { _ in } primaryAction: { ids in
+            if case .runner(let pane) = ids.first { model.pane = .settings(pane) }
         }
     }
 
-    @ViewBuilder private func runnerRows(_ mac: RunnerMacStatus, runs: [RunsByRunner.Row]) -> some View {
-        let activity = mac.id.map { model.runnerActivity($0, sample: mac, managed: managed) } ?? host
-        let status = activity.status
-        let warning = mac.id == nil && model.connectionFailure != nil ? nil : status.warning
-        LabeledContent {
-            HStack {
-                Text(activity.title).foregroundStyle(.secondary)
-                if let warning { RunnerWarning(status: status, warning: warning) }
-            }
-        } label: {
-            Label(mac.name, systemImage: "desktopcomputer").font(.headline)
-        }
-        ForEach(runs) { runRow($0) }
-        if let vm = mac.publicVM {
-            if !mac.isDedicatedVM {
-                LabeledContent("Public VMs", value: vm.availability)
-            }
-            LabeledContent(vm.details?.repositories != nil ? "Repositories" : "Repository", value: vm.repositoryTitle)
-            if let slots = vm.details?.slots, vm.state != .offline {
-                ForEach(slots) { slot in
-                    LabeledContent("VM \(slot.number)", value: [slot.state.rawValue, slot.repository].compactMap { $0 }.joined(separator: " · "))
-                }
+    @TableRowBuilder<Row>
+    private func group(_ row: Row, runs: [RunsByRunner.Row]) -> some TableRowContent<Row> {
+        if runs.isEmpty {
+            TableRow(row)
+        } else {
+            DisclosureTableRow(row, isExpanded: Binding(
+                get: { !collapsed.contains(row.id) },
+                set: { if $0 { collapsed.remove(row.id) } else { collapsed.insert(row.id) } }
+            )) {
+                ForEach(runs) { TableRow(Row.run($0)) }
             }
         }
-        if let workloads = mac.slots.workloads {
-            ForEach(workloads) { work in
-                LabeledContent(work.name) {
-                    Text(work.summary).monospacedDigit()
-                        .foregroundStyle(work.limit == 0 ? .secondary : .primary)
-                }
-            }
-        } else if let limit = mac.slots.limit, let active = mac.slots.active, let waiting = mac.slots.waiting {
-            LabeledContent("Jobs") {
-                Text("\(active) of \(limit) in use · \(waiting) waiting").monospacedDigit()
-            }
+    }
+
+    @ViewBuilder private func capacity(_ row: Row, _ kind: RunnerWorkload) -> some View {
+        if case .runner(let mac) = row, let work = mac.slots.workloads?.first(where: { $0.id == kind.rawValue }) {
+            Text(work.capacity).monospacedDigit().help(work.capacity)
+                .foregroundStyle(work.limit == 0 ? .secondary : .primary)
         }
-        Button("Runner Settings…", systemImage: "slider.horizontal.3") {
-            open(mac.id.map(HostPane.managedMac) ?? .mac)
-        }
-        .accessibilityLabel("Runner Settings for \(mac.name)")
     }
 }
 

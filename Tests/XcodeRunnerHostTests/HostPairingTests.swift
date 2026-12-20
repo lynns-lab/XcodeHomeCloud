@@ -2728,8 +2728,8 @@ struct HostPairingTests {
         let active = RunsByRunner(history, inventory: inventory)
         #expect(active.waiting.map(\.id) == [.mac(waiting.id)])
         #expect(active.unidentified.map(\.id) == [.mac(ambiguous.id), .mac(missing.id), .mac(unpaired.id)])
-        #expect(active.unidentified.first?.title == "Running · Test · App · from Laptop · on Mini")
-        #expect(active.unidentified.last?.title == "Running · Test · App · from Laptop · on Studio")
+        #expect(active.unidentified.first?.title == "Test · App · on Mini")
+        #expect(active.unidentified.last?.title == "Test · App · on Studio")
         #expect(active.byRunner.mapValues { $0.map(\.id) } == [
             nil: [.mac(transferring.id), .mac(collecting.id)], studio: [.mac(legacy.id)],
             firstMini: [.mac(renamed.id)], secondMini: [.mac(collision.id)],
@@ -4385,8 +4385,7 @@ struct HostPairingTests {
         await dashboard.checkStatus(of: shown.id, at: hostEndpoint)
         #expect(model.sidebarGroups.last?.rows.last?.title == mac.name)
         let hostRow = try #require(model.sidebarGroups.last?.rows.first { $0.title == shown.name })
-        let initial = dashboard.runnerActivity(of: shown.id, sample: nil)
-        #expect(initial.title == "Idle · 1 VM ready")
+        #expect(dashboard.settings(of: shown.id)?.report?.publicVM?.availability == "1 of 1 ready")
         #expect(hostRow.status == RunnerStatus(
             symbol: "exclamationmark.triangle.fill", color: .systemRed, warning: "Could not check GitHub runners."
         ))
@@ -4405,7 +4404,7 @@ struct HostPairingTests {
         model.pane = .settings(.runners)
         model.showRunners(slowPoll, on: shown.id)
         let live = try #require(model.inventory(for: shown.id))
-        #expect(dashboard.runnerActivity(of: shown.id, sample: live.first).title == initial.title)
+        #expect(live.first?.publicVM?.availability == "1 of 1 ready")
         #expect(model.sidebarGroups.last?.rows.first { $0.title == shown.name }?.status == nil)
         #expect(live.last == priorCapacity.last)
         model.pane = .settings(.managedMac(mac.id))
@@ -4424,7 +4423,7 @@ struct HostPairingTests {
             }
             await dashboard.checkStatus(of: shown.id, at: hostEndpoint)
             #expect(model.sidebarGroups.compactMap(\.title) == ["Repositories", "Runners"])
-            #expect(managed.runnerActivity(of: mac.id, sample: managed.runnerStatus(of: mac.listed)).title == state.rawValue)
+            #expect(managed.runnerStatus(of: mac.listed).publicVM?.state == state)
             #expect(model.sidebarGroups.last?.rows.last?.status == nil)
             #expect(model.shownPane == .settings(.managedMac(mac.id)))
             #expect(pane.publicVM?.repository == repository.fullName)
@@ -4606,8 +4605,7 @@ struct HostPairingTests {
         await dashboard.checkStatus(of: shown.id, at: hostEndpoint)
         #expect(pane.publicVM?.state == .offline)
         #expect(model.sidebarGroups.last?.title == "Runners")
-        let offline = managed.runnerActivity(of: mac.id, sample: model.inventory(for: shown.id)?.last)
-        #expect(offline.title == "Offline")
+        #expect(model.inventory(for: shown.id)?.last?.publicVM?.availability == nil)
         #expect(model.sidebarGroups.last?.rows.last?.status == RunnerStatus(
             symbol: "questionmark.circle", color: .secondaryLabelColor, warning: "Not found on the local network"
         ))
@@ -4683,9 +4681,7 @@ struct HostPairingTests {
         window.showRunners(host.managedMacsRelay.report(for: shown.id, on: host), on: shown.id)
         let macs = dashboard.macsManaged(by: shown.id)
         let sample = try #require(window.inventory(for: shown.id)?.last)
-        let initial = macs.runnerActivity(of: managed.id, sample: sample)
-        #expect(initial.title == runner.runnerSlots.activity)
-        #expect(initial.status.symbol == HostSettingsReport(runner).stateSymbol)
+        #expect(sample.slots.workloads == runner.runnerSlots.workloads)
         #expect(window.sidebarGroups.last?.rows.last?.status == nil)
         window.pane = .runs
         #expect(window.inventory(for: shown.id)?.last == sample)

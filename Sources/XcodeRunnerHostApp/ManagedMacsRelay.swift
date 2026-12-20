@@ -132,9 +132,9 @@ struct PublicRunnerStatus: Codable, Equatable, Sendable {
         return details?.slots?.filter { $0.state == .waitingForJob }.count ?? 0
     }
 
-    var availability: String {
-        guard let count = details?.vmCount, state != .offline, count > 0 else { return state.rawValue }
-        return "\(readyCount) of \(count) ready · \(state.rawValue)"
+    var availability: String? {
+        guard let count = details?.vmCount, state != .offline else { return nil }
+        return count == 0 ? "Off" : "\(readyCount) of \(count) ready"
     }
 
     var target: PublicRunnerChange.Target? {

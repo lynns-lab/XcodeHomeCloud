@@ -136,8 +136,6 @@ extension RunnerSettingsRow {
     }
 }
 
-/// The title uses the live sample, then the online settings report, then the connection.
-/// A saved pause can mask a startup problem, so the reported service state takes precedence over "Paused".
 /// Status flags connection problems and failures that can prevent jobs from starting or finishing.
 /// Warnings exclude pending checks, errors limited to editing settings and deferred cleanup.
 @MainActor
@@ -149,44 +147,6 @@ struct RunnerActivity {
 
     private var slots: RunnerSlots? { sample?.slots ?? report?.runnerSlots }
     private var vm: PublicRunnerStatus? { sample?.publicVM ?? report?.publicVM }
-
-    private var draining: Bool {
-        slots?.state == "paused" || vm?.details?.isPaused == true || vm?.details?.vmCount == 0
-    }
-
-    private var finishing: Int { draining ? report?.activeVMJobs ?? 0 : 0 }
-
-    private var nativeTitle: String {
-        guard let slots else { return connection.title }
-        if slots.state == "paused", let report, report.hostState != .running { return report.stateTitle }
-        if slots.isChecking(in: report) { return PairedMacs.Status.checking.title }
-        if slots.poolNeedsSetup { return "Execution pool not configured" }
-        if let error = report?.poolError, slots.repeatsPoolError(error) { return error }
-        return slots.activity(includingSharedVMs: finishing == 0)
-    }
-
-    var title: String {
-        let dedicated = sample?.isDedicatedVM == true
-        guard let vm else { return nativeTitle }
-        if vm.state == .offline { return dedicated ? vm.state.rawValue : nativeTitle }
-        let showsCapacity = finishing == 0 && slots?.state != "paused" && (vm.details?.vmCount ?? 0) > 0
-        let nativeDisabled = showsCapacity && slots?.state == "busy" && slots?.limit == 0
-            && slots?.active == 0 && slots?.waiting == 0
-        let showsVMState = dedicated || nativeDisabled
-
-        var parts: [String] = []
-        if !dedicated { parts.append(nativeDisabled ? "Native jobs disabled" : nativeTitle) }
-        if showsVMState { parts.append(vm.state.rawValue) }
-        let showFailure = vm.needsAttention && !(showsVMState && vm.state == .failed)
-        if showFailure { parts.append("VM needs attention") }
-        if finishing > 0 {
-            parts.append(finishing == 1 ? "1 VM job finishing" : "\(finishing) VM jobs finishing")
-        } else if showsCapacity, vm.details?.slots?.isEmpty == false {
-            let ready = vm.readyCount
-            if !showFailure || ready > 0 { parts.append(ready == 1 ? "1 VM ready" : "\(ready) VMs ready") }
-        }
-        return parts.joined(separator: " · ")
-    }
 
     private var resourceWarnings: [String] {
         guard connection == .online, relayIsOnline else { return [] }
@@ -236,7 +196,6 @@ struct RunnerActivity {
         return warnings
     }
 
-    /// The sidebar shows only the Mac's name, so it needs reasons that All Runners includes in the activity title.
     var sidebarStatus: RunnerStatus? {
         guard connection != .checking else { return nil }
         var messages = warnings
@@ -246,34 +205,12 @@ struct RunnerActivity {
             if !messages.contains(reason) { messages.append(reason) }
         }
         guard !messages.isEmpty else { return nil }
-        return status(needsAttention: needsAttention, warning: messages.joined(separator: " "))
-    }
-
-    var status: RunnerStatus {
-        var messages = warnings
-        let needsAttention = !messages.isEmpty
-        let title = nativeTitle
-        if let report, report.hostState != .running,
-           report.hostState != .waitingForStorage || title != report.stateTitle {
-            let reason = report.storageError ?? report.stateTitle
-            if !messages.contains(reason) { messages.append(reason) }
-        }
-        messages.removeAll { $0 == title }
-        let warning = messages.isEmpty ? nil : messages.joined(separator: " ")
-        return status(needsAttention: needsAttention, warning: warning)
-    }
-
-    private func status(needsAttention: Bool, warning: String?) -> RunnerStatus {
+        let warning = messages.joined(separator: " ")
         if disconnected { return .init(symbol: connection.systemImage, color: connection.tint, warning: warning) }
-        if needsAttention { return .needsAttention(warning) }
-        if let report, report.hostState != .running {
+        if !needsAttention, let report {
             return .init(symbol: report.stateSymbol, color: report.stateTint, warning: warning)
         }
-        if slots?.state == "paused" || (sample?.isDedicatedVM == true && vm?.state == .paused) {
-            return .init(symbol: "pause.circle.fill", color: .secondaryLabelColor)
-        }
-        let state: PairedMacs.Status = slots?.isChecking(in: report) == true ? .checking : connection
-        return .init(symbol: state.systemImage, color: state.tint)
+        return .needsAttention(warning)
     }
 }
 
