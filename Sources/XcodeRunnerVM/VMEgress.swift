@@ -3,16 +3,63 @@ import Darwin
 import Foundation
 import XcodeRunnerHostProtocol
 
-/// The runner account opts in per repository. The checkout never supplies the policy.
+/// The manager supplies this policy at admission. The checkout never selects the rules.
 package struct VMNetworkPolicy: Codable, Sendable {
     package struct Release: Codable, Sendable {
         let workflow: String
         let branch: String
         let environment: String
     }
+    struct Rules: Codable, Sendable {
+        let allow: Set<String>
+        let deny: Set<String>
+
+        private enum CodingKeys: CodingKey { case allow, deny }
+
+        init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            func names(_ key: CodingKeys) throws -> Set<String> {
+                let values = try container.decodeIfPresent([String].self, forKey: key) ?? []
+                return try Set(values.map { value in
+                    guard value.utf8.allSatisfy({ $0 < 128 }), value.contains("."),
+                          value.utf8.contains(where: { (65...90).contains($0) || (97...122).contains($0) }),
+                          VMEgress.isHostname(value.lowercased()) else {
+                        throw HostSettingsError("Use exact DNS names in the manager’s VM network rules.")
+                    }
+                    return value.lowercased()
+                })
+            }
+            allow = try names(.allow)
+            deny = try names(.deny)
+        }
+    }
+
     package let ownerID: Int
-    let pypi: Bool
+    let pypi: Bool?
     let release: Release?
+    let jobs: Rules?
+    let signing: Rules?
+    let publishing: Rules?
+
+    func rules(for access: VMEgress.Access) -> Rules? {
+        if access.contains(.sign) { return signing }
+        if access.contains(.publish) { return publishing }
+        return nil
+    }
+
+    func denies(_ host: String, access: VMEgress.Access) -> Bool {
+        jobs?.deny.contains(host) == true || rules(for: access)?.deny.contains(host) == true
+    }
+
+    package var signingServices: [VMEgress.Service] {
+        var services = VMEgress.appleServices.filter { !denies($0.host, access: .sign) }
+        let extra = (jobs?.allow ?? []).union(signing?.allow ?? [])
+        let builtIn = Set(services.map(\.host))
+        for host in extra.subtracting(builtIn).sorted() where !denies(host, access: .sign) {
+            services.append(.init(host, 443))
+        }
+        return services
+    }
 
     package static func load(at file: URL) throws -> Self? {
         do { return try JSONDecoder().decode(Self.self, from: Data(contentsOf: file)) }
@@ -81,20 +128,44 @@ package enum VMEgress {
         package static let publish = Access(rawValue: 4)
     }
 
-    // Fixed guest loopback endpoints for Apple tools which ignore the shell proxy.
-    static let appleServices: [(host: String, port: UInt16)] = [
-        ("timestamp.apple.com", 80), ("timestamp.apple.com", 443),
-        ("appstoreconnect.apple.com", 443), ("api.apple-cloudkit.com", 443),
-        ("notary-submissions-prod.s3.us-west-2.amazonaws.com", 443),
-        ("notary-submissions-prod.s3-accelerate.amazonaws.com", 443),
-        ("notary-submissions-prod.s3.amazonaws.com", 443)
+    package struct Service: Codable, Sendable {
+        package let host: String
+        package let port: UInt16
+
+        init(_ host: String, _ port: UInt16) {
+            self.host = host
+            self.port = port
+        }
+    }
+
+    // Apple tools can ignore the shell proxy, so the guest also needs loopback routes.
+    static let appleServices: [Service] = [
+        .init("timestamp.apple.com", 80), .init("timestamp.apple.com", 443),
+        .init("appstoreconnect.apple.com", 443), .init("api.apple-cloudkit.com", 443),
+        .init("notary-submissions-prod.s3.us-west-2.amazonaws.com", 443),
+        .init("notary-submissions-prod.s3-accelerate.amazonaws.com", 443),
+        .init("notary-submissions-prod.s3.amazonaws.com", 443),
+        .init("notary-artifacts-prod.s3.amazonaws.com", 443)
     ]
 
-    package static func destination(_ request: String, access: Access = []) -> String? {
+    fileprivate static func isHostname(_ host: String) -> Bool {
+        host.utf8.count <= 253 && host.split(separator: ".", omittingEmptySubsequences: false).allSatisfy { label in
+            (1...63).contains(label.count) && label.first != "-" && label.last != "-" &&
+            label.utf8.allSatisfy { (97...122).contains($0) || (48...57).contains($0) || $0 == 45 }
+        }
+    }
+
+    package static func destination(_ request: String, access: Access = [], policy: VMNetworkPolicy? = nil) -> String? {
         let fields = request.split(separator: " ", omittingEmptySubsequences: false)
         guard fields.count == 3, fields[0] == "CONNECT", ["HTTP/1.1", "HTTP/1.0"].contains(fields[2]),
               fields[1].hasSuffix(":443"), fields[1].utf8.allSatisfy({ $0 < 128 }) else { return nil }
         let host = fields[1].dropLast(4).lowercased()
+        if let policy {
+            guard !policy.denies(host, access: access) else { return nil }
+            if policy.jobs?.allow.contains(host) == true || policy.rules(for: access)?.allow.contains(host) == true {
+                return host
+            }
+        }
         if access.contains(.pypi) && ["pypi.org", "files.pythonhosted.org"].contains(host) { return host }
         if access.contains(.publish) && host == "uploads.github.com" { return host }
         if access.contains(.sign) && appleServices.contains(where: { $0.host == host && $0.port == 443 }) { return host }
@@ -102,12 +173,8 @@ package enum VMEgress {
             "objects-origin.githubusercontent.com", "github-releases.githubusercontent.com",
             "github-registry-files.githubusercontent.com", "release-assets.githubusercontent.com",
             "raw.githubusercontent.com"].contains(host) { return host }
-        guard host.utf8.count <= 253,
-              host.hasSuffix(".actions.githubusercontent.com") || host.hasSuffix(".blob.core.windows.net"),
-              host.split(separator: ".", omittingEmptySubsequences: false).allSatisfy({ label in
-                  (1...63).contains(label.count) && label.first != "-" && label.last != "-" &&
-                  label.utf8.allSatisfy { (97...122).contains($0) || (48...57).contains($0) || $0 == 45 }
-              }) else { return nil }
+        guard isHostname(host),
+              host.hasSuffix(".actions.githubusercontent.com") || host.hasSuffix(".blob.core.windows.net") else { return nil }
         return host
     }
 
@@ -156,11 +223,10 @@ package enum VMEgress {
         throw HostSettingsError("No permitted HTTPS destination was reachable.")
     }
 
-    static func serve(_ fd: Int32, access: Access, appleService: Int?) throws {
+    static func serve(_ fd: Int32, access: Access, policy: VMNetworkPolicy?, service: Service?) throws {
         try prepare(fd)
-        if let appleService {
+        if let service {
             guard access.contains(.sign) else { return }
-            let service = appleServices[appleService]
             let upstream = try dial(service.host, port: service.port)
             defer { try? upstream.close() }
             try forward(fd, upstream.fileDescriptor)
@@ -180,7 +246,7 @@ package enum VMEgress {
         }
         guard data.suffix(4) == Data("\r\n\r\n".utf8),
               let line = String(data: data, encoding: .ascii)?.components(separatedBy: "\r\n").first,
-              let host = destination(line, access: access) else {
+              let host = destination(line, access: access, policy: policy) else {
             try writeAll(Data("HTTP/1.1 403 Forbidden\r\n\r\n".utf8), to: fd)
             return
         }

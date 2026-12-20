@@ -56,15 +56,16 @@ package enum VMGuest {
         try await wire.send(resumed)
         // Only the VM supervisor can request native Apple connections. No paths,
         // addresses or commands come from the workflow.
-        guard try await wire.receive(Bool.self, timeout: nil) else { return }
+        let services = try await wire.receive([VMEgress.Service].self, timeout: nil)
         var hosts = "\n"
         var addresses = [String: String]()
-        for (index, service) in VMEgress.appleServices.enumerated() {
+        for (index, service) in services.enumerated() {
             let address: String
             if let existing = addresses[service.host] {
                 address = existing
             } else {
-                address = "127.0.0.\(index + 2)"
+                let number = addresses.count + 2
+                address = "127.\(number >> 16).\((number >> 8) & 255).\(number & 255)"
                 try execute("/sbin/ifconfig", ["lo0", "alias", address, "netmask", "255.255.255.255"])
                 addresses[service.host] = address
                 hosts += "\(address) \(service.host)\n"
@@ -148,7 +149,7 @@ package enum VMGuest {
             let simulators = try await installedSimulators()
             var report = VMReport(usage: warm, macOS: "\(version.majorVersion).\(version.minorVersion).\(version.patchVersion)", xcode: xcode,
                                          iOSRuntimes: simulators.map { "\($0.version) (\($0.buildversion))" }, supportsClockResync: true)
-            report.supportsRelease = true
+            report.supportsReleaseRoutes = true
             try await wire.send(report)
             let job = try await wire.receive(VMTask.self, timeout: nil)
             switch job {

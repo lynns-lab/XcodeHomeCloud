@@ -569,18 +569,20 @@ extension VMImage {
                     guard !stopped() else { break }
                     try slot.markRegistration(id, at: file)
                     slot.activeSets[id] = nil
-                    let configured = try VMNetworkPolicy.load(at: installation.hostRoot.appending(path: "PublicVM/Network/\(id).json"))
-                    let policy = configured.flatMap { $0.ownerID == registration.ownerID ? $0 : nil }
-                    let check: @MainActor @Sendable (GitHubRunnerAccess) async throws -> Void = { access in
-                        if access == .acceptJob, let policy {
-                            guard case .publicVMOwner(let owner) = try await admission(id, .acceptPublicVMNetworkJob),
-                                  owner == policy.ownerID else {
+                    let check: @MainActor @Sendable (GitHubRunnerAccess) async throws -> VMNetworkPolicy? = { access in
+                        if access == .acceptJob {
+                            guard case .publicVMNetwork(let policy) = try await admission(id, .acceptPublicVMJob) else {
+                                throw HostLinkError.unexpectedReply
+                            }
+                            if let policy, policy.ownerID != registration.ownerID {
                                 throw HostSettingsError("The repository owner changed before VM dispatch.")
                             }
-                        } else {
-                            let reply = try await admission(id, access == .acceptJob ? .acceptPublicVMJob : .checkConnection)
-                            guard case .completed = reply else { throw HostLinkError.unexpectedReply }
+                            return policy
                         }
+                        guard case .completed = try await admission(id, .checkConnection) else {
+                            throw HostLinkError.unexpectedReply
+                        }
+                        return nil
                     }
                     let set = try await GitHubRunnerScaleSet.connect(
                         grant: registration, name: name, labels: ["self-hosted", "macOS", "ARM64", PublicRunnerStatus.label],
@@ -600,7 +602,7 @@ extension VMImage {
                             isolatedGuest: true, stopWhenIdle: stopped, workerIsRunning: { listener.workerStarted },
                             whileAuthorized: { access in
                                 guard !stopped() else { throw PublicRunnerControls.Paused() }
-                                try await check(access)
+                                _ = try await check(access)
                             },
                             begin: {
                                 guard !stopped() else { throw PublicRunnerControls.Paused() }
@@ -613,9 +615,9 @@ extension VMImage {
                                 handedOff = true
                                 try await listener.resumeForJob()
                                 try await Self.dispatchJob(on: wire, set: set, name: name,
-                                                           network: policy.map { (id, $0) }, registered: registered, launched: launched,
+                                                           registered: registered, launched: launched,
                                                            retire: { try await listener.retire() }) {
-                                    try await check(.acceptJob)
+                                    try await check(.acceptJob).map { (id, $0) }
                                 }
                             }
                         )
@@ -747,15 +749,14 @@ extension VMImage {
     }
 
     static func dispatchJob(
-        on wire: VMWire, set: GitHubRunnerScaleSet, name: String, network: (Int, VMNetworkPolicy)? = nil,
+        on wire: VMWire, set: GitHubRunnerScaleSet, name: String,
         registered: (Int) -> Void, launched: () -> Void,
-        retire: @escaping @MainActor @Sendable () async throws -> Void, authorize: () async throws -> Void
+        retire: @escaping @MainActor @Sendable () async throws -> Void, authorize: () async throws -> (Int, VMNetworkPolicy)?
     ) async throws {
         let configuration = try await set.configuration(name: name, workFolder: "_work")
         registered(configuration.runner.id)
         try await withCleanup {
-            try await authorize()
-            if let (id, policy) = network {
+            if let (id, policy) = try await authorize() {
                 try await wire.send(VMTask.networkJob(jit: configuration.encodedJITConfig, repositoryID: id, policy: policy))
             } else {
                 try await wire.send(VMTask.run(jit: configuration.encodedJITConfig))

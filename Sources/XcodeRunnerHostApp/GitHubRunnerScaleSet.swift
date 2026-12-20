@@ -10,7 +10,7 @@ package enum GitHubRunnerAccess: String, Codable, Sendable {
     case queuedJobs
     case checkConnection
     case acceptJob = "acceptPrivateJob"
-    case connectPublicVM, acceptPublicVMJob, acceptPublicVMNetworkJob
+    case connectPublicVM, acceptPublicVMJob
 }
 
 /// One repository runner's GitHub scale set. An offer remains on GitHub until the runner acquires it.

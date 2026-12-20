@@ -33,7 +33,7 @@ package struct VMReport: Codable, Sendable {
     package var error: String?
     package var exitStatus: Int32?
     package var supportsClockResync: Bool?
-    package var supportsRelease: Bool?
+    package var supportsReleaseRoutes: Bool?
 }
 
 /// The guest gets one job after preflight. No path, executable or physical Mac operation is selected by the guest.
@@ -99,17 +99,20 @@ package struct VMWire: Sendable {
     var onStart: (() -> Void)?
     package private(set) var workerStarted = false
     private var access: VMEgress.Access = []
+    private var network: VMNetworkPolicy?
+    private var services: [VMEgress.Service] = []
     private var release: (repository: Int, policy: VMNetworkPolicy)?
-    private(set) var supportsRelease = false
+    private(set) var supportsReleaseRoutes = false
 
     func configure(repository: Int, policy: VMNetworkPolicy) {
-        if policy.pypi { access = .pypi }
-        if supportsRelease && policy.release != nil { release = (repository, policy) }
+        network = policy
+        if policy.pypi == true { access = .pypi }
+        if supportsReleaseRoutes && policy.release != nil { release = (repository, policy) }
     }
 
     // A GitHub label routes a job but grants no release access. Each disposable
     // worker challenges the running job once, using its own unpredictable audience.
-    private func authorize(_ connection: VZVirtioSocketConnection, repository: Int, policy: VMNetworkPolicy) async {
+    private func authorize(_ connection: VZVirtioSocketConnection, device: VZVirtioSocketDevice, repository: Int, policy: VMNetworkPolicy) async {
         defer { connection.close() }
         guard let wire = try? VMWire(connection.fileDescriptor) else { return }
         do {
@@ -129,7 +132,11 @@ package struct VMWire: Sendable {
             }
             if granted == .sign {
                 guard let resumeClock else { return }
-                try await resumeClock.send(true)
+                services = policy.signingServices
+                for index in services.indices {
+                    device.setSocketListener(listener, forPort: VMWire.appleBase + UInt32(index))
+                }
+                try await resumeClock.send(services)
                 guard try await resumeClock.receive(Bool.self, timeout: .seconds(15)) else { return }
             }
             access.insert(granted)
@@ -147,9 +154,6 @@ package struct VMWire: Sendable {
             device.setSocketListener(listener, forPort: VMEgress.port)
             device.setSocketListener(listener, forPort: VMWire.worker)
             device.setSocketListener(listener, forPort: VMWire.authorization)
-            for index in VMEgress.appleServices.indices {
-                device.setSocketListener(listener, forPort: VMWire.appleBase + UInt32(index))
-            }
         }
         listener.delegate = self
         device.setSocketListener(listener, forPort: VMWire.clock)
@@ -179,13 +183,19 @@ package struct VMWire: Sendable {
         case VMWire.authorization:
             guard let release else { return false }
             self.release = nil
-            Task { await authorize(connection, repository: release.repository, policy: release.policy) }
+            Task { await authorize(connection, device: device, repository: release.repository, policy: release.policy) }
         default:
             guard tunnels.count < 32 else { return false }
             let access = self.access
-            let service = Int(connection.destinationPort) - Int(VMWire.appleBase)
-            guard connection.destinationPort == VMEgress.port ||
-                  (access.contains(.sign) && VMEgress.appleServices.indices.contains(service)) else { return false }
+            let policy = network
+            let service: VMEgress.Service?
+            if connection.destinationPort == VMEgress.port {
+                service = nil
+            } else {
+                let index = Int(connection.destinationPort) - Int(VMWire.appleBase)
+                guard access.contains(.sign), services.indices.contains(index) else { return false }
+                service = services[index]
+            }
             let id = UUID()
             tunnels[id] = connection
             Task { @MainActor [self] in
@@ -194,7 +204,7 @@ package struct VMWire: Sendable {
                 await withCheckedContinuation { continuation in
                     DispatchQueue.global().async {
                         // A malformed or interrupted tunnel fails only that client connection.
-                        try? VMEgress.serve(fd, access: access, appleService: service >= 0 ? service : nil)
+                        try? VMEgress.serve(fd, access: access, policy: policy, service: service)
                         continuation.resume()
                     }
                 }
@@ -245,7 +255,7 @@ package struct VMWire: Sendable {
         if report.supportsClockResync == true {
             guard let clock else { throw HostSettingsError("The guest clock is unavailable.") }
             resumeClock = try VMWire(clock.fileDescriptor)
-            supportsRelease = report.supportsRelease == true
+            supportsReleaseRoutes = report.supportsReleaseRoutes == true
         }
         guest = .init(macOS: report.macOS, xcode: report.xcode, iOSRuntimes: report.iOSRuntimes, preflight: usage)
 
