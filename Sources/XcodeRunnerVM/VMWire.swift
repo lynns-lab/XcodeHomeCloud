@@ -59,9 +59,17 @@ package struct VMWire: Sendable {
         return poll(&event, 1, 0) == 0
     }
 
-    package func send(_ message: some Encodable) async throws {
+    private static let messageLimit = 256 * 1024
+
+    static func encoded(_ message: some Encodable) throws -> Data {
         var bytes = try JSONEncoder().encode(message)
         bytes.append(10)
+        guard bytes.count <= messageLimit else { throw HostSettingsError("The message exceeds the VM control connection limit.") }
+        return bytes
+    }
+
+    package func send(_ message: some Encodable) async throws {
+        var bytes = try Self.encoded(message)
         let deadline = ContinuousClock.now + .seconds(10)
         while !bytes.isEmpty {
             try Task.checkCancellation()
@@ -76,7 +84,7 @@ package struct VMWire: Sendable {
         var bytes = Data()
         var buffer = [UInt8](repeating: 0, count: 4096)
         let deadline = timeout.map { ContinuousClock.now + $0 }
-        while bytes.count < 256 * 1024 {
+        while bytes.count < Self.messageLimit {
             if let deadline, ContinuousClock.now >= deadline { break }
             try Task.checkCancellation()
             let n = recv(fd, &buffer, buffer.count, MSG_DONTWAIT)

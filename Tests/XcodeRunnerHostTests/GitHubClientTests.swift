@@ -1013,6 +1013,13 @@ struct GitHubClientTests {
         defer { try? FileManager.default.removeItem(at: file) }
         try Data(#"{"ownerID":42,"jobs":{"denyHosts":["github.com"]}}"#.utf8).write(to: file)
         #expect(throws: HostSettingsError.self) { try VMNetworkPolicy.load(at: file) }
+        try Data(#"{"ownerID":42,"jobs":{},"jobs":{"deny":["github.com"]}}"#.utf8).write(to: file)
+        #expect(throws: HostSettingsError.self) { try VMNetworkPolicy.load(at: file) }
+        let hostsToAdd = (0..<7000).map { "additional-\($0).example.org" }
+        let large: [String: Any] = ["ownerID": 42, "signing": ["allow": hostsToAdd],
+                                    "release": ["workflow": "release.yml", "branch": "main", "environment": "signing"]]
+        try JSONSerialization.data(withJSONObject: large).write(to: file)
+        #expect(throws: HostSettingsError.self) { try VMNetworkPolicy.load(at: file) }
         for name in ["*", "*.example.org", "a.b\nlocalhost", "192.168.0.1", "example.org:443", "https://example.org"] {
             let data = try JSONSerialization.data(withJSONObject: ["ownerID": 42, "signing": ["allow": [name]]])
             #expect(throws: HostSettingsError.self) { try JSONDecoder().decode(VMNetworkPolicy.self, from: data) }

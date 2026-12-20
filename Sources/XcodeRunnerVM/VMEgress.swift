@@ -67,8 +67,10 @@ package struct VMNetworkPolicy: Codable, Sendable {
         catch CocoaError.fileReadNoSuchFile { return nil }
         let policy = try JSONDecoder().decode(Self.self, from: data)
         // Synthesized decoding ignores unknown keys, which can silently discard a misspelled denial.
+        var keyCount = 0
         func check(_ value: Any?, keys: Set<String>) throws {
             guard let object = value as? [String: Any] else { return }
+            keyCount += object.count
             if let key = object.keys.first(where: { !keys.contains($0) }) {
                 throw HostSettingsError("Unknown network rule '\(key)' in \(file.lastPathComponent).")
             }
@@ -79,6 +81,20 @@ package struct VMNetworkPolicy: Codable, Sendable {
         for role in ["jobs", "signing", "publishing"] {
             try check(object?[role], keys: ["allow", "deny"])
         }
+        // Foundation collapses duplicate keys. In valid JSON each member has one colon outside a string.
+        var quoted = false
+        var escaped = false
+        for byte in data {
+            if escaped { escaped = false }
+            else if byte == 92 { escaped = true }
+            else if byte == 34 { quoted.toggle() }
+            else if !quoted && byte == 58 { keyCount -= 1 }
+        }
+        guard keyCount == 0 else { throw HostSettingsError("Use unique keys in \(file.lastPathComponent).") }
+        #if arch(arm64)
+        _ = try VMWire.encoded(VMTask.networkJob(jit: "", repositoryID: Int.max, policy: policy))
+        if policy.release != nil { _ = try VMWire.encoded(policy.signingServices) }
+        #endif
         return policy
     }
 
@@ -329,9 +345,10 @@ package enum VMEgress {
         let slots = DispatchSemaphore(value: 32)
         source.setCancelHandler { try? server.close() }
         source.setEventHandler {
+            // Leave excess connections queued in the kernel until a forwarding slot opens.
+            slots.wait()
             let client = accept(fd, nil, nil)
-            guard client >= 0 else { return }
-            guard slots.wait(timeout: .now()) == .success else { close(client); return }
+            guard client >= 0 else { slots.signal(); return }
             DispatchQueue.global().async {
                 defer { close(client); slots.signal() }
                 do {
