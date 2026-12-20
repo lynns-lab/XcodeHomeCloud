@@ -222,7 +222,7 @@ struct GitHubHostSettingsTests {
         #expect(details.estimatedDuration(for: run) == nil)
         other.completedAt = end.addingTimeInterval(-20)
         await details.watch(attempt: 1) { _ in .actionJobs([job, other]) }
-        #expect(details.estimatedDuration(for: run) == "≈6m 5s")
+        #expect(details.estimatedDuration(for: run) == "6m 5s")
         #expect(details.estimatedDuration(for: action(7)) == nil)
         await details.watch(attempt: 2) { _ in .actionJobs([job]) }
         #expect(details.estimatedDuration(for: action(7, attempt: 2, conclusion: "success")) == nil)

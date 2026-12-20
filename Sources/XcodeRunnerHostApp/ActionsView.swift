@@ -227,7 +227,7 @@ final class ActionDetails {
         guard run.runAttempt == 1, attempt == run.runAttempt, (attemptStatus?.status ?? run.status) == "completed",
               let jobs, jobs.allSatisfy({ $0.status == "completed" && ($0.completedAt != nil || $0.conclusion == "skipped") }),
               let end = jobs.compactMap(\.completedAt).max(), end >= run.createdAt else { return nil }
-        return "≈" + Duration.seconds(end.timeIntervalSince(run.createdAt)).runTime
+        return Duration.seconds(end.timeIntervalSince(run.createdAt)).runTime
     }
 
     private(set) var expandedMatrices: Set<String> = []

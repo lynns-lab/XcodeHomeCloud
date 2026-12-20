@@ -30,7 +30,7 @@ A dashboard pairs with one manager at a time. To switch managers, disconnect the
 
 ## Review GitHub Actions
 
-Open **Runs** to see dashboard and CLI submissions alongside the 30 most recent GitHub Actions runs for each selected repository. Filter by source or status, or search by title, repository, branch, commit or event. A branch symbol marks a GitHub run. Select it to see the workflow, trigger, branch and status. The attempt number appears on reruns. For a completed first attempt, **≈** marks the time from run creation to the last job’s finish. The list can show this estimate once you’ve opened the run.
+Open **Runs** to see dashboard and CLI submissions alongside the 30 most recent GitHub Actions runs for each selected repository. Filter by source or status, or search by title, repository, branch, commit or event. A branch symbol marks a GitHub run. Select it to see the workflow, trigger, branch and status. The attempt number appears on reruns. For a completed first attempt, **Total duration** in the details measures the time from run creation to the last job’s finish.
 
 Expand a job to see its steps. The first failed job opens automatically. If the workflow has a dependency graph, select a job in the graph to see its steps below. The job shows the Mac’s name when the dashboard can identify it. Control-click the job and choose **Copy Runner Name** for the registration name or **View job log** to read the log on GitHub. To open the workflow run, choose **Open run on GitHub** in the detail toolbar.
 
@@ -66,7 +66,7 @@ To give a Mac run or GitHub Actions workflow more room, double-click it, press R
 
 When you return to **Runs** on the same manager, the dashboard keeps your search, filters and selection. If the selected run no longer matches, its details stay open and a message appears below the list. If the manager stops responding, the window keeps the last results. Click the warning at the bottom of the sidebar to read the full error, or choose **Try Again**. If the sidebar is hidden, click the warning in the toolbar to show it.
 
-Select a Mac run to see the submitting Mac, submission time, status, duration and runner. **Timeline** shows when it started and finished. On the Mac where you started the run in the dashboard, choose **Stop** to cancel it or **Run Again…** to review the options and submit the current contents of the checkout. Once the command exits, **Cancel Transfer…** discards an incomplete download after confirmation. **Results** then shows **Transfer stopped**. The command keeps its original status. Other paired Macs can see the status and timing. Logs, test results and workflow artifacts stay on the submitting Mac.
+Select a Mac run to see the submitting Mac, submission time, status, duration and runner. The exit code appears only if it’s nonzero. On the Mac where you started the run in the dashboard, choose **Stop** to cancel it or **Run Again…** to review the options and submit the current contents of the checkout. Once the command exits, **Cancel Transfer…** discards an incomplete download after confirmation. **Results** then shows **Transfer stopped**. The command keeps its original status. Other paired Macs can see the status and timing. Logs, test results and workflow artifacts stay on the submitting Mac.
 
 If you started a run on another Mac, use that Mac to stop it. For a run you started outside the app on this Mac, cancel the CLI command or Swift task that started it. To rerun a CLI command, repeat it in Terminal.
 

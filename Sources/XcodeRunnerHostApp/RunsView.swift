@@ -34,7 +34,7 @@ struct RunTiming: View {
             }
         } label: {
             Text(origin)
-            Text(date, format: .dateTime.year().month().day().hour().minute().second())
+            Text(date, format: Date.FormatStyle(date: .abbreviated, time: .shortened))
         }
     }
 }
@@ -728,10 +728,7 @@ struct RunsList: View {
     }
 
     private func row(_ item: RunBrowser.Item) -> some View {
-        var row = item.row
-        if case .github(let action) = item {
-            row.duration = browser.actionPages[item.id]?.details.estimatedDuration(for: action.run)
-        }
+        let row = item.row
         let description = (row.isUnopenedFailure ? ["Unopened"] : []) + row.fields(source: item.source, date: item.date)
         return HStack(alignment: .top) {
             if row.isUnopenedFailure {
@@ -977,19 +974,9 @@ struct RunsView: View {
                 if let cache = run.compilationCache {
                     LabeledContent("Compilation cache hits", value: cache.summary).monospacedDigit()
                 }
-                if let code = run.exitCode { LabeledContent("Exit code", value: String(code)) }
+                if let code = run.exitCode, code != 0 { LabeledContent("Exit code", value: String(code)) }
                 if run.cleanupWarning == true {
                     Label("Check the submitting Mac for a cleanup warning.", systemImage: "exclamationmark.triangle")
-                }
-            }
-            if run.startedAt != nil || run.finishedAt != nil {
-                Section("Timeline") {
-                    if let start = run.startedAt {
-                        LabeledContent("Started", value: start.formatted(date: .abbreviated, time: .standard))
-                    }
-                    if let end = run.finishedAt {
-                        LabeledContent("Finished", value: end.formatted(date: .abbreviated, time: .standard))
-                    }
                 }
             }
             if !forwarded {
