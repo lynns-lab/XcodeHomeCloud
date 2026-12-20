@@ -73,6 +73,9 @@ struct RepositoryEnvironmentView: View {
         if let entries = environment.entries {
             RepositoryEntriesView(model: model, data: entries)
                 .id(ObjectIdentifier(entries))
+                .safeAreaBar(edge: .top, alignment: .leading) {
+                    RepositoryReleaseKeys(model: model, repository: repository)
+                }
                 .safeAreaBar(edge: .bottom, alignment: .leading) {
                     if !environment.actions {
                         Text("Saved in the Keychain on \(model.manager.mac.object).")

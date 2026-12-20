@@ -13,7 +13,7 @@ package struct SigningUpdate: Codable, Sendable {
 
     package init() {}
 
-    static func fingerprint(of data: Data, password: String, install: Bool) throws -> String {
+    static func importIdentity(_ data: Data, password: String, install: Bool, type: String) throws -> [SecCertificate] {
         var items: CFArray?
         var options: [CFString: Any] = [kSecImportExportPassphrase: password]
         if !install { options[kSecImportToMemoryOnly] = true }
@@ -22,9 +22,14 @@ package struct SigningUpdate: Codable, Sendable {
               let certificates = list.first?[kSecImportItemCertChain as String] as? [SecCertificate],
               let certificate = certificates.first,
               list.first?[kSecImportItemIdentity as String] != nil,
-              (SecCertificateCopySubjectSummary(certificate) as String?)?.hasPrefix("Apple Distribution:") == true else {
-            throw HostSettingsError("Check the .p12 password and Apple Distribution identity (OSStatus \(status)).")
+              (SecCertificateCopySubjectSummary(certificate) as String?)?.hasPrefix(type + ":") == true else {
+            throw HostSettingsError("Check the .p12 password and \(type) identity (OSStatus \(status)).")
         }
+        return certificates
+    }
+
+    static func fingerprint(of data: Data, password: String, install: Bool) throws -> String {
+        let certificate = try importIdentity(data, password: password, install: install, type: "Apple Distribution")[0]
         return Insecure.SHA1.hash(data: SecCertificateCopyData(certificate) as Data).map { String(format: "%02X", $0) }.joined()
     }
 

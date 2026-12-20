@@ -276,6 +276,25 @@ struct EnvironmentsList: View {
     var body: some View {
         @Bindable var model = model
         List(selection: $model.selectedEnvironment) {
+            if model.github?.managerName == nil {
+                Section("Manager Keychain") {
+                    ForEach(model.keychain.keys) { key in
+                        Label {
+                            Text(key.name)
+                            Text(key.typeName)
+                        } icon: {
+                            Image(systemName: key.symbol)
+                        }
+                        .tag(Selection.releaseKey(key.id))
+                    }
+                    Button("Add Key…", systemImage: "plus") { model.keychain.editor = ReleaseKeyEditorDraft() }
+                        .disabled(model.connection != nil || model.keychain.saving)
+                    if let error = model.keychain.issue {
+                        ErrorText(error)
+                        Button("Refresh") { model.keychain.update(model.manager, visible: true, refresh: true) }
+                    }
+                }
+            }
             Section("Shared · xcodebuild") {
                 Label("Build Settings", systemImage: "hammer").tag(Selection.shared(.buildSettings))
                 Label("Environment Variables", systemImage: "terminal").tag(Selection.shared(.environment))
@@ -291,9 +310,16 @@ struct EnvironmentsView: View {
     @Bindable var model: OverviewModel
 
     var body: some View {
+        @Bindable var keychain = model.keychain
         Group {
             if let manager = model.github?.managerName {
                 ContentUnavailableView("Managed by \(manager)", systemImage: "desktopcomputer")
+            } else if case .releaseKey(let id) = model.selectedEnvironment {
+                if let key = model.keychain.keys.first(where: { $0.id == id }) {
+                    ReleaseKeyView(model: model, key: key).id(key.id)
+                } else {
+                    ContentUnavailableView("Key Unavailable", systemImage: "key")
+                }
             } else if let environment = model.selectedRepositoryEnvironment {
                 RepositoryEnvironmentView(model: model, environment: environment)
                     .id(ObjectIdentifier(environment))
@@ -308,6 +334,17 @@ struct EnvironmentsView: View {
             }
         }
         .disabled(model.connection != nil)
+        .sheet(item: $keychain.editor) { draft in
+            ReleaseKeyEditor(model: model, draft: draft)
+        }
+        .alert("Couldn’t Update Release Key", isPresented: Binding(
+            get: { keychain.changeError != nil },
+            set: { if !$0 { keychain.changeError = nil } }
+        ), presenting: keychain.changeError) { _ in
+            Button("OK", role: .cancel) {}
+        } message: { error in
+            Text(error)
+        }
         .alert(model.environmentMessages.first ?? "", isPresented: $model.showingIssue) {
             Button("OK", role: .cancel) {}
         } message: {

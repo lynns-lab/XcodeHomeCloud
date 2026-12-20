@@ -1,8 +1,25 @@
+import DistributionKit
 import Foundation
 import SecretsManagerKit
 import XcodeRunnerHostProtocol
 
 extension HostSettingsModel {
+    func manageReleaseKeys(_ request: ReleaseKeyRequest, from dashboard: UUID? = nil) async throws -> ReleaseKeyReport {
+        func checkAccess() throws {
+            try management.restorePairingsIfNeeded()
+            guard management.manager == nil, dashboard.map(authorizesDashboard) ?? true else {
+                throw HostSettingsError("Manage release keys on the manager or a paired dashboard.")
+            }
+        }
+        try checkAccess()
+        return try await releaseKeys.answer(request) {
+            try checkAccess()
+            let report = self.github.report
+            guard report.configurationReadError == nil else { return [] }
+            return report.environmentRepositories(in: .privateRunners) + report.environmentRepositories(in: .publicRunners)
+        }
+    }
+
     func repositoryEntries(_ request: RepositoryEnvironmentRequest) throws -> [RepositoryEntry] {
         guard management.manager == nil, github.selectedPrivateRepository(request.repository.id) == request.repository else {
             throw HostSettingsError("Select this private repository on the manager first.")

@@ -1,5 +1,6 @@
 import ArtifactStoreKit
 import ComputeKit
+import CryptoKit
 @testable import DistributionKit
 import Foundation
 import Network
@@ -1150,6 +1151,73 @@ struct DistributionTests {
         item.recover()
         #expect(item.stage == .unknown && !item.canUpload)
         #expect(TestFlightStatus(id: "1", processing: "VALID", beta: nil).stage == .processing)
+    }
+
+    @Test func releaseKeysShareOneRegistrationAndPreserveGrantsAcrossRotation() async throws {
+        let store = MemorySecretStore()
+        let registry = ReleaseKeychain(store: store)
+        let app = GitHubRepository(id: 1, fullName: "owner/App", isPrivate: false, visibility: "public")
+        let cli = GitHubRepository(id: 2, fullName: "owner/CLI", isPrivate: true, visibility: "private")
+        let moved = GitHubRepository(id: 1, fullName: "other/App", isPrivate: false, visibility: "public")
+        let issuer = UUID()
+        let pem = Data(P256.Signing.PrivateKey().pemRepresentation.utf8)
+        let original = ReleaseKeyRequest.Material.notarization(keyID: "FIRST", issuerID: issuer, pem: pem)
+        func apply(_ request: ReleaseKeyRequest) async throws -> ReleaseKey {
+            let report = try await registry.answer(request, authorize: { [app, cli] })
+            return try #require(report.keys.first)
+        }
+        let added = try await apply(.add(name: "Notary", material: original))
+        #expect(added.repositories.isEmpty)
+        await #expect(throws: HostSettingsError.self) { try await apply(.add(name: "Copy", material: original)) }
+        await #expect(throws: HostSettingsError.self) {
+            try await apply(.access(id: added.id, revision: added.revision, repository: moved, allow: true))
+        }
+        let first = try await apply(.access(id: added.id, revision: added.revision, repository: app, allow: true))
+        let both = try await apply(.access(id: added.id, revision: first.revision, repository: cli, allow: true))
+        var edit = ReleaseKeyEditorDraft(key: both)
+        edit.selectAPIKey(Data(P256.Signing.PrivateKey().pemRepresentation.utf8), filename: "replacement.p8")
+        #expect(throws: HostSettingsError.self) { try edit.request() }
+        edit.keyID = "NEXT"
+        let rotated = try await apply(edit.request())
+        #expect(rotated.id == added.id)
+        #expect(rotated.kind == .notarization(keyID: "NEXT", issuerID: issuer))
+        #expect(rotated.allows(app) && rotated.allows(cli) && !rotated.allows(moved))
+        await #expect(throws: HostSettingsError.self) { try await apply(.remove(id: both.id, revision: both.revision)) }
+        let reopened = ReleaseKeychain(store: store)
+        let result = try await reopened.answer(.access(id: rotated.id, revision: rotated.revision, repository: app, allow: false),
+                                               authorize: { [cli] })
+        let active = try #require(result.keys.first)
+        #expect(active.repositories == [cli])
+        let removed = try await reopened.answer(.remove(id: active.id, revision: active.revision), authorize: { [cli] })
+        #expect(removed.keys.isEmpty && store.read() == nil)
+    }
+
+    @Test func failedReleaseKeyEditsKeepTheStoredKeyAndPermissions() async throws {
+        let store = MemorySecretStore()
+        let registry = ReleaseKeychain(store: store)
+        let pem = Data(P256.Signing.PrivateKey().pemRepresentation.utf8)
+        let material = ReleaseKeyRequest.Material.notarization(keyID: "KEY", issuerID: UUID(), pem: pem)
+        let report = try await registry.answer(.add(name: "Key", material: material), authorize: { [] })
+        let key = try #require(report.keys.first)
+        let data = store.read()
+        for invalid in [ReleaseKeyRequest.Material.certificate(Data(), password: ""),
+                        .notarization(keyID: "bad ID", issuerID: UUID(), pem: pem),
+                        .notarization(keyID: "NEW", issuerID: UUID(), pem: Data("invalid".utf8))] {
+            await #expect(throws: HostSettingsError.self) {
+                try await registry.answer(.edit(id: key.id, revision: key.revision, name: "Change", replacement: invalid), authorize: { [] })
+            }
+        }
+        await #expect(throws: HostSettingsError.self) {
+            try await registry.answer(.remove(id: key.id, revision: key.revision)) {
+                throw HostSettingsError("The requesting dashboard has been unpaired.")
+            }
+        }
+        #expect(store.read() == data)
+        store.failWrites(with: CocoaError(.fileWriteNoPermission))
+        await #expect(throws: CocoaError.self) {
+            try await registry.answer(.edit(id: key.id, revision: key.revision, name: "Change", replacement: nil), authorize: { [] })
+        }
+        #expect(store.read() == data)
     }
 
     @Test func invalidSigningInputsLeaveTheExistingSelectionAlone() async throws {
