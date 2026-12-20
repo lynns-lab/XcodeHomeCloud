@@ -55,7 +55,7 @@ final class JobDurations {
         return readError ?? warning
     }
 
-    static let sampleLimit = 5
+    private static let sampleLimit = 5
 
     @discardableResult private func insert(_ sample: Sample) -> Bool {
         var latest = samples[sample.job]?[sample.mac] ?? []

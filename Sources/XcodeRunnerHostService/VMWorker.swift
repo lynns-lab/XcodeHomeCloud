@@ -10,6 +10,8 @@ import XcodeRunnerVM
     private let process = Process()
     private let started = Pipe()
     private let socket: FileHandle
+    private let cacheSocket: FileHandle?
+    package let cacheWire: VMWire?
     private let wire: VMWire
     package private(set) var guest: VMGuestInfo?
     private var waiting = false
@@ -59,9 +61,22 @@ import XcodeRunnerVM
         process.currentDirectoryURL = URL(filePath: "/")
         process.standardInput = other
         process.standardOutput = started
-        process.standardError = FileHandle.nullDevice
+        // Process passes only standard descriptors into the sandbox. The helper moves this socket off
+        // stderr before starting the guest. Cache traffic never shares the listener or its start marker.
+        let peer: FileHandle?
+        if socketpair(AF_UNIX, SOCK_STREAM, 0, &fds) == 0 {
+            cacheSocket = FileHandle(fileDescriptor: fds[0], closeOnDealloc: true)
+            peer = FileHandle(fileDescriptor: fds[1], closeOnDealloc: true)
+            cacheWire = try? VMWire(fds[0])
+        } else {
+            cacheSocket = nil
+            peer = nil
+            cacheWire = nil
+        }
+        process.standardError = peer ?? FileHandle.nullDevice
         try process.run()
         try other.close()
+        try peer?.close()
     }
 
     private func preflight(in directory: URL) async throws {
@@ -89,6 +104,7 @@ import XcodeRunnerVM
             try? await wire.send(false)
         }
         shutdown(socket.fileDescriptor, SHUT_RDWR)
+        if let cacheSocket { shutdown(cacheSocket.fileDescriptor, SHUT_RDWR) }
         let deadline = ContinuousClock.now + .seconds(5)
         while process.isRunning && .now < deadline { try await Task.sleep(for: .milliseconds(50)) }
         if process.isRunning {

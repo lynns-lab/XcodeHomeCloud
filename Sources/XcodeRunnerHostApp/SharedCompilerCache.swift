@@ -355,6 +355,13 @@ final class SharedCompilerCache {
         return settings.github.compilerScope(repository: scope.repository, isPublic: scope.isPublic) == scope
     }
 
+    // CI chooses its fallback before Xcode starts. The job still needs a fresh grant after pickup.
+    func hasPublicCache(for repository: Int) async -> Bool {
+        let probe = CompilerRequest.open(repository: repository, isPublic: true, job: nil)
+        guard case .available(let scope, _) = try? await request(probe, manager: currentManager) else { return false }
+        return scope.repository == repository && scope.isPublic
+    }
+
     func open(repository: Int, isPublic: Bool?, job: CompilerJobID?) async -> CompilerSession? {
         let manager = currentManager
         guard manager != nil || store != nil else { return nil }

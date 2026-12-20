@@ -396,19 +396,23 @@ struct GitHubClient: Sendable {
         let path: String
     }
 
-    typealias CompletedPages = [URL: Page<[CompletedRun]>]
+    private static func runListURL(in repository: Int) -> URL {
+        URL(string: "https://api.github.com/")!.appending(path: "repositories/\(repository)/actions/runs")
+            .appending(queryItems: [.init(name: "per_page", value: "30")])
+    }
 
     func completedRuns(in repository: Int, accessToken: String, quota: QueueQuota,
-                       previous: CompletedPages) async throws -> (runs: [CompletedRun], pages: CompletedPages) {
+                       previous: Page<[CompletedRun]>?) async throws -> Page<[CompletedRun]> {
         struct Runs: Decodable { let workflowRuns: [CompletedRun] }
         let decoder = Self.actionsDecoder()
         let source = ReadSource(quota: quota, repository: repository, timeline: nil)
-        var saved = CompletedPages()
-        // A long-running workflow or a rerun can finish after a newer run. Filtering by creation misses both.
-        let runs = try await pages(path: "repositories/\(repository)/actions/runs", accessToken: accessToken, query: [
-            URLQueryItem(name: "status", value: "completed"), URLQueryItem(name: "exclude_pull_requests", value: "true")
-        ], source: source, previous: previous, saving: &saved) { try decoder.decode(Runs.self, from: $0).workflowRuns }
-        return (runs, saved)
+        let url = Self.runListURL(in: repository).appending(queryItems: [
+            .init(name: "status", value: "completed"), .init(name: "exclude_pull_requests", value: "true")
+        ])
+        // Read only the first page per admission, even if that misses measurements for older reruns or long-running workflows.
+        return try await page(url, accessToken: accessToken, source: source, previous: previous) {
+            try decoder.decode(Runs.self, from: $0).workflowRuns
+        }
     }
 
     func completedJobs(in repository: Int, run: CompletedRun, number: Int, accessToken: String,
@@ -849,12 +853,11 @@ struct GitHubClient: Sendable {
 
     func actions(in repository: Int, attempt: ActionAttempt?, accessToken: String, quota: QueueQuota,
                  previous: ActionSnapshot?, previousRun: Page<AttemptState>? = nil) async throws -> ActionSnapshot {
-        let path = "repositories/\(repository)/actions/runs"
-        let base = URL(string: "https://api.github.com/")!
         let source = ReadSource(quota: quota, repository: repository, timeline: nil)
         let decoder = Self.actionsDecoder()
         if let attempt {
             struct Listing: Decodable { let jobs: [ActionJob] }
+            let path = "repositories/\(repository)/actions/runs"
             var lastState = previousRun
             var lastPages: [URL: Page<[ActionJob]>] = [:]
             if case .jobs(_, let state, let pages) = previous {
@@ -874,7 +877,7 @@ struct GitHubClient: Sendable {
             struct Listing: Decodable { let workflowRuns: [ActionRun] }
             var lastPage: Page<[ActionRun]>?
             if case .runs(let runs) = previous { lastPage = runs }
-            let url = base.appending(path: path).appending(queryItems: [.init(name: "per_page", value: "30")])
+            let url = Self.runListURL(in: repository)
             return .runs(try await page(url, accessToken: accessToken, source: source, previous: lastPage) {
                 try decoder.decode(Listing.self, from: $0).workflowRuns
             })

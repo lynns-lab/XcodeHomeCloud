@@ -334,7 +334,7 @@ struct GitHubHostSettingsTests {
                 for await _ in pending { break }
             })
         ] + admission + admission + [
-            .init(path: path, body: #"{"workflow_runs":[\#(run)]}"#, headers: ["ETag": "runs"]),
+            .init(path: path, body: #"{"workflow_runs":[\#(run)]}"#, headers: ["ETag": "runs", "Link": "<next>; rel=\"next\""]),
             .init(path: path + "/42/attempts/1/jobs", body: #"{"jobs":[\#(job),\#(second),\#(unknown)]}"#)
         ] + admission + [
             .init(path: path, body: "", status: 304, headers: [
@@ -368,6 +368,7 @@ struct GitHubHostSettingsTests {
         }
         let requests = await transport.requests.filter { $0.url?.path == path }
         #expect(requests.allSatisfy { $0.url?.query()?.contains("status=completed") == true })
+        #expect(requests.allSatisfy { $0.url?.query()?.contains("per_page=30") == true })
         #expect(requests.last?.value(forHTTPHeaderField: "If-None-Match") == "runs")
         await host.operations.history.flush()
         let file = host.installation.hostRoot.appending(path: "JobDurations.json")
@@ -386,28 +387,31 @@ struct GitHubHostSettingsTests {
         let path = "/repositories/1/actions/runs"
         let admission = admissionReplies(publicVM: false)
         let now = Date.now
-        func page(_ run: Int, attempt: Int = 1, next: Bool = false) -> GitHubTestTransport.Reply {
-            let updated = now.addingTimeInterval(Double(run - 42)).ISO8601Format()
-            let body = #"{"workflow_runs":[{"id":\#(run),"run_attempt":\#(attempt),"path":".github/workflows/ci.yml","updated_at":"\#(updated)"}]}"#
-            return .init(path: path, body: body, headers: next ? ["Link": "<next>; rel=\"next\""] : [:])
+        func run(_ id: Int, attempt: Int = 1) -> String {
+            let updated = now.addingTimeInterval(Double(id - 42)).ISO8601Format()
+            return #"{"id":\#(id),"run_attempt":\#(attempt),"path":".github/workflows/ci.yml","updated_at":"\#(updated)"}"#
+        }
+        func page(_ runs: String...) -> GitHubTestTransport.Reply {
+            .init(path: path, body: #"{"workflow_runs":[\#(runs.joined(separator: ","))]}"#)
         }
         let build = measuredJob(1, name: "Build", runner: "listener", seconds: 10)
         let rerun = measuredJob(2, name: "Build", runner: "listener", seconds: 30)
         let test = measuredJob(3, name: "Test", runner: "listener")
         let last = path + "/41/attempts/1/jobs"
-        let first: [GitHubTestTransport.Reply] = [
-            page(42, next: true), page(41),
+        let first: [GitHubTestTransport.Reply] = [page(run(42, attempt: 5), run(41))] + (2...5).reversed().map {
+            .init(path: path + "/42/attempts/\($0)/jobs", body: #"{"jobs":[]}"#)
+        } + [
             .init(path: path + "/42/attempts/1/jobs", body: #"{"jobs":[\#(build)]}"#),
             .init(path: last, body: "{}", status: 500)
         ]
-        // Run 42 leaves the completed list while its second attempt is active.
+        // Run 42 leaves the completed list while its next attempt is active.
         let retry: [GitHubTestTransport.Reply] = [
-            page(41), .init(path: last, body: #"{"jobs":[]}"#, headers: ["Link": "<next>; rel=\"next\""]),
+            page(run(41)), .init(path: last, body: #"{"jobs":[]}"#, headers: ["Link": "<next>; rel=\"next\""]),
             .init(path: last, body: #"{"jobs":[\#(test)]}"#)
         ]
         let next: [GitHubTestTransport.Reply] = [
-            page(42, attempt: 2, next: true), page(41),
-            .init(path: path + "/42/attempts/2/jobs", body: #"{"jobs":[\#(rerun)]}"#)
+            page(run(42, attempt: 6), run(41)),
+            .init(path: path + "/42/attempts/6/jobs", body: #"{"jobs":[\#(rerun)]}"#)
         ]
         let (model, _) = try await actionsHost(at: root, replies: admission + first + admission + retry + admission + next)
         let host = try manager(at: root, github: model)
@@ -424,34 +428,6 @@ struct GitHubHostSettingsTests {
         }
         #expect(durations.estimates(for: testKey).seconds[host.management.hostID] == 12)
         await host.operations.history.flush()
-    }
-
-    @Test func admissionsBackfillOlderAttemptsWithoutSkippingNewCompletions() async throws {
-        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: root) }
-        let path = "/repositories/1/actions/runs"
-        let admission = admissionReplies(publicVM: false)
-        let now = Date.now
-        func listing(_ ids: [Int]) -> GitHubTestTransport.Reply {
-            let runs = ids.map { id in
-                let updated = now.addingTimeInterval(Double(id - 11)).ISO8601Format()
-                return #"{"id":\#(id),"run_attempt":1,"path":".github/workflows/ci.yml","updated_at":"\#(updated)"}"#
-            }
-            return .init(path: path, body: #"{"workflow_runs":[\#(runs.joined(separator: ","))]}"#)
-        }
-        func jobs(_ id: Int) -> GitHubTestTransport.Reply {
-            .init(path: path + "/\(id)/attempts/1/jobs", body: #"{"jobs":[]}"#)
-        }
-        let first = admission + [listing([1, 2, 3, 4, 5, 6])] + [6, 5, 4, 3, 2].map(jobs)
-        let next = admission + [listing(Array(1...11))] + [11, 10, 9, 8, 7, 1].map(jobs)
-        let (model, transport) = try await actionsHost(at: root, replies: first + next)
-        let host = try manager(at: root, github: model)
-        for count in [5, 11] {
-            guard case .completed = try await host.github.runnerAdmission(repositoryID: 1, access: .acceptJob)
-            else { throw HostLinkError.unexpectedReply }
-            await model.completionTasks[1]?.value
-            #expect(await transport.requests.filter { $0.url?.lastPathComponent == "jobs" }.count == count)
-        }
     }
 
     @Test func networkPolicyFollowsPublicJobAdmission() async throws {
