@@ -770,8 +770,14 @@ final class DashboardWindowModel {
         browser.runnerHistory(jobs: pairing.dashboardJobs.jobs)
     }
 
+    private var repositoryFallback: DashboardPage? {
+        guard pane == .settings(.repositories(.other)), panes?.contains(pane) == false else { return nil }
+        return .settings(.repositories(.privateRunners))
+    }
+
     var shownPane: DashboardPage {
-        panes?.contains(pane) == false ? .settings(.general) : pane
+        if case .settings(.managedMac) = pane, panes?.contains(pane) == false { return .settings(.general) }
+        return repositoryFallback ?? pane
     }
 
     var sidebarGroups: [SidebarGroup] {

@@ -1991,7 +1991,9 @@ struct GitHubHostSettingsTests {
         expected.unlinkedRepositories = [saved, removed]
         #expect(try GitHubHostConfiguration.load(from: record) == expected)
         #expect(!window.containsPane(row.pane))
-        #expect(window.shownPane == .settings(.general))
+        #expect(window.shownPane == .settings(.repositories(.privateRunners)))
+        #expect(pane.github?.errorMessage?.contains("pending until storage is ready") == true)
+        #expect(pane.canRetryRegistration)
 
         // An inaccessible registration alone brings Other back, with no switches to save.
         model.storageIsReady = true
