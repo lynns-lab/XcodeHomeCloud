@@ -624,9 +624,14 @@ struct RunResultsView: View {
     let result: RunResults?
     private var local: LocalRun? { result?.local }
     private var error: String? { result?.error }
+    private var transferStopped: Bool {
+        (run.state == .interrupted && run.exitCode != nil) ||
+            (job?.collecting == true && job?.task == nil && job?.exitCode == nil)
+    }
 
     var body: some View {
         Section("Results") {
+            if transferStopped && job?.issue == nil { Text("Transfer stopped") }
             if error == nil, let instructions = run.stopInstructions(for: submitter, hasDashboardJob: job != nil, local: local) {
                 Text(instructions).foregroundStyle(.secondary)
             }
@@ -647,13 +652,9 @@ struct RunResultsView: View {
                     ForEach(result?.folders ?? [], id: \.folder) { folder in
                         ResultFolderView(model: folder)
                     }
-                } else if run.finishedAt != nil && job?.task == nil && error == nil {
-                    if let job, job.collecting, job.exitCode == nil {
-                        if job.issue == nil { Text("Transfer stopped") }
-                    } else {
-                        Text("No results were found for this run. In Finder, check XcodeRunnerOutput in your checkout or the output folder you chose.")
-                            .foregroundStyle(.secondary)
-                    }
+                } else if !transferStopped, run.finishedAt != nil && job?.task == nil && error == nil {
+                    Text("No results were found for this run. In Finder, check XcodeRunnerOutput in your checkout or the output folder you chose.")
+                        .foregroundStyle(.secondary)
                 }
             }
         }

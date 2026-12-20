@@ -2855,6 +2855,12 @@ struct HostPairingTests {
         run.state = .succeeded
         run.workflowSkipped = true
         #expect(!RunBrowser.Filter.succeeded.includes(.mac(run, job: nil)))
+        run.state = .interrupted
+        run.exitCode = 0
+        #expect(RunBrowser.Item.mac(run, job: nil).row.status == "Skipped")
+        run.workflowSkipped = false
+        run.exitCode = 65
+        #expect(RunBrowser.Item.mac(run, job: nil).row.status == "Failure")
     }
 
     private func pairedDashboard(host: PairedMac, store: MemorySecretStore = .init()) throws -> PairedMacs {
@@ -6865,7 +6871,12 @@ struct HostPairingTests {
         try await send(.operation(.exited(0)))
         await #expect(throws: HostLinkError.timedOut) { try await send(.operation(.finished())) }
         history.interrupt(run.id)
-        #expect(await history.report().runs.first?.state == .interrupted)
+        let recorded = try #require(await history.report().runs.first)
+        #expect(recorded.state == .interrupted && recorded.exitCode == 0)
+        let item = RunBrowser.Item.mac(recorded, job: nil)
+        #expect(item.row.status == "Success")
+        #expect(RunBrowser.Filter.succeeded.includes(item))
+        #expect(!RunBrowser.Filter.failed.includes(item))
     }
 
     @Test func aRetriedSubmissionReplacesTheInterruptedTransferInHistory() async throws {
