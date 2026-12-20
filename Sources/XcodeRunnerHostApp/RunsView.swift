@@ -42,7 +42,7 @@ final class RunBrowser {
     private let jobs = RefreshTask()
     @ObservationIgnored private var observation: WindowObservation?
     @ObservationIgnored private var sources: [ActionsView.Source]?
-    @ObservationIgnored private weak var watching: ActionPage?
+    @ObservationIgnored private(set) weak var watching: ActionPage?
     private(set) var actionPages: [ID: ActionPage] = [:]
     var openedAction: ActionPage?
     var openedRun: HostRun.ID?
@@ -217,7 +217,6 @@ final class RunBrowser {
 
     private struct ActionList {
         let runs: [ActionRun]
-        let readAt: Date?
         let error: String?
     }
 
@@ -361,10 +360,9 @@ final class RunBrowser {
         var issue: String?
         var isUnopenedFailure = false
 
-        func fields(source: Source, date: Date, lastChecked: Date? = nil) -> [String] {
+        func fields(source: Source, date: Date) -> [String] {
             [status, title, repository, source.rawValue, date.formatted(date: .abbreviated, time: .standard),
-             workflow, context, duration.map { "Duration \($0)" }, cache, issue,
-             lastChecked.map { "Last checked \($0.formatted(date: .abbreviated, time: .standard))." }].compactMap { $0 }
+             workflow, context, duration.map { "Duration \($0)" }, cache, issue].compactMap { $0 }
         }
     }
 
@@ -483,9 +481,6 @@ final class RunBrowser {
         }
     }
 
-    /// The cached replies outlive their polling task when the manager's address disappears.
-    var oldestActionRead: Date? { actions.values.lazy.compactMap(\.readAt).min() }
-
     private func keepActions(for ids: Set<ActionsView.Source.ID>) {
         guard !ids.isSuperset(of: actions.keys) else { return }
         actions = actions.filter { ids.contains($0.key) }
@@ -520,12 +515,12 @@ final class RunBrowser {
         let list: ActionList
         let completedAt: Date
         do {
-            guard case .actionRuns(let runs, let refreshAfter, let readAt) = try await fetch(id.repository) else {
+            guard case .actionRuns(let runs, let refreshAfter, _) = try await fetch(id.repository) else {
                 throw HostLinkError.unexpectedReply
             }
             guard !Task.isCancelled, actionUpdates === updates else { return }
             completedAt = now()
-            list = ActionList(runs: runs, readAt: readAt, error: nil)
+            list = ActionList(runs: runs, error: nil)
             manualRefreshOnly = refreshAfter == nil
             if let refreshAfter, cycle == updates.cycle {
                 // A full refresh before the last cache expires would trigger another round for each expiry.
@@ -543,7 +538,7 @@ final class RunBrowser {
             guard !Task.isCancelled, actionUpdates === updates else { return }
             let previous = actions[id]
             completedAt = now()
-            list = ActionList(runs: previous?.runs ?? [], readAt: previous?.readAt, error: error.localizedDescription)
+            list = ActionList(runs: previous?.runs ?? [], error: error.localizedDescription)
             if cycle == updates.cycle, !manualRefreshOnly, nextActionCheck == nil {
                 nextActionCheck = completedAt.addingTimeInterval(30)
             }
@@ -631,37 +626,36 @@ struct RunsList: View {
         let history = browser.history(in: sources, jobs: model.pairing.dashboardJobs.jobs, submitter: manager.submitterID)
         let rows = history.rows
         let visibleID = history.visibleID
-        VStack(spacing: 0) {
-            List(selection: Binding(get: { visibleID }, set: { id in
-                if let id { browser.selection = .run(id) }
-            })) {
-                ForEach(history.pending, content: row)
-                if history.inProgress.isEmpty {
-                    ForEach(history.remaining, content: row)
-                } else {
-                    Section(browser.inProgressTitle(for: history.inProgress)) {
-                        ForEach(history.inProgress, content: row)
-                    }
-                    if !history.remaining.isEmpty {
-                        Section("Other Runs") {
-                            ForEach(history.remaining, content: row)
-                        }
-                    }
+        List(selection: Binding(get: { visibleID }, set: { id in
+            if let id { browser.selection = .run(id) }
+        })) {
+            ForEach(history.pending, content: row)
+            if history.inProgress.isEmpty {
+                ForEach(history.remaining, content: row)
+            } else {
+                Section(browser.inProgressTitle(for: history.inProgress)) {
+                    ForEach(history.inProgress, content: row)
                 }
-                if browser.source == .github && sources.isEmpty && history.current != nil {
-                    WorkflowSetup(model: model, manager: manager).selectionDisabled()
-                } else if !rows.isEmpty || history.current != nil {
-                    VStack(alignment: .leading) {
-                        if rows.isEmpty { Text("No matching runs").font(.headline) }
-                        Text(browser.source.historyRange).font(.caption).foregroundStyle(.secondary)
-                    }.selectionDisabled()
+                if !history.remaining.isEmpty {
+                    Section("Other Runs") {
+                        ForEach(history.remaining, content: row)
+                    }
                 }
             }
-            .listStyle(.inset)
-            .contextMenu(forSelectionType: RunBrowser.ID.self) { ids in
-                Button("Open Run") { open(ids, in: rows) }
-            } primaryAction: { ids in open(ids, in: rows) }
-            Divider()
+            if browser.source == .github && sources.isEmpty && history.current != nil {
+                WorkflowSetup(model: model, manager: manager).selectionDisabled()
+            } else if !rows.isEmpty || history.current != nil {
+                VStack(alignment: .leading) {
+                    if rows.isEmpty { Text("No matching runs").font(.headline) }
+                    Text(browser.source.historyRange).font(.caption).foregroundStyle(.secondary)
+                }.selectionDisabled()
+            }
+        }
+        .listStyle(.inset)
+        .contextMenu(forSelectionType: RunBrowser.ID.self) { ids in
+            Button("Open Run") { open(ids, in: rows) }
+        } primaryAction: { ids in open(ids, in: rows) }
+        .safeAreaInset(edge: .bottom, spacing: 0) {
             RunsStatus(model: model, browser: browser, sources: sources,
                        showsActions: browser.source != .mac || history.current?.source == .github,
                        hiddenSelection: history.current != nil && visibleID == nil)
@@ -682,7 +676,7 @@ struct RunsList: View {
     @ViewBuilder private func row(_ item: RunBrowser.Item) -> some View {
         let row = item.row
         let checked = RunBrowser.Filter.active.includes(item) ? browser.staleSince(for: item) : nil
-        let description = (row.isUnopenedFailure ? ["Unopened"] : []) + row.fields(source: item.source, date: item.date, lastChecked: checked)
+        let description = (row.isUnopenedFailure ? ["Unopened"] : []) + row.fields(source: item.source, date: item.date)
         HStack(alignment: .top, spacing: 8) {
             if row.isUnopenedFailure {
                 Image(systemName: "circle.fill").font(.caption2).foregroundStyle(.tint)
@@ -734,9 +728,7 @@ struct RunsList: View {
                     }
                     Spacer(minLength: 0)
                     Group {
-                        if let checked {
-                            Text("As of \(checked.formatted(date: .omitted, time: .standard))")
-                        } else if case .mac(let run, _) = item, run.finishedAt == nil {
+                        if case .mac(let run, _) = item, run.finishedAt == nil, checked == nil {
                             Text(run.requestedAt, style: .timer).monospacedDigit()
                         } else {
                             Text(item.date, format: .relative(presentation: .numeric))
@@ -762,38 +754,21 @@ private struct RunsStatus: View {
 
     var body: some View {
         let errors = showsActions ? browser.actionErrors(in: sources, excluding: model.connectionFailure) : []
-        let checked = showsActions ? browser.oldestActionRead : nil
-        let next = showsActions ? browser.nextActionCheck : nil
-        let time = checked ?? (browser.source == .github ? nil : browser.lastUpdated)
-        let label = checked == nil ? "Mac runs updated" : sources.count > 1 ? "Oldest GitHub result" : "GitHub"
-        VStack(spacing: 2) {
-            if let time {
-                Text("\(label) \(time.formatted(date: .omitted, time: .standard))").help(time.formatted())
-            } else if browser.source == .github {
-                Text("No GitHub update time")
-            } else {
-                Text("No updates yet")
-            }
-            HStack {
-                if hiddenSelection && !errors.isEmpty {
-                    Image(systemName: "line.3.horizontal.decrease.circle.fill")
-                        .accessibilityLabel("Your search or filters hide the selected run.")
-                        .help("Your search or filters hide the selected run.")
-                }
+        if !errors.isEmpty || hiddenSelection {
+            VStack {
                 if !errors.isEmpty {
-                    StatusDetails(title: "GitHub errors (\(errors.count))", messages: errors)
-                    Button("Try Again") { model.refresh() }.controlSize(.small)
-                } else if hiddenSelection {
+                    HStack {
+                        StatusDetails(title: "GitHub errors (\(errors.count))", messages: errors)
+                        Button("Try Again") { model.refresh() }
+                    }
+                }
+                if hiddenSelection {
                     Text("Search or filters hide the selection.")
-                } else if let next {
-                    Text("Next check \(next.formatted(date: .omitted, time: .standard))").help(next.formatted())
-                } else if let checked {
-                    Text("Checked \(Text(checked, style: .relative)) ago")
                 }
             }
+            .font(.caption).foregroundStyle(.secondary).controlSize(.small)
+            .padding(.vertical, 6)
         }
-        .font(.caption).foregroundStyle(.secondary).lineLimit(1)
-        .frame(maxWidth: .infinity).frame(height: 46)
     }
 }
 
@@ -948,9 +923,7 @@ struct RunsView: View {
             Section("Timeline") {
                 if let duration = RunBrowser.duration(of: run) {
                     LabeledContent("Duration", value: duration)
-                } else if let checked = browser.staleSince {
-                    LabeledContent("Last checked", value: checked.formatted(date: .abbreviated, time: .standard))
-                } else {
+                } else if browser.staleSince == nil {
                     LabeledContent("Elapsed") { Text(run.requestedAt, style: .timer).monospacedDigit() }
                 }
                 LabeledContent("Submitted", value: run.requestedAt.formatted(date: .abbreviated, time: .standard))

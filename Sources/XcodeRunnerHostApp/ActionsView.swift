@@ -123,30 +123,6 @@ struct ActionStatus: View {
     }
 }
 
-private struct ActionNotice {
-    private var staleRead: Date?
-
-    mutating func update(readAt: Date?, interval: TimeInterval, at date: Date) -> Date? {
-        guard let freshThrough = readAt?.addingTimeInterval(interval), date <= freshThrough else {
-            staleRead = readAt
-            return nil
-        }
-        staleRead = nil
-        // At exactly one interval the results are still fresh. Wake just past that boundary.
-        return Date(timeIntervalSinceReferenceDate: freshThrough.timeIntervalSinceReferenceDate.nextUp)
-    }
-
-    func message(nextCheck: Date?) -> String? {
-        guard let staleRead else { return nil }
-        let time = staleRead.formatted(date: .omitted, time: .shortened)
-        var message = "GitHub Actions last checked at \(time)."
-        if let nextCheck {
-            message += " Next check at \(nextCheck.formatted(date: .omitted, time: .shortened))."
-        }
-        return message
-    }
-}
-
 struct ActionJobDependencies {
     struct Entry: Identifiable {
         let workflowID: String
@@ -157,7 +133,6 @@ struct ActionJobDependencies {
 
     let needs: [Entry]
     let neededBy: [Entry]
-    let independent: Bool
 
     init?(selected: ActionJob.ID, graph: ActionJobGraph, jobs: [ActionJob]) {
         guard let node = graph.jobs.first(where: { $0.jobIDs?.contains(selected) == true }) else { return nil }
@@ -171,7 +146,6 @@ struct ActionJobDependencies {
         let dependents = graph.jobs.filter { $0.needs.contains(node.id) }
         needs = graph.jobs.filter { prerequisites.contains($0.id) }.flatMap(entries)
         neededBy = dependents.flatMap(entries)
-        independent = prerequisites.isEmpty && dependents.isEmpty
     }
 }
 
@@ -183,7 +157,6 @@ final class ActionDetails {
     }
 
     private(set) var jobs: [ActionJob]?
-    private(set) var isWatching = false
     private(set) var expandedMatrices: Set<String> = []
     var selectedJobID: ActionJob.ID? {
         didSet {
@@ -224,9 +197,7 @@ final class ActionDetails {
     }
 
     private(set) var failure: String?
-    private(set) var actionNotice: String?
     private var attemptStatus: ActionStatus?
-    private var readAt: Date?
     private var hostCheck: Date?
     private var attempt: Int? {
         didSet { if oldValue != attempt { clearAttempt() } }
@@ -239,8 +210,6 @@ final class ActionDetails {
         expandedMatrices = []
         failure = nil
         attemptStatus = nil
-        readAt = nil
-        actionNotice = nil
     }
 
     nonisolated static func selection(in jobs: [ActionJob], keeping id: ActionJob.ID?) -> ActionJob.ID? {
@@ -283,18 +252,12 @@ final class ActionDetails {
         fetch: @MainActor (Int?) async throws -> HostLinkReply
     ) async {
         guard !Task.isCancelled else { return }
-        isWatching = true
-        defer {
-            isWatching = false
-            actionNotice = nil
-        }
         self.attempt = attempt
-        var notice = ActionNotice()
         while !Task.isCancelled {
             let requested = self.attempt
             var retryAt: Date?
             do {
-                guard case .actionJobs(let list, let status, let conclusion, let refreshAfter, let checked, let graph)
+                guard case .actionJobs(let list, let status, let conclusion, let refreshAfter, _, let graph)
                         = try await fetch(requested) else {
                     throw HostLinkError.unexpectedReply
                 }
@@ -309,7 +272,6 @@ final class ActionDetails {
                     selectedJobID = selection
                 }
                 attemptStatus = status.map { ActionStatus(status: $0, conclusion: conclusion) }
-                readAt = checked
                 hostCheck = refreshAfter.map { now().addingTimeInterval($0) }
                 failure = nil
             } catch {
@@ -322,15 +284,7 @@ final class ActionDetails {
                 retryAt = date.addingTimeInterval(30)
             }
             guard let nextCheck = hostCheck ?? retryAt else { return }
-            // Match GitHubHostSettings.CachedActions even when the manager defers the next check.
-            let interval: TimeInterval = attemptStatus?.status == "in_progress" ? 10 : 30
-            while !Task.isCancelled {
-                let date = now()
-                let noticeAt = notice.update(readAt: readAt, interval: interval, at: date)
-                actionNotice = notice.message(nextCheck: date < nextCheck ? nextCheck : nil)
-                guard date < nextCheck else { break }
-                do { try await sleepUntil(min(noticeAt ?? nextCheck, nextCheck)) } catch { return }
-            }
+            do { try await sleepUntil(nextCheck) } catch { return }
         }
     }
 }
@@ -418,9 +372,13 @@ private struct ActionRunDetails: View {
             }
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            notices
-                .font(.callout).controlSize(.small)
-                .frame(maxWidth: .infinity).frame(height: 32)
+            if let failure {
+                HStack {
+                    StatusDetails(title: "Couldn’t load jobs", messages: [failure])
+                    Button("Try Again", action: retry)
+                }
+                .font(.callout).controlSize(.small).padding(.vertical, 6)
+            }
         }
     }
 
@@ -433,20 +391,6 @@ private struct ActionRunDetails: View {
             Text("Run #\(run.runNumber) · \(attempt) · \(run.headBranch ?? String(run.headSha.prefix(7)))")
             details.status(fallback: selection.status)
             GitHubLink(title: "Open run on GitHub", url: run.htmlUrl)
-        }
-    }
-
-    private var notices: some View {
-        let messages = [failure, details.actionNotice, details.dependencies?.notice].compactMap { $0 }
-        return HStack {
-            if let message = messages.first {
-                StatusDetails(title: failure == nil ? message : "Couldn’t load jobs", messages: messages)
-                if failure != nil { Button("Try Again", action: retry) }
-            } else if details.jobs == nil && details.isWatching {
-                ProgressView("Reading GitHub Actions…")
-            } else if details.jobs?.isEmpty == true {
-                Text("No jobs for this attempt yet.").foregroundStyle(.secondary)
-            }
         }
     }
 
@@ -512,9 +456,6 @@ private struct ActionJobDetail: View {
                 GitHubLink(title: "View job log", url: job.htmlUrl)
             }
             if let dependencies = details.selectedDependencies {
-                if dependencies.independent {
-                    Text("No job dependencies.").foregroundStyle(.secondary)
-                }
                 if !dependencies.needs.isEmpty {
                     Section("Needs") {
                         ActionDependencyRows(entries: dependencies.needs, select: details.selectDependency)

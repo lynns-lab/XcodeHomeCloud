@@ -15,12 +15,6 @@ struct ActionJobGraph: Codable, Equatable, Sendable {
         Self(jobs: [], reason: reason)
     }
 
-    var notice: String? {
-        guard let reason else { return nil }
-        let message = jobs.isEmpty ? "Dependencies are unavailable." : "Some dependencies are unavailable."
-        return "\(message) \(reason)"
-    }
-
     static func resolve(definitions: [WorkflowJobDefinition], jobs: [ActionJob]) -> Self {
         let byName = Dictionary(grouping: jobs, by: \.name)
         let observed = Set(byName.keys)

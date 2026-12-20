@@ -990,13 +990,13 @@ struct HostPairingTests {
         pairing.browsingStateChanged(.waiting(.posix(.ENETDOWN)))
         #expect(pairing.endpoint(for: shown) == nil)
         #expect(window.connectionFailure != nil)
-        try await waitUntil { !page.details.isWatching }
+        try await waitUntil { browser.watching == nil }
         #expect(page.details.jobs?.first?.id == 2)
         #expect(window.jobReadFailure(for: page) == nil)
         pairing.browsingStateChanged(.ready)
         await pairing.checkStatus(of: shown.id, at: server.endpoint)
         #expect(window.connectionFailure == nil)
-        try await waitUntil { page.details.isWatching }
+        try await waitUntil { browser.watching === page }
         #expect(window.jobReadFailure(for: page) == nil)
 
         // The list learns of another attempt while this page is off the stack.
@@ -1005,7 +1005,7 @@ struct HostPairingTests {
         browser.refresh()
         try await waitUntil {
             guard case .github(let item) = browser.history(in: sources).rows.first else { return false }
-            return item.run.runAttempt == 3 && !page.details.isWatching
+            return item.run.runAttempt == 3 && browser.watching == nil
         }
         pairing.browsingStateChanged(.waiting(.posix(.ENETDOWN)))
         browser.openedAction = page
@@ -1043,11 +1043,7 @@ struct HostPairingTests {
         let sources = ActionsView.Source.selected(in: pairing.settings(of: shown.id)?.github)
         let browser = RunBrowser()
         browser.selection = .none
-        let newer = Date.now.addingTimeInterval(-600)
-        await browser.watchActions(sources) { repository in
-            let readAt = repository == 1 ? newer.addingTimeInterval(-600) : newer
-            return .actionRuns([Self.workflow(attempt: 1)], readAt: readAt)
-        }
+        await browser.watchActions(sources) { _ in .actionRuns([Self.workflow(attempt: 1)]) }
         await browser.watchActions(sources) { _ in throw HostSettingsError("Unavailable") }
 
         pairing.browsingStateChanged(.waiting(.posix(.ENETDOWN)))
@@ -1055,7 +1051,6 @@ struct HostPairingTests {
         defer { browser.stop() }
         #expect(browser.history(in: sources).rows.count == 2)
         #expect(browser.actionErrors(in: sources).count == 2)
-        #expect(browser.oldestActionRead == newer.addingTimeInterval(-600))
         #expect(browser.nextActionCheck == nil)
 
         // The Mac filter still requests no lists, even as the saved selection changes.
@@ -1067,17 +1062,14 @@ struct HostPairingTests {
         await pairing.refresh(shown.id)
         try await waitUntil { browser.actionErrors(in: sources).count == 1 }
         #expect(browser.actionErrors(in: sources) == ["owner/Library: Unavailable"])
-        #expect(browser.oldestActionRead == newer)
 
         try manager.github.saveSelection([])
         await pairing.refresh(shown.id)
         try await waitUntil { browser.actionErrors(in: sources).isEmpty }
-        #expect(browser.oldestActionRead == nil)
         try manager.github.saveSelection([1, 2])
         await pairing.refresh(shown.id)
         browser.source = .all
         #expect(browser.history(in: sources).rows.isEmpty)
-        #expect(browser.oldestActionRead == nil)
     }
 
     @Test func refreshesDuringAPollReadOnceMoreWithoutWaitingForTheInterval() async throws {

@@ -148,7 +148,7 @@ struct ActionJobGraphTests {
             """)
         let graph = ActionJobGraph.resolve(definitions: definitions, jobs: [job(1, "Same"), job(2, "Test macOS"), job(3, "Build")])
         #expect(graph.jobs.map(\.jobIDs) == [nil, nil, nil, nil, [3]])
-        #expect(graph.notice == "Some dependencies are unavailable. The manager couldn’t match every job name uniquely.")
+        #expect(graph.reason == "The manager couldn’t match every job name uniquely.")
         let duplicates = ActionJobGraph.resolve(definitions: definitions, jobs: [job(4, "Build"), job(5, "Build")])
         #expect(duplicates.jobs.last?.jobIDs == nil)
     }
@@ -275,7 +275,7 @@ struct ActionJobGraphTests {
         details.selectDependency(dependent)
         #expect(details.selectedJobID == last.id)
         await details.watch(attempt: 1) { _ in .actionJobs(jobs) }
-        #expect(details.selectedDependencies == nil && details.dependencies?.notice == nil)
+        #expect(details.selectedDependencies == nil && details.dependencies == nil)
     }
 
     @MainActor @Test func independentJobsKeepTheirDetailsOnFailureAndClearThemForANewAttempt() async throws {
@@ -291,11 +291,12 @@ struct ActionJobGraphTests {
         let jobs = [job(1, "Tests, CLI and host")]
         let details = ActionDetails()
         await details.watch(attempt: 1) { _ in .actionJobs(jobs, dependencies: .resolve(definitions: definitions, jobs: jobs)) }
-        #expect(details.selectedDependencies?.independent == true)
+        #expect(details.selectedDependencies?.needs.isEmpty == true)
+        #expect(details.selectedDependencies?.neededBy.isEmpty == true)
         await details.watch(attempt: 1, sleepUntil: { _ in throw CancellationError() }) { _ in
             throw HostLinkError.unexpectedReply
         }
-        #expect(details.failure != nil && details.selectedDependencies?.independent == true)
+        #expect(details.failure != nil && details.selectedJobID == 1 && details.selectedDependencies != nil)
         await details.watch(attempt: 2) { _ in
             #expect(details.selectedJobID == nil && details.dependencies == nil)
             return .actionJobs([])
@@ -311,6 +312,6 @@ struct ActionJobGraphTests {
         await details.watch { _ in .actionJobs(jobs, dependencies: .unavailable(GitHubClient.WorkflowFailure.missing.rawValue)) }
         #expect(details.selectedJob?.name == "Renamed")
         #expect(details.selectedDependencies == nil)
-        #expect(details.dependencies?.notice == "Dependencies are unavailable. GitHub couldn’t find the workflow file at this commit.")
+        #expect(details.dependencies?.reason == "GitHub couldn’t find the workflow file at this commit.")
     }
 }
