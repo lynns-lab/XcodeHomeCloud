@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import XcodeRunnerHostProtocol
 
 extension URL {
     /// The physical path the compiler sees. Storage records keep this form so that
@@ -219,12 +220,55 @@ package struct HostInstallation: Sendable {
             }
         }
 
-        package func requireAvailableParent() throws {
-            let values = try directory.resolvingSymlinksInPath().resourceValues(forKeys: [.isDirectoryKey, .volumeUUIDStringKey])
-            if let volumeUUID, values.volumeUUIDString != volumeUUID {
+        package static func protectedVolume(containing existing: URL) throws -> String {
+            var info = statfs()
+            guard statfs(existing.path, &info) == 0 else {
+                throw HostSettingsError("Mount the disk and make sure \(existing.path) exists.")
+            }
+            let type = withUnsafeBytes(of: info.f_fstypename) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
+            guard type == "apfs", info.f_flags & UInt32(MNT_LOCAL | MNT_IGNORE_OWNERSHIP) == UInt32(MNT_LOCAL),
+                  let uuid = try existing.resourceValues(forKeys: [.volumeUUIDStringKey]).volumeUUIDString else {
+                throw HostSettingsError("Choose a local APFS volume with ownership enabled.")
+            }
+            // Another account must not be able to replace the selected folder between jobs.
+            var parent = existing.resolvingSymlinksInPath()
+            while parent.path != "/" {
+                var attributes = stat()
+                guard lstat(parent.path, &attributes) == 0,
+                      attributes.st_uid == geteuid() || attributes.st_uid == 0,
+                      attributes.st_mode & 0o022 == 0 || attributes.st_mode & 0o1000 != 0 else {
+                    throw HostSettingsError("Use a private folder. Other accounts can replace files in \(parent.path).")
+                }
+                parent.deleteLastPathComponent()
+            }
+            return uuid
+        }
+
+        package func checkSelectedVolume() throws {
+            guard let volumeUUID else { return }
+            // Report a missing disk separately so the service can wait for it to return.
+            var root = stat()
+            guard lstat(directory.path, &root) == 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
+            guard root.st_mode & S_IFMT == S_IFDIR, root.st_uid == geteuid(),
+                  try Self.protectedVolume(containing: directory) == volumeUUID else {
                 throw ConfigurationError.wrongVolume(directory)
             }
-            guard values.isDirectory == true else {
+            for location in [workDirectory, buildDirectory, compilationCacheDirectory, runnersDirectory] {
+                var info = stat()
+                if lstat(location.path, &info) != 0 {
+                    if errno == ENOENT { continue }
+                    throw POSIXError(.init(rawValue: errno) ?? .EIO)
+                }
+                guard info.st_mode & S_IFMT == S_IFDIR, info.st_dev == root.st_dev,
+                      info.st_uid == geteuid(), info.st_mode & 0o022 == 0 else {
+                    throw HostSettingsError("Use a private folder on the selected disk at \(location.path).")
+                }
+            }
+        }
+
+        package func requireAvailableParent() throws {
+            try checkSelectedVolume()
+            guard try directory.resolvingSymlinksInPath().resourceValues(forKeys: [.isDirectoryKey]).isDirectory == true else {
                 throw NSError(domain: NSPOSIXErrorDomain, code: Int(ENOTDIR), userInfo: [NSURLErrorKey: directory])
             }
         }
@@ -243,6 +287,9 @@ package struct HostInstallation: Sendable {
 
     @concurrent package func initializeStorage(on volumeUUID: String, at directory: URL) async throws {
         try await withStorageLock {
+            if let requested = try requestedStorageDirectory() {
+                try Storage(directory: requested).requireMatchingDirectory(directory)
+            }
             if let existing = try storage() {
                 try existing.requireMatchingDirectory(directory)
                 try existing.requireAvailableParent()

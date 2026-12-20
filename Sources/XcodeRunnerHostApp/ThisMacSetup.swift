@@ -30,7 +30,8 @@ final class ThisMacSetup {
 
     func refreshDisks() async {
         do {
-            savedDirectory = try HostInstallation().storage()?.directory
+            let installation = HostInstallation()
+            savedDirectory = try installation.requestedStorageDirectory() ?? installation.storage()?.directory
             if canChooseDisk { disks = await RunnerDisk.available() }
         } catch {
             phase = .failed(error.localizedDescription)
@@ -248,7 +249,6 @@ struct RunnerDisk: Hashable, Sendable {
               folder.st_dev == root.st_dev else {
             throw HostSettingsError("Use a folder owned by this account at \(directory.path).")
         }
-        try VMStorage.checkFolder(directory)
         return directory
     }
 }

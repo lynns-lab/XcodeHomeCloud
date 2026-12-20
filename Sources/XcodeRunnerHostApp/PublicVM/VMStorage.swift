@@ -7,7 +7,7 @@ import XcodeRunnerHostSupport
 /// The service command identifies the installation. The selected disks can move independently of it.
 @MainActor @Observable
 final class VMStorage {
-    nonisolated private struct Location: Codable, Equatable, Sendable {
+    private struct Location: Codable, Equatable, Sendable {
         let directory: URL
         let volume: String
         let inode: UInt64?
@@ -15,27 +15,7 @@ final class VMStorage {
         init(_ url: URL, new: Bool = false) throws {
             directory = new ? url.standardizedFileURL : url.standardizedFileURL.resolvingSymlinksInPath()
             let existing = new ? directory.deletingLastPathComponent() : directory
-            var info = statfs()
-            guard statfs(existing.path, &info) == 0 else {
-                throw HostSettingsError("Mount the disk and make sure \(existing.path) exists.")
-            }
-            let type = withUnsafeBytes(of: info.f_fstypename) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
-            guard type == "apfs", info.f_flags & UInt32(MNT_LOCAL | MNT_IGNORE_OWNERSHIP) == UInt32(MNT_LOCAL),
-                  let uuid = try existing.resourceValues(forKeys: [.volumeUUIDStringKey]).volumeUUIDString else {
-                throw HostSettingsError("Choose a local APFS volume with ownership enabled.")
-            }
-            // A second local account must not be able to replace a template directory between jobs.
-            var parent = existing.resolvingSymlinksInPath()
-            while parent.path != "/" {
-                var attributes = stat()
-                guard lstat(parent.path, &attributes) == 0,
-                      attributes.st_uid == geteuid() || attributes.st_uid == 0,
-                      attributes.st_mode & 0o022 == 0 || attributes.st_mode & 0o1000 != 0 else {
-                    throw HostSettingsError("Use a private folder. Other accounts can replace files in \(parent.path).")
-                }
-                parent.deleteLastPathComponent()
-            }
-            volume = uuid
+            volume = try HostInstallation.Storage.protectedVolume(containing: existing)
             if new { inode = nil }
             else {
                 var identity = stat()
@@ -50,10 +30,6 @@ final class VMStorage {
                 throw HostSettingsError("The selected folder or volume for \(directory.path) is no longer mounted.")
             }
         }
-    }
-
-    nonisolated static func checkFolder(_ directory: URL) throws {
-        _ = try Location(directory)
     }
 
     private struct Selection: Codable {

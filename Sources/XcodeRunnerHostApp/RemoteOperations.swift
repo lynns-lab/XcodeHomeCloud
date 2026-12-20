@@ -556,6 +556,7 @@ final class RemoteOperations {
     }
 
     @concurrent nonisolated static func requireStorage(_ storage: HostInstallation.Storage) async throws {
+        try storage.checkSelectedVolume()
         // Creating the folders of storage that is not mounted would run the operation on the startup volume.
         for location in [storage.workDirectory, storage.buildDirectory] {
             var isDirectory: ObjCBool = false
