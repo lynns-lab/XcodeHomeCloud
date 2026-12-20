@@ -1464,6 +1464,25 @@ struct HostPairingTests {
         window.refresh()
         #expect(panes.environments[jobOptions: .environment] == [value])
         #expect(panes.environments[jobOptions: .buildSettings] == [draft])
+
+        var edit = value
+        edit.name = "ZONE"
+        edit.value = "test"
+        var disabled = value
+        disabled.isEnabled = false
+        _ = try manager.installation.parameters.update([.environment: [disabled]])
+        window.refresh()
+        panes.environments.updateJobOption(edit, in: .environment)
+        var expected = edit
+        expected.isEnabled = false
+        #expect(panes.environments[jobOptions: .environment] == [expected])
+
+        panes.environments.revert()
+        _ = try manager.installation.parameters.update([.environment: []])
+        window.refresh()
+        panes.environments.updateJobOption(edit, in: .environment)
+        #expect(panes.environments[jobOptions: .environment] == [edit])
+        #expect(manager.jobOptions?.environment.isEmpty == true && panes.environments.hasEdits)
         window.stop()
         #expect(window.runnerSamples?.isEmpty == true)
     }
@@ -3940,6 +3959,7 @@ struct HostPairingTests {
         #expect(native.repositories == [privateRepo])
         #expect(isolated.repositories == [publicRepo])
         #expect(other.repositories == [repository, organizationRepository])
+        #expect(other.repositoryRows.map(\.status) == ["Visibility unverified", "Internal"])
         other.selection = [organizationRepository.id]
         other.save()
         let reopened = OverviewModel(manager: .remote(dashboard, shown), pane: .repositories(.other))
@@ -4587,6 +4607,7 @@ struct HostPairingTests {
         #expect(controls.reportedState(.running) == .finishing)
         details.receipt = controls.receipt
         details.storage = storage.status(volumes: [])
+        details.repositories = [.init(id: repository.id, fullName: repository.fullName, error: "Approval missing")]
         let receipt = HostLinkRequest.publicRunnerReport(repositoryID: repository.id, state: .finishing, details: details, activity: [])
         _ = try await HostLink.send(receipt, to: endpoint, key: mac.pairing.managerKey, identity: mac.id.uuidString)
         try await waitUntil { !pane.isSaving }
@@ -4617,10 +4638,13 @@ struct HostPairingTests {
         settings.show(native)
         #expect(settings.publicVM == pane.publicVM)
         #expect(status.withNativeCapacity(from: priorCapacity) == status)
+        let publicPane = try #require(model.panes?.repositories(.publicRunners))
+        #expect(publicPane.publicRepositoryErrors[repository.id] == "Approval missing")
         settings.show(publicVM: pane.publicVM, expiresAfter: .zero)
         try await waitUntil { settings.publicVM?.state == .offline }
         await dashboard.checkStatus(of: shown.id, at: hostEndpoint)
         #expect(pane.publicVM?.state == .offline)
+        #expect(publicPane.publicRepositoryErrors.isEmpty)
         #expect(model.sidebarGroups.last?.title == "Runners")
         #expect(model.inventory(for: shown.id)?.last?.publicVM?.availability == nil)
         #expect(model.sidebarGroups.last?.rows.last?.status == RunnerStatus(

@@ -266,6 +266,60 @@ final class OverviewModel: PaneSaving {
 
     var selectedOwner: String { owners.contains(owner) ? owner : "" }
 
+    struct RepositoryRow: Identifiable {
+        let id: Int
+        let name: String
+        let selected: Bool?
+        var labels: [String] = []
+        var guidance: String?
+        var error: String?
+
+        var status: String? { labels.isEmpty ? error : labels.joined(separator: " · ") }
+        var details: [String] { [guidance, error].compactMap { $0 } }
+        var warning: String? { labels.isEmpty ? nil : error }
+
+        mutating func showRegistration(_ registration: RepositoryRunnerReport?, vmError: String? = nil) {
+            if let registration, registration.isUnlinked && registration.registeredCount > 0 {
+                labels.append("Removing…")
+            }
+            error = registration?.errorMessage ?? vmError
+        }
+    }
+
+    var repositoryRows: [RepositoryRow] {
+        guard let github else { return [] }
+        let owner = selectedOwner
+        let query = self.query
+        func matches(_ name: String) -> Bool {
+            (owner.isEmpty || name.hasPrefix(owner + "/")) && (query.isEmpty || name.localizedStandardContains(query))
+        }
+        let statuses = Dictionary(github.runnerStatuses.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let vmErrors = publicRepositoryErrors
+        let selected = selection
+        var rows: [RepositoryRow] = []
+        for repository in repositories where matches(repository.fullName) {
+            let id = repository.id
+            var row = RepositoryRow(id: id, name: repository.fullName, selected: selected.contains(id))
+            if scope == .other {
+                row.labels.append(repository.visibility == "internal" ? "Internal" : "Visibility unverified")
+            }
+            if github.changedVisibility.contains(id) {
+                row.labels.append("Visibility changed")
+                if scope != .other {
+                    row.guidance = "Deselect and save, then select again to authorize jobs."
+                }
+            }
+            row.showRegistration(statuses[id], vmError: row.selected == true ? vmErrors[id] : nil)
+            rows.append(row)
+        }
+        for status in unlisted where matches(status.fullName) {
+            var row = RepositoryRow(id: status.id, name: status.fullName, selected: nil)
+            row.showRegistration(status)
+            rows.append(row)
+        }
+        return rows
+    }
+
     var needsPublicVM: Bool {
         guard scope == .publicRunners, !selection.isEmpty, let publicRunners else { return false }
         return publicRunners.allSatisfy { $0.details?.vmCount == 0 }
@@ -288,7 +342,7 @@ final class OverviewModel: PaneSaving {
     var publicRepositoryErrors: [Int: String] {
         guard scope == .publicRunners, let publicRunners else { return [:] }
         var errors: [Int: String] = [:]
-        for runner in publicRunners where runner.details?.vmCount != 0 {
+        for runner in publicRunners where runner.state != .offline && runner.details?.vmCount != 0 {
             for repository in runner.details?.repositories ?? [] {
                 if let error = repository.error { errors[repository.id] = error }
             }
@@ -387,6 +441,17 @@ final class OverviewModel: PaneSaving {
             draft?.jobOptions[kind] = newValue == jobOptions?[kind] ? nil : newValue
             draft?.jobOptionsError = nil
         }
+    }
+
+    func updateJobOption(_ entry: HostJobOptions.Entry, in kind: HostJobOptions.Kind) {
+        var rows = self[jobOptions: kind]
+        if let index = rows.firstIndex(where: { $0.id == entry.id }) {
+            rows[index].name = entry.name
+            rows[index].value = entry.value
+        } else {
+            rows.append(entry)
+        }
+        self[jobOptions: kind] = rows
     }
 
     var showsSave: Bool {

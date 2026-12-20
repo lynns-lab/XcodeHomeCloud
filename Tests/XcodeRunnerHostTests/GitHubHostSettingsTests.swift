@@ -1873,7 +1873,19 @@ struct GitHubHostSettingsTests {
             path: "/repos/owner/Unlinked/actions/runners",
             body: #"{"runners":[{"id":7,"name":"existing","status":"online","busy":false,"labels":[]}]}"#
         )
-        let transport = GitHubTestTransport(listing + listing + [
+        var replies = listing
+        if visibility == "private" {
+            let busy = GitHubTestTransport.Reply(
+                path: "/repos/owner/Unlinked/actions/runners",
+                body: #"{"runners":[{"id":7,"name":"existing","status":"online","busy":true,"labels":[]}]}"#
+            )
+            replies += listing + [busy, busy, .init(path: "/user/installations", body: #"{"installations":[]}"#)]
+        } else if visibility == "public" {
+            replies += listing + [
+                runners, runners, .init(path: "/repos/owner/Unlinked/actions/runners/7", body: #"{"message":"Access denied"}"#, status: 403),
+            ]
+        }
+        let transport = GitHubTestTransport(replies + listing + [
             runners, runners, .init(path: "/repos/owner/Unlinked/actions/runners/7", body: "", status: 204),
         ] + (staysSelected ? listing + listing : []))
         let client = await transport.client
@@ -1893,6 +1905,31 @@ struct GitHubHostSettingsTests {
         }
 
         await model.restore()
+        let settings = HostSettingsModel(installation: installation, github: model,
+            management: HostManagement(store: MemorySecretStore(), name: "Manager", advertises: false),
+            managedMacs: PairedMacs(store: MemorySecretStore(), name: "Manager", role: .manager, browses: false),
+            installedXcodes: { [] })
+        let panes = try #require(serviceWindow(settings).panes)
+        if visibility == "private" {
+            await model.synchronize()
+            let pane = panes.repositories(.privateRunners)
+            let row = try #require(pane.repositoryRows.first)
+            #expect(row.selected == false && row.status == "Removing…")
+            await model.reloadRepositories()
+            #expect(pane.repositoryRows.isEmpty)
+            let unlisted = try #require(panes.repositories(.other).repositoryRows.first)
+            #expect(unlisted.id == row.id && unlisted.selected == nil && unlisted.status == "Removing…")
+        } else if visibility == "public" {
+            model.applyRepositorySelection(nil)
+            try await waitUntil { !model.isSavingSelection }
+            let pane = panes.repositories(.publicRunners)
+            let row = try #require(pane.repositoryRows.first)
+            let problem = try #require(model.runnerStatuses.first?.errorMessage)
+            #expect(problem.contains("Access denied"))
+            #expect(row.details.contains { $0.contains("Deselect and save") })
+            #expect(row.details.contains(problem))
+            #expect(!pane.repositoryMessages.contains(problem) && pane.canRetryRegistration)
+        }
         await model.synchronize()
         #expect(await transport.requests.last?.httpMethod == "DELETE")
         #expect(try RunnerDirectory(url: directory).isRemoved())

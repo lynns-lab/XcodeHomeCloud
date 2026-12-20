@@ -194,45 +194,36 @@ private struct RepositoryList: View {
     let window: DashboardWindowModel
 
     var body: some View {
-        let owner = model.selectedOwner
-        let query = model.query
-        let matches = { (name: String) in
-            (owner.isEmpty || name.hasPrefix(owner + "/")) && (query.isEmpty || name.localizedStandardContains(query))
-        }
-        let repositories = model.repositories.filter { matches($0.fullName) }
-        let unlisted = model.unlisted.filter { matches($0.fullName) }
-        let statuses = Dictionary(github.runnerStatuses.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-        let vmErrors = model.publicRepositoryErrors
-        let selection = model.selection
+        let rows = model.repositoryRows
         Form {
             Section {
-                ForEach(repositories) { repository in
-                    let id = repository.id
-                    LabeledContent(repository.fullName) {
-                        if github.changedVisibility.contains(id) {
-                            StatusDetails(title: "Visibility changed", messages: [
-                                "Deselect and save, then select again to authorize jobs."
-                            ])
-                        } else if let error = statuses[id]?.errorMessage ?? (selection.contains(id) ? vmErrors[id] : nil) {
-                            StatusDetails(title: error, messages: [error])
-                        } else if model.scope == .other && repository.visibility != "internal" {
-                            Text("Visibility unverified")
+                ForEach(rows) { row in
+                    LabeledContent(row.name) {
+                        if let error = row.warning {
+                            Image(systemName: "exclamationmark.triangle")
+                                .foregroundStyle(.orange)
+                                .accessibilityLabel(error)
+                                .help(error)
                         }
-                        Toggle(repository.fullName, isOn: Binding(
-                            get: { selection.contains(id) },
-                            set: { if $0 { model.selection.insert(id) } else { model.selection.remove(id) } }
-                        ))
-                        .toggleStyle(.switch)
-                        .labelsHidden()
-                        .disabled(model.connection != nil || model.isSavingRepositories || github.isSavingSelection || github.accountLogin == nil)
-                    }
-                }
-                ForEach(unlisted) { status in
-                    LabeledContent(status.fullName) {
-                        if let error = status.errorMessage { StatusDetails(title: error, messages: [error]) }
+                        if let status = row.status {
+                            if row.details.isEmpty { Text(status) }
+                            else { StatusDetails(title: status, messages: row.details) }
+                        }
+                        if let selected = row.selected {
+                            Toggle(row.name, isOn: Binding(
+                                get: { selected },
+                                set: { if $0 { model.selection.insert(row.id) } else { model.selection.remove(row.id) } }
+                            ))
+                            .toggleStyle(.switch)
+                            .labelsHidden()
+                            .disabled(model.connection != nil || model.isSavingRepositories || github.isSavingSelection || github.accountLogin == nil)
+                        }
                     }
                 }
             } footer: {
+                if model.scope == .other, rows.contains(where: { $0.selected != nil }) {
+                    Text("Selecting a repository here shows its runs in Runs, but its jobs won’t run on your Macs.")
+                }
                 if github.accountLogin == nil {
                     Button("Connect GitHub in General…") { window.pane = .settings(.general) }
                 } else if model.showsRetryRegistration && model.repositoryMessages.isEmpty {
@@ -243,8 +234,8 @@ private struct RepositoryList: View {
         }
         .formStyle(.grouped)
         .overlay {
-            if repositories.isEmpty && unlisted.isEmpty {
-                if !query.isEmpty || !owner.isEmpty {
+            if rows.isEmpty {
+                if !model.query.isEmpty || !model.selectedOwner.isEmpty {
                     ContentUnavailableView("No Matching Repositories", systemImage: "magnifyingglass")
                 } else if !github.isLoadingRepositories && !model.manager.isWaitingForGitHub && model.repositoryMessages.isEmpty {
                     ContentUnavailableView("No Repositories", systemImage: "folder")
@@ -382,7 +373,7 @@ private struct JobOptionsSection: View {
             Text("Use only nonsecret values.").foregroundStyle(.secondary).padding()
         }
         .sheet(item: $model.editingOption) { entry in
-            JobOptionEditor(entry: entry, kind: kind, rows: rows)
+            JobOptionEditor(entry: entry, kind: kind, model: model)
         }
     }
 }
@@ -390,18 +381,18 @@ private struct JobOptionsSection: View {
 private struct JobOptionEditor: View {
     @State var entry: HostJobOptions.Entry
     let kind: HostJobOptions.Kind
-    @Binding var rows: [HostJobOptions.Entry]
+    let model: OverviewModel
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
-        let index = rows.firstIndex { $0.id == entry.id }
+        let editing = model[jobOptions: kind].contains { $0.id == entry.id }
         Form {
             Section {
                 TextField("Name", text: $entry.name)
                 TextField("Value", text: $entry.value, axis: .vertical).lineLimit(1...6)
             } header: {
                 let name = kind == .buildSettings ? "Build Setting" : "Environment Variable"
-                Text(index == nil ? "Add " + name : "Edit " + name)
+                Text(editing ? "Edit " + name : "Add " + name)
             }
         }
         .formStyle(.grouped)
@@ -412,8 +403,7 @@ private struct JobOptionEditor: View {
             }
             ToolbarItem(placement: .confirmationAction) {
                 Button("Done") {
-                    if let index { rows[index] = entry }
-                    else { rows.append(entry) }
+                    model.updateJobOption(entry, in: kind)
                     dismiss()
                 }
             }
