@@ -2193,8 +2193,17 @@ struct GitHubHostSettingsTests {
         #expect(model.selectableRepositories == [repository])
         #expect(model.selectedRepositoryIDs == [repository.id])
         model.selectedRepositoryIDs = []
-        try model.saveSelection(model.selectedRepositoryIDs)
+        let stale = RepositoryEdits(scope: .other, login: "previous", added: [], removed: [repository.id])
+        model.applyRepositorySelection(stale)
+        #expect(model.report.errorMessage?.contains("Could not save the repository selection") == true)
+        let removal = RepositoryEdits(scope: .other, login: "owner", added: [], removed: [repository.id])
+        model.applyRepositorySelection(removal)
+        try await waitUntil { !model.isSavingSelection }
         #expect(try GitHubHostConfiguration.load(from: record).repositories.isEmpty)
+        let message = try #require(model.report.errorMessage)
+        #expect(!message.contains("Could not save the repository selection"))
+        #expect(message.contains("Network unavailable"))
+        #expect(message.contains(GitHubReport.pendingRegistration))
     }
 
     @Test func applyingLocalLimitPreservesRegistrationSelectionWhileSignedOut() async throws {

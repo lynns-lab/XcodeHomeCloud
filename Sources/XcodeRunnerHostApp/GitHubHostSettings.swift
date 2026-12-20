@@ -142,6 +142,7 @@ final class GitHubHostSettings {
             clearActionReads()
             if oldValue?.id != account?.id {
                 clearQueueReads()
+                listingError = nil
                 registrationError = nil
                 selectedRepositoryIDs = savedRepositoryIDs
             }
@@ -158,12 +159,13 @@ final class GitHubHostSettings {
     private(set) var deviceAuthorization: GitHubDeviceAuthorization?
     private var packageAccessError: String?
     private var actionError: String?
+    private var listingError: String?
     private var registrationError: String?
 
-    // A listing can fail or recover independently while a registration still needs a retry.
+    // Listing, saving and registering can fail and recover independently.
     var errorMessage: String? {
-        if let actionError, let registrationError { return actionError + "\n" + registrationError }
-        return actionError ?? registrationError
+        let messages = [listingError, actionError, registrationError].compactMap { $0 }
+        return messages.isEmpty ? nil : messages.joined(separator: "\n")
     }
 
     private(set) var isConnecting = false
@@ -432,6 +434,7 @@ final class GitHubHostSettings {
         guard canReloadRepositories else { return }
         if account == nil {
             readConfiguration()
+            listingError = nil
             actionError = nil
             await restoreAccount()
             return
@@ -454,13 +457,14 @@ final class GitHubHostSettings {
         } catch is CancellationError {
         } catch {
             await clearInvalidAccount(after: error)
-            actionError = "Could not load repositories: " + error.localizedDescription
+            listingError = "Could not load repositories: " + error.localizedDescription
         }
     }
 
     /// Shows what GitHub listed for the app's installations.
     private func show(_ access: GitHubAppAccess, generation: Int) {
         let previous = report
+        listingError = nil
         actionError = packageAccessError
         listingGeneration = generation
         appAccess = access
@@ -527,6 +531,7 @@ final class GitHubHostSettings {
             }
             next.unlinkedRepositories = unlinked.values.sorted { $0.id < $1.id }
         }
+        actionError = packageAccessError
         for id in Array(queueReads.keys) where !selectedIDs.contains(id) {
             queueReads.removeValue(forKey: id)?.task.cancel()
         }
@@ -619,7 +624,7 @@ final class GitHubHostSettings {
             return "Repository selection was saved. Runner registration changes will resume when XcodeHomeRunner restarts."
         }
         let problems = runnerStatuses.compactMap(\.errorMessage)
-        let messages = [errorMessage].compactMap { $0 } + problems
+        let messages = [actionError, registrationError].compactMap { $0 } + problems
         return messages.isEmpty ? nil : messages.joined(separator: "\n")
     }
 
