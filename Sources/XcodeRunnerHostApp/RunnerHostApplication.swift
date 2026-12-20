@@ -134,7 +134,11 @@ public enum RunnerHostApplication {
                             let error = NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
                             throw ValidationError("Could not throttle deletion I/O: \(error.localizedDescription)")
                         }
-                        try CompilationCacheMaintenance(directory: URL(filePath: cache)).deleteStaged()
+                        let storage = try HostInstallation().storage()
+                        guard let storage, storage.compilationCacheDirectory.path == cache else {
+                            throw ValidationError("The active compilation cache changed.")
+                        }
+                        try CompilationCacheMaintenance(directory: storage.compilationCacheDirectory, storage: storage).deleteStaged()
                         Darwin.exit(EXIT_SUCCESS)
                     } catch {
                         CompilationCacheMaintenance.log("Cache deletion helper failed (1 error): \(error.localizedDescription).")
@@ -696,7 +700,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
                     }
                 }
                 let cache = storage.compilationCacheDirectory
-                let maintenance = CompilationCacheMaintenance(directory: cache)
+                let maintenance = CompilationCacheMaintenance(directory: cache, storage: storage)
                 compilationCacheMaintenance = Task {
                     async let staging: Void = maintenance.watchForObsoleteGenerations()
                     async let deletion: Void = deleteObsoleteCompilationCache(in: cache)

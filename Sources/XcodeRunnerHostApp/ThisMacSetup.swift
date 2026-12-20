@@ -166,20 +166,31 @@ final class ThisMacSetup {
     /// LaunchAgent, and starts the service. It needs no administrator.
     static func runInstaller(on disk: RunnerDisk?) async throws {
         guard let installer else { throw HostSettingsError("This copy of XcodeHomeRunner has no installer.") }
+        let installation = HostInstallation()
+        var created: HostInstallation.Storage?
         var arguments = [installer.path, Bundle.main.bundleURL.path]
         if let disk {
             let directory = try await disk.prepare()
-            try await HostInstallation().initializeStorage(on: disk.uuid, at: directory)
+            created = try await installation.initializeStorage(on: disk.uuid, at: directory)
             arguments.append(directory.path)
         }
-        let result = try await Subprocess.run(
-            .path("/bin/bash"),
-            arguments: .init(arguments),
-            output: .discarded, error: .string(limit: 8192)
-        )
-        guard result.terminationStatus.isSuccess else {
-            let reason = result.standardError.trimmingCharacters(in: .whitespacesAndNewlines)
-            throw HostSettingsError("The installer failed\(reason.isEmpty ? "." : ": \(reason)")")
+        do {
+            let result = try await Subprocess.run(
+                .path("/bin/bash"),
+                arguments: .init(arguments),
+                output: .discarded, error: .string(limit: 8192)
+            )
+            guard result.terminationStatus.isSuccess else {
+                let reason = result.standardError.trimmingCharacters(in: .whitespacesAndNewlines)
+                throw HostSettingsError("The installer failed\(reason.isEmpty ? "." : ": \(reason)")")
+            }
+        } catch {
+            if let created, !HostControl.runsHost {
+                let failure = error
+                do { try installation.discardInitialSelection(created) }
+                catch { throw HostSettingsError("\(failure.localizedDescription) Could not clear the storage selection: \(error.localizedDescription)") }
+            }
+            throw error
         }
         DashboardLogin.retireLoginItemForHost()
     }

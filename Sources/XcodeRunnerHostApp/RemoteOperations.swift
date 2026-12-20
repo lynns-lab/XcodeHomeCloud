@@ -372,8 +372,8 @@ final class RemoteOperations {
                 // Git working copies may borrow objects by absolute path. A storage move needs a new workspace.
                 let identity = [key, operation.directory, build.projectArgument].joined(separator: "\0")
                 let packageKey = SHA256.hash(data: Data(identity.utf8)).map { String(format: "%02x", $0) }.joined()
-                hostEnvironment["XCODE_RUNNER_PACKAGE_WORKSPACES"] = storage.directory
-                    .appending(path: "RemotePackages/" + packageKey).path(percentEncoded: false)
+                hostEnvironment["XCODE_RUNNER_PACKAGE_WORKSPACES"] = storage.remotePackagesDirectory
+                    .appending(path: packageKey).path(percentEncoded: false)
                 arguments = [build.action.rawValue, "--output-directory=\(folders.output.url.path(percentEncoded: false))"]
                     + (slot.map { ["--reserved-slot=\($0.descriptor)"] } ?? []) + build.arguments
             }
@@ -552,6 +552,8 @@ final class RemoteOperations {
 
     func recoverLeftovers() async {
         guard let storage else { return }
+        do { try await Self.requireStorage(storage) }
+        catch { return }
         await operationStorage.recover(in: storage)
     }
 

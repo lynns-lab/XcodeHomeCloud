@@ -12,10 +12,12 @@ package struct CompilationCacheMaintenance: Sendable {
     private static let logger = Logger(subsystem: "lynnpd.xcodehomerunner", category: "Compilation cache")
 
     let directory: URL
+    private let storage: HostInstallation.Storage?
     private let report: @Sendable (String) -> Void
 
-    package init(directory: URL, report: @escaping @Sendable (String) -> Void = CompilationCacheMaintenance.log) {
+    package init(directory: URL, storage: HostInstallation.Storage? = nil, report: @escaping @Sendable (String) -> Void = CompilationCacheMaintenance.log) {
         self.directory = directory
+        self.storage = storage
         self.report = report
     }
 
@@ -139,6 +141,7 @@ package struct CompilationCacheMaintenance: Sendable {
         }
 
         func rescan() throws {
+            try storage?.checkSelectedVolume()
             let directory = resolvedDirectory
             if stream == nil || watchedDirectory != directory {
                 stopWatching()
@@ -214,6 +217,7 @@ package struct CompilationCacheMaintenance: Sendable {
             }
         }
         do {
+            try storage?.checkSelectedVolume()
             guard let root = try Directory.open(directory.path),
                   let location = try root.open(namespace),
                   let builtin = try location.open("builtin"),
@@ -254,6 +258,7 @@ package struct CompilationCacheMaintenance: Sendable {
 
     /// The service calls this in its deletion helper, which can be interrupted between or during removals.
     package func deleteStaged() throws {
+        try storage?.checkSelectedVolume()
         guard let root = try Directory.open(resolvedDirectory.path) else { return }
         do {
             try root.withDirectoryLock(LOCK_SH | LOCK_NB) {

@@ -8,8 +8,10 @@ extension HostInstallation {
         environment: [String: String] = ProcessInfo.processInfo.environment
     ) throws -> (storage: Storage, poolDirectory: URL, buildServiceExecutableURL: URL?, developerDirectory: URL?, hostRoot: URL, jobOptions: ParameterStore.Snapshot, isWorkflow: Bool, usesPackageAccess: Bool)? {
         guard let hosted = try hostedLocations(environment) else { return nil }
+        let storage = Storage(directory: hosted.storageDirectory, volumeUUID: environment["XCODE_RUNNER_HOST_STORAGE_UUID"])
+        try storage.checkSelectedVolume()
         return (
-            Storage(directory: hosted.storageDirectory),
+            storage,
             hosted.poolDirectory,
             try buildServiceExecutableURL(hostRoot: hosted.hostRoot),
             try developerDirectory(hostRoot: hosted.hostRoot),

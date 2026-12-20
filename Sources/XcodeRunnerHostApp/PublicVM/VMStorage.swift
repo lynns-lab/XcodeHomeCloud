@@ -15,7 +15,8 @@ final class VMStorage {
         init(_ url: URL, new: Bool = false) throws {
             directory = new ? url.standardizedFileURL : url.standardizedFileURL.resolvingSymlinksInPath()
             let existing = new ? directory.deletingLastPathComponent() : directory
-            volume = try HostInstallation.Storage.protectedVolume(containing: existing)
+            do { volume = try HostInstallation.Storage.protectedVolume(containing: existing) }
+            catch let error as HostInstallation.ConfigurationError { throw HostSettingsError(error.localizedDescription) }
             if new { inode = nil }
             else {
                 var identity = stat()

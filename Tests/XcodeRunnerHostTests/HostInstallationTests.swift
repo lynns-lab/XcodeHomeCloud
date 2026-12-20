@@ -3,7 +3,6 @@ import Foundation
 import ParameterStoreKit
 import Synchronization
 import Testing
-import XcodeRunnerHostProtocol
 import XcodeRunnerKit
 @testable import XcodeRunnerHostApp
 @testable import XcodeRunnerHostSupport
@@ -262,18 +261,21 @@ struct HostInstallationTests {
         let uuid = try #require(directory.resourceValues(forKeys: [.volumeUUIDStringKey]).volumeUUIDString)
         let other = UUID().uuidString
         await #expect(throws: HostInstallation.ConfigurationError.self) {
-            try await installation.initializeStorage(on: other, at: directory)
+            _ = try await installation.initializeStorage(on: other, at: directory)
         }
         #expect(try installation.storage() == nil)
         let work = directory.appending(path: "Work")
         try FileManager.default.createSymbolicLink(at: work, withDestinationURL: root)
-        await #expect(throws: HostSettingsError.self) { try await installation.initializeStorage(on: uuid, at: directory) }
+        await #expect(throws: HostInstallation.ConfigurationError.self) { _ = try await installation.initializeStorage(on: uuid, at: directory) }
         try FileManager.default.removeItem(at: work)
         let pending = HostInstallation(homeDirectory: root.appending(path: "Pending"))
         _ = try await pending.requestStorageDirectory(root)
         await #expect(throws: HostInstallation.ConfigurationError.self) {
-            try await pending.initializeStorage(on: uuid, at: directory)
+            _ = try await pending.initializeStorage(on: uuid, at: directory)
         }
+        let initial = try await installation.initializeStorage(on: uuid, at: directory)
+        try installation.discardInitialSelection(#require(initial))
+        #expect(try installation.storage() == nil)
         try await installation.initializeStorage(on: uuid, at: directory)
         let saved = try await installation.prepareStorageForLaunch()
         #expect(try saved.directory == directory.compilerCanonicalURL())
@@ -282,6 +284,8 @@ struct HostInstallationTests {
         let original = try String(contentsOf: record, encoding: .utf8)
         try Data(original.replacingOccurrences(of: uuid, with: other).utf8).write(to: record)
         let replaced = try #require(try installation.storage())
+        let maintenance = CompilationCacheMaintenance(directory: replaced.compilationCacheDirectory, storage: replaced)
+        #expect(throws: HostInstallation.ConfigurationError.self) { try maintenance.deleteStaged() }
         #expect(throws: HostInstallation.ConfigurationError.self) { try installation.runnerDirectories() }
         #expect(throws: HostInstallation.ConfigurationError.self) { try installation.runnerDirectories(for: replaced) }
         await #expect(throws: HostInstallation.ConfigurationError.self) {

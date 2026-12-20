@@ -314,7 +314,7 @@ struct BuildOptions: ParsableArguments {
             developerDirectory: developerDirectory.map(Self.url) ?? (inheritsXcode ? nil : host?.developerDirectory)
         )
         if let host, let cache {
-            let maintenance = CompilationCacheMaintenance(directory: host.storage.compilationCacheDirectory)
+            let maintenance = CompilationCacheMaintenance(directory: host.storage.compilationCacheDirectory, storage: host.storage)
             runner.prepareHostedCompilationCache = { await maintenance.stageBeforeBuild(cache.directory) }
         }
         runner.removesImplicitDerivedData = action == .test || action == .testWithoutBuilding
