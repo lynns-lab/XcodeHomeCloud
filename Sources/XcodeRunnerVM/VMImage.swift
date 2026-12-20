@@ -58,7 +58,8 @@ extension VZMacOSRestoreImage {
         try requirements.hardwareModel.dataRepresentation.write(to: root.appending(path: "HardwareModel"), options: .withoutOverwriting)
         try platform.machineIdentifier.dataRepresentation.write(to: root.appending(path: "MachineID"), options: .withoutOverwriting)
         // Keep the space for builds independent of the selected runtimes. ASIF allocates blocks on write.
-        let blocks = 128 * 1024 * 1024 * 1024 / 4096 + (runtimeBytes + 4095) / 4096
+        let gibibyte = 1024 * 1024 * 1024
+        let blocks = (128 + (runtimeBytes + gibibyte - 1) / gibibyte) * (gibibyte / 4096)
         let disk = try DiskImage(creating: .asif(url: system, blockCount: blocks, blockSize: .bytes4096))
         let machine = try makeMachine(platform: platform, disks: [disk], bootstrapMAC: .randomLocallyAdministered())
         let installer = VZMacOSInstaller(virtualMachine: machine, restoringFromImageAt: image.url)

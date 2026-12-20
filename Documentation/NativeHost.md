@@ -4,7 +4,11 @@
 
 ## Install
 
-Copy the signed XcodeHomeRunner.app to the Mac you’ll use as a manager or runner. In the folder containing the app, run the installer as the runner account.
+Open the signed XcodeHomeRunner.app on the Mac you want to add. In **General → This Mac** or **Add Runner**, choose **Runner storage** and click **Set Up as a Runner…**. Leave **Internal Storage** selected to use your Library folder or choose a connected, writable APFS volume. Setup creates a private XcodeRunnerKit folder at the root of the selected volume. If necessary, macOS asks for administrator access to enable ownership across that volume and protect its top-level folders from replacement by other accounts.
+
+The selected location holds job files, Xcode builds, the compilation cache and new public VM images. You can specify a different image folder during VM setup. Existing installations keep their saved locations. Keep an external disk connected while the runner is in use.
+
+To install from Terminal, run the installer as the runner account in the folder containing the app.
 
 ```sh
 bash XcodeHomeRunner.app/Contents/Resources/HostSetup/install-runner-host.sh XcodeHomeRunner.app

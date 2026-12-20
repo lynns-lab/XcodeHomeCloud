@@ -2551,7 +2551,10 @@ struct HostPairingTests {
         // The service that the installer starts on this Mac, which answers once it is installed.
         let thisMac = managedMac(at: root)
         var isInstalled = false
-        let setup = ThisMacSetup(install: { isInstalled = true }, pairing: { request in
+        let setup = ThisMacSetup(install: { disk in
+            #expect(disk == nil)
+            isInstalled = true
+        }, pairing: { request in
             guard isInstalled else { throw HostSettingsError("This Mac has no service.") }
             return try await thisMac.answer(pairing: request)
         }, hasHost: { isInstalled })
@@ -4264,6 +4267,35 @@ struct HostPairingTests {
         }
         relocking.cancel()
         try await relocking.value
+    }
+
+    @Test func runnerStorageKeepsTheChosenDiskAndRejectsAMissingMount() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let disk = RunnerDisk(mount: root.appending(path: "External Disk"), uuid: UUID().uuidString)
+        var requested: RunnerDisk?
+        let setup = ThisMacSetup(install: { selected in
+            requested = selected
+            _ = try await selected?.prepare()
+        }, hasHost: { false })
+        setup.selectedDisk = disk
+        setup.start()
+        try await waitUntil { if case .failed = setup.phase { return true }; return false }
+        #expect(requested == disk)
+        #expect(!FileManager.default.fileExists(atPath: disk.directory.path))
+
+        for destination in [nil, disk.directory] {
+            let host = HostInstallation(homeDirectory: root.appending(path: UUID().uuidString))
+            let storage = try host.initializeStorage(at: destination)
+            let expected = (destination ?? host.defaultStorageDirectory).resolvingSymlinksInPath()
+            let image = try VMStorage.createImageDirectory(at: nil, storage: storage.directory)
+            #expect(image.deletingLastPathComponent().path == expected.path)
+            #expect(storage.compilationCacheDirectory.deletingLastPathComponent().resolvingSymlinksInPath().path == expected.path)
+        }
+        #expect(throws: HostSettingsError.self) { try VMStorage.createImageDirectory(at: nil, storage: nil) }
+        let explicit = root.appending(path: "Separate VM")
+        let created = try VMStorage.createImageDirectory(at: explicit.path, storage: nil)
+        #expect(created.path == explicit.resolvingSymlinksInPath().path)
     }
 
     @Test func publicStorageSwitchesOnlyAfterVerifyingTheCopiedTemplate() async throws {

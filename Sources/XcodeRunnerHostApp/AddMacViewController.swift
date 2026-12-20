@@ -121,6 +121,22 @@ struct ThisMacSetupRow: View {
         Group {
             switch setup.phase {
             case .offered, .failed:
+                if setup.canChooseDisk {
+                    @Bindable var setup = setup
+                    Picker("Runner storage", selection: $setup.selectedDisk) {
+                        Text("Internal Storage").tag(nil as RunnerDisk?)
+                        ForEach(setup.disks, id: \.self) { disk in
+                            Text(disk.mount.lastPathComponent).tag(Optional(disk))
+                        }
+                        if let selected = setup.selectedDisk, !setup.disks.contains(selected) {
+                            Text("\(selected.mount.lastPathComponent) (Disconnected)").tag(Optional(selected))
+                        }
+                    }
+                    Text("Job files, Xcode build caches and new VM images share this location. External disks must use APFS.")
+                        .font(.callout).foregroundStyle(.secondary)
+                } else if let saved = setup.savedDirectory {
+                    LabeledContent("Runner storage", value: saved.path)
+                }
                 LabeledContent(HostPane.macName) {
                     if case .failed(let message) = setup.phase {
                         StatusDetails(title: "Setup failed", messages: [message])
@@ -150,12 +166,26 @@ struct ThisMacSetupRow: View {
                 Text("This Mac is paired with a manager.").foregroundStyle(.secondary)
             }
         }
+        .task { await setup.refreshDisks() }
+        .task {
+            for await _ in NSWorkspace.shared.notificationCenter.notifications(named: NSWorkspace.didMountNotification).map({ _ in () }) {
+                await setup.refreshDisks()
+            }
+        }
+        .task {
+            for await _ in NSWorkspace.shared.notificationCenter.notifications(named: NSWorkspace.didUnmountNotification).map({ _ in () }) {
+                await setup.refreshDisks()
+            }
+        }
         .onAppear { setup.sectionAppeared() }
         .onDisappear { setup.sectionDisappeared() }
         .confirmationDialog("Set up \(HostPane.macName) as a runner?", isPresented: $isConfirming) {
             Button("Set Up") { setup.start() }
         } message: {
-            Text("Setup installs the XcodeHomeRunner service in ~/Applications and starts it at login. It keeps this Mac awake while you’re logged in and stores job data in your Library folder. After pairing, the manager can run jobs on this Mac.")
+            Text("Setup installs XcodeHomeRunner in ~/Applications, starts it at login and keeps this Mac awake while you’re logged in. After pairing, the manager can run jobs on this Mac.")
+            if setup.canChooseDisk, let disk = setup.selectedDisk {
+                Text("Setup uses \(disk.directory.path). If needed, it enables ownership for the entire volume and prevents other accounts from replacing folders at its root. macOS may ask for administrator access.")
+            }
         }
     }
 }

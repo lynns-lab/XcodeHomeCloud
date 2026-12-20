@@ -7,7 +7,7 @@ import XcodeRunnerHostSupport
 /// The service command identifies the installation. The selected disks can move independently of it.
 @MainActor @Observable
 final class VMStorage {
-    private struct Location: Codable, Equatable, Sendable {
+    nonisolated private struct Location: Codable, Equatable, Sendable {
         let directory: URL
         let volume: String
         let inode: UInt64?
@@ -50,6 +50,10 @@ final class VMStorage {
                 throw HostSettingsError("The selected folder or volume for \(directory.path) is no longer mounted.")
             }
         }
+    }
+
+    nonisolated static func checkFolder(_ directory: URL) throws {
+        _ = try Location(directory)
     }
 
     private struct Selection: Codable {
@@ -100,6 +104,12 @@ final class VMStorage {
         let requested = url.standardizedFileURL
         let parent = requested.deletingLastPathComponent().resolvingSymlinksInPath()
         return parent.appending(component: requested.lastPathComponent, directoryHint: .isDirectory)
+    }
+
+    static func createImageDirectory(at path: String?, storage: URL?) throws -> URL {
+        if let path { return try createImageDirectory(URL(filePath: path, directoryHint: .isDirectory)) }
+        guard let storage else { throw HostSettingsError("Wait for runner storage or choose an image folder.") }
+        return try createImageDirectory(storage.appending(path: "PublicVM-\(UUID())"))
     }
 
     @discardableResult

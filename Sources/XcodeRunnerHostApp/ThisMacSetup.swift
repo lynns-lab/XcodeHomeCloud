@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import Observation
 import Subprocess
@@ -22,12 +23,25 @@ final class ThisMacSetup {
 
     /// Whether this setup installed the service.
     private var isInstalled = false
+    var selectedDisk: RunnerDisk?
+    private(set) var disks: [RunnerDisk] = []
+    private(set) var savedDirectory: URL?
+    var canChooseDisk: Bool { !isInstalled && savedDirectory == nil && !hasHost() }
+
+    func refreshDisks() async {
+        do {
+            savedDirectory = try HostInstallation().storage()?.directory
+            if canChooseDisk { disks = await RunnerDisk.available() }
+        } catch {
+            phase = .failed(error.localizedDescription)
+        }
+    }
 
     private(set) var phase: Phase
     @ObservationIgnored var didInstall: (@MainActor () -> Void)?
     private let updates = RefreshTask()
     @ObservationIgnored private var visibleSections = 0
-    private let install: @MainActor () async throws -> Void
+    private let install: @MainActor (RunnerDisk?) async throws -> Void
     private let pairing: @MainActor (HostPairingRequest) async throws -> HostPairingReport
     private let hasHost: @MainActor () -> Bool
 
@@ -36,7 +50,7 @@ final class ThisMacSetup {
     ///   - pairing: Asks the local service about its pairings, or to change them.
     ///   - hasHost: Whether the service is installed, including installations made while the sheet was open.
     init(
-        install: @escaping @MainActor () async throws -> Void = ThisMacSetup.runInstaller,
+        install: @escaping @MainActor (RunnerDisk?) async throws -> Void = ThisMacSetup.runInstaller,
         pairing: @escaping @MainActor (HostPairingRequest) async throws -> HostPairingReport = { try await HostControl.pairing($0) },
         hasHost: @escaping @MainActor () -> Bool = { HostControl.runsHost }
     ) {
@@ -70,7 +84,7 @@ final class ThisMacSetup {
             do {
                 // Reinstalling would stop the service and its active jobs.
                 if !isInstalled, !hasHost() {
-                    try await install()
+                    try await install(canChooseDisk ? selectedDisk : nil)
                     didInstall?()
                 }
                 isInstalled = true
@@ -149,11 +163,16 @@ final class ThisMacSetup {
 
     /// Runs the installer in this app, which copies the app to the person's Applications folder, writes the service's
     /// LaunchAgent, and starts the service. It needs no administrator.
-    static func runInstaller() async throws {
+    static func runInstaller(on disk: RunnerDisk?) async throws {
         guard let installer else { throw HostSettingsError("This copy of XcodeHomeRunner has no installer.") }
+        var arguments = [installer.path, Bundle.main.bundleURL.path]
+        if let disk {
+            let directory = try await disk.prepare()
+            arguments.append(directory.path)
+        }
         let result = try await Subprocess.run(
             .path("/bin/bash"),
-            arguments: [installer.path(percentEncoded: false), Bundle.main.bundleURL.path(percentEncoded: false)],
+            arguments: .init(arguments),
             output: .discarded, error: .string(limit: 8192)
         )
         guard result.terminationStatus.isSuccess else {
@@ -161,5 +180,74 @@ final class ThisMacSetup {
             throw HostSettingsError("The installer failed\(reason.isEmpty ? "." : ": \(reason)")")
         }
         DashboardLogin.retireLoginItemForHost()
+    }
+}
+
+/// The volume identity must survive a disconnect while the confirmation dialog is open.
+struct RunnerDisk: Hashable, Sendable {
+    let mount: URL
+    let uuid: String
+    var directory: URL { mount.appending(component: "XcodeRunnerKit", directoryHint: .isDirectory) }
+
+    static func mounted(at mount: URL) throws -> Self {
+        let url = URL(filePath: mount.path, directoryHint: .isDirectory)
+        let values = try url.resourceValues(forKeys: [.volumeUUIDStringKey, .volumeURLKey, .volumeIsInternalKey])
+        var fs = statfs()
+        guard let uuid = values.volumeUUIDString, values.volume?.path == url.path, values.volumeIsInternal == false,
+              statfs(url.path, &fs) == 0, fs.f_flags & UInt32(MNT_LOCAL | MNT_RDONLY) == UInt32(MNT_LOCAL),
+              withUnsafeBytes(of: fs.f_fstypename, { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }) == "apfs" else {
+            throw HostSettingsError("Choose a writable external APFS volume.")
+        }
+        return Self(mount: url, uuid: uuid)
+    }
+
+    @concurrent static func available() async -> [Self] {
+        let volumes = await RunnerVolume.mountedExternalVolumes(storageDirectory: nil)
+        return volumes?.compactMap { try? mounted(at: $0.mountPoint) } ?? []
+    }
+
+    @concurrent func prepare() async throws -> URL {
+        guard try Self.mounted(at: mount) == self else { throw HostSettingsError("Reconnect the selected disk.") }
+        var fs = statfs()
+        var root = stat()
+        guard statfs(mount.path, &fs) == 0, lstat(mount.path, &root) == 0 else {
+            throw POSIXError(.init(rawValue: errno) ?? .EIO)
+        }
+        let needsOwnership = fs.f_flags & UInt32(MNT_IGNORE_OWNERSHIP) != 0
+        let needsProtection = root.st_mode & 0o022 != 0 && root.st_mode & 0o1000 == 0
+        let needsFolder = !FileManager.default.fileExists(atPath: directory.path) && access(mount.path, W_OK) != 0
+        if needsOwnership || needsProtection || needsFolder {
+            // Hold the working directory on the selected volume across the privilege change.
+            let script = #"""
+            on run argv
+                set target to quoted form of (item 1 of argv)
+                set identity to quoted form of (item 2 of argv)
+                set owner to quoted form of (item 3 of argv)
+                set cmd to "set -eu; cd -P " & target & "; " & ¬
+                    "check() { /usr/sbin/diskutil info -plist . | /usr/bin/plutil -extract \"$1\" raw -; }; " & ¬
+                    "test \"$(check VolumeUUID)\" = " & identity & "; test \"$(check MountPoint)\" = \"$PWD\"; " & ¬
+                    "if [ \"$(check GlobalPermissionsEnabled)\" = false ]; then /usr/sbin/diskutil enableOwnership \"$PWD\"; fi; " & ¬
+                    "mode=$(/usr/bin/stat -f %Lp .); if [ $((0$mode & 022)) -gt 0 ] && [ $((0$mode & 01000)) -eq 0 ]; then /bin/chmod +t .; fi; " & ¬
+                    "if [ ! -e XcodeRunnerKit ]; then /bin/mkdir -m 700 XcodeRunnerKit; /usr/sbin/chown -h " & owner & " XcodeRunnerKit; fi"
+                do shell script cmd with administrator privileges with prompt "Prepare the selected volume for XcodeHomeRunner."
+            end run
+            """#
+            let result = try await Subprocess.run(
+                .path("/usr/bin/osascript"), arguments: .init(["-e", script, mount.path, uuid, String(geteuid())]),
+                output: .discarded, error: .string(limit: 2048)
+            )
+            guard result.terminationStatus.isSuccess else {
+                throw HostSettingsError("Setup couldn’t finish preparing \(mount.path). Check the disk’s ownership and permissions. \(result.standardError)")
+            }
+        }
+        guard try Self.mounted(at: mount) == self else { throw HostSettingsError("Reconnect the selected disk.") }
+        if mkdir(directory.path, 0o700) != 0, errno != EEXIST { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
+        var folder = stat()
+        guard lstat(directory.path, &folder) == 0, folder.st_mode & S_IFMT == S_IFDIR, folder.st_uid == geteuid(),
+              folder.st_dev == root.st_dev else {
+            throw HostSettingsError("Use a folder owned by this account at \(directory.path).")
+        }
+        try VMStorage.checkFolder(directory)
+        return directory
     }
 }
