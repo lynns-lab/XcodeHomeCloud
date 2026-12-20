@@ -33,6 +33,7 @@ package struct VMReport: Codable, Sendable {
     package var error: String?
     package var exitStatus: Int32?
     package var supportsClockResync: Bool?
+    package var supportsRelease: Bool?
     package var supportsReleaseRoutes: Bool?
 }
 
@@ -102,12 +103,13 @@ package struct VMWire: Sendable {
     private var network: VMNetworkPolicy?
     private var services: [VMEgress.Service] = []
     private var release: (repository: Int, policy: VMNetworkPolicy)?
-    private(set) var supportsReleaseRoutes = false
+    private var supportsPublishing = false
+    private var supportsReleaseRoutes = false
 
     func configure(repository: Int, policy: VMNetworkPolicy) {
         network = policy
         if policy.pypi == true { access = .pypi }
-        if supportsReleaseRoutes && policy.release != nil { release = (repository, policy) }
+        if supportsPublishing && policy.release != nil { release = (repository, policy) }
     }
 
     // A GitHub label routes a job but grants no release access. Each disposable
@@ -131,7 +133,10 @@ package struct VMWire: Sendable {
                 return
             }
             if granted == .sign {
-                guard let resumeClock else { return }
+                guard supportsReleaseRoutes, let resumeClock else {
+                    try await wire.send("denied")
+                    return
+                }
                 services = policy.signingServices
                 for index in services.indices {
                     device.setSocketListener(listener, forPort: VMWire.appleBase + UInt32(index))
@@ -256,6 +261,7 @@ package struct VMWire: Sendable {
             guard let clock else { throw HostSettingsError("The guest clock is unavailable.") }
             resumeClock = try VMWire(clock.fileDescriptor)
             supportsReleaseRoutes = report.supportsReleaseRoutes == true
+            supportsPublishing = supportsReleaseRoutes || report.supportsRelease == true
         }
         guest = .init(macOS: report.macOS, xcode: report.xcode, iOSRuntimes: report.iOSRuntimes, preflight: usage)
 

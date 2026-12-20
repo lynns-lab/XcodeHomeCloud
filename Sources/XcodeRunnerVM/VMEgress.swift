@@ -62,8 +62,24 @@ package struct VMNetworkPolicy: Codable, Sendable {
     }
 
     package static func load(at file: URL) throws -> Self? {
-        do { return try JSONDecoder().decode(Self.self, from: Data(contentsOf: file)) }
+        let data: Data
+        do { data = try Data(contentsOf: file) }
         catch CocoaError.fileReadNoSuchFile { return nil }
+        let policy = try JSONDecoder().decode(Self.self, from: data)
+        // Synthesized decoding ignores unknown keys, which can silently discard a misspelled denial.
+        func check(_ value: Any?, keys: Set<String>) throws {
+            guard let object = value as? [String: Any] else { return }
+            if let key = object.keys.first(where: { !keys.contains($0) }) {
+                throw HostSettingsError("Unknown network rule '\(key)' in \(file.lastPathComponent).")
+            }
+        }
+        let object = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+        try check(object, keys: ["ownerID", "pypi", "release", "jobs", "signing", "publishing"])
+        try check(object?["release"], keys: ["workflow", "branch", "environment"])
+        for role in ["jobs", "signing", "publishing"] {
+            try check(object?[role], keys: ["allow", "deny"])
+        }
+        return policy
     }
 
     #if arch(arm64)
@@ -114,7 +130,6 @@ package struct VMNetworkPolicy: Codable, Sendable {
     #endif
 }
 
-#if arch(arm64)
 /// No network adapter is present in a job VM. Parse CONNECT on the physical Mac, even if a guest bypasses its proxy.
 package enum VMEgress {
     package static let port: UInt32 = 7404
@@ -192,6 +207,7 @@ package enum VMEgress {
         return ![0xc00000, 0xc00002, 0xc05863, 0xc63364, 0xcb0071].contains(ip >> 8)
     }
 
+    #if arch(arm64)
     private static func dial(_ host: String, port: UInt16 = 443) throws -> FileHandle {
         var result: UnsafeMutablePointer<addrinfo>?
         var hints = addrinfo()
@@ -292,8 +308,8 @@ package enum VMEgress {
         }
     }
 
-    /// Bind inside the guest only. The OS tears this listener down with the agent.
-    package static func startProxy(address: String = "127.0.0.1", localPort: UInt16 = 8744, destination: UInt32 = port) throws {
+    /// Bind inside the guest only. Idle routes must not occupy dispatch threads.
+    static func startProxy(address: String = "127.0.0.1", localPort: UInt16 = 8744, destination: UInt32 = port) throws -> any DispatchSourceRead {
         let fd = socket(AF_INET, SOCK_STREAM, 0)
         guard fd >= 0 else { throw POSIXError(.EIO) }
         let server = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
@@ -308,24 +324,27 @@ package enum VMEgress {
             }
         }
         guard result == 0, listen(fd, 32) == 0 else { throw POSIXError(.EADDRINUSE) }
-        DispatchQueue.global().async {
-            let slots = DispatchSemaphore(value: 32)
-            while true {
-                slots.wait()
-                let client = accept(server.fileDescriptor, nil, nil)
-                guard client >= 0 else { return }
-                DispatchQueue.global().async {
-                    defer { close(client); slots.signal() }
-                    do {
-                        let socket = try VMGuest.connect(to: destination)
-                        defer { try? socket.close() }
-                        try prepare(client)
-                        try prepare(socket.fileDescriptor)
-                        try forward(client, socket.fileDescriptor)
-                    } catch { return }
-                }
+        guard fcntl(fd, F_SETFL, O_NONBLOCK) == 0 else { throw POSIXError(.EIO) }
+        let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: .global())
+        let slots = DispatchSemaphore(value: 32)
+        source.setCancelHandler { try? server.close() }
+        source.setEventHandler {
+            let client = accept(fd, nil, nil)
+            guard client >= 0 else { return }
+            guard slots.wait(timeout: .now()) == .success else { close(client); return }
+            DispatchQueue.global().async {
+                defer { close(client); slots.signal() }
+                do {
+                    let socket = try VMGuest.connect(to: destination)
+                    defer { try? socket.close() }
+                    try prepare(client)
+                    try prepare(socket.fileDescriptor)
+                    try forward(client, socket.fileDescriptor)
+                } catch { return }
             }
         }
+        source.activate()
+        return source
     }
+    #endif
 }
-#endif

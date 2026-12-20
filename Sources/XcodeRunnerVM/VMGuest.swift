@@ -59,6 +59,8 @@ package enum VMGuest {
         let services = try await wire.receive([VMEgress.Service].self, timeout: nil)
         var hosts = "\n"
         var addresses = [String: String]()
+        var routes: [any DispatchSourceRead] = []
+        defer { for route in routes { route.cancel() } }
         for (index, service) in services.enumerated() {
             let address: String
             if let existing = addresses[service.host] {
@@ -70,7 +72,7 @@ package enum VMGuest {
                 addresses[service.host] = address
                 hosts += "\(address) \(service.host)\n"
             }
-            try VMEgress.startProxy(address: address, localPort: service.port, destination: VMWire.appleBase + UInt32(index))
+            routes.append(try VMEgress.startProxy(address: address, localPort: service.port, destination: VMWire.appleBase + UInt32(index)))
         }
         let file = try FileHandle(forWritingTo: URL(filePath: "/etc/hosts"))
         try file.seekToEnd()
@@ -158,11 +160,13 @@ package enum VMGuest {
                 try await wire.send(VMReport(usage: warm))
             case .networkJob: throw HostSettingsError("Only the physical Mac can configure the network.")
             case .run(let jit):
-                try VMEgress.startProxy()
+                let proxy = try VMEgress.startProxy()
+                defer { proxy.cancel() }
                 let status = try runListener(jit: jit)
                 try await wire.send(VMReport(exitStatus: status))
             case .writeMarkers, .checkIsolation:
-                try VMEgress.startProxy()
+                let proxy = try VMEgress.startProxy()
+                defer { proxy.cancel() }
                 try verifyNetwork()
                 if case .writeMarkers = job {
                     for marker in markers { try Data("changed".utf8).write(to: marker) }

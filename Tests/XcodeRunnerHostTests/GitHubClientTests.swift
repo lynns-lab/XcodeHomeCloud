@@ -1009,6 +1009,10 @@ struct GitHubClientTests {
         #expect(!hosts.contains("cdn.example.org"))
         #expect(hosts.contains("ticket.example.org"))
         #expect(hosts.contains("notary-artifacts-prod.s3.amazonaws.com"))
+        let file = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: file) }
+        try Data(#"{"ownerID":42,"jobs":{"denyHosts":["github.com"]}}"#.utf8).write(to: file)
+        #expect(throws: HostSettingsError.self) { try VMNetworkPolicy.load(at: file) }
         for name in ["*", "*.example.org", "a.b\nlocalhost", "192.168.0.1", "example.org:443", "https://example.org"] {
             let data = try JSONSerialization.data(withJSONObject: ["ownerID": 42, "signing": ["allow": [name]]])
             #expect(throws: HostSettingsError.self) { try JSONDecoder().decode(VMNetworkPolicy.self, from: data) }
