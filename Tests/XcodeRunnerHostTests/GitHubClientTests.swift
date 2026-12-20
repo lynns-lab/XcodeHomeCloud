@@ -1015,7 +1015,7 @@ struct GitHubClientTests {
         #expect(throws: HostSettingsError.self) { try VMNetworkPolicy.load(at: file) }
         try Data(#"{"ownerID":42,"jobs":{},"jobs":{"deny":["github.com"]}}"#.utf8).write(to: file)
         #expect(throws: HostSettingsError.self) { try VMNetworkPolicy.load(at: file) }
-        let hostsToAdd = (0..<7000).map { "additional-\($0).example.org" }
+        let hostsToAdd = (0..<129).map { "additional-\($0).example.org" }
         let large: [String: Any] = ["ownerID": 42, "signing": ["allow": hostsToAdd],
                                     "release": ["workflow": "release.yml", "branch": "main", "environment": "signing"]]
         try JSONSerialization.data(withJSONObject: large).write(to: file)

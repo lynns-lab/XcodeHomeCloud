@@ -93,7 +93,10 @@ package struct VMNetworkPolicy: Codable, Sendable {
         guard keyCount == 0 else { throw HostSettingsError("Use unique keys in \(file.lastPathComponent).") }
         #if arch(arm64)
         _ = try VMWire.encoded(VMTask.networkJob(jit: "", repositoryID: Int.max, policy: policy))
-        if policy.release != nil { _ = try VMWire.encoded(policy.signingServices) }
+        // The guest has 256 descriptors. Reserve half for the control channel, tools and 32 active tunnels.
+        if policy.release != nil, policy.signingServices.count > 128 {
+            throw HostSettingsError("Reduce the signing routes in \(file.lastPathComponent) to 128 or fewer, including built-in services.")
+        }
         #endif
         return policy
     }

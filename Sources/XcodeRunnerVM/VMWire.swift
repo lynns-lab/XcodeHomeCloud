@@ -59,17 +59,19 @@ package struct VMWire: Sendable {
         return poll(&event, 1, 0) == 0
     }
 
-    private static let messageLimit = 256 * 1024
+    package static let messageLimit = 256 * 1024
+    // Only the supervisor-to-worker frame carries both a full policy and a full GitHub JIT configuration.
+    package static let jobLimit = messageLimit * 2
 
-    static func encoded(_ message: some Encodable) throws -> Data {
+    static func encoded(_ message: some Encodable, limit: Int = messageLimit) throws -> Data {
         var bytes = try JSONEncoder().encode(message)
         bytes.append(10)
-        guard bytes.count <= messageLimit else { throw HostSettingsError("The message exceeds the VM control connection limit.") }
+        guard bytes.count <= limit else { throw HostSettingsError("The message exceeds the VM control connection limit.") }
         return bytes
     }
 
-    package func send(_ message: some Encodable) async throws {
-        var bytes = try Self.encoded(message)
+    package func send(_ message: some Encodable, limit: Int = messageLimit) async throws {
+        var bytes = try Self.encoded(message, limit: limit)
         let deadline = ContinuousClock.now + .seconds(10)
         while !bytes.isEmpty {
             try Task.checkCancellation()
@@ -80,14 +82,14 @@ package struct VMWire: Sendable {
         }
     }
 
-    package func receive<T: Decodable>(_ type: T.Type, timeout: Duration?) async throws -> T {
+    package func receive<T: Decodable>(_ type: T.Type, timeout: Duration?, limit: Int = messageLimit) async throws -> T {
         var bytes = Data()
         var buffer = [UInt8](repeating: 0, count: 4096)
         let deadline = timeout.map { ContinuousClock.now + $0 }
-        while bytes.count < Self.messageLimit {
+        while bytes.count < limit {
             if let deadline, ContinuousClock.now >= deadline { break }
             try Task.checkCancellation()
-            let n = recv(fd, &buffer, buffer.count, MSG_DONTWAIT)
+            let n = recv(fd, &buffer, min(buffer.count, limit - bytes.count), MSG_DONTWAIT)
             if n > 0 {
                 bytes.append(contentsOf: buffer.prefix(n))
                 if bytes.last == 10 { return try JSONDecoder().decode(type, from: bytes) }

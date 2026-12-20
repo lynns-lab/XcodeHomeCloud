@@ -757,7 +757,8 @@ extension VMImage {
         registered(configuration.runner.id)
         try await withCleanup {
             if let (id, policy) = try await authorize() {
-                try await wire.send(VMTask.networkJob(jit: configuration.encodedJITConfig, repositoryID: id, policy: policy))
+                let task = VMTask.networkJob(jit: configuration.encodedJITConfig, repositoryID: id, policy: policy)
+                try await wire.send(task, limit: VMWire.jobLimit)
             } else {
                 try await wire.send(VMTask.run(jit: configuration.encodedJITConfig))
             }
