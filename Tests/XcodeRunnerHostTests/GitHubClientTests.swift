@@ -1042,7 +1042,8 @@ struct GitHubClientTests {
         #expect(sent.withLock { $0 } == !interrupted)
     }
 
-    @Test func aQueuedCompilerMissDoesNotInterruptTheActiveLookup() async throws {
+    @Test(arguments: [true, false])
+    func aQueuedCompilerMissDoesNotInterruptTheActiveLookup(acknowledge: Bool) async throws {
         var sockets: [Int32] = [-1, -1]
         try #require(socketpair(AF_UNIX, SOCK_STREAM, 0, &sockets) == 0)
         defer { close(sockets[0]) }
@@ -1050,18 +1051,28 @@ struct GitHubClientTests {
         let guest = try GuestCompilerCache(connection: FileHandle(fileDescriptor: sockets[1], closeOnDealloc: true))
         let key = CacheKey(.action, hashing: Data("task".utf8))
         let message = CacheMessage(.read(key), runID: 18)
+        if !acknowledge {
+            _ = await guest.request(CacheMessage(.discard, runID: 18), timeout: .zero)
+            #expect(host.isWaiting)
+        }
         async let active = guest.request(message)
         _ = try await host.receive(VMCacheRequest.self, timeout: .seconds(2), limit: VMWire.cacheLimit)
         let queued = await guest.request(message, timeout: .milliseconds(50))
         #expect(queued == nil)
         #expect(host.isWaiting)
         let result = Data("result".utf8)
-        let upload = CacheMessage(.stage(key, result), runID: 18)
-        _ = await guest.request(upload, timeout: .milliseconds(50))
+        if acknowledge {
+            let upload = CacheMessage(.stage(key, result), runID: 18)
+            _ = await guest.request(upload, timeout: .milliseconds(50))
+        }
         try await host.send(VMCacheReply(result, available: true, acceptsWrites: true))
         let dropped = try await host.receive(VMCacheRequest.self, timeout: .seconds(2), limit: VMWire.cacheLimit)
         guard case .exchange(let message) = dropped, case .discard = message.operation else { throw HostLinkError.unexpectedReply }
-        try await host.send(VMCacheReply(nil, available: true, acceptsWrites: false))
+        if acknowledge {
+            try await host.send(VMCacheReply(nil, available: true, acceptsWrites: false))
+        } else {
+            shutdown(host.fd, SHUT_WR)
+        }
         let answer = await active
         #expect(answer == result)
     }

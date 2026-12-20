@@ -97,12 +97,18 @@ package struct VMWire: Sendable {
         return bytes
     }
 
+    struct UnsentTimeout: Error {}
+
     package func send(_ message: some Encodable, limit: Int = messageLimit,
                       deadline: ContinuousClock.Instant = .now + .seconds(10)) async throws {
         var bytes = try Self.encoded(message, limit: limit)
+        let length = bytes.count
         while !bytes.isEmpty {
             try Task.checkCancellation()
-            guard ContinuousClock.now < deadline else { throw HostSettingsError("Timed out writing to the VM.") }
+            guard ContinuousClock.now < deadline else {
+                if limit == Self.cacheLimit, bytes.count == length { throw UnsentTimeout() }
+                throw HostSettingsError("Timed out writing to the VM.")
+            }
             let n = bytes.withUnsafeBytes { Darwin.send(fd, $0.baseAddress, $0.count, MSG_DONTWAIT) }
             if n > 0 { bytes.removeFirst(n) }
             else if n < 0, errno == EAGAIN { await waitFor(Int16(POLLOUT)) }

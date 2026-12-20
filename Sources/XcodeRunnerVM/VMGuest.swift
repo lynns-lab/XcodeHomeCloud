@@ -444,21 +444,24 @@ package actor GuestCompilerCache {
         defer { release() }
         guard !closed, writing || ContinuousClock.now < deadline else { return nil }
         if case .stage = operation.operation, !canStage { return nil }
+        var result: Data?
         do {
             let reply = try await exchange(operation, until: deadline)
+            result = reply.value
             closed = !reply.available
             acceptsWrites = reply.acceptsWrites
             if discard, !closed, acceptsWrites {
                 acceptsWrites = false
                 _ = try await exchange(CacheMessage(.discard, runID: operation.runID), until: deadline)
             }
-            return reply.value
+        } catch is VMWire.UnsentTimeout {
+            if writing { discard = true }
         } catch {
             closed = true
             shutdown(wire.fd, SHUT_RDWR)
             NSLog("Lost the shared compiler cache connection. Compiling locally.")
-            return nil
         }
+        return result
     }
 }
 #endif
