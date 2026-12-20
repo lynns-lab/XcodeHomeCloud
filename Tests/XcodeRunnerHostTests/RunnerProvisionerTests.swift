@@ -1369,8 +1369,9 @@ struct RunnerProvisionerTests {
         _ = try await provisioning.value
         let descriptor = open(installation.hostRoot.appending(path: "storage.lock").path(percentEncoded: false), O_RDWR)
         defer { if descriptor >= 0 { close(descriptor) } }
-        #expect(descriptor >= 0)
-        #expect(flock(descriptor, LOCK_EX | LOCK_NB) == 0)
+        try #require(descriptor >= 0)
+        // A process that another test starts holds a copy of the lock that provisioning released until it runs its program.
+        try await waitUntil { flock(descriptor, LOCK_EX | LOCK_NB) == 0 }
     }
 
     @Test func checksumMismatchRejectsTheArchive() throws {

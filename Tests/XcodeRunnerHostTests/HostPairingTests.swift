@@ -765,10 +765,13 @@ struct HostPairingTests {
         await manager.management.shutDown()
         window.start()
         window.refresh()
-        try await waitUntil { window.inventoryFailure != nil && window.browser.failure != nil && !pane.isOnline }
+        // A check of the manager that was under way when it stopped fails in another way than the reads that begin
+        // afterwards. Its message stays beside theirs until the next check replaces it.
+        try await waitUntil {
+            window.inventoryFailure != nil && window.browser.failure != nil && !pane.isOnline && window.issues.count == 1
+        }
         #expect(window.inventory(for: shown.id) == last)
         #expect(window.lastUpdate != nil)
-        #expect(window.issues.count == 1)
         #expect(window.sidebarGroups.last?.rows.last?.status == nil)
         #expect(window.browser.report?.runs.first?.id == run.id)
         #expect(pane.report != nil && !pane.canSave)
