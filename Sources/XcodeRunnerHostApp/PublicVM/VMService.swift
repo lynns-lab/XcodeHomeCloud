@@ -193,26 +193,24 @@ final class PublicRunnerControls {
     /// Keep the guest's only slot occupied until each repository has queued its initial demand.
     static func listen(
         to repositories: Set<Int>, pool: HostExecutionPool,
-        _ listen: @escaping @MainActor @Sendable (Int, @Sendable (GitHubRunnerScaleSet.GuestDemand) -> Void) async throws -> Void
+        _ listen: @escaping @MainActor @Sendable (Int, @Sendable () -> Void) async throws -> Void
     ) async throws {
         let reservation = repositories.count > 1 ? try await pool.reserveAvailableSlot() : nil
-        let (reads, completed) = AsyncStream<(Int, GitHubRunnerScaleSet.GuestDemand)>.makeStream()
+        let (reads, completed) = AsyncStream<Int>.makeStream()
         try await withThrowingTaskGroup(of: Void.self) { group in
             for id in repositories {
                 group.addTask {
-                    defer { completed.yield((id, .unassigned)) }
-                    try await listen(id) { completed.yield((id, $0)) }
+                    defer { completed.yield(id) }
+                    try await listen(id) { completed.yield(id) }
                 }
             }
             try await reservation?.withDescriptor { _ in
                 do {
                     try await HostLink.within(.seconds(3)) {
-                        var demand = [Int: GitHubRunnerScaleSet.GuestDemand]()
-                        for await (id, state) in reads {
-                            demand[id] = state
-                            guard demand.count == repositories.count else { continue }
-                            // Only competing assignments need queue times from subsequent messages.
-                            if !demand.values.contains(.assignmentCount) || demand.values.count(where: { $0 != .unassigned }) == 1 { break }
+                        var remaining = repositories
+                        for await id in reads {
+                            remaining.remove(id)
+                            if remaining.isEmpty { break }
                         }
                     }
                 } catch HostLinkError.timedOut {
@@ -583,7 +581,7 @@ extension VMImage {
 
         @MainActor @Sendable func listen(
             to id: Int, selection: Set<Int>, slot: PublicVMSlot, pool: HostExecutionPool, wire: VMWire, listener: VMWorker,
-            initialRead: @Sendable (GitHubRunnerScaleSet.GuestDemand) -> Void
+            initialRead: @Sendable () -> Void
         ) async {
             let name = baseName + slot.suffix
             let file = sessionFile(slot, id: id)
@@ -662,7 +660,7 @@ extension VMImage {
                 } catch is PublicRunnerControls.Paused {
                     return
                 } catch {
-                    initialRead(.unassigned)
+                    initialRead()
                     if Task.isCancelled && (error is CancellationError || (error as? URLError)?.code == .cancelled) { return }
                     if handedOff { slot.dispatchFailure = error }
                     slot.problems[id] = error.localizedDescription

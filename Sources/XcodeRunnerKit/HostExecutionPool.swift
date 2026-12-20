@@ -504,17 +504,6 @@ public struct HostExecutionPool: Sendable {
         return WaitingJob(waiter: waiter, ownership: ownership)
     }
 
-    /// GitHub can supply the assignment or its queue time while the listener is waiting.
-    package func markAssigned(_ job: WaitingJob, requestedAt: Date) async throws {
-        try await withCoordinator {
-            let url = job.waiter.url
-            guard let handle = try Self.openIfPresent(url) else { return }
-            try Self.withHandle(handle) {
-                try Self.setPriority(handle, at: url, requestedAt: requestedAt, assigned: true)
-            }
-        }
-    }
-
     package func eligibleWaitingJobs() async throws -> Set<String> {
         try await withCoordinator {
             guard let configuration = try configuration() else { return [] }
@@ -664,20 +653,15 @@ public struct HostExecutionPool: Sendable {
             let free = try configuration.maximumConcurrentJobs - slots.activeJobCount - (sharedVMJobs(configuration)?.count ?? 0)
             guard free > 0 else { return nil }
             let waiters = try inspectWaiters(in: entries, removingAbandoned: true)
-            let selected: Waiter?
             if let waiter {
-                selected = waiters.prefix(free).first { $0.url.lastPathComponent == waiter.url.lastPathComponent }
-                guard selected != nil else { return nil }
-            } else {
-                guard waiters.count < free else { return nil }
-                selected = nil
-            }
+                guard waiters.prefix(free).contains(where: { $0.url.lastPathComponent == waiter.url.lastPathComponent }) else { return nil }
+            } else if waiters.count >= free { return nil }
             let handle = try Self.open(directory.appending(path: "slot-\(slots.availableIndex).lock"))
             do {
                 if try Self.tryLock(handle) {
-                    if let selected {
-                        try Self.removeWaiter(selected.url)
-                        recordSlot(for: selected, index: slots.availableIndex)
+                    if let waiter {
+                        try Self.removeWaiter(waiter.url)
+                        recordSlot(for: waiter, index: slots.availableIndex)
                     }
                     let shared = workload == .simulator && configuration.shareSimulatorSlots == true
                     return Reservation(handle: handle, workload: workload, index: slots.availableIndex, sharedPool: shared ? self : nil)
@@ -749,13 +733,6 @@ public struct HostExecutionPool: Sendable {
         let url: URL
     }
 
-    // Empty waiter files are ordinary requests. A one-byte file marks an assignment without
-    // changing the locked file's identity. Resizing changes mtime, so restore the queue time last.
-    private static func setPriority(_ handle: FileHandle, at url: URL, requestedAt: Date, assigned: Bool) throws {
-        if assigned { try handle.truncate(atOffset: 1) }
-        try FileManager.default.setAttributes([.modificationDate: requestedAt], ofItemAtPath: url.path)
-    }
-
     private func registerWaiter(requestedAt: Date, assigned: Bool = false) async throws -> (waiter: Waiter, ownership: FileHandle) {
         try await withCoordinator {
             guard try configuration() != nil else { throw ConfigurationError.notConfigured(directory: directory) }
@@ -769,7 +746,9 @@ public struct HostExecutionPool: Sendable {
                 guard try Self.tryLock(handle) else {
                     throw NSError(domain: NSPOSIXErrorDomain, code: Int(EAGAIN))
                 }
-                try Self.setPriority(handle, at: url, requestedAt: requestedAt, assigned: assigned)
+                // A one-byte file marks an assignment. Set the queue time after resizing changes mtime.
+                if assigned { try handle.truncate(atOffset: 1) }
+                try FileManager.default.setAttributes([.modificationDate: requestedAt], ofItemAtPath: url.path)
                 return (Waiter(assigned: assigned, requestedAt: requestedAt, sequence: sequence, url: url), handle)
             } catch {
                 return try Self.withHandle(handle) { throw error }

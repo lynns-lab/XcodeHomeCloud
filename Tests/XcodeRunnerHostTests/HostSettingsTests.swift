@@ -283,12 +283,12 @@ struct HostSettingsTests {
             try await PublicVMSlot.listen(to: [1, 2], pool: pool) { id, initialRead in
                 if id == 2 {
                     if other == .ended { return }
-                    if other == .idle { initialRead(.unassigned) }
+                    if other == .idle { initialRead() }
                     for await _ in started.stream { break }
                     try Task.checkCancellation()
                     return
                 }
-                initialRead(.unassigned)
+                initialRead()
                 try await pool.withSlot { _ = started.continuation.yield() }
             }
         }
