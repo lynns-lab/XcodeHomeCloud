@@ -1,4 +1,5 @@
 #if arch(arm64)
+import CompilerCacheKit
 import Darwin
 import Foundation
 import XcodeRunnerHostProtocol
@@ -145,7 +146,7 @@ package enum VMGuest {
                 throw HostSettingsError("The guest has a shared directory.")
             }
             try execute(runner, ["pool", "configure", "--pool-directory", home.appending(path: "pool").path, "--maximum-concurrent-jobs", "1"])
-            let warm = try build(changed: false)
+            let warm = try await probeCache(changed: false)
             let version = ProcessInfo.processInfo.operatingSystemVersion
             let xcode = Bundle(url: URL(filePath: "/Applications/Xcode.app"))?.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
             let simulators = try await installedSimulators()
@@ -156,13 +157,17 @@ package enum VMGuest {
             let job = try await wire.receive(VMTask.self, timeout: nil)
             switch job {
             case .sealCache:
+                // Also warm Xcode's built-in backend for workflows with no manager connection.
+                _ = try build(changed: false, socket: nil)
                 try execute("/usr/sbin/diskutil", ["unmount", cache.path])
                 try await wire.send(VMReport(usage: warm))
             case .networkJob: throw HostSettingsError("Only the physical Mac can configure the network.")
-            case .run(let jit):
+            case .run(let jit, let access):
                 let proxy = try VMEgress.startProxy()
                 defer { proxy.cancel() }
-                let status = try runListener(jit: jit)
+                let compiler = access == true ? await GuestCompilerCache.start() : nil
+                let status = try runListener(jit: jit, service: compiler?.service)
+                if status == 0 { await compiler?.bridge.finish() }
                 try await wire.send(VMReport(exitStatus: status))
             case .writeMarkers, .checkIsolation:
                 let proxy = try VMEgress.startProxy()
@@ -170,10 +175,10 @@ package enum VMGuest {
                 try verifyNetwork()
                 if case .writeMarkers = job {
                     for marker in markers { try Data("changed".utf8).write(to: marker) }
-                    try await wire.send(VMReport(usage: try build(changed: true)))
+                    try await wire.send(VMReport(usage: try await probeCache(changed: true)))
                 } else {
                     for runtime in simulators { try verifySimulator(runtime) }
-                    try await wire.send(VMReport(usage: try build(changed: false)))
+                    try await wire.send(VMReport(usage: try await probeCache(changed: false)))
                 }
             }
         } catch {
@@ -249,14 +254,15 @@ package enum VMGuest {
         try execute(home.appending(path: "actions-runner/bin/Runner.Listener").path, ["--version"])
     }
 
-    private static func runListener(jit: String) throws -> Int32 {
+    private static func runListener(jit: String, service: CompilerService?) throws -> Int32 {
         let process = Process()
         let directory = home.appending(path: "actions-runner")
         process.currentDirectoryURL = directory
         process.executableURL = directory.appending(path: "bin/Runner.Listener")
         process.arguments = ["run"]
         let hook = home.appending(path: "started.sh")
-        let script = "#!/bin/bash\nexec /Applications/XcodeHomeRunner.app/Contents/Helpers/xcode-runner host vm agent --worker-started\n"
+        let pickup = service.map { "\($0.startHook.path) || true\n" } ?? ""
+        let script = "#!/bin/bash\n\(pickup)exec /Applications/XcodeHomeRunner.app/Contents/Helpers/xcode-runner host vm agent --worker-started\n"
         try script.write(to: hook, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: hook.path)
         process.environment = [
@@ -267,12 +273,42 @@ package enum VMGuest {
             "ACTIONS_RUNNER_HOOK_JOB_STARTED": hook.path,
             "XCODE_RUNNER_PUBLIC_CACHE": cache.appending(path: "CAS").path
         ]
+        if let service {
+            let config = home.appending(component: "CompilationCache.xcconfig")
+            let contents = """
+            COMPILATION_CACHE_ENABLE_CACHING = YES
+            COMPILATION_CACHE_CAS_PATH = \(cache.appending(component: "CAS").path)
+            COMPILATION_CACHE_ENABLE_PLUGIN = YES
+            COMPILATION_CACHE_REMOTE_SERVICE_PATH = \(service.socket.path)
+            """
+            do {
+                try contents.write(to: config, atomically: true, encoding: .utf8)
+                process.environment?["XCODE_RUNNER_CACHE_CONFIG"] = config.path
+            } catch {
+                NSLog("Cannot prepare the optional compiler configuration: %@", error.localizedDescription)
+            }
+            process.environment?[CompilerService.variable] = service.socket.path
+        }
+        defer { withExtendedLifetime(service) {} }
         try process.run()
         process.waitUntilExit()
         return process.terminationStatus
     }
 
-    private static func build(changed: Bool) throws -> CompilationCacheUsage {
+    private static func probeCache(changed: Bool) async throws -> CompilationCacheUsage {
+        // The verified seed must hit the same local backend as a real job, with no help from the manager.
+        let local: CompilerService
+        do {
+            local = try await CompilerService.start(root: cache.appending(component: "CAS")) { _ in nil }
+        } catch {
+            NSLog("Cannot start the optional compiler cache service. Using the built-in cache.")
+            return try build(changed: changed, socket: nil)
+        }
+        defer { withExtendedLifetime(local) {} }
+        return try build(changed: changed, socket: local.socket)
+    }
+
+    private static func build(changed: Bool, socket: URL?) throws -> CompilationCacheUsage {
         let root = home.appending(path: UUID().uuidString)
         let package = root.appending(path: "BuildProbe")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
@@ -283,6 +319,9 @@ package enum VMGuest {
             source += "\npublic func extraWork() -> Int { 17 }\n"
             try source.write(to: file, atomically: true, encoding: .utf8)
         }
+        let plugin = socket.map {
+            ["COMPILATION_CACHE_ENABLE_PLUGIN=YES", "COMPILATION_CACHE_REMOTE_SERVICE_PATH=\($0.path)"]
+        } ?? []
         let log = try execute(runner, [
             "test", "--local", "--package", package.path, "--scheme", "BuildProbe",
             "--pool-directory", home.appending(path: "pool").path,
@@ -290,7 +329,7 @@ package enum VMGuest {
             "--destination", "platform=macOS,arch=arm64", "--derived-data", root.appending(path: "DerivedData").path,
             "--compilation-cache", cache.appending(path: "CAS").path, "--map-source-directory", "--cache-diagnostics",
             "--output-directory", root.appending(path: "results").path, "--", "-parallel-testing-enabled", "NO", "-jobs", "3"
-        ])
+        ] + plugin)
         var notes = CompilationCacheNotes()
         notes.append(log)
         guard let usage = notes.finish() else { throw HostSettingsError("Xcode did not report cacheable tasks.") }
@@ -317,6 +356,112 @@ package enum VMGuest {
             throw HostSettingsError("\(command) failed. \(String(decoding: data.suffix(720), as: UTF8.self))")
         }
         return data
+    }
+}
+
+/// The cache socket is a request/reply stream. Keep the turn until the reply has arrived,
+/// even when the Swift actor is re-entered by another compiler task.
+package actor GuestCompilerCache {
+    let wire: VMWire
+    private let connection: FileHandle
+    private var closed = false
+    private var acceptsWrites = true
+    private var busy = false
+    private var waiting: [(id: UUID, turn: CheckedContinuation<Bool, Never>)] = []
+    private var discard = false
+
+    package init(connection: FileHandle) throws {
+        self.connection = connection
+        wire = try VMWire(connection.fileDescriptor)
+    }
+
+    static func start() async -> (service: CompilerService, bridge: GuestCompilerCache)? {
+        do {
+            let bridge = try GuestCompilerCache(connection: VMGuest.connect(to: VMWire.compiler))
+            let service = try await CompilerService.start(root: VMGuest.cache.appending(component: "CAS"), github: true, acceptsWrites: {
+                await bridge.canStage
+            }) {
+                await bridge.request($0)
+            }
+            return (service, bridge)
+        } catch {
+            NSLog("The shared compiler cache is unavailable. Compiling locally.")
+            return nil
+        }
+    }
+
+    private var canStage: Bool { !closed && !discard && acceptsWrites }
+
+    private func acquire(until deadline: ContinuousClock.Instant, writing: Bool) async -> Bool {
+        guard busy else {
+            busy = true
+            return true
+        }
+        // A missed read can compile locally. A dropped write invalidates the pending contribution.
+        guard waiting.count < ProcessInfo.processInfo.activeProcessorCount else {
+            if writing { discard = true }
+            return false
+        }
+        let id = UUID()
+        let timeout = Task {
+            do { try await Task.sleep(until: deadline, clock: .continuous) } catch { return }
+            if let index = waiting.firstIndex(where: { $0.id == id }) {
+                if writing { discard = true }
+                waiting.remove(at: index).turn.resume(returning: false)
+            }
+        }
+        defer { timeout.cancel() }
+        return await withCheckedContinuation { waiting.append((id, $0)) }
+    }
+
+    private func release() {
+        if waiting.isEmpty { busy = false }
+        else { waiting.removeFirst().turn.resume(returning: true) }
+    }
+
+    package func finish() async {
+        guard canStage, !busy else { return }
+        closed = true
+        do {
+            let deadline = ContinuousClock.now + .seconds(6)
+            try await wire.send(VMCacheRequest.finish, deadline: deadline)
+            _ = try await wire.receive(VMCacheReply.self, timeout: ContinuousClock.now.duration(to: deadline))
+        } catch {
+            NSLog("Could not confirm the compiler cache submission.")
+        }
+    }
+
+    private func exchange(_ message: CacheMessage, until deadline: ContinuousClock.Instant) async throws -> VMCacheReply {
+        try await wire.send(VMCacheRequest.exchange(message), limit: VMWire.cacheLimit, deadline: deadline)
+        return try await wire.receive(VMCacheReply.self, timeout: ContinuousClock.now.duration(to: deadline), limit: VMWire.cacheLimit)
+    }
+
+    package func request(_ operation: CacheMessage, timeout: Duration = .seconds(6)) async -> Data? {
+        guard !closed else { return nil }
+        let deadline = ContinuousClock.now + timeout
+        let writing = if case .read = operation.operation { false } else { true }
+        guard await acquire(until: deadline, writing: writing) else { return nil }
+        defer { release() }
+        guard !closed, writing || ContinuousClock.now < deadline else { return nil }
+        if case .stage = operation.operation, !canStage { return nil }
+        var result: Data?
+        do {
+            let reply = try await exchange(operation, until: deadline)
+            result = reply.value
+            closed = !reply.available
+            acceptsWrites = reply.acceptsWrites
+            if discard, !closed, acceptsWrites {
+                acceptsWrites = false
+                _ = try await exchange(CacheMessage(.discard, runID: operation.runID), until: deadline)
+            }
+        } catch is VMWire.UnsentTimeout {
+            if writing { discard = true }
+        } catch {
+            closed = true
+            shutdown(wire.fd, SHUT_RDWR)
+            NSLog("Lost the shared compiler cache connection. Compiling locally.")
+        }
+        return result
     }
 }
 #endif

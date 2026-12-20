@@ -59,6 +59,7 @@ let package = Package(
             .product(name: "SwiftProtobuf", package: "swift-protobuf"),
         ], exclude: ["Compiler.proto"]),
         .target(name: "XcodeRunnerVM", dependencies: [
+            "CompilerCacheKit",
             .product(name: "CryptoExtras", package: "swift-crypto"),
             "XcodeRunnerHostProtocol", .product(name: "Subprocess", package: "swift-subprocess"),
         ]),

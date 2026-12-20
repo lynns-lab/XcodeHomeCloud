@@ -1,3 +1,4 @@
+import CompilerCacheKit
 import Darwin
 import Foundation
 import Observation
@@ -400,6 +401,7 @@ extension VMImage {
         // The heartbeat retries transient failures, but cannot acquire a new pairing key.
         guard manager?.needsPairing != true else { throw HostLinkError.rejected }
         let installation = settings?.installation ?? HostInstallation()
+        let cache = settings?.sharedCompilerCache ?? manager.map { SharedCompilerCache(manager: $0) }
         let controls = PublicRunnerControls(installation: installation, storage: storage, pinnedRepositoryID: repositoryID)
         try storage.checkActive()
         var image = try VMImage(root: storage.directory)
@@ -647,9 +649,13 @@ extension VMImage {
                                 try slot.consume(id)
                                 handedOff = true
                                 try await listener.resumeForJob()
-                                try await Self.dispatchJob(on: wire, set: set, name: name,
-                                                           registered: registered, launched: launched,
-                                                           retire: { try await listener.retire() }) {
+                                try await Self.dispatchJob(on: wire, set: set, name: name, cacheWire: listener.cacheWire, openCache: { runner in
+                                    guard let cache, await cache.hasPublicCache(for: id) else { return nil }
+                                    return CompilerJobSession { run in
+                                        let job = CompilerJobID(run: run, runner: runner, name: name)
+                                        return await cache.open(repository: id, isPublic: true, job: job)
+                                    }
+                                }, registered: registered, launched: launched, retire: { try await listener.retire() }) {
                                     try await check(.acceptJob).map { (id, $0) }
                                 }
                             }
@@ -779,19 +785,43 @@ extension VMImage {
         }
     }
 
+    nonisolated static func serveCompiler(_ session: CompilerJobSession?, on wire: VMWire?) async {
+        guard let session, let wire else { return }
+        do {
+            while !Task.isCancelled {
+                let request = try await wire.receive(VMCacheRequest.self, timeout: nil, limit: VMWire.cacheLimit)
+                // A closed socket can mean a partial frame. Only an explicit finish submits staged results.
+                guard case .exchange(let message) = request else {
+                    await session.finish()
+                    try await wire.send(VMCacheReply(nil, available: false, acceptsWrites: false))
+                    return
+                }
+                let response = await session.handle(message)
+                let reply = await VMCacheReply(response, available: session.available, acceptsWrites: session.acceptsWrites)
+                try await wire.send(reply, limit: VMWire.cacheLimit)
+            }
+        } catch {
+            shutdown(wire.fd, SHUT_RDWR)
+        }
+    }
+
     static func dispatchJob(
         on wire: VMWire, set: GitHubRunnerScaleSet, name: String,
+        cacheWire: VMWire? = nil, openCache: @MainActor (Int) async -> CompilerJobSession? = { _ in nil },
         registered: (Int) -> Void, launched: () -> Void,
         retire: @escaping @MainActor @Sendable () async throws -> Void, authorize: () async throws -> (Int, VMNetworkPolicy)?
     ) async throws {
         let configuration = try await set.configuration(name: name, workFolder: "_work")
         registered(configuration.runner.id)
         try await withCleanup {
+            let session = cacheWire == nil ? nil : await openCache(configuration.runner.id)
+            async let _: Void = serveCompiler(session, on: cacheWire)
+            let access = session != nil
             if let (id, policy) = try await authorize() {
-                let task = VMTask.networkJob(jit: configuration.encodedJITConfig, repositoryID: id, policy: policy)
+                let task = VMTask.networkJob(jit: configuration.encodedJITConfig, repositoryID: id, policy: policy, cache: access)
                 try await wire.send(task, limit: VMWire.jobLimit)
             } else {
-                try await wire.send(VMTask.run(jit: configuration.encodedJITConfig))
+                try await wire.send(VMTask.run(jit: configuration.encodedJITConfig, cache: access))
             }
             launched()
             // GitHub permits five days of execution in addition to listener startup and pickup.
