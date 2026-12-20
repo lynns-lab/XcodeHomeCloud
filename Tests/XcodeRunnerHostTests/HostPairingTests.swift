@@ -4242,6 +4242,27 @@ struct HostPairingTests {
         #expect(throws: (any Error).self) { try folder.resolve() }
     }
 
+    @Test func aVMImageLockIsFreeOnceReleasedWhileAnotherProcessStarts() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        // Until it runs its program, a new process holds a copy of each descriptor that its parent leaves open to it,
+        // and a lock lasts as long as any copy. Setup locks the image again right after building its cache.
+        let relocking = Task.detached {
+            while !Task.isCancelled { try VMFiles.lock(root).close() }
+        }
+        for _ in 0..<200 {
+            let process = Process()
+            process.executableURL = URL(filePath: "/usr/bin/true")
+            try await withCheckedThrowingContinuation { (exit: CheckedContinuation<Void, any Error>) in
+                process.terminationHandler = { _ in exit.resume() }
+                do { try process.run() } catch { exit.resume(throwing: error) }
+            }
+        }
+        relocking.cancel()
+        try await relocking.value
+    }
+
     @Test func publicStorageSwitchesOnlyAfterVerifyingTheCopiedTemplate() async throws {
         let files = FileManager.default
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
