@@ -849,9 +849,10 @@ final class GitHubHostSettings {
     }
 
     func compilerAccess(_ job: CompilerJobID, in scope: CompilerScope, completed: Bool) async throws -> GitHubClient.CompilerAccess {
-        guard compilerScope(repository: scope.repository, isPublic: scope.isPublic) == scope else { return .denied }
+        guard let account, compilerScope(repository: scope.repository, isPublic: scope.isPublic) == scope else { return .denied }
+        let quota = quota(for: account.id)
         let allowed = try await authenticated { token in
-            try await client.compilerAccess(job, in: scope, token: token, completed: completed)
+            try await client.compilerAccess(job, in: scope, token: token, quota: quota, completed: completed)
         }
         return compilerScope(repository: scope.repository, isPublic: scope.isPublic) == scope ? allowed : .denied
     }

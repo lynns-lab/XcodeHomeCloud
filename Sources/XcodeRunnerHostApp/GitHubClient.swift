@@ -484,12 +484,11 @@ struct GitHubClient: Sendable {
     }
 
     private func pages<Element: Sendable>(
-        path: String, accessToken: String, query: [URLQueryItem] = [],
-        cachePolicy: URLRequest.CachePolicy = .useProtocolCachePolicy,
+        path: String, accessToken: String, cachePolicy: URLRequest.CachePolicy = .useProtocolCachePolicy,
         decode: (Data) throws -> [Element]
     ) async throws -> [Element] {
         var unused: [URL: Page<[Element]>] = [:]
-        return try await pages(path: path, accessToken: accessToken, query: query, source: nil, cachePolicy: cachePolicy,
+        return try await pages(path: path, accessToken: accessToken, source: nil, cachePolicy: cachePolicy,
                                previous: [:], saving: &unused, decode: decode)
     }
 
@@ -549,7 +548,7 @@ struct GitHubClient: Sendable {
     enum CompilerAccess { case denied, read, contribute }
 
     /// Never infer write access from a workflow's environment or a scale set's predicted workload.
-    func compilerAccess(_ job: CompilerJobID, in scope: CompilerScope, token: String, completed: Bool) async throws -> CompilerAccess {
+    func compilerAccess(_ job: CompilerJobID, in scope: CompilerScope, token: String, quota: QueueQuota, completed: Bool) async throws -> CompilerAccess {
         struct Repository: Decodable {
             struct Owner: Decodable { let id: Int }
             let id: Int
@@ -582,21 +581,26 @@ struct GitHubClient: Sendable {
         let base = "repositories/\(scope.repository)"
         let runPath = "\(base)/actions/runs/\(job.run)"
         let fresh = URLRequest.CachePolicy.reloadIgnoringLocalAndRemoteCacheData
-        let run: Run = try await api(path: runPath, accessToken: token, cachePolicy: fresh)
+        let source = ReadSource(quota: quota, repository: scope.repository, timeline: nil)
+        func load<T: Decodable & Sendable>(_ path: String) async throws -> T {
+            let url = URL(string: "https://api.github.com/")!.appending(path: path)
+            return try await page(url, accessToken: token, source: source, cachePolicy: fresh, previous: nil) {
+                try JSONDecoder().decode(T.self, from: $0)
+            }.contents
+        }
+        let run: Run = try await load(runPath)
         guard run.id == job.run, ["push", "pull_request"].contains(run.event) else { return .denied }
-        let repo: Repository = try await api(path: base, accessToken: token, cachePolicy: fresh)
+        let repo: Repository = try await load(base)
         guard repo.id == scope.repository, repo.owner.id == scope.owner,
               scope.isPublic ? repo.visibility == "public" : ["private", "internal"].contains(repo.visibility) else { return .denied }
         guard run.event == "push", run.head_repository?.id == scope.repository,
               run.head_branch == repo.default_branch else { return .read }
         do {
-            let branch: Branch = try await api(path: "\(base)/branches/\(repo.default_branch)", accessToken: token, cachePolicy: fresh)
+            let branch: Branch = try await load("\(base)/branches/\(repo.default_branch)")
             guard branch.name == repo.default_branch, !scope.isPublic || branch.protected else { return .read }
             // A tag can be named after the branch. Only accept code that actually landed on that branch.
             if run.head_sha != branch.commit.sha {
-                let comparison: Comparison = try await api(
-                    path: "\(base)/compare/\(run.head_sha)...\(branch.commit.sha)", accessToken: token, cachePolicy: fresh
-                )
+                let comparison: Comparison = try await load("\(base)/compare/\(run.head_sha)...\(branch.commit.sha)")
                 guard comparison.status == "ahead" else { return .read }
             }
         } catch {
@@ -607,8 +611,10 @@ struct GitHubClient: Sendable {
         }
         if !completed { return .contribute }
         // A rerun may have started since this one-job listener exited. Its runner ID is unique across attempts.
+        var unused: [URL: Page<[Job]>] = [:]
         let jobs: [Job] = try await pages(path: "\(runPath)/jobs", accessToken: token,
-                                         query: [.init(name: "filter", value: "all")], cachePolicy: fresh) {
+                                         query: [.init(name: "filter", value: "all")], source: source, cachePolicy: fresh,
+                                         previous: [:], saving: &unused) {
             try JSONDecoder().decode(Jobs.self, from: $0).jobs
         }
         return jobs.contains {

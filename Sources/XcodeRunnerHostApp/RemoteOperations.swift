@@ -449,9 +449,9 @@ final class RemoteOperations {
                     try await Self.requireStorage(storage)
                     var jobEnvironment = environment
                     let service: CompilerService?
-                    if let id = cacheRepositoryID {
-                        let session = await self.sharedCompilerCache?.open(repository: id, isPublic: nil, job: nil)
-                        service = await session?.serve(repository: id, storage: storage)
+                    if let id = cacheRepositoryID,
+                       let session = await self.sharedCompilerCache?.open(repository: id, isPublic: nil, job: nil) {
+                        service = await CompilerJobSession(dashboard: session).serve(repository: id, storage: storage)
                     } else {
                         service = nil
                     }

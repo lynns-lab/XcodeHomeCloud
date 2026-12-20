@@ -59,7 +59,7 @@ struct GitHubClientTests {
                 .init(path: path + "/actions/runs/8/jobs",
                       body: #"{"jobs":[{"runner_id":\#(runner),"runner_name":"vm","status":"completed","conclusion":"\#(conclusion)"}]}"#)
             ])
-            let access = try await transport.client.compilerAccess(job, in: scope, token: "fixture", completed: completed)
+            let access = try await transport.client.compilerAccess(job, in: scope, token: "fixture", quota: .init(), completed: completed)
             if access == .contribute {
                 let query = await transport.requests.last?.url?.query()
                 #expect(query?.contains("filter=all") == true)

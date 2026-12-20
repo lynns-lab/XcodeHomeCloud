@@ -26,15 +26,29 @@ actor CompilerStore {
 
     private func database<T>(_ scope: CompilerScope, write: Bool, _ body: (OpaquePointer) throws -> T) throws -> T? {
         try storage.checkSelectedVolume()
-        let folder = storage.compilationCacheDirectory.appending(component: "Shared").appending(component: scope.folder)
-        let file = folder.appending(component: "Entries.sqlite")
+        // An installation may link its cache root to another volume. Do not follow links below that root.
+        let root = storage.compilationCacheDirectory
         if write {
-            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        } else if !FileManager.default.fileExists(atPath: file.path) { return nil }
-        let base = storage.compilationCacheDirectory.resolvingSymlinksInPath()
-        guard folder.resolvingSymlinksInPath().path == base.appending(path: "Shared/\(scope.folder)").path else {
-            throw HostSettingsError("The shared compiler cache must stay under CompilationCache.")
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         }
+        guard let resolved = realpath(root.path, nil) else {
+            if !write && errno == ENOENT { return nil }
+            throw POSIXError(.init(rawValue: errno) ?? .EIO)
+        }
+        defer { free(resolved) }
+        var folder = URL(filePath: String(cString: resolved), directoryHint: .isDirectory)
+        for component in ["Shared", scope.folder] {
+            folder.append(component: component)
+            if write, mkdir(folder.path, 0o700) != 0 && errno != EEXIST { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
+            var info = stat()
+            guard lstat(folder.path, &info) == 0 else {
+                if !write && errno == ENOENT { return nil }
+                throw POSIXError(.init(rawValue: errno) ?? .EIO)
+            }
+            guard info.st_mode & S_IFMT == S_IFDIR else { throw HostSettingsError("Unexpected link inside CompilationCache.") }
+        }
+        let file = folder.appending(component: "Entries.sqlite")
+        if !write && !FileManager.default.fileExists(atPath: file.path) { return nil }
         var connection: OpaquePointer?
         let flags = (write ? SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE : SQLITE_OPEN_READONLY) | SQLITE_OPEN_NOFOLLOW
         let code = sqlite3_open_v2(file.path, &connection, flags, nil)
@@ -81,14 +95,31 @@ actor CompilerStore {
     }
 
     func read(_ key: CacheKey, in scope: CompilerScope) throws -> Data? {
-        try database(scope, write: false) { db -> Data? in
+        let value = try database(scope, write: false) { db -> Data? in
             try statement(db, "SELECT payload FROM entries WHERE owner=? AND repository=? AND kind=? AND digest=?") { query in
                 try bind(query, scope: scope, key: key)
-                guard sqlite3_step(query) == SQLITE_ROW, let pointer = sqlite3_column_blob(query, 0) else { return nil }
-                let value = Data(bytes: pointer, count: Int(sqlite3_column_bytes(query, 0)))
-                return key.accepts(value) ? value : nil
+                let step = sqlite3_step(query)
+                if step == SQLITE_DONE { return nil }
+                guard step == SQLITE_ROW else { throw failure(db) }
+                guard let pointer = sqlite3_column_blob(query, 0) else { return Data() }
+                return Data(bytes: pointer, count: Int(sqlite3_column_bytes(query, 0)))
             }
         } ?? nil
+        guard let value, !key.accepts(value) else { return value }
+        // A damaged result must be missing from the next offer so a trusted job can repair it.
+        try database(scope, write: true) { db in
+            try execute(db, "BEGIN IMMEDIATE")
+            try statement(db, "DELETE FROM entries WHERE owner=? AND repository=? AND kind=? AND digest=?") { query in
+                try bind(query, scope: scope, key: key)
+                guard sqlite3_step(query) == SQLITE_DONE else { throw failure(db) }
+            }
+            let filter = "WHERE owner=\(scope.owner) AND repository=\(scope.repository)"
+            try execute(db, """
+                UPDATE usage SET bytes=(SELECT COALESCE(SUM(length(payload)+length(digest)),0) FROM entries \(filter)) \(filter);
+                COMMIT;
+                """)
+        }
+        return nil
     }
 
     func missing(_ keys: Set<CacheKey>, in scope: CompilerScope) throws -> Set<CacheKey> {
@@ -96,7 +127,9 @@ actor CompilerStore {
             try statement(db, "SELECT 1 FROM entries WHERE owner=? AND repository=? AND kind=? AND digest=?") { query in
                 try keys.filter { key in
                     try bind(query, scope: scope, key: key)
-                    return sqlite3_step(query) != SQLITE_ROW
+                    let step = sqlite3_step(query)
+                    guard step == SQLITE_ROW || step == SQLITE_DONE else { throw failure(db) }
+                    return step == SQLITE_DONE
                 }
             }
         } ?? keys

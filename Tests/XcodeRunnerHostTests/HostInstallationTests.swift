@@ -2,6 +2,7 @@
 import Darwin
 import Foundation
 import ParameterStoreKit
+import SQLite3
 import Synchronization
 import Testing
 import XcodeRunnerKit
@@ -38,6 +39,35 @@ struct HostInstallationTests {
         try await store.commit([action: Data(repeating: 1, count: 128)], expecting: [action], in: other)
         #expect(try await store.read(action, in: other) == nil)
         #expect(try await store.read(action, in: scope) == value)
+    }
+
+    @Test func linkedCacheRootsCanRepairAnInvalidObject() async throws {
+        let root = URL.temporaryDirectory.appending(component: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let files = FileManager.default
+        let installation = HostInstallation(homeDirectory: root.appending(path: "Home"))
+        let storage = try installation.initializeStorage(at: root.appending(path: "Jobs"))
+        let cache = root.appending(component: "Cache")
+        try files.createDirectory(at: cache, withIntermediateDirectories: true)
+        if files.fileExists(atPath: storage.compilationCacheDirectory.path) {
+            try files.removeItem(at: storage.compilationCacheDirectory)
+        }
+        try files.createSymbolicLink(at: storage.compilationCacheDirectory, withDestinationURL: cache)
+        let store = CompilerStore(storage: storage)
+        let scope = CompilerScope(repository: 1, owner: 2, isPublic: true)
+        var object = CompilerObject()
+        object.blob.data = Data("object".utf8)
+        let data = try object.serializedData()
+        let key = CacheKey(.object, hashing: data)
+        try await store.commit([key: data], expecting: [key], in: scope)
+        var connection: OpaquePointer?
+        try #require(sqlite3_open(cache.appending(path: "Shared/Public/Entries.sqlite").path, &connection) == SQLITE_OK)
+        defer { sqlite3_close(connection) }
+        try #require(sqlite3_exec(connection, "UPDATE entries SET payload=X'01'", nil, nil, nil) == SQLITE_OK)
+        #expect(try await store.read(key, in: scope) == nil)
+        #expect(try await store.missing([key], in: scope) == [key])
+        try await store.commit([key: data], expecting: [key], in: scope)
+        #expect(try await store.read(key, in: scope) == data)
     }
 
     @Test func compilerOffersStayWithinTheReceiversLimitsWhileAnotherUploadIsInFlight() {

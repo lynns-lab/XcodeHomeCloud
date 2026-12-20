@@ -136,30 +136,28 @@ actor CompilerSession {
         defer { pending.removeAll() }
         if !failed, !pending.isEmpty { await submit?(pending) }
     }
-
-    nonisolated func serve(repository: Int, storage: HostInstallation.Storage?) async -> CompilerService? {
-        guard let directory = storage?.compilationCacheDirectory.appending(component: String(repository)) else { return nil }
-        do {
-            return try await CompilerService.start(root: directory) { [self] in await handle($0.operation) }
-        } catch {
-            SharedCompilerCache.log.notice("Compiler cache socket unavailable. Continuing with the local cache.")
-            return nil
-        }
-    }
 }
 
 /// The first lookup binds the job to one authenticated scope until the listener exits.
 actor CompilerJobSession {
-    private let open: @Sendable (Int64) async -> CompilerSession?
+    private let open: (@Sendable (Int64) async -> CompilerSession?)?
     private var opening: Task<CompilerSession?, Never>?
     private var disconnected = false
     private var ended = false
 
     init(open: @escaping @Sendable (Int64) async -> CompilerSession?) { self.open = open }
 
+    init(dashboard: CompilerSession) {
+        open = nil
+        opening = Task { dashboard }
+    }
+
     func handle(_ message: CacheMessage) async -> Data? {
-        guard !ended, !disconnected, let run = message.runID, run > 0 else { return nil }
-        if opening == nil { opening = Task { await open(run) } }
+        guard !ended, !disconnected else { return nil }
+        if let open, opening == nil {
+            guard let run = message.runID, run > 0 else { return nil }
+            opening = Task { await open(run) }
+        }
         // A slow volume or an API lookup can outlive cancellation. Never make the VM wait for it.
         let (responses, continuation) = AsyncStream<Data?>.makeStream()
         let task = Task { [opening] in
@@ -197,7 +195,7 @@ actor CompilerJobSession {
     nonisolated func serve(repository: Int, storage: HostInstallation.Storage?) async -> CompilerService? {
         guard let directory = storage?.compilationCacheDirectory.appending(component: String(repository)) else { return nil }
         do {
-            return try await CompilerService.start(root: directory, github: true) { [self] in await handle($0) }
+            return try await CompilerService.start(root: directory, github: open != nil) { [self] in await handle($0) }
         } catch {
             SharedCompilerCache.log.notice("Compiler cache socket unavailable. Continuing with the local cache.")
             return nil
@@ -334,6 +332,7 @@ final class SharedCompilerCache {
                 }
             } catch {
                 try Task.checkCancellation()
+                if error is GitHubClient.QueueQuota.Pause { break }
                 Self.log.notice("Skipping compiler results for unverified run \(manifest.job.run).")
             }
         }
