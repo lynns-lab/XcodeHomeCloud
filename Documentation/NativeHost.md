@@ -119,7 +119,7 @@ The manager verifies the archive digest, exports a signed IPA and checks the sig
 
 ## Pair additional runners
 
-Follow the [installation steps](#install) on each additional runner. In the runner’s **Settings → This Mac · Roles**, turn off **Manager**. Within five minutes, choose **Add Runner…** in the manager’s settings, select the runner and click **Continue**. If the codes match, choose **Pair** on the manager and **Allow** on the runner.
+Follow the [installation steps](#install) on each additional runner. In the runner’s **Settings → This Mac · Roles**, turn off **Manager**. Within five minutes, open **All Runners** on the manager and click **+** (**Add Runner…**) in the toolbar. Select the runner and click **Continue**. If the codes match, choose **Pair** on the manager and **Allow** on the runner.
 
 ## Install the same Xcode on several runners
 
@@ -177,7 +177,7 @@ Upgrade the manager and its managed runners together. Native listeners cannot ac
 
 ### Configure a workflow
 
-Set **Simulator jobs**, **macOS builds and tests**, and **Short checks** in each runner’s settings. Limits apply across repositories. Zero stops new jobs in that queue. Turn off **Take new jobs** to drain all queues on a Mac.
+Under **Jobs** on each runner, set the limits for **Simulator jobs**, **macOS builds and tests**, and **Short checks**. Limits apply across repositories. Zero stops new jobs in that queue. Turn off **Take new jobs** to drain all queues on a Mac.
 
 | Job | `runs-on` workload label |
 | --- | --- |
@@ -216,7 +216,7 @@ For each enabled VM slot, the service starts a sandboxed helper and gives it a b
 
 ### Prepare the guest
 
-In **Runners**, select the Mac and choose **Concurrency → Public VMs → Set Up**. Choose **Create New** and select Xcode on that Mac. Setup checks that its Swift toolchain can load the verification package before downloading macOS. Leave the restore image blank to download macOS from Apple. Leave the new image folder blank for managed storage, or name a new folder on a private APFS volume with ownership enabled. Use **Use Existing** to verify a trusted template you already prepared.
+In **Runners**, select the Mac and choose **Public VMs → Set Up…**. Choose **Create New** and select Xcode on that Mac. Setup checks that its Swift toolchain can load the verification package before downloading macOS. Leave the restore image blank to download macOS from Apple. Leave the new image folder blank for managed storage, or name a new folder on a private APFS volume with ownership enabled. Use **Use Existing** to verify a trusted template you already prepared.
 
 To run a different macOS version, enter the path to an Apple IPSW on the runner under **Restore image**. The guest needs macOS 26 or later, an image that supports the Mac, and a version of Xcode that runs on that guest. All public VM slots on one Mac use the same template.
 
@@ -287,17 +287,17 @@ With an updated guest agent, the service pauses each guest after preflight and r
 
 1. Update the manager and dashboard first. Pair additional runners before attaching their images. In **Repositories → Public**, select the repositories and choose **Save**. Require approval for all external contributors on GitHub. Review the workflow and code before approval. Use read-only tokens and avoid privileged triggers that check out untrusted code.
 2. [Set up the image](#prepare-the-guest) if you have not registered one yet. To replace a registered template, drain jobs, stop the service and run `"$runner" host vm attach --image "$image"` on that Mac. Restart the service.
-3. Under **Runners**, select the Mac and set **Concurrency → Public VMs** to 1 or 2. Choose **Save** to enable public jobs. The CLI equivalent for one guest is `xcode-runner host configure --vm-count 1`. For a public-only Mac, leave slot sharing off and set the three native limits to zero. Keep the manager running. Selecting **Off** keeps the image and lets running jobs finish.
+3. Under **Runners**, select the Mac and set **Public VMs → Concurrent VMs** to 1 or 2. Choose **Save** to enable public jobs. The CLI equivalent for one guest is `xcode-runner host configure --vm-count 1`. For a public-only Mac, leave slot sharing off and set the three native limits to zero. Keep the manager running. Selecting **Off** keeps the image and lets running jobs finish.
 
 Use `runs-on: xcode-runnerkit-public`. The manager checks visibility and fork approval before registration and dispatch. All selected public repositories share the VM slots. The runner receives only the single-job configuration and retires its guest after one job.
 
 ### Share Simulator slots with public VMs
 
-In **Runners**, select the Mac, turn on **Concurrency → Share Simulator slots with public VMs** and choose **Save**. With **Simulator jobs** set to 3 and **Public VMs** set to 2, the Mac can run three Simulator jobs, two Simulator jobs and one VM job, or one Simulator job and two VM jobs. The macOS and short check limits stay independent.
+In **Runners**, select the Mac, turn on **Public VMs → Share Simulator slots with public VMs** and choose **Save**. With **Simulator jobs** set to 3 and **Concurrent VMs** set to 2, the Mac can run three Simulator jobs, two Simulator jobs and one VM job, or one Simulator job and two VM jobs. The macOS and short check limits stay independent.
 
 The service prepares VMs in spare slots. If a Simulator job or iOS archive needs a slot, the service stops an idle or starting VM before starting the native job. A VM that has claimed a job keeps its slot through cleanup. The service prepares a fresh VM when a slot opens.
 
-Sharing is off by default. While sharing is on, setting **Simulator jobs** to zero stops both queues from taking new jobs. Set **Public VMs** to **Off** to stop only VM jobs.
+Sharing is off by default. While sharing is on, setting **Simulator jobs** to zero stops both queues from taking new jobs. Set **Concurrent VMs** to **Off** to stop only VM jobs.
 
 The service listens for jobs while the guest is paused. Once a repository claims the guest, the service resumes it and waits for the guest to synchronize its clock before sending job credentials. Images with older agents stay running while idle. Update the app in the trusted image to enable idle suspension.
 
@@ -309,7 +309,7 @@ Pause the old service, let active jobs finish and stop its launch agent. Keep it
 "$runner" host vm attach --adopt --image "$image"
 ```
 
-The command verifies the active template, imports the VM limit, turns off slot sharing and sets all three native limits to zero. Start the normal XcodeHomeRunner login service. Check the pairing, **VM Storage**, repositories and VM count before resuming. The Mac keeps its pause flag. To roll back, stop the service, restore the previous app and settings, and restart only the previous service.
+The command verifies the active template, imports the VM limit, turns off slot sharing and sets all three native limits to zero. Start the normal XcodeHomeRunner login service. Before resuming, check the pairing, **VM Image → Active folder** and **Public VMs → Concurrent VMs**. Check the selected repositories in **Repositories → Public**. The Mac keeps its pause flag. To roll back, stop the service, restore the previous app and settings, and restart only the previous service.
 
 ### Network and caching
 
@@ -346,19 +346,23 @@ For a build inside a public workflow, pass `--compilation-cache "$XCODE_RUNNER_P
 
 ## Manage a runner
 
-Open **Runners** on the dashboard. Turn off **Take new jobs** to let current work finish. Queued dashboard runs can use another eligible Mac. If none can take the run, it fails. The runner confirms the change on its next status update and remembers it across restarts. Turn the switch on to resume.
+Select a Mac under **Runners** in the sidebar, or double-click its row in **All Runners**. You can also select the row and press Return.
 
-**All Runners** shows the repository and VM status alongside native capacity for each Mac. Select a Mac to see CPU load, memory pressure and available storage on the physical Mac. The VM settings show the guest OS, Xcode version, iOS Simulator builds, virtual CPUs and allocated memory. Preflight cache hits measure the trusted build that runs before the VM accepts a job. Workflow builds have their own cache results. If the manager stops receiving updates from a Mac, the Mac stays in the list. On Macs with public VMs, the VM status changes to **Offline**. Macs waiting for a service report stay in the same list.
+Under **Status**, turn off **Take new jobs** to let current work finish. Queued dashboard runs can use another eligible Mac. If none can take the run, it fails. The runner confirms the change on its next status update and remembers it across restarts. Turn the switch on to resume.
 
-New runners start with **Public VMs** off. Choose **2** to run two public jobs together, or use `xcode-runner host configure --mac "Runner" --vm-count 2`. Each VM has its own runner identity, GitHub session and writable disks. Both use the same read-only template and compiler cache. Check **Mac Activity** under build load. Reducing the count lets the second guest finish its job. Pausing or moving storage drains both.
+Use **All Runners** to compare slot usage, waiting jobs and ready VMs across Macs. Click a warning next to a Mac’s name for details. Macs stay in the table if the manager stops receiving updates.
 
-To move a VM template, enter an absolute path in **VM Storage** and choose **Move VM Storage**, or use `xcode-runner host configure --mac "Runner" --vm-storage /Volumes/Builds/PublicVM`. Choose a new folder under a private directory on a local APFS volume with ownership enabled. Check that no other users have write access through sharing or ACLs. The command confirms the saved request. Check **Storage** for progress or errors. Once jobs finish, the runner copies the trusted template and cache and verifies two guests before switching. The original stays in place. Mount the selected disk before starting the service. Drain the jobs and stop the service before running `seed` or `verify` on the active folder. The service holds the image lock even while paused or configured for zero guests. Restart the service after maintenance.
+On the Mac’s pane, **Jobs** shows usage and waiting counts beside each limit. **Public VMs** shows each VM’s state, the repository it’s working on and any repository errors on that Mac. **VM Image** shows the guest’s macOS, Xcode and iOS Simulator versions and the space available on the volume that holds the image. Use `host status` to check preflight cache hits.
 
-**All Runners** lists active dashboard builds, tests and workflows under the runner executing them, with the project, submitting Mac, current stage and time since submission. Queued runs with no assigned Mac appear at the top under **Waiting for a Runner**. A run stays under the runner that accepted it even if another runner has the same name. If that runner is no longer listed, the run appears under **Runner Not Identified**. Runs that the manager executes locally and runs recorded by older managers also appear there unless the recorded runner name matches exactly one Mac in the list. Slot counts include other work, such as private GitHub Actions jobs, even when those jobs have no individual rows. A disabled queue has a limit of zero.
+New runners start with public VMs off. Set **Public VMs → Concurrent VMs** to **2** to run two public jobs together, or use `xcode-runner host configure --mac "Runner" --vm-count 2`. Each VM has its own runner identity, GitHub session and writable disks. Both use the same read-only template and compiler cache. Check **Activity** under build load. Reducing the count lets the second guest finish its job. Pausing or moving storage drains both.
+
+To move a VM template, enter an absolute path in **VM Image → New folder** and choose **Move VM Storage**, or use `xcode-runner host configure --mac "Runner" --vm-storage /Volumes/Builds/PublicVM`. For a dedicated VM service, edit **Active folder** in **VM Image** and choose **Save**. Choose a new folder under a private directory on a local APFS volume with ownership enabled. Check that no other users have write access through sharing or ACLs. The command confirms the saved request. Check **VM Image** for progress or errors. Once jobs finish, the runner copies the trusted template and cache and verifies two guests before switching. The original stays in place. Mount the selected disk before starting the service. Drain the jobs and stop the service before running `seed` or `verify` on the active folder. The service holds the image lock even while paused or configured for zero guests. Restart the service after maintenance.
+
+**All Runners** shows each active run’s title and time since submission under its runner. Queued runs with no assigned Mac appear below the runners under **Waiting for a Runner**. A run stays under the runner that accepted it even if another runner has the same name. If that runner is no longer listed, the run appears under **Runner Not Identified**. Runs that the manager executes locally and runs recorded by older managers also appear there unless the recorded runner name matches exactly one Mac in the list. Slot counts include other work, such as private GitHub Actions jobs, even when those jobs have no individual rows. A queue with a limit of zero shows **Off**.
 
 Archive and TestFlight requests appear under **Waiting for a Runner** while the manager prepares the source and looks for an available runner. When a runner accepts the job, the manager records its name. Look for the archive under that runner, or under **Runner Not Identified** if the name is missing, shared or no longer listed. You can follow the upload and processing in **Runs**.
 
-Choose **Runner Settings…** on a Mac to change its Xcode, storage, labels or job limits. If a GitHub runner needs attention, check **Runners** below **Overview** for details. Expand **Environment labels** to copy the detected labels. To run your first macOS build, give **macOS builds and tests** at least one slot under **Concurrency** and save the change.
+If a GitHub runner needs attention, check **GitHub Runners** on that Mac’s pane. Expand **Environment labels** to copy the detected labels. To run your first macOS build, give **macOS builds and tests** at least one slot under **Jobs** and save the change.
 
 Open **Environments** to edit shared **Build Settings** and **Environment Variables** on the manager. These values are shared with runners. Keep secrets out of both tables. `xcode-runner` commands started by the service use these defaults. Override them with `--setting` or `--environment`. Use `--developer-directory` or `DEVELOPER_DIR` to override the runner’s Xcode for a job.
 
