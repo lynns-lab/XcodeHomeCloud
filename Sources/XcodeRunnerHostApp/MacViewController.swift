@@ -89,7 +89,8 @@ struct MacPaneView: View {
 
 extension HostExecutionPool.Status {
     var usage: String {
-        "\(usedSlots) in use · \(waitingJobCount) waiting"
+        let usage = "\(usedSlots) in use"
+        return waitingJobCount > 0 ? "\(usage) · \(waitingJobCount) waiting" : usage
     }
 }
 

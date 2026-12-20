@@ -56,7 +56,7 @@ struct HostSettingsTests {
         #expect(settings.poolStatus?.configuration.maximumConcurrentJobs == 6)
         #expect(settings.poolStatus?.activeJobCount == 0)
         #expect(settings.poolStatus?.waitingJobCount == 0)
-        #expect(settings.poolStatus?.usage == "0 in use · 0 waiting")
+        #expect(settings.poolStatus?.usage == "0 in use")
         #expect(settings.pool.directory == settings.installation.poolDirectory)
         try FileManager.default.removeItem(at: root)
     }
@@ -338,7 +338,7 @@ struct HostSettingsTests {
             #expect(report.jobCounts?.active == 1)
             #expect(slots.workloads?.first?.summary == "1 of 1 in use · 1 used by VMs · 0 waiting")
             #expect(slots.workloads?.first?.capacity == "1 of 1")
-            #expect(report.poolStatus?.usage == "1 in use · 0 waiting")
+            #expect(report.poolStatus?.usage == "1 in use")
             #expect(report.activeJobsForRestart == 1)
             var sampler = RunnerMetricSampler()
             let draining = PublicRunnerStatus(repositoryID: 0, repository: nil, state: .finishing,
@@ -935,7 +935,7 @@ struct HostSettingsTests {
             try await next.withDescriptor { _ in
                 await host.refreshPoolStatus()
                 let usage = await host.poolStatus?.usage
-                #expect(usage == "2 in use · 0 waiting")
+                #expect(usage == "2 in use")
             }
         }
     }
@@ -957,7 +957,7 @@ struct HostSettingsTests {
                     #expect(try await checks.status()?.activeJobCount == 1)
                     await host.refreshPoolStatus()
                     let usage = await host.additionalPoolStatus[RunnerWorkload.checks.rawValue]?.usage
-                    #expect(usage == "1 in use · 0 waiting")
+                    #expect(usage == "1 in use")
                     let slots = await host.readRunnerSlots()
                     #expect(slots.workloads?.last?.summary == "Disabled · 1 running · 0 waiting")
                     #expect(slots.workloads?.last?.capacity == "Off")
@@ -1219,7 +1219,7 @@ struct HostSettingsTests {
         settings.runnerDraft.pool.capacityInput = "1"
         await settings.applyPoolConfiguration()
         #expect(settings.poolStatus?.activeJobCount == 2)
-        #expect(settings.poolStatus?.usage == "2 in use · 0 waiting")
+        #expect(settings.poolStatus?.usage == "2 in use")
         for job in jobs { job.finish.finish() }
         for job in jobs { try await job.job.value }
         await settings.refreshPoolStatus()
