@@ -910,6 +910,42 @@ struct HostSettingsTests {
         #expect(activity.sidebarStatus?.warning == "Could not check GitHub runners. The saved Xcode is no longer installed. The saved build service is missing.")
     }
 
+    @Test(arguments: RunnerWorkload.allCases)
+    func onlyRunningListenersWithTheRequiredLabelsAndWorkloadCanTakeAnOffer(_ kind: RunnerWorkload) async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let host = model(at: root)
+        try await host.pool.configureHosted(.init(maximumConcurrentJobs: 1, macOSJobs: 1, checkJobs: 1))
+        await host.refreshPoolStatus()
+        host.hostState = .running
+        let offer = GitHubJobOffer(repositoryID: 1, runID: 42, name: "Build", labels: ["macOS", kind.rawValue], queuedAt: .now)
+        func runner(_ state: RunnerServiceState, repository: Int = 1) -> RunnerSettingsRow {
+            .init(directory: root, name: "bootstrap", state: state, configurationError: nil, jobName: "runner", jobRepositoryID: repository)
+        }
+        host.runners = [runner(.listening)]
+        #expect(!host.nativeRunnerSettings.canTake(offer))
+        host.githubCapacity[kind]?.labels["runner"] = [kind.rawValue]
+        #expect(!host.nativeRunnerSettings.canTake(offer))
+        host.githubCapacity[kind]?.labels["runner"] = ["macos", kind.rawValue]
+        #expect(host.nativeRunnerSettings.canTake(offer))
+        host.runners = [runner(.listening, repository: 2)]
+        #expect(!host.nativeRunnerSettings.canTake(offer))
+        host.runners = [runner(.stopped)]
+        #expect(!host.nativeRunnerSettings.canTake(offer))
+        host.runners = [runner(.running)]
+        host.hostState = .stopping
+        #expect(!host.nativeRunnerSettings.canTake(offer))
+        host.hostState = .running
+        host.setPaused(true)
+        #expect(!host.nativeRunnerSettings.canTake(offer))
+        host.setPaused(false)
+        #expect(host.nativeRunnerSettings.canTake(offer))
+        try await host.pool.configureHosted(.init(maximumConcurrentJobs: kind == .simulator ? 0 : 1,
+                                                  macOSJobs: kind == .macOS ? 0 : 1, checkJobs: kind == .checks ? 0 : 1))
+        await host.refreshPoolStatus()
+        #expect(!host.nativeRunnerSettings.canTake(offer))
+    }
+
     @Test func runnerServiceProblemsLeaveNativeCapacityVisible() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

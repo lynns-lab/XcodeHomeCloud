@@ -288,6 +288,8 @@ struct HostSettingsReport: Codable, Equatable, Sendable {
     let runnerLabelsReadError: String?
     let environmentLabels: [String]?
     let runners: [RunnerSettingsRow]
+    // Only the manager reads the labels actually advertised by each native scale set.
+    var listenerLabels: [String: [String: Set<String>]]?
     let runnerScanError: String?
     let poolStatus: HostExecutionPool.Status?
     let hasLoadedPoolStatus: Bool
@@ -358,6 +360,22 @@ struct HostSettingsReport: Codable, Equatable, Sendable {
         canApplyPoolConfiguration = settings.canApplyPoolConfiguration
         canEditStorage = settings.canEditStorage
         canRestart = settings.canRestart
+    }
+}
+
+extension HostSettingsReport {
+    func canTake(_ offer: GitHubJobOffer) -> Bool {
+        guard hostState == .running, !isPaused, runnerScanError == nil,
+              let configuration = poolStatus?.configuration else { return false }
+        let required = Set(offer.labels.map { $0.lowercased() })
+        return runners.contains { runner in
+            guard runner.jobRepositoryID == offer.repositoryID, runner.state == .listening || runner.state == .running,
+                  let name = runner.jobName else { return false }
+            return RunnerWorkload.allCases.contains { kind in
+                guard let labels = listenerLabels?[kind.rawValue]?[name] else { return false }
+                return configuration.limit(for: kind) > 0 && required.isSubset(of: labels)
+            }
+        }
     }
 }
 
@@ -660,6 +678,14 @@ final class HostSettingsModel {
     private(set) var writes: Set<RunnerSetting> = []
     var isApplyingPoolConfiguration: Bool { writes.contains(.pool) }
     var runners: [RunnerSettingsRow] = []
+    let githubCapacity = Dictionary(uniqueKeysWithValues: RunnerWorkload.allCases.map { ($0, GitHubJobCapacity()) })
+
+    var nativeRunnerSettings: HostSettingsReport {
+        var report = HostSettingsReport(self)
+        report.listenerLabels = Dictionary(uniqueKeysWithValues: githubCapacity.map { ($0.key.rawValue, $0.value.labels) })
+        return report
+    }
+
     var runnerScanError: String?
     private(set) var additionalPoolStatus: [String: HostExecutionPool.Status] = [:]
     private(set) var poolStatus: HostExecutionPool.Status?

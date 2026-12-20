@@ -4,6 +4,14 @@ import XcodeRunnerHostProtocol
 import XcodeRunnerHostSupport
 import XcodeRunnerKit
 
+struct GitHubJobOffer: Codable, Sendable {
+    let repositoryID: Int
+    let runID: Int64
+    let name: String
+    let labels: [String]
+    let queuedAt: Date
+}
+
 package enum GitHubRunnerAccess: String, Codable, Sendable {
     // A peer predating the private-only check must not acknowledge a native job.
     case connect = "connectPrivate"
@@ -93,17 +101,91 @@ package struct GitHubRunnerScaleSet: Sendable {
         private enum CodingKeys: String, CodingKey { case messageType, runnerRequestId, runnerId }
     }
 
-    private struct AvailableJob: Decodable, Sendable {
+    fileprivate struct AvailableJob: Decodable, Sendable {
         let runnerRequestId: Int64
         let details: Offer.Details?
+        let source: GitHubJobTimeline.AdmissionSource
+
+        init?(_ event: Offer) {
+            guard let id = event.runnerRequestId else { return nil }
+            runnerRequestId = id
+            details = event.details
+            source = .offer
+        }
+
+        func matches(_ other: Self) -> Bool {
+            if let job = details?.jobId, let id = other.details?.jobId { return job == id }
+            return runnerRequestId != 0 && runnerRequestId == other.runnerRequestId
+        }
 
         init(from decoder: any Decoder) throws {
             let values = try decoder.container(keyedBy: CodingKeys.self)
+            source = .availableJobsLookup
             runnerRequestId = try values.decode(Int64.self, forKey: .runnerRequestId)
             details = try? Offer.Details(from: decoder)
         }
 
         private enum CodingKeys: String, CodingKey { case runnerRequestId }
+    }
+
+    /// A native listener can serve other workers (and thus open new sessions) before a wait ends.
+    @MainActor final class Waits {
+        private struct Hold {
+            let job: AvailableJob
+            let offer: GitHubJobOffer
+            let until: ContinuousClock.Instant
+        }
+        private var holds: [Hold] = []
+        let now: @MainActor () -> ContinuousClock.Instant
+        let sleep: @MainActor @Sendable (ContinuousClock.Instant) async throws -> Void
+        private let ask: @MainActor (GitHubJobOffer) async throws -> TimeInterval
+
+        init(now: @escaping @MainActor () -> ContinuousClock.Instant = { .now },
+             sleep: @escaping @MainActor @Sendable (ContinuousClock.Instant) async throws -> Void = { try await Task.sleep(until: $0, clock: .continuous) },
+             ask: @escaping @MainActor (GitHubJobOffer) async throws -> TimeInterval) {
+            self.now = now
+            self.sleep = sleep
+            self.ask = ask
+        }
+
+        var deadline: ContinuousClock.Instant? { holds.map(\.until).min() }
+
+        var isDue: Bool { deadline.map { $0 <= now() } ?? false }
+
+        func contains(_ job: GitHubQueuedJob) -> Bool {
+            holds.contains { $0.offer.runID == job.runID && $0.offer.name == job.name && $0.until > now() }
+        }
+
+        fileprivate func keepAvailable(_ available: [AvailableJob]) {
+            holds.removeAll { hold in !available.contains(where: hold.job.matches) }
+        }
+
+        fileprivate func removeCompleted(_ events: [Offer]) {
+            for event in events where event.messageType == "JobCompleted" {
+                if let job = AvailableJob(event) { holds.removeAll { $0.job.matches(job) } }
+            }
+        }
+
+        fileprivate func shouldWait(_ job: AvailableJob, in repository: Int) async throws -> Bool {
+            let existing = holds.first { $0.job.matches(job) }
+            // Keep an elapsed deadline until GitHub drops the offer. A failed admission can
+            // reopen the session while the same job is still available.
+            if let existing, existing.until <= now() { return false }
+            guard let details = job.details, job.runnerRequestId != 0 || details.jobId != nil, let run = details.workflowRunId,
+                  let name = details.jobDisplayName, !name.isEmpty, let labels = details.requestLabels,
+                  let time = serverTime(details.queueTime) else {
+                holds.removeAll { $0.job.matches(job) }
+                return false
+            }
+            let offer = GitHubJobOffer(repositoryID: repository, runID: run, name: name, labels: labels, queuedAt: time)
+            let seconds = (try? await ask(offer)) ?? 0
+            try Task.checkCancellation()
+            holds.removeAll { $0.job.matches(job) }
+            guard seconds > 0 else { return false }
+            let until = now().advanced(by: .seconds(seconds))
+            holds.append(Hold(job: job, offer: offer, until: min(existing?.until ?? until, until)))
+            return true
+        }
     }
 
     struct Message: Decodable, Sendable {
@@ -382,7 +464,14 @@ package struct GitHubRunnerScaleSet: Sendable {
                             if needsLabelRefresh { return .refreshingLabels }
                             return hasCapacity() ? .selected : .notSelected
                         }
-                        guard let result = try await next(after: last, capacity: capacity, trace: trace, ended: done) else {
+                        let waits = jobs.current == nil && !hasStaleRoutingLabels ? jobs.waits : nil
+                        if waits?.isDue == true {
+                            // An acknowledged JobAvailable need never be sent again.
+                            try await jobs.receive([], statistics: nil, recovering: true)
+                            continue
+                        }
+                        guard let result = try await next(after: last, capacity: capacity, trace: trace, waits: waits, ended: done) else {
+                            if waits?.isDue == true { continue }
                             if !done() {
                                 if jobs.holdsSlot {
                                     if !jobs.started, try workerIsRunning() { jobs.workerStarted() }
@@ -466,6 +555,7 @@ package struct GitHubRunnerScaleSet: Sendable {
         let finish: @MainActor @Sendable () -> Void
         let run: @MainActor @Sendable (Int32, @MainActor @Sendable (Int) -> Void, @MainActor @Sendable () -> Void) async throws -> Void
         weak var capacity: GitHubJobCapacity?
+        var waits: Waits? { capacity?.waits[trace.listener.name] }
         var stopWhenIdle: @MainActor @Sendable () -> Bool = { false }
         var current: Task<Void, Never>?
         var failure: (any Error)?
@@ -661,31 +751,36 @@ package struct GitHubRunnerScaleSet: Sendable {
                 return
             }
 
-            let offers = events.filter { $0.messageType == "JobAvailable" && outstanding($0.runnerRequestId, job: $0.details?.jobId) }
-            let oldest = offers.min { age($0.details) < age($1.details) }
+            waits?.removeCompleted(events)
+            var offers = events.filter {
+                $0.messageType == "JobAvailable" && outstanding($0.runnerRequestId, job: $0.details?.jobId)
+            }.compactMap(AvailableJob.init)
             // Availability messages can be truncated or acknowledged by an earlier session.
-            if (statistics?.totalAvailableJobs ?? 0) > offers.count || (recovering && statistics == nil) {
-                let first: AvailableJob?
+            if (statistics?.totalAvailableJobs ?? 0) > offers.count || (recovering && (statistics == nil || waits?.deadline != nil)) {
                 do {
                     let available = try await set.availableJobs().filter { outstanding($0.runnerRequestId, job: $0.details?.jobId) }
-                    first = available.min { age($0.details) < age($1.details) }
+                    offers += available
+                    waits?.keepAvailable(offers)
                 } catch {
                     try Task.checkCancellation()
-                    guard oldest != nil, !(error is CancellationError) else { throw error }
-                    first = nil
+                    guard !offers.isEmpty, !(error is CancellationError) else { throw error }
                     trace.record(.availableJobsLookupFailed) {
                         $0.pollID = pollID
                         if case GitHubError.response(let status, _) = error { $0.httpStatus = status }
                     }
                 }
-                // Joining the queue can fail too. That failure is not a failed lookup.
-                if let first, oldest == nil || age(first.details) < age(oldest?.details) {
-                    try await start(first.runnerRequestId, details: first.details, source: .availableJobsLookup, pollID: pollID)
-                    return
-                }
             }
-            if let oldest, let id = oldest.runnerRequestId {
-                try await start(id, details: oldest.details, source: .offer, pollID: pollID)
+            var deferred: [AvailableJob] = []
+            for job in offers.sorted(by: { age($0.details) < age($1.details) }) {
+                // A truncated message and the lookup can both contain this offer.
+                if deferred.contains(where: job.matches) { continue }
+                if try await waits?.shouldWait(job, in: trace.repositoryID) == true {
+                    deferred.append(job)
+                    capacity?.withdrawHeldJobs(for: trace.listener.name)
+                    continue
+                }
+                try await start(job.runnerRequestId, details: job.details, source: job.source, pollID: pollID)
+                return
             }
         }
 
@@ -803,11 +898,17 @@ package struct GitHubRunnerScaleSet: Sendable {
     }
 
     @MainActor private func next(after last: Int?, capacity: @escaping @MainActor @Sendable () -> GitHubJobTimeline.Capacity,
-                                 trace: GitHubJobTimeline.Context,
+                                 trace: GitHubJobTimeline.Context, waits: Waits?,
                                  ended: @escaping @MainActor @Sendable () -> Bool) async throws -> PolledMessage? {
         let advertised = capacity()
         return try await withThrowingTaskGroup(of: PolledMessage?.self) { group in
             group.addTask { try await poll(after: last, capacity: advertised, trace: trace) }
+            if let waits, let deadline = waits.deadline {
+                group.addTask {
+                    try await waits.sleep(deadline)
+                    return nil
+                }
+            }
             group.addTask {
                 await Self.waitForPollChange { capacity().slots != advertised.slots || ended() }
                 return nil

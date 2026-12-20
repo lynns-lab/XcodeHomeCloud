@@ -196,6 +196,115 @@ struct GitHubHostSettingsTests {
         #expect(restored.estimates(for: mac).seconds == [peer.id: 25])
     }
 
+    @Test(arguments: [false, true])
+    func jobWaitUsesTheRunPathOnceAndCountsTimeInTheQueue(cached: Bool) async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let path = "/repositories/1/actions/runs"
+        let run = #"{"id":42,"run_attempt":1,"created_at":"2026-01-01T01:00:00Z","path":".github/workflows/ci.yaml@main"}"#
+        let replies: [GitHubTestTransport.Reply] = cached
+            ? [.init(path: path, body: #"{"workflow_runs":[\#(run)]}"#)]
+                + Array(repeating: .init(path: path, body: #"{"workflow_runs":[]}"#), count: 4)
+                + [.init(path: path + "/42/attempts/1/jobs", body: #"{"jobs":[]}"#)]
+            : [.init(path: path + "/42", body: run, headers: ["ETag": "run"])]
+        let refresh: [GitHubTestTransport.Reply] = cached ? [] : [
+            .init(path: path + "/42", body: "", status: 304),
+            .init(path: path + "/42/attempts/1/jobs", body: #"{"jobs":[]}"#)
+        ]
+        let (github, transport) = try await actionsHost(at: root, replies: replies + [.init(path: path + "/43", body: "", status: 500)] + refresh)
+        let peer = PairedMac(pairing: .init(id: UUID(), name: "Peer", key: Data(repeating: 7, count: 32)), hostID: UUID())
+        let host = try manager(at: root, github: github, peers: [peer])
+        if cached { _ = try await github.runnerAdmission(repositoryID: 1, access: .queuedJobs) }
+        host.hostState = .running
+        host.runners = [.init(directory: root, name: "bootstrap", state: .running, configurationError: nil,
+                              jobName: "runner", jobRepositoryID: 1)]
+        host.githubCapacity[.simulator]?.labels["runner"] = ["macos"]
+        try await host.pool.configure(maximumConcurrentJobs: 1)
+        let slot = try #require(try await host.pool.reserveAvailableSlot())
+        defer { withExtendedLifetime(slot) {} }
+        await host.refreshPoolStatus()
+        #expect(host.poolStatus?.freeSlots == 0)
+        let job = JobDurations.Job.github(route: .runner, repository: 1, workflow: ".github/workflows/ci.yaml", name: "Test / iOS")
+        let end = Date()
+        host.operations.history.durations.record([
+            .init(job: job, mac: host.management.hostID, startedAt: end.addingTimeInterval(-10), exitedAt: end),
+            .init(job: job, mac: peer.id, startedAt: end.addingTimeInterval(-70), exitedAt: end)
+        ])
+        func offer(run: Int64 = 42, name: String = "Test / iOS", at time: Date = .distantFuture) -> GitHubJobOffer {
+            .init(repositoryID: 1, runID: run, name: name, labels: ["macOS"], queuedAt: time)
+        }
+        let request = offer()
+        async let first = github.jobWait(for: request, on: peer.id)
+        async let second = github.jobWait(for: request, on: peer.id)
+        let waits = await [first, second]
+        #expect(waits == [60, 60])
+        let encoded = try JSONEncoder().encode(HostLinkRequest.jobWait(request))
+        let decoded = try JSONDecoder().decode(HostLinkRequest.self, from: encoded)
+        try await host.managedMacs.answerPackageRequest(decoded, from: peer.pairing, reply: { reply in
+            let data = try JSONEncoder().encode(reply)
+            guard case .jobWait(seconds: 60) = try JSONDecoder().decode(HostLinkReply.self, from: data)
+            else { throw HostLinkError.unexpectedReply }
+        }, next: { throw HostLinkError.unexpectedReply })
+        let remaining = await github.jobWait(for: offer(at: end.addingTimeInterval(-30)), on: peer.id)
+        #expect(remaining > 0 && remaining <= 30)
+        #expect(await github.jobWait(for: offer(at: end.addingTimeInterval(-60)), on: peer.id) == 0)
+        #expect(await github.jobWait(for: offer(), on: UUID()) == 0)
+        #expect(await github.jobWait(for: offer(name: "Unknown"), on: peer.id) == 0)
+        #expect(await github.jobWait(for: offer(run: 43), on: peer.id) == 0)
+        #expect(try await github.jobWait(for: offer()) == 0)
+        host.setPaused(true)
+        #expect(await github.jobWait(for: offer(), on: peer.id) == 0)
+        #expect(await transport.requests.filter { $0.url?.path == path + "/42" }.count == (cached ? 0 : 1))
+        if !cached {
+            guard case .actionJobs = await github.actions(in: 1, attempt: .init(run: 42, number: nil))
+            else { throw HostLinkError.unexpectedReply }
+            let latest = await transport.requests.last { $0.url?.path == path + "/42" }
+            #expect(latest?.value(forHTTPHeaderField: "If-None-Match") == "run")
+        }
+        await host.operations.history.flush()
+    }
+
+    @Test func theManagerWaitsOnlyForAReachableFasterPeer() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (github, _) = try await actionsHost(at: root, replies: [
+            .init(path: "/repositories/1/actions/runs/42", body: #"{"path":".github/workflows/ci.yml"}"#)
+        ])
+        let peer = PairedMac(pairing: .init(id: UUID(), name: "Peer", key: Data(repeating: 7, count: 32)), hostID: UUID())
+        let host = try manager(at: root, github: github, peers: [peer])
+        let store = MemorySecretStore()
+        let key = try #require(peer.pairing.key)
+        try store.write(JSONSerialization.data(withJSONObject: [
+            "hostID": peer.hostID.uuidString,
+            "manager": ["name": "Manager", "id": peer.id.uuidString, "xWingKey": key.base64EncodedString()]
+        ]))
+        let worker = HostSettingsModel(installation: HostInstallation(homeDirectory: root.appending(path: "Worker")),
+            management: HostManagement(store: store, name: "Peer", advertises: false),
+            managedMacs: PairedMacs(store: MemorySecretStore(), name: "Peer", role: .manager, browses: false),
+            installedXcodes: { [] })
+        try await worker.pool.configure(maximumConcurrentJobs: 1)
+        await worker.refreshPoolStatus()
+        worker.hostState = .running
+        worker.runners = [.init(directory: root, name: "bootstrap", state: .listening, configurationError: nil,
+                                jobName: "runner", jobRepositoryID: 1)]
+        worker.githubCapacity[.simulator]?.labels["runner"] = ["macos"]
+        let job = JobDurations.Job.github(route: .runner, repository: 1, workflow: ".github/workflows/ci.yml", name: "Test")
+        let end = Date()
+        host.operations.history.durations.record([
+            .init(job: job, mac: host.management.hostID, startedAt: end.addingTimeInterval(-70), exitedAt: end),
+            .init(job: job, mac: peer.id, startedAt: end.addingTimeInterval(-10), exitedAt: end)
+        ])
+        let offer = GitHubJobOffer(repositoryID: 1, runID: 42, name: "Test", labels: ["macOS"], queuedAt: .distantFuture)
+        host.managedMacs.settings(of: peer.id)?.show(worker.nativeRunnerSettings)
+        #expect(try await github.jobWait(for: offer) == 0)
+        worker.management.start()
+        defer { await worker.management.shutDown(); await host.managedMacs.shutDown() }
+        try await waitUntil { worker.management.managementPort != nil }
+        await host.managedMacs.checkStatus(of: peer.id, at: try local(worker.management.managementPort))
+        #expect(try await github.jobWait(for: offer) == 60)
+        await host.operations.history.flush()
+    }
+
     private func admissionReplies(publicVM: Bool) -> [GitHubTestTransport.Reply] {
         publicVM ? [
             .init(path: "/repositories/1", body: #"{"id":1,"full_name":"owner/Project1","private":false,"visibility":"public"}"#),

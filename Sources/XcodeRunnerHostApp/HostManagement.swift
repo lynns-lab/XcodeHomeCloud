@@ -250,10 +250,8 @@ final class HostManagement {
         updateGrantedListeners()
     }
 
-    private func nativeSettings(_ settings: HostSettingsModel) async -> HostLinkReply {
-        let answer = await settings.answer(.read)
-        guard case .settings(let report) = answer else { return answer }
-        return .nativeSettings(report, hostID: hostID, generation: nativeGeneration, installed: dashboardGrant?.id)
+    private func nativeSettings(_ settings: HostSettingsModel) -> HostLinkReply {
+        return .nativeSettings(settings.nativeRunnerSettings, hostID: hostID, generation: nativeGeneration, installed: dashboardGrant?.id)
     }
 
     private func accepts(_ pairing: HostPairing, as role: PairingRole) -> Bool {
@@ -315,7 +313,7 @@ final class HostManagement {
                         } else {
                             try await reply(.activity(await settings.resourceHistory.samples(after: clock)))
                         }
-                    case .runnerAdmission, .retirePublicRunner, .publicRepositories, .publicRunner, .publicRunnerReport, .fetchPackage, .packageData, .packageEnd, .compilerCache:
+                    case .runnerAdmission, .jobWait, .retirePublicRunner, .publicRepositories, .publicRunner, .publicRunnerReport, .fetchPackage, .packageData, .packageEnd, .compilerCache:
                         try await reply(.refused("Use the manager’s package service."))
                     case .runnerSlots:
                         guard let settings = await self.settings else {

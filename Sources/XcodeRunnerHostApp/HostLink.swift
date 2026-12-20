@@ -82,6 +82,7 @@ enum HostLinkRequest: Codable, Sendable {
     case compilerCache(CompilerRequest)
     case fetchPackage(PackageFetch)
     case runnerAdmission(repositoryID: Int, access: GitHubRunnerAccess)
+    case jobWait(GitHubJobOffer)
     case retirePublicRunner(repositoryID: Int, slot: Int)
     case publicRunner(repositoryID: Int, state: RunnerServiceState)
     case publicRepositories
@@ -352,6 +353,7 @@ enum HostLinkReply: Codable, Sendable {
     case compilerCache(CompilerReply)
     case queuedJobs([GitHubQueuedJob], refreshAfter: TimeInterval? = nil)
     case queueReadPaused(retryAfter: TimeInterval)
+    case jobWait(seconds: TimeInterval)
     case actionRuns([ActionRun], refreshAfter: TimeInterval? = nil, readAt: Date? = nil)
     case actionJobs([ActionJob], status: String? = nil, conclusion: String? = nil,
                     refreshAfter: TimeInterval? = nil, readAt: Date? = nil, dependencies: ActionJobGraph? = nil)
@@ -536,7 +538,7 @@ enum HostLink {
     /// The TXT record key of both services holding `version`, so a Mac can tell before it connects.
     static let versionKeyName = "version"
     /// Increment whenever the protocol changes. Each connection requires an exact match.
-    static let version = 55
+    static let version = 56
 
     private struct Greeting: Codable, Sendable {
         let version: Int

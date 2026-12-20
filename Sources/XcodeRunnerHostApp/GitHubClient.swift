@@ -248,10 +248,14 @@ struct GitHubClient: Sendable {
         let completedAt: Date
         let ambiguous: Bool
 
+        static func workflowPath(_ path: String) -> String {
+            // A run path can include the ref, for example .github/workflows/build.yml@main.
+            path.replacing(/(\.ya?ml)@.*/) { $0.1 }
+        }
+
         static func successes(in jobs: [some GitHubWorkflowJob], workflow: String?) -> [Self] {
             guard let workflow else { return [] }
-            // A run path can include the ref, for example .github/workflows/build.yml@main.
-            let path = workflow.replacing(/(\.ya?ml)@.*/) { $0.1 }
+            let path = workflowPath(workflow)
             // Count every page and status. A later read can reveal a sibling of an already measured job.
             let groups = Dictionary(grouping: jobs, by: \.name)
             return jobs.compactMap { job in
@@ -265,6 +269,7 @@ struct GitHubClient: Sendable {
 
     struct QueueSnapshot: Sendable {
         var jobs: [GitHubQueuedJob] = []
+        var workflows: [Int64: String] = [:]
         var timings: [JobTiming] = []
         fileprivate var runPages: [URL: Page<[QueueRun]>] = [:]
         fileprivate var jobPages: [URL: Page<[QueueJob]>] = [:]
@@ -360,6 +365,7 @@ struct GitHubClient: Sendable {
                 throw GitHubError.queueAccessDenied(status: code)
             }
         }
+        snapshot.workflows = runs.compactMapValues(\.path)
         for run in runs.values {
             let jobs: [QueueJob]
             do {
@@ -831,28 +837,35 @@ struct GitHubClient: Sendable {
         return decoder
     }
 
+    func run(_ attempt: ActionAttempt, in repository: Int, accessToken: String, quota: QueueQuota,
+             previous: Page<AttemptState>?) async throws -> Page<AttemptState> {
+        let path = "repositories/\(repository)/actions/runs/\(attempt.run)" + (attempt.number.map { "/attempts/\($0)" } ?? "")
+        let source = ReadSource(quota: quota, repository: repository, timeline: nil)
+        return try await page(URL(string: "https://api.github.com/")!.appending(path: path),
+                              accessToken: accessToken, source: source, previous: previous) {
+            try Self.actionsDecoder().decode(AttemptState.self, from: $0)
+        }
+    }
+
     func actions(in repository: Int, attempt: ActionAttempt?, accessToken: String, quota: QueueQuota,
-                 previous: ActionSnapshot?) async throws -> ActionSnapshot {
+                 previous: ActionSnapshot?, previousRun: Page<AttemptState>? = nil) async throws -> ActionSnapshot {
         let path = "repositories/\(repository)/actions/runs"
         let base = URL(string: "https://api.github.com/")!
         let source = ReadSource(quota: quota, repository: repository, timeline: nil)
         let decoder = Self.actionsDecoder()
         if let attempt {
             struct Listing: Decodable { let jobs: [ActionJob] }
-            var lastState: Page<AttemptState>?
+            var lastState = previousRun
             var lastPages: [URL: Page<[ActionJob]>] = [:]
             if case .jobs(_, let state, let pages) = previous {
                 lastState = state
                 lastPages = pages
             }
-            func runPath(_ number: Int?) -> String {
-                path + "/\(attempt.run)" + (number.map { "/attempts/\($0)" } ?? "")
-            }
             // Read the attempt first. All visible jobs can finish before GitHub creates their dependents.
-            let state = try await page(base.appending(path: runPath(attempt.number)), accessToken: accessToken,
-                                       source: source, previous: lastState) { try decoder.decode(AttemptState.self, from: $0) }
+            let state = try await run(attempt, in: repository, accessToken: accessToken, quota: quota, previous: lastState)
             // Pin a request for the latest attempt to the one we just read, even if a rerun starts mid-read.
-            let jobsPath = runPath(attempt.number ?? state.contents.runAttempt) + "/jobs"
+            let number = attempt.number ?? state.contents.runAttempt
+            let jobsPath = path + "/\(attempt.run)" + (number.map { "/attempts/\($0)" } ?? "") + "/jobs"
             var jobPages: [URL: Page<[ActionJob]>] = [:]
             let jobs = try await pages(path: jobsPath, accessToken: accessToken, source: source,
                                        previous: lastPages, saving: &jobPages) { try decoder.decode(Listing.self, from: $0).jobs }

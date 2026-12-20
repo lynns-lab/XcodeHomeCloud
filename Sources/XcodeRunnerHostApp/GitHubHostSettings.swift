@@ -57,6 +57,13 @@ final class GitHubHostSettings {
     @ObservationIgnored private var queueSnapshots: [Int: GitHubClient.QueueSnapshot] = [:]
     private var queueAccessDenied: Set<Int> = []
 
+    private final class RunRead {
+        var page: GitHubClient.Page<GitHubClient.AttemptState>?
+        var task: Task<GitHubClient.Page<GitHubClient.AttemptState>?, Never>?
+        let started = Date()
+    }
+    @ObservationIgnored private var runReads: [ActionKey: RunRead] = [:]
+
     private final class CompletedRuns {
         var pages = GitHubClient.CompletedPages()
         var initialAttempts: [Int64: Int]?
@@ -551,6 +558,7 @@ final class GitHubHostSettings {
             queueReads.removeValue(forKey: id)?.task.cancel()
         }
         queueSnapshots = queueSnapshots.filter { selectedIDs.contains($0.key) }
+        clearRunReads { key, _ in !selectedIDs.contains(key.repository) }
         queueAccessDenied.formIntersection(selectedIDs)
         selectedRepositoryIDs = report.updating(selectedRepositoryIDs, from: previous)
     }
@@ -971,7 +979,8 @@ final class GitHubHostSettings {
                 let (snapshot, token) = try await authenticated { token in
                     guard current() else { throw GitHubError.authenticationChanged }
                     let snapshot = try await client.actions(in: key.repository, attempt: key.attempt, accessToken: token,
-                                                            quota: quota, previous: read.cached?.snapshot)
+                                                            quota: quota, previous: read.cached?.snapshot,
+                                                            previousRun: runReads[key]?.page)
                     return (snapshot, token)
                 }
                 guard current() else { throw GitHubError.authenticationChanged }
@@ -1115,7 +1124,15 @@ final class GitHubHostSettings {
         }
     }
 
+    private func clearRunReads(where remove: (ActionKey, RunRead) -> Bool) {
+        for (key, read) in runReads where remove(key, read) {
+            read.task?.cancel()
+            runReads[key] = nil
+        }
+    }
+
     private func clearQueueReads() {
+        clearRunReads { _, _ in true }
         for read in queueReads.values { read.task.cancel() }
         queueReads.removeAll()
         queueSnapshots.removeAll()
@@ -1143,6 +1160,75 @@ final class GitHubHostSettings {
 }
 
 extension GitHubHostSettings {
+    func jobWait(for offer: GitHubJobOffer) async throws -> TimeInterval {
+        if let manager = management?.manager {
+            guard case .jobWait(let seconds) = try await manager.sendToManager(.jobWait(offer)) else {
+                throw HostLinkError.unexpectedReply
+            }
+            return seconds
+        }
+        guard let id = management?.hostID else { return 0 }
+        return await jobWait(for: offer, on: id)
+    }
+
+    func jobWait(for offer: GitHubJobOffer, on mac: UUID) async -> TimeInterval {
+        guard management?.manager == nil, !isShuttingDown, let host = management?.settings, let accountID = account?.id,
+              !changedVisibility.contains(offer.repositoryID),
+              configuration.repositories.contains(where: { $0.id == offer.repositoryID && approvedScope($0) == .privateRunners }),
+              let path = await workflow(for: offer, accountID: accountID), !path.isEmpty else { return 0 }
+        let job = JobDurations.Job.github(route: .runner, repository: offer.repositoryID,
+                                          workflow: GitHubClient.JobTiming.workflowPath(path), name: offer.name)
+        let times = host.operations.history.durations.estimates(for: job).seconds
+        guard let seconds = times[mac] else { return 0 }
+        let peers = host.managedMacs
+        var fastest = seconds
+        for (id, time) in times where time < fastest {
+            let report: HostSettingsReport
+            if id == host.management.hostID {
+                report = host.nativeRunnerSettings
+            } else {
+                guard peers.nativeStatus(of: id) == .online, let peer = peers.mac(id), peers.endpoint(for: peer) != nil,
+                      let settings = peers.settings(of: id)?.report else { continue }
+                report = settings
+            }
+            if report.canTake(offer) { fastest = time }
+        }
+        return max(0, seconds - fastest - max(0, Date().timeIntervalSince(offer.queuedAt)))
+    }
+
+    private func workflow(for offer: GitHubJobOffer, accountID: Int) async -> String? {
+        let repository = offer.repositoryID
+        if let path = queueSnapshots[repository]?.workflows[offer.runID] { return path }
+        let attempt = ActionAttempt(run: offer.runID, number: nil)
+        let key = ActionKey(repository: repository, attempt: attempt)
+        let read = runReads[key] ?? RunRead()
+        if let page = read.page { return page.contents.path }
+        let previous: GitHubClient.Page<GitHubClient.AttemptState>?
+        if case .jobs(_, let state, _) = actionReads[key]?.cached?.snapshot {
+            if let path = state.contents.path { return path }
+            previous = state
+        } else { previous = nil }
+        runReads[key] = read
+        let quota = quota(for: accountID)
+        let task = read.task ?? Task {
+            try? await HostLink.within(HostLink.requestTimeout) { @MainActor in
+                try await quota.check()
+                return try await self.authenticated { token in
+                    guard self.account?.id == accountID else { throw GitHubError.authenticationChanged }
+                    return try await self.client.run(attempt, in: repository, accessToken: token, quota: quota, previous: previous)
+                }
+            }
+        }
+        read.task = task
+        let page = await task.value
+        guard runReads[key] === read else { return nil }
+        if read.task == task {
+            read.task = nil
+            read.page = page
+        }
+        return page?.contents.path
+    }
+
     /// Only the manager uses its account token. Its runner receives a short-lived registration token.
     func runnerAdmission(repositoryID: Int, access: GitHubRunnerAccess) async throws -> HostLinkReply {
         if let manager = management?.manager {
@@ -1322,6 +1408,8 @@ extension GitHubHostSettings {
             let expires = current.expires ?? nextQueueRefresh(startedAt: read.started)
             if current.expires == nil {
                 queueSnapshots[repositoryID] = snapshot
+                let cutoff = JobDurations.cutoff(at: .now)
+                clearRunReads { key, read in key.repository == repositoryID && read.started < cutoff }
                 record(snapshot.timings, in: repositoryID)
                 queueAccessDenied.remove(repositoryID)
                 queueReads[repositoryID]?.expires = expires

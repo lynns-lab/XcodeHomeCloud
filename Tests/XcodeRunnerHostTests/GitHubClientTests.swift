@@ -238,7 +238,7 @@ struct GitHubClientTests {
             throw HostLinkError.unexpectedReply
         }
         #expect(previous.map(\.id) == [12])
-        #expect(HostLink.version == 55)
+        #expect(HostLink.version == 56)
     }
 
     @Test func workflowFileUsesTheAttemptCommitAndTheSharedQuota() async throws {
@@ -794,6 +794,175 @@ struct GitHubClientTests {
         }
         #expect(retired)
         #expect(await transport.requests.contains { $0.url?.path == "/queue/3" })
+    }
+
+    private let slow = #"{"messageType":"JobAvailable","runnerRequestId":7,"queueTime":"2026-12-20T09:00:00Z","workflowRunId":42,"jobDisplayName":"slow","requestLabels":["macOS"]}"#
+    private let next = #"{"messageType":"JobAvailable","runnerRequestId":8,"queueTime":"2026-12-20T10:00:00Z","workflowRunId":43,"jobDisplayName":"next","requestLabels":["macOS"]}"#
+
+    @MainActor private func nativeJob(at root: URL, capacity: GitHubJobCapacity, listener: String = "runner", repository: Int = 1,
+                                      messages: [String], assigned: Int = 0, lookup: [String] = []) async throws -> [Int64] {
+        let pool = HostExecutionPool(directory: root.appending(path: "pool"))
+        let sets = "/_apis/runtime/runnerscalesets"
+        var replies: [GitHubTestTransport.Reply] = [
+            .init(path: "/actions/runner-registration", body: #"{"url":"https://example.com","token":"admin"}"#),
+            .init(path: sets, body: #"{"value":[{"id":1,"labels":[]}]}"#),
+            .init(path: sets + "/1/sessions",
+                  body: #"{"sessionId":"\#(UUID())","messageQueueUrl":"https://example.com/queue","messageQueueAccessToken":"queue","statistics":{"totalAssignedJobs":\#(assigned)}}"#)
+        ]
+        for (index, events) in messages.enumerated() {
+            let message = String(decoding: try JSONEncoder().encode("[\(events)]"), as: UTF8.self)
+            replies.append(.init(path: "/queue", body: #"{"messageId":\#(index + 1),"body":\#(message)}"#))
+            replies.append(.init(path: "/queue/\(index + 1)", body: ""))
+        }
+        for jobs in lookup { replies.append(.init(path: sets + "/1/acquirablejobs", body: #"{"value":[\#(jobs)]}"#)) }
+        let transport = GitHubTestTransport(replies)
+        let worker = GitHubTestTransport((assigned == 0 && !messages.contains(where: { $0.contains("JobAssigned") })
+            ? [.init(path: sets + "/1/acquirejobs", body: #"{"value":[7,8]}"#)] : []) + [.init(path: sets + "/1", body: "{}")])
+        let grant = GitHubRunnerScaleSet.Grant(repository: "example/project", registrationToken: "test")
+        let set = try await GitHubRunnerScaleSet.connect(grant: grant, name: listener, labels: [], owner: listener,
+            sessionFile: root.appending(path: "\(listener).json"), renewGrant: { grant }, transport: { request in
+                let url = try #require(request.url)
+                if url.path == sets + "/1/acquirejobs" || url.path == sets + "/1" { return try await worker.send(request) }
+                if url.path == "/queue", messages.isEmpty || url.query == "lastMessageId=\(messages.count)" {
+                    let pending = AsyncStream<Void> { _ in }
+                    for await _ in pending {}
+                    throw CancellationError()
+                }
+                return try await transport.send(request)
+            })
+        var started = false
+        try await set.listen(pool: pool,
+            trace: .init(timeline: GitHubJobTimeline(logsDirectory: root), repositoryID: repository, workload: .simulator, listener: .init(name: listener)),
+            hasCapacity: { true }, jobCapacity: capacity, workerIsRunning: { false },
+            whileAuthorized: { #expect($0 == .acceptJob) }, begin: {}, finish: {}, run: { _, _, _ in started = true })
+        #expect(started)
+        #expect(await transport.requests.count == replies.count)
+        return try await worker.requests.compactMap(\.httpBody).flatMap { try JSONDecoder().decode([Int64].self, from: $0) }
+    }
+
+    @MainActor @Test func aHeldOfferLetsTheSameListenerTakeTheNextJob() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let pool = HostExecutionPool(directory: root.appending(path: "pool"))
+        try await pool.configure(maximumConcurrentJobs: 1)
+        let capacity = GitHubJobCapacity()
+        capacity.labels = ["runner": ["macos"]]
+        var asked: [String] = []
+        capacity.waits["runner"] = GitHubRunnerScaleSet.Waits { offer in
+            asked.append(offer.name)
+            return offer.name == "slow" ? 60 : 0
+        }
+        capacity.queues[1] = [.init(id: 9, runID: 42, requestedAt: .distantPast, queuedAt: nil, labels: ["macos"], name: "slow")]
+        try await capacity.schedule(listening: [1: ["runner"]], pool: pool, freeSlots: 1, waitingJobs: 0, enabled: true)
+        let acquired = try await nativeJob(at: root, capacity: capacity, messages: [slow + "," + next])
+        #expect(acquired == [8])
+        #expect(asked == ["slow", "next"])
+    }
+
+    @MainActor @Test(.timeLimit(.minutes(1)), arguments: [false, true])
+    func acknowledgedOffersWakeAtTheEarlierDeadlineWithoutBlockingAnotherListener(discovery: Bool) async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let pool = HostExecutionPool(directory: root.appending(path: "pool"))
+        try await pool.configure(maximumConcurrentJobs: 1)
+        let capacity = GitHubJobCapacity()
+        capacity.labels = ["runner": ["macos"], "other": ["macos"]]
+        let queued = GitHubQueuedJob(id: 9, runID: 42, requestedAt: .distantPast, queuedAt: nil, labels: ["macos"], name: "slow")
+        if !discovery { capacity.queues[1] = [queued] }
+        try await capacity.schedule(listening: [1: ["runner"]], pool: pool, freeSlots: 1, waitingJobs: discovery ? 1 : 0, enabled: true)
+        #expect(try await pool.status()?.waitingJobCount == 1)
+        let start = ContinuousClock.now
+        var now = start
+        var questions = 0
+        let waits = GitHubRunnerScaleSet.Waits(now: { now }, sleep: { deadline in
+            if questions == 1 {
+                let pending = AsyncStream<Void> { _ in }
+                for await _ in pending {}
+                throw CancellationError()
+            }
+            #expect(deadline == start.advanced(by: .seconds(30)))
+            now = deadline
+        }, ask: { offer in
+            questions += 1
+            #expect(offer.queuedAt.ISO8601Format() == "2026-12-20T09:00:00Z")
+            if questions == 1 { return 30 }
+            #expect(questions == 2)
+            let status = try #require(try await pool.status())
+            #expect(status.waitingJobCount == 0 && status.activeJobCount == 0)
+            #expect(capacity.candidates.isEmpty && capacity.discoveryTurn == nil)
+            capacity.queues[1] = [queued]
+            capacity.queues[2] = [.init(id: 10, runID: 43, requestedAt: .now, queuedAt: nil, labels: ["macos"], name: "next")]
+            try await capacity.schedule(listening: [1: ["runner"], 2: ["other"]], pool: pool, freeSlots: 1, waitingJobs: 0, enabled: true)
+            #expect(capacity.offered == ["other"])
+            #expect(try await pool.status()?.waitingJobCount == 1)
+            capacity.waits["other"] = GitHubRunnerScaleSet.Waits { _ in 0 }
+            let other = try await nativeJob(at: root, capacity: capacity, listener: "other", repository: 2, messages: [next])
+            #expect(other == [8])
+            now = start.advanced(by: .seconds(10))
+            return 60
+        })
+        capacity.waits["runner"] = waits
+        defer { capacity.waits.removeAll() }
+        let acquired = try await nativeJob(at: root, capacity: capacity, messages: [slow, slow], lookup: [slow])
+        #expect(acquired == [7])
+        #expect(questions == 2)
+        // A new session can still find the same offer if the claim was lost.
+        capacity.finishedSession("runner")
+        let retried = try await nativeJob(at: root, capacity: capacity, messages: [], lookup: [slow])
+        #expect(retried == [7])
+        #expect(questions == 2)
+    }
+
+    @MainActor @Test(.timeLimit(.minutes(1)))
+    func aWithdrawnOfferLeavesTheOtherDeadlineIntact() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try await HostExecutionPool(directory: root.appending(path: "pool")).configure(maximumConcurrentJobs: 1)
+        let capacity = GitHubJobCapacity()
+        let start = ContinuousClock.now
+        var now = start
+        var deadlines: [Duration] = []
+        var asked: [String] = []
+        capacity.waits["runner"] = GitHubRunnerScaleSet.Waits(now: { now }, sleep: { deadline in
+            deadlines.append(start.duration(to: deadline))
+            now = deadline
+        }, ask: { offer in
+            asked.append(offer.name)
+            return offer.name == "slow" ? 20 : 30
+        })
+        let acquired = try await nativeJob(at: root, capacity: capacity, messages: [next + "," + slow], lookup: [next, next])
+        #expect(asked == ["slow", "next", "next"])
+        #expect(deadlines == [.seconds(20), .seconds(30)])
+        #expect(acquired == [8])
+    }
+
+    enum OfferScenario: CaseIterable { case released, timeout, assigned, count, missingName, missingRun, missingTime }
+
+    @MainActor @Test(.timeLimit(.minutes(1)), arguments: OfferScenario.allCases)
+    func onlyIdentifiableUnassignedOffersWaitForTheManager(_ scenario: OfferScenario) async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try await HostExecutionPool(directory: root.appending(path: "pool")).configure(maximumConcurrentJobs: 1)
+        let messages: [String] = switch scenario {
+        case .released: [slow, slow]
+        case .timeout: [slow]
+        case .assigned: [slow.replacing("JobAvailable", with: "JobAssigned") + "," + next]
+        case .count: []
+        case .missingName: [slow.replacing("jobDisplayName", with: "unknown")]
+        case .missingRun: [slow.replacing("workflowRunId", with: "unknown")]
+        case .missingTime: [slow.replacing("queueTime", with: "unknown")]
+        }
+        var questions = 0
+        let capacity = GitHubJobCapacity()
+        capacity.waits["runner"] = GitHubRunnerScaleSet.Waits { _ in
+            questions += 1
+            if scenario == .timeout { throw HostLinkError.timedOut }
+            #expect(scenario == .released)
+            return questions == 1 ? 60 : 0
+        }
+        let acquired = try await nativeJob(at: root, capacity: capacity, messages: messages, assigned: scenario == .count ? 1 : 0)
+        #expect(acquired == (scenario == .assigned || scenario == .count ? [] : [7]))
+        #expect(questions == (scenario == .released ? 2 : scenario == .timeout ? 1 : 0))
     }
 
     @MainActor @Test func recordsAnOfferEvenWhenTheCapacityWatcherReissuesItsPoll() async throws {

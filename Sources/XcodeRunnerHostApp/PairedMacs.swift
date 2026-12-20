@@ -854,6 +854,9 @@ final class PairedMacs: MacList {
             }
         }
         switch request {
+        case .jobWait(let offer):
+            let seconds = await owner.github.jobWait(for: offer, on: pairing.id)
+            return try await reply(.jobWait(seconds: seconds))
         case .publicRepositories:
             return try await reply(.publicRunnerPlan(owner.github.selectedPublicRepositories, change: nil))
         case .retirePublicRunner(let id, let slot):
@@ -1954,7 +1957,7 @@ extension HostLinkRequest {
     /// it, which can take a download or a call to GitHub.
     @MainActor var replyTimeout: Duration {
         switch self {
-        case .runs, .settings(.read), .installDashboardGrant, .github(.read):
+        case .runs, .settings(.read), .installDashboardGrant, .github(.read), .jobWait:
             HostLink.requestTimeout
         case .releaseKeys, .repositoryEntries, .distribution, .buildArchive, .archiveChunk, .actions, .settings, .syncJobOptions, .github, .runnerAdmission, .retirePublicRunner, .publicRepositories, .publicRunner, .publicRunnerReport, .fetchPackage, .packageData, .packageEnd, .compilerCache:
             PairedMacs.changeTimeout

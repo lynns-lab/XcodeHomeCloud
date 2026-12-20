@@ -339,6 +339,19 @@ private final class RunnerService {
         var advertisedAt: ContinuousClock.Instant?
     }
     private(set) var candidates: [String: Candidate] = [:]
+    var waits: [String: GitHubRunnerScaleSet.Waits] = [:]
+
+    // REST IDs differ from scale set request IDs. Match the same run and name as takeCandidate,
+    // even when the snapshot predicted another listener for this offer.
+    private func held(_ job: GitHubQueuedJob) -> Bool {
+        waits.values.contains { $0.contains(job) }
+    }
+
+    func withdrawHeldJobs(for name: String) {
+        candidates = candidates.filter { !held($0.value.job) }
+        if discoveryTurn?.name == name { discoveryTurn = nil }
+    }
+
     // A failed offer goes behind work already waiting. Keep this rank across REST refreshes
     // while the same job remains queued, including when several sets cannot receive it.
     private var retries: [Int64: (at: Date, listener: String)] = [:]
@@ -435,7 +448,7 @@ private final class RunnerService {
                 // Queue the next run before this worker releases its slot to a younger local caller.
                 names += occupied[repo, default: []].filter { labels[$0] != nil }.sorted()
             }
-            selected.merge(match(queues[repo, default: []], to: names)) { _, new in new }
+            selected.merge(match(queues[repo, default: []].filter { !held($0) }, to: names)) { _, new in new }
         }
         candidates = candidates.filter { name, candidate in
             selected[name]?.id == candidate.job.id && candidate.priorityAt == priority(candidate.job)
@@ -443,13 +456,13 @@ private final class RunnerService {
         for (name, job) in selected.sorted(by: { precedes($0.value, $1.value) }) where candidates[name] == nil {
             let priorityAt = priority(job)
             let waiter = try await pool.enqueue(requestedAt: priorityAt)
-            guard labels[name] != nil else { continue }
+            guard labels[name] != nil, !held(job) else { continue }
             candidates[name] = Candidate(job: job, waiter: waiter, priorityAt: priorityAt)
         }
         // A snapshot may be unavailable, or a job may have queued since it was read. Give other
         // listeners a turn ahead of a failed candidate's retry or a later local submission.
         let discoverable = listening.values.flatMap { $0 }
-            .filter { labels[$0] != nil && !admitting.contains($0) && candidates[$0] == nil }.sorted()
+            .filter { labels[$0] != nil && !admitting.contains($0) && candidates[$0] == nil && waits[$0]?.deadline == nil }.sorted()
         if let turn = discoveryTurn,
            !discoverable.contains(turn.name) || (probeStarted.map { now - $0 >= .seconds(6) } ?? false) {
             discoveryTurn = nil
@@ -459,7 +472,7 @@ private final class RunnerService {
             let name = previousProbe.flatMap { last in discoverable.first { $0 > last } } ?? discoverable[0]
             let date = Date()
             let waiter = try await pool.enqueue(requestedAt: date)
-            if labels[name] != nil, !admitting.contains(name) {
+            if labels[name] != nil, !admitting.contains(name), waits[name]?.deadline == nil {
                 discoveryTurn = (name, waiter, date)
                 previousProbe = name
                 probeStarted = nil
@@ -565,7 +578,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
     }
     private var runners: [URL: HostedRunner] = [:]
     private var serviceGroups: [String: Int32] = [:]
-    private let githubCapacity = Dictionary(uniqueKeysWithValues: RunnerWorkload.allCases.map { ($0, GitHubJobCapacity()) })
+    private var githubCapacity: [RunnerWorkload: GitHubJobCapacity] { settings.githubCapacity }
     private let authorization: RunnerHostApplication.Authorization
     private let transport: RunnerHostApplication.Transport
     private let settings: HostSettingsModel
@@ -1258,6 +1271,11 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
 
     private func listen(_ directory: RunnerDirectory, registration: RunnerDirectory.JobRegistration) async {
         let kind = registration.workloadLabel.flatMap(RunnerWorkload.init(rawValue:)) ?? .simulator
+        let capacity = githubCapacity[kind]
+        capacity?.waits[registration.name] = GitHubRunnerScaleSet.Waits { [github = settings.github] offer in
+            try await github.jobWait(for: offer)
+        }
+        defer { capacity?.waits[registration.name] = nil }
         while !Task.isCancelled && !settings.isPaused {
             let trace = GitHubJobTimeline.Context(timeline: githubTimeline, repositoryID: registration.repositoryID,
                                                   workload: kind, listener: .init(name: registration.name))
@@ -1301,7 +1319,6 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
                                                                owner: name, sessionFile: directory.url.appending(path: ".xcode-home-runner-session.json"),
                                                                renewGrant: renew, sessionStorage: settings.operations.storage, transport: transport)
                 }
-                let capacity = githubCapacity[kind]
                 capacity?.labels[name] = set.needsLabelRefresh ? nil : Set((set.labels + [name]).map { $0.lowercased() })
                 runners[directory.url]?.state = .listening
                 runners[directory.url]?.problem = nil
