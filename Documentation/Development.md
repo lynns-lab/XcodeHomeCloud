@@ -10,7 +10,7 @@ bash Scripts/build-runner-host.sh TEAM_ID .build/RunnerHost
 
 Follow the [installation steps](NativeHost.md#install) with `.build/RunnerHost/XcodeHomeRunner.app`. The app includes the CLI, service installer and first-launch helper.
 
-For a local build with ad hoc signing, pass `-` in place of `TEAM_ID`.
+For local build checks only, you can pass `-` in place of `TEAM_ID` to use ad hoc signing. The service installer requires a certificate signature even on the Mac that built the app.
 
 ## Install the workflow engine
 
