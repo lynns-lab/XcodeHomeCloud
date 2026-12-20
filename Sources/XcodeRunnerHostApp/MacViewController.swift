@@ -210,12 +210,14 @@ private struct VMRows: View {
                 LabeledContent(repository.fullName) { ErrorText(error) }
             }
         }
-        if vm.state != .offline {
-            ForEach(vm.details?.slots ?? []) { slot in
+        if vm.state != .offline, let slots = vm.details?.slots, !slots.isEmpty {
+            ForEach(slots) { slot in
                 let name = vm.repositoryID == PublicRunnerStatus.poolTarget ? slot.repository : nil
                 LabeledContent("VM \(slot.number)", value: [slot.state.rawValue, name].compactMap { $0 }.joined(separator: " · "))
                 if let error = slot.error { ErrorText(error) }
             }
+        } else if vm.details?.hosted == true {
+            LabeledContent("Service", value: vm.state.rawValue)
         }
     }
 }
