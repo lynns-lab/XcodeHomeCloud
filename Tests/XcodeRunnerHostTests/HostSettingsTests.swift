@@ -304,6 +304,8 @@ struct HostSettingsTests {
             let replacement = try await pool.reserveVM(1, forJob: false)
             #expect(replacement == nil)
         }
+        // A process that another test starts holds a copy of the released slot's lock until it runs its program.
+        try await waitUntil { try await pool.status()?.activeJobCount == 0 }
         var warmed = false
         try await slot.runIfAvailable { warmed = true }
         #expect(warmed)
@@ -327,7 +329,8 @@ struct HostSettingsTests {
         try await slot.runIfAvailable {
             try await slot.claim(7, name: "owner/App")
             slot.release()
-            #expect(try await pool.status()?.freeSlots == 1)
+            // A process that another test starts holds a copy of the released job lock until it runs its program.
+            try await waitUntil { try await pool.status()?.freeSlots == 1 }
             try await slot.claim(7, name: "owner/App")
             #expect(try await pool.reserveAvailableSlot() == nil)
             await host.refreshPoolStatus()
@@ -353,7 +356,8 @@ struct HostSettingsTests {
             #expect(try await pool.reserveAvailableSlot() == nil)
             #expect(try await pool.excessVMs().isEmpty)
         }
-        #expect(try await pool.reserveAvailableSlot() != nil)
+        // As above: a starting process can hold a copy of the job lock that the guest's cleanup released.
+        try await waitUntil { try await pool.reserveAvailableSlot() != nil }
     }
     #endif
 
@@ -978,7 +982,8 @@ struct HostSettingsTests {
                 }
             }
         }
-        #expect(try await checks.status()?.activeJobCount == 0)
+        // A process that another test starts holds a copy of each released slot's lock until it runs its program.
+        try await waitUntil { try await base.workloadStatuses().values.allSatisfy { $0.activeJobCount == 0 } }
         _ = try await base.configureHosted(.init(macOSJobs: 0))
         var enabled = try await base.workloadStatuses()
         let onlySimulator = enabled.removeValue(forKey: .simulator)
@@ -1235,8 +1240,11 @@ struct HostSettingsTests {
         #expect(settings.poolStatus?.usage == "2 in use")
         for job in jobs { job.finish.finish() }
         for job in jobs { try await job.job.value }
-        await settings.refreshPoolStatus()
-        #expect(settings.poolStatus?.activeJobCount == 0)
+        // A process that another test starts holds a copy of a released slot's lock until it runs its program.
+        try await waitUntil {
+            await settings.refreshPoolStatus()
+            return settings.poolStatus?.activeJobCount == 0
+        }
         try FileManager.default.removeItem(at: root)
     }
 
@@ -1284,8 +1292,11 @@ struct HostSettingsTests {
 
         finish.continuation.finish()
         for job in [active, first, third] { try await job.value }
-        await settings.refreshPoolStatus()
-        #expect(settings.poolStatus?.activeJobCount == 0)
+        // A process that another test starts holds a copy of a released slot's lock until it runs its program.
+        try await waitUntil {
+            await settings.refreshPoolStatus()
+            return settings.poolStatus?.activeJobCount == 0
+        }
         #expect(settings.poolStatus?.waitingJobCount == 0)
         try FileManager.default.removeItem(at: root)
     }
