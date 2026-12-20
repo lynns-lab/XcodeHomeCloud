@@ -182,9 +182,11 @@ struct ThisMacSetupRow: View {
         .confirmationDialog("Set up \(HostPane.macName) as a runner?", isPresented: $isConfirming) {
             Button("Set Up") { setup.start() }
         } message: {
-            Text("Setup installs XcodeHomeRunner in ~/Applications, starts it at login and keeps this Mac awake while you’re logged in. After pairing, the manager can run jobs on this Mac.")
+            let service = "Setup installs XcodeHomeRunner in ~/Applications, starts it at login and keeps this Mac awake while you’re logged in. After pairing, the manager can run jobs on this Mac."
             if setup.canChooseDisk, let disk = setup.selectedDisk {
-                Text("Setup uses \(disk.directory.path). If needed, it enables ownership for the entire volume and prevents other accounts from replacing folders at its root. macOS may ask for administrator access.")
+                Text("\(service)\n\nSetup uses \(disk.directory.path). If needed, it enables ownership for the entire volume and prevents other accounts from replacing folders at its root. macOS may ask for administrator access.")
+            } else {
+                Text(service)
             }
         }
     }

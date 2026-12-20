@@ -168,6 +168,7 @@ final class ThisMacSetup {
         var arguments = [installer.path, Bundle.main.bundleURL.path]
         if let disk {
             let directory = try await disk.prepare()
+            try await HostInstallation().initializeStorage(on: disk.uuid, at: directory)
             arguments.append(directory.path)
         }
         let result = try await Subprocess.run(

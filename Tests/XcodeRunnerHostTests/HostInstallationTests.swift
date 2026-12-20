@@ -251,6 +251,29 @@ struct HostInstallationTests {
         #expect(try Data(contentsOf: retained) == Data("checkout".utf8))
     }
 
+    @Test func managedStorageChecksTheSelectedVolumeAtSetupAndLaunch() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let installation = HostInstallation(homeDirectory: root)
+        let directory = root.appending(path: "External Disk/XcodeRunnerKit")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let uuid = try #require(directory.resourceValues(forKeys: [.volumeUUIDStringKey]).volumeUUIDString)
+        let other = UUID().uuidString
+        await #expect(throws: HostInstallation.ConfigurationError.self) {
+            try await installation.initializeStorage(on: other, at: directory)
+        }
+        #expect(try installation.storage() == nil)
+        try await installation.initializeStorage(on: uuid, at: directory)
+        let saved = try await installation.prepareStorageForLaunch()
+        #expect(try saved.directory == directory.compilerCanonicalURL())
+        let record = installation.hostRoot.appending(path: "storage-directory")
+        let original = try String(contentsOf: record, encoding: .utf8)
+        try Data(original.replacingOccurrences(of: uuid, with: other).utf8).write(to: record)
+        await #expect(throws: HostInstallation.ConfigurationError.self) {
+            _ = try await installation.prepareStorageForLaunch()
+        }
+    }
+
     @Test func initialSelectionStoresThePhysicalParentOfAnAlias() throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

@@ -183,8 +183,11 @@ package struct HostInstallation: Sendable {
     package struct Storage: Sendable {
         package let directory: URL
 
-        package init(directory: URL) {
+        fileprivate let volumeUUID: String?
+
+        package init(directory: URL, volumeUUID: String? = nil) {
             self.directory = directory
+            self.volumeUUID = volumeUUID
         }
 
         package var workDirectory: URL { directory.appending(path: "Work") }
@@ -217,7 +220,11 @@ package struct HostInstallation: Sendable {
         }
 
         package func requireAvailableParent() throws {
-            guard try directory.resolvingSymlinksInPath().resourceValues(forKeys: [.isDirectoryKey]).isDirectory == true else {
+            let values = try directory.resolvingSymlinksInPath().resourceValues(forKeys: [.isDirectoryKey, .volumeUUIDStringKey])
+            if let volumeUUID, values.volumeUUIDString != volumeUUID {
+                throw ConfigurationError.wrongVolume(directory)
+            }
+            guard values.isDirectory == true else {
                 throw NSError(domain: NSPOSIXErrorDomain, code: Int(ENOTDIR), userInfo: [NSURLErrorKey: directory])
             }
         }
@@ -229,10 +236,31 @@ package struct HostInstallation: Sendable {
         }
     }
 
+    private struct VolumeSelection: Codable {
+        let path: String
+        let uuid: String
+    }
+
+    @concurrent package func initializeStorage(on volumeUUID: String, at directory: URL) async throws {
+        try await withStorageLock {
+            if let existing = try storage() {
+                try existing.requireMatchingDirectory(directory)
+                try existing.requireAvailableParent()
+                return
+            }
+            _ = try commitStorageDirectory(directory, creatingParent: false, volumeUUID: volumeUUID)
+        }
+    }
+
     package func storage() throws -> Storage? {
         let data: Data
         do { data = try Data(contentsOf: storageRecord) }
         catch let error as CocoaError where error.code == .fileReadNoSuchFile { return nil }
+        if data.first == UInt8(ascii: "{") {
+            let selection = try JSONDecoder().decode(VolumeSelection.self, from: data)
+            guard selection.path.hasPrefix("/") else { throw ConfigurationError.invalidStorageRecord(storageRecord) }
+            return Storage(directory: URL(filePath: selection.path), volumeUUID: selection.uuid)
+        }
         guard let path = String(data: data, encoding: .utf8), !path.isEmpty, path.hasPrefix("/") else {
             throw ConfigurationError.invalidStorageRecord(storageRecord)
         }
@@ -258,12 +286,14 @@ package struct HostInstallation: Sendable {
         try withStorageLock { try commitStorageDirectory(directory, creatingParent: false) }
     }
 
-    package func commitStorageDirectory(_ directory: URL, creatingParent: Bool) throws -> Storage {
-        let requested = Storage(directory: directory)
+    package func commitStorageDirectory(_ directory: URL, creatingParent: Bool, volumeUUID: String? = nil) throws -> Storage {
+        let requested = Storage(directory: directory, volumeUUID: volumeUUID)
         try requested.prepare(creatingParent: creatingParent)
-        let storage = Storage(directory: try requested.directory.resolvingSymlinksInPath().compilerCanonicalURL())
+        let storage = Storage(directory: try requested.directory.resolvingSymlinksInPath().compilerCanonicalURL(), volumeUUID: volumeUUID)
         try FileManager.default.createDirectory(at: hostRoot, withIntermediateDirectories: true)
-        try Data(storage.directory.path(percentEncoded: false).utf8).write(to: storageRecord, options: .atomic)
+        let path = storage.directory.path
+        let data = try volumeUUID.map { try JSONEncoder().encode(VolumeSelection(path: path, uuid: $0)) } ?? Data(path.utf8)
+        try data.write(to: storageRecord, options: .atomic)
         return storage
     }
 
@@ -374,6 +404,7 @@ package struct HostInstallation: Sendable {
 
     package enum ConfigurationError: LocalizedError {
         case invalidStorageRecord(URL)
+        case wrongVolume(URL)
         case invalidBuildServiceRecord(URL)
         case invalidDeveloperDirectoryRecord(URL)
         case alreadyConfigured(URL)
@@ -381,6 +412,7 @@ package struct HostInstallation: Sendable {
 
         package var errorDescription: String? {
             switch self {
+            case .wrongVolume(let url): "Reconnect the selected storage volume for \(url.path)."
             case .invalidStorageRecord(let url): "Invalid storage configuration at \(url.path(percentEncoded: false))."
             case .invalidBuildServiceRecord(let url): "Invalid build service configuration at \(url.path(percentEncoded: false))."
             case .invalidDeveloperDirectoryRecord(let url): "Invalid Xcode configuration at \(url.path(percentEncoded: false))."

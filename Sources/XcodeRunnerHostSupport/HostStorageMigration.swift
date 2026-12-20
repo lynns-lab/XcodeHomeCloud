@@ -46,6 +46,8 @@ extension HostInstallation {
                 switch error {
                 case let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile:
                     break
+                case ConfigurationError.wrongVolume:
+                    break
                 case let error as POSIXError where error.code == .ENOENT:
                     break
                 default:

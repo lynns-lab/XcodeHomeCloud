@@ -89,6 +89,7 @@ extension VMDeployment {
                         localRestore = nil
                     }
                     settings.vmSetup?.step = "Checking Xcode and Swift package support"
+                    if path == nil { try settings.installation.storage()?.requireAvailableParent() }
                     directory = try VMStorage.createImageDirectory(at: path, storage: settings.activeStorageDirectory)
                 }
                 settings.vmSetup?.directory = directory.path
@@ -147,6 +148,10 @@ extension VMDeployment {
         return image
     }
 
+    @concurrent private static func stageDownload(_ source: URL, at destination: URL) async throws {
+        try FileManager.default.moveItem(at: source, to: destination)
+    }
+
     private static func createImage(_ storage: VMStorage, xcode: String, restore: VZMacOSRestoreImage?, acceptGuestMacOSLicense: Bool,
                                     builds: [String], settings: HostSettingsModel) async throws {
         let directory = storage.directory
@@ -198,11 +203,15 @@ extension VMDeployment {
                     throw HostSettingsError("Could not download the macOS restore image.")
                 }
                 try storage.checkActive()
-                try FileManager.default.moveItem(at: url, to: ipsw)
+                try await stageDownload(url, at: ipsw)
                 download = ipsw
+                try storage.checkActive()
                 let image = try await restoreImage(at: ipsw, acceptGuestMacOSLicense: acceptGuestMacOSLicense)
                 try await install(image, runtimeBytes: bytes)
-            } cleanup: { try FileManager.default.removeItem(at: download) }
+            } cleanup: {
+                if download == ipsw { try storage.checkActive() }
+                try FileManager.default.removeItem(at: download)
+            }
         }
         try Task.checkCancellation()
         settings.vmSetup?.step = "Copying and verifying Xcode"
