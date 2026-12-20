@@ -3,11 +3,16 @@ import Foundation
 /// Only successful executions are kept. The key identifies comparable work across submissions.
 @MainActor
 final class JobDurations {
-    enum Job: Codable, Hashable, Sendable {
-        case direct(repository: String, directory: String, action: String, options: [String])
+    enum GitHubRoute: String, Codable, Sendable {
+        case runner, publicVM
     }
 
-    struct Sample: Codable, Sendable {
+    enum Job: Codable, Hashable, Sendable {
+        case direct(repository: String, directory: String, action: String, options: [String])
+        case github(route: GitHubRoute, repository: Int, workflow: String, name: String)
+    }
+
+    struct Sample: Codable, Equatable, Sendable {
         let job: Job
         let mac: UUID
         let startedAt: Date
@@ -50,15 +55,24 @@ final class JobDurations {
         return readError ?? warning
     }
 
-    private func insert(_ sample: Sample) {
+    static let sampleLimit = 5
+
+    @discardableResult private func insert(_ sample: Sample) -> Bool {
         var latest = samples[sample.job]?[sample.mac] ?? []
-        latest.insert(sample, at: latest.firstIndex { $0.exitedAt <= sample.exitedAt } ?? latest.endIndex)
-        samples[sample.job, default: [:]][sample.mac] = Array(latest.prefix(5))
+        let index = latest.firstIndex { $0.exitedAt <= sample.exitedAt } ?? latest.endIndex
+        guard index < Self.sampleLimit, !latest.contains(sample) else { return false }
+        latest.insert(sample, at: index)
+        samples[sample.job, default: [:]][sample.mac] = Array(latest.prefix(Self.sampleLimit))
+        return true
     }
 
     /// An older measurement may predate an OS, Xcode or cache change on that Mac. A month still keeps a monthly job measured.
+    static func cutoff(at now: Date) -> Date {
+        now.addingTimeInterval(-30 * 24 * 60 * 60)
+    }
+
     private func discardOldSamples(at now: Date) {
-        let cutoff = now.addingTimeInterval(-30 * 24 * 60 * 60)
+        let cutoff = Self.cutoff(at: now)
         samples = samples.compactMapValues { macs in
             let recent = macs.mapValues { $0.filter { $0.exitedAt >= cutoff } }.filter { !$0.value.isEmpty }
             return recent.isEmpty ? nil : recent
@@ -66,7 +80,21 @@ final class JobDurations {
     }
 
     func record(_ sample: Sample) {
-        insert(sample)
+        record([sample])
+    }
+
+    func record(_ measurements: [Sample], removing ambiguous: [Sample] = []) {
+        var changed = false
+        for sample in ambiguous {
+            if let index = samples[sample.job]?[sample.mac]?.firstIndex(of: sample) {
+                samples[sample.job]?[sample.mac]?.remove(at: index)
+                changed = true
+            }
+        }
+        for sample in measurements {
+            if insert(sample) { changed = true }
+        }
+        guard changed else { return }
         discardOldSamples(at: .now)
         guard readError == nil else { return }
         let previous = write

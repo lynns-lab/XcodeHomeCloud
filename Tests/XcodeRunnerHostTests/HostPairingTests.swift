@@ -7167,6 +7167,37 @@ struct HostPairingTests {
         await host.operations.history.flush()
     }
 
+    @Test func directMeasurementsSurviveAddingGitHubJobsAndReadingThemAgain() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let file = root.appending(path: "JobDurations.json")
+        let mac = UUID()
+        let now = Int(Date.now.timeIntervalSinceReferenceDate)
+        let legacy = """
+        [{"job":{"direct":{"repository":"App","directory":"","action":"build","options":[]}},
+          "mac":"\(mac)","startedAt":\(now - 70),"exitedAt":\(now)}]
+        """
+        try Data(legacy.utf8).write(to: file)
+        let durations = JobDurations(root: root)
+        let direct = JobDurations.Job.direct(repository: "App", directory: "", action: "build", options: [])
+        #expect(durations.estimates(for: direct).seconds == [mac: 70])
+        let job = JobDurations.Job.github(route: .runner, repository: 1, workflow: ".github/workflows/ci.yml", name: "Build")
+        let vm = JobDurations.Job.github(route: .publicVM, repository: 1, workflow: ".github/workflows/ci.yml", name: "Build")
+        let end = Date(timeIntervalSinceReferenceDate: Double(now))
+        let sample = JobDurations.Sample(job: job, mac: mac, startedAt: end.addingTimeInterval(-10), exitedAt: end)
+        durations.record(sample)
+        #expect(await durations.warning() == nil)
+        let restored = JobDurations(root: root)
+        restored.record(sample)
+        restored.record(.init(job: vm, mac: mac, startedAt: end.addingTimeInterval(-20), exitedAt: end))
+        #expect(await restored.warning() == nil)
+        #expect(restored.estimates(for: direct).seconds == [mac: 70])
+        #expect(restored.estimates(for: job).seconds == [mac: 10])
+        #expect(restored.estimates(for: vm).seconds == [mac: 20])
+        #expect(try JSONDecoder().decode([JobDurations.Sample].self, from: Data(contentsOf: file)).count == 3)
+    }
+
     @Test func unreadableDurationsRemainIntactWhileNewRunsInformDispatch() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

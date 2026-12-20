@@ -108,6 +108,13 @@ enum GitHubError: LocalizedError {
     }
 }
 
+protocol GitHubWorkflowJob: ActionProgress {
+    var name: String { get }
+    var runnerName: String? { get }
+}
+
+extension ActionJob: GitHubWorkflowJob {}
+
 struct GitHubClient: Sendable {
     typealias Transport = @Sendable (URLRequest) async throws -> (Data, URLResponse)
     private let transport: Transport
@@ -233,8 +240,32 @@ struct GitHubClient: Sendable {
         }
     }
 
+    struct JobTiming: Sendable {
+        let workflow: String
+        let name: String
+        let runner: String
+        let startedAt: Date
+        let completedAt: Date
+        let ambiguous: Bool
+
+        static func successes(in jobs: [some GitHubWorkflowJob], workflow: String?) -> [Self] {
+            guard let workflow else { return [] }
+            // A run path can include the ref, for example .github/workflows/build.yml@main.
+            let path = workflow.replacing(/(\.ya?ml)@.*/) { $0.1 }
+            // Count every page and status. A later read can reveal a sibling of an already measured job.
+            let groups = Dictionary(grouping: jobs, by: \.name)
+            return jobs.compactMap { job in
+                guard job.status == "completed", job.conclusion == "success",
+                      let runner = job.runnerName, let start = job.startedAt, let end = job.completedAt else { return nil }
+                return Self(workflow: path, name: job.name, runner: runner, startedAt: start, completedAt: end,
+                            ambiguous: groups[job.name]?.count != 1)
+            }
+        }
+    }
+
     struct QueueSnapshot: Sendable {
         var jobs: [GitHubQueuedJob] = []
+        var timings: [JobTiming] = []
         fileprivate var runPages: [URL: Page<[QueueRun]>] = [:]
         fileprivate var jobPages: [URL: Page<[QueueJob]>] = [:]
     }
@@ -244,13 +275,59 @@ struct GitHubClient: Sendable {
         let created_at: Date
         let run_started_at: Date?
         let run_attempt: Int
+        let path: String?
+
+        private enum CodingKeys: String, CodingKey { case id, created_at, run_started_at, run_attempt, path }
+
+        init(from decoder: any Decoder) throws {
+            let values = try decoder.container(keyedBy: CodingKeys.self)
+            id = try values.decode(Int64.self, forKey: .id)
+            created_at = try values.decode(Date.self, forKey: .created_at)
+            run_started_at = try values.decodeIfPresent(Date.self, forKey: .run_started_at)
+            run_attempt = try values.decode(Int.self, forKey: .run_attempt)
+            path = try? values.decode(String.self, forKey: .path)
+        }
     }
 
-    fileprivate struct QueueJob: Sendable {
+    fileprivate struct QueueJob: Decodable, GitHubWorkflowJob {
         let id: Int64
         let createdAt: Date?
+        let status: String
         let name: String
-        let labels: [String]
+        let labels: [String]?
+        let conclusion: String?
+        let runnerName: String?
+        let startedAt: Date?
+        let completedAt: Date?
+
+        private enum CodingKeys: String, CodingKey {
+            case id, createdAt, status, name, labels, conclusion, runnerName, startedAt, completedAt
+        }
+
+        init(from decoder: any Decoder) throws {
+            let values = try decoder.container(keyedBy: CodingKeys.self)
+            id = try values.decode(Int64.self, forKey: .id)
+            createdAt = try values.decodeIfPresent(Date.self, forKey: .createdAt)
+            status = try values.decode(String.self, forKey: .status)
+            name = try values.decode(String.self, forKey: .name)
+            labels = try values.decodeIfPresent([String].self, forKey: .labels)
+            // An unusable measurement must not hide queued jobs.
+            conclusion = try? values.decode(String.self, forKey: .conclusion)
+            runnerName = try? values.decode(String.self, forKey: .runnerName)
+            startedAt = try? values.decode(Date.self, forKey: .startedAt)
+            completedAt = try? values.decode(Date.self, forKey: .completedAt)
+        }
+    }
+
+    private func attemptJobs(_ run: Int64, number: Int, source: ReadSource, accessToken: String,
+                             previous: QueueSnapshot?, saving pages: inout [URL: Page<[QueueJob]>]) async throws -> [QueueJob] {
+        struct Jobs: Decodable { let jobs: [QueueJob] }
+        let decoder = Self.actionsDecoder()
+        let path = "repositories/\(source.repository)/actions/runs/\(run)/attempts/\(number)/jobs"
+        return try await self.pages(path: path, accessToken: accessToken, source: source,
+                                    previous: previous?.jobPages ?? [:], saving: &pages) {
+            try decoder.decode(Jobs.self, from: $0).jobs
+        }
     }
 
     func queuedJobs(repositoryID: Int, accessToken: String, quota: QueueQuota,
@@ -267,14 +344,6 @@ struct GitHubClient: Sendable {
 
     private func readQueue(_ source: ReadSource, accessToken: String, previous: QueueSnapshot) async throws -> QueueSnapshot {
         struct Runs: Decodable { let workflow_runs: [QueueRun] }
-        struct Job: Decodable {
-            let id: Int64
-            let created_at: Date?
-            let status: String
-            let name: String
-            let labels: [String]?
-        }
-        struct Jobs: Decodable { let jobs: [Job] }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         let path = "repositories/\(source.repository)/actions/runs"
@@ -294,27 +363,56 @@ struct GitHubClient: Sendable {
         for run in runs.values {
             let jobs: [QueueJob]
             do {
-                jobs = try await pages(path: path + "/\(run.id)/attempts/\(run.run_attempt)/jobs", accessToken: accessToken,
-                                       source: source, previous: previous.jobPages, saving: &snapshot.jobPages) {
-                    try decoder.decode(Jobs.self, from: $0).jobs.compactMap { job in
-                        guard job.status == "queued", let labels = job.labels, !labels.isEmpty else { return nil }
-                        return QueueJob(id: job.id, createdAt: job.created_at, name: job.name, labels: labels)
-                    }
-                }
+                jobs = try await attemptJobs(run.id, number: run.run_attempt, source: source, accessToken: accessToken,
+                                             previous: previous, saving: &snapshot.jobPages)
             } catch GitHubError.response(status: 403, message: _) {
                 throw GitHubError.queueAccessDenied(status: 403)
             } catch GitHubError.response(status: 404, message: _) {
                 // A run can disappear between listing it and reading its jobs.
                 continue
             }
+            snapshot.timings += JobTiming.successes(in: jobs, workflow: run.path)
             let requested = run.run_attempt == 1 ? run.created_at : run.run_started_at
             for job in jobs {
+                guard job.status == "queued", let labels = job.labels, !labels.isEmpty else { continue }
                 snapshot.jobs.append(.init(id: job.id, runID: run.id, requestedAt: requested ?? job.createdAt ?? run.created_at,
-                                           queuedAt: job.createdAt, labels: job.labels, name: job.name))
+                                           queuedAt: job.createdAt, labels: labels, name: job.name))
             }
         }
         snapshot.jobs.sort(by: GitHubQueuedJob.oldestFirst)
         return snapshot
+    }
+
+    struct CompletedRun: Decodable, Sendable {
+        let id: Int64
+        let runAttempt: Int
+        let updatedAt: Date
+        let path: String
+    }
+
+    typealias CompletedPages = [URL: Page<[CompletedRun]>]
+
+    func completedRuns(in repository: Int, accessToken: String, quota: QueueQuota,
+                       previous: CompletedPages) async throws -> (runs: [CompletedRun], pages: CompletedPages) {
+        struct Runs: Decodable { let workflowRuns: [CompletedRun] }
+        let decoder = Self.actionsDecoder()
+        let source = ReadSource(quota: quota, repository: repository, timeline: nil)
+        var saved = CompletedPages()
+        // A long-running workflow or a rerun can finish after a newer run. Filtering by creation misses both.
+        let runs = try await pages(path: "repositories/\(repository)/actions/runs", accessToken: accessToken, query: [
+            URLQueryItem(name: "status", value: "completed"), URLQueryItem(name: "exclude_pull_requests", value: "true")
+        ], source: source, previous: previous, saving: &saved) { try decoder.decode(Runs.self, from: $0).workflowRuns }
+        return (runs, saved)
+    }
+
+    func completedJobs(in repository: Int, run: CompletedRun, number: Int, accessToken: String,
+                       quota: QueueQuota, queue: QueueSnapshot?) async throws -> [JobTiming] {
+        let source = ReadSource(quota: quota, repository: repository, timeline: nil)
+        // Revalidate any pages the queue already has. A completed attempt won't need another read.
+        var unused: [URL: Page<[QueueJob]>] = [:]
+        let jobs = try await attemptJobs(run.id, number: number, source: source, accessToken: accessToken,
+                                         previous: queue, saving: &unused)
+        return JobTiming.successes(in: jobs, workflow: run.path)
     }
 
     func removeJobScaleSet(_ name: String, in repository: GitHubRepository, accessToken: String) async throws {
@@ -722,11 +820,7 @@ struct GitHubClient: Sendable {
         case jobs([ActionJob], attempt: Page<AttemptState>, pages: [URL: Page<[ActionJob]>])
     }
 
-    func actions(in repository: Int, attempt: ActionAttempt?, accessToken: String, quota: QueueQuota,
-                 previous: ActionSnapshot?) async throws -> ActionSnapshot {
-        let path = "repositories/\(repository)/actions/runs"
-        let base = URL(string: "https://api.github.com/")!
-        let source = ReadSource(quota: quota, repository: repository, timeline: nil)
+    private static func actionsDecoder() -> JSONDecoder {
         let decoder = JSONDecoder()
         decoder.keyDecodingStrategy = .convertFromSnakeCase
         decoder.dateDecodingStrategy = .custom { decoder in
@@ -734,6 +828,15 @@ struct GitHubClient: Sendable {
             if let date = try? Date(value, strategy: Date.ISO8601FormatStyle(includingFractionalSeconds: true)) { return date }
             return try Date(value, strategy: .iso8601)
         }
+        return decoder
+    }
+
+    func actions(in repository: Int, attempt: ActionAttempt?, accessToken: String, quota: QueueQuota,
+                 previous: ActionSnapshot?) async throws -> ActionSnapshot {
+        let path = "repositories/\(repository)/actions/runs"
+        let base = URL(string: "https://api.github.com/")!
+        let source = ReadSource(quota: quota, repository: repository, timeline: nil)
+        let decoder = Self.actionsDecoder()
         if let attempt {
             struct Listing: Decodable { let jobs: [ActionJob] }
             var lastState: Page<AttemptState>?
