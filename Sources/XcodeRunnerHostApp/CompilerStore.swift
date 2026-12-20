@@ -20,6 +20,7 @@ struct CompilerScope: Codable, Hashable, Sendable {
 actor CompilerStore {
     private let storage: HostInstallation.Storage
     private let freeBytes: @Sendable (URL) throws -> Int64
+    private let started = Date()
     private var lastUse: [String: Date] = [:]
     private static let applicationID: Int32 = 0x58484343 // XHCC
     private let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
@@ -62,7 +63,7 @@ actor CompilerStore {
         return folder
     }
 
-    private func database<T>(_ scope: CompilerScope, write: Bool, lookup: Bool = false, _ body: (OpaquePointer) throws -> T) throws -> T? {
+    private func database<T>(_ scope: CompilerScope, write: Bool, _ body: (OpaquePointer) throws -> T) throws -> T? {
         guard let directory = try folder(scope.folder, write: write) else { return nil }
         let file = directory.appending(component: scope.filename)
         var info = stat()
@@ -77,27 +78,48 @@ actor CompilerStore {
             }
         }
         if write, try freeBytes(directory) < RunnerStorageSample.lowSpaceBytes { throw POSIXError(.ENOSPC) }
+        if !exists { try createDatabase(at: file) }
+        let result = try connected(to: file, create: false) { db in
+            guard try isCache(db) else { throw HostSettingsError("Unexpected file in the shared compiler cache.") }
+            return try body(db)
+        }
+        lastUse[file.path] = Date()
+        return result
+    }
+
+    private func createDatabase(at file: URL) throws {
+        // A partial schema or an unmarked file must never occupy a repository's live path.
+        let files = FileManager.default
+        let temporary = try files.url(for: .itemReplacementDirectory, in: .userDomainMask, appropriateFor: file, create: true)
+        defer {
+            do { try files.removeItem(at: temporary) }
+            catch { SharedCompilerCache.log.notice("Failed to clean up the temporary compiler database directory.") }
+        }
+        // The replacement directory can use /var while SQLite refuses to traverse symlinks.
+        guard let physical = realpath(temporary.path, nil) else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
+        defer { free(physical) }
+        let staged = URL(filePath: String(cString: physical), directoryHint: .isDirectory).appending(component: file.lastPathComponent)
+        try connected(to: staged, create: true) { db in
+            try execute(db, """
+                PRAGMA application_id=\(Self.applicationID);
+                CREATE TABLE entries (
+                    owner INTEGER, repository INTEGER, kind INTEGER, digest BLOB, payload BLOB, inserted INTEGER,
+                    PRIMARY KEY(owner,repository,kind,digest)
+                ) WITHOUT ROWID;
+                """)
+        }
+        guard renamex_np(staged.path, file.path, UInt32(RENAME_EXCL)) == 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
+    }
+
+    private func connected<T>(to file: URL, create: Bool, _ body: (OpaquePointer) throws -> T) throws -> T {
         var connection: OpaquePointer?
         // The first lookup after a crash may have to roll back SQLite's hot journal.
-        let flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_NOFOLLOW | (write ? SQLITE_OPEN_CREATE : 0)
+        let flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_NOFOLLOW | (create ? SQLITE_OPEN_CREATE : 0)
         let code = sqlite3_open_v2(file.path, &connection, flags, nil)
         defer { sqlite3_close(connection) }
         guard code == SQLITE_OK, let connection else { throw HostSettingsError("Cannot open the shared compiler cache (\(code)).") }
         sqlite3_busy_timeout(connection, 500)
-        if !exists {
-            try execute(connection, "PRAGMA application_id=\(Self.applicationID)")
-        } else {
-            guard try isCache(connection) else { throw HostSettingsError("Unexpected file in the shared compiler cache.") }
-        }
-        try execute(connection, """
-            CREATE TABLE IF NOT EXISTS entries (
-                owner INTEGER, repository INTEGER, kind INTEGER, digest BLOB, payload BLOB, inserted INTEGER,
-                PRIMARY KEY(owner,repository,kind,digest)
-            ) WITHOUT ROWID;
-            """)
-        let result = try body(connection)
-        if lookup || write { lastUse[file.path] = Date() }
-        return result
+        return try body(connection)
     }
 
     private func isCache(_ db: OpaquePointer) throws -> Bool {
@@ -126,6 +148,8 @@ actor CompilerStore {
     }
 
     func cleanIfNeeded(at now: Date = Date()) throws {
+        // A restart loses the in-memory read times. Preserve the same grace period across startup.
+        guard now.timeIntervalSince(started) >= SharedCompilerCache.batchInterval else { return }
         let folders = try ["Public", "Private"].compactMap { try folder($0, write: false) }
         var candidates: [(URL, Date)] = []
         for directory in folders where try freeBytes(directory) < RunnerStorageSample.lowSpaceBytes {
@@ -176,7 +200,7 @@ actor CompilerStore {
     }
 
     func read(_ key: CacheKey, in scope: CompilerScope) throws -> Data? {
-        let value = try database(scope, write: false, lookup: true) { db -> Data? in
+        let value = try database(scope, write: false) { db -> Data? in
             try statement(db, "SELECT payload FROM entries WHERE owner=? AND repository=? AND kind=? AND digest=?") { query in
                 try bind(query, scope: scope, key: key)
                 let step = sqlite3_step(query)
@@ -206,7 +230,11 @@ actor CompilerStore {
     }
 
     func missing(_ keys: Set<CacheKey>, in scope: CompilerScope) throws -> Set<CacheKey> {
-        try database(scope, write: false) { db in
+        guard !keys.isEmpty else { return [] }
+        // Check before requesting any bytes from the runner. Commit checks again after the transfer.
+        guard let directory = try folder(scope.folder, write: true),
+              try freeBytes(directory) >= RunnerStorageSample.lowSpaceBytes else { throw POSIXError(.ENOSPC) }
+        return try database(scope, write: false) { db in
             try statement(db, "SELECT 1 FROM entries WHERE owner=? AND repository=? AND kind=? AND digest=?") { query in
                 try keys.filter { key in
                     try bind(query, scope: scope, key: key)

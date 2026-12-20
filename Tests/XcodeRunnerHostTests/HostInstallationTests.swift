@@ -105,6 +105,7 @@ struct HostInstallationTests {
         #expect(try await store.read(key, in: old) == data)
         #expect(try await store.read(key, in: recent) == data)
         low.withLock { $0 = true }
+        await #expect(throws: POSIXError.self) { try await store.missing([key], in: recent) }
         await #expect(throws: POSIXError.self) {
             try await store.commit([key: data], expecting: [key], in: recent)
         }
