@@ -36,14 +36,25 @@ import XcodeRunnerHostProtocol
                     try await control.send(VMReport(exitStatus: 0))
                     let task = try await control.receive(VMTask.self, timeout: .seconds(180), limit: VMWire.jobLimit)
                     if case .sealCache = task { throw HostSettingsError("Cache authoring is unavailable in a worker.") }
-                    if case .networkJob(let jit, let repository, let policy) = task {
+                    if case .networkJob(let jit, let repository, let policy, let cache) = task {
                         listener.configure(repository: repository, policy: policy)
-                        try await wire.send(VMTask.run(jit: jit))
+                        try await wire.send(VMTask.run(jit: jit, cache: cache))
                     } else {
                         try await wire.send(task)
                     }
-                    let result = try await wire.receive(VMReport.self, timeout: .seconds(6 * 24 * 3600))
-                    try await control.send(result)
+                    let deadline = ContinuousClock.now + .seconds(6 * 24 * 3600)
+                    while true {
+                        let result = try await wire.receive(VMReport.self, timeout: ContinuousClock.now.duration(to: deadline), limit: VMWire.cacheLimit)
+                        guard let operation = result.cache else {
+                            try await control.send(result)
+                            break
+                        }
+                        var request = VMReport()
+                        request.cache = operation
+                        try await control.send(request, limit: VMWire.cacheLimit)
+                        let response = try await control.receive(VMCacheReply.self, timeout: .seconds(30), limit: VMWire.cacheLimit)
+                        try await wire.send(response, limit: VMWire.cacheLimit)
+                    }
                 }
             } catch {
                 try await control.send(VMReport(error: String(error.localizedDescription.prefix(512))))

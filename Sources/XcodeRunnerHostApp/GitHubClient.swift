@@ -545,6 +545,56 @@ struct GitHubClient: Sendable {
         return try JSONDecoder().decode(Result.self, from: await self.request(request).0)
     }
 
+    enum CompilerAccess { case denied, read, contribute }
+
+    /// Never infer write access from a workflow's environment or a scale set's predicted workload.
+    func compilerAccess(_ job: CompilerJobID, in scope: CompilerScope, token: String, completed: Bool) async throws -> CompilerAccess {
+        struct Repository: Decodable {
+            struct Owner: Decodable { let id: Int }
+            let id: Int
+            let visibility: String
+            let owner: Owner
+            let default_branch: String
+        }
+        struct Run: Decodable {
+            struct Source: Decodable { let id: Int }
+            let id: Int64
+            let head_branch: String?
+            let head_repository: Source?
+            let event: String
+            let run_attempt: Int
+        }
+        struct Branch: Decodable { let name: String; let protected: Bool }
+        struct Job: Decodable {
+            let runner_id: Int?
+            let runner_name: String?
+            let conclusion: String?
+            let status: String
+        }
+        struct Jobs: Decodable { let jobs: [Job] }
+        let base = "repositories/\(scope.repository)"
+        let runPath = "\(base)/actions/runs/\(job.run)"
+        let fresh = URLRequest.CachePolicy.reloadIgnoringLocalAndRemoteCacheData
+        let run: Run = try await api(path: runPath, accessToken: token, cachePolicy: fresh)
+        guard run.id == job.run, ["push", "pull_request"].contains(run.event) else { return .denied }
+        let repo: Repository = try await api(path: base, accessToken: token, cachePolicy: fresh)
+        guard repo.id == scope.repository, repo.owner.id == scope.owner,
+              scope.isPublic ? repo.visibility == "public" : ["private", "internal"].contains(repo.visibility) else { return .denied }
+        guard run.event == "push", run.head_repository?.id == scope.repository,
+              run.head_branch == repo.default_branch else { return .read }
+        if scope.isPublic {
+            let branch: Branch = try await api(path: "\(base)/branches/\(repo.default_branch)", accessToken: token, cachePolicy: fresh)
+            guard branch.name == repo.default_branch, branch.protected else { return .read }
+        }
+        if !completed { return .contribute }
+        let jobs: [Job] = try await pages(path: "\(runPath)/attempts/\(run.run_attempt)/jobs", accessToken: token, cachePolicy: fresh) {
+            try JSONDecoder().decode(Jobs.self, from: $0).jobs
+        }
+        return jobs.contains {
+            $0.runner_id == job.runner && $0.runner_name == job.name && $0.status == "completed" && $0.conclusion == "success"
+        } ? .contribute : .read
+    }
+
     func verifyPrivateRepository(id: Int, name: String, accessToken: String) async throws {
         let path = "repositories/\(id)"
         let current: GitHubRepository = try await api(path: path, accessToken: accessToken, cachePolicy: .reloadIgnoringLocalCacheData)

@@ -1,4 +1,5 @@
 #if arch(arm64)
+import CompilerCacheKit
 import Darwin
 import Foundation
 import Virtualization
@@ -6,8 +7,17 @@ import XcodeRunnerHostProtocol
 
 package enum VMTask: Codable, Sendable {
     case sealCache, writeMarkers, checkIsolation
-    case run(jit: String)
-    case networkJob(jit: String, repositoryID: Int, policy: VMNetworkPolicy)
+    case run(jit: String, cache: VMCacheAccess? = nil)
+    case networkJob(jit: String, repositoryID: Int, policy: VMNetworkPolicy, cache: VMCacheAccess? = nil)
+}
+
+package enum VMCacheAccess: String, Codable, Sendable {
+    case readOnly, contribute
+}
+
+package struct VMCacheReply: Codable, Sendable {
+    package let value: Data?
+    package init(_ value: Data?) { self.value = value }
 }
 
 struct VMReleaseRequest: Codable, Sendable {
@@ -35,6 +45,7 @@ package struct VMReport: Codable, Sendable {
     package var supportsClockResync: Bool?
     package var supportsRelease: Bool?
     package var supportsReleaseRoutes: Bool?
+    package var cache: CacheOperation?
 }
 
 /// The guest gets one job after preflight. No path, executable or physical Mac operation is selected by the guest.
@@ -62,9 +73,13 @@ package struct VMWire: Sendable {
     package static let messageLimit = 256 * 1024
     // Only the supervisor-to-worker frame carries both a full policy and a full GitHub JIT configuration.
     package static let jobLimit = messageLimit * 2
+    // Base64 may contain escaped slashes. Only the running job uses these larger frames.
+    package static let cacheLimit = CacheKey.maxBytes * 2
 
     static func encoded(_ message: some Encodable, limit: Int = messageLimit) throws -> Data {
-        var bytes = try JSONEncoder().encode(message)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .withoutEscapingSlashes
+        var bytes = try encoder.encode(message)
         bytes.append(10)
         guard bytes.count <= limit else { throw HostSettingsError("The message exceeds the VM control connection limit.") }
         return bytes
@@ -84,7 +99,7 @@ package struct VMWire: Sendable {
 
     package func receive<T: Decodable>(_ type: T.Type, timeout: Duration?, limit: Int = messageLimit) async throws -> T {
         var bytes = Data()
-        var buffer = [UInt8](repeating: 0, count: 4096)
+        var buffer = [UInt8](repeating: 0, count: limit == Self.cacheLimit ? 65536 : 4096)
         let deadline = timeout.map { ContinuousClock.now + $0 }
         while bytes.count < limit {
             if let deadline, ContinuousClock.now >= deadline { break }
@@ -94,7 +109,18 @@ package struct VMWire: Sendable {
                 bytes.append(contentsOf: buffer.prefix(n))
                 if bytes.last == 10 { return try JSONDecoder().decode(type, from: bytes) }
             } else if n < 0, errno == EAGAIN {
-                try await Task.sleep(for: .milliseconds(100))
+                if limit == Self.cacheLimit {
+                    // A compiler can issue hundreds of successive lookups. Wake when a reply arrives.
+                    await withCheckedContinuation { continuation in
+                        DispatchQueue.global(qos: .utility).async {
+                            var event = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+                            _ = poll(&event, 1, 250)
+                            continuation.resume()
+                        }
+                    }
+                } else {
+                    try await Task.sleep(for: .milliseconds(100))
+                }
             } else { throw HostSettingsError("The VM closed its control connection.") }
         }
         throw HostSettingsError("The VM exceeded its message limit or deadline.")

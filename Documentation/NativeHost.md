@@ -372,7 +372,7 @@ Restrict the signing environment to the configured branch and require approval i
 
 ### Compiler cache
 
-For a build inside a public workflow, pass `--compilation-cache "$XCODE_RUNNER_PUBLIC_CACHE" --map-source-directory --cache-diagnostics` to `xcode-runner`. The seed warms shared toolchain work. Project-specific changes last only for the current job. See [source mapping](CLI.md) for how remapping affects tests that use file paths.
+For public push and pull request jobs, `xcode-runner` automatically uses the VM seed and the [manager’s compiler cache](CLI.md#shared-compilation-cache) when available. Use `--cache-diagnostics` for compiler remarks. For a direct `xcodebuild` invocation, set `XCODE_XCCONFIG_FILE="$XCODE_RUNNER_CACHE_CONFIG"` for that command when the variable is present. The VM has its own local cache and no mount of the manager’s storage. See [source mapping](CLI.md) for how remapping affects tests that use file paths.
 
 ## Manage a runner
 

@@ -19,7 +19,8 @@ def build_probe(package, product, *, scheme=None, locked=False):
             "--scheme", scheme or product, "--destination", "platform=macOS,arch=arm64",
             "--pool-directory", root / "Pool", "--derived-data", derived,
             "--output-directory", root / product,
-            "--compilation-cache", root / "PackageCAS", "--map-source-directory", "--cache-diagnostics",
+            *([] if os.environ.get("XCODE_RUNNER_CACHE_CONFIG") else ["--compilation-cache", root / "PackageCAS"]),
+            "--map-source-directory", "--cache-diagnostics",
             "--", "-configuration", "Debug", "-jobs", "3",
             *(["-disableAutomaticPackageResolution"] if locked else []),
         ], check=True)

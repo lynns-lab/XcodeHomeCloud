@@ -43,11 +43,16 @@ jobs:
       - name: Identify the compiler cache
         id: compiler
         run: |
+          if [[ -n "${XCODE_RUNNER_CACHE_CONFIG:-}" ]]; then
+            echo "managed=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           version=$(xcodebuild -version | shasum -a 256 | cut -d ' ' -f 1)
           echo "version=$version" >> "$GITHUB_OUTPUT"
       # Only the compiler store from public sources crosses guest boundaries.
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: cache
+        if: steps.compiler.outputs.managed != 'true'
         with:
           path: ${{ runner.temp }}/PackageCAS
           # Start each new main cache from the VM seed so PRs don't download
@@ -60,14 +65,19 @@ jobs:
         id: build
         if: github.event_name != 'push' || steps.cache.outputs.cache-matched-key == ''
         run: |
-          if [[ ! -d "$RUNNER_TEMP/PackageCAS" && -d "${XCODE_RUNNER_PUBLIC_CACHE:-}" ]]; then
-            ditto "$XCODE_RUNNER_PUBLIC_CACHE" "$RUNNER_TEMP/PackageCAS"
-          fi
-          cat > "$RUNNER_TEMP/Cache.xcconfig" <<CONFIG
+          if [[ -n "${XCODE_RUNNER_CACHE_CONFIG:-}" ]]; then
+            config=$XCODE_RUNNER_CACHE_CONFIG
+          else
+            config=$RUNNER_TEMP/Cache.xcconfig
+            if [[ ! -d "$RUNNER_TEMP/PackageCAS" && -d "${XCODE_RUNNER_PUBLIC_CACHE:-}" ]]; then
+              ditto "$XCODE_RUNNER_PUBLIC_CACHE" "$RUNNER_TEMP/PackageCAS"
+            fi
+            cat > "$config" <<CONFIG
           COMPILATION_CACHE_ENABLE_CACHING = YES
           COMPILATION_CACHE_CAS_PATH = $RUNNER_TEMP/PackageCAS
           CONFIG
-          XCODE_XCCONFIG_FILE="$RUNNER_TEMP/Cache.xcconfig" bash Scripts/build-runner-host.sh - "$RUNNER_TEMP/RunnerHost"
+          fi
+          XCODE_XCCONFIG_FILE="$config" bash Scripts/build-runner-host.sh - "$RUNNER_TEMP/RunnerHost"
           mkdir -p "$RUNNER_TEMP/bin"
           cp "$RUNNER_TEMP/RunnerHost/XcodeHomeRunner.app/Contents/Helpers/xcode-runner" "$RUNNER_TEMP/bin/xcode-runner"
       - name: Run macOS tests alongside CLI and XcodeHomeRunner checks
@@ -87,7 +97,7 @@ jobs:
         if: >-
           steps.checks.outcome == 'success' && github.ref == 'refs/heads/main' &&
           (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
-          steps.cache.outputs.cache-hit != 'true'
+          steps.compiler.outputs.managed != 'true' && steps.cache.outputs.cache-hit != 'true'
         with:
           path: ${{ runner.temp }}/PackageCAS
           key: ${{ steps.cache.outputs.cache-primary-key }}

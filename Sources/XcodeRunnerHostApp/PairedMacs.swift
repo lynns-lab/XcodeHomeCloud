@@ -878,6 +878,16 @@ final class PairedMacs: MacList {
             catch { try await reply(.refused(error.localizedDescription)) }
             return
         }
+        if case .compilerCache(let operation) = request {
+            do {
+                try await owner.sharedCompilerCache.respond(to: operation, paired: {
+                    self.mac(pairing.id)?.pairing == pairing
+                }, reply: reply, next: next)
+            } catch {
+                try await reply(.refused("Compiler cache unavailable."))
+            }
+            return
+        }
         guard case .fetchPackage(let fetch) = request else {
             return try await reply(.refused("Expected a package fetch."))
         }
@@ -1933,7 +1943,7 @@ extension HostLinkRequest {
         switch self {
         case .runs, .settings(.read), .installDashboardGrant, .github(.read):
             HostLink.requestTimeout
-        case .repositoryEntries, .distribution, .buildArchive, .archiveChunk, .actions, .settings, .syncJobOptions, .github, .runnerAdmission, .retirePublicRunner, .publicRepositories, .publicRunner, .publicRunnerReport, .fetchPackage, .packageData, .packageEnd:
+        case .repositoryEntries, .distribution, .buildArchive, .archiveChunk, .actions, .settings, .syncJobOptions, .github, .runnerAdmission, .retirePublicRunner, .publicRepositories, .publicRunner, .publicRunnerReport, .fetchPackage, .packageData, .packageEnd, .compilerCache:
             PairedMacs.changeTimeout
         case .macs(let request):
             // The manager reads or changes one of its Macs before it answers, within its own time limits.

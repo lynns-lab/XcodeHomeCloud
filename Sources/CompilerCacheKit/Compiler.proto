@@ -1,0 +1,15 @@
+// Wire-compatible fields used by Xcode's ToolchainCASPlugin.
+// See swiftlang/llvm-project, llvm/lib/RemoteCachingService/RemoteCacheProto.
+// Regenerate with protoc --swift_out=. Compiler.proto (SwiftProtobuf).
+syntax = "proto3";
+option swift_prefix = "Compiler";
+
+// CASDataID, GetValueRequest and a CASBytes value with inline bytes all
+// encode bytes in field 1. A plugin may also supply a temporary file.
+message Blob { oneof contents { bytes data = 1; string file_path = 2; } }
+message Object { Blob blob = 1; repeated Blob references = 2; }
+message Save { Object data = 1; }
+message Saved { Blob identifier = 2; }
+message Lookup { Blob identifier = 1; bool write_to_disk = 2; }
+message Result { uint32 outcome = 1; bytes payload = 3; }
+message Entry { bytes key = 1; bytes value = 2; }

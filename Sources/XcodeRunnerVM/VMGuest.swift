@@ -1,4 +1,5 @@
 #if arch(arm64)
+import CompilerCacheKit
 import Darwin
 import Foundation
 import XcodeRunnerHostProtocol
@@ -159,10 +160,13 @@ package enum VMGuest {
                 try execute("/usr/sbin/diskutil", ["unmount", cache.path])
                 try await wire.send(VMReport(usage: warm))
             case .networkJob: throw HostSettingsError("Only the physical Mac can configure the network.")
-            case .run(let jit):
+            case .run(let jit, let access):
                 let proxy = try VMEgress.startProxy()
                 defer { proxy.cancel() }
-                let status = try runListener(jit: jit)
+                let bridge = GuestCompilerCache(wire: wire, access: access)
+                let service = await bridge.start()
+                let status = try runListener(jit: jit, service: service)
+                await bridge.finish()
                 try await wire.send(VMReport(exitStatus: status))
             case .writeMarkers, .checkIsolation:
                 let proxy = try VMEgress.startProxy()
@@ -249,7 +253,7 @@ package enum VMGuest {
         try execute(home.appending(path: "actions-runner/bin/Runner.Listener").path, ["--version"])
     }
 
-    private static func runListener(jit: String) throws -> Int32 {
+    private static func runListener(jit: String, service: CompilerService?) throws -> Int32 {
         let process = Process()
         let directory = home.appending(path: "actions-runner")
         process.currentDirectoryURL = directory
@@ -267,6 +271,23 @@ package enum VMGuest {
             "ACTIONS_RUNNER_HOOK_JOB_STARTED": hook.path,
             "XCODE_RUNNER_PUBLIC_CACHE": cache.appending(path: "CAS").path
         ]
+        if let service {
+            let config = home.appending(component: "CompilationCache.xcconfig")
+            let contents = """
+            COMPILATION_CACHE_ENABLE_CACHING = YES
+            COMPILATION_CACHE_CAS_PATH = \(cache.appending(component: "CAS").path)
+            COMPILATION_CACHE_ENABLE_PLUGIN = YES
+            COMPILATION_CACHE_REMOTE_SERVICE_PATH = \(service.socket.path)
+            """
+            do {
+                try contents.write(to: config, atomically: true, encoding: .utf8)
+                process.environment?["XCODE_RUNNER_CACHE_CONFIG"] = config.path
+            } catch {
+                NSLog("Cannot prepare the optional compiler configuration: %@", error.localizedDescription)
+            }
+            process.environment?[CompilerService.variable] = service.socket.path
+        }
+        defer { withExtendedLifetime(service) {} }
         try process.run()
         process.waitUntilExit()
         return process.terminationStatus
@@ -317,6 +338,67 @@ package enum VMGuest {
             throw HostSettingsError("\(command) failed. \(String(decoding: data.suffix(720), as: UTF8.self))")
         }
         return data
+    }
+}
+
+/// The control wire is a request/reply stream. Keep the turn until the reply has arrived,
+/// even when the Swift actor is re-entered by another compiler task.
+private actor GuestCompilerCache {
+    let wire: VMWire
+    let access: VMCacheAccess?
+    private var closed = false
+    private var busy = false
+    private var waiting: [CheckedContinuation<Void, Never>] = []
+
+    init(wire: VMWire, access: VMCacheAccess?) {
+        self.wire = wire
+        self.access = access
+    }
+
+    func start() async -> CompilerService? {
+        guard access != nil else { return nil }
+        do {
+            return try await CompilerService.start(root: VMGuest.cache.appending(component: "CAS")) { [self] in
+                await request($0)
+            }
+        } catch {
+            NSLog("The shared compiler cache is unavailable. Compiling locally.")
+            return nil
+        }
+    }
+
+    private func acquire() async {
+        if busy { await withCheckedContinuation { waiting.append($0) } }
+        busy = true
+    }
+
+    private func release() {
+        if waiting.isEmpty { busy = false }
+        else { waiting.removeFirst().resume() }
+    }
+
+    private func request(_ operation: CacheOperation) async -> Data? {
+        if case .stage = operation, access != .contribute { return nil }
+        guard !closed else { return nil }
+        await acquire()
+        defer { release() }
+        guard !closed else { return nil }
+        var request = VMReport()
+        request.cache = operation
+        do {
+            try await wire.send(request, limit: VMWire.cacheLimit)
+            return try await wire.receive(VMCacheReply.self, timeout: .seconds(45), limit: VMWire.cacheLimit).value
+        } catch {
+            closed = true
+            NSLog("Lost the shared compiler cache connection. Compiling locally.")
+            return nil
+        }
+    }
+
+    func finish() async {
+        closed = true
+        await acquire()
+        release()
     }
 }
 #endif

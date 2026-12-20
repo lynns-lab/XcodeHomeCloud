@@ -350,7 +350,7 @@ package struct GitHubRunnerScaleSet: Sendable {
         workerIsRunning: @escaping @MainActor @Sendable () throws -> Bool,
         whileAuthorized: @escaping @MainActor @Sendable (GitHubRunnerAccess) async throws -> Void,
         begin: @escaping @MainActor @Sendable () async throws -> Void, finish: @escaping @MainActor @Sendable () -> Void,
-        run: @escaping @MainActor @Sendable (Int32, @MainActor @Sendable (Int) -> Void, @MainActor @Sendable () -> Void) async throws -> Void
+        run: @escaping @MainActor @Sendable (Int32, Int64?, @MainActor @Sendable (Int) -> Void, @MainActor @Sendable () -> Void) async throws -> Void
     ) async throws {
         var trace = context
         trace.listener.scaleSetID = id
@@ -444,6 +444,7 @@ package struct GitHubRunnerScaleSet: Sendable {
 
     @MainActor @Observable fileprivate final class Jobs {
         private struct Admission {
+            let runID: Int64?
             let requestID: Int64?
             let jobID: UUID?
             let pollID: UUID?
@@ -462,7 +463,7 @@ package struct GitHubRunnerScaleSet: Sendable {
         let authorize: @MainActor @Sendable () async throws -> Void
         let begin: @MainActor @Sendable () async throws -> Void
         let finish: @MainActor @Sendable () -> Void
-        let run: @MainActor @Sendable (Int32, @MainActor @Sendable (Int) -> Void, @MainActor @Sendable () -> Void) async throws -> Void
+        let run: @MainActor @Sendable (Int32, Int64?, @MainActor @Sendable (Int) -> Void, @MainActor @Sendable () -> Void) async throws -> Void
         weak var capacity: GitHubJobCapacity?
         var stopWhenIdle: @MainActor @Sendable () -> Bool = { false }
         var current: Task<Void, Never>?
@@ -579,7 +580,7 @@ package struct GitHubRunnerScaleSet: Sendable {
              workerIsRunning: @escaping @MainActor @Sendable () throws -> Bool,
              authorize: @escaping @MainActor @Sendable () async throws -> Void,
              begin: @escaping @MainActor @Sendable () async throws -> Void, finish: @escaping @MainActor @Sendable () -> Void,
-             run: @escaping @MainActor @Sendable (Int32, @MainActor @Sendable (Int) -> Void, @MainActor @Sendable () -> Void) async throws -> Void) {
+             run: @escaping @MainActor @Sendable (Int32, Int64?, @MainActor @Sendable (Int) -> Void, @MainActor @Sendable () -> Void) async throws -> Void) {
             self.pool = pool
             self.set = set
             self.trace = trace
@@ -714,7 +715,7 @@ package struct GitHubRunnerScaleSet: Sendable {
             else if let predicted { (requestedAt, reason) = (predicted.job.requestedAt, "advertisedRun") }
             else if let queuedAt { (requestedAt, reason) = (queuedAt, "queueTime") }
             else { (requestedAt, reason) = (Date(), "firstObserved") }
-            admission = Admission(requestID: id, jobID: details?.jobId, pollID: pollID, requestedAt: requestedAt,
+            admission = Admission(runID: details?.workflowRunId, requestID: id, jobID: details?.jobId, pollID: pollID, requestedAt: requestedAt,
                                   queuedAt: queuedAt, priorityAt: predicted?.priorityAt ?? requestedAt, prioritySource: reason, candidateJobID: candidateID)
             wasAssigned = assigned
             trace.record(.admissionQueued) {
@@ -772,7 +773,7 @@ package struct GitHubRunnerScaleSet: Sendable {
                 wasAssigned = true
             }
             startPickupReadIfNeeded()
-            try await run(slot, { self.runnerID = $0 }, {
+            try await run(slot, admission?.runID, { self.runnerID = $0 }, {
                 self.trace.record(.runnerLaunched) { self.identify(&$0) }
             })
             if !started, !Task.isCancelled, let demand = try await set.currentStatistics(), demand.totalAssignedJobs > 0 {

@@ -1,3 +1,4 @@
+@testable import CompilerCacheKit
 import Darwin
 import Foundation
 import ParameterStoreKit
@@ -8,6 +9,59 @@ import XcodeRunnerKit
 @testable import XcodeRunnerHostSupport
 
 struct HostInstallationTests {
+    @Test func sharedCompilerCacheIsolatesOwnersRepositoriesAndVisibility() async throws {
+        let root = URL.temporaryDirectory.appending(component: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let installation = HostInstallation(homeDirectory: root.appending(path: "Home"))
+        let storage = try installation.initializeStorage(at: root.appending(path: "Job data"))
+        let store = CompilerStore(storage: storage, quota: 128)
+        let scope = CompilerScope(repository: 3, owner: 2, isPublic: true)
+        let value = Data("compiler result".utf8)
+        var object = CompilerObject()
+        object.blob.data = value
+        let bytes = try object.serializedData()
+        let key = CacheKey(.object, hashing: bytes)
+        let action = CacheKey(.action, hashing: Data("inputs".utf8))
+        let manifest: Set<CacheKey> = [key, action]
+        #expect(try await store.missing(manifest, in: scope) == manifest)
+        await #expect(throws: (any Error).self) {
+            try await store.commit([action: value], expecting: manifest, in: scope)
+        }
+        #expect(try await store.read(action, in: scope) == nil)
+        try await store.commit([action: value, key: bytes], expecting: manifest, in: scope)
+        #expect(try await store.missing(manifest, in: scope).isEmpty)
+        #expect(try await CompilerStore(storage: storage).read(key, in: scope) == bytes)
+        let other = CompilerScope(repository: 3, owner: 2, isPublic: false)
+        for isolated in [other, .init(repository: 5, owner: 2, isPublic: true), .init(repository: 3, owner: 4, isPublic: true)] {
+            #expect(try await store.read(action, in: isolated) == nil)
+        }
+        try await store.commit([action: Data(repeating: 1, count: 128)], expecting: [action], in: other)
+        #expect(try await store.read(action, in: other) == nil)
+        #expect(try await store.read(action, in: scope) == value)
+    }
+
+    @Test func compilerSessionStagesOnlyCompleteJobsAndFallsBackOnDisconnect() async throws {
+        let value = Data("result".utf8)
+        let key = CacheKey(.action, hashing: Data("key".utf8))
+        let uploads = Mutex<[[CacheKey: Data]]>([])
+        let submit: @Sendable ([CacheKey: Data]) async -> Void = { entries in uploads.withLock { $0.append(entries) } }
+        let disconnected = CompilerSession(read: { _ in throw POSIXError(.ENOTCONN) }, submit: submit)
+        _ = await disconnected.handle(.stage(key, value))
+        #expect(await disconnected.handle(.read(key)) == nil)
+        await disconnected.finish()
+        let reader = CompilerSession(read: { _ in value }, submit: nil)
+        _ = await reader.handle(.stage(key, value))
+        #expect(await reader.handle(.read(key)) == value)
+        await reader.finish()
+        #expect(uploads.withLock { $0.isEmpty })
+        let writer = CompilerSession(read: { _ in nil }, submit: submit)
+        _ = await writer.handle(.stage(key, value))
+        _ = await writer.handle(.stage(key, value))
+        await writer.finish()
+        await writer.finish()
+        #expect(uploads.withLock { $0 } == [[key: value]])
+    }
+
     @Test func compilationCacheMaintenancePreservesLiveAndUnrecognizedGenerations() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

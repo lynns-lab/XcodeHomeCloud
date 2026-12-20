@@ -1,6 +1,7 @@
 import AppKit
 import ArgumentParser
 import Darwin
+import CompilerCacheKit
 import Foundation
 import Observation
 import ObservationBridge
@@ -509,14 +510,14 @@ private final class RunnerService {
 extension GitHubRunnerScaleSet {
     @MainActor func runNativeJob(
         name: String, workFolder: String, registered: (Int) -> Void,
-        beginActivity: RunActivity.Begin = RunActivity.begin, launch: (String) async throws -> Void
+        beginActivity: RunActivity.Begin = RunActivity.begin, launch: (String, Int) async throws -> Void
     ) async throws {
         let endActivity = beginActivity()
         defer { endActivity() }
         let configuration = try await configuration(name: name, workFolder: workFolder)
         registered(configuration.runner.id)
         do {
-            try await launch(configuration.encodedJITConfig)
+            try await launch(configuration.encodedJITConfig, configuration.runner.id)
         } catch {
             let original = error
             do { try await Task { try await removeRunner(configuration.runner.id) }.value }
@@ -1328,13 +1329,21 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
                         self.settings.github.reservations.finish(directory.url)
                         capacity?.finishedSession(name)
                         self.runners[directory.url]?.state = .listening
-                    }, run: { slot, registered, launched in
-                        try await set.runNativeJob(name: name, workFolder: workFolder, registered: registered) { configuration in
+                    }, run: { slot, runID, registered, launched in
+                        try await set.runNativeJob(name: name, workFolder: workFolder, registered: registered) { configuration, runner in
                             try await self.requireJobStorage()
                             let runtime = try await Self.jobRuntime(in: directory.url, pinsXcode: pinnedDeveloperDirectory != nil, installation: self.installation)
                             if pinnedDeveloperDirectory != nil { try await validateXcode() }
+                            let id = registration.repositoryID
+                            let job = runID.map { CompilerJobID(run: $0, runner: runner, name: name) }
+                            let session = await self.settings.sharedCompilerCache.open(repository: id, isPublic: false, job: job)
+                            let service = await session?.serve(repository: id, storage: self.settings.operations.storage)
+                            defer {
+                                withExtendedLifetime(service) {}
+                                Task { await session?.finish() }
+                            }
                             try await self.launchJob(runtime, name: directory.name, configuration: configuration,
-                                                     slot: slot, pinnedDeveloperDirectory: pinnedDeveloperDirectory, launched: launched)
+                                                     slot: slot, cacheSocket: service?.socket, pinnedDeveloperDirectory: pinnedDeveloperDirectory, launched: launched)
                         }
                     })
                 } catch {
@@ -1448,7 +1457,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
         return result
     }
 
-    private func launchJob(_ directory: URL, name: String, configuration: String, slot: Int32, pinnedDeveloperDirectory: String?,
+    private func launchJob(_ directory: URL, name: String, configuration: String, slot: Int32, cacheSocket: URL?, pinnedDeveloperDirectory: String?,
                            launched: @MainActor @Sendable () -> Void) async throws {
         try await requireJobStorage()
         let log = logs.appending(path: name + ".log")
@@ -1465,6 +1474,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
         options.inheritOwnership(lockDescriptor, slot)
         options.teardownSequence = [.gracefulShutDown(allowedDurationToNextStep: .seconds(50))]
         var jobEnvironment = environment
+        jobEnvironment[CompilerService.variable] = cacheSocket?.path
         installation.configureGitTransport(in: &jobEnvironment)
         if let pinnedDeveloperDirectory {
             jobEnvironment["DEVELOPER_DIR"] = pinnedDeveloperDirectory

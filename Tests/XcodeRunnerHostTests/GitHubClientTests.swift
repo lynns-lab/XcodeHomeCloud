@@ -1,3 +1,4 @@
+import CompilerCacheKit
 import CryptoExtras
 import Foundation
 import Synchronization
@@ -40,6 +41,31 @@ actor GitHubTestTransport {
 }
 
 struct GitHubClientTests {
+    @Test func compilerContributionsRequireSuccessfulJobsFromTheProtectedDefaultBranch() async throws {
+        let scope = CompilerScope(repository: 7, owner: 2, isPublic: true)
+        let job = CompilerJobID(run: 8, runner: 11, name: "vm")
+        func access(event: String = "push", owner: Int = 2, protected: Bool = true, runner: Int = 11,
+                    conclusion: String = "success") async throws -> GitHubClient.CompilerAccess {
+            let path = "/repositories/7"
+            let transport = GitHubTestTransport([
+                .init(path: path + "/actions/runs/8",
+                      body: #"{"id":8,"run_attempt":2,"event":"\#(event)","head_repository":{"id":7},"head_branch":"main"}"#),
+                .init(path: path, body: #"{"id":7,"visibility":"public","owner":{"id":\#(owner)},"default_branch":"main"}"#),
+                .init(path: path + "/branches/main", body: #"{"name":"main","protected":\#(protected)}"#),
+                .init(path: path + "/actions/runs/8/attempts/2/jobs",
+                      body: #"{"jobs":[{"runner_id":\#(runner),"runner_name":"vm","status":"completed","conclusion":"\#(conclusion)"}]}"#)
+            ])
+            return try await transport.client.compilerAccess(job, in: scope, token: "fixture", completed: true)
+        }
+        #expect(try await access() == .contribute)
+        #expect(try await access(event: "pull_request") == .read)
+        #expect(try await access(event: "workflow_dispatch") == .denied)
+        #expect(try await access(owner: 3) == .denied)
+        #expect(try await access(protected: false) == .read)
+        #expect(try await access(runner: 12) == .read)
+        #expect(try await access(conclusion: "failure") == .read)
+    }
+
     @Test func queuedJobsUseTheCurrentAttemptAndExcludeBlockedDependencies() async throws {
         let path = "/repositories/7/actions/runs"
         let active = #"{"id":8,"run_attempt":2,"created_at":"2026-01-01T01:00:00Z","run_started_at":"2026-01-03T01:00:00Z"}"#
@@ -172,7 +198,7 @@ struct GitHubClientTests {
             throw HostLinkError.unexpectedReply
         }
         #expect(previous.map(\.id) == [12])
-        #expect(HostLink.version == 53)
+        #expect(HostLink.version == 54)
     }
 
     @Test func workflowFileUsesTheAttemptCommitAndTheSharedQuota() async throws {
@@ -430,7 +456,7 @@ struct GitHubClientTests {
                     observed.yield(())
                     return true
                 }, whileAuthorized: { #expect($0 == .acceptJob) },
-                begin: {}, finish: {}, run: { _, registered, launched in
+                begin: {}, finish: {}, run: { _, _, registered, launched in
                     registered(9)
                     launched()
                     launch.yield(())
@@ -565,7 +591,7 @@ struct GitHubClientTests {
                 trace: .init(timeline: GitHubJobTimeline(logsDirectory: directory), repositoryID: 1, workload: .macOS, listener: .init(name: "runner")),
                 hasCapacity: { !controls.isPaused }, isolatedGuest: true, stopWhenIdle: { controls.isPaused },
                 workerIsRunning: { scenario != .assignedBeforeHook },
-                whileAuthorized: { _ in }, begin: { try controls.checkAdmission() }, finish: { retired = true }, run: { _, registered, launched in
+                whileAuthorized: { _ in }, begin: { try controls.checkAdmission() }, finish: { retired = true }, run: { _, _, registered, launched in
                     if scenario == .recovered {
                         await controls.apply(.init(id: UUID(), operation: .setPaused(true)))
                         #expect(controls.isPaused)
@@ -618,7 +644,7 @@ struct GitHubClientTests {
                 hasCapacity: { capacity.offered.contains("runner") }, workerIsRunning: { false },
                 whileAuthorized: { _ in throw CancellationError() },
                 begin: { Issue.record("A discarded response started admission") }, finish: {},
-                run: { _, _, _ in Issue.record("A discarded response launched a runner") })
+                run: { _, _, _, _ in Issue.record("A discarded response launched a runner") })
         }
         await timeline.flush()
         let entries = try timelineEntries(at: directory.appending(path: "github-job-timeline.jsonl"))
@@ -691,7 +717,7 @@ struct GitHubClientTests {
                 hasCapacity: { true }, workerIsRunning: { false },
                 whileAuthorized: { #expect($0 == .checkConnection) },
                 begin: { Issue.record("Unexpected reservation during label migration") }, finish: {},
-                run: { _, _, _ in Issue.record("Unexpected job during label migration") })
+                run: { _, _, _, _ in Issue.record("Unexpected job during label migration") })
             #expect(await transport.requests.last?.value(forHTTPHeaderField: "X-ScaleSetMaxCapacity") == "0")
             await timeline.flush()
             let entries = try timelineEntries(at: directory.appending(path: "github-job-timeline.jsonl"))
@@ -849,7 +875,8 @@ struct GitHubClientTests {
         let job = Task {
             defer { launch.finish() }
             try await set.runNativeJob(name: "runner", workFolder: "_work", registered: { #expect($0 == 9) },
-                                       beginActivity: activities.begin) { configuration in
+                                       beginActivity: activities.begin) { configuration, runner in
+                #expect(runner == 9)
                 #expect(configuration == "one-job")
                 #expect(activities.active == 1)
                 launch.yield(())
@@ -897,9 +924,19 @@ struct GitHubClientTests {
         defer { for fd in sockets { close(fd) } }
         let host = try VMWire(sockets[0])
         let guest = try VMWire(sockets[1])
+        let key = CacheKey(.action, hashing: Data("task".utf8))
+        let output = Data(repeating: 42, count: VMWire.messageLimit + 1)
         let agent = Task {
             let job = try await guest.receive(VMTask.self, timeout: .seconds(5))
-            guard case .run("one-job") = job else { throw HostLinkError.unexpectedReply }
+            guard case .run("one-job", let access) = job else { throw HostLinkError.unexpectedReply }
+            if !startupFailure {
+                #expect(access == .readOnly)
+                var query = VMReport()
+                query.cache = .read(key)
+                try await guest.send(query)
+                let answer = try await guest.receive(VMCacheReply.self, timeout: .seconds(5), limit: VMWire.cacheLimit)
+                #expect(answer.value == output)
+            }
             try await guest.send(startupFailure ? VMReport(error: "Proxy unavailable") : VMReport(exitStatus: 0))
         }
         defer { agent.cancel() }
@@ -911,7 +948,10 @@ struct GitHubClientTests {
                 try await slot.claim(1, name: "example/project")
                 defer { slot.release() }
                 try slot.consume(1)
-                try await VMImage.dispatchJob(on: host, set: set, name: "runner", registered: { #expect($0 == 9) }, launched: {
+                try await VMImage.dispatchJob(on: host, set: set, name: "runner", openCache: { runner in
+                    #expect(runner == 9)
+                    return startupFailure ? nil : CompilerSession(read: { $0 == key ? output : nil }, submit: nil)
+                }, registered: { #expect($0 == 9) }, launched: {
                     #expect(activities.active == 1)
                 }, retire: {
                     #expect(activities.active == 1)

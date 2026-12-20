@@ -609,13 +609,18 @@ extension VMImage {
                                 try await slot.claim(id, name: registration.repository)
                             },
                             finish: { slot.release() },
-                            run: { _, registered, launched in
+                            run: { _, runID, registered, launched in
                                 // GitHub has assigned the job. Draining stops the next claim, never this handoff.
                                 try slot.consume(id)
                                 handedOff = true
                                 try await listener.resumeForJob()
                                 try await Self.dispatchJob(on: wire, set: set, name: name,
-                                                           registered: registered, launched: launched,
+                                                           openCache: { runner in
+                                    guard let runID else { return nil }
+                                    return await settings?.sharedCompilerCache.open(
+                                        repository: id, isPublic: true, job: CompilerJobID(run: runID, runner: runner, name: name)
+                                    )
+                                }, registered: registered, launched: launched,
                                                            retire: { try await listener.retire() }) {
                                     try await check(.acceptJob).map { (id, $0) }
                                 }
@@ -750,21 +755,32 @@ extension VMImage {
 
     static func dispatchJob(
         on wire: VMWire, set: GitHubRunnerScaleSet, name: String,
+        openCache: @MainActor (Int) async -> CompilerSession? = { _ in nil },
         registered: (Int) -> Void, launched: () -> Void,
         retire: @escaping @MainActor @Sendable () async throws -> Void, authorize: () async throws -> (Int, VMNetworkPolicy)?
     ) async throws {
         let configuration = try await set.configuration(name: name, workFolder: "_work")
         registered(configuration.runner.id)
         try await withCleanup {
+            let session = await openCache(configuration.runner.id)
+            defer { Task { await session?.finish() } }
+            let access: VMCacheAccess? = session.map { $0.writable ? .contribute : .readOnly }
             if let (id, policy) = try await authorize() {
-                let task = VMTask.networkJob(jit: configuration.encodedJITConfig, repositoryID: id, policy: policy)
+                let task = VMTask.networkJob(jit: configuration.encodedJITConfig, repositoryID: id, policy: policy, cache: access)
                 try await wire.send(task, limit: VMWire.jobLimit)
             } else {
-                try await wire.send(VMTask.run(jit: configuration.encodedJITConfig))
+                try await wire.send(VMTask.run(jit: configuration.encodedJITConfig, cache: access))
             }
             launched()
             // GitHub permits five days of execution in addition to listener startup and pickup.
-            let outcome = try await wire.receive(VMReport.self, timeout: .seconds(6 * 24 * 3600))
+            let deadline = ContinuousClock.now + .seconds(6 * 24 * 3600)
+            var outcome: VMReport
+            while true {
+                outcome = try await wire.receive(VMReport.self, timeout: ContinuousClock.now.duration(to: deadline), limit: VMWire.cacheLimit)
+                guard let operation = outcome.cache else { break }
+                let response = await session?.handle(operation)
+                try await wire.send(VMCacheReply(response), limit: VMWire.cacheLimit)
+            }
             if let message = outcome.error {
                 let description = String(message.unicodeScalars.prefix(512).filter { !CharacterSet.controlCharacters.contains($0) })
                 throw HostSettingsError("The guest Actions listener could not start. \(description)")

@@ -15,6 +15,9 @@ let package = Package(
         .library(name: "XcodeRunnerHostApp", targets: ["XcodeRunnerHostApp"]),
     ],
     dependencies: [
+        .package(url: "https://github.com/apple/swift-protobuf.git", from: "1.44.0"),
+        .package(url: "https://github.com/grpc/grpc-swift-2.git", from: "2.4.4"),
+        .package(url: "https://github.com/grpc/grpc-swift-nio-transport.git", from: "2.13.3"),
         .package(url: "https://github.com/lynnswap/ABIBridge.git", exact: "0.21.0"),
         .package(url: "https://github.com/apple/swift-crypto.git", from: "5.2.0"),
         .package(url: "https://github.com/apple/swift-certificates.git", from: "1.22.0"),
@@ -50,7 +53,13 @@ let package = Package(
             .product(name: "Subprocess", package: "swift-subprocess"),
         ]),
         .target(name: "XcodeRunnerGitHub", dependencies: ["XcodeRunnerHostProtocol"]),
+        .target(name: "CompilerCacheKit", dependencies: [
+            .product(name: "GRPCCore", package: "grpc-swift-2"),
+            .product(name: "GRPCNIOTransportHTTP2Posix", package: "grpc-swift-nio-transport"),
+            .product(name: "SwiftProtobuf", package: "swift-protobuf"),
+        ], exclude: ["Compiler.proto"]),
         .target(name: "XcodeRunnerVM", dependencies: [
+            "CompilerCacheKit",
             .product(name: "CryptoExtras", package: "swift-crypto"),
             "XcodeRunnerHostProtocol", .product(name: "Subprocess", package: "swift-subprocess"),
         ]),
@@ -102,6 +111,7 @@ let package = Package(
                 "ArtifactStoreKit", "DistributionKit",
                 "ParameterStoreKit", "SecretsManagerKit",
                 "NeoSimulatorDeviceIO",
+                "CompilerCacheKit",
                 .product(name: "ABIBridge", package: "ABIBridge"),
                 .product(name: "RFB", package: "swift-rfb"),
                 .product(name: "X509", package: "swift-certificates"),
@@ -131,7 +141,7 @@ let package = Package(
             name: "XcodeRunnerHostTests",
             dependencies: [
                 .product(name: "CryptoExtras", package: "swift-crypto"),
-                "ComputeKit", "RunnerBuildKit", "XcodeHomeCloudKit", "ArtifactStoreKit", "DistributionKit",
+                "CompilerCacheKit", "ComputeKit", "RunnerBuildKit", "XcodeHomeCloudKit", "ArtifactStoreKit", "DistributionKit",
                 "ParameterStoreKit", "SecretsManagerKit", "XcodeRunnerHostApp", "XcodeRunnerHostSupport",
                 "XcodeRunnerHostProtocol", "XcodeRunnerGitHub", "XcodeRunnerVM", "XcodeRunnerHostService",
             ],
