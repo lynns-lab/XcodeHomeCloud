@@ -40,11 +40,12 @@ PY
 provenance_flags="XCODE_RUNNER_BUILD_PROVENANCE_LDFLAGS=-Xlinker -sectcreate -Xlinker __TEXT -Xlinker __xhr_build -Xlinker \"$metadata\""
 
 mkdir -p "$output"
+# Limit packages to arm64 because none of the three executables links x86_64 objects.
 if [[ "$team" == "-" ]]; then
     # Xcode adds a debugging entitlement in plain builds; installed apps do not need it.
     xcodebuild build -quiet -workspace "$workspace" -scheme XcodeHomeRunner \
         -configuration Release -destination 'generic/platform=macOS' -derivedDataPath "$derived_data" \
-        "$provenance_flags" CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY=- CODE_SIGN_INJECT_BASE_ENTITLEMENTS=NO
+        ARCHS=arm64 "$provenance_flags" CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY=- CODE_SIGN_INJECT_BASE_ENTITLEMENTS=NO
     built="$derived_data/Build/Products/Release/XcodeHomeRunner.app"
 else
     archive="$output/XcodeHomeRunner.xcarchive"
@@ -52,7 +53,7 @@ else
     rm -rf "$archive" "$output/Export"
     xcodebuild archive -quiet -workspace "$workspace" -scheme XcodeHomeRunner \
         -configuration Release -destination 'generic/platform=macOS' -derivedDataPath "$derived_data" \
-        -archivePath "$archive" -allowProvisioningUpdates "$provenance_flags" DEVELOPMENT_TEAM="$team"
+        -archivePath "$archive" -allowProvisioningUpdates ARCHS=arm64 "$provenance_flags" DEVELOPMENT_TEAM="$team"
     python3 - "$export_options" "$team" <<'PY'
 from pathlib import Path
 import plistlib, sys
