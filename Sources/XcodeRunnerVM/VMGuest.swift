@@ -368,7 +368,6 @@ package actor GuestCompilerCache {
     private var acceptsWrites = true
     private var busy = false
     private var waiting: [(id: UUID, turn: CheckedContinuation<Bool, Never>)] = []
-    private var discard = false
 
     package init(connection: FileHandle) throws {
         self.connection = connection
@@ -390,23 +389,18 @@ package actor GuestCompilerCache {
         }
     }
 
-    private var canStage: Bool { !closed && !discard && acceptsWrites }
+    private var canStage: Bool { !closed && acceptsWrites }
 
-    private func acquire(until deadline: ContinuousClock.Instant, writing: Bool) async -> Bool {
+    private func acquire(until deadline: ContinuousClock.Instant) async -> Bool {
         guard busy else {
             busy = true
             return true
         }
-        // A missed read can compile locally. A dropped write invalidates the pending contribution.
-        guard waiting.count < ProcessInfo.processInfo.activeProcessorCount else {
-            if writing { discard = true }
-            return false
-        }
+        guard waiting.count < ProcessInfo.processInfo.activeProcessorCount else { return false }
         let id = UUID()
         let timeout = Task {
             do { try await Task.sleep(until: deadline, clock: .continuous) } catch { return }
             if let index = waiting.firstIndex(where: { $0.id == id }) {
-                if writing { discard = true }
                 waiting.remove(at: index).turn.resume(returning: false)
             }
         }
@@ -420,7 +414,7 @@ package actor GuestCompilerCache {
     }
 
     package func finish() async {
-        guard canStage, !busy else { return }
+        guard !closed, !busy else { return }
         closed = true
         do {
             let deadline = ContinuousClock.now + .seconds(6)
@@ -439,29 +433,23 @@ package actor GuestCompilerCache {
     package func request(_ operation: CacheMessage, timeout: Duration = .seconds(6)) async -> Data? {
         guard !closed else { return nil }
         let deadline = ContinuousClock.now + timeout
-        let writing = if case .read = operation.operation { false } else { true }
-        guard await acquire(until: deadline, writing: writing) else { return nil }
+        guard await acquire(until: deadline) else { return nil }
         defer { release() }
-        guard !closed, writing || ContinuousClock.now < deadline else { return nil }
+        guard !closed, ContinuousClock.now < deadline else { return nil }
         if case .stage = operation.operation, !canStage { return nil }
-        var result: Data?
         do {
             let reply = try await exchange(operation, until: deadline)
-            result = reply.value
             closed = !reply.available
             acceptsWrites = reply.acceptsWrites
-            if discard, !closed, acceptsWrites {
-                acceptsWrites = false
-                _ = try await exchange(CacheMessage(.discard, runID: operation.runID), until: deadline)
-            }
+            return reply.value
         } catch is VMWire.UnsentTimeout {
-            if writing { discard = true }
+            return nil
         } catch {
             closed = true
             shutdown(wire.fd, SHUT_RDWR)
             NSLog("Lost the shared compiler cache connection. Compiling locally.")
+            return nil
         }
-        return result
     }
 }
 #endif

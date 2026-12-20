@@ -225,7 +225,9 @@ struct HostInstallationTests {
 
     @Test func compilerSessionStagesOnlyCompleteJobsAndFallsBackOnDisconnect() async throws {
         var lookup = CompilerActionValue()
-        lookup.entries = ["value": Data(repeating: 0xff, count: 32)]
+        var result = CompilerActionResult()
+        result.primary.embedded = Data("inline".utf8)
+        lookup.entries = ["value": try result.serializedData()]
         let value = try lookup.serializedData()
         let key = CacheKey(.action, hashing: Data("key".utf8))
         let uploads = Mutex<[[CacheKey: Data]]>([])
@@ -247,12 +249,41 @@ struct HostInstallationTests {
         #expect(await reader.handle(.read(key)) == value)
         await reader.finish()
         #expect(uploads.withLock { $0.isEmpty })
-        let writer = CompilerSession(read: { _ in nil }, submit: submit)
+        var object = CompilerObject()
+        object.blob.data = Data("output".utf8)
+        let data = try object.serializedData()
+        let orphan = CacheKey(.object, hashing: data)
+        var saved = CompilerObject()
+        saved.blob.data = Data("shared".utf8)
+        let bytes = try saved.serializedData()
+        let output = CacheKey(.object, hashing: bytes)
+        let action = CacheKey(.action, hashing: Data("complete".utf8))
+        lookup.entries = ["value": output.digest]
+        let complete = try lookup.serializedData()
+        let budget = CompilerBuffer(capacity: value.count + data.count + bytes.count + complete.count + 4 * 32)
+        let writer = CompilerSession(buffer: budget, read: { _ in nil }, submit: submit)
         _ = await writer.handle(.stage(key, value))
-        _ = await writer.handle(.stage(key, value))
+        _ = await writer.handle(.stage(output, bytes))
+        _ = await writer.handle(.stage(action, complete))
+        lookup.entries = ["value": Data(repeating: 1, count: 32)]
+        let missing = CacheKey(.action, hashing: Data("missing".utf8))
+        _ = await writer.handle(.stage(missing, try lookup.serializedData()))
+        _ = await writer.handle(.stage(orphan, data))
+        let other = CacheKey(.action, hashing: Data("other".utf8))
+        let concurrent = CompilerSession(buffer: budget, read: { _ in nil }, submit: submit)
+        _ = await concurrent.handle(.stage(other, value))
+        #expect(await concurrent.acceptsWrites)
+        _ = await writer.handle(.stage(other, value))
+        #expect(!budget.full)
         await writer.finish()
         await writer.finish()
-        #expect(uploads.withLock { $0 } == [[key: value]])
+        _ = await concurrent.handle(.stage(other, value))
+        await concurrent.finish()
+        let shared = CompilerSession(read: { $0 == output ? bytes : nil }, submit: submit)
+        #expect(await shared.handle(.read(output)) == bytes)
+        _ = await shared.handle(.stage(action, complete))
+        await shared.finish()
+        #expect(uploads.withLock { $0 } == [[key: value, action: complete, output: bytes], [other: value], [action: complete]])
     }
 
     @Test func compilationCacheMaintenancePreservesLiveAndUnrecognizedGenerations() async throws {

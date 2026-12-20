@@ -225,22 +225,21 @@ private struct Endpoints: RegistrableRPCService {
 
     private func record(_ request: CompilerEntry) async -> CompilerSaved {
         guard await acceptsWrites() else { return CompilerSaved() }
-        guard request.value.count <= CacheKey.maxBytes else { return await skipUpload() }
+        guard request.value.count <= CacheKey.maxBytes else { return CompilerSaved() }
         _ = await exchange(CacheMessage(.stage(CacheKey(.action, hashing: request.key), request.value)))
         return CompilerSaved()
     }
 
-    // The plugin expects an opaque identifier even for read-only jobs. Keep this ID local to
-    // the job and drop its whole contribution so no action referring to it can be published.
-    private func skipUpload(discard: Bool = true) async -> CompilerSaved {
-        if discard { _ = await exchange(CacheMessage(.discard)) }
+    // The plugin needs an ID even for an unsaved output. Its absence from the session
+    // keeps dependent actions out of the upload without affecting unrelated results.
+    private func skipUpload() -> CompilerSaved {
         var response = CompilerSaved()
         response.identifier.data = CacheKey(.object, hashing: Data(UUID().uuidString.utf8)).digest
         return response
     }
 
     private func save(_ request: CompilerSave) async throws -> CompilerSaved {
-        guard await acceptsWrites() else { return await skipUpload(discard: false) }
+        guard await acceptsWrites() else { return skipUpload() }
         var object = request.data
         // Xcode passes large outputs as temporary files. A path never leaves this machine.
         if case .filePath(let path) = object.blob.contents {
@@ -257,13 +256,13 @@ private struct Endpoints: RegistrableRPCService {
             var info = stat()
             guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_uid == geteuid()
             else { throw POSIXError(.EACCES) }
-            if info.st_size > CacheKey.maxBytes { return await skipUpload() }
+            if info.st_size > CacheKey.maxBytes { return skipUpload() }
             object.blob.data = try handle.read(upToCount: CacheKey.maxBytes + 1) ?? Data()
         }
         let data = try object.serializedData()
         let key = CacheKey(.object, hashing: data)
         // The serialized object includes the envelope and references in addition to the file bytes.
-        guard key.accepts(data) else { return await skipUpload() }
+        guard key.accepts(data) else { return skipUpload() }
         _ = await exchange(CacheMessage(.stage(key, data)))
         var response = CompilerSaved()
         response.identifier.data = key.digest

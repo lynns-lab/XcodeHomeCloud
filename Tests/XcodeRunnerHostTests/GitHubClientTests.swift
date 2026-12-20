@@ -1098,7 +1098,9 @@ struct GitHubClientTests {
         async let serve: Void = VMImage.serveCompiler(session, on: host)
         let key = CacheKey(.action, hashing: Data("task".utf8))
         var value = CompilerActionValue()
-        value.entries = ["value": Data(repeating: 1, count: 32)]
+        var result = CompilerActionResult()
+        result.primary.embedded = Data("inline".utf8)
+        value.entries = ["value": try result.serializedData()]
         _ = await guest.request(CacheMessage(.stage(key, try value.serializedData()), runID: 18))
         if interrupted {
             _ = write(sockets[1], "{", 1)
@@ -1110,8 +1112,7 @@ struct GitHubClientTests {
         #expect(sent.withLock { $0 } == !interrupted)
     }
 
-    @Test(arguments: [true, false])
-    func aQueuedCompilerMissDoesNotInterruptTheActiveLookup(acknowledge: Bool) async throws {
+    @Test func aMissedWriteKeepsOtherCompilerResults() async throws {
         var sockets: [Int32] = [-1, -1]
         try #require(socketpair(AF_UNIX, SOCK_STREAM, 0, &sockets) == 0)
         defer { close(sockets[0]) }
@@ -1119,30 +1120,25 @@ struct GitHubClientTests {
         let guest = try GuestCompilerCache(connection: FileHandle(fileDescriptor: sockets[1], closeOnDealloc: true))
         let key = CacheKey(.action, hashing: Data("task".utf8))
         let message = CacheMessage(.read(key), runID: 18)
-        if !acknowledge {
-            _ = await guest.request(CacheMessage(.discard, runID: 18), timeout: .zero)
-            #expect(host.isWaiting)
-        }
+        let result = Data("result".utf8)
+        let upload = CacheMessage(.stage(key, result), runID: 18)
+        _ = await guest.request(upload, timeout: .zero)
+        #expect(host.isWaiting)
         async let active = guest.request(message)
         _ = try await host.receive(VMCacheRequest.self, timeout: .seconds(2), limit: VMWire.cacheLimit)
         let queued = await guest.request(message, timeout: .milliseconds(50))
         #expect(queued == nil)
+        _ = await guest.request(upload, timeout: .milliseconds(50))
         #expect(host.isWaiting)
-        let result = Data("result".utf8)
-        if acknowledge {
-            let upload = CacheMessage(.stage(key, result), runID: 18)
-            _ = await guest.request(upload, timeout: .milliseconds(50))
-        }
         try await host.send(VMCacheReply(result, available: true, acceptsWrites: true))
-        let dropped = try await host.receive(VMCacheRequest.self, timeout: .seconds(2), limit: VMWire.cacheLimit)
-        guard case .exchange(let message) = dropped, case .discard = message.operation else { throw HostLinkError.unexpectedReply }
-        if acknowledge {
-            try await host.send(VMCacheReply(nil, available: true, acceptsWrites: false))
-        } else {
-            shutdown(host.fd, SHUT_WR)
-        }
+        defer { shutdown(host.fd, SHUT_RDWR) }
         let answer = await active
+        async let finish: Void = guest.finish()
         #expect(answer == result)
+        let request = try await host.receive(VMCacheRequest.self, timeout: .seconds(2), limit: VMWire.cacheLimit)
+        guard case .finish = request else { throw HostLinkError.unexpectedReply }
+        try await host.send(VMCacheReply(nil, available: false, acceptsWrites: false))
+        await finish
     }
 
     @available(macOS 27, *)
