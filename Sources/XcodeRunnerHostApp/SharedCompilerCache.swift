@@ -2,6 +2,7 @@ import CompilerCacheKit
 import Foundation
 import Network
 import OSLog
+import Synchronization
 import XcodeRunnerHostProtocol
 import XcodeRunnerHostSupport
 
@@ -45,15 +46,29 @@ enum CompilerReply: Codable, Sendable {
 
 /// Keep one authenticated connection for a job's misses. The stream serializes concurrent Xcode lookups.
 private final class CompilerReader: Sendable {
-    private struct Lookup: Sendable {
+    private final class Lookup: Sendable {
         let key: CacheKey
         let reply: AsyncStream<Data?>.Continuation
+        private let waiting = Mutex(true)
+
+        init(key: CacheKey, reply: AsyncStream<Data?>.Continuation) {
+            self.key = key
+            self.reply = reply
+        }
+
+        // Only the connection or the queue deadline can claim a pending request.
+        func claim() -> Bool {
+            waiting.withLock { waiting in
+                defer { waiting = false }
+                return waiting
+            }
+        }
     }
     private let requests: AsyncStream<Lookup>.Continuation
     private let connection: Task<Void, Never>
 
     init(manager: HostPairing, scope: CompilerScope) {
-        let (stream, requests) = AsyncStream<Lookup>.makeStream()
+        let (stream, requests) = AsyncStream<Lookup>.makeStream(bufferingPolicy: .bufferingOldest(ProcessInfo.processInfo.activeProcessorCount))
         self.requests = requests
         connection = Task {
             let endpoint = NWEndpoint.service(name: PackageFetch.serviceName(manager.id), type: HostLink.managementService,
@@ -62,6 +77,7 @@ private final class CompilerReader: Sendable {
                 try await HostLink.exchange(with: endpoint, key: manager.managerKey, identity: manager.id.uuidString) { exchange in
                     for await lookup in stream {
                         defer { lookup.reply.finish() }
+                        guard lookup.claim() else { continue }
                         try await exchange.send(.compilerCache(.read(scope, lookup.key)))
                         guard case .compilerCache(.data(let value)) = try await exchange.receive() else {
                             throw HostLinkError.unexpectedReply
@@ -78,13 +94,19 @@ private final class CompilerReader: Sendable {
 
     func read(_ key: CacheKey) async throws -> Data? {
         let (response, reply) = AsyncStream<Data?>.makeStream()
-        guard case .enqueued = requests.yield(Lookup(key: key, reply: reply)) else { throw HostLinkError.rejected }
+        let lookup = Lookup(key: key, reply: reply)
+        switch requests.yield(lookup) {
+        case .enqueued: break
+        case .dropped: return nil
+        default: throw HostLinkError.rejected
+        }
         do {
             return try await HostLink.within(.seconds(4)) {
                 for await value in response { return value }
                 throw HostLinkError.unexpectedReply
             }
         } catch {
+            if case HostLinkError.timedOut = error, lookup.claim() { return nil }
             close()
             throw error
         }
@@ -98,18 +120,79 @@ private final class CompilerReader: Sendable {
     deinit { close() }
 }
 
+/// Reservations stay alive through staging, queuing and transfer. Equal payloads share one reservation.
+final class CompilerBuffer: Sendable {
+    fileprivate struct Record: Hashable, Sendable {
+        let key: CacheKey
+        let data: Data
+        var size: Int { key.digest.count + data.count }
+    }
+
+    final class Entry: Sendable {
+        private let buffer: CompilerBuffer
+        private let record: Record
+        var data: Data { record.data }
+
+        fileprivate init(_ record: Record, in buffer: CompilerBuffer) {
+            self.record = record
+            self.buffer = buffer
+        }
+        deinit { buffer.release(record) }
+    }
+
+    private struct State {
+        var used = 0
+        var counts: [Record: Int] = [:]
+    }
+
+    private let state = Mutex(State())
+    private let capacity: Int
+    init(capacity: Int = SharedCompilerCache.batchLimit) { self.capacity = capacity }
+
+    var full: Bool { state.withLock { $0.used >= capacity } }
+
+    func reserve(_ key: CacheKey, _ data: Data) -> Entry? {
+        let record = Record(key: key, data: data)
+        return state.withLock { state in
+            if let index = state.counts.index(forKey: record) {
+                let stored = state.counts[index].key
+                state.counts[stored, default: 0] += 1
+                return Entry(stored, in: self)
+            }
+            guard state.used + record.size <= capacity else { return nil }
+            state.used += record.size
+            state.counts[record] = 1
+            return Entry(record, in: self)
+        }
+    }
+
+    private func release(_ record: Record) {
+        state.withLock { state in
+            if let count = state.counts[record], count > 1 { state.counts[record] = count - 1 }
+            else {
+                state.counts[record] = nil
+                state.used -= record.size
+            }
+        }
+    }
+}
+
 /// A session belongs to one listener job. Guest messages have no authority to select a scope or grant write access.
 actor CompilerSession {
     private let read: @Sendable (CacheKey) async throws -> Data?
-    private let submit: (@Sendable ([CacheKey: Data]) async -> Void)?
-    private var pending: [CacheKey: Data] = [:]
-    private var size = 0
+    private let submit: (@Sendable ([CacheKey: CompilerBuffer.Entry]) async -> Void)?
+    private var pending: [CacheKey: CompilerBuffer.Entry] = [:]
+    private let buffer: CompilerBuffer
+    private let onPressure: @Sendable () async -> Void
     private var failed = false
     private var skippedUpload = false
     private var ended = false
 
-    init(read: @escaping @Sendable (CacheKey) async throws -> Data?,
-         submit: (@Sendable ([CacheKey: Data]) async -> Void)?) {
+    init(buffer: CompilerBuffer = CompilerBuffer(), onPressure: @escaping @Sendable () async -> Void = {},
+         read: @escaping @Sendable (CacheKey) async throws -> Data?,
+         submit: (@Sendable ([CacheKey: CompilerBuffer.Entry]) async -> Void)?) {
+        self.buffer = buffer
+        self.onPressure = onPressure
         self.read = read
         self.submit = submit
     }
@@ -135,14 +218,15 @@ actor CompilerSession {
             return nil
         case .stage(let key, let data):
             guard !skippedUpload, submit != nil, pending[key] == nil else { return nil }
-            size += data.count + key.digest.count
-            guard size <= SharedCompilerCache.batchLimit, pending.count < SharedCompilerCache.entryLimit, key.accepts(data) else {
+            guard pending.count < SharedCompilerCache.entryLimit, key.accepts(data),
+                  let entry = buffer.reserve(key, data) else {
                 skippedUpload = true
                 pending.removeAll()
+                await onPressure()
                 SharedCompilerCache.log.notice("Discarded an oversized or invalid compiler cache submission.")
                 return nil
             }
-            pending[key] = data
+            pending[key] = entry
             return nil
         }
     }
@@ -199,7 +283,11 @@ actor CompilerJobSession {
             return disconnected || ended ? nil : value
         }
         disconnected = true
-        opening?.cancel()
+        if let session = opening {
+            opening = nil
+            session.cancel()
+            Task { _ = await session.value?.handle(.discard) }
+        }
         SharedCompilerCache.log.notice("Compiler cache timed out. Continuing locally.")
         return nil
     }
@@ -236,14 +324,14 @@ final class SharedCompilerCache {
     private var currentManager: HostPairing? { dedicatedManager ?? settings?.management.manager }
     private var store: CompilerStore?
     private var queue: [Batch] = []
-    private var queuedBytes = 0
+    private let buffer = CompilerBuffer()
     private var timer: Task<Void, Never>?
     private var sending = false
 
     private struct Batch {
         let manager: HostPairing?
         let scope: CompilerScope
-        var values: [CacheKey: Data] = [:]
+        var values: [CacheKey: CompilerBuffer.Entry] = [:]
         var manifests: [CompilerManifest] = []
     }
 
@@ -274,12 +362,12 @@ final class SharedCompilerCache {
             let grant = try await request(.open(repository: repository, isPublic: isPublic, job: job), manager: manager)
             guard case .available(let scope, let writable) = grant,
                   scope.repository == repository, isPublic == nil || scope.isPublic == isPublic else { return nil }
-            let submit: (@Sendable ([CacheKey: Data]) async -> Void)?
+            let submit: (@Sendable ([CacheKey: CompilerBuffer.Entry]) async -> Void)?
             if writable, let job {
                 submit = { [weak self] values in await self?.enqueue(scope, manager: manager, job: job, values: values) }
             } else { submit = nil }
             let reader = manager.map { CompilerReader(manager: $0, scope: scope) }
-            return CompilerSession(read: { [weak self] key in
+            return CompilerSession(buffer: buffer, onPressure: { [weak self] in await self?.flush() }, read: { [weak self] key in
                 if let reader {
                     guard await self?.currentManager == manager else { throw HostLinkError.rejected }
                     return try await reader.read(key)
@@ -384,61 +472,52 @@ final class SharedCompilerCache {
         }
     }
 
-    private func enqueue(_ scope: CompilerScope, manager: HostPairing?, job: CompilerJobID, values: [CacheKey: Data]) {
+    private func enqueue(_ scope: CompilerScope, manager: HostPairing?, job: CompilerJobID, values: [CacheKey: CompilerBuffer.Entry]) {
         guard currentManager == manager else { return }
-        // Different payloads for one action need separate offers until both jobs are verified.
-        func destination() -> (index: Int, added: Int) {
-            for (index, batch) in queue.enumerated() where batch.manager == manager && batch.scope == scope {
-                guard CompilerManifest.fits(batch.manifests, adding: values.count) else { continue }
-                var added = 0
-                let compatible = values.allSatisfy { key, value in
-                    if let existing = batch.values[key] { return existing == value }
-                    added += key.digest.count + value.count
-                    return true
-                }
-                if compatible { return (index, added) }
-            }
-            return (queue.count, values.reduce(0) { $0 + $1.key.digest.count + $1.value.count })
-        }
-        var target = destination()
-        if queuedBytes + target.added > Self.batchLimit {
+        // Identical payloads still need per-job keys. Bound the whole waiting queue while another upload runs.
+        if !CompilerManifest.fits(queue.flatMap(\.manifests), adding: values.count) {
             flush()
-            target = destination()
-            guard queuedBytes + target.added <= Self.batchLimit else {
-                Self.log.notice("Compiler cache upload queue is full. Skipped one job.")
+            guard queue.isEmpty else {
+                Self.log.notice("Skipped compiler results for run \(job.run) while the upload queue was full.")
                 return
             }
         }
-        if target.index == queue.count { queue.append(.init(manager: manager, scope: scope)) }
-        queue[target.index].manifests.append(.init(job: job, keys: Set(values.keys)))
-        queue[target.index].values.merge(values) { existing, _ in existing }
-        queuedBytes += target.added
-        if queuedBytes >= Self.batchLimit { flush() }
-        else if timer == nil {
+        let wasEmpty = queue.isEmpty
+        // Different payloads for one action need separate offers until both jobs are verified.
+        let index = queue.firstIndex { batch in
+            batch.manager == manager && batch.scope == scope &&
+                values.allSatisfy { key, entry in
+                    guard let existing = batch.values[key] else { return true }
+                    return existing.data == entry.data
+                }
+        } ?? queue.count
+        if index == queue.count { queue.append(.init(manager: manager, scope: scope)) }
+        queue[index].manifests.append(.init(job: job, keys: Set(values.keys)))
+        queue[index].values.merge(values) { existing, _ in existing }
+        if buffer.full { flush() }
+        else if wasEmpty {
             timer = Task { [weak self] in
                 do { try await Task.sleep(for: .seconds(CompilerStore.batchInterval)) } catch { return }
-                self?.timer = nil
                 self?.flush()
             }
         }
     }
 
     private func flush() {
-        guard !sending else { return }
+        // A nonempty queue with no timer is due as soon as the current transfer finishes.
         timer?.cancel()
         timer = nil
-        guard !queue.isEmpty else { return }
+        guard !sending, !queue.isEmpty else { return }
         sending = true
-        let batches = queue
+        var batches = Array(queue.reversed())
         queue.removeAll()
-        queuedBytes = 0
         Task {
-            for batch in batches {
+            while let batch = batches.popLast() {
                 do { try await send(batch) }
                 catch { Self.log.notice("Compiler cache upload failed for repository \(batch.scope.repository).") }
             }
             sending = false
-            if timer == nil || timer?.isCancelled == true || queuedBytes >= Self.batchLimit { flush() }
+            if timer == nil, !queue.isEmpty { flush() }
         }
     }
 
@@ -455,14 +534,14 @@ final class SharedCompilerCache {
                     }
                     for key in keys {
                         guard let data = batch.values[key] else { throw HostLinkError.unexpectedReply }
-                        try await exchange.send(.compilerCache(.upload(key, data)))
+                        try await exchange.send(.compilerCache(.upload(key, data.data)))
                     }
                     guard case .completed = try await exchange.receive() else { throw HostLinkError.unexpectedReply }
                 }
             }
         } else {
             try await receive(batch.scope, manifests: batch.manifests) { keys in
-                batch.values.filter { keys.contains($0.key) }
+                batch.values.filter { keys.contains($0.key) }.mapValues(\.data)
             }
         }
     }

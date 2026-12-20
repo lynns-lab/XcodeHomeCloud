@@ -202,9 +202,25 @@ struct HostInstallationTests {
         let manifest = CompilerManifest(job: job, keys: [CacheKey(.action, hashing: Data("task".utf8))])
         let waiting = Array(repeating: manifest, count: 64)
         #expect(CompilerManifest.fits(waiting))
+        #expect(!CompilerManifest.fits([manifest, manifest], adding: SharedCompilerCache.entryLimit - 1))
         #expect(!CompilerManifest.fits(waiting, adding: 1))
         #expect(!CompilerManifest.fits([manifest], adding: SharedCompilerCache.entryLimit))
         #expect(CompilerManifest.fits([], adding: SharedCompilerCache.entryLimit))
+    }
+
+    @Test func compilerBufferCountsConcurrentAndInFlightPayloadsOnlyOnce() throws {
+        let key = CacheKey(.action, hashing: Data("key".utf8))
+        let value = Data("result".utf8)
+        let buffer = CompilerBuffer(capacity: key.digest.count + value.count)
+        do {
+            let first = try #require(buffer.reserve(key, value))
+            let second = try #require(buffer.reserve(key, value))
+            withExtendedLifetime((first, second)) {
+                #expect(buffer.full)
+                #expect(buffer.reserve(key, Data("new".utf8)) == nil)
+            }
+        }
+        #expect(!buffer.full)
     }
 
     @Test func compilerSessionStagesOnlyCompleteJobsAndFallsBackOnDisconnect() async throws {
@@ -213,7 +229,7 @@ struct HostInstallationTests {
         let value = try lookup.serializedData()
         let key = CacheKey(.action, hashing: Data("key".utf8))
         let uploads = Mutex<[[CacheKey: Data]]>([])
-        let submit: @Sendable ([CacheKey: Data]) async -> Void = { entries in uploads.withLock { $0.append(entries) } }
+        let submit: @Sendable ([CacheKey: CompilerBuffer.Entry]) async -> Void = { entries in uploads.withLock { $0.append(entries.mapValues(\.data)) } }
         let unavailable = CompilerJobSession { _ in nil }
         #expect(await unavailable.handle(CacheMessage(.read(key), runID: 1)) == nil)
         #expect(await !unavailable.available)
