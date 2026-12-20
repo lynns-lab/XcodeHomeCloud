@@ -3,10 +3,9 @@ import SwiftUI
 /// Recent runner activity, with the newest sample on the right.
 struct RunnerResourceGraphs: View {
     let history: RunnerMetricHistory
-    var title = "Activity"
 
     var body: some View {
-        Section(title) {
+        Section("Activity") {
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: 12) { graphs }
                 VStack(spacing: 12) { graphs }

@@ -246,12 +246,9 @@ final class OverviewModel: PaneSaving {
         }.sorted().first
     }
 
-    private let pairManagedMac: @MainActor () -> Void
-
-    init(manager: ManagerSource, pane: HostPane, addMac: @escaping @MainActor () -> Void = {}) {
+    init(manager: ManagerSource, pane: HostPane) {
         self.manager = manager
         self.pane = pane
-        pairManagedMac = addMac
     }
 
     var localManager: HostSettingsModel? {
@@ -398,9 +395,4 @@ final class OverviewModel: PaneSaving {
             await manager.applyRepositorySelection(edits)
         }
     }
-
-    // MARK: Other Macs
-
-    /// Pairs the Mac with a Mac for it to manage.
-    func addManagedMac() { pairManagedMac() }
 }

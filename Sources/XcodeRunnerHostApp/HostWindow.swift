@@ -207,8 +207,7 @@ extension ManagerSource {
     }
 
     var runnerPairing: (any MacList)? {
-        // The local window checks this Mac’s role again before opening the sheet.
-        if let localSettings, !localSettings.canAddMacs { return nil }
+        guard connection == nil, let github, github.managerName == nil, canAddManagedMac else { return nil }
         return managedMacs
     }
 }

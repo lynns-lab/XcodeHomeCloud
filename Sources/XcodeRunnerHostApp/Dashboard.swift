@@ -414,7 +414,7 @@ final class Dashboard: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenuIt
         case #selector(showMacOnDashboard(_:)): return content?.isAddingMac != true && pairing.macs.isEmpty
         case #selector(addManagedMac(_:)):
             guard content?.isAddingMac != true, let host = pairing.dashboardHost else { return false }
-            return pairing.status(of: host.id) == .online && pairing.macsManaged(by: host.id).canAddMacs
+            return ManagerSource.remote(pairing, host).runnerPairing != nil
         default: return true
         }
     }
@@ -579,7 +579,7 @@ final class DashboardWindowModel {
         browser = RunBrowser()
         panes = source.map { source in
             WindowPanes(manager: source, localPane: localPane, localRunner: localRunner,
-                        addRunner: { [weak self] in self?.addRunner() }, select: { [weak self] in self?.pane = $0 })
+                        select: { [weak self] in self?.pane = $0 })
         }
         if wasLocal, let localRunner { pane = .settings(.managedMac(localRunner)) }
         if wasLocal, host == nil { pane = .settings(.mac) }
@@ -650,7 +650,7 @@ final class DashboardWindowModel {
         guard let manager, let panes else { return [] }
         var messages: [String?] = [connectionFailure, inventoryFailure, browser.failure, manager.managedMacs.paneMessage]
         switch shownPane {
-        case .runs, .settings(.runners):
+        case .runs:
             messages.append(browser.report?.warning)
         case .settings(.general):
             messages += manager.localSettings?.managedMacs.settingsSyncErrors() ?? []
@@ -769,10 +769,6 @@ final class DashboardWindowModel {
         }
         let runner = managed.listedMacs.first { $0.id == id }
         return managed.runnerActivity(of: id, sample: sample ?? runner.map { managed.runnerStatus(of: $0) })
-    }
-
-    var runnerHistory: RunReport {
-        browser.runnerHistory(jobs: pairing.dashboardJobs.jobs)
     }
 
     private var repositoryFallback: DashboardPage? {
@@ -1082,6 +1078,7 @@ final class DashboardSplitViewController: PaneSplitViewController, NavigationSta
 
     private lazy var back = button("back", "Back", "chevron.backward", #selector(goBack), navigation: true)
     private lazy var forward = button("forward", "Forward", "chevron.forward", #selector(goForward), navigation: true)
+    private lazy var addRunnerItem = button("add-mac", "Add Runner…", "plus", #selector(addRunner))
     private lazy var newRun = button("newRun", "New Run…", "plus", #selector(startRun))
     private lazy var search: NSSearchToolbarItem = {
         let item = NSSearchToolbarItem(itemIdentifier: .init("search"))
@@ -1116,7 +1113,7 @@ final class DashboardSplitViewController: PaneSplitViewController, NavigationSta
 
     override var navigationItems: [NSToolbarItem] { [back, forward] }
     override var listItems: [NSToolbarItem] { runs == nil ? [] : [newRun, filter] }
-    override var actionItems: [NSToolbarItem] { [search] }
+    override var actionItems: [NSToolbarItem] { [search, addRunnerItem] }
 
     private func updateToolbar() {
         if let navigation, transitioning === navigation { return }
@@ -1134,6 +1131,8 @@ final class DashboardSplitViewController: PaneSplitViewController, NavigationSta
         back.isNavigational = fullWidth
         forward.isNavigational = fullWidth
         updateColumns(showList: !fullWidth)
+        addRunnerItem.isHidden = model.shownPane != .settings(.runners)
+        addRunnerItem.isEnabled = !addRunnerItem.isHidden && host?.runnerPairing != nil
         newRun.isEnabled = host?.managedBy == nil
         search.isHidden = runs == nil || fullWidth
         let query = runs?.search ?? ""
@@ -1205,7 +1204,7 @@ final class DashboardSplitViewController: PaneSplitViewController, NavigationSta
         presentAddMacSheet(for: pairing) { [model] _ in model.showPairedHost() }
     }
 
-    func addRunner() {
+    @objc func addRunner() {
         guard !isAddingMac, let managed = model.manager?.runnerPairing else { return }
         presentAddMacSheet(for: managed) { [model] mac in model.pane = .settings(.managedMac(mac.id)) }
     }

@@ -181,7 +181,8 @@ final class MacPaneModel: PaneSaving {
         }
     }
 
-    private(set) var vmChangeError: String?
+    private(set) var vmPauseError: String?
+    private(set) var vmStorageError: String?
     private(set) var changingVM = false
 
     func prepareVM(_ setup: VMSetupRequest) async throws {
@@ -194,7 +195,7 @@ final class MacPaneModel: PaneSaving {
     func changeVM(_ operation: PublicRunnerChange.Operation, target: PublicRunnerChange.Target) {
         guard !changingVM else { return }
         changingVM = true
-        vmChangeError = nil
+        if case .saveStorage = operation { vmStorageError = nil } else { vmPauseError = nil }
         Task {
             defer { changingVM = false }
             do {
@@ -202,7 +203,10 @@ final class MacPaneModel: PaneSaving {
                 case .thisMac(let settings): try await settings.changeVM(operation, target: target)
                 case .listed(let macs, let id): try await macs.changePublic(operation, target: target, of: id)
                 }
-            } catch { vmChangeError = error.localizedDescription }
+            } catch {
+                if case .saveStorage = operation { vmStorageError = error.localizedDescription }
+                else { vmPauseError = error.localizedDescription }
+            }
         }
     }
 

@@ -124,13 +124,13 @@ final class WindowPanes {
     }
 
     init(manager: ManagerSource, localPane: MacPaneModel?, localRunner: UUID?,
-         addRunner: @escaping @MainActor () -> Void, select: @escaping @MainActor (DashboardPage) -> Void) {
+         select: @escaping @MainActor (DashboardPage) -> Void) {
         self.manager = manager
         self.localRunner = localRunner
         self.localPane = localPane
         selectPage = select
         mac = manager.macPane(local: localPane) { select(.runs) }
-        general = OverviewModel(manager: manager, pane: .general, addMac: addRunner)
+        general = OverviewModel(manager: manager, pane: .general)
         environments = OverviewModel(manager: manager, pane: .environments)
         environments.showRunners = { select(.settings(.runners)) }
     }

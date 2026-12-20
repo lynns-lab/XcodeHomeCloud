@@ -152,7 +152,7 @@ struct PairingWindowRows: View {
 
     private var instruction: String {
         switch window.role {
-        case .manager: "On the manager, choose Add Runner… in General and select \(HostPane.macName)."
+        case .manager: "On the manager, choose Add Runner… in All Runners and select \(HostPane.macName)."
         case .dashboard: "On the dashboard, choose Pair Manager… and select \(HostPane.macName)."
         }
     }

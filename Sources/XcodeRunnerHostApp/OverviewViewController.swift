@@ -71,14 +71,6 @@ struct OverviewView: View {
                 HostDashboardsSection(management: service.management)
             }
             thisMac
-            if let github = model.github, github.managerName == nil {
-                Section("Pairing") {
-                    Button("Add Runner…") { model.addManagedMac() }
-                        .disabled(!model.manager.canAddManagedMac)
-                        .accessibilityIdentifier("add-mac")
-                }
-                .disabled(model.connection != nil)
-            }
         }
         .formStyle(.grouped)
     }
