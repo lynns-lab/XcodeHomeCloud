@@ -1306,7 +1306,6 @@ struct HostPairingTests {
         await dashboard.remove(old.id)
         try await waitUntil { window.manager?.remoteHost == grant }
         #expect(pairedHost.management.dashboards.isEmpty)
-        #expect(pairedHost.management.hasRunnerDashboards == sameManager)
         #expect(runner.management.grantedHost == grant && dashboard.dashboardHost == nil)
         #expect(host.authorizesDashboard(grant.id))
         #expect(try RemoteOperationClient.pairedHost(in: dashboard) == nil)

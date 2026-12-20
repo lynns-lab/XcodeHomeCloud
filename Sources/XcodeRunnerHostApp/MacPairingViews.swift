@@ -81,14 +81,9 @@ struct HostDashboardsSection: View {
             if let window = management.pairingWindow, window.role == .dashboard {
                 PairingWindowRows(management: management, window: window)
             } else {
-                let allow = Button("Allow Dashboard…") { management.allowDashboard() }
+                Button("Allow Dashboard…") { management.allowDashboard() }
                     .disabled(management.pairingWindow != nil)
                     .accessibilityIdentifier("allow-dashboard")
-                if management.hasRunnerDashboards {
-                    LabeledContent("Shown on runners this Mac manages") { allow }
-                } else {
-                    allow
-                }
             }
         } header: {
             GeneralSectionHeader(title: "Dashboards", messages: [

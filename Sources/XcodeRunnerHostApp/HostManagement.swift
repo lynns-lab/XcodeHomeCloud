@@ -620,7 +620,7 @@ final class HostManagement {
         return [work.message(), pairing].compactMap { $0 }.joined(separator: " ")
     }
 
-    var hasRunnerDashboards: Bool {
+    private var hasRunnerDashboards: Bool {
         manager == nil && settings?.managedMacs.runnerDashboards.isEmpty == false
     }
 
