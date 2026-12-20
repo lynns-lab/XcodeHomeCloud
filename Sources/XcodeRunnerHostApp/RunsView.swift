@@ -60,15 +60,6 @@ final class RunBrowser {
         }
     }
 
-    func runnerHistory(jobs: [DashboardJob]) -> RunReport {
-        var history = report ?? RunReport(runs: [])
-        if failure != nil {
-            let finished = Set(jobs.compactMap { $0.exitCode == nil ? nil : $0.id })
-            history.runs.removeAll { $0.finishedAt == nil && finished.contains($0.id) }
-        }
-        return history
-    }
-
     func start(manager: ManagerSource, jobs: DashboardJobs) {
         guard observation == nil else { return }
         observation = WindowObservation { [weak self] in

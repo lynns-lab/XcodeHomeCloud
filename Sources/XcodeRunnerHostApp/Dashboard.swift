@@ -637,7 +637,7 @@ final class DashboardWindowModel {
         guard let manager, let panes else { return [] }
         var messages: [String?] = [connectionFailure, inventoryFailure, browser.failure, manager.managedMacs.paneMessage]
         switch shownPane {
-        case .runs, .settings(.runners):
+        case .runs:
             messages.append(browser.report?.warning)
         case .settings(.mac):
             messages.append(panes.mac.activityError)
@@ -754,10 +754,6 @@ final class DashboardWindowModel {
         }
         let runner = managed.listedMacs.first { $0.id == id }
         return managed.runnerActivity(of: id, sample: sample ?? runner.map { managed.runnerStatus(of: $0) })
-    }
-
-    var runnerHistory: RunReport {
-        browser.runnerHistory(jobs: pairing.dashboardJobs.jobs)
     }
 
     var shownPane: DashboardPage {
