@@ -4836,10 +4836,11 @@ struct HostPairingTests {
         git.executableURL = URL(filePath: "/usr/bin/git")
         git.arguments = ["-C", directory.path(percentEncoded: false), "-c", "user.name=Test", "-c", "user.email=test@example.com"] + arguments
         git.standardOutput = FileHandle.nullDevice
-        let exited = AsyncStream<Void>.makeStream()
-        git.terminationHandler = { _ in exited.continuation.finish() }
-        try git.run()
-        for await _ in exited.stream {}
+        // A cancelled test waits for Git too: reading the status of a process that is still running raises an exception.
+        try await withCheckedThrowingContinuation { (exit: CheckedContinuation<Void, any Error>) in
+            git.terminationHandler = { _ in exit.resume() }
+            do { try git.run() } catch { exit.resume(throwing: error) }
+        }
         #expect(git.terminationStatus == 0)
     }
 
