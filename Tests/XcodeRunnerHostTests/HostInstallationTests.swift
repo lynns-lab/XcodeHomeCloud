@@ -217,6 +217,9 @@ struct HostInstallationTests {
             let second = try #require(buffer.reserve(key, value))
             withExtendedLifetime((first, second)) {
                 #expect(buffer.full)
+                #expect(!first.reused && second.reused)
+                #expect(buffer.canReserve(key, value))
+                #expect(!buffer.canReserve(key, Data("new".utf8)))
                 #expect(buffer.reserve(key, Data("new".utf8)) == nil)
             }
         }
@@ -250,7 +253,7 @@ struct HostInstallationTests {
         await reader.finish()
         #expect(uploads.withLock { $0.isEmpty })
         var object = CompilerObject()
-        object.blob.data = Data("output".utf8)
+        object.blob.data = Data(repeating: 2, count: value.count + 1)
         let data = try object.serializedData()
         let orphan = CacheKey(.object, hashing: data)
         var saved = CompilerObject()
@@ -260,7 +263,7 @@ struct HostInstallationTests {
         let action = CacheKey(.action, hashing: Data("complete".utf8))
         lookup.entries = ["value": output.digest]
         let complete = try lookup.serializedData()
-        let budget = CompilerBuffer(capacity: value.count + data.count + bytes.count + complete.count + 4 * 32)
+        let budget = CompilerBuffer(capacity: value.count + data.count + bytes.count + complete.count + 4 * 32 + 1)
         let writer = CompilerSession(buffer: budget, read: { _ in nil }, submit: submit)
         _ = await writer.handle(.stage(key, value))
         _ = await writer.handle(.stage(output, bytes))
@@ -270,20 +273,32 @@ struct HostInstallationTests {
         _ = await writer.handle(.stage(missing, try lookup.serializedData()))
         _ = await writer.handle(.stage(orphan, data))
         let other = CacheKey(.action, hashing: Data("other".utf8))
-        let concurrent = CompilerSession(buffer: budget, read: { _ in nil }, submit: submit)
+        let flushes = Mutex(0)
+        let concurrent = CompilerSession(buffer: budget, onPressure: { flushes.withLock { $0 += 1 } },
+                                         read: { _ in nil }, submit: submit)
         _ = await concurrent.handle(.stage(other, value))
+        _ = await concurrent.handle(.stage(output, bytes))
+        _ = await concurrent.handle(.stage(missing, value))
+        #expect(flushes.withLock { $0 } == 1)
         #expect(await concurrent.acceptsWrites)
         _ = await writer.handle(.stage(other, value))
-        #expect(!budget.full)
+        #expect(budget.canReserve(other, value))
         await writer.finish()
         await writer.finish()
         _ = await concurrent.handle(.stage(other, value))
         await concurrent.finish()
+        let small = CompilerSession(buffer: CompilerBuffer(capacity: key.digest.count + value.count),
+                                    onPressure: { Issue.record("Flushing cannot free this session's reserved bytes") },
+                                    read: { _ in nil }, submit: submit)
+        _ = await small.handle(.stage(orphan, data))
+        _ = await small.handle(.stage(key, value))
+        #expect(await !small.acceptsWrites)
+        await small.finish()
         let shared = CompilerSession(read: { $0 == output ? bytes : nil }, submit: submit)
         #expect(await shared.handle(.read(output)) == bytes)
         _ = await shared.handle(.stage(action, complete))
         await shared.finish()
-        #expect(uploads.withLock { $0 } == [[key: value, action: complete, output: bytes], [other: value], [action: complete]])
+        #expect(uploads.withLock { $0 } == [[key: value, action: complete, output: bytes], [other: value], [key: value], [action: complete]])
     }
 
     @Test func compilationCacheMaintenancePreservesLiveAndUnrecognizedGenerations() async throws {
