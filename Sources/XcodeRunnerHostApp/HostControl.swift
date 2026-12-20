@@ -1099,7 +1099,10 @@ struct HostControl: AsyncParsableCommand {
         if case .reloadRepositories = request, let error = report.configurationReadError {
             throw HostSettingsError("\(error) You can also retry with `xcode-runner host github reload`.")
         }
-        if let error = report.errorMessage { throw HostSettingsError(error) }
+        guard let error = report.errorMessage else { return }
+        // When both fail, the manager puts the listing failure before the outstanding registration.
+        if case .reloadRepositories = request, GitHubReport.isRegistrationError(error) { return }
+        throw HostSettingsError(error)
     }
 
     @MainActor static func github(

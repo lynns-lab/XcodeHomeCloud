@@ -36,7 +36,10 @@ struct OverviewView: View {
                     if model.needsPublicVM {
                         Button("All Runners") { window.pane = .settings(.runners) }
                     }
-                    if model.canRetryRegistration { Button("Retry Registration") { model.retryRegistration() } }
+                    if model.showsRetryRegistration {
+                        Button("Retry Registration") { model.retryRegistration() }
+                            .disabled(!model.canRetryRegistration)
+                    }
                     Button("OK", role: .cancel) {}
                 } message: {
                     Text(model.repositoryMessages.dropFirst().joined(separator: "\n\n"))
@@ -232,8 +235,9 @@ private struct RepositoryList: View {
             } footer: {
                 if github.accountLogin == nil {
                     Button("Connect GitHub in General…") { window.pane = .settings(.general) }
-                } else if model.canRetryRegistration && model.repositoryMessages.isEmpty {
+                } else if model.showsRetryRegistration && model.repositoryMessages.isEmpty {
                     Button("Retry Registration") { model.retryRegistration() }
+                        .disabled(!model.canRetryRegistration)
                 }
             }
         }

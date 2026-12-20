@@ -369,11 +369,14 @@ struct HostSettingsBridgeTests {
             clientID: "app", account: GitHubAccount(id: 1, login: "owner"), accessToken: "token",
             refreshToken: nil, expiresAt: nil, refreshExpiresAt: nil
         )))
-        let transport = GitHubTestTransport([
+        let listing: [GitHubTestTransport.Reply] = [
             .init(path: "/user/installations", body: #"{"installations":[{"id":10}]}"#),
             .init(path: "/user/installations/10/repositories", body: #"{"repositories":[{"id":2,"full_name":"team/Project","private":true,"visibility":"private"}]}"#),
+        ]
+        let transport = GitHubTestTransport(listing + [
             .init(path: "/user/installations", body: #"{"message":"Network unavailable"}"#, status: 503),
-        ])
+            .init(path: "/user/installations", body: #"{"message":"No access"}"#, status: 403),
+        ] + listing + listing)
         let client = await transport.client
         let github = GitHubHostSettings(
             installation: installation, pool: HostExecutionPool(directory: installation.poolDirectory),
@@ -399,7 +402,18 @@ struct HostSettingsBridgeTests {
         try await waitUntil { !github.isSavingSelection }
 
         // The error from synchronizing after the add is still in the reply to the next successful save.
-        #expect(github.errorMessage?.contains("Network unavailable") == true)
+        let failure = try #require(github.errorMessage)
+        #expect(failure.contains("Network unavailable"))
+        await #expect(throws: HostSettingsError.self) {
+            try await HostControl.change(.reloadRepositories, on: nil, over: bridge)
+        }
+        #expect(github.report.registrationNeedsRetry)
+        #expect(github.errorMessage?.contains("No access") == true)
+        for _ in 0..<2 {
+            try await HostControl.change(.reloadRepositories, on: nil, over: bridge)
+            #expect(github.errorMessage == failure)
+            #expect(github.report.registrationNeedsRetry)
+        }
         github.storageIsReady = false
         let removed = try #require(try await output("remove", saved.fullName) as? [String: Any])
         #expect(Set(removed.keys) == Set(added.keys))

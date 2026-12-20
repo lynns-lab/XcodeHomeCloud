@@ -365,12 +365,16 @@ final class OverviewModel: PaneSaving {
         return github.accountLogin != nil && github.managerName == nil && github.configurationReadError == nil
     }
 
-    var canRetryRegistration: Bool {
-        guard canManageRepositories, let github, !github.isBusy,
-              !isSaving, !github.isLoadingRepositories, !manager.isWaitingForGitHub, selection == savedSelection else { return false }
+    var showsRetryRegistration: Bool {
+        guard canManageRepositories, let github else { return false }
         if github.registrationNeedsRetry { return true }
         let visible = visibleIDs.union(unlisted.map(\.id))
         return github.runnerStatuses.contains { visible.contains($0.id) && $0.errorMessage != nil }
+    }
+
+    var canRetryRegistration: Bool {
+        showsRetryRegistration && github?.canReloadRepositories == true && !isSaving &&
+            !manager.isWaitingForGitHub && selection == savedSelection
     }
 
     var jobOptions: HostJobOptions? { manager.jobOptions }

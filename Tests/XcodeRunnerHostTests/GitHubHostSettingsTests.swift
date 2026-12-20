@@ -1954,7 +1954,7 @@ struct GitHubHostSettingsTests {
         ]
         let transport = GitHubTestTransport(listing + [
             .init(path: "/user/installations", body: #"{"message":"Network unavailable"}"#, status: 503),
-        ] + listing + listing)
+        ] + listing + listing + listing)
         let client = await transport.client
         let model = GitHubHostSettings(installation: installation, pool: HostExecutionPool(directory: installation.poolDirectory),
             client: client, authentication: GitHubAuthentication(clientID: "app", client: client, store: store))
@@ -1965,7 +1965,7 @@ struct GitHubHostSettingsTests {
             Issue.record("Saved a new selection over unreadable GitHub settings.")
         } catch let error as HostSettingsError {
             #expect(error.message.contains("github-host.json"))
-            #expect(error.message.contains("View → Refresh"))
+            #expect(error.message.contains("⌘R"))
         }
         #expect(try Data(contentsOf: record) == unreadable)
         let message = try #require(model.report.configurationReadError)
@@ -2035,10 +2035,14 @@ struct GitHubHostSettingsTests {
         try await waitUntil { window.pane == .settings(.repositories(.privateRunners)) }
         #expect(pane.github?.errorMessage?.contains("pending until storage is ready") == true)
         #expect(pane.canRetryRegistration)
+        await model.reloadRepositories()
+        #expect(pane.repositoryMessages == [GitHubReport.pendingRegistration])
+        #expect(pane.canRetryRegistration)
 
         // An inaccessible registration alone brings Other back, with no switches to save.
         model.storageIsReady = true
         await model.synchronize()
+        #expect(!pane.repositoryMessages.contains(GitHubReport.pendingRegistration))
         #expect(window.containsPane(row.pane))
         #expect(window.shownPane == .settings(.repositories(.privateRunners)))
         #expect(other.repositories.isEmpty && !other.showsSave && other.canRetryRegistration)

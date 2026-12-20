@@ -141,8 +141,12 @@ struct GitHubReport: Codable, Equatable, Sendable {
     static let pendingRegistration = "Repository selection was saved. Runner registration changes are pending until storage is ready."
     static let synchronizationFailure = "Could not synchronize runners: "
 
+    static func isRegistrationError(_ message: some StringProtocol) -> Bool {
+        message == pendingRegistration || message.hasPrefix(synchronizationFailure)
+    }
+
     var registrationNeedsRetry: Bool {
-        errorMessage == Self.pendingRegistration || errorMessage?.hasPrefix(Self.synchronizationFailure) == true
+        errorMessage?.split(separator: "\n").contains(where: Self.isRegistrationError) == true
     }
 
     var hasRegistrationError: Bool { registrationNeedsRetry || runnerStatuses.contains { $0.errorMessage != nil } }
