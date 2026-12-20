@@ -84,7 +84,7 @@ enum RunnerLabels {
             guard !label.isEmpty, !label.contains(","), !label.contains(where: \.isNewline) else {
                 throw HostSettingsError("A runner label cannot be empty or contain a comma.")
             }
-            guard !PublicRunnerStatus.reservedLabels.contains(label) else { throw HostSettingsError("The public runner label is reserved for isolated VMs.") }
+            guard label != PublicRunnerStatus.label else { throw HostSettingsError("The public runner label is reserved for isolated VMs.") }
             guard !["self-hosted", "macos", "arm64", "xcode-runnerkit"].contains(label),
                   RunnerWorkload(rawValue: label) == nil else {
                 throw HostSettingsError("Every runner already has the label \(label).")

@@ -13,7 +13,6 @@ import XcodeRunnerVM
     private let wire: VMWire
     package private(set) var guest: VMGuestInfo?
     private var waiting = false
-    package private(set) var supportsRelease = false
 
     package var workerStarted: Bool {
         var event = pollfd(fd: started.fileHandleForReading.fileDescriptor, events: Int16(POLLIN), revents: 0)
@@ -73,7 +72,6 @@ import XcodeRunnerVM
             throw HostSettingsError("Missing VM cache diagnostics.")
         }
         guest = VMGuestInfo(macOS: report.macOS, xcode: report.xcode, iOSRuntimes: report.iOSRuntimes, preflight: usage)
-        supportsRelease = report.supportsRelease == true
         waiting = true
     }
 

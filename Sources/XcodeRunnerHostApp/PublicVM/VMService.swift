@@ -582,9 +582,8 @@ extension VMImage {
                             guard case .completed = reply else { throw HostLinkError.unexpectedReply }
                         }
                     }
-                    let labels = policy?.labels(releaseCapable: listener.supportsRelease) ?? []
                     let set = try await GitHubRunnerScaleSet.connect(
-                        grant: registration, name: name, labels: ["self-hosted", "macOS", "ARM64", PublicRunnerStatus.label] + labels,
+                        grant: registration, name: name, labels: ["self-hosted", "macOS", "ARM64", PublicRunnerStatus.label],
                         owner: name, sessionFile: file, renewGrant: { try await grant(for: id) }, serviceOwned: true
                     )
                     slot.activeSets[id] = set
