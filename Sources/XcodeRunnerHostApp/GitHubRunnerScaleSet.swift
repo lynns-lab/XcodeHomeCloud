@@ -665,20 +665,23 @@ package struct GitHubRunnerScaleSet: Sendable {
             let oldest = offers.min { age($0.details) < age($1.details) }
             // Availability messages can be truncated or acknowledged by an earlier session.
             if (statistics?.totalAvailableJobs ?? 0) > offers.count || (recovering && statistics == nil) {
+                let first: AvailableJob?
                 do {
                     let available = try await set.availableJobs().filter { outstanding($0.runnerRequestId, job: $0.details?.jobId) }
-                    if let first = available.min(by: { age($0.details) < age($1.details) }),
-                       oldest == nil || age(first.details) < age(oldest?.details) {
-                        try await start(first.runnerRequestId, details: first.details, source: .availableJobsLookup, pollID: pollID)
-                        return
-                    }
+                    first = available.min { age($0.details) < age($1.details) }
                 } catch {
                     try Task.checkCancellation()
                     guard oldest != nil, !(error is CancellationError) else { throw error }
+                    first = nil
                     trace.record(.availableJobsLookupFailed) {
                         $0.pollID = pollID
                         if case GitHubError.response(let status, _) = error { $0.httpStatus = status }
                     }
+                }
+                // Joining the queue can fail too. That failure is not a failed lookup.
+                if let first, oldest == nil || age(first.details) < age(oldest?.details) {
+                    try await start(first.runnerRequestId, details: first.details, source: .availableJobsLookup, pollID: pollID)
+                    return
                 }
             }
             if let oldest, let id = oldest.runnerRequestId {
