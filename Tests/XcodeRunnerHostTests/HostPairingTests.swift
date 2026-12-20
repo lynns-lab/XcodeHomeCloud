@@ -3632,6 +3632,53 @@ struct HostPairingTests {
         #expect(relay.paneMessage == notice)
     }
 
+    @Test(arguments: [true, false])
+    func aDashboardReadsWhetherARemovedRunnerWasToldFromTheManagersReply(reported: Bool) async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let manager = managedMac(named: "Studio", at: root)
+        let runner = HostManagement(store: MemorySecretStore(), name: "Mini", advertises: false)
+        let mac = try await pair(manager.managedMacs, with: runner)
+        await runner.shutDown()
+        let dashboard = PairedMacs(store: MemorySecretStore(), name: "Laptop", role: .dashboard, browses: false)
+        let shown = try await pair(dashboard, with: manager.management)
+        // Answers as the manager does, or as an earlier manager that reported the removal only in its message.
+        let server = try await listener(key: shown.pairing.symmetricKey, identity: shown.id.uuidString) { request, reply, next in
+            var request = request
+            if case .settings(.read) = request {
+                try await reply(await manager.answer(.read))
+                guard case .github(.read) = try await next() else { throw HostLinkError.unexpectedReply }
+                try await reply(await manager.github.answer(.read))
+                request = try await next()
+            }
+            guard case .macs(let macs) = request,
+                  case .macs(var report) = await manager.managedMacsRelay.answer(macs, from: shown.id, on: manager).reply else {
+                throw HostLinkError.unexpectedReply
+            }
+            if !reported { report.unconfirmedRemoval = nil }
+            try await reply(.macs(report))
+        }
+        defer { server.task.cancel() }
+        await dashboard.checkStatus(of: shown.id, at: server.endpoint)
+        let relay = dashboard.macsManaged(by: shown.id)
+        #expect(relay.listedMacs == [mac.listed])
+
+        await relay.remove(mac.id)
+        #expect(relay.listedMacs.isEmpty)
+        let report = try #require(manager.managedMacs.message)
+        #expect(manager.managedMacs.unconfirmedRemoval == .init(mac: mac.id, report: report))
+        if reported {
+            #expect(dashboard.removalNotice == "Couldn’t confirm disconnection from Mini. In Settings on Mini, turn on Manager and choose Stop Management.")
+            #expect(relay.paneMessage == nil)
+        } else {
+            #expect(dashboard.removalNotice == nil)
+            #expect(relay.paneMessage == report)
+        }
+        await manager.managedMacs.shutDown()
+        await manager.management.shutDown()
+        await dashboard.shutDown()
+    }
+
     @Test func managedRunnerListsRemainCompatibleWithEarlierPeers() throws {
         struct PreviousMac: Codable {
             let id: HostPairing.ID

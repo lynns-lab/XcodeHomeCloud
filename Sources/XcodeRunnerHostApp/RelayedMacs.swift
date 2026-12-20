@@ -197,9 +197,8 @@ final class RelayedMacs: MacList {
             settings[id]?.removalError = removalReport ?? "Could not remove \(runner.name)."
             return
         }
-        guard let message = response.message,
-              let notice = PairedMacs.removalNotice(for: runner.name, in: message) else { return }
-        removalReport = notice
+        guard let removal = response.unconfirmedRemoval, removal.mac == id else { return }
+        removalReport = removal.report
         hosts?.showRemovalNotice(for: .runner(hostID: runner.hostID), named: runner.name)
     }
 
