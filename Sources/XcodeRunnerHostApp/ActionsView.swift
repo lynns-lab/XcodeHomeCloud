@@ -4,6 +4,10 @@ import XcodeRunnerHostProtocol
 import XcodeRunnerHostSupport
 
 struct ActionRun: Codable, Identifiable, Equatable, Sendable {
+    struct Actor: Codable, Equatable, Sendable {
+        let login: String
+    }
+
     let id: Int64
     let name: String?
     let displayTitle: String?
@@ -16,6 +20,30 @@ struct ActionRun: Codable, Identifiable, Equatable, Sendable {
     let conclusion: String?
     let createdAt: Date
     let htmlUrl: URL
+    var runStartedAt: Date?
+    var updatedAt: Date?
+    var actor: Actor?
+}
+
+extension ActionRun {
+    init(from decoder: any Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        id = try values.decode(Int64.self, forKey: .id)
+        name = try values.decodeIfPresent(String.self, forKey: .name)
+        displayTitle = try values.decodeIfPresent(String.self, forKey: .displayTitle)
+        runNumber = try values.decode(Int.self, forKey: .runNumber)
+        runAttempt = try values.decodeIfPresent(Int.self, forKey: .runAttempt)
+        event = try values.decode(String.self, forKey: .event)
+        headBranch = try values.decodeIfPresent(String.self, forKey: .headBranch)
+        headSha = try values.decode(String.self, forKey: .headSha)
+        status = try values.decodeIfPresent(String.self, forKey: .status)
+        conclusion = try values.decodeIfPresent(String.self, forKey: .conclusion)
+        createdAt = try values.decode(Date.self, forKey: .createdAt)
+        htmlUrl = try values.decode(URL.self, forKey: .htmlUrl)
+        runStartedAt = try? values.decode(Date.self, forKey: .runStartedAt)
+        updatedAt = try? values.decode(Date.self, forKey: .updatedAt)
+        actor = try? values.decode(Actor.self, forKey: .actor)
+    }
 }
 
 struct ActionJob: Codable, Identifiable, ActionProgress {
@@ -141,6 +169,19 @@ extension ActionRun {
         }
     }
 
+    var origin: String {
+        if event == "schedule" { return "\(trigger) · \(ref)" }
+        let description = event == "workflow_dispatch" ? trigger : "Triggered via \(trigger.lowercased())"
+        let by = actor.map { " by \($0.login)" } ?? ""
+        return "\(description)\(by) · \(ref)"
+    }
+
+    var duration: String? {
+        guard status == "completed", conclusion != "skipped",
+              let runStartedAt, let updatedAt, updatedAt >= runStartedAt else { return nil }
+        return Duration.seconds(updatedAt.timeIntervalSince(runStartedAt)).runTime
+    }
+
     var githubURL: URL? {
         htmlUrl.scheme == "https" && htmlUrl.host == "github.com" ? htmlUrl : nil
     }
@@ -221,16 +262,6 @@ final class ActionDetails {
     }
 
     private(set) var jobs: [ActionJob]?
-
-    /// The list has no finish time, and createdAt predates a rerun. Only the first attempt can be estimated.
-    func estimatedDuration(for run: ActionRun) -> String? {
-        // The list can finish before the next jobs read includes the last dependent jobs.
-        guard run.runAttempt == 1, attempt == run.runAttempt, attemptStatus?.status == "completed",
-              let jobs, jobs.allSatisfy({ $0.status == "completed" && ($0.completedAt != nil || $0.conclusion == "skipped") }),
-              let end = jobs.compactMap(\.completedAt).max(), end >= run.createdAt else { return nil }
-        return Duration.seconds(end.timeIntervalSince(run.createdAt)).runTime
-    }
-
     private(set) var expandedMatrices: Set<String> = []
     var selectedJobID: ActionJob.ID? {
         didSet {
@@ -438,12 +469,7 @@ private struct ActionRunDetails: View {
                     let attempt = run.runAttempt.flatMap { $0 > 1 ? "Attempt \($0)" : nil }
                     Text([repository, workflow, attempt].compactMap { $0 }.joined(separator: " · "))
                 }
-                let origin = switch run.event {
-                case "workflow_dispatch", "schedule": run.trigger
-                default: "Triggered via \(run.trigger.lowercased())"
-                }
-                RunTiming(date: run.createdAt, duration: details.estimatedDuration(for: run),
-                          origin: "\(origin) · \(run.ref)")
+                RunTiming(date: run.createdAt, duration: run.duration, origin: run.origin)
             }
             if let layout = ActionJobLayout(graph: details.dependencies, jobs: jobs) {
                 Section("Jobs") {
