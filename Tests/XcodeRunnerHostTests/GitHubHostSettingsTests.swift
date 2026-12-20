@@ -232,12 +232,13 @@ struct GitHubHostSettingsTests {
 
     @Test func jobRunnersIdentifyOnlyOneKnownMac() {
         let folder = "xcrk-mini-local-reader-123456789abcdef123456789-2"
-        let runner = RunnerSettingsRow(directory: URL(filePath: "/tmp/\(folder)"), name: "Reader", state: .listening,
+        let registration = "\(folder.prefix(42))-ci-0123456789abcdef"
+        let runner = RunnerSettingsRow(directory: URL(filePath: "/tmp/\(folder)"), name: registration, state: .listening,
                                        configurationError: nil)
         let mini = ActionRunner(name: "Mini", pairing: UUID(), runners: [runner])
         let studio = ActionRunner(name: "Studio", pairing: UUID(), runners: [])
-        let registration = "\(folder.prefix(42))-ci-0123456789abcdef"
-        #expect(ActionRunner.mac(for: "Reader", in: [mini, studio]) == "Mini")
+        let other = "\(folder.prefix(42))-ci-fedcba9876543210"
+        #expect(ActionRunner.mac(for: other, in: [mini, studio]) == nil)
         #expect(ActionRunner.mac(for: registration, in: [mini, studio]) == "Mini")
         #expect(ActionRunner.mac(for: "unknown", in: [mini, studio]) == nil)
         let vm = PublicRunnerStatus.listenerName(pairing: studio.pairing, slot: 2)
