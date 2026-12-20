@@ -778,16 +778,22 @@ final class DashboardWindowModel {
             activity.connection = .unreachable(connectionFailure)
         }
         func pane(_ page: DashboardPage) -> DashboardPane { key(for: page, in: panes) }
+        func row(_ item: HostPane, title: String? = nil) -> SidebarRow {
+            SidebarRow(pane: pane(.settings(item)), title: title ?? item.title(in: manager), icon: item.icon)
+        }
         let runs = SidebarRow(pane: pane(.runs), title: "Runs", icon: .symbol("play.rectangle"))
-        let settings: [HostPane] = [.general, .repositories(.privateRunners), .repositories(.publicRunners), .environments]
-        let rows = settings.map { SidebarRow(pane: pane(.settings($0)), title: $0.title(in: manager), icon: $0.icon) }
+        let settings = SidebarGroup(title: "Settings", rows: [row(.general), row(.environments)])
+        let repositories = SidebarGroup(title: "Repositories", rows: [
+            row(.repositories(.privateRunners), title: "Private"),
+            row(.repositories(.publicRunners), title: "Public"),
+        ])
         let runners = SidebarGroup.runners(
             name: manager.name, activity: activity, managed: managed, pane: { pane(.settings($0)) }
         ) { mac in
             let sample = live?.first { $0.id == mac.id }
             return runnerActivity(mac.id, sample: sample, managed: managed)
         }
-        return [SidebarGroup(title: nil, rows: [runs]), SidebarGroup(title: "Settings", rows: rows), runners]
+        return [SidebarGroup(title: nil, rows: [runs]), settings, repositories, runners]
     }
 
     private func key(for page: DashboardPage, in panes: WindowPanes) -> DashboardPane {

@@ -106,7 +106,7 @@ struct ArchiveComposer: View {
         Form {
             Section("Source · Private") {
                 if repositories.isEmpty {
-                    Text("Select and save a repository in Private Repositories before archiving.")
+                    Text("Save a private repository under Repositories before archiving.")
                 } else {
                     Picker("Repository", selection: $model.repository) {
                         Text("Choose a repository").tag(Int?.none)

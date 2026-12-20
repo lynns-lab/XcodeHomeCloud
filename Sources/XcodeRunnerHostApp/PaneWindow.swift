@@ -363,7 +363,7 @@ class PaneSplitViewController: NSSplitViewController, NSToolbarDelegate, NSMenuI
         self.model = model
         super.init(nibName: nil, bundle: nil)
         let sidebarItem = NSSplitViewItem(sidebarWithViewController: SidebarViewController(model: model))
-        sidebarItem.minimumThickness = 190
+        sidebarItem.minimumThickness = 180
         sidebarItem.maximumThickness = 320
         sidebarItem.preferredThicknessFraction = 0.21
         let detailItem = NSSplitViewItem(viewController: detail)
