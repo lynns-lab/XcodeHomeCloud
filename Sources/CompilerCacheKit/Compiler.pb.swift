@@ -218,18 +218,31 @@ nonisolated struct CompilerActionResult: Sendable {
     // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
     // methods supported on all messages.
 
-    var embedded: Data = Data()
+    var contents: CompilerActionResult.Output.OneOf_Contents? = nil
+
+    var embedded: Data {
+      get {
+        if case .embedded(let v)? = contents {return v}
+        return Data()
+      }
+      set {contents = .embedded(newValue)}
+    }
 
     var reference: CompilerActionResult.Output.Reference {
-      get {_reference ?? CompilerActionResult.Output.Reference()}
-      set {_reference = newValue}
+      get {
+        if case .reference(let v)? = contents {return v}
+        return CompilerActionResult.Output.Reference()
+      }
+      set {contents = .reference(newValue)}
     }
-    /// Returns true if `reference` has been explicitly set.
-    var hasReference: Bool {self._reference != nil}
-    /// Clears the value of `reference`. Subsequent reads from it will return its default value.
-    mutating func clearReference() {self._reference = nil}
 
     var unknownFields = SwiftProtobuf.UnknownStorage()
+
+    nonisolated enum OneOf_Contents: Equatable, Sendable {
+      case embedded(Data)
+      case reference(CompilerActionResult.Output.Reference)
+
+    }
 
     nonisolated struct Reference: Sendable {
       // SwiftProtobuf.Message conformance is added in an extension below. See the
@@ -244,8 +257,6 @@ nonisolated struct CompilerActionResult: Sendable {
     }
 
     init() {}
-
-    fileprivate var _reference: CompilerActionResult.Output.Reference? = nil
   }
 
   init() {}
@@ -607,8 +618,27 @@ nonisolated extension CompilerActionResult.Output: SwiftProtobuf.Message, SwiftP
       // allocates stack space for every case branch when no optimizations are
       // enabled. https://github.com/apple/swift-protobuf/issues/1034
       switch fieldNumber {
-      case 1: try { try decoder.decodeSingularBytesField(value: &self.embedded) }()
-      case 2: try { try decoder.decodeSingularMessageField(value: &self._reference) }()
+      case 1: try {
+        var v: Data?
+        try decoder.decodeSingularBytesField(value: &v)
+        if let v = v {
+          if self.contents != nil {try decoder.handleConflictingOneOf()}
+          self.contents = .embedded(v)
+        }
+      }()
+      case 2: try {
+        var v: CompilerActionResult.Output.Reference?
+        var hadOneofValue = false
+        if let current = self.contents {
+          hadOneofValue = true
+          if case .reference(let m) = current {v = m; self.contents = nil}
+        }
+        try decoder.decodeSingularMessageField(value: &v)
+        if let v = v {
+          if hadOneofValue {try decoder.handleConflictingOneOf()}
+          self.contents = .reference(v)
+        }
+      }()
       default: break
       }
     }
@@ -619,18 +649,22 @@ nonisolated extension CompilerActionResult.Output: SwiftProtobuf.Message, SwiftP
     // allocates stack space for every if/case branch local when no optimizations
     // are enabled. https://github.com/apple/swift-protobuf/issues/1034 and
     // https://github.com/apple/swift-protobuf/issues/1182
-    if !self.embedded.isEmpty {
-      try visitor.visitSingularBytesField(value: self.embedded, fieldNumber: 1)
-    }
-    try { if let v = self._reference {
+    switch self.contents {
+    case .embedded?: try {
+      guard case .embedded(let v)? = self.contents else { preconditionFailure() }
+      try visitor.visitSingularBytesField(value: v, fieldNumber: 1)
+    }()
+    case .reference?: try {
+      guard case .reference(let v)? = self.contents else { preconditionFailure() }
       try visitor.visitSingularMessageField(value: v, fieldNumber: 2)
-    } }()
+    }()
+    case nil: break
+    }
     try unknownFields.traverse(visitor: &visitor)
   }
 
   static func ==(lhs: CompilerActionResult.Output, rhs: CompilerActionResult.Output) -> Bool {
-    if lhs.embedded != rhs.embedded {return false}
-    if lhs._reference != rhs._reference {return false}
+    if lhs.contents != rhs.contents {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }

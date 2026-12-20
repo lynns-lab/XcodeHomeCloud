@@ -28,6 +28,11 @@ struct HostInstallationTests {
         #expect(try action.accepts(lookup.serializedData()))
         #expect(!action.accepts(Data([0xff])))
         primary.primary = .init()
+        lookup.entries = ["value": try primary.serializedData()]
+        #expect(try !action.accepts(lookup.serializedData()))
+        primary.primary.embedded = Data()
+        lookup.entries = ["value": try primary.serializedData()]
+        #expect(try action.accepts(lookup.serializedData()))
         primary.primary.embedded = Data(repeating: 1, count: 28)
         let embedded = try primary.serializedData()
         #expect(embedded.count == 32)

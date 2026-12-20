@@ -47,9 +47,14 @@ package struct CacheKey: Hashable, Codable, Sendable {
             return [.object(value)]
         }
         let outputs = result.hasPrimary ? [result.primary] + result.outputs : result.outputs
-        return try outputs.filter(\.hasReference).map { output in
-            guard output.reference.id.count == SHA256.byteCount else { throw POSIXError(.EINVAL) }
-            return .object(output.reference.id)
+        return try outputs.compactMap { output in
+            switch output.contents {
+            case .embedded: return nil
+            case .reference(let reference):
+                guard reference.id.count == SHA256.byteCount else { throw POSIXError(.EINVAL) }
+                return .object(reference.id)
+            case nil: throw POSIXError(.EINVAL)
+            }
         }
     }
 
@@ -243,7 +248,10 @@ private struct Endpoints: RegistrableRPCService {
             let parent = plugin.resolvingSymlinksInPath()
             guard file.deletingLastPathComponent().resolvingSymlinksInPath().path == parent.path,
                   file.lastPathComponent.hasPrefix("temp-") else { throw POSIXError(.EACCES) }
-            let fd = open(file.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+            let directory = open(plugin.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+            guard directory >= 0 else { throw POSIXError(.EACCES) }
+            defer { close(directory) }
+            let fd = openat(directory, file.lastPathComponent, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
             guard fd >= 0 else { throw POSIXError(.EIO) }
             let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
             var info = stat()
