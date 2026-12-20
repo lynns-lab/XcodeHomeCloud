@@ -388,7 +388,7 @@ struct GitHubClient: Sendable {
     func registrationToken(repository: GitHubRepository, accessToken: String) async throws -> String {
         guard let grant = try await authorizeJob(in: repository.id, issueToken: true, accessToken: accessToken),
               grant.repository.caseInsensitiveCompare(repository.fullName) == .orderedSame else {
-            throw ProvisioningError("The repository changed during setup. Reload repositories and retry.")
+            throw ProvisioningError("The repository changed during setup. Refresh the repository list and retry.")
         }
         return grant.registrationToken
     }

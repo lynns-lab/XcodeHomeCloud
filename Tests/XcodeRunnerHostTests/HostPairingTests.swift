@@ -1449,6 +1449,40 @@ struct HostPairingTests {
         window.pane = .settings(.environments)
         #expect(window.panes?.environments.selectedEnvironment == .shared(.environment))
         #expect(window.runnerSamples?.first?.id == mac.id)
+        let value = HostJobOptions.Entry(name: "REGION", value: "local")
+        let draft = HostJobOptions.Entry(name: "SWIFT_VERSION", value: "6.0")
+        panes.environments[jobOptions: .buildSettings] = [draft]
+        _ = try manager.installation.parameters.update([.environment: [value]])
+        window.refresh()
+        #expect(panes.environments[jobOptions: .environment] == [value])
+        #expect(panes.environments[jobOptions: .buildSettings] == [draft])
+
+        let environments = panes.environments
+        environments.revert()
+        environments.editingOption = value
+        var remote = value
+        remote.value = "west"
+        remote.isEnabled = false
+        _ = try manager.installation.parameters.update([.environment: [remote], .buildSettings: [draft]])
+        window.refresh()
+        #expect(environments[jobOptions: .environment] == [value])
+        #expect(environments[jobOptions: .buildSettings].isEmpty)
+        environments.editingOption = nil
+        #expect(environments[jobOptions: .environment] == [remote])
+        #expect(environments[jobOptions: .buildSettings] == [draft])
+        #expect(!environments.hasEdits)
+
+        environments.editingOption = remote
+        var edit = remote
+        edit.name = "ZONE"
+        _ = try manager.installation.parameters.update([.environment: [value]])
+        window.refresh()
+        #expect(environments[jobOptions: .environment] == [remote])
+        environments.updateJobOption(edit, in: .environment)
+        environments.editingOption = nil
+        window.refresh()
+        #expect(environments[jobOptions: .environment] == [edit])
+        #expect(manager.jobOptions?.environment == [value] && environments.hasEdits)
         window.stop()
         #expect(window.runnerSamples?.isEmpty == true)
     }
@@ -2743,7 +2777,7 @@ struct HostPairingTests {
         try await waitUntil { content.title == "Runs" && model.browser.openedRun == run.id }
 
         model.pane = .settings(.environments)
-        try await waitUntil { content.title == "Environments" }
+        try await waitUntil { content.title == "Build Settings" }
         let detail = try #require(content.splitViewItems.last?.viewController)
         #expect(content.splitViewItems.map(\.behavior) == [.sidebar, .contentList, .default])
         let environments = try #require(detail.children.first as? EnvironmentsController)
@@ -2753,6 +2787,7 @@ struct HostPairingTests {
         model.pane = .settings(.environments)
         try await waitUntil { detail.children.first === environments }
         #expect(environments.rootView.model.selectedEnvironment == .shared(.environment))
+        #expect(content.title == "Environment Variables")
         #expect(content.splitViewItems.first?.bottomAlignedAccessoryViewControllers.count == 1)
         content.openRun(run.id)
         try await waitUntil { content.title == "Runs" && model.browser.openedRun == nil }
@@ -4030,6 +4065,8 @@ struct HostPairingTests {
         dashboard.addRepositories(to: shown.id)
         #expect(opened.last == URL(string: "https://github.com/settings/installations/10")!)
         #expect(settings.github?.addOrganizationURL == URL(string: "https://github.com/apps/host-app/installations/new"))
+        dashboard.addRepositories(to: shown.id, organization: true)
+        #expect(opened.last == settings.github?.addOrganizationURL)
         await dashboard.reloadRepositories(of: shown.id)
         #expect(settings.github?.selectableRepositories == [repository, privateRepo, organizationRepository, publicRepo])
         let window = DashboardWindowModel(pairing: dashboard)
@@ -4043,6 +4080,7 @@ struct HostPairingTests {
         #expect(native.repositories == [privateRepo])
         #expect(isolated.repositories == [publicRepo])
         #expect(other.repositories == [repository, organizationRepository])
+        #expect(other.repositoryRows.map(\.status) == ["Visibility unverified", "Internal"])
         other.selection = [organizationRepository.id]
         other.save()
         let reopened = OverviewModel(manager: .remote(dashboard, shown), pane: .repositories(.other))
@@ -4064,6 +4102,12 @@ struct HostPairingTests {
         #expect(settings.github?.errorMessage?.contains("pending until storage is ready") == true)
 
         #expect(!reopened.canSave && reopened.canRetryRegistration)
+        dashboard.browsingStateChanged(.waiting(.posix(.ENETDOWN)))
+        #expect(reopened.connection != nil && reopened.github?.registrationNeedsRetry == true)
+        #expect(!reopened.showsRetryRegistration && !reopened.canRetryRegistration)
+        dashboard.browsingStateChanged(.ready)
+        await dashboard.checkStatus(of: shown.id, at: endpoint)
+        #expect(reopened.showsRetryRegistration && reopened.canRetryRegistration)
         // Another dashboard edits the manager before this one retries registration.
 
         let latest: Set<Int> = [repository.id, organizationRepository.id]
@@ -4134,7 +4178,10 @@ struct HostPairingTests {
         environments.updateEnvironment(visible: true)
         environments.updateEnvironment(visible: false)
         #expect(environments.repositoryEnvironment?.login == "owner")
+        other.query = "Project"
+        other.owner = "owner"
         await dashboard.signOut(of: shown.id, confirmedLogin: "owner")
+        try await waitUntil { other.query.isEmpty && other.owner.isEmpty }
         #expect(window.sidebarGroups[2].rows.map(\.title) == ["Private", "Public"])
         #expect(settings.github?.accountLogin == nil)
         environments.updateEnvironment(visible: false)
@@ -4716,6 +4763,7 @@ struct HostPairingTests {
         #expect(controls.reportedState(.running) == .finishing)
         details.receipt = controls.receipt
         details.storage = storage.status(volumes: [])
+        details.repositories = [.init(id: repository.id, fullName: repository.fullName, error: "Approval missing")]
         let receipt = HostLinkRequest.publicRunnerReport(repositoryID: repository.id, state: .finishing, details: details, activity: [])
         _ = try await HostLink.send(receipt, to: endpoint, key: mac.pairing.managerKey, identity: mac.id.uuidString)
         try await waitUntil { !pane.isSaving }
@@ -4746,10 +4794,13 @@ struct HostPairingTests {
         settings.show(native)
         #expect(settings.publicVM == pane.publicVM)
         #expect(status.withNativeCapacity(from: priorCapacity) == status)
+        let publicPane = try #require(model.panes?.repositories(.publicRunners))
+        #expect(publicPane.publicRepositoryErrors[repository.id] == "Approval missing")
         settings.show(publicVM: pane.publicVM, expiresAfter: .zero)
         try await waitUntil { settings.publicVM?.state == .offline }
         await dashboard.checkStatus(of: shown.id, at: hostEndpoint)
         #expect(pane.publicVM?.state == .offline)
+        #expect(publicPane.publicRepositoryErrors.isEmpty)
         #expect(model.sidebarGroups.last?.title == "Runners")
         #expect(model.inventory(for: shown.id)?.last?.publicVM?.availability == nil)
         #expect(model.sidebarGroups.last?.rows.last?.status == RunnerStatus(
@@ -5304,10 +5355,17 @@ struct HostPairingTests {
         window.start()
         try await waitUntil { environments.repositoryEnvironment?.entries?.loaded == true }
         #expect(closedPanes.environments.repositoryEnvironment == nil)
+        #expect(window.title == repository.fullName)
         let detail = try #require(environments.repositoryEnvironment)
         detail.kind = .variable
         try await waitUntil { detail.entries?.entries.first?.value == "test-region" }
         detail.entries?.selection = "REGION"
+        _ = try await edit(.variable, .set("REGION", "changed", replacing: true))
+        window.refresh()
+        try await waitUntil { detail.entries?.entries.first?.value == "changed" }
+        _ = try await edit(.variable, .set("REGION", "test-region", replacing: true))
+        window.becameActive()
+        try await waitUntil { detail.entries?.entries.first?.value == "test-region" }
         window.pane = .settings(.general)
         window.pane = .settings(.environments)
         #expect(window.panes?.environments.selectedEnvironment == .repository(repository.id))

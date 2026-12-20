@@ -1676,8 +1676,9 @@ final class PairedMacs: MacList {
     }
 
     /// Opens the page that chooses the repositories of the manager's GitHub App, in this Mac's browser.
-    func addRepositories(to id: HostPairing.ID) {
-        guard let settings = settings[id], let url = settings.github?.installationURL else { return }
+    func addRepositories(to id: HostPairing.ID, organization: Bool = false) {
+        guard let settings = settings[id], let github = settings.github else { return }
+        let url = organization ? github.addOrganizationURL : github.installationURL
         settings.githubError = openURL(url) ? nil : "Could not open your browser."
     }
 

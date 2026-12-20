@@ -2,6 +2,7 @@ import AppKit
 import NavigationStackController
 import Observation
 import ObservationBridge
+import SecretsManagerKit
 import ServiceManagement
 import SwiftUI
 import XcodeRunnerHostProtocol
@@ -458,6 +459,7 @@ final class DashboardWindowModel {
     @ObservationIgnored private var location: ManagerSource.Location?
     private let capacity = RefreshTask()
     private let managerSettings = RefreshTask()
+    @ObservationIgnored private var sharedTable: OverviewModel.EnvironmentSelection?
     private let history = RefreshTask()
 
     let login: DashboardLogin?
@@ -486,6 +488,7 @@ final class DashboardWindowModel {
         selectionObservation = WindowObservation { [weak self] in
             guard let self else { return }
             updateManager()
+            panes?.updateRepositoryAccount()
             // A later registration report can bring Other back without the user selecting it.
             if let repositoryFallback { self.pane = repositoryFallback }
         }
@@ -623,6 +626,7 @@ final class DashboardWindowModel {
 
     private func stopReads() {
         location = nil
+        sharedTable = nil
         runnerSamples?.removeAll()
         panes?.stop()
         browser.stop()
@@ -724,10 +728,30 @@ final class DashboardWindowModel {
             }
         }
         panes.select(settingsPane)
+        if settingsPane == .environments, case .shared = panes.environments.selectedEnvironment {
+            if sharedTable != panes.environments.selectedEnvironment {
+                sharedTable = panes.environments.selectedEnvironment
+                refreshSettings()
+            }
+        } else {
+            sharedTable = nil
+        }
+    }
+
+    func becameActive() {
+        switch settingsPane {
+        case .repositories, .environments: refreshSettings()
+        default: break
+        }
+    }
+
+    private func refreshSettings() {
+        (pairing.dashboardUpdates ?? managerSettings).refresh()
+        if hasManagerEndpoint { panes?.refresh(settingsPane) }
     }
 
     func refresh() {
-        (pairing.dashboardUpdates ?? managerSettings).refresh()
+        refreshSettings()
         localSlots.refresh()
         if hasManagerEndpoint {
             capacity.refresh()
@@ -833,6 +857,7 @@ final class DashboardWindowModel {
         guard let manager else { return "Dashboard" }
         return switch shownPane {
         case .runs: "Runs"
+        case .settings(.environments): panes?.environments.environmentTitle ?? "Environments"
         case .settings(let item): item.title(in: manager)
         }
     }
@@ -1019,6 +1044,8 @@ final class DashboardSplitViewController: PaneSplitViewController, NavigationSta
 
     override func viewDidAppear() {
         super.viewDidAppear()
+        NotificationCenter.default.addObserver(self, selector: #selector(becameActive),
+                                               name: NSApplication.didBecomeActiveNotification, object: NSApp)
         for name in Self.visibilityNotifications {
             NotificationCenter.default.addObserver(self, selector: #selector(updateDisplayedJob(_:)), name: name, object: view.window)
         }
@@ -1028,11 +1055,14 @@ final class DashboardSplitViewController: PaneSplitViewController, NavigationSta
     override func viewDidDisappear() {
         super.viewDidDisappear()
         runObservation = nil
+        NotificationCenter.default.removeObserver(self, name: NSApplication.didBecomeActiveNotification, object: NSApp)
         for name in Self.visibilityNotifications {
             NotificationCenter.default.removeObserver(self, name: name, object: nil)
         }
         displayedJob = nil
     }
+
+    @objc private func becameActive(_ notification: Notification) { model.becameActive() }
 
     private var selectedRunID: HostRun.ID? {
         guard transitioning == nil, model.shownPane == .runs,
@@ -1056,9 +1086,9 @@ final class DashboardSplitViewController: PaneSplitViewController, NavigationSta
         }
     }
 
-    private func button(_ id: String, _ label: String, _ symbol: String, _ action: Selector, navigation: Bool = false) -> NSToolbarItem {
+    private func button(_ id: String, _ label: String, _ symbol: String, _ action: Selector, priority: NSToolbarItem.VisibilityPriority = .standard) -> NSToolbarItem {
         let item = NSToolbarItem(itemIdentifier: .init(id))
-        if navigation { item.visibilityPriority = .high }
+        item.visibilityPriority = priority
         item.isBordered = true
         item.label = label
         item.toolTip = label
@@ -1069,21 +1099,26 @@ final class DashboardSplitViewController: PaneSplitViewController, NavigationSta
         return item
     }
 
-    private lazy var back = button("back", "Back", "chevron.backward", #selector(goBack), navigation: true)
-    private lazy var forward = button("forward", "Forward", "chevron.forward", #selector(goForward), navigation: true)
+    private lazy var back = button("back", "Back", "chevron.backward", #selector(goBack), priority: .high)
+    private lazy var forward = button("forward", "Forward", "chevron.forward", #selector(goForward), priority: .high)
     private lazy var addRunnerItem = button("add-mac", "Add Runner…", "plus", #selector(addRunner))
     private lazy var newRun = button("newRun", "New Run…", "plus", #selector(startRun))
     private lazy var openGitHub = button("openRunOnGitHub", "Open run on GitHub", "arrow.up.forward.square", #selector(openRunOnGitHub))
     private lazy var stop = button("stopRun", "Stop", "stop.fill", #selector(stopRun))
     private lazy var rerun = button("runAgain", "Run Again…", "play.fill", #selector(runAgain))
-    private lazy var search: NSSearchToolbarItem = {
-        let item = NSSearchToolbarItem(itemIdentifier: .init("search"))
-        item.label = "Search Runs"
+    private lazy var search = searchItem("search", label: "Search Runs")
+    private lazy var repositorySearch = searchItem("repository-search", label: "Search Repositories")
+
+    private func searchItem(_ id: String, label: String) -> NSSearchToolbarItem {
+        let item = NSSearchToolbarItem(itemIdentifier: .init(id))
+        item.label = label
         item.preferredWidthForSearchField = 200
-        item.searchField.placeholderString = "Search Runs"
+        item.searchField.placeholderString = label
+        item.searchField.setAccessibilityIdentifier(id)
         item.searchField.delegate = self
         return item
-    }()
+    }
+
     private lazy var filter: NSMenuToolbarItem = {
         let item = NSMenuToolbarItem(itemIdentifier: .init("filter"))
         item.label = "Filter by Status"
@@ -1107,9 +1142,149 @@ final class DashboardSplitViewController: PaneSplitViewController, NavigationSta
         return item
     }()
 
+    private var repositoryPane: OverviewModel? {
+        guard case .settings(.repositories(let scope)) = model.shownPane else { return nil }
+        return model.panes?.repositories(scope)
+    }
+
+    private lazy var ownerFilter: NSMenuToolbarItem = {
+        let item = NSMenuToolbarItem(itemIdentifier: .init("repository-owner"))
+        item.label = "Filter by Owner"
+        item.image = NSImage(systemSymbolName: "line.3.horizontal.decrease", accessibilityDescription: item.label)
+        item.isBordered = true
+        item.showsIndicator = false
+        return item
+    }()
+
+    private lazy var addRepositories: NSMenuToolbarItem = {
+        let item = NSMenuToolbarItem(itemIdentifier: .init("add-repositories"))
+        item.label = "Add Repositories"
+        item.image = NSImage(systemSymbolName: "plus", accessibilityDescription: item.label)
+        item.isBordered = true
+        let menu = NSMenu()
+        menu.addItem(withTitle: "Add Repositories on GitHub…", action: #selector(addOnGitHub), keyEquivalent: "").target = self
+        let organization = menu.addItem(withTitle: "Add Organization…", action: #selector(addOrganization), keyEquivalent: "")
+        organization.target = self
+        organization.setAccessibilityIdentifier("add-github-organization")
+        item.menu = menu
+        return item
+    }()
+
+    private lazy var paneWarning = button("pane-warning", "Show Issue", "exclamationmark.triangle",
+                                         #selector(showPaneIssue), priority: .high)
+
+    private func updateRepositoryTools(_ pane: OverviewModel?) {
+        let owners = pane?.owners ?? []
+        let owner = pane?.selectedOwner ?? ""
+        ownerFilter.isHidden = owners.count < 2
+        if !ownerFilter.isHidden {
+            ownerFilter.style = owner.isEmpty ? .plain : .prominent
+            ownerFilter.toolTip = owner.isEmpty ? "Filter by Owner" : "Owner · " + owner
+            let menu = NSMenu()
+            for name in [""] + owners {
+                let item = menu.addItem(withTitle: name.isEmpty ? "All Owners" : name, action: #selector(filterOwner), keyEquivalent: "")
+                item.state = name == owner ? .on : .off
+                item.representedObject = name
+                item.target = self
+            }
+            ownerFilter.menu = menu
+        }
+        addRepositories.isHidden = pane == nil
+    }
+
+    @objc private func filterOwner(_ sender: NSMenuItem) {
+        if let owner = sender.representedObject as? String { repositoryPane?.owner = owner }
+    }
+
+    @objc private func addOnGitHub() { repositoryPane?.manager.addRepositories() }
+    @objc private func addOrganization() { repositoryPane?.manager.addRepositories(organization: true) }
+
+    @objc private func showPaneIssue() { (repositoryPane ?? environmentPane)?.showingIssue = true }
+
+    private var environmentPane: OverviewModel? {
+        model.shownPane == .settings(.environments) ? model.panes?.environments : nil
+    }
+
+    private lazy var storage: NSMenuToolbarItem = {
+        let item = NSMenuToolbarItem(itemIdentifier: .init("environment-storage"))
+        item.label = "Storage"
+        item.isBordered = true
+        return item
+    }()
+
+    private lazy var entries = NSToolbarItemGroup(
+        itemIdentifier: .init("environment-entries"), titles: RepositoryKeyKind.allCases.map(\.title),
+        selectionMode: .selectOne, labels: nil, target: self, action: #selector(selectEntries)
+    )
+    private lazy var addEntry = button("add-environment", "Add…", "plus", #selector(addEnvironmentEntry), priority: .high)
+    private lazy var signing = button("signing", "Signing & TestFlight…", "signature", #selector(showSigning), priority: .low)
+
+    private func updateEnvironmentTools(_ pane: OverviewModel?) {
+        let environment = pane?.selectedRepositoryEnvironment
+        let connected = pane?.connection == nil
+        storage.isHidden = environment == nil
+        entries.isHidden = environment == nil
+        signing.isHidden = environment?.repository.allowsNativeRunner != true
+        signing.isEnabled = connected
+        addEntry.isHidden = pane?.showsSave != true && environment == nil
+        storage.isEnabled = connected
+        entries.isEnabled = connected
+        if let environment {
+            let menu = NSMenu()
+            menu.autoenablesItems = false
+            if environment.repository.allowsNativeRunner {
+                let local = menu.addItem(withTitle: "XcodeHomeRunner", action: #selector(selectKeychain), keyEquivalent: "")
+                local.state = environment.actions ? .off : .on
+                local.target = self
+                menu.addItem(.separator())
+            }
+            menu.addItem(.sectionHeader(title: "GitHub Actions"))
+            let scopes: [String?] = [nil] + environment.environments.map(Optional.some)
+            for scope in scopes {
+                let item = menu.addItem(withTitle: scope.map { "Environment · " + $0 } ?? "Repository",
+                                        action: #selector(selectActions), keyEquivalent: "")
+                item.state = environment.actions && environment.environment == scope ? .on : .off
+                item.isEnabled = scope == nil || environment.scopeError == nil
+                item.representedObject = scope
+                item.target = self
+            }
+            storage.menu = menu
+            storage.title = environment.actions ? "GitHub Actions · " + (environment.environment ?? "Repository") : "XcodeHomeRunner"
+            storage.toolTip = storage.title
+            entries.label = "Secrets and Variables"
+            entries.selectedIndex = RepositoryKeyKind.allCases.firstIndex(of: environment.kind) ?? -1
+            addEntry.label = "Add " + environment.kind.singular + "…"
+            addEntry.isEnabled = connected && environment.entries?.busy == false
+        } else {
+            addEntry.label = pane?.selectedEnvironment == .shared(.buildSettings) ? "Add Build Setting…" : "Add Environment Variable…"
+            addEntry.isEnabled = connected && pane?.isSavingJobOptions == false
+        }
+        addEntry.toolTip = addEntry.label
+    }
+
+    @objc private func selectKeychain() { environmentPane?.selectedRepositoryEnvironment?.github = false }
+    @objc private func selectActions(_ item: NSMenuItem) {
+        guard let environment = environmentPane?.selectedRepositoryEnvironment else { return }
+        environment.github = true
+        environment.environment = item.representedObject as? String
+    }
+    @objc private func selectEntries(_ sender: NSToolbarItemGroup) {
+        let kinds = RepositoryKeyKind.allCases
+        guard kinds.indices.contains(sender.selectedIndex) else { return }
+        environmentPane?.selectedRepositoryEnvironment?.kind = kinds[sender.selectedIndex]
+    }
+    @objc private func addEnvironmentEntry() { environmentPane?.addEnvironmentEntry() }
+    @objc private func showSigning() {
+        guard let pane = environmentPane else { return }
+        pane.selectedRepositoryEnvironment?.signing = SigningModel(pane)
+    }
+
     override var navigationItems: [NSToolbarItem] { [back, forward] }
     override var listItems: [NSToolbarItem] { runs == nil ? [] : [newRun, filter, search] }
-    override var actionItems: [NSToolbarItem] { [openGitHub, stop, rerun, addRunnerItem] }
+    override var actionItems: [NSToolbarItem] {
+        [openGitHub, stop, rerun, repositorySearch, ownerFilter, addRepositories,
+         storage, entries, signing, addEntry, paneWarning, addRunnerItem]
+    }
 
     private var macRunActions: (stop: DashboardJob?, runAgain: RunPlan?) {
         guard let id = selectedRunID, let manager = model.manager, id.dashboard == manager.submitterID else {
@@ -1163,9 +1338,20 @@ final class DashboardSplitViewController: PaneSplitViewController, NavigationSta
         addRunnerItem.isHidden = model.shownPane != .settings(.runners)
         addRunnerItem.isEnabled = !addRunnerItem.isHidden && host?.runnerPairing != nil
         newRun.isEnabled = host?.managedBy == nil
+        let repositories = repositoryPane.flatMap { $0.canManageRepositories ? $0 : nil }
+        updateRepositoryTools(repositories)
+        updateEnvironmentTools(environmentPane)
+        let messages = repositoryPane?.repositoryMessages ?? environmentPane?.environmentMessages ?? []
+        paneWarning.isHidden = messages.isEmpty
+        paneWarning.toolTip = messages.joined(separator: "\n")
         search.isHidden = runs == nil || fullWidth
+        repositorySearch.isHidden = repositories == nil
         let query = runs?.search ?? ""
         if search.searchField.stringValue != query { search.searchField.stringValue = query }
+        let repositoryQuery = repositories?.query ?? ""
+        if repositorySearch.searchField.stringValue != repositoryQuery {
+            repositorySearch.searchField.stringValue = repositoryQuery
+        }
         let selected = runs?.filter ?? .all
         let source = runs?.source ?? .all
         filter.toolTip = "Filter Runs · \(selected.rawValue) · \(source.rawValue)"
@@ -1180,7 +1366,8 @@ final class DashboardSplitViewController: PaneSplitViewController, NavigationSta
     }
 
     func controlTextDidChange(_ obj: Notification) {
-        runs?.search = search.searchField.stringValue
+        if let repositoryPane { repositoryPane.query = repositorySearch.searchField.stringValue }
+        else { runs?.search = search.searchField.stringValue }
     }
 
     @objc private func filterRuns(_ sender: NSMenuItem) {
@@ -1195,7 +1382,8 @@ final class DashboardSplitViewController: PaneSplitViewController, NavigationSta
         model.refresh()
     }
     @objc private func startRun(_ sender: Any?) { presentRun(RunPlan()) }
-    @objc private func findRuns(_ sender: Any?) { search.beginSearchInteraction() }
+    private var activeSearch: NSSearchToolbarItem { repositoryPane == nil ? search : repositorySearch }
+    @objc private func findInPane(_ sender: Any?) { activeSearch.beginSearchInteraction() }
 
     override func validateMenuItem(_ item: NSMenuItem) -> Bool {
         switch item.action {
@@ -1203,14 +1391,14 @@ final class DashboardSplitViewController: PaneSplitViewController, NavigationSta
         case #selector(goForward): forward.isEnabled
         case #selector(refreshPage): model.manager != nil
         case #selector(startRun): runs != nil && newRun.isEnabled && runSheet == nil
-        case #selector(findRuns): !search.isHidden
+        case #selector(findInPane): !activeSearch.isHidden
         default: super.validateMenuItem(item)
         }
     }
 
     static func newRunCommand() -> NSMenuItem { .init(title: "New Run…", action: #selector(startRun), keyEquivalent: "n") }
     static func refreshCommand() -> NSMenuItem { .init(title: "Refresh", action: #selector(refreshPage), keyEquivalent: "r") }
-    static func findCommand() -> NSMenuItem { .init(title: "Find…", action: #selector(findRuns), keyEquivalent: "f") }
+    static func findCommand() -> NSMenuItem { .init(title: "Find…", action: #selector(findInPane), keyEquivalent: "f") }
     static func backCommand() -> NSMenuItem { .init(title: "Back", action: #selector(goBack), keyEquivalent: "[") }
     static func forwardCommand() -> NSMenuItem { .init(title: "Forward", action: #selector(goForward), keyEquivalent: "]") }
 

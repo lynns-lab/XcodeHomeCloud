@@ -27,7 +27,7 @@ struct RepositoryEdits: Codable, Sendable {
         }
         let eligible = Set(report.repositories(in: scope).map(\.id))
         guard added.union(removed).isSubset(of: eligible), added.isDisjoint(with: removed) else {
-            throw HostSettingsError("The available repositories changed. Reload and review the selection.")
+            throw HostSettingsError("The available repositories changed. Refresh the list and review the selection.")
         }
         return report.savedRepositoryIDs.union(added).subtracting(removed)
     }
@@ -137,5 +137,17 @@ struct GitHubReport: Codable, Equatable, Sendable {
         return savedRepositoryIDs.subtracting(retained).union(draft.intersection(retained))
     }
 
-    var hasRegistrationError: Bool { errorMessage != nil || runnerStatuses.contains { $0.errorMessage != nil } }
+    // The report carries a single message for the whole GitHub account, including list and sign-in failures.
+    static let pendingRegistration = "Repository selection was saved. Runner registration changes are pending until storage is ready."
+    static let synchronizationFailure = "Could not synchronize runners: "
+
+    static func isRegistrationError(_ message: some StringProtocol) -> Bool {
+        message == pendingRegistration || message.hasPrefix(synchronizationFailure)
+    }
+
+    var registrationNeedsRetry: Bool {
+        errorMessage?.split(separator: "\n").contains(where: Self.isRegistrationError) == true
+    }
+
+    var hasRegistrationError: Bool { registrationNeedsRetry || runnerStatuses.contains { $0.errorMessage != nil } }
 }

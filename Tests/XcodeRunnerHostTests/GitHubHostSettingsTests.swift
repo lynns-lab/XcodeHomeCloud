@@ -59,6 +59,11 @@ struct GitHubHostSettingsTests {
         let repository = GitHubRepository(id: 1, fullName: "owner/Project")
         let previous = GitHubHostConfiguration(repositories: [repository])
         try previous.save(to: record)
+        let store = MemorySecretStore()
+        try store.write(JSONEncoder().encode(GitHubCredentials(
+            clientID: "app", account: GitHubAccount(id: 1, login: "owner"), accessToken: "expired",
+            refreshToken: nil, expiresAt: .distantPast, refreshExpiresAt: nil
+        )))
         let client = GitHubClient(transport: { request in
             if isCancelled { throw CancellationError() }
             let body = #"{"error":"incorrect_client_credentials","error_description":"The Client ID is incorrect."}"#
@@ -66,9 +71,11 @@ struct GitHubHostSettingsTests {
         })
         let model = GitHubHostSettings(detectEnvironment: { _ in .init(labels: []) },
             installation: installation, pool: HostExecutionPool(directory: installation.poolDirectory),
-            client: client, authentication: GitHubAuthentication(clientID: "app", client: client, store: MemorySecretStore()),
+            client: client, authentication: GitHubAuthentication(clientID: "app", client: client, store: store),
             openURL: { _ in Issue.record("Authorization should fail before opening a browser."); return false }
         )
+        await model.restore()
+        #expect(model.report.errorMessage?.contains("Could not load repositories") == true)
         model.signIn()
         try await waitForSignIn(model)
         #expect(try GitHubHostConfiguration.load(from: record) == previous)
@@ -76,6 +83,7 @@ struct GitHubHostSettingsTests {
         #expect(model.selectableRepositories == [repository])
         #expect(model.account == nil)
         #expect((model.errorMessage == nil) == isCancelled)
+        #expect(model.report.errorMessage?.contains("Could not load repositories") != true)
     }
 
     private func actionsHost(
@@ -1508,6 +1516,43 @@ struct GitHubHostSettingsTests {
         #expect(model.workflowRepository(for: "owner/Project1") == .init(id: 2, ownerID: 42, isPrivate: nil))
     }
 
+    @Test func repositoryPaneRefreshesOnOpenActivationAndRefreshWithoutLosingEdits() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let listings = (2...4).flatMap { id -> [GitHubTestTransport.Reply] in
+            [
+                .init(path: "/user/installations", body: #"{"installations":[{"id":10}]}"#),
+                .init(path: "/user/installations/10/repositories", body: #"{"repositories":[{"id":\#(id),"full_name":"team/App\#(id)","private":true,"visibility":"private"}]}"#),
+            ]
+        }
+        let (github, transport) = try await actionsHost(at: root, replies: listings + [
+            .init(path: "/user/installations", body: #"{"message":"No access."}"#, status: 403),
+        ])
+        let settings = HostSettingsModel(installation: HostInstallation(homeDirectory: root), github: github,
+            management: HostManagement(store: MemorySecretStore(), name: "Manager", advertises: false),
+            managedMacs: PairedMacs(store: MemorySecretStore(), name: "Manager", role: .manager, browses: false),
+            installedXcodes: { [] })
+        let window = serviceWindow(settings, pane: .general)
+        let pane = try #require(window.panes?.repositories(.privateRunners))
+        window.start()
+        defer { window.stop() }
+        window.becameActive()
+        window.pane = .settings(.repositories(.privateRunners))
+        try await waitUntil { pane.repositories.last?.id == 2 }
+        pane.selection = []
+        window.becameActive()
+        try await waitUntil { pane.repositories.last?.id == 3 }
+        window.refresh()
+        try await waitUntil { pane.repositories.last?.id == 4 }
+        #expect(pane.selection.isEmpty && pane.canSave)
+        pane.revert()
+        window.refresh()
+        try await waitUntil { github.errorMessage != nil }
+        #expect(pane.repositoryMessages.first?.contains("No access.") == true)
+        #expect(!pane.canRetryRegistration)
+        #expect(await transport.requests.count == 9)
+    }
+
     @Test func reloadingRepositoriesDiscardsActionsOnlyForRepositoriesGitHubNoLongerLists() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -1873,6 +1918,10 @@ struct GitHubHostSettingsTests {
         #expect(model.errorMessage?.contains("Sign in") == true)
         // The statuses from the rejected run stay visible after the refresh fails.
         #expect(model.runnerStatuses.first?.errorMessage?.contains("Bad credentials") == true)
+        #expect(model.report.registrationNeedsRetry)
+        store.remove()
+        await model.reloadRepositories()
+        #expect(model.report.errorMessage == nil)
     }
 
     @Test(arguments: ["private", "public", "internal"])
@@ -1902,7 +1951,19 @@ struct GitHubHostSettingsTests {
             path: "/repos/owner/Unlinked/actions/runners",
             body: #"{"runners":[{"id":7,"name":"existing","status":"online","busy":false,"labels":[]}]}"#
         )
-        let transport = GitHubTestTransport(listing + listing + [
+        var replies = listing
+        if visibility == "private" {
+            let busy = GitHubTestTransport.Reply(
+                path: "/repos/owner/Unlinked/actions/runners",
+                body: #"{"runners":[{"id":7,"name":"existing","status":"online","busy":true,"labels":[]}]}"#
+            )
+            replies += listing + [busy, busy, .init(path: "/user/installations", body: #"{"installations":[]}"#)]
+        } else if visibility == "public" {
+            replies += listing + [
+                runners, runners, .init(path: "/repos/owner/Unlinked/actions/runners/7", body: #"{"message":"Access denied"}"#, status: 403),
+            ]
+        }
+        let transport = GitHubTestTransport(replies + listing + [
             runners, runners, .init(path: "/repos/owner/Unlinked/actions/runners/7", body: "", status: 204),
         ] + (staysSelected ? listing + listing : []))
         let client = await transport.client
@@ -1922,6 +1983,31 @@ struct GitHubHostSettingsTests {
         }
 
         await model.restore()
+        let settings = HostSettingsModel(installation: installation, github: model,
+            management: HostManagement(store: MemorySecretStore(), name: "Manager", advertises: false),
+            managedMacs: PairedMacs(store: MemorySecretStore(), name: "Manager", role: .manager, browses: false),
+            installedXcodes: { [] })
+        let panes = try #require(serviceWindow(settings).panes)
+        if visibility == "private" {
+            await model.synchronize()
+            let pane = panes.repositories(.privateRunners)
+            let row = try #require(pane.repositoryRows.first)
+            #expect(row.selected == false && row.status == "Removing…")
+            await model.reloadRepositories()
+            #expect(pane.repositoryRows.isEmpty)
+            let unlisted = try #require(panes.repositories(.other).repositoryRows.first)
+            #expect(unlisted.id == row.id && unlisted.selected == nil && unlisted.status == "Removing…")
+        } else if visibility == "public" {
+            model.applyRepositorySelection(nil)
+            try await waitUntil { !model.isSavingSelection }
+            let pane = panes.repositories(.publicRunners)
+            let row = try #require(pane.repositoryRows.first)
+            let problem = try #require(model.runnerStatuses.first?.errorMessage)
+            #expect(problem.contains("Access denied"))
+            #expect(row.details.contains { $0.contains("Deselect and save") })
+            #expect(row.details.contains(problem))
+            #expect(!pane.repositoryMessages.contains(problem) && pane.canRetryRegistration)
+        }
         await model.synchronize()
         #expect(await transport.requests.last?.httpMethod == "DELETE")
         #expect(try RunnerDirectory(url: directory).isRemoved())
@@ -1961,7 +2047,10 @@ struct GitHubHostSettingsTests {
         )
         await model.restore()
         #expect(model.account == nil)
-        #expect(model.errorMessage != nil)
+        #expect(model.report.errorMessage?.contains("Could not load repositories") == true)
+        await model.signOut(confirmedLogin: "owner")
+        #expect(store.read() == nil)
+        #expect(model.report.errorMessage == nil)
     }
 
     @Test func unreadableSettingsBlockSelectionUntilReload() async throws {
@@ -1983,7 +2072,7 @@ struct GitHubHostSettingsTests {
         ]
         let transport = GitHubTestTransport(listing + [
             .init(path: "/user/installations", body: #"{"message":"Network unavailable"}"#, status: 503),
-        ] + listing + listing)
+        ] + listing + listing + listing)
         let client = await transport.client
         let model = GitHubHostSettings(installation: installation, pool: HostExecutionPool(directory: installation.poolDirectory),
             client: client, authentication: GitHubAuthentication(clientID: "app", client: client, store: store))
@@ -1994,11 +2083,14 @@ struct GitHubHostSettingsTests {
             Issue.record("Saved a new selection over unreadable GitHub settings.")
         } catch let error as HostSettingsError {
             #expect(error.message.contains("github-host.json"))
-            #expect(error.message.contains("Reload"))
+            #expect(error.message.contains("⌘R"))
         }
         #expect(try Data(contentsOf: record) == unreadable)
         let message = try #require(model.report.configurationReadError)
-        let settings = HostSettingsModel(installation: installation, github: model, installedXcodes: { [] })
+        let settings = HostSettingsModel(installation: installation, github: model,
+            management: HostManagement(store: MemorySecretStore(), name: "Manager", advertises: false),
+            managedMacs: PairedMacs(store: MemorySecretStore(), name: "Manager", role: .manager, browses: false),
+            installedXcodes: { [] })
         let window = serviceWindow(settings)
         let panes = try #require(window.panes)
         let pane = panes.repositories(.privateRunners)
@@ -2061,10 +2153,14 @@ struct GitHubHostSettingsTests {
         try await waitUntil { window.pane == .settings(.repositories(.privateRunners)) }
         #expect(pane.github?.errorMessage?.contains("pending until storage is ready") == true)
         #expect(pane.canRetryRegistration)
+        await model.reloadRepositories()
+        #expect(pane.repositoryMessages == [GitHubReport.pendingRegistration])
+        #expect(pane.canRetryRegistration)
 
         // An inaccessible registration alone brings Other back, with no switches to save.
         model.storageIsReady = true
         await model.synchronize()
+        #expect(!pane.repositoryMessages.contains(GitHubReport.pendingRegistration))
         #expect(window.containsPane(row.pane))
         #expect(window.shownPane == .settings(.repositories(.privateRunners)))
         #expect(other.repositories.isEmpty && !other.showsSave && other.canRetryRegistration)
@@ -2178,8 +2274,17 @@ struct GitHubHostSettingsTests {
         #expect(model.selectableRepositories == [repository])
         #expect(model.selectedRepositoryIDs == [repository.id])
         model.selectedRepositoryIDs = []
-        try model.saveSelection(model.selectedRepositoryIDs)
+        let stale = RepositoryEdits(scope: .other, login: "previous", added: [], removed: [repository.id])
+        model.applyRepositorySelection(stale)
+        #expect(model.report.errorMessage?.contains("Could not save the repository selection") == true)
+        let removal = RepositoryEdits(scope: .other, login: "owner", added: [], removed: [repository.id])
+        model.applyRepositorySelection(removal)
+        try await waitUntil { !model.isSavingSelection }
         #expect(try GitHubHostConfiguration.load(from: record).repositories.isEmpty)
+        let message = try #require(model.report.errorMessage)
+        #expect(!message.contains("Could not save the repository selection"))
+        #expect(message.contains("Network unavailable"))
+        #expect(message.contains(GitHubReport.pendingRegistration))
     }
 
     @Test func applyingLocalLimitPreservesRegistrationSelectionWhileSignedOut() async throws {

@@ -484,7 +484,7 @@ struct HostControl: AsyncParsableCommand {
             }
             let matches = choices.filter { $0.fullName.caseInsensitiveCompare(repository) == .orderedSame }
             guard matches.count == 1, let choice = matches.first else {
-                throw HostSettingsError("Reload GitHub repositories and check the name and visibility of \(repository).")
+                throw HostSettingsError("Run `xcode-runner host github reload` and check the name and visibility of \(repository).")
             }
             if action == .add, report.changedVisibility.contains(choice.id) {
                 throw HostSettingsError("Repository visibility changed. Remove \(choice.fullName) and add it again with --visibility \(visibility.rawValue) to authorize jobs.")
@@ -1099,7 +1099,10 @@ struct HostControl: AsyncParsableCommand {
         if case .reloadRepositories = request, let error = report.configurationReadError {
             throw HostSettingsError("\(error) You can also retry with `xcode-runner host github reload`.")
         }
-        if let error = report.errorMessage { throw HostSettingsError(error) }
+        guard let error = report.errorMessage else { return }
+        // When both fail, the manager puts the listing failure before the outstanding registration.
+        if case .reloadRepositories = request, GitHubReport.isRegistrationError(error) { return }
+        throw HostSettingsError(error)
     }
 
     @MainActor static func github(

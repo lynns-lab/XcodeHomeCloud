@@ -143,6 +143,8 @@ final class GitHubHostSettings {
             clearActionReads()
             if oldValue?.id != account?.id {
                 clearQueueReads()
+                listingError = nil
+                registrationError = nil
                 selectedRepositoryIDs = savedRepositoryIDs
             }
         }
@@ -157,7 +159,23 @@ final class GitHubHostSettings {
     private(set) var runnerStatuses: [RepositoryRunnerStatus] = []
     private(set) var deviceAuthorization: GitHubDeviceAuthorization?
     private var packageAccessError: String?
-    private(set) var errorMessage: String?
+    private var actionError: String?
+    private var listingError: String?
+    private var registrationError: String?
+
+    // Listing, saving and registering can fail and recover independently.
+    var errorMessage: String? {
+        let messages = [listingError, actionError, registrationError].compactMap { $0 }
+        return messages.isEmpty ? nil : messages.joined(separator: "\n")
+    }
+
+    // A rejected request can leave an error after it has already cleared the account.
+    private func clearSignedOutErrors() {
+        listingError = nil
+        actionError = nil
+        registrationError = nil
+    }
+
     private(set) var isConnecting = false
     private(set) var isSynchronizing = false
     private(set) var isLoadingRepositories = false
@@ -206,7 +224,7 @@ final class GitHubHostSettings {
         } catch {
             savedConfiguration = nil
             configurationReadError = "XcodeHomeRunner could not read github-host.json. \(error.localizedDescription) "
-                + "Check the file’s permissions and contents on that Mac, then choose Reload."
+                + "Check the file’s permissions and contents on that Mac, then press ⌘R."
         }
         selectedRepositoryIDs = savedRepositoryIDs
     }
@@ -295,7 +313,7 @@ final class GitHubHostSettings {
             if let manager = management?.manager {
                 try await packageAccess.start(manager: manager.id)
                 packageAccessError = nil
-                if errorMessage == previousError { errorMessage = nil }
+                if actionError == previousError { actionError = nil }
                 return
             }
             let signedIn = if hasRestored { account != nil } else { try await authentication.account() != nil }
@@ -306,11 +324,11 @@ final class GitHubHostSettings {
                 await packageAccess.stop()
             }
             packageAccessError = nil
-            if errorMessage == previousError { errorMessage = nil }
+            if actionError == previousError { actionError = nil }
         } catch {
             await packageAccess.stop()
             packageAccessError = "Could not configure private packages: \(error.localizedDescription)"
-            if errorMessage == nil || errorMessage == previousError { errorMessage = packageAccessError }
+            if actionError == nil || actionError == previousError { actionError = packageAccessError }
         }
     }
 
@@ -326,7 +344,7 @@ final class GitHubHostSettings {
             defer { isReadingCredentials = false }
             account = try await authentication.account()
         } catch {
-            errorMessage = "Could not access GitHub credentials: \(error.localizedDescription)"
+            actionError = "Could not access GitHub credentials: \(error.localizedDescription)"
             return
         }
         if account != nil { await loadRepositories() }
@@ -344,16 +362,17 @@ final class GitHubHostSettings {
         return page
     }
 
-    func installApp() {
-        do { try openBrowser(installationURL) }
-        catch { errorMessage = error.localizedDescription }
+    func installApp(organization: Bool = false) {
+        do { try openBrowser(organization ? app.installationURL : installationURL) }
+        catch { actionError = error.localizedDescription }
     }
 
     /// - Parameter opensBrowser: Whether GitHub's page opens on this Mac. A dashboard opens it on its own Mac.
     func signIn(opensBrowser: Bool = true) {
         guard !isBusy else { return }
         isConnecting = true
-        errorMessage = nil
+        if account == nil { clearSignedOutErrors() }
+        else { actionError = nil }
         connectionTask = Task {
             defer { finishConnecting() }
             do {
@@ -364,7 +383,7 @@ final class GitHubHostSettings {
                 await loadRepositories()
             } catch is CancellationError {
             } catch {
-                errorMessage = "Could not sign in to GitHub: \(error.localizedDescription)"
+                actionError = "Could not sign in to GitHub: \(error.localizedDescription)"
             }
         }
     }
@@ -406,7 +425,7 @@ final class GitHubHostSettings {
 
     func signOut(confirmedLogin: String?) async {
         guard canDisconnect else {
-            errorMessage = Self.busy.localizedDescription
+            actionError = Self.busy.localizedDescription
             return
         }
         do {
@@ -415,15 +434,15 @@ final class GitHubHostSettings {
             await stopLocalPackageAccess()
             appAccess = GitHubAppAccess()
             runnerStatuses = []
-            errorMessage = nil
-        } catch { errorMessage = "Could not disconnect GitHub: \(error.localizedDescription)" }
+            clearSignedOutErrors()
+        } catch { actionError = "Could not disconnect GitHub: \(error.localizedDescription)" }
     }
 
     func reloadRepositories() async {
         guard canReloadRepositories else { return }
         if account == nil {
             readConfiguration()
-            errorMessage = nil
+            clearSignedOutErrors()
             await restoreAccount()
             return
         }
@@ -442,14 +461,18 @@ final class GitHubHostSettings {
                 try await client.listInstallations(accessToken: token)
             }
             show(access, generation: generation)
-            errorMessage = packageAccessError
         } catch is CancellationError {
-        } catch { await handleGitHubFailure(error, operation: "load repositories") }
+        } catch {
+            await clearInvalidAccount(after: error)
+            listingError = "Could not load repositories: " + error.localizedDescription
+        }
     }
 
     /// Shows what GitHub listed for the app's installations.
     private func show(_ access: GitHubAppAccess, generation: Int) {
         let previous = report
+        listingError = nil
+        actionError = packageAccessError
         listingGeneration = generation
         appAccess = access
         let listed = Set(access.repositories.map(\.id))
@@ -500,7 +523,7 @@ final class GitHubHostSettings {
             }
             next.repositories = try selectedIDs.sorted().map { id in
                 guard let repository = available[id] else {
-                    throw CocoaError(.fileReadUnknown, userInfo: [NSLocalizedDescriptionKey: "Reload repositories before applying their selection."])
+                    throw CocoaError(.fileReadUnknown, userInfo: [NSLocalizedDescriptionKey: "Refresh the repository list before saving your selection."])
                 }
                 return repository
             }
@@ -515,6 +538,7 @@ final class GitHubHostSettings {
             }
             next.unlinkedRepositories = unlinked.values.sorted { $0.id < $1.id }
         }
+        actionError = packageAccessError
         for id in Array(queueReads.keys) where !selectedIDs.contains(id) {
             queueReads.removeValue(forKey: id)?.task.cancel()
         }
@@ -584,27 +608,30 @@ final class GitHubHostSettings {
     /// Registers and removes runners after the selection has been saved.
     func synchronizeSavedSelection() async {
         guard isSavingSelection else { return }
-        errorMessage = await finishSelectionUpdate()
+        let message = await finishSelectionUpdate()
+        if registrationError == nil { actionError = message }
     }
 
     private func applySavedRepositorySelection() async -> String? {
         if configuration.repositories.isEmpty && configuration.unlinkedRepositories.isEmpty {
             runnerStatuses = []
-            errorMessage = nil
+            registrationError = nil
+            actionError = nil
             return nil
         }
         if let manager = management?.manager {
             return "Repository selection was saved. \(manager.name) registers this Mac's runners."
         }
         guard storageIsReady else {
-            return "Repository selection was saved. Runner registration changes are pending until storage is ready."
+            registrationError = GitHubReport.pendingRegistration
+            return registrationError
         }
         await synchronize()
         if isShuttingDown {
             return "Repository selection was saved. Runner registration changes will resume when XcodeHomeRunner restarts."
         }
         let problems = runnerStatuses.compactMap(\.errorMessage)
-        let messages = [errorMessage].compactMap { $0 } + problems
+        let messages = [actionError, registrationError].compactMap { $0 } + problems
         return messages.isEmpty ? nil : messages.joined(separator: "\n")
     }
 
@@ -612,7 +639,7 @@ final class GitHubHostSettings {
         do {
             try beginSelectionUpdate(edits?.applying(to: report))
             Task { await synchronizeSavedSelection() }
-        } catch { errorMessage = "Could not save the repository selection: \(error.localizedDescription)" }
+        } catch { actionError = "Could not save the repository selection: \(error.localizedDescription)" }
     }
 
     /// Registers the selected repositories' runners on this Mac and the Macs it manages, and removes the runners of
@@ -625,7 +652,7 @@ final class GitHubHostSettings {
         }
         guard !configuration.repositories.isEmpty || !configuration.unlinkedRepositories.isEmpty else { runnerStatuses = []; return }
         guard account != nil else {
-            errorMessage = "Sign in to manage runners and accept new GitHub jobs. Accepted jobs finish."
+            actionError = "Sign in to manage runners and accept new GitHub jobs. Accepted jobs finish."
             return
         }
         isSynchronizing = true
@@ -702,13 +729,16 @@ final class GitHubHostSettings {
                 return RepositoryRunnerStatus.combining(macs) + unknown + inaccessible
             }
             runnerStatuses = statuses.filter { !$0.hasFinishedRemoval }
-            errorMessage = packageAccessError
             let finished = Set(statuses.filter(\.hasFinishedRemoval).map(\.id))
             if configuration.unlinkedRepositories.contains(where: { finished.contains($0.id) }) {
                 try updateConfiguration { $0.unlinkedRepositories.removeAll { finished.contains($0.id) } }
             }
+            registrationError = nil
         } catch is CancellationError {
-        } catch { await handleGitHubFailure(error, operation: "synchronize runners") }
+        } catch {
+            await clearInvalidAccount(after: error)
+            registrationError = GitHubReport.synchronizationFailure + error.localizedDescription
+        }
     }
 
     /// Reconciles one Mac's runners. A Mac without a job limit only removes the runners of unlinked repositories.
@@ -1047,11 +1077,6 @@ final class GitHubHostSettings {
             default: break
             }
         }
-    }
-
-    private func handleGitHubFailure(_ error: any Error, operation: String) async {
-        await clearInvalidAccount(after: error)
-        errorMessage = "Could not \(operation): \(error.localizedDescription)"
     }
 
     private func clearQueueReads() {

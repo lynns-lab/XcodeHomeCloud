@@ -308,7 +308,8 @@ struct HostSettingsBridgeTests {
         #expect(fields["jobStorageVolumeUUID"] as? String == volume)
     }
 
-    @Test func commandsConnectTheManagerToGitHub() async throws {
+    @Test(arguments: [false, true])
+    func commandsConnectTheManagerToGitHub(revoked: Bool) async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let installation = HostInstallation(homeDirectory: root)
@@ -317,6 +318,7 @@ struct HostSettingsBridgeTests {
             .init(path: "/login/oauth/access_token", body: #"{"access_token":"token-secret"}"#),
             .init(path: "/user", body: #"{"id":1,"login":"owner"}"#),
             .init(path: "/user/installations", body: #"{"installations":[]}"#),
+            .init(path: "/user/installations", body: #"{"message":"Bad credentials"}"#, status: 401),
         ])
         let client = await transport.client
         // The manager asks GitHub for the token once the test lets its wait end, as after the code is entered.
@@ -349,7 +351,12 @@ struct HostSettingsBridgeTests {
         authorized.continuation.yield()
         try await waitUntil { github.account != nil && !github.isConnecting }
         #expect(try await perform(.read).accountLogin == "owner")
-        #expect(try await perform(.signOut).accountLogin == nil)
+        if revoked {
+            let failed = try await perform(.reloadRepositories)
+            #expect(failed.accountLogin == nil && failed.errorMessage != nil)
+        }
+        try await HostControl.change(.signOut, on: nil, over: bridge)
+        #expect(try await perform(.read).accountLogin == nil)
 
         // With no saved sign-in, reloading succeeds without asking GitHub for repositories.
         try await HostControl.change(.reloadRepositories, on: nil, over: bridge)
@@ -369,11 +376,14 @@ struct HostSettingsBridgeTests {
             clientID: "app", account: GitHubAccount(id: 1, login: "owner"), accessToken: "token",
             refreshToken: nil, expiresAt: nil, refreshExpiresAt: nil
         )))
-        let transport = GitHubTestTransport([
+        let listing: [GitHubTestTransport.Reply] = [
             .init(path: "/user/installations", body: #"{"installations":[{"id":10}]}"#),
             .init(path: "/user/installations/10/repositories", body: #"{"repositories":[{"id":2,"full_name":"team/Project","private":true,"visibility":"private"}]}"#),
+        ]
+        let transport = GitHubTestTransport(listing + [
             .init(path: "/user/installations", body: #"{"message":"Network unavailable"}"#, status: 503),
-        ])
+            .init(path: "/user/installations", body: #"{"message":"No access"}"#, status: 403),
+        ] + listing + listing)
         let client = await transport.client
         let github = GitHubHostSettings(
             installation: installation, pool: HostExecutionPool(directory: installation.poolDirectory),
@@ -399,7 +409,18 @@ struct HostSettingsBridgeTests {
         try await waitUntil { !github.isSavingSelection }
 
         // The error from synchronizing after the add is still in the reply to the next successful save.
-        #expect(github.errorMessage?.contains("Network unavailable") == true)
+        let failure = try #require(github.errorMessage)
+        #expect(failure.contains("Network unavailable"))
+        await #expect(throws: HostSettingsError.self) {
+            try await HostControl.change(.reloadRepositories, on: nil, over: bridge)
+        }
+        #expect(github.report.registrationNeedsRetry)
+        #expect(github.errorMessage?.contains("No access") == true)
+        for _ in 0..<2 {
+            try await HostControl.change(.reloadRepositories, on: nil, over: bridge)
+            #expect(github.errorMessage == failure)
+            #expect(github.report.registrationNeedsRetry)
+        }
         github.storageIsReady = false
         let removed = try #require(try await output("remove", saved.fullName) as? [String: Any])
         #expect(Set(removed.keys) == Set(added.keys))

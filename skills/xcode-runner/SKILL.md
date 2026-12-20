@@ -65,7 +65,7 @@ mapping. Leave that flag out to use repository mapping and share with CI.
 
 The checkout needs an `origin` remote. The event defaults to `workflow_dispatch`. Add `--event pull_request --base <base>` when needed.
 
-The manager uses its GitHub App repository list to supply `github.repository_id` and `github.repository_owner_id` for job conditions and steps. If the run is `skipped`, report any missing IDs listed in `message`. Check the app’s access and reload the repository list on the manager before retrying.
+The manager uses its GitHub App repository list to supply `github.repository_id` and `github.repository_owner_id` for job conditions and steps. If the run is `skipped`, report any missing IDs listed in `message`. Check the app’s access and run `xcode-runner host github reload` to refresh the manager’s repository list before retrying.
 
 Workflow steps get the same `RUNNER_NAME` and `runner.name`, such as
 `dashboard-xcode-runnerkit-checks-slot-0`. Names differ across concurrent
