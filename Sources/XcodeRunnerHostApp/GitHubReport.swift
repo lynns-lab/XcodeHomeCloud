@@ -33,7 +33,7 @@ struct RepositoryEdits: Codable, Sendable {
     }
 }
 
-/// One repository's runners on a manager and the Macs it manages, as Settings shows them.
+/// One repository's runners on a manager and the Macs it manages.
 struct RepositoryRunnerReport: Codable, Equatable, Identifiable, Sendable {
     let id: Int
     let fullName: String
@@ -101,6 +101,24 @@ struct GitHubReport: Codable, Equatable, Sendable {
 
     func repositories(in scope: RepositoryScope) -> [GitHubRepository] {
         selectableRepositories.filter { RepositoryScope($0) == scope }
+    }
+
+    func displayedRepositories(in scope: RepositoryScope) -> [GitHubRepository] {
+        let choices = repositories(in: scope)
+        guard accountLogin == nil else { return choices }
+        let registrations = Set(runnerStatuses.map(\.id))
+        return choices.filter { registrations.contains($0.id) }
+    }
+
+    var unlistedRegistrations: [RepositoryRunnerReport] {
+        guard !runnerStatuses.isEmpty else { return [] }
+        let listed = Set(selectableRepositories.map(\.id))
+        return runnerStatuses.filter { !listed.contains($0.id) }
+    }
+
+    var hasOtherRepositories: Bool {
+        guard managerName == nil, configurationReadError == nil else { return false }
+        return !displayedRepositories(in: .other).isEmpty || !unlistedRegistrations.isEmpty
     }
 
     func environmentRepositories(in scope: RepositoryScope) -> [GitHubRepository] {

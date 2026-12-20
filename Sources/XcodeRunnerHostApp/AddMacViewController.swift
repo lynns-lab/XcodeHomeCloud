@@ -30,7 +30,7 @@ struct AddMacView: View {
                 } else {
                     macList
                     if let setup = model.thisMac {
-                        ThisMacSection(setup: setup)
+                        Section("This Mac") { ThisMacSetupRow(setup: setup) }
                     }
                 }
             }
@@ -86,9 +86,9 @@ struct AddMacView: View {
         } footer: {
             switch model.role {
             case .manager:
-                Text("On the runner, open XcodeHomeRunner settings and turn off Manager under Roles. The runner will appear here.")
+                Text("On the runner, open General in XcodeHomeRunner and turn off Manager under This Mac. The runner will appear here.")
             case .dashboard:
-                Text("On the manager, open XcodeHomeRunner settings and choose Allow Dashboard… under Dashboards. The manager will appear here.")
+                Text("On the manager, open General → Dashboards in XcodeHomeRunner and choose Allow Dashboard…")
             }
         }
     }
@@ -112,13 +112,13 @@ struct AddMacView: View {
 
 /// Offers to set up the dashboard as a runner for the selected manager.
 @MainActor
-struct ThisMacSection: View {
+struct ThisMacSetupRow: View {
     let setup: ThisMacSetup
     var window: DashboardWindowModel? = nil
     @State private var isConfirming = false
 
     var body: some View {
-        Section {
+        Group {
             switch setup.phase {
             case .offered, .failed:
                 LabeledContent(HostPane.macName) {
@@ -149,17 +149,13 @@ struct ThisMacSection: View {
             case .managed:
                 Text("This Mac is paired with a manager.").foregroundStyle(.secondary)
             }
-        } header: {
-            Text("Runner Setup")
-        } footer: {
-            Text("Setting up this Mac as a runner installs the XcodeHomeRunner service for your account. It runs jobs here, keeps this Mac awake while you’re logged in, and stores job data in your Library folder.")
         }
         .onAppear { setup.sectionAppeared() }
         .onDisappear { setup.sectionDisappeared() }
         .confirmationDialog("Set up \(HostPane.macName) as a runner?", isPresented: $isConfirming) {
             Button("Set Up") { setup.start() }
         } message: {
-            Text("XcodeHomeRunner is copied to the Applications folder in your home folder and starts when you log in. After pairing, the manager registers runners on this Mac.")
+            Text("Setup installs the XcodeHomeRunner service in ~/Applications and starts it at login. It keeps this Mac awake while you’re logged in and stores job data in your Library folder. After pairing, the manager can run jobs on this Mac.")
         }
     }
 }

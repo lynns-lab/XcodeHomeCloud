@@ -76,7 +76,7 @@ final class RefreshTask {
 final class WindowPanes {
     let id = UUID()
     let environments: OverviewModel
-    let overview: OverviewModel
+    let general: OverviewModel
     let mac: MacPaneModel
     let manager: ManagerSource
     var localRunner: UUID?
@@ -130,15 +130,22 @@ final class WindowPanes {
         self.localPane = localPane
         selectPage = select
         mac = manager.macPane(local: localPane) { select(.runs) }
-        overview = OverviewModel(manager: manager)
-        environments = OverviewModel(manager: manager)
-        environments.editsEnvironment = true
+        general = OverviewModel(manager: manager, pane: .general)
+        environments = OverviewModel(manager: manager, pane: .environments)
         environments.showRunners = { select(.settings(.runners)) }
+    }
+
+    func contains(_ page: DashboardPage) -> Bool {
+        switch page {
+        case .settings(.managedMac(let id)): manager.managedMacs.listedMacs.contains { $0.id == id }
+        case .settings(.repositories(.other)): manager.github?.hasOtherRepositories == true
+        default: true
+        }
     }
 
     func repositories(_ scope: RepositoryScope) -> OverviewModel {
         if let model = repositories[scope] { return model }
-        let model = OverviewModel(manager: manager, scope: scope)
+        let model = OverviewModel(manager: manager, pane: .repositories(scope))
         model.showRunners = { [selectPage] in selectPage(.settings(.runners)) }
         repositories[scope] = model
         return model
@@ -214,7 +221,7 @@ private struct SaveProgress: View {
     let saving: (any PaneSaving)?
 
     var body: some View {
-        if let progress = saving?.saveProgress {
+        if let saving, saving.showsSave, let progress = saving.saveProgress {
             ProgressView(value: progress.total > 1 ? Double(progress.completed) : nil, total: Double(progress.total))
                 .progressViewStyle(.linear)
                 .controlSize(.mini)
@@ -463,11 +470,12 @@ class PaneSplitViewController: NSSplitViewController, NSToolbarDelegate, NSMenuI
     }
 
     private func updateSaveItemStyle() {
-        let canSave = saving?.canSave == true
-        saveItem.isHidden = saving?.showsSave != true
+        let showsSave = saving?.showsSave == true
+        let canSave = showsSave && saving?.canSave == true
+        saveItem.isHidden = !showsSave
         saveItem.isEnabled = canSave
         saveItem.style = canSave ? .prominent : .plain
-        revertItem.isHidden = saving?.hasEdits != true || saving?.isSaving == true
+        revertItem.isHidden = !showsSave || saving?.hasEdits != true || saving?.isSaving == true
     }
 
     static func saveCommand() -> NSMenuItem { .init(title: "Save", action: #selector(savePane), keyEquivalent: "s") }
@@ -508,7 +516,7 @@ class PaneSplitViewController: NSSplitViewController, NSToolbarDelegate, NSMenuI
     ///
     /// - Parameter paired: Called with the Mac after the sheet closed, unless the person cancelled.
     func presentAddMacSheet(for macs: any MacList, paired: @escaping @MainActor (ListedMac) -> Void) {
-        let model = AddMacModel(macs: macs, thisMac: .forSheet(role: macs.role))
+        let model = AddMacModel(macs: macs, thisMac: macs.role == .manager ? self.model.login?.setup : nil)
         let sheet = AddMacViewController(model: model)
         model.onFinish = { [weak self, weak sheet] mac in
             if let sheet { self?.dismiss(sheet) }

@@ -805,15 +805,15 @@ private struct WorkflowSetup: View {
         } else if report?.accountLogin == nil {
             ContentUnavailableView {
                 Label("Connect GitHub", systemImage: "arrow.triangle.branch")
-            } actions: { Button("Open Settings") { model.pane = .settings(.overview) } }
+            } actions: { Button("Open General") { model.pane = .settings(.general) } }
         } else {
             ContentUnavailableView {
                 Label("Select repositories", systemImage: "folder")
             } actions: {
                 Button("Private Repositories") { model.pane = .settings(.repositories(.privateRunners)) }
                 Button("Public Repositories") { model.pane = .settings(.repositories(.publicRunners)) }
-                if report?.repositories(in: .other).isEmpty == false {
-                    Button("Other Repositories") { model.pane = .settings(.overview) }
+                if let report, report.configurationReadError == nil, !report.repositories(in: .other).isEmpty {
+                    Button("Other Repositories") { model.pane = .settings(.repositories(.other)) }
                 }
             }
         }

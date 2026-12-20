@@ -865,7 +865,7 @@ final class GitHubHostSettings {
 
     func actions(in repository: Int, attempt: ActionAttempt?) async -> HostLinkReply {
         guard management?.manager == nil, !isShuttingDown, let accountID = account?.id else {
-            return .refused("Connect GitHub in Settings on the manager.")
+            return .refused("On the manager, open General and choose Connect GitHub…")
         }
         guard configuration.repositories.contains(where: { $0.id == repository }) else {
             return .refused("The repository is no longer selected on the manager.")
