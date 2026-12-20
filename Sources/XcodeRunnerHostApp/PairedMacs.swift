@@ -500,8 +500,8 @@ final class PairedMacs: MacList {
 
     func showRemovalNotice(for mac: RemovedMac, named macName: String) {
         let instruction = switch mac {
-        case .host: "In Settings on \(macName), remove \(name) under Dashboards."
-        case .runner: "In Settings on \(macName), turn on Manager and choose Stop Management."
+        case .host: "In General on \(macName), remove \(name) under Dashboards."
+        case .runner: "In General on \(macName), turn on Manager and choose Stop Management."
         }
         removalNotices.append((mac, "Couldn’t confirm disconnection from \(macName). \(instruction)"))
     }
@@ -588,11 +588,6 @@ final class PairedMacs: MacList {
 
     var submitters: Set<UUID> {
         Set([dashboardHost?.id, grantedHost?.id, dashboardJobs.localService?.hostID].compactMap { $0 })
-    }
-
-    var managedHostPairingMessage: String? {
-        guard let grant = grantedHost, let host = macs.first(where: { $0.hostID == grant.hostID }) else { return nil }
-        return "\(host.name) also manages this Mac, so you can still see the group after you disconnect this pairing."
     }
 
     func continuingAccess(afterRemoving id: UUID) -> String? {
