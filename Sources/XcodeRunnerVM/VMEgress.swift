@@ -3,20 +3,102 @@ import Darwin
 import Foundation
 import XcodeRunnerHostProtocol
 
-/// The runner account opts in per repository. The checkout never supplies the policy.
+/// The manager supplies this policy at admission. The checkout never selects the rules.
 package struct VMNetworkPolicy: Codable, Sendable {
     package struct Release: Codable, Sendable {
         let workflow: String
         let branch: String
         let environment: String
     }
+    struct Rules: Codable, Sendable {
+        let allow: Set<String>
+        let deny: Set<String>
+
+        private enum CodingKeys: CodingKey { case allow, deny }
+
+        init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            func names(_ key: CodingKeys) throws -> Set<String> {
+                let values = try container.decodeIfPresent([String].self, forKey: key) ?? []
+                return try Set(values.map { value in
+                    guard value.utf8.allSatisfy({ $0 < 128 }), value.contains("."),
+                          value.utf8.contains(where: { (65...90).contains($0) || (97...122).contains($0) }),
+                          VMEgress.isHostname(value.lowercased()) else {
+                        throw HostSettingsError("Use exact DNS names in the manager’s VM network rules.")
+                    }
+                    return value.lowercased()
+                })
+            }
+            allow = try names(.allow)
+            deny = try names(.deny)
+        }
+    }
+
     package let ownerID: Int
-    let pypi: Bool
+    let pypi: Bool?
     let release: Release?
+    let jobs: Rules?
+    let signing: Rules?
+    let publishing: Rules?
+
+    func rules(for access: VMEgress.Access) -> Rules? {
+        if access.contains(.sign) { return signing }
+        if access.contains(.publish) { return publishing }
+        return nil
+    }
+
+    func denies(_ host: String, access: VMEgress.Access) -> Bool {
+        jobs?.deny.contains(host) == true || rules(for: access)?.deny.contains(host) == true
+    }
+
+    package var signingServices: [VMEgress.Service] {
+        var services = VMEgress.appleServices.filter { !denies($0.host, access: .sign) }
+        let extra = (jobs?.allow ?? []).union(signing?.allow ?? [])
+        let builtIn = Set(services.map(\.host))
+        for host in extra.subtracting(builtIn).sorted() where !denies(host, access: .sign) {
+            services.append(.init(host, 443))
+        }
+        return services
+    }
 
     package static func load(at file: URL) throws -> Self? {
-        do { return try JSONDecoder().decode(Self.self, from: Data(contentsOf: file)) }
+        let data: Data
+        do { data = try Data(contentsOf: file) }
         catch CocoaError.fileReadNoSuchFile { return nil }
+        let policy = try JSONDecoder().decode(Self.self, from: data)
+        // Synthesized decoding ignores unknown keys, which can silently discard a misspelled denial.
+        var keyCount = 0
+        func check(_ value: Any?, keys: Set<String>) throws {
+            guard let object = value as? [String: Any] else { return }
+            keyCount += object.count
+            if let key = object.keys.first(where: { !keys.contains($0) }) {
+                throw HostSettingsError("Unknown network rule '\(key)' in \(file.lastPathComponent).")
+            }
+        }
+        let object = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+        try check(object, keys: ["ownerID", "pypi", "release", "jobs", "signing", "publishing"])
+        try check(object?["release"], keys: ["workflow", "branch", "environment"])
+        for role in ["jobs", "signing", "publishing"] {
+            try check(object?[role], keys: ["allow", "deny"])
+        }
+        // Foundation collapses duplicate keys. In valid JSON each member has one colon outside a string.
+        var quoted = false
+        var escaped = false
+        for byte in data {
+            if escaped { escaped = false }
+            else if byte == 92 { escaped = true }
+            else if byte == 34 { quoted.toggle() }
+            else if !quoted && byte == 58 { keyCount -= 1 }
+        }
+        guard keyCount == 0 else { throw HostSettingsError("Use unique keys in \(file.lastPathComponent).") }
+        #if arch(arm64)
+        _ = try VMWire.encoded(VMTask.networkJob(jit: "", repositoryID: Int.max, policy: policy))
+        // The guest has 256 descriptors. Reserve half for the control channel, tools and 32 active tunnels.
+        if policy.release != nil, policy.signingServices.count > 128 {
+            throw HostSettingsError("Reduce the signing routes in \(file.lastPathComponent) to 128 or fewer, including built-in services.")
+        }
+        #endif
+        return policy
     }
 
     #if arch(arm64)
@@ -67,7 +149,6 @@ package struct VMNetworkPolicy: Codable, Sendable {
     #endif
 }
 
-#if arch(arm64)
 /// No network adapter is present in a job VM. Parse CONNECT on the physical Mac, even if a guest bypasses its proxy.
 package enum VMEgress {
     package static let port: UInt32 = 7404
@@ -81,20 +162,44 @@ package enum VMEgress {
         package static let publish = Access(rawValue: 4)
     }
 
-    // Fixed guest loopback endpoints for Apple tools which ignore the shell proxy.
-    static let appleServices: [(host: String, port: UInt16)] = [
-        ("timestamp.apple.com", 80), ("timestamp.apple.com", 443),
-        ("appstoreconnect.apple.com", 443), ("api.apple-cloudkit.com", 443),
-        ("notary-submissions-prod.s3.us-west-2.amazonaws.com", 443),
-        ("notary-submissions-prod.s3-accelerate.amazonaws.com", 443),
-        ("notary-submissions-prod.s3.amazonaws.com", 443)
+    package struct Service: Codable, Sendable {
+        package let host: String
+        package let port: UInt16
+
+        init(_ host: String, _ port: UInt16) {
+            self.host = host
+            self.port = port
+        }
+    }
+
+    // Apple tools can ignore the shell proxy, so the guest also needs loopback routes.
+    static let appleServices: [Service] = [
+        .init("timestamp.apple.com", 80), .init("timestamp.apple.com", 443),
+        .init("appstoreconnect.apple.com", 443), .init("api.apple-cloudkit.com", 443),
+        .init("notary-submissions-prod.s3.us-west-2.amazonaws.com", 443),
+        .init("notary-submissions-prod.s3-accelerate.amazonaws.com", 443),
+        .init("notary-submissions-prod.s3.amazonaws.com", 443),
+        .init("notary-artifacts-prod.s3.amazonaws.com", 443)
     ]
 
-    package static func destination(_ request: String, access: Access = []) -> String? {
+    fileprivate static func isHostname(_ host: String) -> Bool {
+        host.utf8.count <= 253 && host.split(separator: ".", omittingEmptySubsequences: false).allSatisfy { label in
+            (1...63).contains(label.count) && label.first != "-" && label.last != "-" &&
+            label.utf8.allSatisfy { (97...122).contains($0) || (48...57).contains($0) || $0 == 45 }
+        }
+    }
+
+    package static func destination(_ request: String, access: Access = [], policy: VMNetworkPolicy? = nil) -> String? {
         let fields = request.split(separator: " ", omittingEmptySubsequences: false)
         guard fields.count == 3, fields[0] == "CONNECT", ["HTTP/1.1", "HTTP/1.0"].contains(fields[2]),
               fields[1].hasSuffix(":443"), fields[1].utf8.allSatisfy({ $0 < 128 }) else { return nil }
         let host = fields[1].dropLast(4).lowercased()
+        if let policy {
+            guard !policy.denies(host, access: access) else { return nil }
+            if policy.jobs?.allow.contains(host) == true || policy.rules(for: access)?.allow.contains(host) == true {
+                return host
+            }
+        }
         if access.contains(.pypi) && ["pypi.org", "files.pythonhosted.org"].contains(host) { return host }
         if access.contains(.publish) && host == "uploads.github.com" { return host }
         if access.contains(.sign) && appleServices.contains(where: { $0.host == host && $0.port == 443 }) { return host }
@@ -102,12 +207,8 @@ package enum VMEgress {
             "objects-origin.githubusercontent.com", "github-releases.githubusercontent.com",
             "github-registry-files.githubusercontent.com", "release-assets.githubusercontent.com",
             "raw.githubusercontent.com"].contains(host) { return host }
-        guard host.utf8.count <= 253,
-              host.hasSuffix(".actions.githubusercontent.com") || host.hasSuffix(".blob.core.windows.net"),
-              host.split(separator: ".", omittingEmptySubsequences: false).allSatisfy({ label in
-                  (1...63).contains(label.count) && label.first != "-" && label.last != "-" &&
-                  label.utf8.allSatisfy { (97...122).contains($0) || (48...57).contains($0) || $0 == 45 }
-              }) else { return nil }
+        guard isHostname(host),
+              host.hasSuffix(".actions.githubusercontent.com") || host.hasSuffix(".blob.core.windows.net") else { return nil }
         return host
     }
 
@@ -125,6 +226,7 @@ package enum VMEgress {
         return ![0xc00000, 0xc00002, 0xc05863, 0xc63364, 0xcb0071].contains(ip >> 8)
     }
 
+    #if arch(arm64)
     private static func dial(_ host: String, port: UInt16 = 443) throws -> FileHandle {
         var result: UnsafeMutablePointer<addrinfo>?
         var hints = addrinfo()
@@ -156,11 +258,10 @@ package enum VMEgress {
         throw HostSettingsError("No permitted HTTPS destination was reachable.")
     }
 
-    static func serve(_ fd: Int32, access: Access, appleService: Int?) throws {
+    static func serve(_ fd: Int32, access: Access, policy: VMNetworkPolicy?, service: Service?) throws {
         try prepare(fd)
-        if let appleService {
+        if let service {
             guard access.contains(.sign) else { return }
-            let service = appleServices[appleService]
             let upstream = try dial(service.host, port: service.port)
             defer { try? upstream.close() }
             try forward(fd, upstream.fileDescriptor)
@@ -180,7 +281,7 @@ package enum VMEgress {
         }
         guard data.suffix(4) == Data("\r\n\r\n".utf8),
               let line = String(data: data, encoding: .ascii)?.components(separatedBy: "\r\n").first,
-              let host = destination(line, access: access) else {
+              let host = destination(line, access: access, policy: policy) else {
             try writeAll(Data("HTTP/1.1 403 Forbidden\r\n\r\n".utf8), to: fd)
             return
         }
@@ -226,8 +327,8 @@ package enum VMEgress {
         }
     }
 
-    /// Bind inside the guest only. The OS tears this listener down with the agent.
-    package static func startProxy(address: String = "127.0.0.1", localPort: UInt16 = 8744, destination: UInt32 = port) throws {
+    /// Bind inside the guest only. Idle routes must not occupy dispatch threads.
+    static func startProxy(address: String = "127.0.0.1", localPort: UInt16 = 8744, destination: UInt32 = port) throws -> any DispatchSourceRead {
         let fd = socket(AF_INET, SOCK_STREAM, 0)
         guard fd >= 0 else { throw POSIXError(.EIO) }
         let server = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
@@ -242,24 +343,28 @@ package enum VMEgress {
             }
         }
         guard result == 0, listen(fd, 32) == 0 else { throw POSIXError(.EADDRINUSE) }
-        DispatchQueue.global().async {
-            let slots = DispatchSemaphore(value: 32)
-            while true {
-                slots.wait()
-                let client = accept(server.fileDescriptor, nil, nil)
-                guard client >= 0 else { return }
-                DispatchQueue.global().async {
-                    defer { close(client); slots.signal() }
-                    do {
-                        let socket = try VMGuest.connect(to: destination)
-                        defer { try? socket.close() }
-                        try prepare(client)
-                        try prepare(socket.fileDescriptor)
-                        try forward(client, socket.fileDescriptor)
-                    } catch { return }
-                }
+        guard fcntl(fd, F_SETFL, O_NONBLOCK) == 0 else { throw POSIXError(.EIO) }
+        let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: .global())
+        let slots = DispatchSemaphore(value: 32)
+        source.setCancelHandler { try? server.close() }
+        source.setEventHandler {
+            // Leave excess connections queued in the kernel until a forwarding slot opens.
+            slots.wait()
+            let client = accept(fd, nil, nil)
+            guard client >= 0 else { slots.signal(); return }
+            DispatchQueue.global().async {
+                defer { close(client); slots.signal() }
+                do {
+                    let socket = try VMGuest.connect(to: destination)
+                    defer { try? socket.close() }
+                    try prepare(client)
+                    try prepare(socket.fileDescriptor)
+                    try forward(client, socket.fileDescriptor)
+                } catch { return }
             }
         }
+        source.activate()
+        return source
     }
+    #endif
 }
-#endif

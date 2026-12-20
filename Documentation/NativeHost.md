@@ -321,7 +321,9 @@ The guest proxy permits HTTPS CONNECT to selected GitHub endpoints and Actions s
 
 ### Opt in to package downloads and release jobs
 
-Update the manager and the participating runners together. An older manager cannot confirm the repository owner, so the runner keeps the default network policy. On each runner, put a JSON file named after the **numeric GitHub repository ID** under `~/Library/Application Support/XcodeRunnerKit/PublicVM/Network/`. Use the runner account and keep this file outside the checkout. The following example enables PyPI and a release workflow for one repository.
+Update the manager, dashboard and runners together. For signing, provision the shared VM template with this version so that native Apple tools can use the destinations supplied by the host. All jobs use `runs-on: xcode-runnerkit-public` and get a fresh guest.
+
+On **the manager only**, create `~/Library/Application Support/XcodeRunnerKit/PublicVM/Network/<repositoryID>.json` as the service account. Use the numeric repository ID as the filename and the numeric owner ID inside. Keep the file private to that account. Move any per-runner custom settings to the manager before updating. Runners ignore local copies when they have a manager.
 
 ```json
 {
@@ -335,11 +337,23 @@ Update the manager and the participating runners together. An older manager cann
 }
 ```
 
-Use the same guest template and repository policy on every runner that accepts jobs for this repository. All jobs request `runs-on: xcode-runnerkit-public`. Each job gets a fresh guest and its own GitHub runner identity.
+The manager reads the file for each admission and again before dispatch. Replace it atomically to apply changes to the next job without restarting any Mac. Removing it restores built-in defaults for subsequent jobs. A malformed file or an owner mismatch stops admission for that repository. Running jobs keep their original policy.
 
-Use the numeric owner ID. Omit `release` for package downloads alone. Set `pypi` to false for releases alone. Drain public jobs and restart the runner service to apply changes to all listeners. Before enabling releases, verify that every guest includes `xcode-runner host vm authorize-release`. A runner with an older guest can pick up a release job and fail at authorization.
+Add any of these optional objects alongside `ownerID`. Each list accepts exact DNS names, without a scheme, port, path or wildcard.
 
-- Setting `pypi` to true adds HTTPS access to `pypi.org` and `files.pythonhosted.org`. All public jobs for this repository on this Mac can use these hosts, including PRs. Pin package hashes.
+```json
+{
+  "ownerID": 12345,
+  "jobs": { "allow": ["cache.example.org"], "deny": ["unused.example.org"] },
+  "signing": { "allow": ["tickets.example.org"] },
+  "publishing": { "deny": ["uploads.github.com"] }
+}
+```
+
+- `jobs` applies to every job, including pull requests. A release job starts with these rules. After authorization, it also gets `signing` or `publishing` rules for new connections. Include the `release` settings above to enable authorization.
+- A denial overrides built-in destinations and additions. Blocking GitHub or Actions hosts can prevent the job from starting or finishing. Each addition allows HTTPS on port 443 to public IPv4 addresses. For signing, the same rules cover native Apple tools, including the built-in HTTP timestamp endpoint. A denied hostname blocks both ports. The guest supports up to 128 native signing routes including built-in services. Each hostname and port pair uses one listening socket.
+- The built-in signing hosts include `notary-artifacts-prod.s3.amazonaws.com` for the notarization log. Changes to hostname rules do not require new app builds or VM images once the template supports these routes.
+- Setting `pypi` to true adds HTTPS access to `pypi.org` and `files.pythonhosted.org`. All public jobs for this repository can use these hosts, including PRs. Pin package hashes.
 - The `release` section identifies the workflow that can request additional network access. Give only the release jobs `id-token: write`. Run `xcode-runner host vm authorize-release --signing` as the first step in the protected environment. Run `xcode-runner host vm authorize-release` in the separate upload job without an environment.
 
 The VM runner checks GitHub’s signature, a one-use audience for this VM, both IDs, the configured workflow and branch, and the `workflow_dispatch` event. An approved signing job can reach Apple’s timestamp, notarization and ticket services, including the S3 submission endpoint. The proxy checks the destination hostname and IP address. Other buckets on the same S3 infrastructure may be reachable through that connection. The guest forwards these connections over loopback so native tools can use them without a network adapter. The upload job gets `uploads.github.com` instead. The runner never stores release keys on the physical Mac.

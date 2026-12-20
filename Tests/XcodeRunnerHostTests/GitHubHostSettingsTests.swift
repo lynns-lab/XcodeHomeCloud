@@ -4,6 +4,7 @@ import Testing
 import XcodeRunnerHostProtocol
 import XcodeRunnerHostSupport
 import XcodeRunnerKit
+import XcodeRunnerVM
 @testable import XcodeRunnerHostApp
 
 @MainActor @Suite(.timeLimit(.minutes(1)))
@@ -78,12 +79,14 @@ struct GitHubHostSettingsTests {
     }
 
     private func actionsHost(
-        at root: URL, repositories: Int = 1, store: MemorySecretStore = MemorySecretStore(), refreshToken: String? = nil,
+        at root: URL, repositories: Int = 1, isPrivate: Bool = true, store: MemorySecretStore = MemorySecretStore(), refreshToken: String? = nil,
         replies: [GitHubTestTransport.Reply],
         now: @escaping @MainActor () -> ContinuousClock.Instant = { .now }
     ) async throws -> (GitHubHostSettings, GitHubTestTransport) {
         let installation = HostInstallation(homeDirectory: root)
-        let selected = (1...repositories).map { GitHubRepository(id: $0, fullName: "owner/Project\($0)", isPrivate: true, visibility: "private") }
+        let selected = (1...repositories).map {
+            GitHubRepository(id: $0, fullName: "owner/Project\($0)", isPrivate: isPrivate, visibility: isPrivate ? "private" : "public")
+        }
         try GitHubHostConfiguration(repositories: selected).save(to: installation.hostRoot.appending(path: "github-host.json"))
         try store.write(JSONEncoder().encode(GitHubCredentials(
             clientID: "app", account: GitHubAccount(id: 1, login: "owner"), accessToken: "token",
@@ -100,6 +103,32 @@ struct GitHubHostSettingsTests {
             queueNow: now)
         await model.restore()
         return (model, transport)
+    }
+
+    @Test func networkPolicyFollowsPublicJobAdmission() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let file = HostInstallation(homeDirectory: root).hostRoot.appending(path: "PublicVM/Network/1.json")
+        let admission: [GitHubTestTransport.Reply] = [
+            .init(path: "/repositories/1", body: #"{"id":1,"full_name":"owner/Project1","private":false,"visibility":"public","owner":{"id":42}}"#),
+            .init(path: "/repositories/1/actions/permissions/fork-pr-contributor-approval", body: #"{"approval_policy":"all_external_contributors"}"#)
+        ]
+        let (model, _) = try await actionsHost(at: root, isPrivate: false, replies: Array(repeating: admission, count: 4).flatMap { $0 })
+        func accepted() async throws -> VMNetworkPolicy? {
+            guard case .publicVMNetwork(let policy) = try await model.authorizeRunner(repositoryID: 1, access: .acceptPublicVMJob) else {
+                throw HostLinkError.unexpectedReply
+            }
+            return policy
+        }
+        #expect(try await accepted() == nil)
+        try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let request = "CONNECT cache.example.org:443 HTTP/1.1"
+        try Data(#"{"ownerID":42,"jobs":{"allow":["cache.example.org"]}}"#.utf8).write(to: file)
+        #expect(try await VMEgress.destination(request, policy: accepted()) == "cache.example.org")
+        try Data(#"{"ownerID":42,"jobs":{"deny":["cache.example.org"]}}"#.utf8).write(to: file)
+        #expect(try await VMEgress.destination(request, policy: accepted()) == nil)
+        try Data(#"{"ownerID":99,"pypi":true}"#.utf8).write(to: file)
+        await #expect(throws: HostSettingsError.self) { _ = try await accepted() }
     }
 
     @Test func actionsUsesTheSavedRepositoryAndSelectedAttempt() async throws {
