@@ -75,6 +75,14 @@ private extension HostRun {
     }
 }
 
+private extension DashboardJob {
+    var runStatus: some View {
+        let state: HostRun.State = task != nil ? .running : exitCode == 0 ? .succeeded : .failed
+        return Label(status, systemImage: workflowSkipped ? "forward.end.circle" : state.symbol)
+            .foregroundStyle(workflowSkipped ? Color.secondary : state.tint)
+    }
+}
+
 private extension DistributionRun {
     var listState: HostRun.State {
         if cancelled == true { return .interrupted }
@@ -669,7 +677,7 @@ struct RunsList: View {
     let model: DashboardWindowModel
     let manager: ManagerSource
     let browser: RunBrowser
-    let showRun: (HostRun.ID, String) -> Void
+    let showRun: (HostRun.ID) -> Void
     let showAction: (ActionsView.Selection) -> Void
 
     var body: some View {
@@ -695,8 +703,6 @@ struct RunsList: View {
             }
             if browser.source == .github && sources.isEmpty && history.current != nil {
                 WorkflowSetup(model: model, manager: manager).selectionDisabled()
-            } else if rows.isEmpty && history.current != nil {
-                Text("No matching runs").selectionDisabled()
             }
         }
         .listStyle(.inset)
@@ -715,8 +721,8 @@ struct RunsList: View {
         browser.selection = .run(item.id)
         switch item {
         case .distribution: break
-        case .pending(let job): showRun(job.id, job.title)
-        case .mac(let run, _): showRun(run.id, run.title)
+        case .pending(let job): showRun(job.id)
+        case .mac(let run, _): showRun(run.id)
         case .github(let action): showAction(action)
         }
     }
@@ -736,11 +742,8 @@ struct RunsList: View {
                 case .distribution(let run):
                     let state = run.listState
                     Image(systemName: state.symbol).foregroundStyle(state.tint).accessibilityLabel(row.status)
-                case .pending(let job) where job.workflowSkipped:
-                    Image(systemName: "forward.end.circle").foregroundStyle(.secondary)
                 case .pending(let job):
-                    let state: HostRun.State = job.task != nil ? .running : job.exitCode == 0 ? .succeeded : .failed
-                    Image(systemName: state.symbol).foregroundStyle(state.tint)
+                    job.runStatus.labelStyle(.iconOnly)
                 case .mac(let run, _):
                     Image(systemName: run.skipped ? "forward.end.circle" : run.state.symbol)
                         .foregroundStyle(run.skipped ? Color.secondary : run.state.tint).accessibilityLabel(run.outcome)
@@ -751,7 +754,7 @@ struct RunsList: View {
             VStack(alignment: .leading) {
                 HStack {
                     Text(row.title).font(.headline)
-                    Spacer(minLength: 0)
+                    Spacer()
                     Group {
                         if let duration = row.duration {
                             Text(duration)
@@ -867,7 +870,7 @@ struct RunsView: View {
         Form {
             Section {
                 LabeledContent {
-                    Text(job.status)
+                    job.runStatus
                 } label: {
                     Text(job.title).font(.headline)
                     if let project = job.projectName { Text(project) }
@@ -875,7 +878,7 @@ struct RunsView: View {
                 RunTiming(date: job.submittedAt, duration: nil, live: job.task != nil, origin: "Submitted by \(HostPane.macName)")
             }
             Section("Results") {
-                JobStatusView(job: job, showsStatus: false)
+                JobStatusView(job: job, run: nil)
                 if job.task == nil {
                     HStack {
                         Button("Run Again…") { present(job.plan) }.disabled(manager.managedBy != nil)
@@ -940,7 +943,7 @@ struct RunsView: View {
         } else if !history.rows.isEmpty {
             ContentUnavailableView("Select a run", systemImage: "play.rectangle")
         } else if model.loadingRuns(in: sources) {
-            Color.clear
+            EmptyView()
         } else if model.waitingForManager {
             ContentUnavailableView("Waiting for \(manager.name)", systemImage: "network")
         } else if browser.source == .github && sources.isEmpty {

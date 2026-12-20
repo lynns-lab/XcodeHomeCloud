@@ -476,23 +476,27 @@ struct NewRunView: View {
 
 struct JobStatusView: View {
     let job: DashboardJob
-    let showsStatus: Bool
+    let run: HostRun?
     @State private var confirmingCancellation = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            HStack {
-                if showsStatus { Text(job.status).fontWeight(.medium) }
-                Spacer()
-                if let task = job.task, !job.collecting {
-                    Button("Stop", role: .destructive) { job.stop() }.disabled(task.isCancelled)
-                } else if job.task != nil, job.stage == .receiving {
-                    Button("Cancel Transfer…") { confirmingCancellation = true }
-                        .confirmationDialog("Discard the incomplete results?", isPresented: $confirmingCancellation) {
-                            Button("Cancel Transfer", role: .destructive) { job.cancelTransfer() }
-                        } message: {
-                            Text("The runner has finished. Cancelling the transfer discards the partial download.")
-                        }
+            if let task = job.task {
+                HStack {
+                    if let run, run.state != .running || job.collecting || task.isCancelled {
+                        Text(job.status).fontWeight(.medium)
+                    }
+                    Spacer()
+                    if !job.collecting {
+                        Button("Stop", role: .destructive) { job.stop() }.disabled(task.isCancelled)
+                    } else if job.stage == .receiving {
+                        Button("Cancel Transfer…") { confirmingCancellation = true }
+                            .confirmationDialog("Discard the incomplete results?", isPresented: $confirmingCancellation) {
+                                Button("Cancel Transfer", role: .destructive) { job.cancelTransfer() }
+                            } message: {
+                                Text("The runner has finished. Cancelling the transfer discards the partial download.")
+                            }
+                    }
                 }
             }
             if let issue = job.issue { Text(issue).foregroundStyle(.red) }
@@ -634,7 +638,7 @@ struct RunResultsView: View {
                     Button("Run Again…", systemImage: "arrow.clockwise") { rerun(plan) }
                 }
                 if let job {
-                    JobStatusView(job: job, showsStatus: job.task != nil)
+                    JobStatusView(job: job, run: run)
                 } else if error == nil, local?.usedCommandLine == true {
                     Text("This run started from the command line. To run it again, repeat the command.")
                         .foregroundStyle(.secondary)
@@ -648,8 +652,12 @@ struct RunResultsView: View {
                         ResultFolderView(model: folder)
                     }
                 } else if run.finishedAt != nil && job?.task == nil && error == nil {
-                    Text("No results were found for this run. In Finder, check XcodeRunnerOutput in your checkout or the output folder you chose.")
-                        .foregroundStyle(.secondary)
+                    if let job, job.collecting, job.exitCode == nil {
+                        if job.issue == nil { Text("Transfer stopped") }
+                    } else {
+                        Text("No results were found for this run. In Finder, check XcodeRunnerOutput in your checkout or the output folder you chose.")
+                            .foregroundStyle(.secondary)
+                    }
                 }
             }
         }

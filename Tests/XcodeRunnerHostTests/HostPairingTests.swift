@@ -2761,16 +2761,16 @@ struct HostPairingTests {
         #expect(content.splitViewItems.count == 3)
         let operation = RemoteOperation(repository: "App", name: "Reader", directory: "", command: .xcode(.init(.build)))
         let run = HostRun(operation: operation, dashboard: pairing)
-        content.showRun(run.id, title: run.title)
-        try await waitUntil { content.title == run.title }
+        content.showRun(run.id)
+        try await waitUntil { content.title == "Runs" && model.browser.openedRun == run.id }
         #expect(search.isHidden)
         #expect(content.splitViewItems.count == 2)
         content.goBack(nil)
-        try await waitUntil { content.title == "Runs" }
+        try await waitUntil { content.title == "Runs" && model.browser.openedRun == nil }
         #expect(!search.isHidden && search.searchField.stringValue == "Reader")
         #expect(content.splitViewItems.count == 3)
         content.goForward(nil)
-        try await waitUntil { content.title == run.title }
+        try await waitUntil { content.title == "Runs" && model.browser.openedRun == run.id }
 
         model.pane = .settings(.environments)
         try await waitUntil { content.title == "Environments" }
@@ -2779,13 +2779,13 @@ struct HostPairingTests {
         let environments = try #require(detail.children.first as? EnvironmentsController)
         model.panes?.environments.selectedEnvironment = .shared(.environment)
         model.pane = .runs
-        try await waitUntil { content.title == run.title }
+        try await waitUntil { content.title == "Runs" && model.browser.openedRun == run.id }
         model.pane = .settings(.environments)
         try await waitUntil { detail.children.first === environments }
         #expect(environments.rootView.model.selectedEnvironment == .shared(.environment))
         #expect(content.splitViewItems.first?.bottomAlignedAccessoryViewControllers.count == 1)
         content.openRun(run.id)
-        try await waitUntil { content.title == "Runs" }
+        try await waitUntil { content.title == "Runs" && model.browser.openedRun == nil }
         #expect(!content.validateMenuItem(DashboardSplitViewController.backCommand()))
 
         let other = HostPairing(id: UUID(), name: "Other", key: Data(repeating: 2, count: 32))

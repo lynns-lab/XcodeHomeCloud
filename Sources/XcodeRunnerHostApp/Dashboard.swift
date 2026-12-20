@@ -886,8 +886,8 @@ final class DashboardSplitViewController: PaneSplitViewController, NavigationSta
         case .runs:
             let manager = panes.manager
             let browser = model.browser
-            return hosting(RunsList(model: model, manager: manager, browser: browser) { [weak self] id, title in
-                self?.showRun(id, title: title)
+            return hosting(RunsList(model: model, manager: manager, browser: browser) { [weak self] id in
+                self?.showRun(id)
             } showAction: { [weak self] selection in
                 guard let self else { return }
                 let detail = hosting(ActionsView(model: model, manager: manager, page: browser.actionPage(for: selection)))
@@ -940,10 +940,9 @@ final class DashboardSplitViewController: PaneSplitViewController, NavigationSta
         showRuns()
     }
 
-    func showRun(_ id: HostRun.ID, title: String) {
+    func showRun(_ id: HostRun.ID) {
         guard let manager = model.manager, let runs else { return }
         let detail = runsPage(manager: manager, browser: runs, selection: id)
-        detail.title = title
         navigation?.pushViewController(detail, animated: animate)
     }
 
@@ -985,16 +984,6 @@ final class DashboardSplitViewController: PaneSplitViewController, NavigationSta
             self?.updateToolbar()
             self?.updateDisplayedJob()
         }
-    }
-
-    override var detailTitle: String? {
-        guard let navigation else { return nil }
-        // The stack changes its top page before it accepts Back or Forward again.
-        if transitioning === navigation { return title }
-        if let page = (navigation.topViewController as? NSHostingController<ActionsView>)?.rootView.page {
-            return page.selection.title
-        }
-        return navigation.topViewController?.title
     }
 
     override func viewWillAppear() {
@@ -1108,11 +1097,8 @@ final class DashboardSplitViewController: PaneSplitViewController, NavigationSta
 
     private func updateToolbar() {
         if let navigation, transitioning === navigation { return }
-        title = detailTitle ?? model.title
         let host = model.manager
-        let workflow = navigation?.topViewController as? NSHostingController<ActionsView>
-        let subtitle = workflow?.rootView.currentSource?.repository.fullName ?? host?.name
-        viewIfLoaded?.window?.subtitle = navigation != nil || model.shownPane == .settings(.runners) ? subtitle ?? "" : ""
+        viewIfLoaded?.window?.subtitle = navigation != nil || model.shownPane == .settings(.runners) ? host?.name ?? "" : ""
         back.isEnabled = navigation?.canGoBack == true
         forward.isEnabled = navigation?.canGoForward == true
         back.isHidden = !back.isEnabled && !forward.isEnabled
