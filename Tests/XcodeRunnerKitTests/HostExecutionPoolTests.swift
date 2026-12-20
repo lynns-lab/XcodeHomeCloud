@@ -31,8 +31,12 @@ struct HostExecutionPoolTests {
         let abandoned = root.appending(path: "waiter-0-medium-\(UUID().uuidString).lock")
         try Data().write(to: abandoned)
 
-        let ownership = try FileHandle(forUpdating: abandoned)
-        try #require(flock(ownership.fileDescriptor, LOCK_EX | LOCK_NB) == 0)
+        // The other client is another process. A process that a test starts must not get a copy of its lock,
+        // which would last until that process runs its program.
+        let descriptor = open(abandoned.path(percentEncoded: false), O_RDWR | O_CLOEXEC | O_CLOFORK)
+        try #require(descriptor >= 0)
+        let ownership = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+        try #require(flock(descriptor, LOCK_EX | LOCK_NB) == 0)
         await #expect {
             _ = try await pool.status()
         } throws: { error in
@@ -44,9 +48,9 @@ struct HostExecutionPoolTests {
         try await pool.withSlot {}
 
         #expect(!FileManager.default.fileExists(atPath: abandoned.path))
-        let status = try #require(try await pool.status())
-        #expect(status.activeJobCount == 0)
-        #expect(status.waitingJobCount == 0)
+        // A process that another test starts holds a copy of the released slot's lock until it runs its program.
+        try await waitUntil { try await pool.status()?.activeJobCount == 0 }
+        #expect(try await pool.status()?.waitingJobCount == 0)
     }
 
     @Test func sharingTracksExistingVMJobsAndOnlyDisplacesIdleGuests() async throws {

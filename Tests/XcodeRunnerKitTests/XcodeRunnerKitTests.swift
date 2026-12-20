@@ -49,9 +49,9 @@ struct XcodeRunnerKitTests {
             try Data().write(to: root.appending(path: "second-release"))
             try await group.waitForAll()
         }
-        let status = try #require(try await pool.status())
-        #expect(status.activeJobCount == 0)
-        #expect(status.waitingJobCount == 0)
+        // A process that another test starts holds a copy of a released slot's lock until it runs its program.
+        try await waitUntil { try await pool.status()?.activeJobCount == 0 }
+        #expect(try await pool.status()?.waitingJobCount == 0)
     }
 
     @Test func concurrentBuildsReuseIndependentPackageCheckouts() async throws {
@@ -97,6 +97,7 @@ struct XcodeRunnerKitTests {
         #expect(firstValue == "original")
         #expect(second == "original")
         try FileManager.default.createDirectory(at: root.appending(path: "Example.xcworkspace"), withIntermediateDirectories: false)
+        try await waitForReleasedLocks(in: root.appending(path: "Packages"))
         #expect(try await build("next change") == "first change")
         try Data(#"{"pins":[],"version":3,"originHash":"new"}"#.utf8).write(to: root.appending(path: "Package.resolved"))
         #expect(try await build("changed pins").isEmpty)
@@ -667,5 +668,19 @@ struct XcodeRunnerKitTests {
 
     private func waitForWaitingCount(_ count: Int, in pool: HostExecutionPool) async throws {
         try await waitUntil { try await pool.status()?.waitingJobCount == count }
+    }
+
+    /// A process that another test starts holds a copy of each lock that a finished build released until it runs
+    /// its program. A build that finds its checkout locked takes another one.
+    private func waitForReleasedLocks(in directory: URL) async throws {
+        try await waitUntil {
+            let files = FileManager.default.enumerator(at: directory, includingPropertiesForKeys: nil)?.allObjects as? [URL] ?? []
+            return files.filter { $0.pathExtension == "lock" }.allSatisfy { lock in
+                let descriptor = open(lock.path, O_RDONLY | O_EXLOCK | O_NONBLOCK | O_CLOEXEC | O_CLOFORK)
+                guard descriptor >= 0 else { return false }
+                close(descriptor)
+                return true
+            }
+        }
     }
 }
