@@ -26,7 +26,6 @@ struct HostSettingsTests {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         let settings = model(at: root)
         #expect(!settings.hasLoadedPoolStatus)
-        #expect(HostSettingsReport(settings).admissionMessage == "Checking the execution pool…")
         await settings.applyPoolConfiguration()
         #expect(!FileManager.default.fileExists(atPath: settings.pool.directory.path()))
         await settings.trimSimulatorPool()
@@ -40,11 +39,10 @@ struct HostSettingsTests {
         #expect(report.jobSummary == "Not configured")
         #expect(report.runnerUnavailableReason == nil)
         #expect(report.overviewStatus.warning == nil)
-        #expect(report.admissionMessage == "Set a limit to configure the shared execution pool.")
         let activity = RunnerActivity(sample: nil, report: report)
         #expect(activity.title == "Execution pool not configured")
         #expect(activity.status.symbol == "exclamationmark.triangle.fill")
-        #expect(activity.status.warning == report.admissionMessage)
+        #expect(activity.status.warning == "Set a limit to configure the shared execution pool.")
         #expect(settings.hasLoadedPoolStatus)
         #expect(settings.poolStatus == nil)
         let pane = MacPaneModel(settings: settings)
@@ -59,7 +57,7 @@ struct HostSettingsTests {
         #expect(settings.poolStatus?.configuration.maximumConcurrentJobs == 6)
         #expect(settings.poolStatus?.activeJobCount == 0)
         #expect(settings.poolStatus?.waitingJobCount == 0)
-        #expect(HostSettingsReport(settings).admissionMessage == "Each job uses a slot for its workload. A limit of zero disables new jobs for that workload.")
+        #expect(settings.poolStatus?.usage == "0 in use · 0 waiting")
         #expect(settings.pool.directory == settings.installation.poolDirectory)
         try FileManager.default.removeItem(at: root)
     }
@@ -924,7 +922,6 @@ struct HostSettingsTests {
         #expect(healthy.runnerServiceSummary == "2 listening for GitHub jobs · 1 paused · 1 finishing a job")
         #expect(healthy.runnerServiceWarning == nil)
         #expect(healthy.runnerUnavailableReason == nil)
-        #expect(healthy.admissionMessage == "New jobs can start while slots are available.")
         let idle = RunnerActivity(sample: nil, report: healthy)
         #expect(idle.status.symbol == healthy.stateSymbol)
         #expect(idle.title == "Idle")
@@ -932,7 +929,6 @@ struct HostSettingsTests {
         host.setPaused(true)
         #expect(RunnerActivity(sample: nil, report: HostSettingsReport(host)).status.symbol == "pause.circle.fill")
         #expect(window.sidebarGroups.last?.rows.last?.status == nil)
-        #expect(HostSettingsReport(host).admissionMessage == "Runner services stop after the jobs that they run, and no new jobs start.")
         host.setPaused(false)
         host.runners += [runner("E", .failed), runner("F", .stopped), runner("G", .starting, error: "Invalid settings."),
                          runner("H", .individualService)]
@@ -968,8 +964,8 @@ struct HostSettingsTests {
             let next = try #require(try await pool.reserve(older))
             try await next.withDescriptor { _ in
                 await host.refreshPoolStatus()
-                let message = await MainActor.run { HostSettingsReport(host).admissionMessage }
-                #expect(message == "New jobs wait for an available slot.")
+                let usage = await host.poolStatus?.usage
+                #expect(usage == "2 in use · 0 waiting")
             }
         }
     }
@@ -990,8 +986,8 @@ struct HostSettingsTests {
                     _ = try await base.configureHosted(.init(checkJobs: 0))
                     #expect(try await checks.status()?.activeJobCount == 1)
                     await host.refreshPoolStatus()
-                    let message = await MainActor.run { HostSettingsReport(host).admissionMessage }
-                    #expect(message?.contains("Disabled workloads accept no new jobs") == true)
+                    let usage = await host.additionalPoolStatus[RunnerWorkload.checks.rawValue]?.usage
+                    #expect(usage == "1 in use · 0 waiting")
                     let slots = await host.readRunnerSlots()
                     #expect(slots.workloads?.last?.summary == "Disabled · 1 running · 0 waiting")
                     #expect(try await checks.reserveAvailableSlot() == nil)
@@ -1012,15 +1008,13 @@ struct HostSettingsTests {
         await host.refreshPoolStatus()
         let report = HostSettingsReport(host)
         #expect(report.runnerUnavailableReason == host.storageError)
-        #expect(report.admissionMessage == "Set a limit above zero to accept jobs.")
 
         host.vmSetup = VMSetupStatus(error: "Could not verify the image.")
         #expect(RunnerActivity(sample: nil, report: HostSettingsReport(host)).status.warning == nil)
         try await base.configureHosted(.init(vmCount: 1))
         await host.refreshPoolStatus()
         let vmOnly = HostSettingsReport(host)
-        #expect(vmOnly.admissionMessage == "Only public VM jobs are enabled.")
-        #expect(RunnerActivity(sample: nil, report: vmOnly).status.warning == "Set Public VMs to Off and save before setting up a new image.")
+        #expect(RunnerActivity(sample: nil, report: vmOnly).status.warning == "Set Concurrent VMs to Off and save before setting up a new image.")
     }
 
     @Test func poolApplySavesCapacityAndRetentionWithoutSavingRepositoryDraft() async throws {
@@ -1254,7 +1248,7 @@ struct HostSettingsTests {
         settings.runnerDraft.pool.capacityInput = "1"
         await settings.applyPoolConfiguration()
         #expect(settings.poolStatus?.activeJobCount == 2)
-        #expect(HostSettingsReport(settings).admissionMessage == "Existing jobs will finish. New jobs for an over-limit workload wait until it has a free slot.")
+        #expect(settings.poolStatus?.usage == "2 in use · 0 waiting")
         for job in jobs { job.finish.finish() }
         for job in jobs { try await job.job.value }
         await settings.refreshPoolStatus()
@@ -1340,7 +1334,6 @@ struct HostSettingsTests {
         #expect(settings.poolStatus == nil)
         #expect(settings.poolError != nil)
         let report = HostSettingsReport(settings)
-        #expect(report.admissionMessage == nil)
         let sample = RunnerMacStatus(name: "Manager", slots: RunnerSlots(state: "available", available: 1))
         let activity = RunnerActivity(sample: sample, report: report)
         #expect(activity.status.symbol == "exclamationmark.triangle.fill")
