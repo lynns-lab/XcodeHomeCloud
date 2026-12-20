@@ -34,7 +34,7 @@ struct MacPaneView: View {
                         Section("Status") {
                             if let connection = model.connection { MacConnectionRows(connection: connection) }
                             LabeledContent("Service", value: vm.state.rawValue)
-                            PublicJobsToggle(model: model, vm: vm)
+                            TakeJobsToggle(model: model, vm: vm)
                         }
                         Section("Public VMs") {
                             if let count = vm.details?.vmCount, let target = vm.target {
@@ -62,10 +62,7 @@ struct MacPaneView: View {
                             if let connection = model.connection { MacConnectionRows(connection: connection) }
                             if let report {
                                 HostStatusRows(settings: report)
-                                Toggle("Take new jobs", isOn: Binding(get: { !report.isPaused }, set: { model.setPaused(!$0) }))
-                                    .disabled(model.isChangingPause)
-                                    .accessibilityIdentifier("take-new-jobs")
-                                if let error = model.pauseError { ErrorText(error) }
+                                TakeJobsToggle(model: model, vm: nil)
                             }
                         }
                         if let report, let draft = model.draft {
@@ -151,7 +148,7 @@ private struct PublicVMSection: View {
             }
             if let error = report.vmError { ErrorText(error) }
             if let vm = report.publicVM {
-                PublicJobsToggle(model: model, vm: vm)
+                TakeJobsToggle(model: model, vm: vm)
                 VMRows(vm: vm)
             }
         } header: {
@@ -168,19 +165,34 @@ private struct PublicVMSection: View {
     }
 }
 
-private struct PublicJobsToggle: View {
+private struct TakeJobsToggle: View {
     let model: MacPaneModel
-    let vm: PublicRunnerStatus
+    let vm: PublicRunnerStatus?
 
     var body: some View {
-        if let paused = vm.details?.isPaused, let target = vm.target {
-            let hosted = vm.details?.hosted == true
-            Toggle(hosted ? "Take new public jobs" : "Take new jobs", isOn: Binding(
-                get: { !paused }, set: { model.setPublicPaused(!$0, target: target) }
-            ))
-            .disabled(model.isChangingPause || model.savingPublicStorage || model.changingVMCount || vm.state == .offline || model.changingVM)
-            .accessibilityIdentifier(hosted ? "take-public-jobs" : "take-new-jobs")
-            if let error = hosted ? model.vmPauseError : model.pauseError { ErrorText(error) }
+        if let vm {
+            if let paused = vm.details?.isPaused, let target = vm.target {
+                toggle(paused: paused, publicOnly: vm.details?.hosted == true) {
+                    model.setPublicPaused($0, target: target)
+                }
+                .disabled(model.savingPublicStorage || model.changingVMCount || vm.state == .offline || model.changingVM)
+            }
+        } else if let report = model.report {
+            toggle(paused: report.isPaused, publicOnly: false, setPaused: model.setPaused)
+        }
+    }
+
+    private func toggle(paused: Bool, publicOnly: Bool, setPaused: @escaping (Bool) -> Void) -> some View {
+        let title: LocalizedStringKey = publicOnly ? "Take new public jobs" : "Take new jobs"
+        return LabeledContent(title) {
+            if let error = publicOnly ? model.vmPauseError : model.pauseError {
+                StatusDetails(title: error, messages: [error])
+            }
+            Toggle(title, isOn: Binding(get: { !paused }, set: { setPaused(!$0) }))
+                .toggleStyle(.switch)
+                .labelsHidden()
+                .disabled(model.isChangingPause)
+                .accessibilityIdentifier(publicOnly ? "take-public-jobs" : "take-new-jobs")
         }
     }
 }
@@ -226,6 +238,15 @@ private struct VMImageSection: View {
                     let hosted = details.hosted == true
                     if !hosted {
                         ForEach(storage.volumes ?? []) { VolumeUsageRow(volume: $0) }
+                        TextField(text: Binding(
+                            get: { model.publicStoragePath },
+                            set: { model.editPublicStorage($0, target: target) }
+                        )) {
+                            if model.hasEdits { Text("New folder") } else { folderLabel(details) }
+                        }
+                        .accessibilityIdentifier("storage-folder")
+                        .help(model.publicStoragePath)
+                        .disabled(!model.canEditPublicStorage)
                     }
                     if hosted || model.hasEdits {
                         LabeledContent {
@@ -245,16 +266,6 @@ private struct VMImageSection: View {
                             .disabled(destination.isEmpty || destination == storage.directory.path || model.changingVM)
                         }
                         if let error = model.vmStorageError { ErrorText(error) }
-                    } else {
-                        TextField(text: Binding(
-                            get: { model.publicStoragePath },
-                            set: { model.editPublicStorage($0, target: target) }
-                        )) {
-                            if model.hasEdits { Text("New folder") } else { folderLabel(details) }
-                        }
-                        .accessibilityIdentifier("storage-folder")
-                        .help(model.publicStoragePath)
-                        .disabled(!model.canEditPublicStorage)
                     }
                     if let pending = storage.pending {
                         LabeledContent("New folder") { Text(pending.path).textSelection(.enabled) }.help(pending.path)
