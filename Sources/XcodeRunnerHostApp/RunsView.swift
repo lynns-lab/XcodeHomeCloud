@@ -877,12 +877,9 @@ struct RunsView: View {
             Section("Results") {
                 JobStatusView(job: job, run: nil)
                 if job.task == nil {
-                    HStack {
-                        Button("Run Again…") { present(job.plan) }.disabled(manager.managedBy != nil)
-                        Button("Dismiss") {
-                            jobs.dismiss(job)
-                            if browser.selection == .submitted(.mac(job.id)) { browser.selection = .none }
-                        }
+                    Button("Dismiss") {
+                        jobs.dismiss(job)
+                        if browser.selection == .submitted(.mac(job.id)) { browser.selection = .none }
                     }
                     if let result = browser.results[job.id] { PendingResults(result: result) }
                 }
@@ -981,8 +978,7 @@ struct RunsView: View {
             }
             if !forwarded {
                 let job = jobs.jobs.first { $0.id == run.id }
-                RunResultsView(run: run, submitter: manager.submitterID, job: job, result: browser.results[run.id],
-                               rerun: manager.managedBy == nil ? present : nil)
+                RunResultsView(run: run, submitter: manager.submitterID, job: job, result: browser.results[run.id])
             }
         }.formStyle(.grouped).textSelection(.enabled)
     }

@@ -479,24 +479,24 @@ struct JobStatusView: View {
     let run: HostRun?
     @State private var confirmingCancellation = false
 
+    @ViewBuilder private var transferAction: some View {
+        if job.stage == .receiving {
+            Button("Cancel Transfer…") { confirmingCancellation = true }
+                .confirmationDialog("Discard the incomplete results?", isPresented: $confirmingCancellation) {
+                    Button("Cancel Transfer", role: .destructive) { job.cancelTransfer() }
+                } message: {
+                    Text("The runner has finished. Cancelling the transfer discards the partial download.")
+                }
+        }
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             if let task = job.task {
-                HStack {
-                    if let run, run.state != .running || job.collecting || task.isCancelled {
-                        Text(job.status).fontWeight(.medium)
-                    }
-                    Spacer()
-                    if !job.collecting {
-                        Button("Stop", role: .destructive) { job.stop() }.disabled(task.isCancelled)
-                    } else if job.stage == .receiving {
-                        Button("Cancel Transfer…") { confirmingCancellation = true }
-                            .confirmationDialog("Discard the incomplete results?", isPresented: $confirmingCancellation) {
-                                Button("Cancel Transfer", role: .destructive) { job.cancelTransfer() }
-                            } message: {
-                                Text("The runner has finished. Cancelling the transfer discards the partial download.")
-                            }
-                    }
+                if let run, run.state != .running || job.collecting || task.isCancelled {
+                    LabeledContent(job.status) { transferAction }
+                } else {
+                    transferAction
                 }
             }
             if let issue = job.issue { Text(issue).foregroundStyle(.red) }
@@ -622,7 +622,6 @@ struct RunResultsView: View {
     let submitter: UUID
     let job: DashboardJob?
     let result: RunResults?
-    let rerun: ((RunPlan) -> Void)?
     private var local: LocalRun? { result?.local }
     private var error: String? { result?.error }
 
@@ -634,9 +633,6 @@ struct RunResultsView: View {
             if run.id.dashboard != submitter {
                 Text("Logs and result files stay on \(run.submittingMac(for: submitter)).").foregroundStyle(.secondary)
             } else {
-                if let rerun, let plan = job?.plan ?? local?.plan, job?.task == nil {
-                    Button("Run Again…", systemImage: "arrow.clockwise") { rerun(plan) }
-                }
                 if let job {
                     JobStatusView(job: job, run: run)
                 } else if error == nil, local?.usedCommandLine == true {

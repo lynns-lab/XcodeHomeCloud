@@ -2745,7 +2745,7 @@ struct HostPairingTests {
         #expect(!items.contains(.init("refresh")))
         let separator = try #require(items.firstIndex(of: .init("list-tracking-separator")))
         #expect(items.prefix(separator).suffix(3) == [.init("newRun"), .init("filter"), .init("search")])
-        #expect(items.suffix(from: separator).contains(.init("openRunOnGitHub")))
+        #expect(items.suffix(from: separator).contains([.init("openRunOnGitHub"), .init("stopRun"), .init("runAgain")]))
         #expect(items.last == .init("save-pane"))
         #expect(content.validateMenuItem(DashboardSplitViewController.refreshCommand()))
         search.searchField.stringValue = "Reader"
@@ -3018,6 +3018,44 @@ struct HostPairingTests {
         center.status = .authorized
         await jobs.submit(plan, to: host).task?.value
         #expect(center.posted.map(\.id) == [job.id])
+    }
+
+    @Test func runToolbarFollowsTheDisplayedJob() async throws {
+        _ = NSApplication.shared
+        let manager = PairedMac(pairing: HostPairing(id: UUID(), name: "Manager", key: Data()), hostID: UUID())
+        let pairing = try pairedDashboard(host: manager)
+        let model = DashboardWindowModel(pairing: pairing)
+        let content = DashboardSplitViewController(model: model)
+        let window = DashboardWindow(contentViewController: content)
+        defer {
+            content.viewDidDisappear()
+            window.contentViewController = nil
+            await pairing.shutDown()
+        }
+        let stop = try #require(content.actionItems.first { $0.itemIdentifier == .init("stopRun") })
+        let again = try #require(content.actionItems.first { $0.itemIdentifier == .init("runAgain") })
+        let job = pairing.dashboardJobs.submit(RunPlan(scheme: "Reader"), to: manager)
+        content.openRun(job.id)
+        content.viewDidAppear()
+        #expect(!stop.isHidden && again.isHidden)
+        let task = try #require(job.task)
+        let stopAction = try #require(stop.action)
+        try #require(content.tryToPerform(stopAction, with: stop))
+        #expect(task.isCancelled)
+        await task.value
+        try await waitUntil { stop.isHidden && !again.isHidden }
+
+        content.showRun(job.id)
+        try await waitUntil { model.browser.openedRun == job.id }
+        model.browser.selection = .none
+        let repeatAction = try #require(again.action)
+        try #require(content.tryToPerform(repeatAction, with: again))
+        let sheet = try #require(content.presentedViewControllers?.first as? NSHostingController<NewRunView>)
+        #expect(sheet.rootView.plan.scheme == "Reader")
+        try sheet.rootView.finish(nil)
+        try await waitUntil { window.attachedSheet == nil }
+        content.goBack(nil)
+        try await waitUntil { model.browser.openedRun == nil && stop.isHidden && again.isHidden }
     }
 
     @Test func aPendingSelectionCannotAcknowledgeAJobAfterTheDashboardCloses() async throws {

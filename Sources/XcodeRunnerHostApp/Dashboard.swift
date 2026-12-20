@@ -1012,14 +1012,18 @@ final class DashboardSplitViewController: PaneSplitViewController, NavigationSta
         displayedJob = nil
     }
 
+    private var selectedRunID: HostRun.ID? {
+        guard transitioning == nil, model.shownPane == .runs,
+              let page = navigation?.topViewController as? NSHostingController<RunsView>,
+              page.rootView.browser === model.browser else { return nil }
+        return page.rootView.selectedRunID
+    }
+
     @objc private func updateDisplayedJob(_ notification: Notification? = nil) {
-        let page = navigation?.topViewController as? NSHostingController<RunsView>
-        let selected = page?.rootView.selectedRunID
         guard notification?.name != NSWindow.willBeginSheetNotification,
               let window = viewIfLoaded?.window, window.attachedSheet == nil,
               window.isVisible, !window.isMiniaturized, window.occlusionState.contains(.visible),
-              transitioning == nil, model.shownPane == .runs, page?.rootView.browser === model.browser,
-              let id = selected else {
+              let id = selectedRunID else {
             displayedJob = nil
             return
         }
@@ -1047,6 +1051,8 @@ final class DashboardSplitViewController: PaneSplitViewController, NavigationSta
     private lazy var forward = button("forward", "Forward", "chevron.forward", #selector(goForward), navigation: true)
     private lazy var newRun = button("newRun", "New Run…", "plus", #selector(startRun))
     private lazy var openGitHub = button("openRunOnGitHub", "Open run on GitHub", "arrow.up.forward.square", #selector(openRunOnGitHub))
+    private lazy var stop = button("stopRun", "Stop", "stop.fill", #selector(stopRun))
+    private lazy var rerun = button("runAgain", "Run Again…", "play.fill", #selector(runAgain))
     private lazy var search: NSSearchToolbarItem = {
         let item = NSSearchToolbarItem(itemIdentifier: .init("search"))
         item.label = "Search Runs"
@@ -1080,7 +1086,26 @@ final class DashboardSplitViewController: PaneSplitViewController, NavigationSta
 
     override var navigationItems: [NSToolbarItem] { [back, forward] }
     override var listItems: [NSToolbarItem] { runs == nil ? [] : [newRun, filter, search] }
-    override var actionItems: [NSToolbarItem] { [openGitHub] }
+    override var actionItems: [NSToolbarItem] { [openGitHub, stop, rerun] }
+
+    private var macRunActions: (stop: DashboardJob?, runAgain: RunPlan?) {
+        guard let id = selectedRunID, let manager = model.manager, id.dashboard == manager.submitterID else {
+            return (nil, nil)
+        }
+        let job = pairing.dashboardJobs.jobs.first { $0.id == id }
+        if let job, job.task != nil { return (job.canStop ? job : nil, nil) }
+        guard manager.managedBy == nil else { return (nil, nil) }
+        return (nil, job?.plan ?? model.browser.results[id]?.local?.plan)
+    }
+
+    @objc private func stopRun() {
+        macRunActions.stop?.stop()
+        updateToolbar()
+    }
+
+    @objc private func runAgain() {
+        if let plan = macRunActions.runAgain { presentRun(plan) }
+    }
 
     private var runURL: URL? {
         guard let navigation, let browser = runs else { return nil }
@@ -1109,6 +1134,9 @@ final class DashboardSplitViewController: PaneSplitViewController, NavigationSta
         forward.isNavigational = fullWidth
         updateColumns(showList: !fullWidth)
         openGitHub.isHidden = runURL == nil
+        let actions = macRunActions
+        stop.isHidden = actions.stop == nil
+        rerun.isHidden = actions.runAgain == nil
         newRun.isEnabled = host?.managedBy == nil
         search.isHidden = runs == nil || fullWidth
         let query = runs?.search ?? ""
