@@ -306,7 +306,7 @@ extension HostInstallation {
         }.pathComponents
     }
 
-    private func validateHostedWorkDirectories(storage: Storage) throws {
+    func validateHostedWorkDirectories(storage: Storage) throws {
         _ = try hostedRegistrationBackups(storage: storage)
     }
 

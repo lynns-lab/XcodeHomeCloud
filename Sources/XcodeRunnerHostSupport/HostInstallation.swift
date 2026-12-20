@@ -293,17 +293,17 @@ package struct HostInstallation: Sendable {
     }
 
     @discardableResult
-    @concurrent package func initializeStorage(on volumeUUID: String, at directory: URL) async throws -> Storage? {
+    @concurrent package func initializeStorage(on volumeUUID: String?, at directory: URL?) async throws -> Storage? {
         try await withStorageLock {
-            if let requested = try requestedStorageDirectory() {
-                try Storage(directory: requested).requireMatchingDirectory(directory)
-            }
+            let requested = try requestedStorageDirectory()
+            if let requested, let directory { try Storage(directory: requested).requireMatchingDirectory(directory) }
             if let existing = try storage() {
-                try existing.requireMatchingDirectory(directory)
-                try existing.requireAvailableParent()
+                if let directory { try existing.requireMatchingDirectory(directory) }
                 return nil
             }
-            return try commitStorageDirectory(directory, creatingParent: false, volumeUUID: volumeUUID)
+            return try commitStorageDirectory(directory ?? requested ?? defaultStorageDirectory,
+                                              creatingParent: directory == nil && requested == nil,
+                                              volumeUUID: volumeUUID, initialSetup: true)
         }
     }
 
@@ -350,10 +350,12 @@ package struct HostInstallation: Sendable {
         try withStorageLock { try commitStorageDirectory(directory, creatingParent: false) }
     }
 
-    package func commitStorageDirectory(_ directory: URL, creatingParent: Bool, volumeUUID: String? = nil) throws -> Storage {
+    package func commitStorageDirectory(_ directory: URL, creatingParent: Bool, volumeUUID: String? = nil,
+                                initialSetup: Bool = false) throws -> Storage {
         let requested = Storage(directory: directory, volumeUUID: volumeUUID)
         try requested.prepare(creatingParent: creatingParent)
         let storage = Storage(directory: try requested.directory.resolvingSymlinksInPath().compilerCanonicalURL(), volumeUUID: volumeUUID)
+        if initialSetup { try validateHostedWorkDirectories(storage: storage) }
         try FileManager.default.createDirectory(at: hostRoot, withIntermediateDirectories: true)
         let path = storage.directory.path
         let data = try volumeUUID.map { try JSONEncoder().encode(VolumeSelection(path: path, uuid: $0)) } ?? Data(path.utf8)

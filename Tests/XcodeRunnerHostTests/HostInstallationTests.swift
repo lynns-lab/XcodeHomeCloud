@@ -273,6 +273,9 @@ struct HostInstallationTests {
         await #expect(throws: HostInstallation.ConfigurationError.self) {
             _ = try await pending.initializeStorage(on: uuid, at: directory)
         }
+        let internalSelection = try await installation.initializeStorage(on: nil, at: nil)
+        try installation.discardInitialSelection(#require(internalSelection))
+        #expect(try installation.storage() == nil)
         let initial = try await installation.initializeStorage(on: uuid, at: directory)
         try installation.discardInitialSelection(#require(initial))
         #expect(try installation.storage() == nil)

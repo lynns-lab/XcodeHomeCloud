@@ -167,13 +167,10 @@ final class ThisMacSetup {
     static func runInstaller(on disk: RunnerDisk?) async throws {
         guard let installer else { throw HostSettingsError("This copy of XcodeHomeRunner has no installer.") }
         let installation = HostInstallation()
-        var created: HostInstallation.Storage?
+        let directory = try await disk?.prepare()
+        let created = try await installation.initializeStorage(on: disk?.uuid, at: directory)
         var arguments = [installer.path, Bundle.main.bundleURL.path]
-        if let disk {
-            let directory = try await disk.prepare()
-            created = try await installation.initializeStorage(on: disk.uuid, at: directory)
-            arguments.append(directory.path)
-        }
+        if let directory { arguments.append(directory.path) }
         do {
             let result = try await Subprocess.run(
                 .path("/bin/bash"),

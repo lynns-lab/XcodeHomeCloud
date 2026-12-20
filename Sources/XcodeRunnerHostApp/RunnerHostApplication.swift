@@ -121,6 +121,7 @@ public enum RunnerHostApplication {
                 return
             }
             if let cache = options.deleteObsoleteCompilationCache {
+                let installation = options.installation
                 guard let parent = options.parentProcessID, parent == getppid() else {
                     throw ValidationError("The compilation cache deletion helper requires the service’s process ID.")
                 }
@@ -134,7 +135,7 @@ public enum RunnerHostApplication {
                             let error = NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
                             throw ValidationError("Could not throttle deletion I/O: \(error.localizedDescription)")
                         }
-                        let storage = try HostInstallation().storage()
+                        let storage = try installation.storage()
                         guard let storage, storage.compilationCacheDirectory.path == cache else {
                             throw ValidationError("The active compilation cache changed.")
                         }
@@ -1067,7 +1068,8 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
         while !Task.isCancelled {
             do {
                 let result = try await Subprocess.run(.path(.init(executable.path)),
-                    arguments: ["--delete-obsolete-compilation-cache", cache.path, "--parent-process-id", String(getpid())],
+                    arguments: ["--delete-obsolete-compilation-cache", cache.path, "--parent-process-id", String(getpid()),
+                                "--home-directory", installation.homeDirectory.path],
                     platformOptions: options, output: .discarded, error: .currentStandardError
                 )
                 if !Task.isCancelled, !result.terminationStatus.isSuccess {
