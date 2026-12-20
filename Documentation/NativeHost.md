@@ -30,15 +30,17 @@ A dashboard pairs with one manager at a time. To switch managers, disconnect the
 
 ## Review GitHub Actions
 
-Open **Runs** to see dashboard and CLI submissions alongside the 30 most recent GitHub Actions runs for each selected repository. Filter by source or status, or search by title, repository, branch, commit or event. Select a workflow run to inspect its attempt, jobs and steps. **View job log** opens the job on GitHub.
+Open **Runs** to see dashboard and CLI submissions alongside the 30 most recent GitHub Actions runs for each selected repository. Filter by source or status, or search by title, repository, branch, commit or event. A branch symbol marks a GitHub run. Select it to see the workflow, trigger, branch and status. The attempt number appears on reruns. **Total duration** appears once the job details confirm that the first attempt has finished. It measures the time from run creation to the last job’s finish.
+
+When you open a run, the dashboard selects the first failed job, if any. If another job fails while the run is open, the dashboard keeps your selection. Expand a job to see its steps. In a dependency graph, select a job to see its steps under the job’s name below the graph. The job shows the Mac’s name when the dashboard can identify it. Control-click the job and choose **Copy Runner Name** for the registration name or **View job log** to read the log on GitHub. To open the workflow run, choose **Open run on GitHub** in the detail toolbar.
 
 While the list is open, the dashboard refreshes the selected repositories together. The manager sets a check time for each repository. The dashboard schedules the next refresh for the latest of those times. Results appear together unless a reply takes more than two seconds longer than the first. Late results appear as they arrive. If a request is still pending when the next refresh starts, the dashboard skips that repository for that round.
 
-The bottom of the run list shows the time of the oldest GitHub results and the next scheduled check, when available. The last check time stays visible if the manager goes offline. If a request fails, the dashboard keeps the previous runs and retries that repository on the next refresh. If all requests fail, it retries after 30 seconds. Older managers that send no refresh interval require a manual refresh. Click **GitHub errors** below the list for details. Choose **Try Again** or **View → Refresh** (**⌘R**) to check now.
+If a request for a repository’s runs fails, the dashboard keeps the previous runs and retries that repository on the next refresh. If all requests fail, it retries after 30 seconds. Older managers that send no refresh interval require a manual refresh. Click **GitHub errors** below the list for details. Choose **Try Again** or **View → Refresh** (**⌘R**) to check now.
 
 When you open a run, the dashboard shows the status from the list until the manager reports the status of that attempt. While the details are open, the dashboard checks for job and step updates on the manager’s schedule, even if all visible jobs have finished. If the manager hasn’t scheduled another check, the dashboard checks again when the list shows a new attempt or a change in status or conclusion. Press **⌘R** to check right away.
 
-If the jobs are older than the usual refresh interval, the bottom of the detail column shows when the manager last checked GitHub and when the dashboard expects to check again. If a check fails, the run summary and any previous jobs stay visible. The dashboard retries at the next scheduled check or after 30 seconds if the manager hasn’t set a time. You can also choose **Try Again** or **Open run on GitHub**.
+If a check for job updates fails, the run summary and any previous jobs stay visible. The dashboard retries at the next scheduled check or after 30 seconds if the manager hasn’t set a time. Choose **Try Again** below the jobs to retry immediately.
 
 The manager needs access to the repository with **Actions: Read**. The GitHub token stays on the manager. Runs submitted through **New Run** use the current checkout and appear in **Runs**.
 
@@ -58,13 +60,15 @@ If runs you started in the dashboard are still active when you quit, XcodeHomeRu
 
 XcodeHomeRunner prevents idle sleep on each Mac while it handles a dashboard or CLI run, including the wait for a runner. It also keeps the Mac running a GitHub Actions job awake. The display can still turn off. Closing the lid can put a Mac laptop to sleep and interrupt the run.
 
-A run you submit from this Mac appears at the top of the list until the manager reports it. Select a run in the middle column to see its details on the right. Use the filter beside **+** to narrow the list by status or source. Press **⌘F** to search by project, scheme or Mac in the field at the right end of the toolbar.
+A run you submit from this Mac appears at the top of the list until the manager reports it. Select a run in the middle column to see its details on the right. Use the filter beside **+** to narrow the list by status or source. Press **⌘F** to search by project, scheme or Mac in the toolbar above the list. The terminal symbol marks a Mac run.
 
 To give a Mac run or GitHub Actions workflow more room, double-click it, press Return or choose **Open Run** from its shortcut menu. Use the toolbar arrows or **⌘[** and **⌘]** to go back and forward.
 
 When you return to **Runs** on the same manager, the dashboard keeps your search, filters and selection. If the selected run no longer matches, its details stay open and a message appears below the list. If the manager stops responding, the window keeps the last results. Click the warning at the bottom of the sidebar to read the full error, or choose **Try Again**. If the sidebar is hidden, click the warning in the toolbar to show it.
 
-Open a run to follow its progress. On the Mac where you started the run in the dashboard, choose **Stop** to cancel it or **Run Again…** to review the options and submit the current contents of the checkout. Once the command exits, **Cancel Transfer…** discards an incomplete download after confirmation. Other paired Macs can see the status and timing. Logs, test results and workflow artifacts stay on the submitting Mac.
+Select a Mac run to see the submitting Mac, submission time, status, duration and runner. After the run ends, **Exit code** appears if the code is known and the status is neither **Success** nor **Skipped**. If **Failure** or **Could not complete run** appears with exit code 0, the command succeeded. Check **Results** on the submitting Mac for details. On the Mac where you started the run in the dashboard, choose **Stop** in the detail toolbar to cancel it. Once the command exits, **Cancel Transfer…** beside the download discards the incomplete results after confirmation. **Results** then shows **Transfer stopped**. The command keeps its original status.
+
+When the run and any transfer have ended, choose **Run Again…** in the detail toolbar to review the saved options and submit the current contents of the checkout. Other paired Macs can see the status and timing. Logs, test results and workflow artifacts stay on the submitting Mac.
 
 If you started a run on another Mac, use that Mac to stop it. For a run you started outside the app on this Mac, cancel the CLI command or Swift task that started it. To rerun a CLI command, repeat it in Terminal.
 
@@ -337,12 +341,14 @@ Update the manager and the participating runners together. An older manager cann
 }
 ```
 
-Use the numeric owner ID. Omit `release` for package downloads alone. Set `pypi` to false for releases alone. Drain public jobs and restart the runner service to apply changes to all listeners. For release jobs, prepare a new guest with this version of XcodeHomeRunner. Older guests can still run ordinary builds and download packages.
+Use the same guest template and repository policy on every runner that accepts jobs for this repository. All jobs request `runs-on: xcode-runnerkit-public`. Each job gets a fresh guest and its own GitHub runner identity.
 
-- `xcode-runnerkit-pypi` adds HTTPS access to `pypi.org` and `files.pythonhosted.org`. All public jobs for this repository on this Mac can use these hosts, including PRs. Pin package hashes.
-- `xcode-runnerkit-release` selects a disposable VM capable of release authorization. The label does not grant network access. Give only the release jobs `id-token: write`. Run `xcode-runner host vm authorize-release --signing` as the first step in the protected environment. Run `xcode-runner host vm authorize-release` in the separate upload job without an environment.
+Use the numeric owner ID. Omit `release` for package downloads alone. Set `pypi` to false for releases alone. Drain public jobs and restart the runner service to apply changes to all listeners. Before enabling releases, verify that every guest includes `xcode-runner host vm authorize-release`. A runner with an older guest can pick up a release job and fail at authorization.
 
-The VM runner checks GitHub’s signature, a one-use audience for this VM, both IDs, the configured workflow and branch, and the `workflow_dispatch` event. An approved signing job can reach Apple’s timestamp, notarization and ticket services, including the S3 submission bucket. The guest forwards these connections over loopback so native tools can use them without a network adapter. The upload job gets `uploads.github.com` instead. The runner never stores release keys on the physical Mac.
+- Setting `pypi` to true adds HTTPS access to `pypi.org` and `files.pythonhosted.org`. All public jobs for this repository on this Mac can use these hosts, including PRs. Pin package hashes.
+- The `release` section identifies the workflow that can request additional network access. Give only the release jobs `id-token: write`. Run `xcode-runner host vm authorize-release --signing` as the first step in the protected environment. Run `xcode-runner host vm authorize-release` in the separate upload job without an environment.
+
+The VM runner checks GitHub’s signature, a one-use audience for this VM, both IDs, the configured workflow and branch, and the `workflow_dispatch` event. An approved signing job can reach Apple’s timestamp, notarization and ticket services, including the S3 submission endpoint. The proxy checks the destination hostname and IP address. Other buckets on the same S3 infrastructure may be reachable through that connection. The guest forwards these connections over loopback so native tools can use them without a network adapter. The upload job gets `uploads.github.com` instead. The runner never stores release keys on the physical Mac.
 
 Restrict the signing environment to the configured branch and require approval in GitHub. Keep secrets on the signing step after authorization. GitHub grants environment secrets to the job independently of network authorization. Review every change to the release workflow and its dependencies.
 

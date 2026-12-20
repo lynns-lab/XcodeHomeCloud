@@ -933,8 +933,8 @@ final class DashboardSplitViewController: PaneSplitViewController, NavigationSta
         case .runs:
             let manager = panes.manager
             let browser = model.browser
-            return hosting(RunsList(model: model, manager: manager, browser: browser) { [weak self] id, title in
-                self?.showRun(id, title: title)
+            return hosting(RunsList(model: model, manager: manager, browser: browser) { [weak self] id in
+                self?.showRun(id)
             } showAction: { [weak self] selection in
                 guard let self else { return }
                 let detail = hosting(ActionsView(model: model, manager: manager, page: browser.actionPage(for: selection)))
@@ -987,10 +987,9 @@ final class DashboardSplitViewController: PaneSplitViewController, NavigationSta
         showRuns()
     }
 
-    func showRun(_ id: HostRun.ID, title: String) {
+    func showRun(_ id: HostRun.ID) {
         guard let manager = model.manager, let runs else { return }
         let detail = runsPage(manager: manager, browser: runs, selection: id)
-        detail.title = title
         navigation?.pushViewController(detail, animated: animate)
     }
 
@@ -1034,16 +1033,6 @@ final class DashboardSplitViewController: PaneSplitViewController, NavigationSta
         }
     }
 
-    override var detailTitle: String? {
-        guard let navigation else { return nil }
-        // The stack changes its top page before it accepts Back or Forward again.
-        if transitioning === navigation { return title }
-        if let page = (navigation.topViewController as? NSHostingController<ActionsView>)?.rootView.page {
-            return page.selection.title
-        }
-        return navigation.topViewController?.title
-    }
-
     override func viewWillAppear() {
         super.viewWillAppear()
         updateToolbar()
@@ -1075,14 +1064,18 @@ final class DashboardSplitViewController: PaneSplitViewController, NavigationSta
 
     @objc private func becameActive(_ notification: Notification) { model.becameActive() }
 
+    private var selectedRunID: HostRun.ID? {
+        guard transitioning == nil, model.shownPane == .runs,
+              let page = navigation?.topViewController as? NSHostingController<RunsView>,
+              page.rootView.browser === model.browser else { return nil }
+        return page.rootView.selectedRunID
+    }
+
     @objc private func updateDisplayedJob(_ notification: Notification? = nil) {
-        let page = navigation?.topViewController as? NSHostingController<RunsView>
-        let selected = page?.rootView.selectedRunID
         guard notification?.name != NSWindow.willBeginSheetNotification,
               let window = viewIfLoaded?.window, window.attachedSheet == nil,
               window.isVisible, !window.isMiniaturized, window.occlusionState.contains(.visible),
-              transitioning == nil, model.shownPane == .runs, page?.rootView.browser === model.browser,
-              let id = selected else {
+              let id = selectedRunID else {
             displayedJob = nil
             return
         }
@@ -1110,12 +1103,22 @@ final class DashboardSplitViewController: PaneSplitViewController, NavigationSta
     private lazy var forward = button("forward", "Forward", "chevron.forward", #selector(goForward), priority: .high)
     private lazy var addRunnerItem = button("add-mac", "Add Runner…", "plus", #selector(addRunner))
     private lazy var newRun = button("newRun", "New Run…", "plus", #selector(startRun))
-    private lazy var search: NSSearchToolbarItem = {
-        let item = NSSearchToolbarItem(itemIdentifier: .init("search"))
+    private lazy var openGitHub = button("openRunOnGitHub", "Open run on GitHub", "arrow.up.forward.square", #selector(openRunOnGitHub))
+    private lazy var stop = button("stopRun", "Stop", "stop.fill", #selector(stopRun))
+    private lazy var rerun = button("runAgain", "Run Again…", "play.fill", #selector(runAgain))
+    private lazy var search = searchItem("search", label: "Search Runs")
+    private lazy var repositorySearch = searchItem("repository-search", label: "Search Repositories")
+
+    private func searchItem(_ id: String, label: String) -> NSSearchToolbarItem {
+        let item = NSSearchToolbarItem(itemIdentifier: .init(id))
+        item.label = label
         item.preferredWidthForSearchField = 200
+        item.searchField.placeholderString = label
+        item.searchField.setAccessibilityIdentifier(id)
         item.searchField.delegate = self
         return item
-    }()
+    }
+
     private lazy var filter: NSMenuToolbarItem = {
         let item = NSMenuToolbarItem(itemIdentifier: .init("filter"))
         item.label = "Filter by Status"
@@ -1277,18 +1280,48 @@ final class DashboardSplitViewController: PaneSplitViewController, NavigationSta
     }
 
     override var navigationItems: [NSToolbarItem] { [back, forward] }
-    override var listItems: [NSToolbarItem] { runs == nil ? [] : [newRun, filter] }
+    override var listItems: [NSToolbarItem] { runs == nil ? [] : [newRun, filter, search] }
     override var actionItems: [NSToolbarItem] {
-        [search, ownerFilter, addRepositories, storage, entries, signing, addEntry, paneWarning, addRunnerItem]
+        [openGitHub, stop, rerun, repositorySearch, ownerFilter, addRepositories,
+         storage, entries, signing, addEntry, paneWarning, addRunnerItem]
+    }
+
+    private var macRunActions: (stop: DashboardJob?, runAgain: RunPlan?) {
+        guard let id = selectedRunID, let manager = model.manager, id.dashboard == manager.submitterID else {
+            return (nil, nil)
+        }
+        let job = pairing.dashboardJobs.jobs.first { $0.id == id }
+        if let job, job.task != nil { return (job.canStop ? job : nil, nil) }
+        guard manager.managedBy == nil else { return (nil, nil) }
+        return (nil, job?.plan ?? model.browser.results[id]?.local?.plan)
+    }
+
+    @objc private func stopRun() {
+        macRunActions.stop?.stop()
+        updateToolbar()
+    }
+
+    @objc private func runAgain() {
+        if let plan = macRunActions.runAgain { presentRun(plan) }
+    }
+
+    private var runURL: URL? {
+        guard let navigation, let browser = runs else { return nil }
+        if let workflow = navigation.topViewController as? NSHostingController<ActionsView> {
+            return workflow.rootView.currentSource == nil ? nil : workflow.rootView.page.selection.run.githubURL
+        }
+        guard !navigation.canGoBack, case .run(let id) = browser.selection else { return nil }
+        return browser.actionPages[id]?.selection.run.githubURL
+    }
+
+    @objc private func openRunOnGitHub() {
+        if let url = runURL { NSWorkspace.shared.open(url) }
     }
 
     private func updateToolbar() {
         if let navigation, transitioning === navigation { return }
-        title = detailTitle ?? model.title
         let host = model.manager
-        let workflow = navigation?.topViewController as? NSHostingController<ActionsView>
-        let subtitle = workflow?.rootView.currentSource?.repository.fullName ?? host?.name
-        viewIfLoaded?.window?.subtitle = navigation != nil || model.shownPane == .settings(.runners) ? subtitle ?? "" : ""
+        viewIfLoaded?.window?.subtitle = navigation != nil || model.shownPane == .settings(.runners) ? host?.name ?? "" : ""
         back.isEnabled = navigation?.canGoBack == true
         forward.isEnabled = navigation?.canGoForward == true
         back.isHidden = !back.isEnabled && !forward.isEnabled
@@ -1298,6 +1331,10 @@ final class DashboardSplitViewController: PaneSplitViewController, NavigationSta
         back.isNavigational = fullWidth
         forward.isNavigational = fullWidth
         updateColumns(showList: !fullWidth)
+        openGitHub.isHidden = runURL == nil
+        let actions = macRunActions
+        stop.isHidden = actions.stop == nil
+        rerun.isHidden = actions.runAgain == nil
         addRunnerItem.isHidden = model.shownPane != .settings(.runners)
         addRunnerItem.isEnabled = !addRunnerItem.isHidden && host?.runnerPairing != nil
         newRun.isEnabled = host?.managedBy == nil
@@ -1307,13 +1344,14 @@ final class DashboardSplitViewController: PaneSplitViewController, NavigationSta
         let messages = repositoryPane?.repositoryMessages ?? environmentPane?.environmentMessages ?? []
         paneWarning.isHidden = messages.isEmpty
         paneWarning.toolTip = messages.joined(separator: "\n")
-        search.isHidden = (runs == nil || fullWidth) && repositories == nil
-        let label = repositories == nil ? "Search Runs" : "Search Repositories"
-        search.label = label
-        search.searchField.placeholderString = label
-        search.searchField.setAccessibilityIdentifier(repositories == nil ? nil : "repository-search")
-        let query = repositories?.query ?? runs?.search ?? ""
+        search.isHidden = runs == nil || fullWidth
+        repositorySearch.isHidden = repositories == nil
+        let query = runs?.search ?? ""
         if search.searchField.stringValue != query { search.searchField.stringValue = query }
+        let repositoryQuery = repositories?.query ?? ""
+        if repositorySearch.searchField.stringValue != repositoryQuery {
+            repositorySearch.searchField.stringValue = repositoryQuery
+        }
         let selected = runs?.filter ?? .all
         let source = runs?.source ?? .all
         filter.toolTip = "Filter Runs · \(selected.rawValue) · \(source.rawValue)"
@@ -1328,7 +1366,7 @@ final class DashboardSplitViewController: PaneSplitViewController, NavigationSta
     }
 
     func controlTextDidChange(_ obj: Notification) {
-        if let repositoryPane { repositoryPane.query = search.searchField.stringValue }
+        if let repositoryPane { repositoryPane.query = repositorySearch.searchField.stringValue }
         else { runs?.search = search.searchField.stringValue }
     }
 
@@ -1344,7 +1382,8 @@ final class DashboardSplitViewController: PaneSplitViewController, NavigationSta
         model.refresh()
     }
     @objc private func startRun(_ sender: Any?) { presentRun(RunPlan()) }
-    @objc private func findInPane(_ sender: Any?) { search.beginSearchInteraction() }
+    private var activeSearch: NSSearchToolbarItem { repositoryPane == nil ? search : repositorySearch }
+    @objc private func findInPane(_ sender: Any?) { activeSearch.beginSearchInteraction() }
 
     override func validateMenuItem(_ item: NSMenuItem) -> Bool {
         switch item.action {
@@ -1352,7 +1391,7 @@ final class DashboardSplitViewController: PaneSplitViewController, NavigationSta
         case #selector(goForward): forward.isEnabled
         case #selector(refreshPage): model.manager != nil
         case #selector(startRun): runs != nil && newRun.isEnabled && runSheet == nil
-        case #selector(findInPane): !search.isHidden
+        case #selector(findInPane): !activeSearch.isHidden
         default: super.validateMenuItem(item)
         }
     }

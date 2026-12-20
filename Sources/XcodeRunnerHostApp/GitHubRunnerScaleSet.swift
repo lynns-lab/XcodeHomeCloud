@@ -214,9 +214,10 @@ package struct GitHubRunnerScaleSet: Sendable {
         var updatedLabels: [Label]?
         if let found = existing, found.routingLabels != desiredLabels {
             let url = versioned(sets.appending(path: String(found.id)))
-            let requiresNewQueue = found.routingLabels.subtracting(desiredLabels).contains {
-                PublicRunnerStatus.reservedLabels.contains($0) || RunnerEnvironment.requiresSelectedXcode($0)
-            }
+            let removed = found.routingLabels.subtracting(desiredLabels)
+            // Earlier public queues could also hold jobs assigned by package or release labels.
+            let requiresNewQueue = (!removed.isEmpty && found.routingLabels.contains(PublicRunnerStatus.label))
+                || removed.contains(where: RunnerEnvironment.requiresSelectedXcode)
             let needsReplacement: Bool
             if requiresNewQueue {
                 // Even a successful PATCH would leave this set's earlier assignments in its queue.

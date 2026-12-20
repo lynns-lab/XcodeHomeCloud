@@ -1,9 +1,8 @@
 import Foundation
 
 struct ActionJobLayout {
-    enum Placeholder: String {
-        case notStarted = "Not started"
-        case unmatched = "Jobs not matched"
+    enum Placeholder: Hashable {
+        case notStarted, unmatched
     }
 
     enum Target: Hashable {

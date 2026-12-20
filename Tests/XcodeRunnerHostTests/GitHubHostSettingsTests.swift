@@ -211,6 +211,51 @@ struct GitHubHostSettingsTests {
         #expect(duration("completed", "success", from: end, to: end) == .zero)
     }
 
+    @Test func runDurationUsesTheLastJobOfTheFirstCompletedAttempt() async {
+        let details = ActionDetails()
+        let run = action(7, conclusion: "cancelled")
+        let end = run.createdAt.addingTimeInterval(365)
+        let job = ActionJob(id: 1, name: "Build", status: "completed", conclusion: "cancelled", htmlUrl: nil, steps: nil,
+                            startedAt: run.createdAt.addingTimeInterval(5), completedAt: end)
+        var other = ActionJob(id: 2, name: "Check", status: "completed", conclusion: "success", htmlUrl: nil, steps: nil)
+        await details.watch(attempt: 1) { _ in .actionJobs([job, other], status: "completed") }
+        #expect(details.estimatedDuration(for: run) == nil)
+        other.completedAt = end.addingTimeInterval(-20)
+        await details.watch(attempt: 1) { _ in .actionJobs([job, other]) }
+        #expect(details.estimatedDuration(for: run) == nil)
+        #expect(details.estimatedDuration(for: action(7)) == nil)
+        await details.watch(attempt: 1) { _ in .actionJobs([job, other], status: "completed") }
+        #expect(details.estimatedDuration(for: run) == "6m 5s")
+        await details.watch(attempt: 2) { _ in .actionJobs([job], status: "completed") }
+        #expect(details.estimatedDuration(for: action(7, attempt: 2, conclusion: "success")) == nil)
+    }
+
+    @Test func jobRunnersIdentifyOnlyOneKnownMac() throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let repository = GitHubRepository(id: 1, fullName: "owner/ReaderKitExample")
+        func runner(on mac: String) throws -> (ActionRunner, String) {
+            let folder = RunnerProvisioner.runnerName(hostName: mac, repository: repository, slot: 1)
+            let directory = RunnerDirectory(url: root.appending(path: folder))
+            try FileManager.default.createDirectory(at: directory.url, withIntermediateDirectories: true)
+            try JSONEncoder().encode(["agentName": folder]).write(to: directory.registrationFile)
+            let job = try directory.configureJobRunner(repositoryID: repository.id, labels: [], workloadLabel: nil)
+            let row = RunnerSettingsRow.read(directory, state: .listening)
+            return (ActionRunner(name: mac, pairing: UUID(), runners: [row]), job.name)
+        }
+        let (mini, registration) = try runner(on: "Mac mini for native builds A")
+        let studio = ActionRunner(name: "Studio", pairing: UUID(), runners: [])
+        #expect(ActionRunner.mac(for: registration, in: [mini, studio]) == mini.name)
+        #expect(ActionRunner.mac(for: mini.runners[0].name, in: [mini, studio]) == mini.name)
+        #expect(ActionRunner.mac(for: String(registration.dropLast()), in: [mini, studio]) == nil)
+        #expect(ActionRunner.mac(for: "unknown", in: [mini, studio]) == nil)
+        let vm = PublicRunnerStatus.listenerName(pairing: studio.pairing, slot: 2)
+        #expect(ActionRunner.mac(for: vm, in: [mini, studio]) == "Studio")
+        let (other, otherRegistration) = try runner(on: "Mac mini for native builds B")
+        #expect(ActionRunner.mac(for: registration, in: [mini, other]) == nil)
+        #expect(ActionRunner.mac(for: otherRegistration, in: [mini, other]) == nil)
+    }
+
     @Test func actionDetailsSelectTheFirstFailureThenARunningJobThenTheFirstJob() {
         let queued = ActionJob(id: 1, name: "Deploy", status: "queued", conclusion: nil, htmlUrl: nil, steps: nil)
         let running = ActionJob(id: 2, name: "Test", status: "in_progress", conclusion: nil, htmlUrl: nil, steps: nil)
@@ -231,6 +276,9 @@ struct GitHubHostSettingsTests {
         let failed = ActionJob(id: 3, name: "Test", status: "completed", conclusion: "failure", htmlUrl: nil, steps: nil)
         await details.watch(attempt: 1) { _ in .actionJobs([build, test]) }
         #expect(details.selectedJobID == build.id)
+        details.selectedJobID = nil
+        await details.watch(attempt: 1) { _ in .actionJobs([build, test]) }
+        #expect(details.selectedJobID == nil)
         details.selectedJobID = test.id
         await details.watch(attempt: 1) { _ in .actionJobs([running, failed, build]) }
         #expect(details.selectedJob?.id == test.id)
@@ -367,20 +415,26 @@ struct GitHubHostSettingsTests {
         let details = ActionDetails()
         let running = action(7)
         let updated = action(7, attempt: attempt, conclusion: attempt == 1 ? "success" : nil)
+        let build = ActionJob(id: 1, name: "Build", status: "completed", conclusion: "success", htmlUrl: nil, steps: nil,
+                              completedAt: running.createdAt.addingTimeInterval(20))
+        let test = ActionJob(id: 2, name: "Test", status: "completed", conclusion: "success", htmlUrl: nil, steps: nil,
+                             completedAt: running.createdAt.addingTimeInterval(80))
         let start = Date.now
         var now = start
         var requests: [Date] = []
         await details.watch(attempt: running.runAttempt, now: { now }, sleepUntil: { deadline in
             now.addTimeInterval(3)
             #expect(!details.listChanged(from: running, to: updated))
+            #expect(details.estimatedDuration(for: updated) == nil)
             now = deadline
         }) { number in
             requests.append(now)
             #expect(number == (requests.count == 1 ? 1 : attempt))
-            if requests.count == 1 { return .actionJobs([], status: "in_progress", refreshAfter: 10) }
-            return .actionJobs([], status: "completed", conclusion: "success")
+            if requests.count == 1 { return .actionJobs([build], status: "in_progress", refreshAfter: 10) }
+            return .actionJobs([build, test], status: "completed", conclusion: "success")
         }
         #expect(requests == [start, start.addingTimeInterval(10)])
+        #expect(details.estimatedDuration(for: updated) == (attempt == 1 ? "1m 20s" : nil))
     }
 
     @Test func aManualRefreshDuringAnAutomaticReadKeepsCheckingAfterAFailure() async {
@@ -424,30 +478,20 @@ struct GitHubHostSettingsTests {
                 return reply
             }
             #expect(details.status(fallback: queued).status == status)
-            #expect(details.actionNotice == nil)
         }
         #expect(requests == 3)
     }
 
     @Test(arguments: ["in_progress", "waiting"])
-    func actionDetailsShowTheLastReadDuringAPauseAndKeepJobsOnFailure(status: String) async {
+    func actionDetailsSleepUntilTheScheduledCheckAndKeepJobsOnFailure(status: String) async {
         let details = ActionDetails()
         let job = ActionJob(id: 1, name: "Build", status: status, conclusion: nil, htmlUrl: nil, steps: nil)
         let readAt = Date.now
-        let interval: TimeInterval = status == "in_progress" ? 10 : 30
         let resume = readAt.addingTimeInterval(120)
         var now = readAt
         var requests: [Date] = []
         await details.watch(now: { now }, sleepUntil: { date in
-            if date < resume {
-                #expect(date > readAt.addingTimeInterval(interval))
-                #expect(date < readAt.addingTimeInterval(interval + 1))
-                #expect(details.actionNotice == nil)
-            } else {
-                let last = readAt.formatted(date: .omitted, time: .shortened)
-                let next = date.formatted(date: .omitted, time: .shortened)
-                #expect(details.actionNotice == "GitHub Actions last checked at \(last). Next check at \(next).")
-            }
+            #expect(date == (requests.count == 1 ? resume : resume.addingTimeInterval(30)))
             now = date
         }) { _ in
             requests.append(now)
@@ -464,7 +508,6 @@ struct GitHubHostSettingsTests {
         #expect(requests == [readAt, resume, resume.addingTimeInterval(30)])
         #expect(details.selectedJobID == nil)
         #expect(details.failure == nil)
-        #expect(details.actionNotice == nil)
     }
 
     @Test func anEarlierHistoryRequestKeepsTheSubmittedArchiveSelectedUntilItArrives() {
@@ -504,14 +547,15 @@ struct GitHubHostSettingsTests {
         let item = RunBrowser.Item.github(.init(source: source, run: run))
         #expect(item.row.title == "Update the reader")
         #expect(item.row.workflow == "CI #7")
-        #expect(item.row.context == "feature/reader · pull_request")
-        for query in ["update", "CI #7", "owner/App", "feature/reader", "pull_request", "abcdef123456"] {
+        #expect(item.row.context == "feature/reader")
+        #expect(item.row.trigger == "Pull request")
+        for query in ["update", "Pull request", "CI #7", "owner/App", "feature/reader", "pull_request", "abcdef123456"] {
             #expect(item.matches(query))
         }
         let fallback = RunBrowser.Item.github(.init(source: source, run: action(8)))
         #expect(fallback.row.title == "CI #8")
         #expect(fallback.row.workflow == nil)
-        #expect(fallback.row.context == "abcdef1 · pull_request")
+        #expect(fallback.row.context == "abcdef1")
     }
 
     @MainActor private final class ActionReads {
@@ -738,10 +782,8 @@ struct GitHubHostSettingsTests {
             return .actionRuns([action(7)])
         }
         #expect(browser.nextActionCheck == nil)
-        #expect(browser.oldestActionRead == nil)
         await browser.watchActions(sources) { _ in throw HostSettingsError("Unavailable") }
         #expect(browser.nextActionCheck == nil)
-        #expect(browser.oldestActionRead == nil)
         #expect(browser.history(in: sources).visibleID == .github(sources[0].id, 7))
         #expect(browser.actionErrors(in: sources).count == 2)
         await browser.watchActions(sources) { id in .actionRuns(id == 1 ? [action(8)] : []) }
@@ -837,7 +879,7 @@ struct GitHubHostSettingsTests {
         #expect(browser.nextActionCheck == nil)
     }
 
-    @Test func cachedActionsKeepTheirReadTimeWhenPollingStops() async throws {
+    @Test func cachedActionsRemainAvailableWhenPollingStops() async throws {
         let sources = [actionSources[0]]
         let browser = RunBrowser()
         let reads = ActionReads()
@@ -849,17 +891,16 @@ struct GitHubHostSettingsTests {
         try reads.reply(1, .actionRuns([action(7)], refreshAfter: 600, readAt: readAt))
         try await waitUntil { !browser.loadingActions(in: sources) }
 
-        #expect(browser.oldestActionRead == readAt)
         #expect(browser.nextActionCheck == resume)
         watch.cancel()
         await watch.value
         reads.advance(by: 600)
-        #expect(browser.oldestActionRead == readAt)
+        #expect(browser.history(in: sources).visibleID == .github(sources[0].id, 7))
         #expect(browser.nextActionCheck == nil)
         #expect(reads.requests == [1])
     }
 
-    @Test func repeatedFailuresShowWhenPreviouslyFreshActionsWereReadUntilRecovery() async throws {
+    @Test func repeatedFailuresKeepPreviousActionsUntilRecovery() async throws {
         let sources = [actionSources[0]]
         let browser = RunBrowser()
         let reads = ActionReads()
@@ -869,31 +910,28 @@ struct GitHubHostSettingsTests {
         try await waitUntil { reads.requests.count == 1 }
         try reads.reply(1, .actionRuns([action(7)], refreshAfter: 30, readAt: readAt))
         try await waitUntil { !browser.loadingActions(in: sources) }
-        #expect(browser.oldestActionRead == readAt)
 
         reads.advance(by: 30)
         try await waitUntil { reads.requests.count == 2 }
         try reads.reply(1, .refused("Unavailable"))
         try await waitUntil { !browser.actionErrors(in: sources).isEmpty }
-        #expect(browser.oldestActionRead == readAt)
 
         reads.advance(by: 30)
         try await waitUntil { reads.requests.count == 3 }
         try reads.reply(1, .refused("Unavailable"))
         let retry = reads.now.addingTimeInterval(30)
         try await waitUntil { browser.nextActionCheck == retry }
-        #expect(browser.oldestActionRead == readAt)
         #expect(browser.history(in: sources).visibleID == .github(sources[0].id, 7))
 
         reads.advance(by: 30)
         try await waitUntil { reads.requests.count == 4 }
         try reads.reply(1, .actionRuns([action(8)], refreshAfter: 30, readAt: reads.now))
-        try await waitUntil { browser.oldestActionRead == reads.now }
+        try await waitUntil { browser.history(in: sources).visibleID == .github(sources[0].id, 8) }
         #expect(browser.actionErrors(in: sources).isEmpty)
     }
 
     @Test(arguments: [1, 10])
-    func actionListsKeepTheOldestReadAndNextCheckUntilFreshResultsArrive(repositories: Int) async throws {
+    func actionListsKeepCachedRunsAndScheduleTheNextCheck(repositories: Int) async throws {
         let sources = (1...repositories).map {
             ActionsView.Source(login: "owner", repository: .init(id: $0, fullName: "owner/App\($0)"))
         }
@@ -908,8 +946,7 @@ struct GitHubHostSettingsTests {
         for id in 1...repositories {
             try reads.reply(id, .actionRuns([action(7)], refreshAfter: id == 1 ? 900 : 120, readAt: id == 1 ? readAt : reads.now))
         }
-        try await waitUntil { !browser.loadingActions(in: sources) && browser.oldestActionRead != nil }
-        #expect(browser.oldestActionRead == readAt)
+        try await waitUntil { !browser.loadingActions(in: sources) }
         #expect(browser.nextActionCheck == resume)
         watch.cancel()
         await watch.value
@@ -924,12 +961,12 @@ struct GitHubHostSettingsTests {
         #expect(browser.nextActionCheck == retry)
         reads.advance(by: 30)
         try await waitUntil { reads.requests.count == 3 * repositories }
-        #expect(browser.oldestActionRead == readAt)
+        #expect(browser.history(in: sources).rows.count == repositories)
         for id in 1...repositories {
             try reads.reply(id, .actionRuns([action(8)], refreshAfter: 1, readAt: reads.now.addingTimeInterval(1 - interval)))
         }
-        try await waitUntil { browser.oldestActionRead == reads.now.addingTimeInterval(1 - interval) }
-        #expect(browser.actionErrors(in: sources).isEmpty)
+        try await waitUntil { browser.actionErrors(in: sources).isEmpty }
+        #expect(browser.history(in: sources).rows.count == repositories)
     }
 
     @Test(arguments: [1, 10])
@@ -1168,7 +1205,7 @@ struct GitHubHostSettingsTests {
         guard case .actionJobs(let jobs, "waiting", _, 30, _, let graph?) =
             await model.actions(in: 1, attempt: .init(run: 42, number: nil)) else { throw HostLinkError.unexpectedReply }
         #expect(jobs.map(\.name) == ["Build"])
-        #expect(graph.jobs.isEmpty && graph.notice != nil)
+        #expect(graph.jobs.isEmpty && graph.reason != nil)
         #expect(await transport.requests.count == 4)
     }
 
@@ -1184,7 +1221,7 @@ struct GitHubHostSettingsTests {
         ])
         guard case .actionJobs(_, _, _, _, _, let graph?) = await model.actions(in: 1, attempt: .init(run: 42, number: nil))
         else { throw HostLinkError.unexpectedReply }
-        #expect(graph.jobs.isEmpty && graph.notice != nil)
+        #expect(graph.jobs.isEmpty && graph.reason != nil)
         #expect(await transport.requests.count == 4)
     }
 
