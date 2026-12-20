@@ -4826,13 +4826,17 @@ struct HostPairingTests {
         return tool
     }
 
-    private func git(_ arguments: String..., in directory: URL) throws {
+    /// Runs Git and suspends until it exits. Every test of this suite runs on the main actor, so blocking it for a
+    /// process holds up the replies that the other tests wait for.
+    private func git(_ arguments: String..., in directory: URL) async throws {
         let git = Process()
         git.executableURL = URL(filePath: "/usr/bin/git")
         git.arguments = ["-C", directory.path(percentEncoded: false), "-c", "user.name=Test", "-c", "user.email=test@example.com"] + arguments
         git.standardOutput = FileHandle.nullDevice
+        let exited = AsyncStream<Void>.makeStream()
+        git.terminationHandler = { _ in exited.continuation.finish() }
         try git.run()
-        git.waitUntilExit()
+        for await _ in exited.stream {}
         #expect(git.terminationStatus == 0)
     }
 
@@ -4858,23 +4862,23 @@ struct HostPairingTests {
         let shown = try await pair(dashboard, with: host.management)
         try await waitUntil { host.management.ports[shown.id] != nil }
 
-        return (host, storage, shown, try local(host.management.ports[shown.id]), try makeCheckout(at: root, githubRepository: githubRepository))
+        return (host, storage, shown, try local(host.management.ports[shown.id]), try await makeCheckout(at: root, githubRepository: githubRepository))
     }
 
-    private func makeCheckout(at root: URL, githubRepository: GitHubRepository? = nil) throws -> URL {
+    private func makeCheckout(at root: URL, githubRepository: GitHubRepository? = nil) async throws -> URL {
         let checkout = root.appending(path: "Project")
         try FileManager.default.createDirectory(at: checkout.appending(path: "App"), withIntermediateDirectories: true)
-        try git("init", "--quiet", in: checkout)
+        try await git("init", "--quiet", in: checkout)
         if let githubRepository {
-            try git("remote", "add", "origin", "git@github.com:\(githubRepository.fullName.lowercased()).git", in: checkout)
-            try git("config", "--local", "url.git@fixture-alias:.insteadOf", "git@github.com:", in: checkout)
+            try await git("remote", "add", "origin", "git@github.com:\(githubRepository.fullName.lowercased()).git", in: checkout)
+            try await git("config", "--local", "url.git@fixture-alias:.insteadOf", "git@github.com:", in: checkout)
         }
         for name in ["App/committed", "App/changed", "App/deleted", ".gitignore"] {
             try Data((name == ".gitignore" ? "ignored\n" : "committed\n").utf8).write(to: checkout.appending(path: name))
         }
         try FileManager.default.createSymbolicLink(atPath: checkout.appending(path: "App/link").path(percentEncoded: false), withDestinationPath: "committed")
-        try git("add", ".", in: checkout)
-        try git("commit", "--quiet", "--message", "Files", in: checkout)
+        try await git("add", ".", in: checkout)
+        try await git("commit", "--quiet", "--message", "Files", in: checkout)
         try Data("changed\n".utf8).write(to: checkout.appending(path: "App/changed"))
         try FileManager.default.removeItem(at: checkout.appending(path: "App/deleted"))
         try Data().write(to: checkout.appending(path: "App/untracked"))
@@ -5399,7 +5403,7 @@ struct HostPairingTests {
     func managerSubmitsWithoutPairingWithItself(forward: Bool) async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
-        let directory = try makeCheckout(at: root)
+        let directory = try await makeCheckout(at: root)
         let tool = try operationTool(at: root)
         let store = MemorySecretStore()
         let host = managedMac(named: "Manager", store: store, at: root, operationTool: tool)
@@ -5759,14 +5763,14 @@ struct HostPairingTests {
         let job = output.appending(path: UUID().uuidString)
         try FileManager.default.createDirectory(at: job, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
-        try git("init", "--quiet", in: root)
+        try await git("init", "--quiet", in: root)
         let nested = root.appending(path: "App/XcodeRunnerOutput/" + UUID().uuidString)
         try FileManager.default.createDirectory(at: nested, withIntermediateDirectories: true)
         try Data().write(to: nested.appending(path: "xcodebuild.log"))
         let manifest = nested.appending(path: "Package.swift")
         try Data().write(to: manifest)
         for name in ["workflow.log", "tracked.txt"] { try Data().write(to: job.appending(path: name)) }
-        try git("add", "*.txt", in: root)
+        try await git("add", "*.txt", in: root)
         let link = root.appending(path: UUID().uuidString)
         try FileManager.default.createSymbolicLink(at: link, withDestinationURL: job)
         let sources = root.appending(path: ".results-" + UUID().uuidString)
@@ -5786,9 +5790,9 @@ struct HostPairingTests {
         let manager = FileManager.default
         try manager.createDirectory(at: sources, withIntermediateDirectories: true)
         defer { try? manager.removeItem(at: root) }
-        try git("init", "--quiet", in: root)
+        try await git("init", "--quiet", in: root)
         try Data().write(to: file)
-        try git("add", "Sources/Input.swift", in: root)
+        try await git("add", "Sources/Input.swift", in: root)
         let checkout = try await Checkout.containing(root)
 
         do {
@@ -5817,7 +5821,7 @@ struct HostPairingTests {
         let package = root.appending(path: "Generated/Local Package")
         try FileManager.default.createDirectory(at: package.appending(path: "Empty"), withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
-        try git("init", "--quiet", in: root)
+        try await git("init", "--quiet", in: root)
         try Data("Generated/\nVersion.txt\n".utf8).write(to: root.appending(path: ".gitignore"))
         for path in ["Generated/Unselected", "Generated/Local Package/Package.swift", "Generated/Local Package/.git", "Version.txt"] {
             try Data().write(to: root.appending(path: path))
@@ -5825,7 +5829,7 @@ struct HostPairingTests {
         let tracked = "Generated/Local Package/tracked.swift"
         let renamed = "Generated/Local Package/Tracked.swift"
         try Data().write(to: root.appending(path: tracked))
-        try git("add", "-f", tracked, in: root)
+        try await git("add", "-f", tracked, in: root)
         let intermediate = root.appending(path: "rename-in-progress")
         try FileManager.default.moveItem(at: root.appending(path: tracked), to: intermediate)
         try FileManager.default.moveItem(at: intermediate, to: root.appending(path: renamed))
@@ -5836,7 +5840,7 @@ struct HostPairingTests {
         let renamedDirectory = "Generated/packageFolder"
         try FileManager.default.createDirectory(at: root.appending(path: originalDirectory), withIntermediateDirectories: false)
         try Data().write(to: root.appending(path: originalDirectory + "/Manifest"))
-        try git("add", "-f", originalDirectory + "/Manifest", in: root)
+        try await git("add", "-f", originalDirectory + "/Manifest", in: root)
         try FileManager.default.moveItem(at: root.appending(path: originalDirectory), to: intermediate)
         try FileManager.default.moveItem(at: intermediate, to: root.appending(path: renamedDirectory))
         try Data().write(to: root.appending(path: renamedDirectory + "/Input"))
@@ -5872,7 +5876,7 @@ struct HostPairingTests {
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         }
         defer { try? FileManager.default.removeItem(at: root) }
-        try git("init", "--quiet", in: directory)
+        try await git("init", "--quiet", in: directory)
         try Data().write(to: outside.appending(path: "Input"))
         try FileManager.default.createSymbolicLink(at: directory.appending(path: "External"), withDestinationURL: outside)
         try FileManager.default.createSymbolicLink(at: directory.appending(path: "Alias"), withDestinationURL: generated)
@@ -5957,9 +5961,9 @@ struct HostPairingTests {
         let directory = root.appending(path: "Checkout")
         defer { try? FileManager.default.removeItem(at: root) }
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        try git("init", "--quiet", "-b", "main", in: directory)
-        try git("commit", "--quiet", "--allow-empty", "-m", "Initial", in: directory)
-        try git("remote", "add", "origin", "https://github.com/owner/project.git", in: directory)
+        try await git("init", "--quiet", "-b", "main", in: directory)
+        try await git("commit", "--quiet", "--allow-empty", "-m", "Initial", in: directory)
+        try await git("remote", "add", "origin", "https://github.com/owner/project.git", in: directory)
         try Data("jobs: {test: {runs-on: macOS, steps: []}}\n".utf8).write(to: directory.appending(path: "ci.yml"))
         let checkout = try await Checkout.containing(directory)
 
@@ -6091,7 +6095,7 @@ struct HostPairingTests {
         await host.github.restore()
         host.hostState = .running
         try await host.pool.configureHosted(.init(maximumConcurrentJobs: 1, checkJobs: 1))
-        try git("switch", "-c", "feature", in: directory)
+        try await git("switch", "-c", "feature", in: directory)
         try Data("""
         name: CI
         on: pull_request
@@ -6160,7 +6164,7 @@ struct HostPairingTests {
         let (host, _, shown, endpoint, directory) = try await hostAndCheckout(at: root)
         host.hostState = .running
         try await host.pool.configure(maximumConcurrentJobs: 1)
-        try git("remote", "add", "origin", "https://github.com/owner/project.git", in: directory)
+        try await git("remote", "add", "origin", "https://github.com/owner/project.git", in: directory)
         try Data("""
         on: push
         jobs:
@@ -6225,7 +6229,7 @@ struct HostPairingTests {
         let (host, _, shown, endpoint, directory) = try await hostAndCheckout(at: root)
         host.hostState = .running
         try await host.pool.configure(maximumConcurrentJobs: 1)
-        try git("remote", "add", "origin", "https://github.com/owner/project.git", in: directory)
+        try await git("remote", "add", "origin", "https://github.com/owner/project.git", in: directory)
         try Data("""
         on: [pull_request, push]
         jobs:
@@ -6292,9 +6296,9 @@ struct HostPairingTests {
         let workflows = root.appending(path: ".github/workflows")
         try FileManager.default.createDirectory(at: workflows, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
-        try git("init", "--quiet", "-b", "main", in: root)
-        try git("commit", "--quiet", "--allow-empty", "-m", "Initial", in: root)
-        try git("remote", "add", "origin", "https://github.com/owner/project.git", in: root)
+        try await git("init", "--quiet", "-b", "main", in: root)
+        try await git("commit", "--quiet", "--allow-empty", "-m", "Initial", in: root)
+        try await git("remote", "add", "origin", "https://github.com/owner/project.git", in: root)
         let caller = """
         on: [push, workflow_dispatch]
         env: {URL: https://example.com}
@@ -6360,9 +6364,9 @@ struct HostPairingTests {
         let directory = root.appending(path: "Sources")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
-        try git("init", "--quiet", "-b", "feature", in: root)
-        try git("commit", "--quiet", "--allow-empty", "-m", "Initial", in: root)
-        try git("remote", "add", "origin", "git@github.com:owner/project.git", in: root)
+        try await git("init", "--quiet", "-b", "feature", in: root)
+        try await git("commit", "--quiet", "--allow-empty", "-m", "Initial", in: root)
+        try await git("remote", "add", "origin", "git@github.com:owner/project.git", in: root)
         let workflows = root.appending(path: ".github/workflows")
         try FileManager.default.createDirectory(at: workflows, withIntermediateDirectories: true)
         let shared = "jobs: {test: {runs-on: [macOS, xcode-runnerkit-checks], steps: []}}"
@@ -6891,6 +6895,7 @@ struct HostPairingTests {
         let submission = RemoteOperation.Submission(id: UUID(), requestedAt: Date())
         let selecting = AsyncStream<Void>.makeStream()
         let handshakes = Mutex(0)
+        let retryWindow = Duration.seconds(2)
         let (server, endpoint) = try await listener(key: pairing.symmetricKey, identity: pairing.id.uuidString) { request, reply, next in
             switch request {
             case .operation(.monitorSubmission):
@@ -6906,7 +6911,8 @@ struct HostPairingTests {
                     for await _ in selecting.stream { break }
                     try await reply(.refused("The hold expired."))
                 } else {
-                    _ = try await next()
+                    // Like a manager, keep the hold for as long as the test takes.
+                    while case .operation(.keepalive) = try await next() {}
                 }
             case .operation(.dispatch):
                 try await reply(.operation(.dispatching))
@@ -6914,7 +6920,8 @@ struct HostPairingTests {
                 switch expected {
                 case .holdLost: _ = try await next()
                 case .busy, .dispatchLost, .dispatchInProgress:
-                    try await Task.sleep(for: .seconds(3))
+                    // Outlast the retry window. Had `.dispatching` left its expiry armed, the hold would end before this answer.
+                    try await Task.sleep(for: retryWindow + .seconds(1))
                     if expected == .dispatchLost { throw CancellationError() }
                     try await reply(.operation(expected == .dispatchInProgress ? .dispatchInProgress : .busy))
                 }
@@ -6927,11 +6934,9 @@ struct HostPairingTests {
         let token = try #require(try await hold.connect(submission.id, to: mac, at: endpoint))
         let job = RemoteOperation(repository: "Project", name: "Project", directory: "", command: .xcode(.init(.build)),
                                   submission: submission, submissionHold: token)
-        try #require(hold.canRetryDispatch(for: .seconds(2)))
+        try #require(hold.canRetryDispatch(for: retryWindow))
         let result = await #expect(throws: HostAvailability.self) {
-            try await HostLink.within(.seconds(6)) {
-                try await RemoteOperationClient.exchange(.dispatch(job, allowRuntimeDownload: false), with: mac, at: endpoint, hold: hold) { _, _ in }
-            }
+            try await RemoteOperationClient.exchange(.dispatch(job, allowRuntimeDownload: false), with: mac, at: endpoint, hold: hold) { _, _ in }
         }
         switch expected {
         case .holdLost:
@@ -6939,12 +6944,12 @@ struct HostPairingTests {
         case .dispatchLost, .dispatchInProgress:
             try hold.check()
             guard case .retryDispatch? = result else { throw HostLinkError.unexpectedReply }
-            #expect(!hold.canRetryDispatch(for: .seconds(2)))
+            #expect(!hold.canRetryDispatch(for: retryWindow))
         case .busy:
             try hold.check()
             guard case .busy? = result else { throw HostLinkError.unexpectedReply }
             #expect(handshakes.withLock { $0 } == 2)
-            #expect(hold.canRetryDispatch(for: .seconds(2)))
+            #expect(hold.canRetryDispatch(for: retryWindow))
         }
     }
 
@@ -7223,7 +7228,8 @@ struct HostPairingTests {
 
             let coordinator = try FileHandle(forUpdating: pool.directory.appending(path: "pool.lock"))
             defer { try? coordinator.close() }
-            try #require(flock(coordinator.fileDescriptor, LOCK_EX | LOCK_NB) == 0)
+            // A process that another test starts holds a copy of the lock that `enqueue` released until it runs its program.
+            try await waitUntil { flock(coordinator.fileDescriptor, LOCK_EX | LOCK_NB) == 0 }
 
             await host.refreshPoolStatus()
             guard case .macs(let inventory) = try await HostLink.send(.macs(.listRunners), to: endpoint,
