@@ -45,7 +45,12 @@ struct HostInstallationTests {
             try await store.commit([action: value], expecting: [action], in: scope)
         }
         #expect(try await store.read(action, in: scope) == nil)
-        try await store.commit([action: value, key: bytes], expecting: manifest, in: scope)
+        let invalid = CacheKey(.action, hashing: Data("incomplete".utf8))
+        let first = CompilerManifest(job: .init(run: 10, runner: 1, name: "one"), keys: [invalid])
+        let second = CompilerManifest(job: .init(run: 11, runner: 2, name: "two"), keys: manifest)
+        let skipped = try await store.commit([invalid: Data([1]), action: value, key: bytes], jobs: [first, second], in: scope)
+        #expect(skipped == 1)
+        #expect(try await store.read(invalid, in: scope) == nil)
         #expect(try await store.missing(manifest, in: scope).isEmpty)
         #expect(try await CompilerStore(storage: storage).read(key, in: scope) == bytes)
         let other = CompilerScope(repository: 3, owner: 2, isPublic: false)

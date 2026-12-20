@@ -145,13 +145,39 @@ actor CompilerStore {
         } ?? keys
     }
 
+    private struct Incomplete: Error {}
+
+    /// Normally the batch costs one transaction. Split it only if a contribution cannot be materialized.
+    func commit(_ entries: [CacheKey: Data], jobs: [CompilerManifest], in scope: CompilerScope) throws -> Int {
+        let keys = jobs.reduce(into: Set<CacheKey>()) { $0.formUnion($1.keys) }
+        do {
+            try commit(entries.filter { keys.contains($0.key) }, expecting: keys, in: scope)
+            return 0
+        } catch is Incomplete {
+            if jobs.count == 1 { return 1 }
+            var rejected = 0
+            for job in jobs {
+                try Task.checkCancellation()
+                var values: [CacheKey: Data] = [:]
+                for key in job.keys { values[key] = entries[key] }
+                do { try commit(values, expecting: job.keys, in: scope) }
+                catch is Incomplete { rejected += 1 }
+            }
+            return rejected
+        }
+    }
+
     func commit(_ entries: [CacheKey: Data], expecting manifest: Set<CacheKey>, in scope: CompilerScope) throws {
         guard !entries.isEmpty else { return }
         guard entries.allSatisfy({ manifest.contains($0.key) && $0.key.accepts($0.value) }) else {
-            throw HostSettingsError("Rejected a damaged compiler cache entry.")
+            throw Incomplete()
         }
         var required = manifest
-        for (key, bytes) in entries { required.formUnion(try key.references(in: bytes)) }
+        do {
+            for (key, bytes) in entries { required.formUnion(try key.references(in: bytes)) }
+        } catch {
+            throw Incomplete()
+        }
         try database(scope, write: true) { db in
             try execute(db, "BEGIN IMMEDIATE")
             // SQLite rolls back an unfinished transaction when the connection closes.
@@ -170,7 +196,9 @@ actor CompilerStore {
             try statement(db, "SELECT 1 FROM entries WHERE owner=? AND repository=? AND kind=? AND digest=?") { query in
                 for key in required where entries[key] == nil {
                     try bind(query, scope: scope, key: key)
-                    guard sqlite3_step(query) == SQLITE_ROW else { throw HostSettingsError("The compiler cache rotated during upload.") }
+                    let result = sqlite3_step(query)
+                    if result == SQLITE_DONE { throw Incomplete() }
+                    guard result == SQLITE_ROW else { throw failure(db) }
                 }
             }
             if added > 0 {

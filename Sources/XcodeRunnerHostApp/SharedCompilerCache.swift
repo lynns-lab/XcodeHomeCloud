@@ -152,6 +152,7 @@ actor CompilerJobSession {
     private let open: (@Sendable (Int64) async -> CompilerSession?)?
     private var opening: Task<CompilerSession?, Never>?
     private var disconnected = false
+    private var canUpload = true
     private var ended = false
 
     init(open: @escaping @Sendable (Int64) async -> CompilerSession?) { self.open = open }
@@ -168,10 +169,12 @@ actor CompilerJobSession {
             opening = Task { await open(run) }
         }
         // A slow volume or an API lookup can outlive cancellation. Never make the VM wait for it.
-        let (responses, continuation) = AsyncStream<Data?>.makeStream()
+        let (responses, continuation) = AsyncStream<(Data?, Bool)>.makeStream()
         let task = Task { [opening] in
-            let result = await opening?.value?.handle(message.operation)
-            continuation.yield(result)
+            let session = await opening?.value
+            guard !Task.isCancelled else { return }
+            let result = await session?.handle(message.operation)
+            continuation.yield((result, await session?.acceptsWrites == true))
             continuation.finish()
         }
         let timeout = Task {
@@ -182,20 +185,18 @@ actor CompilerJobSession {
             timeout.cancel()
             task.cancel()
         }
-        for await value in responses { return value }
+        for await (value, writable) in responses {
+            canUpload = canUpload && writable
+            return disconnected || ended ? nil : value
+        }
         disconnected = true
         opening?.cancel()
         SharedCompilerCache.log.notice("Compiler cache timed out. Continuing locally.")
         return nil
     }
 
-    var acceptsWrites: Bool {
-        get async {
-            guard !disconnected, !ended else { return false }
-            guard let opening else { return open != nil }
-            return await opening.value?.acceptsWrites == true
-        }
-    }
+    // This check also runs on concurrent saves. Only the bounded exchange above waits for GitHub.
+    var acceptsWrites: Bool { open != nil && !disconnected && !ended && canUpload }
 
     func finish() async {
         ended = true
@@ -359,8 +360,11 @@ final class SharedCompilerCache {
         let missing = try await store.missing(eligible(), in: scope)
         let entries = try await collect(missing)
         guard paired(), accepts(scope), missing == Set(entries.keys) else { throw HostLinkError.rejected }
-        let approved = eligible()
-        try await store.commit(entries.filter { approved.contains($0.key) }, expecting: approved, in: scope)
+        let jobs = verified.filter { ownsRunner($0.job) }
+        let rejected = try await store.commit(entries, jobs: jobs, in: scope)
+        if rejected > 0 {
+            Self.log.notice("Skipped \(rejected) incomplete compiler cache contributions.")
+        }
     }
 
     private func enqueue(_ scope: CompilerScope, manager: HostPairing?, job: CompilerJobID, values: [CacheKey: Data]) {
