@@ -481,7 +481,7 @@ package struct GitHubRunnerScaleSet: Sendable {
         private var runnerID: Int?
 
         // Zero is a placeholder. Only a UUID or a nonzero request can identify the same job across messages.
-        private struct JobIdentity {
+        private struct JobIdentity: Hashable {
             var job: UUID?
             var request: Int64?
 
@@ -513,6 +513,12 @@ package struct GitHubRunnerScaleSet: Sendable {
 
         // A worker can pick up a different job from the one that prompted admission.
         private var pending = JobIdentity()
+        // A count cannot identify the job. A matching start lets us recognize its completion
+        // but must not suppress pickup checks or override a later runner-specific assignment.
+        private enum ProvisionalOffer { case waiting, launched, matchedStart }
+        private var provisionalOffer: ProvisionalOffer?
+        private var otherRunnerJobs = Set<JobIdentity>()
+        private var awaitingAssignmentIdentity: Bool { pending.isEmpty || provisionalOffer != nil }
         private var workerJob = JobIdentity()
         private(set) var started = false
         private var wasAssigned = false
@@ -599,16 +605,32 @@ package struct GitHubRunnerScaleSet: Sendable {
             self.run = run
         }
 
+        private func identifyAssignment(_ identity: JobIdentity, sameRunner: Bool) {
+            guard !identity.isEmpty else { return }
+            let confirmsStart = provisionalOffer == .matchedStart && pending.matches(identity)
+            pending = identity.supplemented(by: pending)
+            if confirmsStart && !sameRunner { return }
+            provisionalOffer = nil
+            if confirmsStart {
+                workerJob = pending
+                started = true
+            }
+        }
+
         private func observeAssignment(_ assignment: Offer?) async throws {
             let newlyAssigned = !wasAssigned
             wasAssigned = true
+            if isolatedGuest, newlyAssigned, !holdsSlot { provisionalOffer = .waiting }
+            let identity = assignment.map(JobIdentity.init) ?? JobIdentity()
+            if awaitingAssignmentIdentity, let assignment,
+               assignment.runnerId == nil || runnerID == nil || assignment.runnerId == runnerID {
+                identifyAssignment(identity, sameRunner: runnerID != nil && assignment.runnerId == runnerID)
+            }
             guard isolatedGuest, !holdsSlot, let admission else { return }
 
             // The assignment may describe a different job or just one of the offer's identifiers.
             let offer = JobIdentity(job: admission.jobID, request: admission.requestID)
-            let identity = assignment.map(JobIdentity.init) ?? JobIdentity()
-            if newlyAssigned || pending.isEmpty { pending = identity.supplemented(by: offer) }
-            guard let guestWaiter, newlyAssigned || pending.isEmpty || pending.matches(identity) else { return }
+            guard let guestWaiter, newlyAssigned || awaitingAssignmentIdentity || pending.matches(identity) else { return }
             let sameJob = identity.matches(offer)
             let reportedTime = GitHubRunnerScaleSet.serverTime(assignment?.details?.queueTime)
             let queuedAt = reportedTime ?? (sameJob && guestDemand != .assignment ? admission.queuedAt : nil)
@@ -641,17 +663,18 @@ package struct GitHubRunnerScaleSet: Sendable {
                 if assigned != nil || (statistics?.totalAssignedJobs ?? 0) > 0 {
                     try await observeAssignment(assigned)
                 }
-                // A recovered session can learn the candidate after the hook. Only a matching start
-                // can promote an assignment without a runner ID to the worker's job.
-                if pending.isEmpty, let assigned,
-                   assigned.runnerId == nil || runnerID == nil || assigned.runnerId == runnerID {
-                    pending = JobIdentity(assigned)
+                if provisionalOffer != nil, let runnerID {
+                    // A later start or completion may be the first event linking a UUID to its request ID.
+                    for event in events where ["JobAssigned", "JobStarted", "JobCompleted"].contains(event.messageType) {
+                        if let id = event.runnerId, id != runnerID { otherRunnerJobs.insert(JobIdentity(event)) }
+                    }
                 }
                 for event in events where event.messageType == "JobAssigned" {
                     if let id = event.runnerId, let runnerID, id != runnerID { continue }
                     let identity = JobIdentity(event)
                     pending = pending.supplemented(by: identity)
                     let sameRunner = runnerID != nil && event.runnerId == runnerID
+                    if sameRunner, provisionalOffer != nil { identifyAssignment(identity, sameRunner: true) }
                     workerJob = workerJob.supplemented(by: identity.supplemented(by: pending), sameRunner: sameRunner)
                 }
                 for event in events where event.messageType == "JobStarted" {
@@ -661,14 +684,22 @@ package struct GitHubRunnerScaleSet: Sendable {
                     } else {
                         // A completed assignment cannot trigger admission, but may identify a start
                         // batched with its completion when recovering a session from a count alone.
-                        if workerJob.isEmpty, pending.isEmpty, let candidate = events.first(where: {
+                        if workerJob.isEmpty, awaitingAssignmentIdentity, let candidate = events.first(where: {
                             $0.messageType == "JobAssigned" && $0.runnerId == nil && identity.matches(JobIdentity($0))
                         }) {
-                            pending = JobIdentity(candidate)
+                            identifyAssignment(JobIdentity(candidate), sameRunner: false)
                         }
                         guard (workerJob.isEmpty ? pending : workerJob).matches(identity) else { continue }
+                        if let provisionalOffer {
+                            // Registration precedes authorization and delivery of the JIT configuration.
+                            guard provisionalOffer != .waiting else { continue }
+                            pending = identity.supplemented(by: pending)
+                            self.provisionalOffer = .matchedStart
+                            continue
+                        }
                     }
                     if !identity.isEmpty {
+                        provisionalOffer = nil
                         workerJob = identity.supplemented(by: workerJob, sameRunner: event.runnerId != nil).supplemented(by: pending)
                     }
                     started = true
@@ -678,13 +709,17 @@ package struct GitHubRunnerScaleSet: Sendable {
                         guard id == runnerID else { continue }
                     } else {
                         // The start hook alone never authorizes retirement using the original offer.
-                        guard workerJob.matches(JobIdentity(event)) else { continue }
+                        let identity = JobIdentity(event)
+                        if provisionalOffer == .matchedStart {
+                            guard pending.matches(identity),
+                                  !otherRunnerJobs.contains(where: pending.supplemented(by: identity).matches) else { continue }
+                        } else if !workerJob.matches(identity) { continue }
                     }
                     started = true
                     if isolatedGuest { current?.cancel() }
                 }
                 let withdrawn = events.contains { $0.messageType == "JobCompleted" && pending.matches(JobIdentity($0)) }
-                if !started, workerJob.isEmpty, withdrawn { current?.cancel() }
+                if !started, workerJob.isEmpty, provisionalOffer == nil, withdrawn { current?.cancel() }
                 else if !started, !holdsSlot, statistics?.totalAssignedJobs == 0,
                         wasAssigned || statistics?.totalAvailableJobs == 0 { current?.cancel() }
                 return
@@ -820,6 +855,7 @@ package struct GitHubRunnerScaleSet: Sendable {
             }
             startPickupReadIfNeeded()
             try await run(slot, { self.runnerID = $0 }, {
+                if self.provisionalOffer == .waiting { self.provisionalOffer = .launched }
                 self.trace.record(.runnerLaunched) { self.identify(&$0) }
             })
             if !started, !Task.isCancelled, let demand = try await set.currentStatistics(), demand.totalAssignedJobs > 0 {
