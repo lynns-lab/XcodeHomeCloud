@@ -3,16 +3,6 @@ import XcodeRunnerGitHub
 import XcodeRunnerHostProtocol
 import XcodeRunnerHostSupport
 
-extension RepositoryScope {
-    var title: String {
-        switch self {
-        case .privateRunners: "Private Repositories"
-        case .publicRunners: "Public Repositories"
-        case .other: "Other Repositories"
-        }
-    }
-}
-
 /// Apply only the switches changed in this pane, against the manager's latest installation.
 struct RepositoryEdits: Codable, Sendable {
     let scope: RepositoryScope
@@ -20,7 +10,7 @@ struct RepositoryEdits: Codable, Sendable {
     let added: Set<Int>
     let removed: Set<Int>
 
-    func applying(to report: GitHubReport) throws -> Set<Int> {
+    func applying(to report: GitHubReport, selection: Set<Int>? = nil) throws -> Set<Int> {
         if let error = report.configurationReadError { throw HostSettingsError(error) }
         guard report.accountLogin == login, report.managerName == nil else {
             throw HostSettingsError("The GitHub account changed. Review the repositories before saving.")
@@ -29,7 +19,7 @@ struct RepositoryEdits: Codable, Sendable {
         guard added.union(removed).isSubset(of: eligible), added.isDisjoint(with: removed) else {
             throw HostSettingsError("The available repositories changed. Reload and review the selection.")
         }
-        return report.savedRepositoryIDs.union(added).subtracting(removed)
+        return (selection ?? report.savedRepositoryIDs).union(added).subtracting(removed)
     }
 }
 

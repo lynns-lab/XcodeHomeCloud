@@ -867,7 +867,7 @@ final class DashboardSplitViewController: PaneSplitViewController, NavigationSta
             resetOnArrival = false
             return stack
         case .settings(.general): return OverviewViewController(model: panes.general, window: model)
-        case .settings(.repositories(let scope)): return OverviewViewController(model: panes.repositories(scope))
+        case .settings(.repositories(let scope)): return OverviewViewController(model: panes.repositories(scope), window: model)
         case .settings(.mac): return MacViewController(model: panes.mac)
         case .settings(.managedMac(let id)): return MacViewController(model: panes.runner(id))
         }
@@ -1250,9 +1250,15 @@ struct DisconnectHostMenu: View {
     @State private var removal = PairingRemoval()
 
     var body: some View {
-        Menu(!removal.checking ? "Disconnect Manager…" : "Checking runs…") {
-            ForEach(pairing.macs) { mac in
-                Button("\(mac.name) (\(mac.id.uuidString))") { removal.check(mac, in: pairing) }
+        Group {
+            if let host = pairing.dashboardHost {
+                Button("Disconnect Manager…", role: .destructive) { removal.check(host, in: pairing) }
+            } else {
+                Menu("Disconnect Manager…") {
+                    ForEach(pairing.macs) { mac in
+                        Button("\(mac.name) (\(mac.id.uuidString))") { removal.check(mac, in: pairing) }
+                    }
+                }
             }
         }
         .disabled(removal.checking || pairing.isDisconnectingLegacyHost)

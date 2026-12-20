@@ -173,7 +173,7 @@ Upgrade the manager and its managed runners together. Native listeners cannot ac
 
 1. On the manager or a paired dashboard, open **General → GitHub** and choose **Connect GitHub…**. Enter the code from the app on GitHub’s device page.
 2. Choose **Add Organization…** in **General** for an organization. For a personal account, open **Private Repositories** or **Public Repositories** in the sidebar and choose **Add Repositories on GitHub…**. Install the [XcodeHomeRunner GitHub App](https://github.com/apps/xcodehomerunner) and select the repositories. An organization owner may need to approve the installation.
-3. Open **Private Repositories** or **Public Repositories**, reload the list, select repositories and choose **Save**. Each list saves its own changes. Select a Mac under **Runners** to change that Mac’s settings. Managing runners requires repository administration access.
+3. Open **Private Repositories** or **Public Repositories**, reload the list, select repositories and choose **Save**. Each list saves its own changes. **Private Repositories** also lists internal repositories and those with unverified visibility under **Other Repositories**. You can select them to view runs, but they cannot register runners. Select a Mac under **Runners** to change that Mac’s settings. Managing runners requires repository administration access.
 
 ### Configure a workflow
 

@@ -590,11 +590,6 @@ final class PairedMacs: MacList {
         Set([dashboardHost?.id, grantedHost?.id, dashboardJobs.localService?.hostID].compactMap { $0 })
     }
 
-    var managedHostPairingMessage: String? {
-        guard let grant = grantedHost, let host = macs.first(where: { $0.hostID == grant.hostID }) else { return nil }
-        return "\(host.name) also manages this Mac, so you can still see the group after you disconnect this pairing."
-    }
-
     func continuingAccess(afterRemoving id: UUID) -> String? {
         guard let grant = grantedHost, mac(id)?.hostID == grant.hostID else { return nil }
         return "This Mac will still show the group through management. Results from this pairing will no longer appear here."
@@ -1676,8 +1671,25 @@ final class PairedMacs: MacList {
     func reloadRepositories(of id: HostPairing.ID) async { await changeGitHub(.reloadRepositories, of: id) }
 
     /// Sends explicit edits, or asks the manager to retry registration against its current saved selection.
-    func applyRepositorySelection(_ selection: RepositoryEdits?, of id: HostPairing.ID) async {
-        await changeGitHub(selection.map(GitHubRequest.editRepositories) ?? .retryPrivateRunnerRegistration, of: id)
+    func applyRepositorySelection(_ edits: [RepositoryEdits], of id: HostPairing.ID) async {
+        guard edits.count > 1 else {
+            await changeGitHub(edits.first.map(GitHubRequest.editRepositories) ?? .retryPrivateRunnerRegistration, of: id)
+            return
+        }
+        // The manager acknowledges each scope before it finishes registering runners. On one connection
+        // it finishes that work before reading the next edit. Keep each acknowledgment if a later edit fails.
+        await changeGitHub(of: id) { mac, settings in
+            guard let endpoint = endpoints[id] else { throw notFound(mac) }
+            if let mismatch = advertisedMismatches[id] { throw HostLinkError.incompatible(mismatch) }
+            try await HostLink.exchange(
+                with: endpoint, key: mac.pairing.symmetricKey, identity: id.uuidString, version: version
+            ) { @MainActor link in
+                for edit in edits {
+                    let report = try await link.request(.github(.editRepositories(edit))).githubReport()
+                    settings.show(report)
+                }
+            }
+        }
     }
 
     /// Opens the page that chooses the repositories of the manager's GitHub App, in this Mac's browser.
@@ -1689,6 +1701,15 @@ final class PairedMacs: MacList {
     /// Sends a change to a manager's GitHub settings and shows the settings that the manager answers with.
     @discardableResult
     private func changeGitHub(_ request: GitHubRequest, of id: HostPairing.ID) async -> GitHubReport? {
+        await changeGitHub(of: id) { mac, settings in
+            settings.show(try await requestGitHub(request, from: mac))
+        }
+    }
+
+    @discardableResult
+    private func changeGitHub(
+        of id: HostPairing.ID, _ change: (PairedMac, PairedMacSettings) async throws -> Void
+    ) async -> GitHubReport? {
         guard let mac = mac(id), let settings = settings[id], !settings.isChangingGitHub else { return nil }
         settings.isChangingGitHub = true
         settings.beginChange()
@@ -1697,10 +1718,9 @@ final class PairedMacs: MacList {
             settings.endChange()
         }
         do {
-            let report = try await requestGitHub(request, from: mac)
+            try await change(mac, settings)
             settings.githubError = nil
-            settings.show(report)
-            return report
+            return settings.github
         } catch {
             settings.githubError = PairedMacSettings.changeFailure(error, on: mac.name)
             return nil

@@ -1933,7 +1933,7 @@ struct GitHubHostSettingsTests {
         #expect(try Data(contentsOf: record) == unreadable)
         let message = try #require(model.report.configurationReadError)
         let settings = HostSettingsModel(installation: installation, github: model, installedXcodes: { [] })
-        let pane = OverviewModel(manager: .local(settings), scope: .privateRunners, addMac: {})
+        let pane = OverviewModel(manager: .local(settings), pane: .repositories(.privateRunners))
         pane.selection = [choice.id]
         #expect(!pane.canSave)
         pane.revert()
@@ -1962,10 +1962,19 @@ struct GitHubHostSettingsTests {
         #expect(report.savedRepositoryIDs == [saved.id])
         #expect(model.selectedRepositoryIDs == [saved.id])
         #expect(report.updating([choice.id], from: failed) == [saved.id])
+        #expect(pane.selection == [saved.id])
         pane.selection = [choice.id]
         #expect(pane.canSave)
-        try model.saveSelection(edits.applying(to: report))
-        expected.repositories.append(choice)
+        pane.revert()
+        #expect(pane.selection == [saved.id])
+        model.storageIsReady = false
+        pane.selection = [choice.id]
+        pane.save()
+        try await waitUntil { !pane.isSaving && !model.isSavingSelection }
+        #expect(!pane.hasEdits)
+        expected.repositories = [choice]
+        expected.viewOnly = []
+        expected.unlinkedRepositories = [saved, removed]
         #expect(try GitHubHostConfiguration.load(from: record) == expected)
     }
 

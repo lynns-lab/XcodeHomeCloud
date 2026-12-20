@@ -366,7 +366,12 @@ final class MacPaneModel: PaneSaving {
         return RunnerSetting.allCases.filter { fields.contains($0) && !isSaving($0) }
     }
 
-    var showsSave: Bool { publicVM?.details?.storage != nil || report != nil }
+    var showsSave: Bool {
+        guard isOnline else { return false }
+        guard let vm = publicVM else { return report != nil }
+        guard let storage = vm.details?.storage else { return false }
+        return vm.target != nil && vm.state != .offline && storage.pending == nil
+    }
     var canSave: Bool { isOnline && (publicVM != nil ? canEditPublicStorage && hasEdits : !fieldsToSave.isEmpty) }
 
     var hasEdits: Bool {

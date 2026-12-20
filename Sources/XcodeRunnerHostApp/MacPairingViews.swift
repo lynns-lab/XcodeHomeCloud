@@ -23,16 +23,7 @@ struct MacRoleRows: View {
             } message: {
                 Text(management.stopManagementConsequence)
             }
-        if let manager = management.manager {
-            LabeledContent("Managed by") {
-                Text(manager.name)
-                if let mismatch = management.versionMismatches[manager.id] {
-                    StatusDetails(title: "Update required", messages: [
-                        "\(mismatch.explanation(of: manager.name, for: .thisMac)) Until then, \(manager.name) cannot manage this Mac."
-                    ])
-                }
-            }
-        } else if let window = management.pairingWindow, window.role == .manager {
+        if let window = management.pairingWindow, window.role == .manager {
             PairingWindowRows(management: management, window: window)
         } else if managedMacCount > 0 {
             Text("Remove \(managedMacCount == 1 ? "the managed runner" : "all \(managedMacCount) managed runners") before turning off Manager.")

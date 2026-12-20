@@ -82,7 +82,7 @@ final class WindowPanes {
     var localRunner: UUID?
     private let localPane: MacPaneModel?
     private let selectPage: @MainActor (DashboardPage) -> Void
-    @ObservationIgnored private var repositories: [RepositoryScope: OverviewModel] = [:]
+    @ObservationIgnored private var repositories: [RepositoryPane: OverviewModel] = [:]
     @ObservationIgnored private var runners: [UUID: MacPaneModel] = [:]
     @ObservationIgnored private var activity: MacPaneModel?
     private let rotation = RefreshTask()
@@ -130,15 +130,14 @@ final class WindowPanes {
         self.localPane = localPane
         selectPage = select
         mac = manager.macPane(local: localPane) { select(.runs) }
-        general = OverviewModel(manager: manager, addMac: addRunner)
-        environments = OverviewModel(manager: manager, addMac: {})
-        environments.editsEnvironment = true
+        general = OverviewModel(manager: manager, pane: .general, addMac: addRunner)
+        environments = OverviewModel(manager: manager, pane: .environments)
         environments.showRunners = { select(.settings(.runners)) }
     }
 
-    func repositories(_ scope: RepositoryScope) -> OverviewModel {
+    func repositories(_ scope: RepositoryPane) -> OverviewModel {
         if let model = repositories[scope] { return model }
-        let model = OverviewModel(manager: manager, scope: scope, addMac: {})
+        let model = OverviewModel(manager: manager, pane: .repositories(scope))
         model.showRunners = { [selectPage] in selectPage(.settings(.runners)) }
         repositories[scope] = model
         return model
@@ -214,7 +213,7 @@ private struct SaveProgress: View {
     let saving: (any PaneSaving)?
 
     var body: some View {
-        if let progress = saving?.saveProgress {
+        if let saving, saving.showsSave, let progress = saving.saveProgress {
             ProgressView(value: progress.total > 1 ? Double(progress.completed) : nil, total: Double(progress.total))
                 .progressViewStyle(.linear)
                 .controlSize(.mini)
@@ -463,11 +462,12 @@ class PaneSplitViewController: NSSplitViewController, NSToolbarDelegate, NSMenuI
     }
 
     private func updateSaveItemStyle() {
-        let canSave = saving?.canSave == true
-        saveItem.isHidden = saving?.showsSave != true
+        let showsSave = saving?.showsSave == true
+        let canSave = showsSave && saving?.canSave == true
+        saveItem.isHidden = !showsSave
         saveItem.isEnabled = canSave
         saveItem.style = canSave ? .prominent : .plain
-        revertItem.isHidden = saving?.hasEdits != true || saving?.isSaving == true
+        revertItem.isHidden = !showsSave || saving?.hasEdits != true || saving?.isSaving == true
     }
 
     static func saveCommand() -> NSMenuItem { .init(title: "Save", action: #selector(savePane), keyEquivalent: "s") }

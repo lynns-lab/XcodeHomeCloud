@@ -607,9 +607,11 @@ final class GitHubHostSettings {
         return messages.isEmpty ? nil : messages.joined(separator: "\n")
     }
 
-    func applyRepositorySelection(_ edits: RepositoryEdits?) {
+    func applyRepositorySelection(_ edits: [RepositoryEdits]) {
         do {
-            try beginSelectionUpdate(edits?.applying(to: report))
+            let current = report
+            let selection = try edits.reduce(current.savedRepositoryIDs) { try $1.applying(to: current, selection: $0) }
+            try beginSelectionUpdate(edits.isEmpty ? nil : selection)
             Task { await synchronizeSavedSelection() }
         } catch { errorMessage = "Could not save the repository selection: \(error.localizedDescription)" }
     }
