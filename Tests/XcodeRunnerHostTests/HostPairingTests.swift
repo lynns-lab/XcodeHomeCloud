@@ -7070,13 +7070,13 @@ struct HostPairingTests {
         #expect(selected != key(options + ["--only-testing=Tests", "--", "-testPlan", "Other"]))
         #expect(!String(decoding: try JSONEncoder().encode(selected), as: UTF8.self).contains("secret"))
 
-        func workflow(_ path: String, event: String, sha: String) -> JobDurations.Job {
+        func workflow(_ path: String, event: String, sha: String, ref: String = "refs/heads/main") -> JobDurations.Job {
             let invocation = WorkflowInvocation(file: path, event: event, repository: "org/project", sha: sha,
-                                                ref: "refs/heads/main", base: "main", definition: "", localWorkflows: [:], routingLabels: [])
+                                                ref: ref, base: "main", definition: "", localWorkflows: [:], routingLabels: [])
             return RemoteOperation(repository: "checkout", name: "folder", directory: "", command: .workflow(invocation)).durationKey
         }
         let build = workflow("ci.yml", event: "push", sha: "a")
-        #expect(build == workflow("ci.yml", event: "push", sha: "b"))
+        #expect(build == workflow("ci.yml", event: "push", sha: "b", ref: "refs/pull/1/merge"))
         #expect(build != workflow("other/ci.yml", event: "push", sha: "a"))
         #expect(build != workflow("ci.yml", event: "pull_request", sha: "a"))
     }

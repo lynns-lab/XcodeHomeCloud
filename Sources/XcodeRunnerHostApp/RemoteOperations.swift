@@ -1894,10 +1894,9 @@ extension RemoteOperation {
             return .direct(repository: githubRepository?.lowercased() ?? repository, directory: directory,
                            action: build.action.rawValue, options: build.durationOptions)
         case .workflow(let workflow):
-            // A detached checkout can have the revision itself as its ref.
-            let ref = workflow.ref == workflow.sha ? "" : workflow.ref
+            // As with builds, the branch is not part of the job. Each pull request would otherwise start unmeasured.
             return .direct(repository: workflow.repository.lowercased(), directory: "", action: "workflow",
-                           options: [workflow.file, workflow.event, ref, workflow.base])
+                           options: [workflow.file, workflow.event])
         }
     }
 }

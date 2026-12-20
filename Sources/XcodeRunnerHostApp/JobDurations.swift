@@ -22,7 +22,9 @@ final class JobDurations {
             let times = seconds.isEmpty ? ratios : seconds
             let fastest = runners.compactMap { times[$0?.id ?? manager] }.min() ?? 0
             // Preserve the rotation among ties, including Macs with no basis for comparison.
-            return runners.sorted { (times[$0?.id ?? manager] ?? fastest) < (times[$1?.id ?? manager] ?? fastest) }
+            return runners.enumerated().sorted {
+                (times[$0.element?.id ?? manager] ?? fastest, $0.offset) < (times[$1.element?.id ?? manager] ?? fastest, $1.offset)
+            }.map(\.element)
         }
     }
 
