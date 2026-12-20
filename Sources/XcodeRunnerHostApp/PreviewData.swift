@@ -32,7 +32,9 @@ enum HostPreview {
         run: ActionRun(id: 42, name: "CI", displayTitle: "Check the release build", runNumber: 42, runAttempt: 1,
                        event: "push", headBranch: "main", headSha: "abc1234", status: "completed", conclusion: "failure",
                        createdAt: Date(timeIntervalSince1970: 1_800_000_000),
-                       htmlUrl: URL(string: "https://github.com/example/App/actions/runs/42")!)
+                       htmlUrl: URL(string: "https://github.com/example/App/actions/runs/42")!,
+                       runStartedAt: Date(timeIntervalSince1970: 1_800_000_000),
+                       updatedAt: Date(timeIntervalSince1970: 1_800_000_228), actor: .init(login: "example"))
     )
 
     static func actionDetails() -> ActionDetails {

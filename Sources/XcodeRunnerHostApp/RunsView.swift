@@ -440,7 +440,8 @@ final class RunBrowser {
                 let run = action.run
                 let workflow = run.title == (run.name ?? "Workflow") ? nil : action.title
                 return Row(status: action.status.title, title: workflow == nil ? action.title : run.title,
-                           repository: action.source.repository.fullName, workflow: workflow, trigger: run.trigger, context: run.ref)
+                           repository: action.source.repository.fullName, workflow: workflow, trigger: run.trigger,
+                           context: run.ref, duration: run.duration)
             }
         }
 
