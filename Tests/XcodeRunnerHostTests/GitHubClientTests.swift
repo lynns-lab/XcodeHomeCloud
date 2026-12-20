@@ -930,8 +930,6 @@ struct GitHubClientTests {
         let policy = try JSONDecoder().decode(VMNetworkPolicy.self, from: Data("""
         {"ownerID":42,"pypi":true,"release":{"workflow":"release.yml","branch":"main","environment":"release-signing"}}
         """.utf8))
-        #expect(policy.labels(releaseCapable: false) == ["xcode-runnerkit-pypi"])
-        #expect(policy.labels(releaseCapable: true) == ["xcode-runnerkit-pypi", "xcode-runnerkit-release"])
         let key = try _RSA.Signing.PrivateKey(keySize: .bits2048)
         let publicKey = try key.publicKey.getKeyPrimitives()
         func encoded(_ data: Data) -> String {
