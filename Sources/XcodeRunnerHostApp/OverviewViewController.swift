@@ -293,75 +293,126 @@ struct EnvironmentsList: View {
 }
 
 struct EnvironmentsView: View {
-    let model: OverviewModel
+    @Bindable var model: OverviewModel
 
     var body: some View {
-        VStack(alignment: .leading) {
-            if model.waitingForSettings {
-                ContentUnavailableView("Waiting for \(model.manager.name)", systemImage: "network")
-            } else if let manager = model.github?.managerName {
-                ContentUnavailableView("Managed by \(manager)", systemImage: "desktopcomputer",
-                    description: Text("Edit shared settings on \(manager)."))
-            } else if case .repository(let id) = model.selectedEnvironment, let environment = model.repositoryEnvironment,
-                      environment.login == model.github?.accountLogin, environment.repository.id == id,
-                      model.environmentRepositories.contains(environment.repository) {
+        Group {
+            if let manager = model.github?.managerName {
+                ContentUnavailableView("Managed by \(manager)", systemImage: "desktopcomputer")
+            } else if let environment = model.selectedRepositoryEnvironment {
                 RepositoryEnvironmentView(model: model, environment: environment)
                     .id(ObjectIdentifier(environment))
             } else if case .shared(let kind) = model.selectedEnvironment, model.jobOptions != nil {
                 JobOptionsSection(model: model, kind: kind).id(kind)
-            } else if model.connection == nil && model.jobOptionsError == nil {
-                ContentUnavailableView("No shared settings", systemImage: "key",
-                    description: Text("Choose a category on the manager."))
+            } else if !model.waitingForSettings && model.connection == nil {
+                if case .shared = model.selectedEnvironment {
+                    ContentUnavailableView("Shared Settings Unavailable", systemImage: "key")
+                } else if model.selectedEnvironment == nil {
+                    ContentUnavailableView("Select an Environment", systemImage: "key")
+                }
             }
-            if let error = model.jobOptionsError { ErrorText(error) }
         }
         .disabled(model.connection != nil)
-        .padding().frame(maxWidth: .infinity, maxHeight: .infinity)
+        .alert(model.environmentMessages.first ?? "", isPresented: $model.showingIssue) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(model.environmentMessages.dropFirst().joined(separator: "\n\n"))
+        }
+    }
+}
+
+struct EnvironmentRowActions: View {
+    let editLabel: String
+    let confirmation: String
+    let edit: () -> Void
+    let remove: () -> Void
+    @State private var confirming = false
+
+    var body: some View {
+        ControlGroup {
+            Button(editLabel, systemImage: "pencil", action: edit).help(editLabel)
+            Button("Delete…", systemImage: "trash", role: .destructive) { confirming = true }
+                .help("Delete…")
+        }
+        .labelStyle(.iconOnly)
+        .controlSize(.small)
+        .confirmationDialog(confirmation, isPresented: $confirming, titleVisibility: .visible) {
+            Button("Delete", role: .destructive, action: remove)
+        }
     }
 }
 
 private struct JobOptionsSection: View {
-    let model: OverviewModel
+    @Bindable var model: OverviewModel
     let kind: HostJobOptions.Kind
-    private var selection: HostJobOptions.Entry.ID? {
-        get { model.selectedEntries[kind] }
-        nonmutating set { model.selectedEntries[kind] = newValue }
-    }
 
     var body: some View {
         let rows = Binding(get: { model[jobOptions: kind] }, set: { model[jobOptions: kind] = $0 })
-        VStack(alignment: .leading, spacing: 8) {
-            Text(kind == .buildSettings ? "Build Settings" : "Environment Variables").font(.title2.bold())
-            Text("Shared by the manager and its runners. Use only nonsecret values.").foregroundStyle(.secondary)
-            VStack(alignment: .leading, spacing: 4) {
-                Table(rows, selection: Binding(get: { selection }, set: { selection = $0 })) {
-                    TableColumn("Enabled") { entry in
-                        Toggle("Enabled", isOn: entry.isEnabled)
-                            .toggleStyle(.checkbox).labelsHidden()
-                    }
-                    .width(56)
-                    TableColumn("Name") { entry in
-                        TextField("Name", text: entry.name).textFieldStyle(.plain)
-                    }
-                    TableColumn("Value") { entry in
-                        TextField("Value", text: entry.value).textFieldStyle(.plain)
-                    }
-                }
-                HStack {
-                    Button("Add", systemImage: "plus") {
-                        let entry = HostJobOptions.Entry()
-                        rows.wrappedValue.append(entry)
-                        selection = entry.id
-                    }
-                    Button("Remove", systemImage: "minus") {
-                        rows.wrappedValue.removeAll { $0.id == selection }
-                        selection = nil
-                    }
-                    .disabled(selection == nil)
-                }
-                .labelStyle(.iconOnly)
+        Table(rows) {
+            TableColumn("Enabled") { entry in
+                Toggle("Enabled", isOn: entry.isEnabled)
+                    .toggleStyle(.checkbox).labelsHidden()
             }
-            .disabled(model.isSavingJobOptions)
+            .width(56)
+            TableColumn("Name") { entry in Text(entry.wrappedValue.name).lineLimit(1) }
+                .width(min: 54, ideal: 76)
+            TableColumn("Value") { entry in Text(entry.wrappedValue.value).lineLimit(1).textSelection(.enabled) }
+                .width(min: 48, ideal: 68)
+            TableColumn("") { entry in
+                let option = entry.wrappedValue
+                EnvironmentRowActions(editLabel: "Edit…", confirmation: "Delete \(option.name) from \(model.environmentTitle)?") {
+                    model.editingOption = option
+                } remove: {
+                    rows.wrappedValue.removeAll { $0.id == option.id }
+                }
+            }
+            .width(48)
+        }
+        .disabled(model.isSavingJobOptions)
+        .overlay {
+            if rows.wrappedValue.isEmpty {
+                ContentUnavailableView("No \(model.environmentTitle)", systemImage: kind == .buildSettings ? "hammer" : "terminal")
+            }
+        }
+        .safeAreaBar(edge: .bottom, alignment: .leading) {
+            Text("Use only nonsecret values.").foregroundStyle(.secondary).padding()
+        }
+        .sheet(item: $model.editingOption) { entry in
+            JobOptionEditor(entry: entry, kind: kind, rows: rows)
+        }
+    }
+}
+
+private struct JobOptionEditor: View {
+    @State var entry: HostJobOptions.Entry
+    let kind: HostJobOptions.Kind
+    @Binding var rows: [HostJobOptions.Entry]
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        let index = rows.firstIndex { $0.id == entry.id }
+        Form {
+            Section {
+                TextField("Name", text: $entry.name)
+                TextField("Value", text: $entry.value, axis: .vertical).lineLimit(1...6)
+            } header: {
+                let name = kind == .buildSettings ? "Build Setting" : "Environment Variable"
+                Text(index == nil ? "Add " + name : "Edit " + name)
+            }
+        }
+        .formStyle(.grouped)
+        .frame(width: 420, height: 148)
+        .toolbar {
+            ToolbarItem(placement: .cancellationAction) {
+                Button("Cancel") { dismiss() }
+            }
+            ToolbarItem(placement: .confirmationAction) {
+                Button("Done") {
+                    if let index { rows[index] = entry }
+                    else { rows.append(entry) }
+                    dismiss()
+                }
+            }
         }
     }
 }

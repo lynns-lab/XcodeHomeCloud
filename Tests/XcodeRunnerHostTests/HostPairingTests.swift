@@ -1457,6 +1457,13 @@ struct HostPairingTests {
         window.pane = .settings(.environments)
         #expect(window.panes?.environments.selectedEnvironment == .shared(.environment))
         #expect(window.runnerSamples?.first?.id == mac.id)
+        let value = HostJobOptions.Entry(name: "REGION", value: "local")
+        let draft = HostJobOptions.Entry(name: "SWIFT_VERSION", value: "6.0")
+        panes.environments[jobOptions: .buildSettings] = [draft]
+        _ = try manager.installation.parameters.update([.environment: [value]])
+        window.refresh()
+        #expect(panes.environments[jobOptions: .environment] == [value])
+        #expect(panes.environments[jobOptions: .buildSettings] == [draft])
         window.stop()
         #expect(window.runnerSamples?.isEmpty == true)
     }
@@ -2747,7 +2754,7 @@ struct HostPairingTests {
         try await waitUntil { content.title == run.title }
 
         model.pane = .settings(.environments)
-        try await waitUntil { content.title == "Environments" }
+        try await waitUntil { content.title == "Build Settings" }
         let detail = try #require(content.splitViewItems.last?.viewController)
         #expect(content.splitViewItems.map(\.behavior) == [.sidebar, .contentList, .default])
         let environments = try #require(detail.children.first as? EnvironmentsController)
@@ -2757,6 +2764,7 @@ struct HostPairingTests {
         model.pane = .settings(.environments)
         try await waitUntil { detail.children.first === environments }
         #expect(environments.rootView.model.selectedEnvironment == .shared(.environment))
+        #expect(content.title == "Environment Variables")
         #expect(content.splitViewItems.first?.bottomAlignedAccessoryViewControllers.count == 1)
         content.openRun(run.id)
         try await waitUntil { content.title == "Runs" }
@@ -5167,6 +5175,7 @@ struct HostPairingTests {
         window.start()
         try await waitUntil { environments.repositoryEnvironment?.entries?.loaded == true }
         #expect(closedPanes.environments.repositoryEnvironment == nil)
+        #expect(window.title == repository.fullName)
         let detail = try #require(environments.repositoryEnvironment)
         detail.kind = .variable
         try await waitUntil { detail.entries?.entries.first?.value == "test-region" }

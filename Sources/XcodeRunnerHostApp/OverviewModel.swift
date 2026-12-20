@@ -198,12 +198,44 @@ final class OverviewModel: PaneSaving {
     }
 
     var selectedEnvironment: EnvironmentSelection? = .shared(.buildSettings)
-    var selectedEntries: [HostJobOptions.Kind: HostJobOptions.Entry.ID] = [:]
+    var editingOption: HostJobOptions.Entry?
     private(set) var repositoryEnvironment: RepositoryEnvironmentModel?
 
     var environmentRepositories: [GitHubRepository] {
         guard let github else { return [] }
         return github.environmentRepositories(in: .privateRunners) + github.environmentRepositories(in: .publicRunners)
+    }
+
+    var environmentTitle: String {
+        switch selectedEnvironment {
+        case .shared(.buildSettings): "Build Settings"
+        case .shared(.environment): "Environment Variables"
+        case .repository(let id): environmentRepositories.first { $0.id == id }?.fullName ?? "Environments"
+        case nil: "Environments"
+        }
+    }
+
+    var selectedRepositoryEnvironment: RepositoryEnvironmentModel? {
+        guard case .repository(let id) = selectedEnvironment, let current = repositoryEnvironment,
+              current.repository.id == id, current.login == github?.accountLogin,
+              environmentRepositories.contains(current.repository) else { return nil }
+        return current
+    }
+
+    var environmentMessages: [String] {
+        if let current = selectedRepositoryEnvironment {
+            return [current.actions ? current.scopeError : nil, current.entries?.error].compactMap { $0 }
+        }
+        guard case .shared = selectedEnvironment, let jobOptionsError else { return [] }
+        return [jobOptionsError]
+    }
+
+    func addEnvironmentEntry() {
+        switch selectedEnvironment {
+        case .shared: editingOption = HostJobOptions.Entry()
+        case .repository: selectedRepositoryEnvironment?.entries?.editing = RepositoryEntry(name: "")
+        case nil: break
+        }
     }
 
     func updateEnvironment(visible: Bool, refresh: Bool = false) {

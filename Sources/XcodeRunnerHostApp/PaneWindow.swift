@@ -166,7 +166,9 @@ final class WindowPanes {
     func refresh(_ pane: HostPane?) {
         switch pane {
         case .repositories: needsRepositoryRefresh = true
-        case .environments: environments.updateEnvironment(visible: true, refresh: true)
+        case .environments:
+            if case .shared = environments.selectedEnvironment { manager.localSettings?.refreshJobOptions() }
+            else { environments.updateEnvironment(visible: true, refresh: true) }
         default: break
         }
     }
@@ -475,7 +477,8 @@ class PaneSplitViewController: NSSplitViewController, NSToolbarDelegate, NSMenuI
     private func updateSidebarItems() {
         // When the sidebar is closed the window controls share the list's toolbar section.
         let collapsed = splitViewItems[0].isCollapsed
-        viewIfLoaded?.window?.titleVisibility = splitViewItems.count == 3 && collapsed ? .hidden : .visible
+        let hideTitle = splitViewItems.count == 3 && collapsed && model.shownPane != .settings(.environments)
+        viewIfLoaded?.window?.titleVisibility = hideTitle ? .hidden : .visible
         showIssue.isHidden = !collapsed || status.isHidden
         showIssue.toolTip = model.noticePairing.removalNotice ?? model.issues.first
     }

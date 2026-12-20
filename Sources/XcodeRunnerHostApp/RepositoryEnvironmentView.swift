@@ -4,7 +4,7 @@ import SecretsManagerKit
 import SwiftUI
 import XcodeRunnerHostProtocol
 
-private extension RepositoryKeyKind {
+extension RepositoryKeyKind {
     var title: String { self == .secret ? "Secrets" : "Variables" }
     var singular: String { self == .secret ? "Secret" : "Variable" }
 }
@@ -13,6 +13,7 @@ private extension RepositoryKeyKind {
 final class RepositoryEnvironmentModel {
     let repository: GitHubRepository
     let login: String
+    var signing: SigningModel?
     var github = false
     var kind = RepositoryKeyKind.secret
     var environment: String?
@@ -67,46 +68,21 @@ struct RepositoryEnvironmentView: View {
     let model: OverviewModel
     @Bindable var environment: RepositoryEnvironmentModel
     private var repository: GitHubRepository { environment.repository }
-    @State private var signing: SigningModel?
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text(repository.fullName).font(.title2.bold()).textSelection(.enabled)
-            if repository.allowsNativeRunner {
-                Picker("Storage", selection: $environment.github) {
-                    Text("XcodeHomeRunner").tag(false)
-                    Text("GitHub Actions").tag(true)
-                }.pickerStyle(.segmented)
-            }
-            if environment.actions {
-                Picker("GitHub Actions", selection: $environment.environment) {
-                    Text("Repository").tag(String?.none)
-                    ForEach(environment.environments, id: \.self) {
-                        Text("Environment · " + $0).tag(Optional($0)).disabled(environment.scopeError != nil)
+        if let entries = environment.entries {
+            RepositoryEntriesView(model: model, data: entries)
+                .id(ObjectIdentifier(entries))
+                .safeAreaBar(edge: .bottom, alignment: .leading) {
+                    if !environment.actions {
+                        Text("Saved in the Keychain on \(model.manager.mac.object).")
+                            .foregroundStyle(.secondary).padding()
                     }
                 }
-                if let scopeError = environment.scopeError { ErrorText(scopeError) }
-                Text("Uses GitHub CLI on this Mac. These values are for workflows running on GitHub Actions.")
-                    .foregroundStyle(.secondary)
-            } else {
-                Text("Saved in the Keychain on \(model.manager.mac.object). Select this repository in New Run or pass --repository-environment \(repository.fullName) to the CLI.")
-                    .foregroundStyle(.secondary).textSelection(.enabled)
-            }
-            Picker("Entries", selection: $environment.kind) {
-                ForEach(RepositoryKeyKind.allCases, id: \.self) { Text($0.title) }
-            }.pickerStyle(.segmented).labelsHidden()
-            if let entries = environment.entries {
-                RepositoryEntriesView(model: model, data: entries).id(ObjectIdentifier(entries))
-            }
-            if repository.allowsNativeRunner {
-                Divider()
-                HStack {
-                    Button("Signing & TestFlight…", systemImage: "signature") { signing = SigningModel() }
-                    Text("Only for iOS releases").foregroundStyle(.secondary)
+                .sheet(item: $environment.signing) {
+                    RepositorySigningView(model: model, repository: repository, signing: $0)
                 }
-            }
         }
-        .sheet(item: $signing) { RepositorySigningView(model: model, repository: repository, signing: $0) }
     }
 }
 
@@ -117,9 +93,10 @@ final class RepositoryEntriesModel {
     let github: GitHubActionsEnvironment?
     var scope: String? { github?.environment }
     var selection: String?
+    var editing: RepositoryEntry?
     private(set) var entries: [RepositoryEntry] = []
     private var saving = false
-    var busy: Bool { read.isRunning || saving }
+    var busy: Bool { isLoading || saving }
     var isLoading: Bool { read.isRunning && !loaded && entries.isEmpty && error == nil }
     private(set) var loaded = false
     var canEditEntries: Bool { loaded && !busy }
@@ -190,55 +167,37 @@ private struct RepositoryEntriesView: View {
         if data.github == nil { return "XcodeHomeRunner · " + model.manager.mac.object }
         return "GitHub Actions · " + (data.scope.map { "Environment · " + $0 } ?? "Repository")
     }
-    @State private var editing: RepositoryEntry?
-    @State private var removing = false
-
-    private var selected: RepositoryEntry? {
-        guard data.canEditEntries else { return nil }
-        return data.entries.first { $0.name == data.selection }
-    }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Table(data.entries, selection: $data.selection) {
-                TableColumn("Name") { entry in
-                    Label(entry.name, systemImage: kind == .secret ? "key" : "textformat")
-                        .font(.body.monospaced())
-                }
-                TableColumn("Value") { entry in
-                    if kind == .secret { Text("Hidden").foregroundStyle(.secondary) }
-                    else { Text(entry.value ?? "").lineLimit(1).textSelection(.enabled) }
-                }
+        Table(data.entries, selection: $data.selection) {
+            TableColumn("Name") { entry in Text(entry.name).font(.body.monospaced()).lineLimit(1) }
+                .width(min: 80, ideal: 114)
+            if kind == .variable {
+                TableColumn("Value") { entry in Text(entry.value ?? "").lineLimit(1).textSelection(.enabled) }
+                    .width(min: 48, ideal: 95)
             }
-            .overlay {
-                if data.isLoading { ProgressView().controlSize(.small) }
-                else if data.loaded && data.entries.isEmpty && data.error == nil {
-                    ContentUnavailableView("No \(kind.title)", systemImage: kind == .secret ? "key" : "textformat",
-                                           description: Text(destination))
-                }
-            }
-            if let error = data.error { ErrorText(error) }
-            HStack {
-                Button("Add \(kind.singular)…", systemImage: "plus") { editing = .init(name: "", value: nil) }
-                Button(kind == .secret ? "Replace…" : "Edit…") { editing = selected }.disabled(selected == nil)
-                Button("Delete…", role: .destructive) { removing = true }.disabled(selected == nil)
-                    .confirmationDialog("Delete \(data.selection ?? "") from \(destination) for \(repository.fullName)?",
-                                        isPresented: $removing, titleVisibility: .visible) {
-                        if let selected {
-                            Button("Delete", role: .destructive) {
-                                Task {
-                                    do { try await data.change(.remove(selected.name), using: model) }
-                                    catch { data.error = error.localizedDescription }
-                                }
-                            }
-                        }
+            TableColumn("") { entry in
+                EnvironmentRowActions(
+                    editLabel: kind == .secret ? "Replace…" : "Edit…",
+                    confirmation: "Delete \(entry.name) from \(destination) for \(repository.fullName)?"
+                ) {
+                    data.editing = entry
+                } remove: {
+                    Task {
+                        do { try await data.change(.remove(entry.name), using: model) }
+                        catch { data.error = error.localizedDescription }
                     }
-                Spacer()
-                Button("Refresh", systemImage: "arrow.clockwise") { data.refresh(using: model) }.labelStyle(.iconOnly)
+                }
+                .disabled(!data.canEditEntries)
             }
-            .disabled(data.busy)
+            .width(48)
         }
-        .sheet(item: $editing) { entry in
+        .overlay {
+            if data.loaded && data.entries.isEmpty && data.error == nil {
+                ContentUnavailableView("No \(kind.title)", systemImage: kind == .secret ? "key" : "textformat")
+            }
+        }
+        .sheet(item: $data.editing) { entry in
             RepositoryEntryEditor(repository: repository.fullName, destination: destination, kind: kind,
                                   entry: entry, onGitHub: data.github != nil) { try await data.change($0, using: model) }
         }
@@ -259,11 +218,10 @@ private struct RepositoryEntryEditor: View {
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text(entry.name.isEmpty ? "Add \(kind.singular)" : "Update \(kind.singular)").font(.title2.bold())
-            Text(repository).font(.headline)
-            LabeledContent("Storage", value: destination)
-            Form {
+        Form {
+            Section {
+                LabeledContent("Repository", value: repository)
+                LabeledContent("Storage", value: destination)
                 TextField("Name", text: $name, prompt: Text("API_KEY")).disabled(!entry.name.isEmpty)
                 if kind == .secret {
                     SecureField("Value", text: $value, prompt: Text("New secret"))
@@ -276,19 +234,24 @@ private struct RepositoryEntryEditor: View {
                 } else {
                     TextField("Value", text: $value, axis: .vertical).lineLimit(1...6)
                 }
+            } header: {
+                if entry.name.isEmpty { Text("Add \(kind.singular)") }
+                else { Text(kind == .secret ? "Replace Secret" : "Edit Variable") }
+            } footer: {
+                if onGitHub && (value.utf8.last == 10 || value.utf8.last == 13) {
+                    Label("GitHub CLI removes trailing line breaks when saving.", systemImage: "exclamationmark.triangle")
+                        .foregroundStyle(.orange)
+                }
+                if let error { ErrorText(error) }
             }
-            if kind == .secret {
-                Text("The saved value cannot be shown. Saving replaces it only in the selected storage.")
-                    .font(.callout).foregroundStyle(.secondary)
+        }
+        .formStyle(.grouped)
+        .frame(width: 460, height: 300)
+        .toolbar {
+            ToolbarItem(placement: .cancellationAction) {
+                Button("Cancel") { dismiss() }
             }
-            if onGitHub && (value.utf8.last == 10 || value.utf8.last == 13) {
-                Label("GitHub CLI removes trailing line breaks when saving.", systemImage: "exclamationmark.triangle")
-                    .foregroundStyle(.orange)
-            }
-            if let error { ErrorText(error) }
-            HStack {
-                Spacer()
-                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+            ToolbarItem(placement: .confirmationAction) {
                 Button("Save") {
                     busy = true
                     Task {
@@ -298,22 +261,21 @@ private struct RepositoryEntryEditor: View {
                             dismiss()
                         } catch { self.error = error.localizedDescription }
                     }
-                }.keyboardShortcut(.defaultAction).disabled(name.isEmpty || value.isEmpty)
+                }.disabled(name.isEmpty || value.isEmpty)
             }
         }
         .disabled(busy).interactiveDismissDisabled(busy)
-        .padding(24).frame(width: 460)
         .onAppear { name = entry.name; value = entry.value ?? "" }
     }
 }
 
 @MainActor @Observable
-private final class SigningModel: Identifiable {
+final class SigningModel: Identifiable {
     var remote: DistributionReport?
     var error: String?
-    let read = RefreshTask()
+    private let read = RefreshTask()
 
-    func start(_ model: OverviewModel) {
+    init(_ model: OverviewModel) {
         read.start { [weak self] in
             do {
                 guard model.localManager == nil else { return }
@@ -341,8 +303,6 @@ private struct RepositorySigningView: View {
                             remote: signing.remote?.environments.first { $0.id == repository.id }) { request in
                     signing.remote = try await model.manager.distribution(request)
                 }
-            } else if signing.read.isRunning {
-                ProgressView()
             }
             Spacer()
             HStack {
@@ -351,7 +311,5 @@ private struct RepositorySigningView: View {
             }
         }
         .padding().frame(width: 500, height: 470)
-        .onAppear { signing.start(model) }
-        .onDisappear { signing.read.stop() }
     }
 }
