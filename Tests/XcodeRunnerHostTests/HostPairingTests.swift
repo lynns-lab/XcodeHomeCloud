@@ -5470,9 +5470,13 @@ struct HostPairingTests {
         #expect(report.runs.first?.id == job.id)
         var previous = try #require(report.runs.first)
         previous.finishedAt = nil
+        previous.exitCode = nil
         previous.state = .running
         browser.show(RunReport(runs: [previous]), selectionAtRequest: pending.selection)
         browser.failure = "Offline"
+        let stale = browser.history(in: [], jobs: jobs.jobs, submitter: shown.id)
+        #expect(stale.current?.row.status == "Failed (exit 3)")
+        #expect(stale.inProgress.isEmpty)
         let retained = browser.runnerHistory(jobs: jobs.jobs)
         #expect(retained.warning == nil)
         #expect(retained.runs.isEmpty && browser.report?.runs.first?.id == job.id)
