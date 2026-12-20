@@ -4392,6 +4392,7 @@ struct HostPairingTests {
             await dashboard.checkStatus(of: shown.id, at: hostEndpoint)
             #expect(model.sidebarGroups.compactMap(\.title) == ["Repositories", "Runners"])
             #expect(managed.runnerStatus(of: mac.listed).publicVM?.state == state)
+            #expect(model.inventory(for: shown.id)?.last?.publicVM?.availability == state.rawValue)
             #expect(model.sidebarGroups.last?.rows.last?.status == nil)
             #expect(model.shownPane == .settings(.managedMac(mac.id)))
             #expect(pane.publicVM?.repository == repository.fullName)

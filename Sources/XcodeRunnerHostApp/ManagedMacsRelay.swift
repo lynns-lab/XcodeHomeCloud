@@ -133,7 +133,8 @@ struct PublicRunnerStatus: Codable, Equatable, Sendable {
     }
 
     var availability: String? {
-        guard let count = details?.vmCount, state != .offline else { return nil }
+        guard state != .offline else { return nil }
+        guard let count = details?.vmCount else { return state.rawValue }
         if count == 0 { return "Off" }
         if details?.isPaused == true { return "Paused" }
         return "\(readyCount) of \(count) ready"
