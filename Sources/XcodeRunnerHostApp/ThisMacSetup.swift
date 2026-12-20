@@ -163,15 +163,10 @@ final class ThisMacSetup {
     }
 
     /// Runs the installer in this app, which copies the app to the person's Applications folder, writes the service's
-    /// LaunchAgent, and starts the service. It needs no administrator.
+    /// LaunchAgent, and starts the service.
     static func runInstaller(on disk: RunnerDisk?) async throws {
         guard let installer else { throw HostSettingsError("This copy of XcodeHomeRunner has no installer.") }
-        let installation = HostInstallation()
-        let directory = try await disk?.prepare()
-        let created = try await installation.initializeStorage(on: disk?.uuid, at: directory)
-        var arguments = [installer.path, Bundle.main.bundleURL.path]
-        if let directory { arguments.append(directory.path) }
-        do {
+        func run(_ arguments: [String]) async throws {
             let result = try await Subprocess.run(
                 .path("/bin/bash"),
                 arguments: .init(arguments),
@@ -181,6 +176,16 @@ final class ThisMacSetup {
                 let reason = result.standardError.trimmingCharacters(in: .whitespacesAndNewlines)
                 throw HostSettingsError("The installer failed\(reason.isEmpty ? "." : ": \(reason)")")
             }
+        }
+        let app = Bundle.main.bundleURL.path
+        try await run([installer.path, "--verify-app", app])
+        let installation = HostInstallation()
+        let directory = try await disk?.prepare()
+        let created = try await installation.initializeStorage(on: disk?.uuid, at: directory)
+        var arguments = [installer.path, app]
+        if let directory { arguments.append(directory.path) }
+        do {
+            try await run(arguments)
         } catch {
             if let created, !HostControl.runsHost {
                 let failure = error

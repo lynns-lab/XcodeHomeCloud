@@ -1123,6 +1123,8 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
         try Task.checkCancellation()
         // The service of a removed runner stopped above, so its folder is no longer in use.
         for directory in removed where runners[directory.url] == nil {
+            try await requireJobStorage()
+            guard try directory.isRemoved() else { continue }
             try FileManager.default.removeItem(at: directory.url)
             print("Removed \(directory.name).")
         }

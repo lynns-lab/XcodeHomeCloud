@@ -26,6 +26,8 @@ extension HostInstallation {
                 // A request can be saved while the selected disk is offline. Migration repeats the check at launch.
                 if try active.volumeUUID == nil || migrationItemExists(at: active.directory) {
                     _ = try migrationSources(from: active, to: Storage(directory: physical))
+                } else {
+                    try validateDestination(Storage(directory: physical), from: active)
                 }
             }
             try Data(physical.path(percentEncoded: false).utf8).write(to: requestedStorageRecord, options: .atomic)
@@ -117,16 +119,13 @@ extension HostInstallation {
     }
 
     // Check the selection without touching runner data. Re-read the sources at launch before copying them.
-    private func migrationSources(from source: Storage, to target: Storage) throws -> (
-        registrations: [RegistrationBackup], directories: [URL?], runnerWorkCopies: [(name: String, source: URL)]
-    ) {
+    private func validateDestination(_ target: Storage, from source: Storage) throws {
         for name in MigrationJournal.directoryNames {
             let destination = target.directory.appending(path: name)
             if try migrationItemExists(at: destination) {
                 throw StorageMigrationError("The chosen folder already contains \(name). Choose a different folder so existing files are preserved.")
             }
         }
-        let registrations = try hostedRegistrationBackups(storage: source, changingStorage: true)
         // Runners stay in their folder when the storage changes. A target that shares a runner folder with
         // earlier storage would leave the service with runners it cannot start, so refuse it before the commit.
         let targetRunners = runnersRoot(for: target)
@@ -137,6 +136,13 @@ extension HostInstallation {
                         + "Remove them before choosing this folder. \(error.localizedDescription)")
             }
         }
+    }
+
+    private func migrationSources(from source: Storage, to target: Storage) throws -> (
+        registrations: [RegistrationBackup], directories: [URL?], runnerWorkCopies: [(name: String, source: URL)]
+    ) {
+        try validateDestination(target, from: source)
+        let registrations = try hostedRegistrationBackups(storage: source, changingStorage: true)
         let physicalSources = try MigrationJournal.directoryNames.map { name in
             try copySource(at: source.directory.appending(path: name))?.directory
         }
