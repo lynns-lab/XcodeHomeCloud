@@ -345,7 +345,7 @@ struct HostSettingsTests {
                 details: .init(cpuCount: 6, memoryBytes: 1024, volumeFreeBytes: nil, guest: nil,
                                hostSample: sampler.sample(), isPaused: true, vmCount: 1, hosted: true))
             let mac = RunnerMacStatus(name: "Mini", slots: slots, publicVM: draining)
-            #expect(mac.publicVM?.availability == "0 of 1 ready")
+            #expect(mac.publicVM?.availability == "Paused")
             try await RunnerWorkload.macOS.pool(in: pool).withSlot {}
             try await RunnerWorkload.checks.pool(in: pool).withSlot {}
             try slot.consume(7)
@@ -381,8 +381,11 @@ struct HostSettingsTests {
         let target = try #require(settings.publicVM?.target)
         try await settings.changeVM(.setPaused(true), target: target)
         #expect(!settings.isPaused && controls.shouldDrain)
+        #expect(settings.publicVM?.availability == "Paused")
         settings.setPaused(true)
+        #expect(settings.runnerSlots.runnerDetail == "Paused")
         settings.setPaused(false)
+        #expect(settings.runnerSlots.runnerDetail == nil)
         #expect(controls.shouldDrain)
         let restarted = PublicRunnerControls(installation: settings.installation)
         restarted.attach(to: settings, count: 2)
@@ -925,10 +928,13 @@ struct HostSettingsTests {
         let host = model(at: root)
         let pool = host.pool
         try await pool.configure(maximumConcurrentJobs: 2)
+        host.storageDidBecomeAvailable(try host.installation.initializeStorage(at: root.appending(path: "Active")))
+        host.hostState = .running
         let older = try await pool.enqueue(requestedAt: Date())
-        let slots = RunnerSlots(pool: try await pool.status(), poolError: nil, storageError: nil)
+        let slots = await host.readRunnerSlots()
         #expect(slots == RunnerSlots(state: "available", available: 1, limit: 2, active: 0, waiting: 1))
         #expect(slots.activity == "0 running · 1 waiting")
+        #expect(slots.runnerDetail == "0 of 2 in use · 1 waiting")
         let spare = try #require(try await pool.reserveAvailableSlot())
         try await spare.withDescriptor { _ in
             let next = try #require(try await pool.reserve(older))
@@ -936,6 +942,7 @@ struct HostSettingsTests {
                 await host.refreshPoolStatus()
                 let usage = await host.poolStatus?.usage
                 #expect(usage == "2 in use")
+                #expect(await host.readRunnerSlots().runnerDetail == "2 of 2 in use")
             }
         }
     }

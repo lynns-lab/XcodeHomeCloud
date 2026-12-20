@@ -21,6 +21,18 @@ struct RunnersView: View {
     }
 }
 
+extension RunnerSlots {
+    var runnerDetail: String? {
+        var parts: [String] = []
+        if state == "paused" { parts.append("Paused") }
+        if workloads == nil, let active, let limit, let waiting {
+            parts.append("\(active) of \(limit) in use")
+            if waiting > 0 { parts.append("\(waiting) waiting") }
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+}
+
 extension RunnerSlots.Workload {
     var capacity: String {
         let slots = limit == 0 ? "Off" : "\(active + (sharedVMJobs ?? 0)) of \(limit)"
@@ -39,13 +51,14 @@ private struct RunnerTable: View {
             TableColumn("Runner") { mac in
                 let activity = mac.id.map { model.runnerActivity($0, sample: mac, managed: manager.managedMacs) }
                     ?? manager.activity(sample: mac)
-                if let status = activity.sidebarStatus, let warning = status.warning,
-                   mac.id != nil || model.connectionFailure == nil {
-                    LabeledContent(mac.name) {
+                LabeledContent(mac.name) {
+                    if let detail = mac.slots.runnerDetail {
+                        Text(detail).foregroundStyle(.secondary).monospacedDigit().help(detail)
+                    }
+                    if let status = activity.sidebarStatus, let warning = status.warning,
+                       mac.id != nil || model.connectionFailure == nil {
                         RunnerWarning(status: status, warning: warning)
                     }
-                } else {
-                    Text(mac.name)
                 }
             }
             .width(min: 150, ideal: 195)
@@ -53,8 +66,9 @@ private struct RunnerTable: View {
             TableColumn("macOS") { capacity($0, .macOS) }.width(min: 48)
             TableColumn("Short checks") { capacity($0, .checks) }.width(min: 78)
             TableColumn("Public VMs") { mac in
-                if let value = mac.publicVM?.availability {
+                if let vm = mac.publicVM, let value = vm.availability {
                     Text(value).monospacedDigit()
+                        .foregroundStyle(vm.details?.isPaused == true ? .secondary : .primary)
                 }
             }
             .width(min: 78)
