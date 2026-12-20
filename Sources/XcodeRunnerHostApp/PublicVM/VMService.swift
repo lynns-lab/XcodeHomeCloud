@@ -190,6 +190,40 @@ final class PublicRunnerControls {
         for task in retirements.values { await task.value }
     }
 
+    /// Keep the guest's only slot occupied until each repository has queued its initial demand.
+    static func listen(
+        to repositories: Set<Int>, pool: HostExecutionPool,
+        _ listen: @escaping @MainActor @Sendable (Int, @Sendable (GitHubRunnerScaleSet.GuestDemand) -> Void) async throws -> Void
+    ) async throws {
+        let reservation = repositories.count > 1 ? try await pool.reserveAvailableSlot() : nil
+        let (reads, completed) = AsyncStream<(Int, GitHubRunnerScaleSet.GuestDemand)>.makeStream()
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            for id in repositories {
+                group.addTask {
+                    defer { completed.yield((id, .unassigned)) }
+                    try await listen(id) { completed.yield((id, $0)) }
+                }
+            }
+            try await reservation?.withDescriptor { _ in
+                do {
+                    try await HostLink.within(.seconds(3)) {
+                        var demand = [Int: GitHubRunnerScaleSet.GuestDemand]()
+                        for await (id, state) in reads {
+                            demand[id] = state
+                            guard demand.count == repositories.count else { continue }
+                            // Only competing assignments need queue times from subsequent messages.
+                            if !demand.values.contains(.assignmentCount) || demand.values.count(where: { $0 != .unassigned }) == 1 { break }
+                        }
+                    }
+                } catch HostLinkError.timedOut {
+                    // A stalled connection can still offer work to an idle guest later.
+                }
+            }
+            completed.finish()
+            try await group.waitForAll()
+        }
+    }
+
     /// All listeners for this slot compete for one preflighted guest. A withdrawn offer leaves it reusable.
     func claim(_ id: Int, name: String) async throws {
         let reservation: HostExecutionPool.VMReservation?
@@ -548,7 +582,8 @@ extension VMImage {
         }
 
         @MainActor @Sendable func listen(
-            to id: Int, selection: Set<Int>, slot: PublicVMSlot, pool: HostExecutionPool, wire: VMWire, listener: VMWorker
+            to id: Int, selection: Set<Int>, slot: PublicVMSlot, pool: HostExecutionPool, wire: VMWire, listener: VMWorker,
+            initialRead: @Sendable (GitHubRunnerScaleSet.GuestDemand) -> Void
         ) async {
             let name = baseName + slot.suffix
             let file = sessionFile(slot, id: id)
@@ -599,7 +634,7 @@ extension VMImage {
                         print("Waiting for one public job in \(registration.repository).")
                         try await set.listen(
                             pool: pool, trace: trace, hasCapacity: { !stopped() && slot.claimed == nil },
-                            isolatedGuest: true, stopWhenIdle: stopped, workerIsRunning: { listener.workerStarted },
+                            isolatedGuest: true, initialRead: initialRead, stopWhenIdle: stopped, workerIsRunning: { listener.workerStarted },
                             whileAuthorized: { access in
                                 guard !stopped() else { throw PublicRunnerControls.Paused() }
                                 _ = try await check(access)
@@ -627,6 +662,7 @@ extension VMImage {
                 } catch is PublicRunnerControls.Paused {
                     return
                 } catch {
+                    initialRead(.unassigned)
                     if Task.isCancelled && (error is CancellationError || (error as? URLError)?.code == .cancelled) { return }
                     if handedOff { slot.dispatchFailure = error }
                     slot.problems[id] = error.localizedDescription
@@ -687,12 +723,9 @@ extension VMImage {
                             }
                             // One slot, one admission pool and one disposable guest, regardless of repository count.
                             let selection = controls.repositoryIDs
-                            await withTaskGroup(of: Void.self) { group in
-                                for id in selection {
-                                    group.addTask {
-                                        await listen(to: id, selection: selection, slot: slot, pool: pool, wire: wire, listener: listener)
-                                    }
-                                }
+                            try await PublicVMSlot.listen(to: selection, pool: pool) { id, initialRead in
+                                await listen(to: id, selection: selection, slot: slot, pool: pool, wire: wire, listener: listener,
+                                             initialRead: initialRead)
                             }
                             if let error = slot.dispatchFailure { throw error }
                         }

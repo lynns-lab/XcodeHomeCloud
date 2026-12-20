@@ -339,6 +339,8 @@ package struct GitHubRunnerScaleSet: Sendable {
         }
     }
 
+    enum GuestDemand: Sendable { case unassigned, assignmentCount, assignment }
+
     /// Poll throughout the job, including while the Mac is full. GitHub can withdraw an offer before a runner starts.
     @MainActor func listen(
         pool: HostExecutionPool,
@@ -346,6 +348,7 @@ package struct GitHubRunnerScaleSet: Sendable {
         hasCapacity: @escaping @MainActor @Sendable () -> Bool,
         jobCapacity: GitHubJobCapacity? = nil,
         isolatedGuest: Bool = false,
+        initialRead: @Sendable (GuestDemand) -> Void = { _ in },
         stopWhenIdle: @escaping @MainActor @Sendable () -> Bool = { false },
         workerIsRunning: @escaping @MainActor @Sendable () throws -> Bool,
         whileAuthorized: @escaping @MainActor @Sendable (GitHubRunnerAccess) async throws -> Void,
@@ -368,6 +371,7 @@ package struct GitHubRunnerScaleSet: Sendable {
         try await withTaskCancellationHandler {
             do {
                 if !hasStaleRoutingLabels { try await jobs.receive([], statistics: session.statistics, recovering: true) }
+                initialRead(jobs.guestDemand)
                 var last: Int?
                 var retryUntil: ContinuousClock.Instant?
                 let done = { @MainActor @Sendable in jobs.ended || (jobs.current == nil && stopWhenIdle()) }
@@ -402,7 +406,9 @@ package struct GitHubRunnerScaleSet: Sendable {
                         // A recovered assignment may be described only by an aggregate count. Launching any
                         // worker here could pick up a job that matched an unavailable Xcode or runtime.
                         if !hasStaleRoutingLabels {
+                            let previous = jobs.guestDemand
                             try await jobs.receive(events, statistics: message.statistics, pollID: result.pollID)
+                            if previous != jobs.guestDemand { initialRead(jobs.guestDemand) }
                         }
                         try await acknowledge(message.messageId)
                         last = message.messageId
@@ -470,6 +476,8 @@ package struct GitHubRunnerScaleSet: Sendable {
         var holdsSlot = false
         var ended = false
         private var admission: Admission?
+        private var guestWaiter: HostExecutionPool.WaitingJob?
+        private(set) var guestDemand = GuestDemand.unassigned
         private var runnerID: Int?
 
         // Zero is a placeholder. Only a UUID or a nonzero request can identify the same job across messages.
@@ -604,7 +612,20 @@ package struct GitHubRunnerScaleSet: Sendable {
             let assigned = events.filter { $0.messageType == "JobAssigned" && outstanding($0.runnerRequestId, job: $0.details?.jobId) }
                 .min { age($0.details) < age($1.details) }
             if current != nil {
-                if assigned != nil || (statistics?.totalAssignedJobs ?? 0) > 0 { wasAssigned = true }
+                if assigned != nil || (statistics?.totalAssignedJobs ?? 0) > 0 {
+                    let newlyAssigned = !wasAssigned
+                    wasAssigned = true
+                    if isolatedGuest, newlyAssigned, !holdsSlot {
+                        pending = assigned.map(JobIdentity.init) ?? JobIdentity()
+                    }
+                    if let guestWaiter, let admission {
+                        let queuedAt = GitHubRunnerScaleSet.serverTime(assigned?.details?.queueTime)
+                        if newlyAssigned || queuedAt != nil {
+                            try await pool.markAssigned(guestWaiter, requestedAt: queuedAt ?? admission.requestedAt)
+                            guestDemand = queuedAt == nil ? .assignmentCount : .assignment
+                        }
+                    }
+                }
                 // A recovered session can learn the candidate after the hook. Only a matching start
                 // can promote an assignment without a runner ID to the worker's job.
                 if pending.isEmpty, let assigned,
@@ -654,33 +675,36 @@ package struct GitHubRunnerScaleSet: Sendable {
                 return
             }
             if statistics.map({ $0.totalAssignedJobs > 0 }) ?? (assigned != nil) {
-                start(assigned?.runnerRequestId, details: assigned?.details,
-                      source: assigned == nil ? .assignmentCount : .assignment, pollID: pollID)
+                try await start(assigned?.runnerRequestId, details: assigned?.details,
+                                source: assigned == nil ? .assignmentCount : .assignment, pollID: pollID)
                 return
             }
 
             let offers = events.filter { $0.messageType == "JobAvailable" && outstanding($0.runnerRequestId, job: $0.details?.jobId) }
             let oldest = offers.min { age($0.details) < age($1.details) }
             // Availability messages can be truncated or acknowledged by an earlier session.
-            if (statistics?.totalAvailableJobs ?? 0) > offers.count || (recovering && statistics == nil) {
+            let missingCount = recovering && isolatedGuest && statistics != nil && statistics?.totalAvailableJobs == nil
+            if (statistics?.totalAvailableJobs ?? 0) > offers.count || (recovering && statistics == nil) || missingCount {
+                let first: AvailableJob?
                 do {
                     let available = try await set.availableJobs().filter { outstanding($0.runnerRequestId, job: $0.details?.jobId) }
-                    if let first = available.min(by: { age($0.details) < age($1.details) }),
-                       oldest == nil || age(first.details) < age(oldest?.details) {
-                        start(first.runnerRequestId, details: first.details, source: .availableJobsLookup, pollID: pollID)
-                        return
-                    }
+                    first = available.min { age($0.details) < age($1.details) }
                 } catch {
                     try Task.checkCancellation()
-                    guard oldest != nil, !(error is CancellationError) else { throw error }
+                    guard oldest != nil || missingCount, !(error is CancellationError) else { throw error }
+                    first = nil
                     trace.record(.availableJobsLookupFailed) {
                         $0.pollID = pollID
                         if case GitHubError.response(let status, _) = error { $0.httpStatus = status }
                     }
                 }
+                if let first, oldest == nil || age(first.details) < age(oldest?.details) {
+                    try await start(first.runnerRequestId, details: first.details, source: .availableJobsLookup, pollID: pollID)
+                    return
+                }
             }
             if let oldest, let id = oldest.runnerRequestId {
-                start(id, details: oldest.details, source: .offer, pollID: pollID)
+                try await start(id, details: oldest.details, source: .offer, pollID: pollID)
             }
         }
 
@@ -698,7 +722,7 @@ package struct GitHubRunnerScaleSet: Sendable {
             runJobs(details).first?.requestedAt ?? GitHubRunnerScaleSet.serverTime(details?.queueTime) ?? .distantFuture
         }
 
-        private func start(_ id: Int64?, details: Offer.Details?, source: GitHubJobTimeline.AdmissionSource, pollID: UUID?) {
+        private func start(_ id: Int64?, details: Offer.Details?, source: GitHubJobTimeline.AdmissionSource, pollID: UUID?) async throws {
             let assigned = source == .assignment || source == .assignmentCount
             pending = JobIdentity(job: details?.jobId, request: id)
             // An assigned runner can pick up a different job. Keep the evidence that caused admission.
@@ -714,6 +738,12 @@ package struct GitHubRunnerScaleSet: Sendable {
             else if let predicted { (requestedAt, reason) = (predicted.job.requestedAt, "advertisedRun") }
             else if let queuedAt { (requestedAt, reason) = (queuedAt, "queueTime") }
             else { (requestedAt, reason) = (Date(), "firstObserved") }
+            // The guest may release its slot as soon as the initial read returns, before the task below runs.
+            if isolatedGuest {
+                guestWaiter = try await pool.enqueue(requestedAt: requestedAt, assigned: assigned)
+                if assigned { guestDemand = queuedAt == nil ? .assignmentCount : .assignment }
+            }
+            let waiter = guestWaiter ?? predicted?.waiter ?? turn?.waiter
             admission = Admission(requestID: id, jobID: details?.jobId, pollID: pollID, requestedAt: requestedAt,
                                   queuedAt: queuedAt, priorityAt: predicted?.priorityAt ?? requestedAt, prioritySource: reason, candidateJobID: candidateID)
             wasAssigned = assigned
@@ -725,7 +755,7 @@ package struct GitHubRunnerScaleSet: Sendable {
             current = Task {
                 let outcome: GitHubJobTimeline.Outcome
                 do {
-                    try await pool.withSlotDescriptor(requestedAt: requestedAt, waiting: predicted?.waiter ?? turn?.waiter) { slot in
+                    try await pool.withSlotDescriptor(requestedAt: requestedAt, waiting: waiter) { slot in
                         try await self.accept(id, assigned: assigned, slot: slot)
                     }
                     outcome = Task.isCancelled ? .cancelled : .finished
@@ -734,6 +764,7 @@ package struct GitHubRunnerScaleSet: Sendable {
                     if !Task.isCancelled || (isolatedGuest && !cancelled) { failure = error }
                     outcome = failure == nil || error is CancellationError ? .cancelled : .failed
                 }
+                guestWaiter = nil
                 trace.record(.admissionEnded) {
                     identify(&$0)
                     $0.outcome = outcome
@@ -745,13 +776,14 @@ package struct GitHubRunnerScaleSet: Sendable {
         }
 
         private func accept(_ id: Int64?, assigned: Bool, slot: Int32) async throws {
+            guestWaiter = nil
             trace.record(.slotAcquired) { identify(&$0) }
             try await authorize()
             try Task.checkCancellation()
             try await begin()
             holdsSlot = true
             defer { holdsSlot = false; finish() }
-            if !assigned, let id {
+            if !(isolatedGuest ? wasAssigned : assigned), let id {
                 trace.record(.githubAcquireStarted) { identify(&$0) }
                 let acquired: Bool
                 do { acquired = try await set.acquire(id, stopped: stopWhenIdle) }
