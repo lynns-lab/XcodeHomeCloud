@@ -211,6 +211,39 @@ struct GitHubHostSettingsTests {
         #expect(duration("completed", "success", from: end, to: end) == .zero)
     }
 
+    @Test func runDurationUsesTheLastJobOfTheFirstCompletedAttempt() async {
+        let details = ActionDetails()
+        let run = action(7, conclusion: "cancelled")
+        let end = run.createdAt.addingTimeInterval(365)
+        let job = ActionJob(id: 1, name: "Build", status: "completed", conclusion: "cancelled", htmlUrl: nil, steps: nil,
+                            startedAt: run.createdAt.addingTimeInterval(5), completedAt: end)
+        var other = ActionJob(id: 2, name: "Check", status: "completed", conclusion: "success", htmlUrl: nil, steps: nil)
+        await details.watch(attempt: 1) { _ in .actionJobs([job, other]) }
+        #expect(details.estimatedDuration(for: run) == nil)
+        other.completedAt = end.addingTimeInterval(-20)
+        await details.watch(attempt: 1) { _ in .actionJobs([job, other]) }
+        #expect(details.estimatedDuration(for: run) == "≈6m 5s")
+        #expect(details.estimatedDuration(for: action(7)) == nil)
+        await details.watch(attempt: 2) { _ in .actionJobs([job]) }
+        #expect(details.estimatedDuration(for: action(7, attempt: 2, conclusion: "success")) == nil)
+    }
+
+    @Test func jobRunnersIdentifyOnlyOneKnownMac() {
+        let folder = "xcrk-mini-local-reader-123456789abcdef123456789-2"
+        let runner = RunnerSettingsRow(directory: URL(filePath: "/tmp/\(folder)"), name: "Reader", state: .listening,
+                                       configurationError: nil)
+        let mini = ActionRunner(name: "Mini", pairing: UUID(), runners: [runner])
+        let studio = ActionRunner(name: "Studio", pairing: UUID(), runners: [])
+        let registration = "\(folder.prefix(42))-ci-0123456789abcdef"
+        #expect(ActionRunner.mac(for: "Reader", in: [mini, studio]) == "Mini")
+        #expect(ActionRunner.mac(for: registration, in: [mini, studio]) == "Mini")
+        #expect(ActionRunner.mac(for: "unknown", in: [mini, studio]) == nil)
+        let vm = PublicRunnerStatus.listenerName(pairing: studio.pairing, slot: 2)
+        #expect(ActionRunner.mac(for: vm, in: [mini, studio]) == "Studio")
+        let duplicate = ActionRunner(name: "Air", pairing: UUID(), runners: [runner])
+        #expect(ActionRunner.mac(for: registration, in: [mini, duplicate]) == nil)
+    }
+
     @Test func actionDetailsSelectTheFirstFailureThenARunningJobThenTheFirstJob() {
         let queued = ActionJob(id: 1, name: "Deploy", status: "queued", conclusion: nil, htmlUrl: nil, steps: nil)
         let running = ActionJob(id: 2, name: "Test", status: "in_progress", conclusion: nil, htmlUrl: nil, steps: nil)
@@ -231,6 +264,9 @@ struct GitHubHostSettingsTests {
         let failed = ActionJob(id: 3, name: "Test", status: "completed", conclusion: "failure", htmlUrl: nil, steps: nil)
         await details.watch(attempt: 1) { _ in .actionJobs([build, test]) }
         #expect(details.selectedJobID == build.id)
+        details.selectedJobID = nil
+        await details.watch(attempt: 1) { _ in .actionJobs([build, test]) }
+        #expect(details.selectedJobID == nil)
         details.selectedJobID = test.id
         await details.watch(attempt: 1) { _ in .actionJobs([running, failed, build]) }
         #expect(details.selectedJob?.id == test.id)

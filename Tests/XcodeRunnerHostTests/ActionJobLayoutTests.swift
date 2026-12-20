@@ -195,7 +195,7 @@ struct ActionJobLayoutTests {
         details.activate(.job(matrix.jobs[0].id))
         #expect(details.selectedJob?.id == 2)
         #expect(details.expandedMatrices == ["test"])
-        let entry = try #require(details.selectedDependencies?.neededBy.last)
+        let entry = try #require(details.dependencies(of: matrix.jobs[0].id)?.neededBy.last)
         details.selectDependency(entry)
         #expect(details.selectedJobID == 5)
         #expect(details.expandedMatrices == ["test", "package"])

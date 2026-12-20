@@ -257,7 +257,7 @@ struct ActionJobGraphTests {
         let jobs = [last, first, second]
         let details = ActionDetails()
         await details.watch(attempt: 1) { _ in .actionJobs(jobs, dependencies: .resolve(definitions: definitions, jobs: jobs)) }
-        let needs = try #require(details.selectedDependencies?.needs)
+        let needs = try #require(details.dependencies(of: last.id)?.needs)
         #expect(needs.compactMap { $0.job?.id } == [7, 8])
         let absent = try #require(needs.first)
         #expect(absent.workflowID == "prior-validation" && absent.job == nil)
@@ -266,16 +266,16 @@ struct ActionJobGraphTests {
         let matrix = try #require(needs.first { $0.job?.id == second.id })
         details.selectDependency(matrix)
         #expect(details.selectedJobID == second.id)
-        #expect(details.selectedDependencies?.needs.map(\.workflowID) == ["prior-validation", "release-tests"])
+        #expect(details.dependencies(of: second.id)?.needs.map(\.workflowID) == ["prior-validation", "release-tests"])
         let updated = [first, second, last, job(1, "Validate #1: it's ready")]
         await details.watch(attempt: 1) { _ in .actionJobs(updated, dependencies: .resolve(definitions: definitions, jobs: updated)) }
         #expect(details.selectedJobID == second.id)
-        #expect(details.selectedDependencies?.needs.first?.job?.id == 1)
-        let dependent = try #require(details.selectedDependencies?.neededBy.first)
+        #expect(details.dependencies(of: second.id)?.needs.first?.job?.id == 1)
+        let dependent = try #require(details.dependencies(of: second.id)?.neededBy.first)
         details.selectDependency(dependent)
         #expect(details.selectedJobID == last.id)
         await details.watch(attempt: 1) { _ in .actionJobs(jobs) }
-        #expect(details.selectedDependencies == nil && details.dependencies == nil)
+        #expect(details.dependencies(of: last.id) == nil && details.dependencies == nil)
     }
 
     @MainActor @Test func independentJobsKeepTheirDetailsOnFailureAndClearThemForANewAttempt() async throws {
@@ -291,12 +291,12 @@ struct ActionJobGraphTests {
         let jobs = [job(1, "Tests, CLI and host")]
         let details = ActionDetails()
         await details.watch(attempt: 1) { _ in .actionJobs(jobs, dependencies: .resolve(definitions: definitions, jobs: jobs)) }
-        #expect(details.selectedDependencies?.needs.isEmpty == true)
-        #expect(details.selectedDependencies?.neededBy.isEmpty == true)
+        #expect(details.dependencies(of: 1)?.needs.isEmpty == true)
+        #expect(details.dependencies(of: 1)?.neededBy.isEmpty == true)
         await details.watch(attempt: 1, sleepUntil: { _ in throw CancellationError() }) { _ in
             throw HostLinkError.unexpectedReply
         }
-        #expect(details.failure != nil && details.selectedJobID == 1 && details.selectedDependencies != nil)
+        #expect(details.failure != nil && details.selectedJobID == 1 && details.dependencies(of: 1) != nil)
         await details.watch(attempt: 2) { _ in
             #expect(details.selectedJobID == nil && details.dependencies == nil)
             return .actionJobs([])
@@ -308,10 +308,10 @@ struct ActionJobGraphTests {
         let jobs = [job(1, "Renamed")]
         let definitions = try WorkflowJobDefinitions.read(workflow)
         await details.watch { _ in .actionJobs(jobs, dependencies: .resolve(definitions: definitions, jobs: jobs)) }
-        #expect(details.selectedDependencies == nil)
+        #expect(details.dependencies(of: 1) == nil)
         await details.watch { _ in .actionJobs(jobs, dependencies: .unavailable(GitHubClient.WorkflowFailure.missing.rawValue)) }
         #expect(details.selectedJob?.name == "Renamed")
-        #expect(details.selectedDependencies == nil)
+        #expect(details.dependencies(of: 1) == nil)
         #expect(details.dependencies?.reason == "GitHub couldn’t find the workflow file at this commit.")
     }
 }

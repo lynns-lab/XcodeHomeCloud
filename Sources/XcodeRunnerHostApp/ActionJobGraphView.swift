@@ -10,36 +10,22 @@ private struct JobAnchors: PreferenceKey {
     }
 }
 
-struct ActionJobGraphView<Header: View>: View {
+struct ActionJobGraphView: View {
     let layout: ActionJobLayout
     let details: ActionDetails
-    @ViewBuilder let header: Header
+    let macs: [ActionRunner]
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @FocusState private var focus: Target?
     @State private var hovered: Target?
     @State private var frames: [Target: CGRect] = [:]
-    @State private var contentHeight: CGFloat?
 
     private let width: CGFloat = 204
     private let gap: CGFloat = 48
 
     var body: some View {
         ScrollViewReader { proxy in
-            ScrollView([.horizontal, .vertical]) {
-                VStack(alignment: .leading, spacing: 0) {
-                    VStack(alignment: .leading, spacing: 6) { header }
-                        .padding(.horizontal, 14)
-                        .padding(.top, 10)
-                        .containerRelativeFrame(.horizontal, alignment: .leading)
-                        .visualEffect { content, geometry in
-                            // Keep the run and its notices in view when scrolling across columns.
-                            content.offset(x: -geometry.frame(in: .scrollView).minX)
-                        }
-                    graph
-                        .padding(.horizontal, 14)
-                        .padding(.bottom, 14)
-                }
-                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { contentHeight = $0 }
+            ScrollView(.horizontal) {
+                graph.padding(.bottom)
             }
             .defaultScrollAnchor(.topLeading, for: .alignment)
             .onChange(of: details.graphSelection, initial: true) { _, selection in
@@ -49,7 +35,6 @@ struct ActionJobGraphView<Header: View>: View {
                 if let focus { proxy.scrollTo(focus) }
             }
         }
-        .frame(minHeight: 120, idealHeight: contentHeight, maxHeight: contentHeight ?? .infinity)
     }
 
     private var graph: some View {
@@ -171,15 +156,16 @@ struct ActionJobGraphView<Header: View>: View {
                 }
                 HStack(spacing: 8) {
                     ActionDuration(progress: job).layoutPriority(1)
-                    if let runner = job.runnerName {
-                        Text(runner).foregroundStyle(.secondary).font(.caption).truncationMode(.middle)
-                            .accessibilityLabel("Runner \(runner)").help(runner)
+                    if let runner = job.runnerName, let mac = ActionRunner.mac(for: runner, in: macs) {
+                        Text(mac).foregroundStyle(.secondary).font(.caption).truncationMode(.middle)
+                            .accessibilityLabel("Runner \(mac)")
                     }
                 }
             }
             .lineLimit(1)
         }
         .help(job.name)
+        .contextMenu { ActionJobCommands(job: job, details: details) }
     }
 
     private func jobBox<Label: View>(_ id: Target, in group: Target, selected: Bool, needs: [String],

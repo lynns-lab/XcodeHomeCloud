@@ -114,12 +114,74 @@ struct ActionStatus: View {
     let conclusion: String?
 
     var state: HostRun.State? { .action(status: status, conclusion: conclusion) }
-    var title: String { (conclusion ?? status).replacingOccurrences(of: "_", with: " ").capitalized }
+    var title: String {
+        let text = (conclusion ?? status).replacingOccurrences(of: "_", with: " ")
+        return text.prefix(1).uppercased() + text.dropFirst()
+    }
 
     var body: some View {
         Label(title, systemImage: state?.symbol ?? "questionmark.circle")
             .foregroundStyle(state?.tint ?? .secondary)
-            .help(conclusion ?? status)
+            .help(title)
+    }
+}
+
+extension ActionRun {
+    var title: String { displayTitle.flatMap { $0.isEmpty ? nil : $0 } ?? name ?? "Workflow" }
+    var ref: String { headBranch.flatMap { $0.isEmpty ? nil : $0 } ?? String(headSha.prefix(7)) }
+    var trigger: String {
+        switch event {
+        case "workflow_dispatch": return "Manually run"
+        case "schedule": return "Scheduled"
+        default:
+            let text = event.replacingOccurrences(of: "_", with: " ")
+            return text.prefix(1).uppercased() + text.dropFirst()
+        }
+    }
+
+    var githubURL: URL? {
+        htmlUrl.scheme == "https" && htmlUrl.host == "github.com" ? htmlUrl : nil
+    }
+}
+
+struct ActionRunner {
+    let name: String
+    let pairing: UUID
+    let runners: [RunnerSettingsRow]
+
+    private func matches(_ registration: String) -> Bool {
+        if runners.contains(where: { $0.name == registration }) { return true }
+        if PublicRunnerStatus.supportedVMCounts.contains(where: {
+            PublicRunnerStatus.listenerName(pairing: pairing, slot: $0) == registration
+        }) { return true }
+        // RunnerDirectory.configureJobRunner appends a random suffix to the first 42 characters of the folder name.
+        let suffix = registration.suffix(16)
+        guard suffix.count == 16, suffix.allSatisfy(\.isHexDigit) else { return false }
+        return runners.contains { "\($0.directory.lastPathComponent.prefix(42))-ci-\(suffix)" == registration }
+    }
+
+    static func mac(for registration: String, in macs: [Self]) -> String? {
+        let matches = macs.filter { $0.matches(registration) }
+        return matches.count == 1 ? matches.first?.name : nil
+    }
+}
+
+extension DashboardWindowModel {
+    var actionRunners: [ActionRunner] {
+        guard let panes else { return [] }
+        let manager = panes.manager
+        let managed = manager.managedMacs
+        let pairing = manager.remoteHost?.hostID ?? manager.localSettings?.management.hostID
+        var macs = managed.listedMacs.map { mac in
+            let local = mac.id == panes.localRunner ? service?.runners : nil
+            return ActionRunner(name: mac.name, pairing: mac.id,
+                                runners: local ?? managed.settings(of: mac.id)?.report?.runners ?? [])
+        }
+        if let pairing {
+            let runners = manager.localSettings?.runners ?? panes.mac.report?.runners ?? []
+            macs.append(ActionRunner(name: manager.name, pairing: pairing, runners: runners))
+        }
+        return macs
     }
 }
 
@@ -157,6 +219,15 @@ final class ActionDetails {
     }
 
     private(set) var jobs: [ActionJob]?
+
+    /// The list has no finish time, and createdAt predates a rerun. Only the first attempt can be estimated.
+    func estimatedDuration(for run: ActionRun) -> String? {
+        guard run.runAttempt == 1, attempt == run.runAttempt, (attemptStatus?.status ?? run.status) == "completed",
+              let jobs, jobs.allSatisfy({ $0.status == "completed" && ($0.completedAt != nil || $0.conclusion == "skipped") }),
+              let end = jobs.compactMap(\.completedAt).max(), end >= run.createdAt else { return nil }
+        return "≈" + Duration.seconds(end.timeIntervalSince(run.createdAt)).runTime
+    }
+
     private(set) var expandedMatrices: Set<String> = []
     var selectedJobID: ActionJob.ID? {
         didSet {
@@ -175,9 +246,9 @@ final class ActionDetails {
     }
     var selectedJob: ActionJob? { jobs?.first { $0.id == selectedJobID } }
     private(set) var dependencies: ActionJobGraph?
-    var selectedDependencies: ActionJobDependencies? {
-        guard let selectedJobID, let dependencies, let jobs else { return nil }
-        return ActionJobDependencies(selected: selectedJobID, graph: dependencies, jobs: jobs)
+    func dependencies(of id: ActionJob.ID) -> ActionJobDependencies? {
+        guard let dependencies, let jobs else { return nil }
+        return ActionJobDependencies(selected: id, graph: dependencies, jobs: jobs)
     }
 
     func activate(_ target: ActionJobLayout.Target) {
@@ -263,10 +334,11 @@ final class ActionDetails {
                 }
                 try Task.checkCancellation()
                 guard requested == self.attempt else { continue }
+                let collapsed = selectedJobID == nil && jobs?.isEmpty == false
                 jobs = list
                 let previousMatrixID = selectedMatrixID
                 dependencies = graph
-                let selection = Self.selection(in: list, keeping: selectedJobID)
+                let selection = collapsed ? nil : Self.selection(in: list, keeping: selectedJobID)
                 // Reassigning the same job would reopen a matrix the user collapsed.
                 if selection != selectedJobID || selectedMatrixID != previousMatrixID {
                     selectedJobID = selection
@@ -330,7 +402,7 @@ struct ActionsView: View {
         VStack {
             if let currentSource {
                 ActionRunDetails(selection: page.selection, repository: currentSource.repository.fullName,
-                                 details: page.details, failure: model.jobReadFailure(for: page)) {
+                                 details: page.details, macs: model.actionRunners, failure: model.jobReadFailure(for: page)) {
                     model.browser.refresh()
                 }
             } else {
@@ -345,32 +417,47 @@ private struct ActionRunDetails: View {
     let selection: ActionsView.Selection
     let repository: String
     let details: ActionDetails
+    let macs: [ActionRunner]
     let failure: String?
     let retry: () -> Void
 
     var body: some View {
-        let job = details.selectedJob
-        let layout = details.jobs.flatMap { ActionJobLayout(graph: details.dependencies, jobs: $0) }
-        VSplitView {
-            if let layout {
-                ActionJobGraphView(layout: layout, details: details) {
-                    runHeader
-                    Text("Jobs").font(.headline).foregroundStyle(.secondary).padding(.top, 6)
+        let run = selection.run
+        let status = details.status(fallback: selection.status)
+        let jobs = details.jobs ?? []
+        Form {
+            Section {
+                LabeledContent {
+                    status
+                } label: {
+                    Text("\(run.title) #\(String(run.runNumber))").font(.headline)
+                    let workflow = run.name == run.title ? nil : run.name
+                    let attempt = run.runAttempt.flatMap { $0 > 1 ? "Attempt \($0)" : nil }
+                    Text([repository, workflow, attempt].compactMap { $0 }.joined(separator: " · "))
                 }
-            } else {
-                ScrollViewReader { proxy in
-                    jobList.onChange(of: details.selectedJobID) {
-                        if let id = details.selectedJobID { proxy.scrollTo(id) }
+                let origin = switch run.event {
+                case "workflow_dispatch", "schedule": run.trigger
+                default: "Triggered via \(run.trigger.lowercased())"
+                }
+                RunTiming(date: run.createdAt, duration: details.estimatedDuration(for: run),
+                          origin: "\(origin) · \(run.ref)")
+            }
+            if let layout = ActionJobLayout(graph: details.dependencies, jobs: jobs) {
+                Section("Jobs") {
+                    ActionJobGraphView(layout: layout, details: details, macs: macs)
+                }
+                if let steps = details.selectedJob?.steps, !steps.isEmpty {
+                    Section("Steps") { ActionSteps(steps: steps) }
+                }
+            } else if !jobs.isEmpty {
+                Section("Jobs") {
+                    ForEach(jobs) { job in
+                        ActionJobRow(job: job, details: details, macs: macs)
                     }
                 }
-                .frame(minHeight: 120, idealHeight: 280, maxHeight: job == nil ? .infinity : 400)
-            }
-            if let job {
-                ActionJobDetail(job: job, details: details)
-                    .id(job.id)
-                    .frame(minHeight: 110, idealHeight: layout == nil ? nil : 200, maxHeight: .infinity)
             }
         }
+        .formStyle(.grouped)
         .safeAreaInset(edge: .bottom, spacing: 0) {
             if let failure {
                 HStack {
@@ -381,107 +468,82 @@ private struct ActionRunDetails: View {
             }
         }
     }
-
-    private var runHeader: some View {
-        let run = selection.run
-        return VStack(alignment: .leading, spacing: 6) {
-            Text(repository).foregroundStyle(.secondary)
-            Text(run.displayTitle ?? run.name ?? "Workflow").font(.title3.bold())
-            let attempt = run.runAttempt.map { "Attempt \($0)" } ?? "Latest attempt"
-            Text("Run #\(run.runNumber) · \(attempt) · \(run.headBranch ?? String(run.headSha.prefix(7)))")
-            details.status(fallback: selection.status)
-            GitHubLink(title: "Open run on GitHub", url: run.htmlUrl)
-        }
-    }
-
-    private var jobList: some View {
-        List(selection: Binding(get: { details.selectedJobID }, set: { id in
-            if let id { details.selectedJobID = id }
-        })) {
-            runHeader.selectionDisabled()
-            Section("Jobs") {
-                ForEach(details.jobs ?? []) { job in
-                    ActionJobRow(job: job).tag(job.id)
-                }
-            }
-        }
-        .listStyle(.inset)
-    }
 }
 
-private struct GitHubLink: View {
-    let title: String
-    let url: URL?
+struct ActionJobCommands: View {
+    let job: ActionJob
+    let details: ActionDetails
 
     var body: some View {
-        if let url, url.scheme == "https", url.host == "github.com" {
-            Link(destination: url) { Label(title, systemImage: "arrow.up.forward.square") }
+        if let url = job.htmlUrl, url.scheme == "https", url.host == "github.com" {
+            Link(destination: url) { Label("View job log", systemImage: "arrow.up.forward.square") }
+        }
+        if let dependencies = details.dependencies(of: job.id) {
+            if !dependencies.needs.isEmpty {
+                Menu("Needs") { ActionDependencyRows(entries: dependencies.needs, select: details.selectDependency) }
+            }
+            if !dependencies.neededBy.isEmpty {
+                Menu("Needed By") { ActionDependencyRows(entries: dependencies.neededBy, select: details.selectDependency) }
+            }
+        }
+        if let runner = job.runnerName {
+            Button("Copy Runner Name", systemImage: "doc.on.doc") {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(runner, forType: .string)
+            }
         }
     }
 }
 
 private struct ActionJobRow: View {
     let job: ActionJob
+    let details: ActionDetails
+    let macs: [ActionRunner]
 
     var body: some View {
-        HStack {
-            job.actionStatus.labelStyle(.iconOnly)
-            Text(job.name).font(.headline).truncationMode(.middle).help(job.name)
-            Spacer(minLength: 0)
-            ActionDuration(progress: job).layoutPriority(1)
-            if let runner = job.runnerName {
-                Text(runner).font(.caption).foregroundStyle(.secondary).truncationMode(.middle)
-                    .accessibilityLabel("Runner \(runner)").help(runner)
+        if let steps = job.steps, !steps.isEmpty {
+            DisclosureGroup(isExpanded: Binding(
+                get: { details.selectedJobID == job.id },
+                set: { details.selectedJobID = $0 ? job.id : nil }
+            )) {
+                ActionSteps(steps: steps).padding(.leading, 24)
+            } label: {
+                row
+            }
+        } else {
+            row
+        }
+    }
+
+    private var row: some View {
+        LabeledContent {
+            ActionDuration(progress: job)
+        } label: {
+            Label {
+                Text(job.name).font(.headline)
+                if let runner = job.runnerName, let mac = ActionRunner.mac(for: runner, in: macs) {
+                    Text(mac)
+                }
+            } icon: {
+                job.actionStatus.labelStyle(.iconOnly)
             }
         }
-        .lineLimit(1)
-        .accessibilityElement(children: .combine)
+        .contextMenu { ActionJobCommands(job: job, details: details) }
     }
 }
 
-private struct ActionJobDetail: View {
-    let job: ActionJob
-    let details: ActionDetails
+private struct ActionSteps: View {
+    let steps: [ActionJob.Step]
 
     var body: some View {
-        List {
-            VStack(alignment: .leading, spacing: 6) {
-                Text(job.name).font(.headline).fixedSize(horizontal: false, vertical: true)
-                HStack {
-                    job.actionStatus
-                    Spacer()
-                    ActionDuration(progress: job)
-                }
-                if let runner = job.runnerName { LabeledContent("Runner", value: runner) }
-                GitHubLink(title: "View job log", url: job.htmlUrl)
+        ForEach(steps, id: \.number) { step in
+            LabeledContent {
+                ActionDuration(progress: step)
+            } label: {
+                Label { Text(step.name) } icon: { step.actionStatus.labelStyle(.iconOnly) }
             }
-            if let dependencies = details.selectedDependencies {
-                if !dependencies.needs.isEmpty {
-                    Section("Needs") {
-                        ActionDependencyRows(entries: dependencies.needs, select: details.selectDependency)
-                    }
-                }
-                if !dependencies.neededBy.isEmpty {
-                    Section("Needed By") {
-                        ActionDependencyRows(entries: dependencies.neededBy, select: details.selectDependency)
-                    }
-                }
-            }
-            if let steps = job.steps, !steps.isEmpty {
-                Section("Steps") {
-                    ForEach(steps, id: \.number) { step in
-                        HStack {
-                            step.actionStatus.labelStyle(.iconOnly)
-                            Text(step.name)
-                            Spacer(minLength: 0)
-                            ActionDuration(progress: step).layoutPriority(1)
-                        }
-                        .accessibilityElement(children: .combine)
-                    }
-                }
-            }
+            .accessibilityElement(children: .combine)
         }
-        .listStyle(.inset)
     }
 }
 
@@ -495,7 +557,6 @@ private struct ActionDependencyRows: View {
                 Button { select(entry) } label: {
                     Label { Text(job.name) } icon: { job.actionStatus.labelStyle(.iconOnly) }
                 }
-                .buttonStyle(.link)
                 .accessibilityValue(job.conclusion ?? job.status)
             } else {
                 Text(entry.workflowID).foregroundStyle(.secondary)
@@ -519,7 +580,7 @@ struct ActionDuration: View {
 
     @ViewBuilder private func value(at date: Date) -> some View {
         if let duration = progress.duration(at: date) {
-            Text(duration, format: .time(pattern: .minuteSecond))
+            Text(duration.runTime)
                 .monospacedDigit()
                 .accessibilityLabel("Duration \(duration, format: .units(allowed: [.minutes, .seconds], width: .wide))")
         }
@@ -532,7 +593,7 @@ private struct ActionRunPreview: View {
 
     var body: some View {
         let selection = HostPreview.actionRun
-        ActionRunDetails(selection: selection, repository: selection.source.repository.fullName, details: details, failure: details.failure) {}
+        ActionRunDetails(selection: selection, repository: selection.source.repository.fullName, details: details, macs: [], failure: details.failure) {}
     }
 }
 

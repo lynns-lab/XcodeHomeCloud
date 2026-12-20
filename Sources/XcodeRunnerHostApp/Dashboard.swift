@@ -1057,6 +1057,7 @@ final class DashboardSplitViewController: PaneSplitViewController, NavigationSta
     private lazy var back = button("back", "Back", "chevron.backward", #selector(goBack), navigation: true)
     private lazy var forward = button("forward", "Forward", "chevron.forward", #selector(goForward), navigation: true)
     private lazy var newRun = button("newRun", "New Run…", "plus", #selector(startRun))
+    private lazy var openGitHub = button("openRunOnGitHub", "Open run on GitHub", "arrow.up.forward.square", #selector(openRunOnGitHub))
     private lazy var search: NSSearchToolbarItem = {
         let item = NSSearchToolbarItem(itemIdentifier: .init("search"))
         item.label = "Search Runs"
@@ -1089,8 +1090,21 @@ final class DashboardSplitViewController: PaneSplitViewController, NavigationSta
     }()
 
     override var navigationItems: [NSToolbarItem] { [back, forward] }
-    override var listItems: [NSToolbarItem] { runs == nil ? [] : [newRun, filter] }
-    override var actionItems: [NSToolbarItem] { [search] }
+    override var listItems: [NSToolbarItem] { runs == nil ? [] : [newRun, filter, search] }
+    override var actionItems: [NSToolbarItem] { [openGitHub] }
+
+    private var runURL: URL? {
+        guard let navigation, let browser = runs else { return nil }
+        if let workflow = navigation.topViewController as? NSHostingController<ActionsView> {
+            return workflow.rootView.currentSource == nil ? nil : workflow.rootView.page.selection.run.githubURL
+        }
+        guard !navigation.canGoBack, case .run(let id) = browser.selection else { return nil }
+        return browser.actionPages[id]?.selection.run.githubURL
+    }
+
+    @objc private func openRunOnGitHub() {
+        if let url = runURL { NSWorkspace.shared.open(url) }
+    }
 
     private func updateToolbar() {
         if let navigation, transitioning === navigation { return }
@@ -1108,6 +1122,7 @@ final class DashboardSplitViewController: PaneSplitViewController, NavigationSta
         back.isNavigational = fullWidth
         forward.isNavigational = fullWidth
         updateColumns(showList: !fullWidth)
+        openGitHub.isHidden = runURL == nil
         newRun.isEnabled = host?.managedBy == nil
         search.isHidden = runs == nil || fullWidth
         let query = runs?.search ?? ""

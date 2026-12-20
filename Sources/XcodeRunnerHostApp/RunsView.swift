@@ -1,6 +1,34 @@
 import DistributionKit
 import SwiftUI
 
+extension Duration {
+    var runTime: String {
+        formatted(.units(allowed: [.hours, .minutes, .seconds], width: .narrow).locale(Locale(identifier: "en_US")))
+    }
+}
+
+struct RunTiming: View {
+    let date: Date
+    let duration: String?
+    var live = false
+    let origin: String
+
+    var body: some View {
+        LabeledContent {
+            if let duration {
+                Text("Total duration \(duration)").monospacedDigit()
+            } else if live {
+                TimelineView(.periodic(from: .now, by: 1)) { context in
+                    Text("Elapsed \(Duration.seconds(max(0, context.date.timeIntervalSince(date))).runTime)").monospacedDigit()
+                }
+            }
+        } label: {
+            Text(origin)
+            Text(date, format: .dateTime.year().month().day().hour().minute().second())
+        }
+    }
+}
+
 extension HostRun.State {
     var symbol: String {
         switch self {
@@ -368,7 +396,7 @@ final class RunBrowser {
 
     nonisolated static func duration(of run: HostRun) -> String? {
         run.finishedAt.map { end in
-            Duration.seconds(max(0, end.timeIntervalSince(run.requestedAt))).formatted(.time(pattern: .minuteSecond))
+            Duration.seconds(max(0, end.timeIntervalSince(run.requestedAt))).runTime
         }
     }
 
@@ -906,32 +934,30 @@ struct RunsView: View {
                 LabeledContent {
                     Label(run.outcome.capitalized, systemImage: run.skipped ? "forward.end.circle" : run.state.symbol).foregroundStyle(run.skipped ? Color.secondary : run.state.tint)
                 } label: {
-                    Text(run.project).font(.headline)
+                    Text(run.title).font(.headline)
+                    if run.project != run.title { Text(run.project) }
                 }
-                LabeledContent(forwarded ? "Received from" : "Submitted by", value: run.submittingMac(for: manager.submitterID))
+                let mac = run.submittingMac(for: manager.submitterID)
+                RunTiming(date: run.requestedAt, duration: RunBrowser.duration(of: run),
+                          live: run.finishedAt == nil && browser.staleSince == nil,
+                          origin: forwarded ? "Received from \(mac)" : "Submitted by \(mac)")
                 if let runner = run.runner { LabeledContent("Runner", value: runner) }
                 if let cache = run.compilationCache {
                     LabeledContent("Compilation cache hits", value: cache.summary).monospacedDigit()
-                } else if run.finishedAt != nil {
-                    LabeledContent("Compilation cache hits", value: "Not reported")
                 }
                 if let code = run.exitCode { LabeledContent("Exit code", value: String(code)) }
                 if run.cleanupWarning == true {
                     Label("Check the submitting Mac for a cleanup warning.", systemImage: "exclamationmark.triangle")
                 }
             }
-            Section("Timeline") {
-                if let duration = RunBrowser.duration(of: run) {
-                    LabeledContent("Duration", value: duration)
-                } else if browser.staleSince == nil {
-                    LabeledContent("Elapsed") { Text(run.requestedAt, style: .timer).monospacedDigit() }
-                }
-                LabeledContent("Submitted", value: run.requestedAt.formatted(date: .abbreviated, time: .standard))
-                if let start = run.startedAt {
-                    LabeledContent("Started", value: start.formatted(date: .abbreviated, time: .standard))
-                }
-                if let end = run.finishedAt {
-                    LabeledContent("Finished", value: end.formatted(date: .abbreviated, time: .standard))
+            if run.startedAt != nil || run.finishedAt != nil {
+                Section("Timeline") {
+                    if let start = run.startedAt {
+                        LabeledContent("Started", value: start.formatted(date: .abbreviated, time: .standard))
+                    }
+                    if let end = run.finishedAt {
+                        LabeledContent("Finished", value: end.formatted(date: .abbreviated, time: .standard))
+                    }
                 }
             }
             if !forwarded {

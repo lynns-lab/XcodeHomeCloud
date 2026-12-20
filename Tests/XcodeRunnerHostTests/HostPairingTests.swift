@@ -2738,13 +2738,14 @@ struct HostPairingTests {
         let content = DashboardSplitViewController(model: model)
         let window = NSWindow(contentViewController: content)
         defer { window.contentViewController = nil }
-        let search = try #require(content.actionItems.compactMap { $0 as? NSSearchToolbarItem }.first)
+        let search = try #require(content.listItems.compactMap { $0 as? NSSearchToolbarItem }.first)
         #expect(content.splitViewItems.map(\.behavior) == [.sidebar, .contentList, .default])
         let toolbar = NSToolbar(identifier: "Test")
         let items = content.toolbarDefaultItemIdentifiers(toolbar)
         #expect(!items.contains(.init("refresh")))
         let separator = try #require(items.firstIndex(of: .init("list-tracking-separator")))
-        #expect(items.prefix(separator).suffix(2) == [.init("newRun"), .init("filter")])
+        #expect(items.prefix(separator).suffix(3) == [.init("newRun"), .init("filter"), .init("search")])
+        #expect(items.suffix(from: separator).contains(.init("openRunOnGitHub")))
         #expect(items.last == .init("save-pane"))
         #expect(content.validateMenuItem(DashboardSplitViewController.refreshCommand()))
         search.searchField.stringValue = "Reader"
@@ -2824,7 +2825,7 @@ struct HostPairingTests {
         #expect(hidden.rows.map(\.id) == [.mac(other.id)])
         #expect(hidden.visibleID == nil && hidden.current?.id == .mac(submitted.id))
         #expect(hidden.current?.row.context == "Laptop → Mini")
-        #expect(hidden.current?.row.duration == "2:05")
+        #expect(hidden.current?.row.duration == "2m 5s")
         #expect(hidden.current?.row.cache == "Cache hits \(cache.percent)")
         browser.filter = .failed
         browser.search = "Mini"
