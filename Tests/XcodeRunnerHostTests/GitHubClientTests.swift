@@ -491,7 +491,8 @@ struct GitHubClientTests {
     #if arch(arm64)
     enum InitialDemand: CaseIterable {
         case olderOffer, missingAvailableCount, assigned, twoAssignments, assignmentDetails, assignedOffer
-        case withdrawnAssignment, withdrawnByJobID, differentAssignment, assignedByJobID, placeholderAfterCount, startedBeforeRegistration
+        case withdrawnAssignment, withdrawnByJobID, differentAssignment, assignedByJobID
+        case placeholderAfterCount, placeholderAfterAssignment, startedBeforeRegistration, withdrawnAfterCount
     }
 
     @available(macOS 27, *)
@@ -507,11 +508,11 @@ struct GitHubClientTests {
 
         let messages = AsyncStream<Void>.makeStream()
         let assignments = switch demand {
-        case .twoAssignments, .assignmentDetails, .differentAssignment, .assignedByJobID, .placeholderAfterCount: [1, 2]
-        case .assignedOffer, .withdrawnAssignment, .withdrawnByJobID, .startedBeforeRegistration: [2]
+        case .twoAssignments, .assignmentDetails, .differentAssignment, .assignedByJobID, .placeholderAfterCount, .placeholderAfterAssignment: [1, 2]
+        case .assignedOffer, .withdrawnAssignment, .withdrawnByJobID, .startedBeforeRegistration, .withdrawnAfterCount: [2]
         default: [Int]()
         }
-        let withdrawn = [.withdrawnAssignment, .withdrawnByJobID, .startedBeforeRegistration].contains(demand)
+        let withdrawn = [.withdrawnAssignment, .withdrawnByJobID, .startedBeforeRegistration, .withdrawnAfterCount].contains(demand)
         let repositories: Set<Int> = assignments.isEmpty || demand == .assignmentDetails ? [1, 2] : [1, 2, 3]
         try await PublicVMSlot.listen(to: repositories, pool: pool) { id, initialRead in
             if id == 3 {
@@ -526,6 +527,7 @@ struct GitHubClientTests {
                 }
             }
             let older = demand == .assignedOffer ? 1 : 2
+            let latePlaceholder = demand == .placeholderAfterAssignment && id == 2
             let time = id == older ? "2026-12-20T08:00:00Z" : "2026-12-20T09:00:00Z"
             let job = UUID()
             let statistics: String
@@ -542,13 +544,15 @@ struct GitHubClientTests {
             }
             if assignments.contains(id) {
                 let placeholder = demand == .placeholderAfterCount && id == 2
-                if placeholder {
+                if placeholder || latePlaceholder || demand == .withdrawnAfterCount {
                     replies.append(.init(path: "/queue", body: #"{"messageId":0,"statistics":{"totalAssignedJobs":1}}"#))
                     replies.append(.init(path: "/queue/0", body: ""))
                 }
                 let assignment = switch demand {
                 case .assignedByJobID where id == 2:
                     #"[{"messageType":"JobAssigned","jobId":"\#(job)"}]"#
+                case .placeholderAfterAssignment where id == 2:
+                    #"[{"messageType":"JobAssigned","runnerId":9,"runnerRequestId":8,"queueTime":"\#(time)"}]"#
                 case .differentAssignment:
                     #"[{"messageType":"JobAssigned","runnerRequestId":\#(id == 1 ? 7 : 8)}]"#
                 case .withdrawnAssignment:
@@ -562,10 +566,11 @@ struct GitHubClientTests {
                 replies.append(.init(path: "/queue", body: #"{"messageId":1,"body":\#(message),"statistics":{"totalAssignedJobs":1}}"#, beforeReply: {
                     if demand == .assignmentDetails && id == 2 { try? await Task.sleep(for: .milliseconds(250)) }
                 }))
-                if withdrawn {
+                if withdrawn || latePlaceholder {
                     let event = switch demand {
+                    case .placeholderAfterAssignment: #"[{"messageType":"JobAssigned","runnerRequestId":0,"queueTime":"2026-12-20T10:00:00Z"}]"#
                     case .startedBeforeRegistration: #"[{"messageType":"JobStarted","runnerRequestId":7}]"#
-                    case .withdrawnByJobID: #"[{"messageType":"JobCompleted","jobId":"\#(job)"}]"#
+                    case .withdrawnByJobID, .withdrawnAfterCount: #"[{"messageType":"JobCompleted","jobId":"\#(job)"}]"#
                     default: #"[{"messageType":"JobCompleted","runnerRequestId":8}]"#
                     }
                     let body = String(decoding: try JSONEncoder().encode(event), as: UTF8.self)
@@ -573,7 +578,7 @@ struct GitHubClientTests {
                     replies.append(.init(path: "/queue/1", body: ""))
                     replies.append(.init(path: "/queue", body: #"{"messageId":2,"body":\#(body)\#(counts)}"#))
                 }
-                replies.append(.init(path: withdrawn ? "/queue/2" : "/queue/1", body: "", beforeReply: { messages.continuation.yield() }))
+                replies.append(.init(path: withdrawn || latePlaceholder ? "/queue/2" : "/queue/1", body: "", beforeReply: { messages.continuation.yield() }))
             }
             let transport = GitHubTestTransport([
                 .init(path: "/actions/runner-registration", body: #"{"url":"https://example.com","token":"admin"}"#),
@@ -586,7 +591,7 @@ struct GitHubClientTests {
             let set = try await GitHubRunnerScaleSet.connect(grant: grant, name: "runner", labels: [], owner: "runner",
                 sessionFile: directory.appending(path: "\(id).json"), renewGrant: { grant }, transport: { request in
                     if request.url?.path == sets + "/1" { return try await status.send(request) }
-                    let last = withdrawn ? "lastMessageId=2" : "lastMessageId=1"
+                    let last = withdrawn || latePlaceholder ? "lastMessageId=2" : "lastMessageId=1"
                     if request.url?.path == "/queue", !assignments.contains(id) || request.url?.query == last {
                         try await Task.sleep(for: .seconds(10))
                         throw URLError(.timedOut)
@@ -610,14 +615,20 @@ struct GitHubClientTests {
         case recovered, recoveredWithoutRunner, batched, differentPickup, assignedBeforeHook, delayedAssignment, requestOnly, mixed
         case countOnly, placeholderAssignment, reassignedAfterCount, batchedAfterCount, assignedElsewhere, beforeLaunch
         case assignedElsewhereAfterStart, assignedElsewhereByJobID, reassignedAfterStart, completedElsewhereAfterStart
+        case assignedBeforeRegistration, assignedWithoutRunner, reassignedBeforeRegistration, reassignedAfterForeignCompletion
+        case reassignedBeforeForeignCompletion, originalAfterForeignCompletion, localAssignmentBeforeRegistration
     }
 
     @MainActor @Test(arguments: GuestCompletion.allCases) func gitHubCompletionRetiresAnUnresponsiveGuest(_ scenario: GuestCompletion) async throws {
         let cleanupFails = scenario == .differentPickup
         let recovered = [.recovered, .recoveredWithoutRunner, .batched].contains(scenario)
-        let waiting = [.countOnly, .placeholderAssignment, .reassignedAfterCount, .batchedAfterCount,
-                       .assignedElsewhere, .beforeLaunch, .assignedElsewhereAfterStart, .reassignedAfterStart,
-                       .assignedElsewhereByJobID, .completedElsewhereAfterStart].contains(scenario)
+        let beforeRegistration = [.assignedBeforeRegistration, .reassignedBeforeRegistration, .localAssignmentBeforeRegistration].contains(scenario)
+        let early = scenario == .beforeLaunch || beforeRegistration
+        let needsFinalMessage = beforeRegistration || [.assignedElsewhereAfterStart, .assignedElsewhereByJobID, .assignedWithoutRunner,
+                                                       .reassignedAfterForeignCompletion, .reassignedBeforeForeignCompletion,
+                                                       .originalAfterForeignCompletion].contains(scenario)
+        let waiting = early || needsFinalMessage || [.countOnly, .placeholderAssignment, .reassignedAfterCount, .batchedAfterCount,
+                                                     .assignedElsewhere, .reassignedAfterStart, .completedElsewhereAfterStart].contains(scenario)
         let (started, launch) = AsyncStream<Void>.makeStream()
         let acknowledged = AsyncStream<Void>.makeStream()
         let sets = "/_apis/runtime/runnerscalesets"
@@ -645,8 +656,29 @@ struct GitHubClientTests {
             assignment = #"[{"messageType":"JobStarted","runnerRequestId":7}]"#
             event = #"[{"messageType":"JobCompleted","runnerId":10,"runnerRequestId":7}]"#
         case .assignedElsewhereByJobID:
-            assignment = #"[{"messageType":"JobAssigned","runnerId":10,"jobId":"\#(job)"}]"#
+            assignment = #"[{"messageType":"JobAssigned","runnerId":10,"jobId":"\#(job)"},{"messageType":"JobStarted","runnerRequestId":7}]"#
             event = #"[{"messageType":"JobStarted","runnerRequestId":7,"jobId":"\#(job)"},{"messageType":"JobCompleted","runnerRequestId":7}]"#
+        case .assignedBeforeRegistration:
+            assignment = #"[{"messageType":"JobAssigned","runnerId":10,"jobId":"\#(job)"}]"#
+            event = #"[{"messageType":"JobStarted","runnerRequestId":7},{"messageType":"JobCompleted","runnerRequestId":7}]"#
+        case .reassignedBeforeRegistration:
+            assignment = #"[{"messageType":"JobAssigned","runnerId":10,"runnerRequestId":8}]"#
+            event = #"[{"messageType":"JobAssigned","runnerRequestId":8},{"messageType":"JobStarted","runnerId":10,"runnerRequestId":8}]"#
+        case .reassignedAfterForeignCompletion:
+            assignment = #"[{"messageType":"JobStarted","runnerRequestId":7}]"#
+            event = #"[{"messageType":"JobAssigned","runnerRequestId":7}]"#
+        case .reassignedBeforeForeignCompletion:
+            assignment = #"[{"messageType":"JobAssigned","runnerRequestId":7},{"messageType":"JobStarted","runnerRequestId":7}]"#
+            event = #"[{"messageType":"JobAssigned","runnerRequestId":77}]"#
+        case .originalAfterForeignCompletion:
+            assignment = #"[{"messageType":"JobStarted","runnerRequestId":7}]"#
+            event = #"[{"messageType":"JobAssigned","runnerRequestId":7,"jobId":"\#(job)"},{"messageType":"JobAssigned","runnerRequestId":77},{"messageType":"JobStarted","runnerRequestId":77}]"#
+        case .localAssignmentBeforeRegistration:
+            assignment = #"[{"messageType":"JobAssigned","runnerId":10,"runnerRequestId":8}]"#
+            event = #"[{"messageType":"JobStarted","runnerRequestId":7}]"#
+        case .assignedWithoutRunner:
+            assignment = #"[{"messageType":"JobAssigned","runnerRequestId":7}]"#
+            event = #"[{"messageType":"JobAssigned","runnerId":10,"jobId":"\#(job)"},{"messageType":"JobStarted","jobId":"\#(job)"},{"messageType":"JobCompleted","jobId":"\#(job)"}]"#
         case .assignedElsewhereAfterStart, .reassignedAfterStart:
             assignment = #"[{"messageType":"JobStarted","runnerRequestId":7}]"#
             event = scenario == .assignedElsewhereAfterStart
@@ -674,30 +706,53 @@ struct GitHubClientTests {
         }
         let assigned = String(decoding: try JSONEncoder().encode(assignment), as: UTF8.self)
         let message = String(decoding: try JSONEncoder().encode(event), as: UTF8.self)
+        let finalEvents = switch scenario {
+        case .reassignedAfterForeignCompletion:
+            #"[{"messageType":"JobCompleted","runnerId":10,"runnerRequestId":7},{"messageType":"JobAssigned","runnerRequestId":77},{"messageType":"JobStarted","runnerRequestId":77},{"messageType":"JobCompleted","runnerRequestId":77}]"#
+        case .reassignedBeforeForeignCompletion:
+            #"[{"messageType":"JobCompleted","runnerId":10,"runnerRequestId":7},{"messageType":"JobStarted","runnerRequestId":77},{"messageType":"JobCompleted","runnerRequestId":77}]"#
+        case .originalAfterForeignCompletion:
+            #"[{"messageType":"JobCompleted","runnerId":10,"runnerRequestId":77},{"messageType":"JobCompleted","jobId":"\#(job)"}]"#
+        case .reassignedBeforeRegistration:
+            #"[{"messageType":"JobStarted","runnerRequestId":7},{"messageType":"JobCompleted","runnerRequestId":7}]"#
+        case .localAssignmentBeforeRegistration:
+            #"[{"messageType":"JobCompleted","runnerRequestId":7}]"#
+        default: #"[{"messageType":"JobCompleted","runnerId":9}]"#
+        }
+        let finalMessage = String(decoding: try JSONEncoder().encode(finalEvents), as: UTF8.self)
         let count = switch scenario {
         case .placeholderAssignment: #"[{"messageType":"JobAssigned","runnerRequestId":0}]"#
         case .reassignedAfterCount: #"[{"messageType":"JobCompleted","runnerRequestId":7}]"#
+        case .reassignedBeforeRegistration: #"[{"messageType":"JobAssigned","runnerRequestId":7}]"#
+        case .localAssignmentBeforeRegistration: #"[{"messageType":"JobAssigned","runnerId":9,"runnerRequestId":7}]"#
         default: "[]"
         }
         let update = String(decoding: try JSONEncoder().encode(count), as: UTF8.self)
         let completedElsewhere = scenario == .completedElsewhereAfterStart
-        let assignedElsewhere = scenario == .assignedElsewhereAfterStart || scenario == .assignedElsewhereByJobID
-        let statistics = completedElsewhere ? #","statistics":{"totalAssignedJobs":0}"# : ""
+        let offerHasJobID = scenario == .assignedBeforeRegistration || scenario == .assignedWithoutRunner
+        let offer = offerHasJobID ? #"{"runnerRequestId":7,"jobId":"\#(job)"}"# : #"{"runnerRequestId":7}"#
+        let zeroAssignments = completedElsewhere || scenario == .localAssignmentBeforeRegistration
+        let statistics = zeroAssignments ? #","statistics":{"totalAssignedJobs":0}"# : ""
         let status = GitHubTestTransport([.init(path: sets + "/1", body: #"{"statistics":{"totalAssignedJobs":0}}"#)])
+        var initialReplies = [GitHubTestTransport.Reply]()
+        if waiting {
+            initialReplies.append(.init(path: sets + "/1/acquirablejobs", body: #"{"value":[\#(offer)]}"#))
+            if scenario == .reassignedBeforeRegistration || scenario == .localAssignmentBeforeRegistration {
+                initialReplies.append(.init(path: "/queue", body: #"{"messageId":0,"statistics":{"totalAssignedJobs":1}}"#))
+                initialReplies.append(.init(path: "/queue/0", body: ""))
+            }
+            initialReplies.append(.init(path: "/queue", body: #"{"messageId":1,"statistics":{"totalAssignedJobs":1},"body":\#(update)}"#))
+        } else if !recovered {
+            initialReplies.append(.init(path: sets + "/1/acquirablejobs", body: "", status: scenario == .requestOnly ? 503 : 204))
+            initialReplies.append(.init(path: "/queue", body: #"{"messageId":1,"body":\#(initial)}"#))
+        }
+        if !recovered { initialReplies.append(.init(path: "/queue/1", body: "")) }
         let transport = GitHubTestTransport([
             .init(path: "/actions/runner-registration", body: #"{"url":"https://example.com","token":"admin"}"#),
             .init(path: sets, body: #"{"value":[{"id":1,"labels":[{"name":"fixture","type":"System"}]}]}"#),
             .init(path: sets + "/1/sessions",
                   body: #"{"sessionId":"00000000-0000-0000-0000-000000000001","messageQueueUrl":"https://example.com/queue","messageQueueAccessToken":"queue","statistics":{"totalAssignedJobs":\#(recovered ? 1 : 0)}}"#),
-        ] + (waiting ? [
-            .init(path: sets + "/1/acquirablejobs", body: #"{"value":[{"runnerRequestId":7}]}"#),
-            .init(path: "/queue", body: #"{"messageId":1,"statistics":{"totalAssignedJobs":1},"body":\#(update)}"#),
-            .init(path: "/queue/1", body: ""),
-        ] : !recovered ? [
-            .init(path: sets + "/1/acquirablejobs", body: "", status: scenario == .requestOnly ? 503 : 204),
-            .init(path: "/queue", body: #"{"messageId":1,"body":\#(initial)}"#),
-            .init(path: "/queue/1", body: ""),
-        ] : []) + [
+        ] + initialReplies + [
             .init(path: "/queue", body: #"{"messageId":2,"body":\#(assigned)}"#, beforeReply: {
                 for await _ in started { break }
             }),
@@ -707,10 +762,10 @@ struct GitHubClientTests {
             }),
             .init(path: "/queue", body: #"{"messageId":3,"body":\#(message)\#(statistics)}"#),
             .init(path: "/queue/3", body: "", beforeReply: {
-                if assignedElsewhere { try? await Task.sleep(for: .milliseconds(100)) }
+                if needsFinalMessage { try? await Task.sleep(for: .milliseconds(100)) }
             }),
-        ] + (assignedElsewhere ? [
-            .init(path: "/queue", body: #"{"messageId":4,"body":"[{\"messageType\":\"JobCompleted\",\"runnerId\":9}]"}"#),
+        ] + (needsFinalMessage ? [
+            .init(path: "/queue", body: #"{"messageId":4,"body":\#(finalMessage)}"#),
             .init(path: "/queue/4", body: ""),
         ] : []) + [
             .init(path: "/queue", body: "", status: 202, beforeReply: { try? await Task.sleep(for: .seconds(10)) }),
@@ -724,7 +779,7 @@ struct GitHubClientTests {
         let grant = GitHubRunnerScaleSet.Grant(repository: "example/project", registrationToken: "test")
         let set = try await GitHubRunnerScaleSet.connect(grant: grant, name: "runner", labels: ["fixture"], owner: "runner",
             sessionFile: directory.appending(path: "session.json"), renewGrant: { grant }, transport: { request in
-                if completedElsewhere, request.url?.path == sets + "/1" { return try await status.send(request) }
+                if zeroAssignments, request.url?.path == sets + "/1" { return try await status.send(request) }
                 let reply = try await transport.send(request)
                 if request.url?.path == "/queue/1" { try await reservation?.withDescriptor { _ in } }
                 return reply
@@ -735,18 +790,19 @@ struct GitHubClientTests {
             try await set.listen(pool: pool,
                 trace: .init(timeline: GitHubJobTimeline(logsDirectory: directory), repositoryID: 1, workload: .macOS, listener: .init(name: "runner")),
                 hasCapacity: { !controls.isPaused }, isolatedGuest: true, stopWhenIdle: { controls.isPaused },
-                workerIsRunning: { scenario != .assignedBeforeHook && scenario != .beforeLaunch && !completedElsewhere },
+                workerIsRunning: { scenario != .assignedBeforeHook && !early && !completedElsewhere },
                 whileAuthorized: { _ in }, begin: { try controls.checkAdmission() }, finish: { retired = true }, run: { _, registered, launched in
                     if scenario == .recovered {
                         await controls.apply(.init(id: UUID(), operation: .setPaused(true)))
                         #expect(controls.isPaused)
                     }
-                    registered(9)
-                    if scenario != .beforeLaunch { launched() }
+                    if !beforeRegistration { registered(9) }
+                    if !early { launched() }
                     launch.yield(())
-                    if scenario == .beforeLaunch {
+                    if early {
                         for await _ in acknowledged.stream { break }
                         try Task.checkCancellation()
+                        if beforeRegistration { registered(9) }
                         launched()
                     }
                     do { try await Task.sleep(for: .seconds(5)) }
@@ -762,7 +818,7 @@ struct GitHubClientTests {
         }
         #expect(retired)
         if completedElsewhere { #expect(await status.requests.count == 1) }
-        let last = assignedElsewhere ? "/queue/4" : "/queue/3"
+        let last = needsFinalMessage ? "/queue/4" : "/queue/3"
         #expect(await transport.requests.contains { $0.url?.path == last })
     }
 
