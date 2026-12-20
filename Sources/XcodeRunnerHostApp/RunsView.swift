@@ -69,7 +69,7 @@ struct MacRunStatus {
     let active: Bool
     let visibleExitCode: Int32?
     let transferStopped: Bool
-    let localTitle: String?
+    private let localTitle: String?
 
     init(_ phase: DashboardJob.Phase) {
         switch phase {

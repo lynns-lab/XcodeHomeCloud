@@ -2985,22 +2985,22 @@ struct HostPairingTests {
     func runNotificationContentAndExclusions(preference: RunNotification.Preference) throws {
         let id = HostRun.ID(dashboard: UUID(), submission: UUID())
         let title = "Test · Reader"
-        let outcomes: [(DashboardJob.Phase, Bool, String)] = [
-            (.finished(0, skipped: false), false, "Succeeded."),
-            (.finished(65, skipped: false), true, "Failed (exit 65)."),
-            (.failed("Disconnected.", exitCode: nil), true, "Could not complete run."),
-            (.failed("Invalid result bundle.", exitCode: 0), true, "Could not complete run. Exit code 0."),
-            (.failed("Disconnected.", exitCode: 65), true, "Could not complete run. Exit code 65."),
+        let outcomes: [(Int32?, Bool, String)] = [
+            (0, false, "Succeeded."),
+            (65, false, "Failed (exit 65)."),
+            (nil, true, "Could not complete run."),
+            (0, true, "Succeeded, but there was a problem with its results."),
+            (65, true, "Failed (exit 65)."),
         ]
-        for (phase, failed, body) in outcomes {
+        for (code, issue, body) in outcomes {
             func notification(_ action: RunPlan.Action = .test, cancelled: Bool = false, visible: Bool = false) -> RunNotification? {
                 RunNotification(preference: preference, id: id, title: title, action: action,
-                                status: MacRunStatus(phase), isCancelled: cancelled, isDetailVisible: visible)
+                                exitCode: code, workflowSkipped: false, hasIssue: issue, isCancelled: cancelled, isDetailVisible: visible)
             }
             #expect(notification(.archive) == nil)
             #expect(notification(cancelled: true) == nil)
             #expect(notification(visible: true) == nil)
-            if preference == .off || (preference == .failures && !failed) {
+            if preference == .off || (preference == .failures && code == 0 && !issue) {
                 #expect(notification() == nil)
             } else {
                 let notice = try #require(notification())
@@ -3013,13 +3013,17 @@ struct HostPairingTests {
         }
     }
 
-    @Test(arguments: RunNotification.Preference.allCases)
-    func skippedWorkflowNotifications(preference: RunNotification.Preference) {
+    @Test(arguments: RunNotification.Preference.allCases, [false, true])
+    func skippedWorkflowNotifications(preference: RunNotification.Preference, hasIssue: Bool) {
         let id = HostRun.ID(dashboard: UUID(), submission: UUID())
         let notice = RunNotification(preference: preference, id: id, title: "Workflow · ci.yml",
-                                     action: .workflow, status: MacRunStatus(.finished(0, skipped: true)),
+                                     action: .workflow, exitCode: 0, workflowSkipped: true, hasIssue: hasIssue,
                                      isCancelled: false, isDetailVisible: false)
-        #expect(notice?.body == (preference == .all ? "Skipped." : nil))
+        if preference == .off || (preference == .failures && !hasIssue) {
+            #expect(notice == nil)
+        } else {
+            #expect(notice?.body == (hasIssue ? "Skipped, but there was a problem with its results." : "Skipped."))
+        }
     }
 
     @Test func runNotificationPermissionIsRequestedOnlyWhenEnablingNotifications() async throws {
@@ -7347,7 +7351,7 @@ struct HostPairingTests {
         let issue = try #require(job.issue)
         #expect(issue.contains("InfoAlias"))
         #expect(center.posted.map(\.id) == [job.id])
-        #expect(center.posted.first?.body == "Could not complete run. Exit code 0.")
+        #expect(center.posted.first?.body == "Succeeded, but there was a problem with its results.")
         #expect(job.isUnopenedFailure && dashboard.runMenu.icon == .failure)
         #expect(dashboard.runMenu.failures.first?.status == "Could not complete run")
         let browser = RunBrowser()

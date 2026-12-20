@@ -363,7 +363,8 @@ final class DashboardJob: Identifiable {
             let status = MacRunStatus(completion)
             isUnopenedFailure = status.failed && !Task.isCancelled && !isDetailVisible && plan.action != .archive
             if let notifications, let notification = RunNotification(
-                preference: notifications.preference, id: id, title: title, action: plan.action, status: status,
+                preference: notifications.preference, id: id, title: title, action: plan.action,
+                exitCode: commandExit?.code, workflowSkipped: commandExit?.workflowSkipped == true, hasIssue: issue != nil,
                 isCancelled: Task.isCancelled, isDetailVisible: isDetailVisible
             ) {
                 await notifications.post(notification)
