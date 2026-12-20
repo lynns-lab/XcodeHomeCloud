@@ -568,6 +568,68 @@ struct GitHubClientTests {
         #expect(await transport.requests.last?.httpMethod == "DELETE")
     }
 
+    #if arch(arm64)
+    enum InitialDemand: CaseIterable { case olderOffer, assigned }
+
+    @available(macOS 27, *)
+    @MainActor @Test(.timeLimit(.minutes(1)), arguments: InitialDemand.allCases)
+    func publicVMChoosesAcrossRepositoriesBeforeStartingAJob(_ demand: InitialDemand) async throws {
+        let directory = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let pool = HostExecutionPool(directory: directory.appending(path: "pool"))
+        try await pool.configure(maximumConcurrentJobs: 1)
+        let timeline = GitHubJobTimeline(logsDirectory: directory)
+        let sets = "/_apis/runtime/runnerscalesets"
+        let started = Mutex([Int]())
+
+        try await PublicVMSlot.listen(to: [1, 2], pool: pool) { id, initialRead in
+            if id == 2 {
+                try await waitUntil {
+                    if started.withLock({ !$0.isEmpty }) { return true }
+                    return try await pool.status()?.waitingJobCount == 1
+                }
+            }
+            let statistics: String
+            let replies: [GitHubTestTransport.Reply]
+            if demand == .assigned && id == 2 {
+                statistics = #"{"totalAssignedJobs":1}"#
+                replies = []
+            } else {
+                let time = id == 1 ? "2026-12-20T09:00:00Z" : "2026-12-20T08:00:00Z"
+                statistics = #"{"totalAssignedJobs":0,"totalAvailableJobs":1}"#
+                replies = [
+                    .init(path: sets + "/1/acquirablejobs", body: #"{"value":[{"runnerRequestId":7,"queueTime":"\#(time)"}]}"#),
+                    .init(path: sets + "/1/acquirejobs", body: #"{"value":[7]}"#),
+                ]
+            }
+            let transport = GitHubTestTransport([
+                .init(path: "/actions/runner-registration", body: #"{"url":"https://example.com","token":"admin"}"#),
+                .init(path: sets, body: #"{"value":[{"id":1,"labels":[]}]}"#),
+                .init(path: sets + "/1/sessions",
+                      body: #"{"sessionId":"\#(UUID())","messageQueueUrl":"https://example.com/queue","messageQueueAccessToken":"queue","statistics":\#(statistics)}"#),
+            ] + replies)
+            let status = GitHubTestTransport([.init(path: sets + "/1", body: "{}")])
+            let grant = GitHubRunnerScaleSet.Grant(repository: "example/project\(id)", registrationToken: "test")
+            let set = try await GitHubRunnerScaleSet.connect(grant: grant, name: "runner", labels: [], owner: "runner",
+                sessionFile: directory.appending(path: "\(id).json"), renewGrant: { grant }, transport: { request in
+                    if request.url?.path == sets + "/1" { return try await status.send(request) }
+                    if request.url?.path == "/queue" {
+                        try await Task.sleep(for: .seconds(10))
+                        throw URLError(.timedOut)
+                    }
+                    return try await transport.send(request)
+                })
+            try await set.listen(pool: pool,
+                trace: .init(timeline: timeline, repositoryID: id, workload: .macOS, listener: .init(name: "runner")),
+                hasCapacity: { true }, isolatedGuest: true, initialRead: initialRead, workerIsRunning: { false },
+                whileAuthorized: { _ in }, begin: {}, finish: {}, run: { _, _, _ in started.withLock { $0.append(id) } })
+        }
+
+        await timeline.flush()
+        #expect(started.withLock { $0.first } == 2)
+    }
+    #endif
+
     enum GuestCompletion: CaseIterable { case recovered, recoveredWithoutRunner, batched, differentPickup, assignedBeforeHook, delayedAssignment, requestOnly, mixed }
 
     @MainActor @Test(arguments: GuestCompletion.allCases) func gitHubCompletionRetiresAnUnresponsiveGuest(_ scenario: GuestCompletion) async throws {

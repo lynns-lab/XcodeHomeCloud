@@ -346,6 +346,7 @@ package struct GitHubRunnerScaleSet: Sendable {
         hasCapacity: @escaping @MainActor @Sendable () -> Bool,
         jobCapacity: GitHubJobCapacity? = nil,
         isolatedGuest: Bool = false,
+        initialRead: @Sendable () -> Void = {},
         stopWhenIdle: @escaping @MainActor @Sendable () -> Bool = { false },
         workerIsRunning: @escaping @MainActor @Sendable () throws -> Bool,
         whileAuthorized: @escaping @MainActor @Sendable (GitHubRunnerAccess) async throws -> Void,
@@ -368,6 +369,7 @@ package struct GitHubRunnerScaleSet: Sendable {
         try await withTaskCancellationHandler {
             do {
                 if !hasStaleRoutingLabels { try await jobs.receive([], statistics: session.statistics, recovering: true) }
+                initialRead()
                 var last: Int?
                 var retryUntil: ContinuousClock.Instant?
                 let done = { @MainActor @Sendable in jobs.ended || (jobs.current == nil && stopWhenIdle()) }
@@ -654,8 +656,8 @@ package struct GitHubRunnerScaleSet: Sendable {
                 return
             }
             if statistics.map({ $0.totalAssignedJobs > 0 }) ?? (assigned != nil) {
-                start(assigned?.runnerRequestId, details: assigned?.details,
-                      source: assigned == nil ? .assignmentCount : .assignment, pollID: pollID)
+                try await start(assigned?.runnerRequestId, details: assigned?.details,
+                                source: assigned == nil ? .assignmentCount : .assignment, pollID: pollID)
                 return
             }
 
@@ -663,24 +665,27 @@ package struct GitHubRunnerScaleSet: Sendable {
             let oldest = offers.min { age($0.details) < age($1.details) }
             // Availability messages can be truncated or acknowledged by an earlier session.
             if (statistics?.totalAvailableJobs ?? 0) > offers.count || (recovering && statistics == nil) {
+                let first: AvailableJob?
                 do {
                     let available = try await set.availableJobs().filter { outstanding($0.runnerRequestId, job: $0.details?.jobId) }
-                    if let first = available.min(by: { age($0.details) < age($1.details) }),
-                       oldest == nil || age(first.details) < age(oldest?.details) {
-                        start(first.runnerRequestId, details: first.details, source: .availableJobsLookup, pollID: pollID)
-                        return
-                    }
+                    first = available.min { age($0.details) < age($1.details) }
                 } catch {
                     try Task.checkCancellation()
                     guard oldest != nil, !(error is CancellationError) else { throw error }
+                    first = nil
                     trace.record(.availableJobsLookupFailed) {
                         $0.pollID = pollID
                         if case GitHubError.response(let status, _) = error { $0.httpStatus = status }
                     }
                 }
+                // Joining the queue can fail too. That failure is not a failed lookup.
+                if let first, oldest == nil || age(first.details) < age(oldest?.details) {
+                    try await start(first.runnerRequestId, details: first.details, source: .availableJobsLookup, pollID: pollID)
+                    return
+                }
             }
             if let oldest, let id = oldest.runnerRequestId {
-                start(id, details: oldest.details, source: .offer, pollID: pollID)
+                try await start(id, details: oldest.details, source: .offer, pollID: pollID)
             }
         }
 
@@ -698,7 +703,7 @@ package struct GitHubRunnerScaleSet: Sendable {
             runJobs(details).first?.requestedAt ?? GitHubRunnerScaleSet.serverTime(details?.queueTime) ?? .distantFuture
         }
 
-        private func start(_ id: Int64?, details: Offer.Details?, source: GitHubJobTimeline.AdmissionSource, pollID: UUID?) {
+        private func start(_ id: Int64?, details: Offer.Details?, source: GitHubJobTimeline.AdmissionSource, pollID: UUID?) async throws {
             let assigned = source == .assignment || source == .assignmentCount
             pending = JobIdentity(job: details?.jobId, request: id)
             // An assigned runner can pick up a different job. Keep the evidence that caused admission.
@@ -714,6 +719,10 @@ package struct GitHubRunnerScaleSet: Sendable {
             else if let predicted { (requestedAt, reason) = (predicted.job.requestedAt, "advertisedRun") }
             else if let queuedAt { (requestedAt, reason) = (queuedAt, "queueTime") }
             else { (requestedAt, reason) = (Date(), "firstObserved") }
+            // The guest may release its slot as soon as the initial read returns, before the task below runs.
+            let waiter = isolatedGuest
+                ? try await pool.enqueue(requestedAt: requestedAt, assigned: assigned)
+                : predicted?.waiter ?? turn?.waiter
             admission = Admission(requestID: id, jobID: details?.jobId, pollID: pollID, requestedAt: requestedAt,
                                   queuedAt: queuedAt, priorityAt: predicted?.priorityAt ?? requestedAt, prioritySource: reason, candidateJobID: candidateID)
             wasAssigned = assigned
@@ -725,7 +734,7 @@ package struct GitHubRunnerScaleSet: Sendable {
             current = Task {
                 let outcome: GitHubJobTimeline.Outcome
                 do {
-                    try await pool.withSlotDescriptor(requestedAt: requestedAt, waiting: predicted?.waiter ?? turn?.waiter) { slot in
+                    try await pool.withSlotDescriptor(requestedAt: requestedAt, waiting: waiter) { slot in
                         try await self.accept(id, assigned: assigned, slot: slot)
                     }
                     outcome = Task.isCancelled ? .cancelled : .finished
