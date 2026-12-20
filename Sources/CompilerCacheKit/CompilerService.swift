@@ -193,6 +193,15 @@ private struct Endpoints: RegistrableRPCService {
         return CompilerSaved()
     }
 
+    // The plugin expects an opaque identifier even for read-only jobs. Keep this ID local to
+    // the job and drop its whole contribution so no action referring to it can be published.
+    private func skipUpload() async -> CompilerSaved {
+        _ = await exchange(CacheMessage(.discard))
+        var response = CompilerSaved()
+        response.identifier.data = CacheKey(.object, hashing: Data(UUID().uuidString.utf8)).digest
+        return response
+    }
+
     private func save(_ request: CompilerSave) async throws -> CompilerSaved {
         var object = request.data
         // Xcode passes large outputs as temporary files. A path never leaves this machine.
@@ -205,17 +214,15 @@ private struct Endpoints: RegistrableRPCService {
             guard fd >= 0 else { throw POSIXError(.EIO) }
             let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
             var info = stat()
-            guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_uid == geteuid(),
-                  info.st_size <= CacheKey.maxBytes else { throw POSIXError(.EACCES) }
+            guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_uid == geteuid()
+            else { throw POSIXError(.EACCES) }
+            if info.st_size > CacheKey.maxBytes { return await skipUpload() }
             object.blob.data = try handle.read(upToCount: CacheKey.maxBytes + 1) ?? Data()
         }
         let data = try object.serializedData()
         let key = CacheKey(.object, hashing: data)
         // The serialized object includes the envelope and references in addition to the file bytes.
-        guard key.accepts(data) else {
-            _ = await exchange(CacheMessage(.discard))
-            throw POSIXError(.EFBIG)
-        }
+        guard key.accepts(data) else { return await skipUpload() }
         _ = await exchange(CacheMessage(.stage(key, data)))
         var response = CompilerSaved()
         response.identifier.data = key.digest

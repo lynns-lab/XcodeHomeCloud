@@ -180,7 +180,7 @@ actor CompilerStore {
                 // Compiler values are opaque. Evict entire repositories, never an individual referenced object.
                 while let victim = try statement(db, """
                     SELECT owner,repository FROM usage WHERE (SELECT SUM(bytes) FROM usage) > \(quota)
-                    ORDER BY updated,owner,repository LIMIT 1
+                    ORDER BY (bytes > \(quota)) DESC, updated, owner, repository LIMIT 1
                     """, { query -> (Int64, Int64)? in
                         guard sqlite3_step(query) == SQLITE_ROW else { return nil }
                         return (sqlite3_column_int64(query, 0), sqlite3_column_int64(query, 1))

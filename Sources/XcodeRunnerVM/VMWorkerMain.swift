@@ -15,6 +15,12 @@ import XcodeRunnerHostProtocol
             exitWatch.resume()
             defer { exitWatch.cancel() }
             guard getppid() == parent else { return }
+            let cacheFD = fcntl(STDERR_FILENO, F_DUPFD_CLOEXEC, 3)
+            defer { if cacheFD >= 0 { close(cacheFD) } }
+            let null = open("/dev/null", O_WRONLY | O_CLOEXEC)
+            let redirected = null >= 0 && dup2(null, STDERR_FILENO) >= 0
+            if null >= 0 { close(null) }
+            let cacheWire = cacheFD >= 0 && redirected ? try? VMWire(cacheFD) : nil
             let control = try VMWire(STDIN_FILENO)
             do {
                 let folder = try await control.receive(VMFiles.GuestFolder.self, timeout: .seconds(30))
@@ -42,19 +48,12 @@ import XcodeRunnerHostProtocol
                     } else {
                         try await wire.send(task)
                     }
-                    let deadline = ContinuousClock.now + .seconds(6 * 24 * 3600)
-                    while true {
-                        let result = try await wire.receive(VMReport.self, timeout: ContinuousClock.now.duration(to: deadline), limit: VMWire.cacheLimit)
-                        guard let operation = result.cache else {
-                            try await control.send(result)
-                            break
-                        }
-                        var request = VMReport()
-                        request.cache = operation
-                        try await control.send(request, limit: VMWire.cacheLimit)
-                        let response = try await control.receive(VMCacheReply.self, timeout: ContinuousClock.now.duration(to: deadline), limit: VMWire.cacheLimit)
-                        try await wire.send(response, limit: VMWire.cacheLimit)
-                    }
+                    async let _: Void = {
+                        if let cacheWire { await listener.relayCompiler(to: cacheWire) }
+                    }()
+
+                    let result = try await wire.receive(VMReport.self, timeout: .seconds(6 * 24 * 3600))
+                    try await control.send(result)
                 }
             } catch {
                 try await control.send(VMReport(error: String(error.localizedDescription.prefix(512))))

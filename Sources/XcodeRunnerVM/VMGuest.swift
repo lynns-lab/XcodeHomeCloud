@@ -165,10 +165,8 @@ package enum VMGuest {
             case .run(let jit, let access):
                 let proxy = try VMEgress.startProxy()
                 defer { proxy.cancel() }
-                let bridge = GuestCompilerCache(wire: wire, access: access)
-                let service = await bridge.start()
+                let service = access == true ? await GuestCompilerCache.start() : nil
                 let status = try runListener(jit: jit, service: service)
-                await bridge.finish()
                 try await wire.send(VMReport(exitStatus: status))
             case .writeMarkers, .checkIsolation:
                 let proxy = try VMEgress.startProxy()
@@ -298,7 +296,13 @@ package enum VMGuest {
 
     private static func probeCache(changed: Bool) async throws -> CompilationCacheUsage {
         // The verified seed must hit the same local backend as a real job, with no help from the manager.
-        let local = try await CompilerService.start(root: cache.appending(component: "CAS")) { _ in nil }
+        let local: CompilerService
+        do {
+            local = try await CompilerService.start(root: cache.appending(component: "CAS")) { _ in nil }
+        } catch {
+            NSLog("Cannot start the optional compiler cache service. Using the built-in cache.")
+            return try build(changed: changed, socket: nil)
+        }
         defer { withExtendedLifetime(local) {} }
         return try build(changed: changed, socket: local.socket)
     }
@@ -354,26 +358,26 @@ package enum VMGuest {
     }
 }
 
-/// The control wire is a request/reply stream. Keep the turn until the reply has arrived,
+/// The cache socket is a request/reply stream. Keep the turn until the reply has arrived,
 /// even when the Swift actor is re-entered by another compiler task.
 private actor GuestCompilerCache {
     let wire: VMWire
-    let access: Bool?
+    private let connection: FileHandle
     private var closed = false
     private var acceptsWrites = true
     private var busy = false
     private var waiting: [CheckedContinuation<Void, Never>] = []
 
-    init(wire: VMWire, access: Bool?) {
-        self.wire = wire
-        self.access = access
+    private init() throws {
+        connection = try VMGuest.connect(to: VMWire.compiler)
+        wire = try VMWire(connection.fileDescriptor)
     }
 
-    func start() async -> CompilerService? {
-        guard access == true else { return nil }
+    static func start() async -> CompilerService? {
         do {
-            return try await CompilerService.start(root: VMGuest.cache.appending(component: "CAS"), github: true) { [self] in
-                await request($0)
+            let bridge = try GuestCompilerCache()
+            return try await CompilerService.start(root: VMGuest.cache.appending(component: "CAS"), github: true) {
+                await bridge.request($0)
             }
         } catch {
             NSLog("The shared compiler cache is unavailable. Compiling locally.")
@@ -397,24 +401,17 @@ private actor GuestCompilerCache {
         defer { release() }
         guard !closed else { return nil }
         if case .stage = operation.operation, !acceptsWrites { return nil }
-        var request = VMReport()
-        request.cache = operation
         do {
-            try await wire.send(request, limit: VMWire.cacheLimit)
+            try await wire.send(operation, limit: VMWire.cacheLimit)
             let reply = try await wire.receive(VMCacheReply.self, timeout: .seconds(45), limit: VMWire.cacheLimit)
             acceptsWrites = reply.acceptsWrites
             return reply.value
         } catch {
             closed = true
+            shutdown(wire.fd, SHUT_RDWR)
             NSLog("Lost the shared compiler cache connection. Compiling locally.")
             return nil
         }
-    }
-
-    func finish() async {
-        closed = true
-        await acquire()
-        release()
     }
 }
 #endif

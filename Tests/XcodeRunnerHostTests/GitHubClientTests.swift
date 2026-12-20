@@ -938,6 +938,11 @@ struct GitHubClientTests {
         defer { for fd in sockets { close(fd) } }
         let host = try VMWire(sockets[0])
         let guest = try VMWire(sockets[1])
+        var channel: [Int32] = [-1, -1]
+        try #require(socketpair(AF_UNIX, SOCK_STREAM, 0, &channel) == 0)
+        defer { for fd in channel { close(fd) } }
+        let cacheHost = try VMWire(channel[0])
+        let cacheGuest = try VMWire(channel[1])
         let key = CacheKey(.action, hashing: Data("task".utf8))
         let output = Data(repeating: 42, count: VMWire.messageLimit + 1)
         let agent = Task {
@@ -945,12 +950,13 @@ struct GitHubClientTests {
             guard case .run("one-job", let access) = job else { throw HostLinkError.unexpectedReply }
             if !startupFailure {
                 #expect(access == true)
-                var query = VMReport()
-                query.cache = CacheMessage(.read(key), runID: 18)
-                try await guest.send(query)
-                let answer = try await guest.receive(VMCacheReply.self, timeout: .seconds(5), limit: VMWire.cacheLimit)
+                try await cacheGuest.send(CacheMessage(.read(key), runID: 18))
+                let answer = try await cacheGuest.receive(VMCacheReply.self, timeout: .seconds(5), limit: VMWire.cacheLimit)
                 #expect(answer.value == output)
                 #expect(!answer.acceptsWrites)
+                // An interrupted cache frame must not prevent the final listener report.
+                _ = write(cacheGuest.fd, "{", 1)
+                shutdown(cacheGuest.fd, SHUT_WR)
             }
             try await guest.send(startupFailure ? VMReport(error: "Proxy unavailable") : VMReport(exitStatus: 0))
         }
@@ -963,7 +969,7 @@ struct GitHubClientTests {
                 try await slot.claim(1, name: "example/project")
                 defer { slot.release() }
                 try slot.consume(1)
-                try await VMImage.dispatchJob(on: host, set: set, name: "runner", openCache: { runner in
+                try await VMImage.dispatchJob(on: host, set: set, name: "runner", cacheWire: cacheHost, openCache: { runner in
                     #expect(runner == 9)
                     guard !startupFailure else { return nil }
                     return CompilerJobSession { run in

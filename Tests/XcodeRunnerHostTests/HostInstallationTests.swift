@@ -36,8 +36,11 @@ struct HostInstallationTests {
         for isolated in [other, .init(repository: 5, owner: 2, isPublic: true), .init(repository: 3, owner: 4, isPublic: true)] {
             #expect(try await store.read(action, in: isolated) == nil)
         }
+        let neighbor = CompilerScope(repository: 4, owner: 2, isPublic: false)
+        try await store.commit([action: value], expecting: [action], in: neighbor)
         try await store.commit([action: Data(repeating: 1, count: 128)], expecting: [action], in: other)
         #expect(try await store.read(action, in: other) == nil)
+        #expect(try await store.read(action, in: neighbor) == value)
         #expect(try await store.read(action, in: scope) == value)
     }
 

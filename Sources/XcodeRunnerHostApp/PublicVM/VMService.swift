@@ -1,3 +1,4 @@
+import CompilerCacheKit
 import Darwin
 import Foundation
 import Observation
@@ -615,7 +616,7 @@ extension VMImage {
                                 try slot.consume(id)
                                 handedOff = true
                                 try await listener.resumeForJob()
-                                try await Self.dispatchJob(on: wire, set: set, name: name, openCache: { runner in
+                                try await Self.dispatchJob(on: wire, set: set, name: name, cacheWire: listener.cacheWire, openCache: { runner in
                                     guard let cache else { return nil }
                                     return CompilerJobSession { run in
                                         let job = CompilerJobID(run: run, runner: runner, name: name)
@@ -753,17 +754,32 @@ extension VMImage {
         }
     }
 
+    nonisolated private static func serveCompiler(_ session: CompilerJobSession?, on wire: VMWire?) async {
+        guard let session, let wire else { return }
+        do {
+            while !Task.isCancelled {
+                let request = try await wire.receive(CacheMessage.self, timeout: nil, limit: VMWire.cacheLimit)
+                let response = await session.handle(request)
+                let reply = await VMCacheReply(response, acceptsWrites: session.acceptsWrites)
+                try await wire.send(reply, limit: VMWire.cacheLimit)
+            }
+        } catch {
+            shutdown(wire.fd, SHUT_RDWR)
+        }
+    }
+
     static func dispatchJob(
         on wire: VMWire, set: GitHubRunnerScaleSet, name: String,
-        openCache: @MainActor (Int) -> CompilerJobSession? = { _ in nil },
+        cacheWire: VMWire? = nil, openCache: @MainActor (Int) -> CompilerJobSession? = { _ in nil },
         registered: (Int) -> Void, launched: () -> Void,
         retire: @escaping @MainActor @Sendable () async throws -> Void, authorize: () async throws -> (Int, VMNetworkPolicy)?
     ) async throws {
         let configuration = try await set.configuration(name: name, workFolder: "_work")
         registered(configuration.runner.id)
         try await withCleanup {
-            let session = openCache(configuration.runner.id)
+            let session = cacheWire == nil ? nil : openCache(configuration.runner.id)
             defer { Task { await session?.finish() } }
+            async let _: Void = serveCompiler(session, on: cacheWire)
             let access = session != nil
             if let (id, policy) = try await authorize() {
                 let task = VMTask.networkJob(jit: configuration.encodedJITConfig, repositoryID: id, policy: policy, cache: access)
@@ -773,15 +789,7 @@ extension VMImage {
             }
             launched()
             // GitHub permits five days of execution in addition to listener startup and pickup.
-            let deadline = ContinuousClock.now + .seconds(6 * 24 * 3600)
-            var outcome: VMReport
-            while true {
-                outcome = try await wire.receive(VMReport.self, timeout: ContinuousClock.now.duration(to: deadline), limit: VMWire.cacheLimit)
-                guard let operation = outcome.cache else { break }
-                let response = await session?.handle(operation)
-                let reply = await VMCacheReply(response, acceptsWrites: session?.acceptsWrites == true)
-                try await wire.send(reply, limit: VMWire.cacheLimit)
-            }
+            let outcome = try await wire.receive(VMReport.self, timeout: .seconds(6 * 24 * 3600))
             if let message = outcome.error {
                 let description = String(message.unicodeScalars.prefix(512).filter { !CharacterSet.controlCharacters.contains($0) })
                 throw HostSettingsError("The guest Actions listener could not start. \(description)")

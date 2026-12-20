@@ -45,7 +45,6 @@ package struct VMReport: Codable, Sendable {
     package var supportsClockResync: Bool?
     package var supportsRelease: Bool?
     package var supportsReleaseRoutes: Bool?
-    package var cache: CacheMessage?
 }
 
 /// The guest gets one job after preflight. No path, executable or physical Mac operation is selected by the guest.
@@ -54,6 +53,7 @@ package struct VMWire: Sendable {
     package static let control: UInt32 = 7403
     package static let worker: UInt32 = 7405
     static let authorization: UInt32 = 7406
+    static let compiler: UInt32 = 7407
     static let appleBase: UInt32 = 7410
     package let fd: Int32
 
@@ -143,6 +143,26 @@ package struct VMWire: Sendable {
     package private(set) var guest: VMGuestInfo?
     private var clock: VZVirtioSocketConnection?
     private var control: VZVirtioSocketConnection?
+    private var compiler: VZVirtioSocketConnection?
+
+    /// A partial cache frame must never consume a byte of the job's status or JIT configuration.
+    func relayCompiler(to host: VMWire) async {
+        do {
+            while compiler == nil { try await Task.sleep(for: .milliseconds(100)) }
+            guard let compiler else { return }
+            defer { compiler.close() }
+            let guest = try VMWire(compiler.fileDescriptor)
+            while !Task.isCancelled {
+                let request = try await guest.receive(CacheMessage.self, timeout: nil, limit: VMWire.cacheLimit)
+                try await host.send(request, limit: VMWire.cacheLimit)
+                let reply = try await host.receive(VMCacheReply.self, timeout: .seconds(20), limit: VMWire.cacheLimit)
+                try await guest.send(reply, limit: VMWire.cacheLimit)
+            }
+        } catch {
+            // Cache disconnects (including normal guest exit) leave the control and clock sockets running.
+            shutdown(host.fd, SHUT_RDWR)
+        }
+    }
 
     var onStart: (() -> Void)?
     package private(set) var workerStarted = false
@@ -206,6 +226,7 @@ package struct VMWire: Sendable {
             device.setSocketListener(listener, forPort: VMEgress.port)
             device.setSocketListener(listener, forPort: VMWire.worker)
             device.setSocketListener(listener, forPort: VMWire.authorization)
+            device.setSocketListener(listener, forPort: VMWire.compiler)
         }
         listener.delegate = self
         device.setSocketListener(listener, forPort: VMWire.clock)
@@ -228,6 +249,8 @@ package struct VMWire: Sendable {
             }
         case VMWire.control where control == nil:
             control = connection
+        case VMWire.compiler where compiler == nil:
+            compiler = connection
         case VMWire.worker where !workerStarted:
             workerStarted = true
             onStart?()
