@@ -20,7 +20,9 @@ message ActionValue { map<string, bytes> entries = 1; }
 message ActionResult {
     message Output {
         message Reference { bytes id = 2; }
+        bytes embedded = 1;
         Reference reference = 2;
     }
+    Output primary = 1;
     repeated Output outputs = 2;
 }

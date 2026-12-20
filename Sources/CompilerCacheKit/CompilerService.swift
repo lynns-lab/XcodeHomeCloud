@@ -40,10 +40,14 @@ package struct CacheKey: Hashable, Codable, Sendable {
         }
         let action = try CompilerActionValue(serializedBytes: bytes)
         guard let value = action.entries["value"] else { throw POSIXError(.EINVAL) }
-        // Some clients store the ID directly. Xcode packages one or more outputs in a result.
-        if value.count == SHA256.byteCount { return [.object(value)] }
-        let result = try CompilerActionResult(serializedBytes: value)
-        return try result.outputs.filter(\.hasReference).map { output in
+        // An embedded result can be exactly the length of an object ID.
+        guard let result = try? CompilerActionResult(serializedBytes: value),
+              result.hasPrimary || !result.outputs.isEmpty else {
+            guard value.count == SHA256.byteCount else { throw POSIXError(.EINVAL) }
+            return [.object(value)]
+        }
+        let outputs = result.hasPrimary ? [result.primary] + result.outputs : result.outputs
+        return try outputs.filter(\.hasReference).map { output in
             guard output.reference.id.count == SHA256.byteCount else { throw POSIXError(.EINVAL) }
             return .object(output.reference.id)
         }

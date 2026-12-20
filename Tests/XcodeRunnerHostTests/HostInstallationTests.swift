@@ -27,6 +27,16 @@ struct HostInstallationTests {
         var result = CompilerActionResult()
         result.outputs = [output]
         var lookup = CompilerActionValue()
+        var primary = CompilerActionResult()
+        primary.primary.reference.id = key.digest
+        lookup.entries = ["value": try primary.serializedData()]
+        #expect(try action.references(in: lookup.serializedData()) == [key])
+        primary.primary = .init()
+        primary.primary.embedded = Data(repeating: 1, count: 28)
+        let embedded = try primary.serializedData()
+        #expect(embedded.count == 32)
+        lookup.entries = ["value": embedded]
+        #expect(try action.references(in: lookup.serializedData()).isEmpty)
         lookup.entries = ["value": try result.serializedData()]
         let value = try lookup.serializedData()
         let manifest: Set<CacheKey> = [key, action]

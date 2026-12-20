@@ -200,6 +200,15 @@ nonisolated struct CompilerActionResult: Sendable {
   // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
   // methods supported on all messages.
 
+  var primary: CompilerActionResult.Output {
+    get {_primary ?? CompilerActionResult.Output()}
+    set {_primary = newValue}
+  }
+  /// Returns true if `primary` has been explicitly set.
+  var hasPrimary: Bool {self._primary != nil}
+  /// Clears the value of `primary`. Subsequent reads from it will return its default value.
+  mutating func clearPrimary() {self._primary = nil}
+
   var outputs: [CompilerActionResult.Output] = []
 
   var unknownFields = SwiftProtobuf.UnknownStorage()
@@ -208,6 +217,8 @@ nonisolated struct CompilerActionResult: Sendable {
     // SwiftProtobuf.Message conformance is added in an extension below. See the
     // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
     // methods supported on all messages.
+
+    var embedded: Data = Data()
 
     var reference: CompilerActionResult.Output.Reference {
       get {_reference ?? CompilerActionResult.Output.Reference()}
@@ -238,6 +249,8 @@ nonisolated struct CompilerActionResult: Sendable {
   }
 
   init() {}
+
+  fileprivate var _primary: CompilerActionResult.Output? = nil
 }
 
 // MARK: - Code below here is support for the SwiftProtobuf runtime.
@@ -547,7 +560,7 @@ nonisolated extension CompilerActionValue: SwiftProtobuf.Message, SwiftProtobuf.
 
 nonisolated extension CompilerActionResult: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   static let protoMessageName: String = "ActionResult"
-  static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{2}\u{2}outputs\0")
+  static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}primary\0\u{1}outputs\0")
 
   mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -555,6 +568,7 @@ nonisolated extension CompilerActionResult: SwiftProtobuf.Message, SwiftProtobuf
       // allocates stack space for every case branch when no optimizations are
       // enabled. https://github.com/apple/swift-protobuf/issues/1034
       switch fieldNumber {
+      case 1: try { try decoder.decodeSingularMessageField(value: &self._primary) }()
       case 2: try { try decoder.decodeRepeatedMessageField(value: &self.outputs) }()
       default: break
       }
@@ -562,6 +576,13 @@ nonisolated extension CompilerActionResult: SwiftProtobuf.Message, SwiftProtobuf
   }
 
   func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    // The use of inline closures is to circumvent an issue where the compiler
+    // allocates stack space for every if/case branch local when no optimizations
+    // are enabled. https://github.com/apple/swift-protobuf/issues/1034 and
+    // https://github.com/apple/swift-protobuf/issues/1182
+    try { if let v = self._primary {
+      try visitor.visitSingularMessageField(value: v, fieldNumber: 1)
+    } }()
     if !self.outputs.isEmpty {
       try visitor.visitRepeatedMessageField(value: self.outputs, fieldNumber: 2)
     }
@@ -569,6 +590,7 @@ nonisolated extension CompilerActionResult: SwiftProtobuf.Message, SwiftProtobuf
   }
 
   static func ==(lhs: CompilerActionResult, rhs: CompilerActionResult) -> Bool {
+    if lhs._primary != rhs._primary {return false}
     if lhs.outputs != rhs.outputs {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
@@ -577,7 +599,7 @@ nonisolated extension CompilerActionResult: SwiftProtobuf.Message, SwiftProtobuf
 
 nonisolated extension CompilerActionResult.Output: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   static let protoMessageName: String = CompilerActionResult.protoMessageName + ".Output"
-  static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{2}\u{2}reference\0")
+  static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}embedded\0\u{1}reference\0")
 
   mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -585,6 +607,7 @@ nonisolated extension CompilerActionResult.Output: SwiftProtobuf.Message, SwiftP
       // allocates stack space for every case branch when no optimizations are
       // enabled. https://github.com/apple/swift-protobuf/issues/1034
       switch fieldNumber {
+      case 1: try { try decoder.decodeSingularBytesField(value: &self.embedded) }()
       case 2: try { try decoder.decodeSingularMessageField(value: &self._reference) }()
       default: break
       }
@@ -596,6 +619,9 @@ nonisolated extension CompilerActionResult.Output: SwiftProtobuf.Message, SwiftP
     // allocates stack space for every if/case branch local when no optimizations
     // are enabled. https://github.com/apple/swift-protobuf/issues/1034 and
     // https://github.com/apple/swift-protobuf/issues/1182
+    if !self.embedded.isEmpty {
+      try visitor.visitSingularBytesField(value: self.embedded, fieldNumber: 1)
+    }
     try { if let v = self._reference {
       try visitor.visitSingularMessageField(value: v, fieldNumber: 2)
     } }()
@@ -603,6 +629,7 @@ nonisolated extension CompilerActionResult.Output: SwiftProtobuf.Message, SwiftP
   }
 
   static func ==(lhs: CompilerActionResult.Output, rhs: CompilerActionResult.Output) -> Bool {
+    if lhs.embedded != rhs.embedded {return false}
     if lhs._reference != rhs._reference {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
