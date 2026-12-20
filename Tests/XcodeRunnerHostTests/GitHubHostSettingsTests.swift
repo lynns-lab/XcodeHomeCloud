@@ -1847,7 +1847,7 @@ struct GitHubHostSettingsTests {
         )))
         let transport = GitHubTestTransport([
             .init(path: "/user/installations", body: #"{"installations":[{"id":10}]}"#),
-            .init(path: "/user/installations/10/repositories", body: #"{"repositories":[{"id":1,"full_name":"owner/Project","private":true,"visibility":"private"},{"id":2,"full_name":"owner/Other","private":false,"visibility":"public"},{"id":3,"full_name":"owner/Legacy","private":true,"visibility":"private"}]}"#),
+            .init(path: "/user/installations/10/repositories", body: #"{"repositories":[{"id":1,"full_name":"owner/Project","private":true,"visibility":"private"},{"id":2,"full_name":"owner/Other","private":false,"visibility":"public","owner":{"id":42}},{"id":3,"full_name":"owner/Legacy","private":true,"visibility":"private"}]}"#),
         ])
         let client = await transport.client
         let model = GitHubHostSettings(installation: installation, pool: HostExecutionPool(directory: installation.poolDirectory),
@@ -1856,6 +1856,8 @@ struct GitHubHostSettingsTests {
         try model.saveSelection([1, 2, 3])
         #expect(model.report.changedVisibility == [1])
         #expect(model.selectedPublicRepositories.map(\.id) == [2])
+        #expect(model.compilerScope(repository: 2, isPublic: nil) == CompilerScope(repository: 2, owner: 42, isPublic: true))
+        #expect(model.compilerScope(repository: 2, isPublic: false) == nil)
         #expect(try GitHubHostConfiguration.load(from: record).repositories.first == saved)
         await #expect(throws: HostSettingsError.self) { try await model.authorizeRunner(repositoryID: 1, access: .connect) }
         try model.saveSelection([2])

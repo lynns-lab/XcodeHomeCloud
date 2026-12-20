@@ -44,6 +44,9 @@ struct RunnerSettingsRow: Codable, Equatable, Identifiable, Sendable {
     let name: String
     let state: RunnerServiceState
     let configurationError: String?
+    // The offline bootstrap registration has a different name from the ephemeral job listener.
+    var jobName: String?
+    var jobRepositoryID: Int?
 
     var id: URL { directory }
 
@@ -564,6 +567,7 @@ final class HostSettingsModel {
     private let listInstalledXcodes: @Sendable () -> [InstalledXcode]
     /// Runs the builds and tests that dashboards send to this Mac.
     let operations: RemoteOperations
+    @ObservationIgnored lazy var sharedCompilerCache = SharedCompilerCache(settings: self)
     let beginActivity: RunActivity.Begin
     // Only the manager records the run in history. The submission ID survives forwarding back to this Mac.
     var runsFromManager: [UUID: HostRun] = [:]
@@ -787,6 +791,8 @@ final class HostSettingsModel {
     func storageDidBecomeAvailable(_ storage: HostInstallation.Storage) {
         activeStorageDirectory = storage.directory
         operations.storage = storage
+        operations.sharedCompilerCache = sharedCompilerCache
+        sharedCompilerCache.attach(storage)
         github.storageIsReady = true
         storageError = nil
         if savedStorageDirectory == nil {

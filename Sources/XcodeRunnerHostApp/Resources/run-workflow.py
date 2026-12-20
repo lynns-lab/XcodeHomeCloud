@@ -35,7 +35,7 @@ def run(engine, checkout, output, file, event, repository, sha, ref, base, prese
                'HOME': str(home), 'LANG': 'en_US.UTF-8', 'TMPDIR': tempfile.gettempdir(),
                'ACT_DISABLE_VERSION_CHECK': '1'}
         for key in ('DEVELOPER_DIR', 'XCODE_RUNNER_HOST_ROOT', 'XCODE_RUNNER_HOST_STORAGE_DIRECTORY',
-                    'XCODE_RUNNER_HOST_STORAGE_UUID', 'XCODE_RUNNER_HOST_EXECUTABLE'):
+                    'XCODE_RUNNER_HOST_STORAGE_UUID', 'XCODE_RUNNER_HOST_EXECUTABLE', 'XCODE_RUNNER_CACHE_SOCKET'):
             if key in os.environ:
                 env[key] = os.environ[key]
         if 'XCODE_RUNNER_HOST_ROOT' in env:
@@ -94,8 +94,9 @@ def run(engine, checkout, output, file, event, repository, sha, ref, base, prese
         if not plan and 'XCODE_RUNNER_REMOTE_OPERATION_LEASE' in os.environ:
             # Workflow steps reopen the lease because the engine only passes standard I/O descriptors to them.
             args.extend(['--env', 'XCODE_RUNNER_REMOTE_OPERATION_LEASE=' + os.environ['XCODE_RUNNER_REMOTE_OPERATION_LEASE']])
-        if not plan and 'XCODE_RUNNER_DASHBOARD_CACHE_NAMESPACE' in os.environ:
-            args.extend(['--env', 'XCODE_RUNNER_DASHBOARD_CACHE_NAMESPACE=' + os.environ['XCODE_RUNNER_DASHBOARD_CACHE_NAMESPACE']])
+        for key in ('XCODE_RUNNER_DASHBOARD_CACHE_NAMESPACE', 'XCODE_RUNNER_CACHE_SOCKET'):
+            if not plan and key in os.environ:
+                args.extend(['--env', key + '=' + os.environ[key]])
         # act searches for its user settings in HOME and its project settings in its launch directory.
         # Keep the slot reserved until the engine finishes, even if the service stops first.
         descriptors = (tuple(int(os.environ[key]) for key in

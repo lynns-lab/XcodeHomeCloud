@@ -70,6 +70,7 @@ public struct CompilationCache: Sendable {
     /// The repository's checkout root, independent of which project or package the job builds.
     package var repositoryRoot: URL?
     package var keepsPackageSourcePaths = false
+    package var serviceSocket: String?
     let parentDirectory: URL?
 
     /// Uses the supplied directory without creating missing ancestors.
@@ -115,6 +116,10 @@ public struct CompilationCache: Sendable {
             "SWIFT_ENABLE_PREFIX_MAPPING": "YES",
             "CLANG_ENABLE_PREFIX_MAPPING": "YES",
         ]
+        if let serviceSocket {
+            settings["COMPILATION_CACHE_ENABLE_PLUGIN"] = "YES"
+            settings["COMPILATION_CACHE_REMOTE_SERVICE_PATH"] = serviceSocket
+        }
         if mapsSourceDirectory {
             // Xcode reserves /^workspace for a package's generated workspace.
             mappings.append(PrefixMapping(source: sourceDirectory, replacement: "/^xcodeRunnerSource"))

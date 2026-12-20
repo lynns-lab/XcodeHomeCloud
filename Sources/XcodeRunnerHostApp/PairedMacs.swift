@@ -815,6 +815,16 @@ final class PairedMacs: MacList {
         }
     }
 
+    /// A dedicated VM worker keeps the management pairing but loses native dashboard access.
+    func allowsCompilerCache(_ request: CompilerRequest, from pairing: HostPairing) -> Bool {
+        guard let mac = mac(pairing.id), mac.pairing == pairing else { return false }
+        switch request {
+        case .open(_, let isPublic, _): return isPublic == true || activeGrant(for: mac) != nil
+        case .read(let scope, _), .offer(let scope, _): return scope.isPublic || activeGrant(for: mac) != nil
+        case .upload: return false // Only accepted inside the original offer.
+        }
+    }
+
     func answerPackageRequest(
         _ request: HostLinkRequest, from pairing: HostPairing, reply send: @escaping @Sendable (HostLinkReply) async throws -> Void,
         next: @escaping @Sendable () async throws -> HostLinkRequest
@@ -876,6 +886,19 @@ final class PairedMacs: MacList {
                 try await reply(.queueReadPaused(retryAfter: max(0, until.timeIntervalSinceNow)))
             }
             catch { try await reply(.refused(error.localizedDescription)) }
+            return
+        }
+        if case .compilerCache(let operation) = request {
+            do {
+                guard allowsCompilerCache(operation, from: pairing) else { throw HostLinkError.rejected }
+                try await owner.sharedCompilerCache.respond(to: operation, paired: {
+                    self.allowsCompilerCache(operation, from: pairing)
+                }, ownsRunner: { job, scope in
+                    job.belongs(to: pairing.id, scope: scope, runners: self.settings(of: pairing.id)?.report?.runners ?? [])
+                }, reply: reply, next: next)
+            } catch {
+                try await reply(.refused("Compiler cache unavailable."))
+            }
             return
         }
         guard case .fetchPackage(let fetch) = request else {
@@ -1933,7 +1956,7 @@ extension HostLinkRequest {
         switch self {
         case .runs, .settings(.read), .installDashboardGrant, .github(.read):
             HostLink.requestTimeout
-        case .releaseKeys, .repositoryEntries, .distribution, .buildArchive, .archiveChunk, .actions, .settings, .syncJobOptions, .github, .runnerAdmission, .retirePublicRunner, .publicRepositories, .publicRunner, .publicRunnerReport, .fetchPackage, .packageData, .packageEnd:
+        case .releaseKeys, .repositoryEntries, .distribution, .buildArchive, .archiveChunk, .actions, .settings, .syncJobOptions, .github, .runnerAdmission, .retirePublicRunner, .publicRepositories, .publicRunner, .publicRunnerReport, .fetchPackage, .packageData, .packageEnd, .compilerCache:
             PairedMacs.changeTimeout
         case .macs(let request):
             // The manager reads or changes one of its Macs before it answers, within its own time limits.
