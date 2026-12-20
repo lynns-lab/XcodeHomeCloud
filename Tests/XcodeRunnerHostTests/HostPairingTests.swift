@@ -7144,6 +7144,8 @@ struct HostPairingTests {
         add("C", peer.id, 30)
         add("D", manager, 60)
         add("D", other, 90)
+        let old = now.addingTimeInterval(-31 * 86400)
+        durations.record(.init(job: job("A"), mac: other, startedAt: old.addingTimeInterval(-500), exitedAt: old))
         let estimates = durations.estimates(for: job("B"))
         #expect(estimates.ratios == [manager: 1, peer.id: 0.5, other: 1.5])
         #expect(estimates.seconds == [manager: 40, peer.id: 5, other: 37.5])
@@ -7211,6 +7213,11 @@ struct HostPairingTests {
         #expect(!waiting(2, seconds: 300))
         let unknown = waits.shouldWait(on: UUID(), seconds: nil, fastestBusy: 72, requestedAt: queued, now: queued)
         #expect(!unknown)
+        waits = RunnerWaits()
+        let ahead = queued.addingTimeInterval(300)
+        let early = waits.shouldWait(on: mac, seconds: 190, fastestBusy: 72, requestedAt: ahead, now: queued)
+        let due = waits.shouldWait(on: mac, seconds: 190, fastestBusy: 72, requestedAt: ahead, now: queued.addingTimeInterval(118))
+        #expect(early && !due)
     }
 
     @Test func recoveryRetainsAnOlderSubmissionThatWasStillActive() async throws {

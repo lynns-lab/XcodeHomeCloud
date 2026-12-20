@@ -1338,7 +1338,8 @@ struct RunnerWaits {
                              requestedAt: Date, now: Date = .now) -> Bool {
         let deadline: Date
         if let seconds, let fastestBusy, seconds > fastestBusy {
-            deadline = requestedAt.addingTimeInterval(seconds - fastestBusy)
+            // The dashboard's clock sets the request time. One that runs ahead must not lengthen the wait.
+            deadline = min(requestedAt, now).addingTimeInterval(seconds - fastestBusy)
         } else {
             deadline = now
         }

@@ -56,16 +56,18 @@ final class JobDurations {
         samples[sample.job, default: [:]][sample.mac] = Array(latest.prefix(5))
     }
 
-    private func discardOldJobs(at now: Date) {
+    /// An older measurement may predate an OS, Xcode or cache change on that Mac. A month still keeps a monthly job measured.
+    private func discardOldSamples(at now: Date) {
         let cutoff = now.addingTimeInterval(-30 * 24 * 60 * 60)
-        samples = samples.filter { _, macs in
-            macs.values.contains { $0.first.map { $0.exitedAt >= cutoff } == true }
+        samples = samples.compactMapValues { macs in
+            let recent = macs.mapValues { $0.filter { $0.exitedAt >= cutoff } }.filter { !$0.value.isEmpty }
+            return recent.isEmpty ? nil : recent
         }
     }
 
     func record(_ sample: Sample) {
         insert(sample)
-        discardOldJobs(at: .now)
+        discardOldSamples(at: .now)
         guard readError == nil else { return }
         let previous = write
         write = Task.detached { [file, samples] in
@@ -82,7 +84,7 @@ final class JobDurations {
     }
 
     func estimates(for job: Job? = nil, at now: Date = .now) -> Estimates {
-        discardOldJobs(at: now)
+        discardOldSamples(at: now)
         let durations = samples.mapValues { macs in
             macs.compactMapValues { runs in
                 Self.median(runs.map { $0.exitedAt.timeIntervalSince($0.startedAt) }.filter { $0 > 0 })
