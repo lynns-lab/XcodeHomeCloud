@@ -2,6 +2,7 @@
 import Darwin
 import Foundation
 import ParameterStoreKit
+import SQLite3
 import Synchronization
 import Testing
 import XcodeRunnerKit
@@ -45,6 +46,137 @@ struct HostInstallationTests {
         #expect((attributes[.posixPermissions] as? NSNumber)?.intValue == 0o700)
         #expect(FileManager.default.isExecutableFile(atPath: service.startHook.path))
         #expect(FileManager.default.fileExists(atPath: service.socket.path))
+    }
+
+    @Test func sharedCompilerCacheIsolatesOwnersRepositoriesAndVisibility() async throws {
+        let root = URL.temporaryDirectory.appending(component: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let installation = HostInstallation(homeDirectory: root.appending(path: "Home"))
+        let storage = try installation.initializeStorage(at: root.appending(path: "Job data"))
+        let store = CompilerStore(storage: storage) { _ in RunnerStorageSample.lowSpaceBytes }
+        let scope = CompilerScope(repository: 3, owner: 2, isPublic: true)
+        var object = CompilerObject()
+        object.blob.data = Data("compiler result".utf8)
+        let bytes = try object.serializedData()
+        let key = CacheKey(.object, hashing: bytes)
+        let action = CacheKey(.action, hashing: Data("inputs".utf8))
+        var output = CompilerActionResult.Output()
+        output.reference.id = key.digest
+        var result = CompilerActionResult()
+        result.outputs = [output]
+        var lookup = CompilerActionValue()
+        lookup.entries = ["value": try result.serializedData()]
+        let value = try lookup.serializedData()
+        let manifest: Set<CacheKey> = [key, action]
+        #expect(try await store.missing(manifest, in: scope) == manifest)
+        var parent = object
+        var reference = CompilerBlob()
+        reference.data = key.digest
+        parent.references = [reference]
+        let parentData = try parent.serializedData()
+        let parentKey = CacheKey(.object, hashing: parentData)
+        await #expect(throws: (any Error).self) {
+            try await store.commit([parentKey: parentData], expecting: [parentKey], in: scope)
+        }
+        #expect(try await store.read(parentKey, in: scope) == nil)
+        await #expect(throws: (any Error).self) {
+            try await store.commit([action: value], expecting: [action], in: scope)
+        }
+        #expect(try await store.read(action, in: scope) == nil)
+        let invalid = CacheKey(.action, hashing: Data("incomplete".utf8))
+        let skipped = try await store.commit([invalid: Data([1]), action: value, key: bytes], jobs: [[invalid], manifest], in: scope)
+        #expect(skipped == 1)
+        #expect(try await store.read(invalid, in: scope) == nil)
+        #expect(try await store.missing(manifest, in: scope).isEmpty)
+        #expect(try await CompilerStore(storage: storage).read(key, in: scope) == bytes)
+        let other = CompilerScope(repository: 3, owner: 2, isPublic: false)
+        for isolated in [other, .init(repository: 5, owner: 2, isPublic: true), .init(repository: 3, owner: 4, isPublic: true)] {
+            #expect(try await store.read(action, in: isolated) == nil)
+        }
+        #expect(try await store.read(action, in: scope) == value)
+        try FileManager.default.moveItem(at: storage.directory, to: root.appending(component: "Moved"))
+        await #expect(throws: (any Error).self) {
+            try await store.commit([key: bytes], expecting: [key], in: scope)
+        }
+        #expect(!FileManager.default.fileExists(atPath: storage.directory.path))
+    }
+
+    @Test func lowSpaceReclaimsOnlyOldSharedRepositoriesUntilSpaceRecovers() async throws {
+        let files = FileManager.default
+        let root = URL.temporaryDirectory.appending(component: UUID().uuidString)
+        defer { try? files.removeItem(at: root) }
+        let storage = try HostInstallation(homeDirectory: root.appending(path: "Home"))
+            .initializeStorage(at: root.appending(path: "Jobs"))
+        let old = CompilerScope(repository: 1, owner: 2, isPublic: true)
+        let recent = CompilerScope(repository: 1, owner: 2, isPublic: false)
+        let directory = storage.compilationCacheDirectory
+        let oldDatabase = directory.appending(path: "Shared/Public/\(old.filename)")
+        let local = directory.appending(component: "1")
+        let low = Mutex(false)
+        let store = CompilerStore(storage: storage) { _ in
+            let underPressure = low.withLock { $0 } && FileManager.default.fileExists(atPath: oldDatabase.path)
+            return RunnerStorageSample.lowSpaceBytes - (underPressure ? 1 : 0)
+        }
+        var object = CompilerObject()
+        object.blob.data = Data("compiler output".utf8)
+        let data = try object.serializedData()
+        let key = CacheKey(.object, hashing: data)
+        for scope in [old, recent] {
+            try await store.commit([key: data], expecting: [key], in: scope)
+        }
+        try files.createDirectory(at: local, withIntermediateDirectories: true)
+        let unrelated = oldDatabase.deletingLastPathComponent().appending(component: "3-4.sqlite")
+        try Data("unrelated".utf8).write(to: unrelated)
+        try await store.cleanIfNeeded()
+        #expect(try await store.read(key, in: old) == data)
+        #expect(try await store.read(key, in: recent) == data)
+        low.withLock { $0 = true }
+        await #expect(throws: POSIXError.self) { try await store.missing([key], in: recent) }
+        await #expect(throws: POSIXError.self) {
+            try await store.commit([key: data], expecting: [key], in: recent)
+        }
+        try await store.cleanIfNeeded()
+        #expect(files.fileExists(atPath: oldDatabase.path))
+        try await store.cleanIfNeeded(at: Date().addingTimeInterval(CompilerStore.batchInterval + 1))
+        #expect(try await store.read(key, in: old) == nil)
+        #expect(try await store.read(key, in: recent) == data)
+        #expect(files.fileExists(atPath: local.path))
+        #expect(try Data(contentsOf: unrelated) == Data("unrelated".utf8))
+        try await store.commit([key: data], expecting: [key], in: old)
+        #expect(try await store.read(key, in: old) == data)
+    }
+
+    @Test func linkedCacheRootsCanRepairAnInvalidObject() async throws {
+        let root = URL.temporaryDirectory.appending(component: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let files = FileManager.default
+        let installation = HostInstallation(homeDirectory: root.appending(path: "Home"))
+        let storage = try installation.initializeStorage(at: root.appending(path: "Jobs"))
+        let cache = root.appending(component: "Cache")
+        try files.createDirectory(at: cache, withIntermediateDirectories: true)
+        if files.fileExists(atPath: storage.compilationCacheDirectory.path) {
+            try files.removeItem(at: storage.compilationCacheDirectory)
+        }
+        try files.createSymbolicLink(at: storage.compilationCacheDirectory, withDestinationURL: cache)
+        let store = CompilerStore(storage: storage) { _ in RunnerStorageSample.lowSpaceBytes }
+        let scope = CompilerScope(repository: 1, owner: 2, isPublic: true)
+        var object = CompilerObject()
+        object.blob.data = Data("object".utf8)
+        let data = try object.serializedData()
+        let key = CacheKey(.object, hashing: data)
+        let action = CacheKey(.action, hashing: data)
+        var lookup = CompilerActionValue()
+        lookup.entries = ["value": key.digest]
+        try await store.commit([key: data, action: try lookup.serializedData()], expecting: [key, action], in: scope)
+        var connection: OpaquePointer?
+        try #require(sqlite3_open(cache.appending(path: "Shared/Public/\(scope.filename)").path, &connection) == SQLITE_OK)
+        defer { sqlite3_close(connection) }
+        try #require(sqlite3_exec(connection, "UPDATE entries SET payload=X'01' WHERE kind=1", nil, nil, nil) == SQLITE_OK)
+        #expect(try await store.read(key, in: scope) == nil)
+        #expect(try await store.read(action, in: scope) == nil)
+        #expect(try await store.missing([key, action], in: scope) == [key, action])
+        try await store.commit([key: data], expecting: [key], in: scope)
+        #expect(try await store.read(key, in: scope) == data)
     }
 
     @Test func compilationCacheMaintenancePreservesLiveAndUnrecognizedGenerations() async throws {

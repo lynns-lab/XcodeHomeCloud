@@ -113,7 +113,7 @@ let package = Package(
                 .product(name: "ABIBridge", package: "ABIBridge"),
                 .product(name: "RFB", package: "swift-rfb"),
                 .product(name: "X509", package: "swift-certificates"),
-                "XcodeRunnerGitHub", "XcodeRunnerVM", "XcodeRunnerHostService",
+                "CompilerCacheKit", "XcodeRunnerGitHub", "XcodeRunnerVM", "XcodeRunnerHostService",
                 "XcodeRunnerKit", "XcodeRunnerHostSupport", "XcodeRunnerHostProtocol",
                 .product(name: "NavigationStackController", package: "NavigationStackController"),
                 .product(name: "ObservationBridge", package: "ObservationBridge"),
