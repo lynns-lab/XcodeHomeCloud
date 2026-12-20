@@ -2,6 +2,15 @@ import SwiftUI
 
 private typealias Target = ActionJobLayout.Target
 
+extension ActionJobLayout.Target {
+    func accessibilityValue(needs: [String]) -> String {
+        var parts: [String] = []
+        if case .placeholder(_, .unmatched) = self { parts.append("Jobs not matched.") }
+        if !needs.isEmpty { parts.append("Needs \(needs.formatted()).") }
+        return parts.joined(separator: " ")
+    }
+}
+
 private struct JobAnchors: PreferenceKey {
     static var defaultValue: [Target: Anchor<CGRect>] { [:] }
 
@@ -171,6 +180,7 @@ struct ActionJobGraphView: View {
     private func jobBox<Label: View>(_ id: Target, in group: Target, selected: Bool, needs: [String],
                                      action: (() -> Void)? = nil, @ViewBuilder label: () -> Label) -> some View {
         let shape = RoundedRectangle(cornerRadius: 9)
+        let value = id.accessibilityValue(needs: needs)
         let content = label()
             .padding(.horizontal, 10)
             .padding(.vertical, 8)
@@ -204,7 +214,7 @@ struct ActionJobGraphView: View {
             if let next = layout.neighbor(of: id, in: group, moving: direction, frames: frames) { focus = next }
         }
         .accessibilityAddTraits(selected ? .isSelected : [])
-        .accessibilityValue("Needs \(needs.formatted()).", isEnabled: !needs.isEmpty)
+        .accessibilityValue(value, isEnabled: !value.isEmpty)
         .anchorPreference(key: JobAnchors.self, value: .bounds) { [id: $0] }
         .id(id)
     }
