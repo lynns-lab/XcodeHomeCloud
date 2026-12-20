@@ -30,7 +30,7 @@ struct AddMacView: View {
                 } else {
                     macList
                     if let setup = model.thisMac {
-                        ThisMacSection(setup: setup)
+                        ThisMacSection(setup: setup, inPairingSheet: true)
                     }
                 }
             }
@@ -114,7 +114,7 @@ struct AddMacView: View {
 @MainActor
 struct ThisMacSection: View {
     let setup: ThisMacSetup
-    var window: DashboardWindowModel? = nil
+    var inPairingSheet = false
     @State private var isConfirming = false
 
     var body: some View {
@@ -134,13 +134,10 @@ struct ThisMacSection: View {
                     Text("Setting up this Mac as a runner…").foregroundStyle(.secondary)
                 }
             case .waiting:
-                if let window {
-                    LabeledContent("Waiting for a manager") {
-                        Button("Add Runner…", action: window.addRunner)
-                            .disabled(window.manager?.canAddManagedMac != true || window.manager?.connection != nil)
-                    }
-                } else {
+                if inPairingSheet {
                     Text("Select this Mac above and choose Continue to pair it with the manager.").foregroundStyle(.secondary)
+                } else {
+                    Text("Waiting for a manager. Open All Runners and click + to pair this Mac.")
                 }
             case .ended:
                 LabeledContent("No longer waiting for a manager") {

@@ -341,7 +341,9 @@ final class Dashboard: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenuIt
         let file = add(NSMenu(title: "File"))
         file.addItem(DashboardSplitViewController.newRunCommand())
         let addMac = item("Pairing", nil)
-        addMac.submenu = makeAddMacMenu()
+        let pairingMenu = NSMenu(title: "Pairing")
+        pairingMenu.addItem(withTitle: "Pair Manager…", action: #selector(showMacOnDashboard(_:)), keyEquivalent: "").target = self
+        addMac.submenu = pairingMenu
         file.addItem(addMac)
         file.addItem(.separator())
         file.addItem(PaneSplitViewController.saveCommand())
@@ -385,41 +387,17 @@ final class Dashboard: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenuIt
         application.mainMenu = main
     }
 
-    /// Rebuild the Pairing menu for the current pairing when it opens.
-    private func makeAddMacMenu() -> NSMenu {
-        let menu = NSMenu(title: "Pairing")
-        menu.delegate = self
-        return menu
-    }
-
     func menuNeedsUpdate(_ menu: NSMenu) {
-        guard menu !== statusMenu else { return updateStatusMenu() }
-        menu.removeAllItems()
-        if pairing.dashboardHost != nil {
-            menu.addItem(withTitle: "Add Runner…", action: #selector(addManagedMac(_:)), keyEquivalent: "").target = self
-        } else {
-            menu.addItem(withTitle: "Pair Manager…", action: #selector(showMacOnDashboard(_:)), keyEquivalent: "").target = self
-        }
+        updateStatusMenu()
     }
 
     func validateMenuItem(_ item: NSMenuItem) -> Bool {
-        switch item.action {
-        case #selector(showMacOnDashboard(_:)): return content?.isAddingMac != true && pairing.macs.isEmpty
-        case #selector(addManagedMac(_:)):
-            guard content?.isAddingMac != true, let host = pairing.dashboardHost else { return false }
-            return pairing.status(of: host.id) == .online && pairing.macsManaged(by: host.id).canAddMacs
-        default: return true
-        }
+        item.action != #selector(showMacOnDashboard(_:)) || (content?.isAddingMac != true && pairing.macs.isEmpty)
     }
 
     @objc private func showMacOnDashboard(_ sender: Any?) {
         showWindow(nil)
         content?.showMacOnDashboard(sender)
-    }
-
-    @objc private func addManagedMac(_ sender: Any?) {
-        showWindow(nil)
-        content?.addRunner()
     }
 }
 
@@ -445,7 +423,6 @@ final class DashboardWindowModel {
     private(set) var runnerSamples: [RunnerMacStatus]?
     private var inventorySession: UUID?
     private(set) var inventoryFailure: String?
-    @ObservationIgnored var addRunner: @MainActor () -> Void = {}
     @ObservationIgnored private var pairingObservation: WindowObservation?
     @ObservationIgnored private var windowObservation: WindowObservation?
     @ObservationIgnored private var location: ManagerSource.Location?
@@ -567,7 +544,7 @@ final class DashboardWindowModel {
         browser = RunBrowser()
         panes = source.map { source in
             WindowPanes(manager: source, localPane: localPane, localRunner: localRunner,
-                        addRunner: { [weak self] in self?.addRunner() }, select: { [weak self] in self?.pane = $0 })
+                        select: { [weak self] in self?.pane = $0 })
         }
         if wasLocal, let localRunner { pane = .settings(.managedMac(localRunner)) }
         if wasLocal, host == nil { pane = .settings(.mac) }
@@ -823,7 +800,6 @@ final class DashboardSplitViewController: PaneSplitViewController, NavigationSta
     override init(model: DashboardWindowModel) {
         super.init(model: model)
         model.pairHost = { [weak self] in self?.showMacOnDashboard(nil) }
-        model.addRunner = { [weak self] in self?.addRunner() }
     }
 
     required init?(coder: NSCoder) { nil }
@@ -1056,6 +1032,7 @@ final class DashboardSplitViewController: PaneSplitViewController, NavigationSta
 
     private lazy var back = button("back", "Back", "chevron.backward", #selector(goBack), navigation: true)
     private lazy var forward = button("forward", "Forward", "chevron.forward", #selector(goForward), navigation: true)
+    private lazy var addRunnerItem = button("add-mac", "Add Runner…", "plus", #selector(addRunner))
     private lazy var newRun = button("newRun", "New Run…", "plus", #selector(startRun))
     private lazy var search: NSSearchToolbarItem = {
         let item = NSSearchToolbarItem(itemIdentifier: .init("search"))
@@ -1090,7 +1067,7 @@ final class DashboardSplitViewController: PaneSplitViewController, NavigationSta
 
     override var navigationItems: [NSToolbarItem] { [back, forward] }
     override var listItems: [NSToolbarItem] { runs == nil ? [] : [newRun, filter] }
-    override var actionItems: [NSToolbarItem] { [search] }
+    override var actionItems: [NSToolbarItem] { [search, addRunnerItem] }
 
     private func updateToolbar() {
         if let navigation, transitioning === navigation { return }
@@ -1108,6 +1085,8 @@ final class DashboardSplitViewController: PaneSplitViewController, NavigationSta
         back.isNavigational = fullWidth
         forward.isNavigational = fullWidth
         updateColumns(showList: !fullWidth)
+        addRunnerItem.isHidden = model.shownPane != .settings(.runners)
+        addRunnerItem.isEnabled = !addRunnerItem.isHidden && host?.runnerPairing != nil
         newRun.isEnabled = host?.managedBy == nil
         search.isHidden = runs == nil || fullWidth
         let query = runs?.search ?? ""
@@ -1179,7 +1158,7 @@ final class DashboardSplitViewController: PaneSplitViewController, NavigationSta
         presentAddMacSheet(for: pairing) { [model] _ in model.showPairedHost() }
     }
 
-    func addRunner() {
+    @objc private func addRunner() {
         guard !isAddingMac, let managed = model.manager?.runnerPairing else { return }
         presentAddMacSheet(for: managed) { [model] mac in model.pane = .settings(.managedMac(mac.id)) }
     }

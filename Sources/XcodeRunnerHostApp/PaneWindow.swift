@@ -124,21 +124,21 @@ final class WindowPanes {
     }
 
     init(manager: ManagerSource, localPane: MacPaneModel?, localRunner: UUID?,
-         addRunner: @escaping @MainActor () -> Void, select: @escaping @MainActor (DashboardPage) -> Void) {
+         select: @escaping @MainActor (DashboardPage) -> Void) {
         self.manager = manager
         self.localRunner = localRunner
         self.localPane = localPane
         selectPage = select
         mac = manager.macPane(local: localPane) { select(.runs) }
-        overview = OverviewModel(manager: manager, addMac: addRunner)
-        environments = OverviewModel(manager: manager, addMac: {})
+        overview = OverviewModel(manager: manager)
+        environments = OverviewModel(manager: manager)
         environments.editsEnvironment = true
         environments.showRunners = { select(.settings(.runners)) }
     }
 
     func repositories(_ scope: RepositoryScope) -> OverviewModel {
         if let model = repositories[scope] { return model }
-        let model = OverviewModel(manager: manager, scope: scope, addMac: {})
+        let model = OverviewModel(manager: manager, scope: scope)
         model.showRunners = { [selectPage] in selectPage(.settings(.runners)) }
         repositories[scope] = model
         return model

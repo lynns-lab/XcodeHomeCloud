@@ -64,13 +64,6 @@ struct OverviewView: View {
                             }
                         }
                     }
-                    if model.scope == .other, github.managerName == nil {
-                        Section("Pairing") {
-                            Button("Add Runner…") { model.addManagedMac() }
-                                .disabled(!model.manager.canAddManagedMac)
-                                .accessibilityIdentifier("add-mac")
-                        }
-                    }
                 }
             }
             .disabled(model.connection != nil)
@@ -120,7 +113,7 @@ struct OverviewView: View {
                 if let message = window.pairing.pairingMessage { ErrorText(message) }
             }
             if let setup = login.setup {
-                ThisMacSection(setup: setup, window: window)
+                ThisMacSection(setup: setup)
             }
         }
     }
