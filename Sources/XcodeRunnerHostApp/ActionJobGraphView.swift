@@ -100,7 +100,7 @@ struct ActionJobGraphView: View {
                             .accessibilityHidden(true)
                         Text(name).font(.headline).truncationMode(.middle)
                     }
-                    if state == .notStarted { Text(state.rawValue).font(.caption) }
+                    if state == .notStarted { Text("Not started").font(.caption) }
                 }
                 .lineLimit(1)
                 .foregroundStyle(.secondary)

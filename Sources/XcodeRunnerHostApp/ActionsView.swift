@@ -114,10 +114,7 @@ struct ActionStatus: View {
     let conclusion: String?
 
     var state: HostRun.State? { .action(status: status, conclusion: conclusion) }
-    var title: String {
-        let text = (conclusion ?? status).replacingOccurrences(of: "_", with: " ")
-        return text.prefix(1).uppercased() + text.dropFirst()
-    }
+    var title: String { (conclusion ?? status).actionTitle }
 
     var body: some View {
         Label(title, systemImage: state?.symbol ?? "questionmark.circle")
@@ -126,16 +123,21 @@ struct ActionStatus: View {
     }
 }
 
+private extension String {
+    var actionTitle: String {
+        let text = replacingOccurrences(of: "_", with: " ")
+        return text.prefix(1).uppercased() + text.dropFirst()
+    }
+}
+
 extension ActionRun {
     var title: String { displayTitle.flatMap { $0.isEmpty ? nil : $0 } ?? name ?? "Workflow" }
     var ref: String { headBranch.flatMap { $0.isEmpty ? nil : $0 } ?? String(headSha.prefix(7)) }
     var trigger: String {
         switch event {
-        case "workflow_dispatch": return "Manually run"
-        case "schedule": return "Scheduled"
-        default:
-            let text = event.replacingOccurrences(of: "_", with: " ")
-            return text.prefix(1).uppercased() + text.dropFirst()
+        case "workflow_dispatch": "Manually run"
+        case "schedule": "Scheduled"
+        default: event.actionTitle
         }
     }
 
@@ -465,6 +467,8 @@ private struct ActionRunDetails: View {
                     Button("Try Again", action: retry)
                 }
                 .font(.callout).controlSize(.small).padding(.vertical, 6)
+                .frame(maxWidth: .infinity)
+                .background(.bar)
             }
         }
     }

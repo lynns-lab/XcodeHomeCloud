@@ -7,6 +7,18 @@ extension Duration {
     }
 }
 
+private struct RunElapsed: View {
+    let start: Date
+    var showsLabel = false
+
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 1)) { context in
+            let time = Duration.seconds(max(0, context.date.timeIntervalSince(start))).runTime
+            Text(showsLabel ? "Elapsed \(time)" : time).monospacedDigit()
+        }
+    }
+}
+
 struct RunTiming: View {
     let date: Date
     let duration: String?
@@ -18,9 +30,7 @@ struct RunTiming: View {
             if let duration {
                 Text("Total duration \(duration)").monospacedDigit()
             } else if live {
-                TimelineView(.periodic(from: .now, by: 1)) { context in
-                    Text("Elapsed \(Duration.seconds(max(0, context.date.timeIntervalSince(date))).runTime)").monospacedDigit()
-                }
+                RunElapsed(start: date, showsLabel: true)
             }
         } label: {
             Text(origin)
@@ -49,6 +59,18 @@ extension HostRun.State {
         case .queued: .orange
         case .interrupted: .secondary
         default: .accentColor
+        }
+    }
+}
+
+private extension HostRun {
+    var statusTitle: String {
+        if skipped { return "Skipped" }
+        switch state {
+        case .succeeded: return "Success"
+        case .failed: return "Failure"
+        case .running: return "In progress"
+        default: return outcome.capitalized
         }
     }
 }
@@ -350,18 +372,16 @@ final class RunBrowser {
                 return Row(status: job.status, title: job.title, repository: job.projectName ?? job.host.name,
                            context: job.status, issue: job.issue, isUnopenedFailure: job.isUnopenedFailure)
             case .mac(let run, let job):
-                return Row(status: run.outcome.capitalized, title: run.title, repository: run.project,
+                return Row(status: run.statusTitle, title: run.title, repository: run.project,
                            context: [run.dashboard, run.runner].compactMap { $0 }.joined(separator: " → "),
                            duration: RunBrowser.duration(of: run),
-                           cache: run.compilationCache.map { "Cache hits \($0.percent)" }, issue: job?.issue,
+                           issue: job?.issue,
                            isUnopenedFailure: job?.isUnopenedFailure == true)
             case .github(let action):
                 let run = action.run
-                let title = run.displayTitle.flatMap { $0.isEmpty ? nil : $0 }
-                let branch = run.headBranch.flatMap { $0.isEmpty ? nil : $0 } ?? String(run.headSha.prefix(7))
-                let status = (run.conclusion ?? run.status ?? "unknown").replacingOccurrences(of: "_", with: " ")
-                return Row(status: status.capitalized, title: title ?? action.title, repository: action.source.repository.fullName,
-                           workflow: title == nil ? nil : action.title, context: "\(branch) · \(run.event)")
+                let workflow = run.title == (run.name ?? "Workflow") ? nil : action.title
+                return Row(status: action.status.title, title: workflow == nil ? action.title : run.title,
+                           repository: action.source.repository.fullName, workflow: workflow, trigger: run.trigger, context: run.ref)
             }
         }
 
@@ -370,8 +390,11 @@ final class RunBrowser {
             var fields = row.fields(source: source, date: date)
             switch self {
             case .distribution(let run): fields += [run.plan.commit, run.plan.environment.scheme]
-            case .github(let action): fields.append(action.run.headSha)
-            case .mac, .pending: break
+            case .github(let action): fields += [action.run.headSha, action.run.event]
+            case .mac(let run, _):
+                fields.append(run.outcome)
+                if let cache = run.compilationCache { fields.append("Cache hits \(cache.percent)") }
+            case .pending: break
             }
             return fields.contains { $0.localizedStandardContains(search) }
         }
@@ -382,15 +405,15 @@ final class RunBrowser {
         let title: String
         let repository: String
         var workflow: String?
+        var trigger: String?
         var context: String?
         var duration: String?
-        var cache: String?
         var issue: String?
         var isUnopenedFailure = false
 
         func fields(source: Source, date: Date) -> [String] {
             [status, title, repository, source.rawValue, date.formatted(date: .abbreviated, time: .standard),
-             workflow, context, duration.map { "Duration \($0)" }, cache, issue].compactMap { $0 }
+             workflow, trigger, context, duration.map { "Duration \($0)" }, issue].compactMap { $0 }
         }
     }
 
@@ -672,11 +695,8 @@ struct RunsList: View {
             }
             if browser.source == .github && sources.isEmpty && history.current != nil {
                 WorkflowSetup(model: model, manager: manager).selectionDisabled()
-            } else if !rows.isEmpty || history.current != nil {
-                VStack(alignment: .leading) {
-                    if rows.isEmpty { Text("No matching runs").font(.headline) }
-                    Text(browser.source.historyRange).font(.caption).foregroundStyle(.secondary)
-                }.selectionDisabled()
+            } else if rows.isEmpty && history.current != nil {
+                Text("No matching runs").selectionDisabled()
             }
         }
         .listStyle(.inset)
@@ -701,11 +721,13 @@ struct RunsList: View {
         }
     }
 
-    @ViewBuilder private func row(_ item: RunBrowser.Item) -> some View {
-        let row = item.row
-        let checked = RunBrowser.Filter.active.includes(item) ? browser.staleSince(for: item) : nil
+    private func row(_ item: RunBrowser.Item) -> some View {
+        var row = item.row
+        if case .github(let action) = item {
+            row.duration = browser.actionPages[item.id]?.details.estimatedDuration(for: action.run)
+        }
         let description = (row.isUnopenedFailure ? ["Unopened"] : []) + row.fields(source: item.source, date: item.date)
-        HStack(alignment: .top, spacing: 8) {
+        return HStack(alignment: .top) {
             if row.isUnopenedFailure {
                 Image(systemName: "circle.fill").font(.caption2).foregroundStyle(.tint)
             }
@@ -726,42 +748,40 @@ struct RunsList: View {
                     action.status.labelStyle(.iconOnly)
                 }
             }.layoutPriority(1)
-            VStack(alignment: .leading, spacing: 3) {
-                Text(row.title).font(.headline)
+            VStack(alignment: .leading) {
                 HStack {
-                    Text(row.repository)
-                    if let workflow = row.workflow {
-                        Text(workflow).truncationMode(.middle)
-                    }
-                    if let issue = row.issue {
-                        Label(issue, systemImage: "exclamationmark.triangle").foregroundStyle(.red)
-                    }
-                    if let duration = row.duration {
-                        Spacer(minLength: 0)
-                        Text(duration).font(.caption).monospacedDigit().foregroundStyle(.secondary).layoutPriority(1)
-                    }
-                }
-                if let context = row.context {
-                    Text(context).truncationMode(.middle).font(.caption)
-                }
-                HStack {
-                    switch item {
-                    case .distribution:
-                        Text(row.status)
-                    case .mac, .pending:
-                        Label("Mac", systemImage: "terminal")
-                        if let cache = row.cache { Text(cache) }
-                    case .github:
-                        Label("GitHub Actions", systemImage: "arrow.triangle.branch")
-                    }
+                    Text(row.title).font(.headline)
                     Spacer(minLength: 0)
                     Group {
-                        if case .mac(let run, _) = item, run.finishedAt == nil, checked == nil {
-                            Text(run.requestedAt, style: .timer).monospacedDigit()
-                        } else {
-                            Text(item.date, format: .relative(presentation: .numeric))
+                        if let duration = row.duration {
+                            Text(duration)
+                        } else if case .github(let action) = item, action.status.state == .running {
+                            Text("In progress")
+                        } else if case .mac(let run, _) = item, run.finishedAt == nil, browser.staleSince == nil {
+                            RunElapsed(start: run.requestedAt)
                         }
-                    }.layoutPriority(1)
+                    }
+                    .font(.caption).foregroundStyle(.secondary).monospacedDigit().layoutPriority(1)
+                }
+                HStack {
+                    if let trigger = row.trigger {
+                        Image(systemName: "arrow.triangle.branch")
+                        if let workflow = row.workflow { Text(workflow).truncationMode(.middle) }
+                        Text(row.workflow == nil ? trigger : "· \(trigger)").foregroundStyle(.secondary)
+                    } else {
+                        Image(systemName: "terminal")
+                        Text(row.repository).truncationMode(.middle)
+                        if let issue = row.issue {
+                            Label(issue, systemImage: "exclamationmark.triangle").foregroundStyle(.red)
+                        }
+                    }
+                }.font(.callout)
+                HStack {
+                    if item.source == .github { Text(row.repository).truncationMode(.middle) }
+                    if let context = row.context { Text(context).truncationMode(.middle) }
+                    if case .distribution = item { Text(row.status) }
+                    Spacer(minLength: 0)
+                    Text(item.date, format: .relative(presentation: .numeric)).layoutPriority(1)
                 }.font(.caption).foregroundStyle(.secondary)
             }
         }
@@ -796,6 +816,8 @@ private struct RunsStatus: View {
             }
             .font(.caption).foregroundStyle(.secondary).controlSize(.small)
             .padding(.vertical, 6)
+            .frame(maxWidth: .infinity)
+            .background(.bar)
         }
     }
 }
@@ -842,11 +864,18 @@ struct RunsView: View {
     private var report: RunReport? { browser.report }
 
     private func pendingJob(_ job: DashboardJob) -> some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 8) {
-                Text(job.title).font(.headline)
-                if let project = job.projectName { Text(project).foregroundStyle(.secondary) }
-                JobStatusView(job: job)
+        Form {
+            Section {
+                LabeledContent {
+                    Text(job.status)
+                } label: {
+                    Text(job.title).font(.headline)
+                    if let project = job.projectName { Text(project) }
+                }
+                RunTiming(date: job.submittedAt, duration: nil, live: job.task != nil, origin: "Submitted by \(HostPane.macName)")
+            }
+            Section("Results") {
+                JobStatusView(job: job, showsStatus: false)
                 if job.task == nil {
                     HStack {
                         Button("Run Again…") { present(job.plan) }.disabled(manager.managedBy != nil)
@@ -857,8 +886,8 @@ struct RunsView: View {
                     }
                     if let result = browser.results[job.id] { PendingResults(result: result) }
                 }
-            }.padding()
-        }
+            }
+        }.formStyle(.grouped)
     }
 
     var selectedRunID: HostRun.ID? {
@@ -911,7 +940,7 @@ struct RunsView: View {
         } else if !history.rows.isEmpty {
             ContentUnavailableView("Select a run", systemImage: "play.rectangle")
         } else if model.loadingRuns(in: sources) {
-            ProgressView("Loading runs…")
+            Color.clear
         } else if model.waitingForManager {
             ContentUnavailableView("Waiting for \(manager.name)", systemImage: "network")
         } else if browser.source == .github && sources.isEmpty {
@@ -932,10 +961,10 @@ struct RunsView: View {
         return Form {
             Section {
                 LabeledContent {
-                    Label(run.outcome.capitalized, systemImage: run.skipped ? "forward.end.circle" : run.state.symbol).foregroundStyle(run.skipped ? Color.secondary : run.state.tint)
+                    Label(run.statusTitle, systemImage: run.skipped ? "forward.end.circle" : run.state.symbol).foregroundStyle(run.skipped ? Color.secondary : run.state.tint)
                 } label: {
                     Text(run.title).font(.headline)
-                    if run.project != run.title { Text(run.project) }
+                    if run.project != run.target { Text(run.project) }
                 }
                 let mac = run.submittingMac(for: manager.submitterID)
                 RunTiming(date: run.requestedAt, duration: RunBrowser.duration(of: run),

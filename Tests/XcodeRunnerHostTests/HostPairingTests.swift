@@ -2826,7 +2826,7 @@ struct HostPairingTests {
         #expect(hidden.visibleID == nil && hidden.current?.id == .mac(submitted.id))
         #expect(hidden.current?.row.context == "Laptop → Mini")
         #expect(hidden.current?.row.duration == "2m 5s")
-        #expect(hidden.current?.row.cache == "Cache hits \(cache.percent)")
+        #expect(hidden.current?.matches("Cache hits \(cache.percent)") == true)
         browser.filter = .failed
         browser.search = "Mini"
         #expect(browser.history(in: []).visibleID == .mac(submitted.id))
@@ -5439,7 +5439,7 @@ struct HostPairingTests {
         #expect(arrived.submissionMessage == nil)
         job.isDetailVisible = true
         #expect(!job.isUnopenedFailure && dashboard.runMenu.icon == .idle)
-        #expect(browser.history(in: [], jobs: jobs.jobs).current?.row.status == "Failed")
+        #expect(browser.history(in: [], jobs: jobs.jobs).current?.row.status == "Failure")
         let file = LocalRun.file(for: job.id, in: installation)
         let local = try JSONDecoder().decode(LocalRun.self, from: Data(contentsOf: file))
         #expect(!local.usedCommandLine)
@@ -7235,11 +7235,11 @@ struct HostPairingTests {
         let history = browser.history(in: [], jobs: jobs.jobs)
         #expect(history.visibleID == .mac(job.id))
         let item = try #require(history.current)
-        #expect(item.row.status == "Succeeded")
+        #expect(item.row.status == "Success")
         #expect(item.row.issue == issue && item.row.isUnopenedFailure)
         job.isDetailVisible = true
         #expect(dashboard.runMenu.icon == .idle)
-        #expect(item.row.status == "Succeeded")
+        #expect(item.row.status == "Success")
         #expect(item.row.issue == issue && !item.row.isUnopenedFailure)
         await host.management.shutDown()
     }

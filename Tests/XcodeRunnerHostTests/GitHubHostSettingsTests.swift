@@ -529,14 +529,15 @@ struct GitHubHostSettingsTests {
         let item = RunBrowser.Item.github(.init(source: source, run: run))
         #expect(item.row.title == "Update the reader")
         #expect(item.row.workflow == "CI #7")
-        #expect(item.row.context == "feature/reader · pull_request")
-        for query in ["update", "CI #7", "owner/App", "feature/reader", "pull_request", "abcdef123456"] {
+        #expect(item.row.context == "feature/reader")
+        #expect(item.row.trigger == "Pull request")
+        for query in ["update", "Pull request", "CI #7", "owner/App", "feature/reader", "pull_request", "abcdef123456"] {
             #expect(item.matches(query))
         }
         let fallback = RunBrowser.Item.github(.init(source: source, run: action(8)))
         #expect(fallback.row.title == "CI #8")
         #expect(fallback.row.workflow == nil)
-        #expect(fallback.row.context == "abcdef1 · pull_request")
+        #expect(fallback.row.context == "abcdef1")
     }
 
     @MainActor private final class ActionReads {

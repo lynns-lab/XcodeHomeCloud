@@ -476,13 +476,13 @@ struct NewRunView: View {
 
 struct JobStatusView: View {
     let job: DashboardJob
+    let showsStatus: Bool
     @State private var confirmingCancellation = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
-                if job.task != nil { ProgressView().controlSize(.small) }
-                Text(job.status).fontWeight(.medium)
+                if showsStatus { Text(job.status).fontWeight(.medium) }
                 Spacer()
                 if let task = job.task, !job.collecting {
                     Button("Stop", role: .destructive) { job.stop() }.disabled(task.isCancelled)
@@ -634,7 +634,7 @@ struct RunResultsView: View {
                     Button("Run Again…", systemImage: "arrow.clockwise") { rerun(plan) }
                 }
                 if let job {
-                    JobStatusView(job: job)
+                    JobStatusView(job: job, showsStatus: job.task != nil)
                 } else if error == nil, local?.usedCommandLine == true {
                     Text("This run started from the command line. To run it again, repeat the command.")
                         .foregroundStyle(.secondary)
