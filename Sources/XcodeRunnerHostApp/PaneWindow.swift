@@ -85,6 +85,10 @@ final class WindowPanes {
     @ObservationIgnored private var repositories: [RepositoryScope: OverviewModel] = [:]
     @ObservationIgnored private var runners: [UUID: MacPaneModel] = [:]
     @ObservationIgnored private var activity: MacPaneModel?
+    @ObservationIgnored private var repositoryLogin: String?
+    @ObservationIgnored private var repositoryScope: RepositoryScope?
+    private var needsRepositoryRefresh = false
+    private let repositoryRead = RefreshTask()
     private let rotation = RefreshTask()
     @ObservationIgnored private var selectedRunner: (id: UUID, updates: RefreshTask)?
     @ObservationIgnored private var reads: [UUID: Task<Void, Never>] = [:]
@@ -151,6 +155,42 @@ final class WindowPanes {
         return model
     }
 
+    func updateRepositoryAccount() {
+        let login = manager.github?.accountLogin
+        guard login != repositoryLogin else { return }
+        repositoryLogin = login
+        for model in repositories.values {
+            model.query = ""
+            model.owner = ""
+        }
+    }
+
+    func refresh(_ pane: HostPane?) {
+        switch pane {
+        case .repositories: needsRepositoryRefresh = true
+        case .environments: environments.updateEnvironment(visible: true, refresh: true)
+        default: break
+        }
+    }
+
+    private func updateRepositories(_ pane: HostPane?) {
+        guard case .repositories(let scope) = pane else {
+            repositoryScope = nil
+            needsRepositoryRefresh = false
+            return
+        }
+        if repositoryScope != scope {
+            repositoryScope = scope
+            needsRepositoryRefresh = true
+        }
+        // A save or registration can temporarily block a read. Keep one refresh pending.
+        guard needsRepositoryRefresh, !repositoryRead.isRunning, manager.connection == nil,
+              let github = manager.github, github.managerName == nil, github.canReloadRepositories,
+              !manager.isWaitingForGitHub else { return }
+        needsRepositoryRefresh = false
+        repositoryRead.start { [manager] in await manager.reloadRepositories() }
+    }
+
     func runner(_ id: UUID) -> MacPaneModel {
         if id == localRunner, let localPane { return localPane }
         if let model = runners[id] { return model }
@@ -178,6 +218,7 @@ final class WindowPanes {
         case .managedMac(let id) where ids.contains(id): runner(id)
         default: nil
         }
+        updateRepositories(pane)
         environments.updateEnvironment(visible: pane == .environments)
         guard selected !== activity else { return }
         activity?.stopActivity()
@@ -190,6 +231,7 @@ final class WindowPanes {
         selectedRunner = nil
         for read in reads.values { read.cancel() }
         reads.removeAll()
+        updateRepositories(nil)
         environments.updateEnvironment(visible: false)
         activity?.stopActivity()
         activity = nil

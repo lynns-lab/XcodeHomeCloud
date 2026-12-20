@@ -29,9 +29,9 @@ final class RepositoryEnvironmentModel {
 
     var actions: Bool { github || !repository.allowsNativeRunner }
 
-    func update(using model: OverviewModel) {
+    func update(using model: OverviewModel, refresh: Bool = false) {
         let scope = actions ? environment : nil
-        if !active || actions != (entries?.github != nil) {
+        if refresh || !active || actions != (entries?.github != nil) {
             scopes.stop()
             if actions {
                 scopes.start { [weak self, repository] in
@@ -51,7 +51,7 @@ final class RepositoryEnvironmentModel {
             entries?.stop()
             let github = actions ? GitHubActionsEnvironment(repository: repository, environment: scope) : nil
             entries = RepositoryEntriesModel(repository: repository, kind: kind, github: github)
-        } else if active { return }
+        } else if active && !refresh { return }
         active = true
         entries?.refresh(using: model)
     }

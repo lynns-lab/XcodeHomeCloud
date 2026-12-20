@@ -486,6 +486,7 @@ final class DashboardWindowModel {
         selectionObservation = WindowObservation { [weak self] in
             guard let self else { return }
             updateManager()
+            panes?.updateRepositoryAccount()
             // A later registration report can bring Other back without the user selecting it.
             if let repositoryFallback { self.pane = repositoryFallback }
         }
@@ -726,8 +727,20 @@ final class DashboardWindowModel {
         panes.select(settingsPane)
     }
 
-    func refresh() {
+    func becameActive() {
+        switch settingsPane {
+        case .repositories, .environments: refreshSettings()
+        default: break
+        }
+    }
+
+    private func refreshSettings() {
         (pairing.dashboardUpdates ?? managerSettings).refresh()
+        if hasManagerEndpoint { panes?.refresh(settingsPane) }
+    }
+
+    func refresh() {
+        refreshSettings()
         localSlots.refresh()
         if hasManagerEndpoint {
             capacity.refresh()
@@ -1030,6 +1043,8 @@ final class DashboardSplitViewController: PaneSplitViewController, NavigationSta
 
     override func viewDidAppear() {
         super.viewDidAppear()
+        NotificationCenter.default.addObserver(self, selector: #selector(becameActive),
+                                               name: NSApplication.didBecomeActiveNotification, object: NSApp)
         for name in Self.visibilityNotifications {
             NotificationCenter.default.addObserver(self, selector: #selector(updateDisplayedJob(_:)), name: name, object: view.window)
         }
@@ -1039,11 +1054,14 @@ final class DashboardSplitViewController: PaneSplitViewController, NavigationSta
     override func viewDidDisappear() {
         super.viewDidDisappear()
         runObservation = nil
+        NotificationCenter.default.removeObserver(self, name: NSApplication.didBecomeActiveNotification, object: NSApp)
         for name in Self.visibilityNotifications {
             NotificationCenter.default.removeObserver(self, name: name, object: nil)
         }
         displayedJob = nil
     }
+
+    @objc private func becameActive(_ notification: Notification) { model.becameActive() }
 
     @objc private func updateDisplayedJob(_ notification: Notification? = nil) {
         let page = navigation?.topViewController as? NSHostingController<RunsView>

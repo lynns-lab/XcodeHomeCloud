@@ -4021,7 +4021,10 @@ struct HostPairingTests {
         environments.updateEnvironment(visible: true)
         environments.updateEnvironment(visible: false)
         #expect(environments.repositoryEnvironment?.login == "owner")
+        other.query = "Project"
+        other.owner = "owner"
         await dashboard.signOut(of: shown.id, confirmedLogin: "owner")
+        try await waitUntil { other.query.isEmpty && other.owner.isEmpty }
         #expect(window.sidebarGroups[2].rows.map(\.title) == ["Private", "Public"])
         #expect(settings.github?.accountLogin == nil)
         environments.updateEnvironment(visible: false)
@@ -5166,6 +5169,12 @@ struct HostPairingTests {
         detail.kind = .variable
         try await waitUntil { detail.entries?.entries.first?.value == "test-region" }
         detail.entries?.selection = "REGION"
+        _ = try await edit(.variable, .set("REGION", "changed", replacing: true))
+        window.refresh()
+        try await waitUntil { detail.entries?.entries.first?.value == "changed" }
+        _ = try await edit(.variable, .set("REGION", "test-region", replacing: true))
+        window.becameActive()
+        try await waitUntil { detail.entries?.entries.first?.value == "test-region" }
         window.pane = .settings(.general)
         window.pane = .settings(.environments)
         #expect(window.panes?.environments.selectedEnvironment == .repository(repository.id))

@@ -1442,6 +1442,36 @@ struct GitHubHostSettingsTests {
         #expect(model.workflowRepository(for: "owner/Project1") == .init(id: 2, ownerID: 42, isPrivate: nil))
     }
 
+    @Test func repositoryPaneRefreshesOnOpenActivationAndRefreshWithoutLosingEdits() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let listings = (2...4).flatMap { id -> [GitHubTestTransport.Reply] in
+            [
+                .init(path: "/user/installations", body: #"{"installations":[{"id":10}]}"#),
+                .init(path: "/user/installations/10/repositories", body: #"{"repositories":[{"id":\#(id),"full_name":"team/App\#(id)","private":true,"visibility":"private"}]}"#),
+            ]
+        }
+        let (github, transport) = try await actionsHost(at: root, replies: listings)
+        let settings = HostSettingsModel(installation: HostInstallation(homeDirectory: root), github: github,
+            management: HostManagement(store: MemorySecretStore(), name: "Manager", advertises: false),
+            managedMacs: PairedMacs(store: MemorySecretStore(), name: "Manager", role: .manager, browses: false),
+            installedXcodes: { [] })
+        let window = serviceWindow(settings, pane: .general)
+        let pane = try #require(window.panes?.repositories(.privateRunners))
+        window.start()
+        defer { window.stop() }
+        window.becameActive()
+        window.pane = .settings(.repositories(.privateRunners))
+        try await waitUntil { pane.repositories.last?.id == 2 }
+        pane.selection = []
+        window.becameActive()
+        try await waitUntil { pane.repositories.last?.id == 3 }
+        window.refresh()
+        try await waitUntil { pane.repositories.last?.id == 4 }
+        #expect(pane.selection.isEmpty && pane.canSave)
+        #expect(await transport.requests.count == 8)
+    }
+
     @Test func reloadingRepositoriesDiscardsActionsOnlyForRepositoriesGitHubNoLongerLists() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

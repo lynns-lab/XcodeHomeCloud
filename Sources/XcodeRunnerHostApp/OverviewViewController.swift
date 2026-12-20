@@ -41,7 +41,7 @@ struct OverviewView: View {
                     if let error = github.configurationReadError {
                         Section {
                             ErrorText("Cannot save your repository selection. \(error)")
-                            Button("Reload", systemImage: "arrow.clockwise") { model.manager.reloadRepositories() }
+                            Button("Reload", systemImage: "arrow.clockwise") { window.refresh() }
                                 .disabled(!github.canReloadRepositories || model.manager.isWaitingForGitHub)
                                 .accessibilityIdentifier("reload-repositories")
                             githubActionError
@@ -53,10 +53,6 @@ struct OverviewView: View {
                 }
                 .disabled(model.connection != nil)
                 .formStyle(.grouped)
-                .onChange(of: model.github?.accountLogin) {
-                    model.query = ""
-                    model.owner = ""
-                }
             }
         }
     }
@@ -254,7 +250,7 @@ struct OverviewView: View {
                             .accessibilityLabel("Loading repositories")
                             .transition(.opacity)
                     } else {
-                        Button("Reload", systemImage: "arrow.clockwise") { model.manager.reloadRepositories() }
+                        Button("Reload", systemImage: "arrow.clockwise") { window.refresh() }
                             .labelStyle(.iconOnly)
                             .buttonStyle(.borderless)
                             .disabled(!github.canReloadRepositories)

@@ -134,10 +134,10 @@ enum ManagerSource {
         }
     }
 
-    func reloadRepositories() {
+    func reloadRepositories() async {
         switch self {
-        case .local(let settings): Task { await settings.github.reloadRepositories() }
-        case .remote(let hosts, let host): Task { await hosts.reloadRepositories(of: host.id) }
+        case .local(let settings): await settings.github.reloadRepositories()
+        case .remote(let hosts, let host): await hosts.reloadRepositories(of: host.id)
         }
     }
 
@@ -206,7 +206,7 @@ final class OverviewModel: PaneSaving {
         return github.environmentRepositories(in: .privateRunners) + github.environmentRepositories(in: .publicRunners)
     }
 
-    func updateEnvironment(visible: Bool) {
+    func updateEnvironment(visible: Bool, refresh: Bool = false) {
         if let current = repositoryEnvironment,
            current.login != github?.accountLogin || !environmentRepositories.contains(current.repository) {
             current.stop()
@@ -221,7 +221,7 @@ final class OverviewModel: PaneSaving {
             repositoryEnvironment?.stop()
             repositoryEnvironment = RepositoryEnvironmentModel(repository: repository, login: login)
         }
-        repositoryEnvironment?.update(using: self)
+        repositoryEnvironment?.update(using: self, refresh: refresh)
     }
 
     var query = ""
