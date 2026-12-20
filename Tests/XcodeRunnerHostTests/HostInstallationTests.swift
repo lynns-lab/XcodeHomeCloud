@@ -226,6 +226,27 @@ struct HostInstallationTests {
         #expect(!buffer.full)
     }
 
+    @Test func slowGitHubAdmissionOnlyMissesLookupsWhilePending() async throws {
+        let (waiting, release) = AsyncStream<Void>.makeStream()
+        defer { release.finish() }
+        let value = Data("result".utf8)
+        let message = CacheMessage(.read(CacheKey(.action, hashing: value)), runID: 1)
+        let job = CompilerJobSession { _ in
+            for await _ in waiting { }
+            return CompilerSession(read: { _ in value }, submit: { _ in })
+        }
+        #expect(await job.handle(message) == nil)
+        try #require(await job.available)
+        #expect(await !job.acceptsWrites)
+        #expect(await job.handle(message) == nil)
+        release.finish()
+        try await HostLink.within(.seconds(2)) {
+            try await waitUntil { await job.handle(message) == value }
+        }
+        #expect(await job.acceptsWrites)
+        await job.finish()
+    }
+
     @Test func compilerSessionStagesOnlyCompleteJobsAndFallsBackOnDisconnect() async throws {
         var lookup = CompilerActionValue()
         var result = CompilerActionResult()

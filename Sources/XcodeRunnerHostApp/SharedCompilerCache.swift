@@ -293,7 +293,8 @@ actor CompilerSession {
 /// The first lookup binds the job to one authenticated scope until the listener exits.
 actor CompilerJobSession {
     private let open: (@Sendable (Int64) async -> CompilerSession?)?
-    private var opening: Task<CompilerSession?, Never>?
+    private var opening: Task<Void, Never>?
+    private var session: CompilerSession?
     private var disconnected = false
     private var canUpload = true
     private var ended = false
@@ -302,20 +303,34 @@ actor CompilerJobSession {
 
     init(dashboard: CompilerSession) {
         open = nil
-        opening = Task { dashboard }
+        session = dashboard
+    }
+
+    private func opened(_ result: CompilerSession?, writable: Bool) {
+        opening = nil
+        guard !ended else { return }
+        session = result
+        canUpload = writable
+        disconnected = result == nil
     }
 
     func handle(_ message: CacheMessage) async -> Data? {
-        guard !ended, !disconnected else { return nil }
-        if let open, opening == nil {
+        guard available, opening == nil else { return nil }
+        if let open, session == nil {
             guard let run = message.runID, run > 0 else { return nil }
-            opening = Task { await open(run) }
+            opening = Task { [weak self] in
+                let result = await open(run)
+                await self?.opened(result, writable: result?.acceptsWrites == true)
+            }
         }
-        // A slow volume or an API lookup can outlive cancellation. Never make the VM wait for it.
+        // Only the first request waits for admission. Further requests can compile locally until it completes.
         let (responses, continuation) = AsyncStream<(Data?, Bool, Bool)>.makeStream()
         let task = Task { [opening] in
-            let session = await opening?.value
-            guard !Task.isCancelled else { return }
+            await opening?.value
+            guard !Task.isCancelled, !ended else {
+                continuation.finish()
+                return
+            }
             let result = await session?.handle(message.operation)
             continuation.yield((result, await session?.available == true, await session?.acceptsWrites == true))
             continuation.finish()
@@ -333,11 +348,12 @@ actor CompilerJobSession {
             canUpload = canUpload && writable
             return disconnected || ended ? nil : value
         }
+        // GitHub checks share the manager's API queue and can outlast a compiler lookup.
+        guard opening == nil, available else { return nil }
         disconnected = true
-        if let session = opening {
-            opening = nil
-            session.cancel()
-            Task { _ = await session.value?.handle(.discard) }
+        if let session {
+            self.session = nil
+            Task { _ = await session.handle(.discard) }
         }
         SharedCompilerCache.log.notice("Compiler cache timed out. Continuing locally.")
         return nil
@@ -345,11 +361,12 @@ actor CompilerJobSession {
 
     // This check also runs on concurrent saves. Only the bounded exchange above waits for GitHub.
     var available: Bool { !disconnected && !ended }
-    var acceptsWrites: Bool { open != nil && available && canUpload }
+    var acceptsWrites: Bool { open != nil && available && opening == nil && canUpload }
 
     func finish() async {
         ended = true
-        if !disconnected { await opening?.value?.finish() }
+        opening?.cancel()
+        if !disconnected { await session?.finish() }
     }
 
     nonisolated func serve(repository: Int, storage: HostInstallation.Storage?) async -> CompilerService? {
@@ -444,7 +461,8 @@ final class SharedCompilerCache {
     private func request(_ message: CompilerRequest, manager: HostPairing?) async throws -> CompilerReply {
         guard currentManager == manager else { throw HostLinkError.rejected }
         if let manager {
-            let reply = try await manager.sendToManager(.compilerCache(message), timeout: .seconds(3))
+            let timeout: Duration = if case .open(_, _, .some) = message { PairedMacs.changeTimeout } else { .seconds(3) }
+            let reply = try await manager.sendToManager(.compilerCache(message), timeout: timeout)
             guard case .compilerCache(let result) = reply else { throw HostLinkError.unexpectedReply }
             return result
         }
