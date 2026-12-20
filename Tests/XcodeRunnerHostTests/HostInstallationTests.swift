@@ -62,6 +62,11 @@ struct HostInstallationTests {
         #expect(try await store.read(action, in: other) == nil)
         #expect(try await store.read(action, in: neighbor) == value)
         #expect(try await store.read(action, in: scope) == value)
+        try FileManager.default.moveItem(at: storage.directory, to: root.appending(component: "Moved"))
+        await #expect(throws: (any Error).self) {
+            try await store.commit([key: bytes], expecting: [key], in: scope)
+        }
+        #expect(!FileManager.default.fileExists(atPath: storage.directory.path))
     }
 
     @Test func linkedCacheRootsCanRepairAnInvalidObject() async throws {
@@ -89,7 +94,7 @@ struct HostInstallationTests {
         var connection: OpaquePointer?
         try #require(sqlite3_open(cache.appending(path: "Shared/Public/Entries.sqlite").path, &connection) == SQLITE_OK)
         defer { sqlite3_close(connection) }
-        try #require(sqlite3_exec(connection, "UPDATE entries SET payload=X'01'", nil, nil, nil) == SQLITE_OK)
+        try #require(sqlite3_exec(connection, "UPDATE entries SET payload=X'01' WHERE kind=1", nil, nil, nil) == SQLITE_OK)
         #expect(try await store.read(key, in: scope) == nil)
         #expect(try await store.read(action, in: scope) == nil)
         #expect(try await store.missing([key, action], in: scope) == [key, action])

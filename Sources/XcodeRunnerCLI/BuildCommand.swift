@@ -217,7 +217,7 @@ struct BuildOptions: ParsableArguments {
         // The namespace isolates repositories. Remap paths within each namespace, including private dashboard checkouts.
         let publicCache = processEnvironment["XCODE_RUNNER_PUBLIC_CACHE"]
         let socket = processEnvironment["XCODE_RUNNER_CACHE_SOCKET"]
-        let usesPublicCache = publicCache != nil && (compilationCache == nil || compilationCache == publicCache)
+        let usesPublicCache = host == nil && publicCache != nil && (compilationCache == nil || compilationCache == publicCache)
         let usesRepositoryMapping = isDashboardJob ? dashboardNamespace != nil : host != nil || usesPublicCache
         let checkoutRoot: URL?
         if let dashboardCheckout {
@@ -247,7 +247,7 @@ struct BuildOptions: ParsableArguments {
             cache = nil
         }
         if var cache {
-            if compilationCache == nil || compilationCache == publicCache {
+            if usesPublicCache || (host != nil && publicCache == nil && compilationCache == nil) {
                 cache.serviceSocket = socket
             }
             cache.enablesDiagnosticRemarks = cacheDiagnostics

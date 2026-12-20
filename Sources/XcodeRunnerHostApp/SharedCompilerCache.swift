@@ -366,28 +366,29 @@ final class SharedCompilerCache {
     private func enqueue(_ scope: CompilerScope, manager: HostPairing?, job: CompilerJobID, values: [CacheKey: Data]) {
         guard currentManager == manager else { return }
         let size = values.reduce(0) { $0 + $1.key.digest.count + $1.value.count }
-        func hasRoom() -> Bool {
-            let batch = queue.first { $0.manager == manager && $0.scope == scope }
-            return queuedBytes + size <= Self.batchLimit
-                && CompilerManifest.fits(batch?.manifests ?? [], adding: values.count)
-        }
-        if !hasRoom() {
+        if queuedBytes + size > Self.batchLimit {
             flush()
-            guard hasRoom() else {
+            guard queuedBytes + size <= Self.batchLimit else {
                 Self.log.notice("Compiler cache upload queue is full. Skipped one job.")
                 return
             }
         }
-        if !queue.contains(where: { $0.scope == scope && $0.manager == manager }) {
+        // A conflict needs a separate offer. Either job may fail verification independently.
+        let index: Int
+        if let compatible = queue.firstIndex(where: { batch in
+            batch.manager == manager && batch.scope == scope &&
+                CompilerManifest.fits(batch.manifests, adding: values.count) &&
+                values.allSatisfy { key, value in
+                    guard let existing = batch.values[key] else { return true }
+                    return existing == value
+                }
+        }) {
+            index = compatible
+        } else {
+            index = queue.count
             queue.append(.init(manager: manager, scope: scope))
         }
-        guard let index = queue.firstIndex(where: { $0.scope == scope && $0.manager == manager }) else { return }
-        // Never accept a different job's payload solely because its action key is the same.
-        let keys = values.keys.filter { key in
-            guard let existing = queue[index].values[key] else { return true }
-            return existing == values[key]
-        }
-        queue[index].manifests.append(.init(job: job, keys: Set(keys)))
+        queue[index].manifests.append(.init(job: job, keys: Set(values.keys)))
         for (key, value) in values where queue[index].values[key] == nil {
             queue[index].values[key] = value
             queuedBytes += key.digest.count + value.count

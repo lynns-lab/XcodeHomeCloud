@@ -29,8 +29,8 @@ actor CompilerStore {
         try storage.checkSelectedVolume()
         // An installation may link its cache root to another volume. Do not follow links below that root.
         let root = storage.compilationCacheDirectory
-        if write {
-            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        if write, mkdir(root.path, 0o700) != 0 && errno != EEXIST {
+            throw POSIXError(.init(rawValue: errno) ?? .EIO)
         }
         guard let resolved = realpath(root.path, nil) else {
             if !write && errno == ENOENT { return nil }
@@ -117,20 +117,19 @@ actor CompilerStore {
                 return payload
             }
         }
-        // A damaged result must be missing from the next offer so a trusted job can repair it.
+        // Objects can have transitive dependants. Retire the affected repository together,
+        // as for quota eviction, so a rebuilt action can point to a different object.
         try database(scope, write: true) { db in
             try execute(db, "BEGIN IMMEDIATE")
-            try statement(db, "DELETE FROM entries WHERE owner=? AND repository=? AND kind=? AND digest=?") { query in
-                try bind(query, scope: scope, key: key)
-                guard sqlite3_step(query) == SQLITE_DONE else { throw failure(db) }
-            }
-            let filter = "WHERE owner=\(scope.owner) AND repository=\(scope.repository)"
-            try execute(db, """
-                UPDATE usage SET bytes=(SELECT COALESCE(SUM(length(payload)+length(digest)),0) FROM entries \(filter)) \(filter);
-                COMMIT;
-                """)
+            try evict(db, owner: Int64(scope.owner), repository: Int64(scope.repository))
+            try execute(db, "COMMIT")
         }
         return nil
+    }
+
+    private func evict(_ db: OpaquePointer, owner: Int64, repository: Int64) throws {
+        let filter = "WHERE owner=\(owner) AND repository=\(repository)"
+        try execute(db, "DELETE FROM entries \(filter); DELETE FROM usage \(filter)")
     }
 
     func missing(_ keys: Set<CacheKey>, in scope: CompilerScope) throws -> Set<CacheKey> {
@@ -187,8 +186,7 @@ actor CompilerStore {
                         guard sqlite3_step(query) == SQLITE_ROW else { return nil }
                         return (sqlite3_column_int64(query, 0), sqlite3_column_int64(query, 1))
                     }) {
-                    let whereClause = "WHERE owner=\(victim.0) AND repository=\(victim.1)"
-                    try execute(db, "DELETE FROM entries \(whereClause); DELETE FROM usage \(whereClause)")
+                    try evict(db, owner: victim.0, repository: victim.1)
                 }
             }
             try execute(db, "COMMIT")
