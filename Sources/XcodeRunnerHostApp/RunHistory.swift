@@ -173,6 +173,8 @@ extension HostSettingsModel {
 @MainActor
 final class RunHistory {
     private let file: URL
+    let durations: JobDurations
+    private var collecting: [HostRun.ID: JobDurations.Sample] = [:]
     private var runs: [HostRun] = []
     var unfinishedRuns: [HostRun] { runs.filter { $0.finishedAt == nil } }
     private var readError: String?
@@ -180,6 +182,7 @@ final class RunHistory {
 
     init(root: URL) {
         file = root.appending(path: "RunHistory.json")
+        durations = JobDurations(root: root)
         do {
             runs = try JSONDecoder().decode([HostRun].self, from: Data(contentsOf: file))
             let unfinished = runs.indices.filter { runs[$0].finishedAt == nil }
@@ -197,11 +200,13 @@ final class RunHistory {
 
     func flush() async {
         _ = await write?.value
+        _ = await durations.warning()
     }
 
     func report() async -> RunReport {
         let warning = await write?.value
-        return RunReport(runs: runs, warning: readError ?? warning)
+        let warnings = [readError ?? warning, await durations.warning()].compactMap { $0 }
+        return RunReport(runs: runs, warning: warnings.isEmpty ? nil : warnings.joined(separator: " "))
     }
 
     private func save() {
@@ -244,14 +249,23 @@ final class RunHistory {
               !holding || runs[index].state != .queued else { return }
         runs[index].state = .interrupted
         runs[index].finishedAt = .now
+        collecting[id] = nil
         save()
     }
 
-    func record(_ reply: HostLinkReply, for id: HostRun.ID, runnerID: HostPairing.ID? = nil) {
+    func record(_ reply: HostLinkReply, for id: HostRun.ID, runnerID: HostPairing.ID? = nil,
+                measuring: (job: JobDurations.Job, manager: UUID)? = nil, at now: Date = .now) {
         guard let index = runs.firstIndex(where: { $0.id == id }), runs[index].finishedAt == nil else { return }
         var run = runs[index]
         guard run.record(reply, runnerID: runnerID) else { return }
         runs[index] = run
+        // Results can take time to transfer, and a lost final reply interrupts an otherwise successful run.
+        if case .operation(.exited) = reply, let measuring, let startedAt = run.startedAt {
+            collecting[id] = .init(job: measuring.job, mac: run.runnerID ?? measuring.manager, startedAt: startedAt, exitedAt: now)
+        }
+        if run.finishedAt != nil, let sample = collecting.removeValue(forKey: id), run.state == .succeeded, !run.skipped {
+            durations.record(sample)
+        }
         save()
     }
 
@@ -264,6 +278,7 @@ final class RunHistory {
     typealias DispatchReply = @Sendable (HostLinkReply, HostPairing.ID?) async throws -> Void
 
     func trackingDispatch(_ run: HostRun, tracksQueue: Bool,
+                          measuring: (job: JobDurations.Job, manager: UUID)? = nil,
                           reply: @escaping @Sendable (HostLinkReply) async throws -> Void) -> DispatchReply {
         let id = run.id
         if tracksQueue { begin(run) }
@@ -283,7 +298,7 @@ final class RunHistory {
                 try await reply(answer)
                 await self.record(answer, for: id, runnerID: runnerID)
             default:
-                await self.record(answer, for: id)
+                await self.record(answer, for: id, measuring: measuring)
                 try await reply(answer)
             }
         }
