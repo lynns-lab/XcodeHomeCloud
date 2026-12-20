@@ -1992,6 +1992,7 @@ struct GitHubHostSettingsTests {
         #expect(try GitHubHostConfiguration.load(from: record) == expected)
         #expect(!window.containsPane(row.pane))
         #expect(window.shownPane == .settings(.repositories(.privateRunners)))
+        try await waitUntil { window.pane == .settings(.repositories(.privateRunners)) }
         #expect(pane.github?.errorMessage?.contains("pending until storage is ready") == true)
         #expect(pane.canRetryRegistration)
 
@@ -1999,6 +2000,7 @@ struct GitHubHostSettingsTests {
         model.storageIsReady = true
         await model.synchronize()
         #expect(window.containsPane(row.pane))
+        #expect(window.shownPane == .settings(.repositories(.privateRunners)))
         #expect(other.repositories.isEmpty && !other.showsSave && other.canRetryRegistration)
         #expect(other.unlisted.map(\.id) == [saved.id, removed.id])
         #expect(pane.unlisted.isEmpty)

@@ -453,7 +453,7 @@ final class DashboardWindowModel {
     private var inventorySession: UUID?
     private(set) var inventoryFailure: String?
     @ObservationIgnored var addRunner: @MainActor () -> Void = {}
-    @ObservationIgnored private var pairingObservation: WindowObservation?
+    @ObservationIgnored private var selectionObservation: WindowObservation?
     @ObservationIgnored private var windowObservation: WindowObservation?
     @ObservationIgnored private var location: ManagerSource.Location?
     private let capacity = RefreshTask()
@@ -483,7 +483,12 @@ final class DashboardWindowModel {
         localPane = service.map(MacPaneModel.init(settings:))
         self.pane = pane.map(DashboardPage.settings) ?? .runs
         service?.management.attachDashboard(pairing)
-        pairingObservation = WindowObservation { [weak self] in self?.updateManager() }
+        selectionObservation = WindowObservation { [weak self] in
+            guard let self else { return }
+            updateManager()
+            // A later registration report can bring Other back without the user selecting it.
+            if let repositoryFallback { self.pane = repositoryFallback }
+        }
     }
 
     var noticePairing: PairedMacs {
