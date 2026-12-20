@@ -7057,6 +7057,162 @@ struct HostPairingTests {
         await host.management.shutDown()
     }
 
+    @Test func directRunKeysKeepSelectorsAndOmitPrivateArguments() throws {
+        func key(_ arguments: [String]) -> JobDurations.Job {
+            RemoteOperation(repository: "checkout", name: "folder", directory: "Apps",
+                            command: .xcode(.init(.test, arguments: arguments)), githubRepository: "Org/Project").durationKey
+        }
+        let options = ["--package=.", "--scheme=App", "--destination=platform=macOS"]
+        let forwarded = ["-configuration", "Debug", "-testPlan", "Unit", "-destination", "platform=iOS Simulator"]
+        let selected = key(options + ["--environment=TOKEN=secret", "--only-testing=Tests", "--"] + forwarded)
+        #expect(selected == key(options + ["--"] + forwarded + ["-only-testing:Tests", "PASSWORD=secret"]))
+        #expect(selected != key(options + ["--"] + forwarded + ["-skip-testing:Tests"]))
+        #expect(selected != key(options + ["--only-testing=Tests", "--", "-testPlan", "Other"]))
+        #expect(!String(decoding: try JSONEncoder().encode(selected), as: UTF8.self).contains("secret"))
+
+        func workflow(_ path: String, event: String, sha: String) -> JobDurations.Job {
+            let invocation = WorkflowInvocation(file: path, event: event, repository: "org/project", sha: sha,
+                                                ref: "refs/heads/main", base: "main", definition: "", localWorkflows: [:], routingLabels: [])
+            return RemoteOperation(repository: "checkout", name: "folder", directory: "", command: .workflow(invocation)).durationKey
+        }
+        let build = workflow("ci.yml", event: "push", sha: "a")
+        #expect(build == workflow("ci.yml", event: "push", sha: "b"))
+        #expect(build != workflow("other/ci.yml", event: "push", sha: "a"))
+        #expect(build != workflow("ci.yml", event: "pull_request", sha: "a"))
+    }
+
+    @Test func onlyCompletedSuccessfulExecutionsContributeToJobDurations() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let history = RunHistory(root: root)
+        let dashboard = HostPairing(id: UUID(), name: "Dashboard", key: Data())
+        let operation = RemoteOperation(repository: "App", name: "App", directory: "", command: .xcode(.init(.test)))
+        let key = operation.durationKey
+        let manager = UUID(), peer = UUID()
+        let start = Date.now.addingTimeInterval(-600)
+        func run(_ index: Int, seconds: Double, runner: UUID? = nil, code: Int32 = 0, skipped: Bool = false, finished: Bool = true) {
+            var run = HostRun(operation: operation, dashboard: dashboard)
+            let end = start.addingTimeInterval(Double(index))
+            run.startedAt = end.addingTimeInterval(-seconds)
+            run.runnerID = runner
+            history.begin(run)
+            history.record(.operation(.exited(code, workflowSkipped: skipped)), for: run.id, measuring: (key, manager), at: end)
+            if finished { history.record(.operation(.finished()), for: run.id) }
+            else { history.interrupt(run.id) }
+        }
+        run(0, seconds: 100)
+        run(1, seconds: 20)
+        #expect(history.durations.estimates(for: key).seconds[manager] == 60)
+        run(2, seconds: 10)
+        run(3, seconds: 50)
+        run(4, seconds: 30)
+        run(5, seconds: 40)
+        run(6, seconds: 200, code: 1)
+        run(7, seconds: 200, skipped: true)
+        run(8, seconds: 200, finished: false)
+        run(9, seconds: 90, runner: peer)
+        await history.flush()
+        let file = root.appending(path: "JobDurations.json")
+        let samples = try JSONDecoder().decode([JobDurations.Sample].self, from: Data(contentsOf: file))
+        #expect(samples.count == 6)
+        let restored = RunHistory(root: root).durations
+        #expect(restored.estimates(for: key).seconds == [manager: 30, peer: 90])
+        #expect(restored.estimates(at: Date.now.addingTimeInterval(30 * 86400)).ratios.isEmpty)
+    }
+
+    @Test func jobEstimatesUseSharedJobsAndKeepNewMacsInTheRotation() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let host = managedMac(at: root)
+        let manager = host.management.hostID
+        let peer = PairedMac(pairing: HostPairing(id: UUID(), name: "Fast", key: Data()), hostID: UUID())
+        let other = UUID()
+        let durations = host.operations.history.durations
+        let now = Date.now
+        func job(_ name: String) -> JobDurations.Job {
+            .direct(repository: name, directory: "", action: "test", options: [])
+        }
+        func add(_ name: String, _ mac: UUID, _ seconds: Double) {
+            durations.record(.init(job: job(name), mac: mac, startedAt: now.addingTimeInterval(-seconds), exitedAt: now))
+        }
+        add("A", manager, 20)
+        add("A", peer.id, 10)
+        add("B", manager, 40)
+        #expect(durations.estimates(for: job("B")).seconds[peer.id] == 20)
+        add("B", peer.id, 5)
+        add("C", manager, 30)
+        add("C", peer.id, 30)
+        add("D", manager, 60)
+        add("D", other, 90)
+        let estimates = durations.estimates(for: job("B"))
+        #expect(estimates.ratios == [manager: 1, peer.id: 0.5, other: 1.5])
+        #expect(estimates.seconds == [manager: 40, peer.id: 5, other: 37.5])
+        let unknown = durations.estimates(for: job("New"))
+        #expect(unknown.seconds.isEmpty)
+        #expect(unknown.ordered([nil, peer], manager: manager)[0]?.id == peer.id)
+        let newMac = UUID()
+        #expect(unknown.ordered([nil, peer], manager: newMac)[0] == nil)
+        #expect(unknown.ordered([peer, nil], manager: newMac)[0]?.id == peer.id)
+        #expect(host.operations.archiveOrder(peers: [peer], manager: manager)[0]?.id == peer.id)
+        await host.operations.history.flush()
+    }
+
+    @Test func unreadableDurationsRemainIntactWhileNewRunsInformDispatch() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let file = root.appending(path: "JobDurations.json")
+        let unreadable = Data([0xff])
+        try unreadable.write(to: file)
+        let history = RunHistory(root: root)
+        let job = JobDurations.Job.direct(repository: "App", directory: "", action: "build", options: [])
+        let now = Date.now
+        let mac = UUID()
+        history.durations.record(.init(job: job, mac: mac, startedAt: now.addingTimeInterval(-70), exitedAt: now))
+        #expect(await history.report().warning != nil)
+        #expect(try Data(contentsOf: file) == unreadable)
+        #expect(history.durations.estimates(for: job).seconds[mac] == 70)
+    }
+
+    @Test func aDurationWriteFailurePreservesTheRunAndItsMeasurement() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let history = RunHistory(root: root)
+        try FileManager.default.createDirectory(at: root.appending(path: "JobDurations.json"), withIntermediateDirectories: true)
+        let dashboard = HostPairing(id: UUID(), name: "Dashboard", key: Data())
+        let manager = UUID(), runner = UUID()
+        let operation = RemoteOperation(repository: "App", name: "App", directory: "", command: .xcode(.init(.build)))
+        var run = HostRun(operation: operation, dashboard: dashboard)
+        run.startedAt = Date.now.addingTimeInterval(-60)
+        let send = history.trackingDispatch(run, tracksQueue: true, measuring: (operation.durationKey, manager)) { _ in }
+        try await send(.operation(.accepted(checkoutDirectory: "", outputDirectory: "", runner: "Peer")), runner)
+        try await send(.operation(.exited(0)), nil)
+        #expect(history.durations.estimates(for: operation.durationKey).seconds.isEmpty)
+        try await send(.operation(.finished()), nil)
+        let report = await history.report()
+        #expect(report.warning != nil)
+        #expect(report.runs.first?.state == .succeeded)
+        #expect(history.durations.estimates(for: operation.durationKey).seconds[runner] != nil)
+    }
+
+    @Test func aSubmissionWaitsOnlyUntilTheEarliestDeadlineForEachMac() {
+        var waits = RunnerWaits()
+        let queued = Date.now
+        let mac = UUID()
+        func waiting(_ elapsed: Double, seconds: Double? = 190, fastest: Double? = 72) -> Bool {
+            waits.shouldWait(on: mac, seconds: seconds, fastestBusy: fastest, requestedAt: queued, now: queued.addingTimeInterval(elapsed))
+        }
+        #expect(waiting(117))
+        #expect(!waiting(118))
+        #expect(!waiting(119, seconds: 240))
+        waits = RunnerWaits()
+        #expect(waiting(0))
+        #expect(!waiting(1, fastest: nil))
+        #expect(!waiting(2, seconds: 300))
+        let unknown = waits.shouldWait(on: UUID(), seconds: nil, fastestBusy: 72, requestedAt: queued, now: queued)
+        #expect(!unknown)
+    }
+
     @Test func recoveryRetainsAnOlderSubmissionThatWasStillActive() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -7299,6 +7455,177 @@ struct HostPairingTests {
         }
     }
 
+    private func admission(_ operation: RemoteOperation, on manager: PairedMac, at endpoint: NWEndpoint) async throws -> RemoteOperationEvent {
+        try await HostLink.exchange(with: endpoint, key: manager.pairing.symmetricKey, identity: manager.id.uuidString) { link in
+            try await link.send(.operation(.dispatch(operation, allowRuntimeDownload: false)))
+            guard case .operation(.dispatching) = try await link.receive(),
+                  case .operation(let event) = try await link.receive() else { throw HostLinkError.unexpectedReply }
+            return event
+        }
+    }
+
+    private func recordBuilds(_ operation: RemoteOperation, on host: HostSettingsModel, fasterRunner: UUID) {
+        let now = Date.now
+        for (mac, seconds) in [(host.management.hostID, 190.0), (fasterRunner, 72.0)] {
+            host.operations.history.durations.record(.init(job: operation.durationKey, mac: mac,
+                                                           startedAt: now.addingTimeInterval(-seconds), exitedAt: now))
+        }
+    }
+
+    enum FastRunner: CaseIterable, Sendable {
+        case paused, stopping, disconnected, missingRuntime, unavailable, dispatchInProgress, relativeXcode, unknownJob, unknownMac, full
+    }
+
+    private func pairedRunner(_ worker: HostSettingsModel, for host: HostSettingsModel, state: FastRunner,
+                              didRequest: @escaping @Sendable () -> Void = {}) async throws -> (PairedMac, Task<Void, any Error>) {
+        worker.hostState = state == .stopping ? .stopping : .running
+        if state == .paused { worker.setPaused(true) }
+        let mac = try await pair(host.managedMacs, with: worker.management)
+        let runner = try await listener(key: mac.pairing.symmetricKey, identity: mac.id.uuidString) { request, reply, next in
+            switch request {
+            case .settings(.read): try await reply(await worker.answer(.read))
+            case .operation(.monitorSubmission):
+                try await reply(.completed)
+                while case .operation(.keepalive) = try await next() {}
+            case .operation(.startIfAvailable):
+                didRequest()
+                switch state {
+                case .disconnected: throw CancellationError()
+                case .missingRuntime: try await reply(.operation(.needsRuntimeDownload))
+                case .unavailable: try await reply(.operation(.unavailable("Xcode unavailable")))
+                case .dispatchInProgress: try await reply(.operation(.dispatchInProgress))
+                default: try await reply(.operation(.busy))
+                }
+            default: throw HostLinkError.unexpectedReply
+            }
+        }
+        await host.managedMacs.checkStatus(of: mac.id, at: runner.endpoint)
+        return (mac, runner.task)
+    }
+
+    @Test(arguments: FastRunner.allCases.filter { $0 != .full })
+    func onlyAConfirmedFullRunnerCanDelayDispatch(_ state: FastRunner) async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (host, _, shown, endpoint, _) = try await hostAndCheckout(at: root)
+        try await host.pool.configure(maximumConcurrentJobs: 1)
+        let worker = managedMac(at: root.appending(path: "Worker"))
+        let requested = Mutex(false)
+        let (mac, runner) = try await pairedRunner(worker, for: host, state: state) { requested.withLock { $0 = true } }
+        defer { runner.cancel() }
+        let arguments = state == .relativeXcode ? ["--developer-directory=Tools/Xcode"] : []
+        let operation = RemoteOperation(repository: "Project", name: "Project", directory: "",
+                                        command: .xcode(.init(.build, arguments: arguments)),
+                                        submission: .init(id: UUID(), requestedAt: .now))
+        if state == .unknownMac {
+            let now = Date.now
+            host.operations.history.durations.record(.init(job: operation.durationKey, mac: mac.id,
+                                                           startedAt: now.addingTimeInterval(-72), exitedAt: now))
+            // Start the rotation on the runner with a measurement.
+            _ = host.operations.archiveOrder(peers: [mac], manager: host.management.hostID)
+        } else {
+            var measured = operation
+            if state == .unknownJob { measured.command = .xcode(.init(.test)) }
+            recordBuilds(measured, on: host, fasterRunner: mac.id)
+        }
+        let result = try await admission(operation, on: shown, at: endpoint)
+        #expect(requested.withLock { $0 })
+        guard case .accepted(_, _, "Managed") = result else {
+            Issue.record("Expected immediate admission, got \(result)")
+            return
+        }
+        await worker.management.shutDown()
+        await host.managedMacs.shutDown()
+        await host.management.shutDown()
+    }
+
+    @Test func aMissingRuntimeOnOneRunnerDoesNotBypassAWaitForAnother() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (host, _, shown, endpoint, _) = try await hostAndCheckout(at: root)
+        let missing = managedMac(named: "Missing", at: root.appending(path: "Missing"))
+        let full = managedMac(named: "Full", at: root.appending(path: "Full"))
+        let (first, download) = try await pairedRunner(missing, for: host, state: .missingRuntime)
+        defer { download.cancel() }
+        let (second, busy) = try await pairedRunner(full, for: host, state: .full)
+        defer { busy.cancel() }
+        let now = Date.now
+        let submission = RemoteOperation.Submission(id: UUID(), requestedAt: now)
+        let hold = RemoteOperationClient.SubmissionHold()
+        defer { hold.close() }
+        let token = try await hold.connect(submission.id, to: shown, at: endpoint)
+        let arguments = ["--simulator-runtime=com.apple.CoreSimulator.SimRuntime.iOS-27-0",
+                         "--simulator-device-type=com.apple.CoreSimulator.SimDeviceType.iPhone-17"]
+        let operation = RemoteOperation(repository: "Project", name: "Project", directory: "",
+                                        command: .xcode(.init(.test, arguments: arguments)), submission: submission, submissionHold: token)
+        recordBuilds(operation, on: host, fasterRunner: second.id)
+        host.operations.history.durations.record(.init(job: operation.durationKey, mac: first.id,
+                                                       startedAt: now.addingTimeInterval(-50), exitedAt: now))
+        let result = try await admission(operation, on: shown, at: endpoint)
+        guard case .busy = result else {
+            Issue.record("Expected to keep waiting for the full runner, got \(result)")
+            return
+        }
+        await missing.management.shutDown()
+        await full.management.shutDown()
+        await host.managedMacs.shutDown()
+        await host.management.shutDown()
+    }
+
+    @Test(arguments: [false, true])
+    func directRunsPreferTheFastestRunnerWhenIdleOrFull(full: Bool) async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (host, _, shown, endpoint, _) = try await hostAndCheckout(at: root)
+        let worker = managedMac(named: "Fast", at: root.appending(path: "Fast"))
+        worker.storageDidBecomeAvailable(try worker.installation.initializeStorage())
+        host.hostState = .running
+        worker.hostState = .running
+        try await host.pool.configure(maximumConcurrentJobs: 1)
+        try await worker.pool.configure(maximumConcurrentJobs: 1)
+        let paired = try await pair(host.managedMacs, with: worker.management)
+        try await waitUntil { worker.management.managementPort != nil }
+        await host.managedMacs.checkStatus(of: paired.id, at: try local(worker.management.managementPort))
+
+        let submission = RemoteOperation.Submission(id: UUID(), requestedAt: .now)
+        let hold = RemoteOperationClient.SubmissionHold()
+        defer { hold.close() }
+        let token = try await hold.connect(submission.id, to: shown, at: endpoint)
+        let operation = RemoteOperation(repository: "Project", name: "Project", directory: "", command: .xcode(.init(.build)),
+                                        submission: submission, submissionHold: token)
+        recordBuilds(operation, on: host, fasterRunner: paired.id)
+        if full {
+            try await worker.pool.withSlot {
+                let result = try await admission(operation, on: shown, at: endpoint)
+                guard case .busy = result else {
+                    Issue.record("The slower Mac should wait, got \(result)")
+                    return
+                }
+                #expect(try await worker.pool.status()?.waitingJobCount == 1)
+                #expect(try await host.pool.status()?.waitingJobCount == 0)
+                await hold.close()
+                try await waitUntil { try await worker.pool.status()?.waitingJobCount == 0 }
+                var aged = operation
+                aged.submission = .init(id: UUID(), requestedAt: Date.now.addingTimeInterval(-118))
+                aged.submissionHold = nil
+                guard case .accepted(_, _, "Managed") = try await admission(aged, on: shown, at: endpoint) else {
+                    Issue.record("The slower Mac should accept after 118 seconds")
+                    return
+                }
+            }
+            try await waitUntil { try await worker.pool.status()?.waitingJobCount == 0 }
+        } else {
+            let result = try await admission(operation, on: shown, at: endpoint)
+            guard case .accepted(_, _, "Fast") = result else {
+                Issue.record("Expected the faster runner first, got \(result)")
+                return
+            }
+        }
+        await worker.management.shutDown()
+        await host.managedMacs.shutDown()
+        await host.management.shutDown()
+    }
+
     @Test func aManagerDispatchesAnUncommittedCheckoutToItsNextAvailableRunner() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -7484,6 +7811,12 @@ struct HostPairingTests {
         let report = await host.operations.history.report()
         var previous = try #require(report.runs.first { $0.id == job.id })
         #expect(previous.state == .succeeded)
+        let measurements = host.installation.hostRoot.appending(path: "JobDurations.json")
+        let records = try JSONDecoder().decode([JobDurations.Sample].self, from: Data(contentsOf: measurements))
+        // The first run used .start. Only the manager-selected build contributes a measurement.
+        #expect(records.count == 1)
+        #expect(records.first?.mac == host.management.hostID)
+        #expect(records.first?.startedAt == previous.startedAt)
         previous.finishedAt = nil
         previous.state = .running
         previous.exitCode = nil

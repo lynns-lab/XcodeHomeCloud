@@ -46,7 +46,7 @@ struct LocalDistributionService: DistributionService {
         while true {
             var busy = false
             var reasons: [String] = []
-            for mac in settings.operations.archiveOrder(peers: peers.nativeMacs) {
+            for mac in settings.operations.archiveOrder(peers: peers.nativeMacs, manager: settings.management.hostID) {
                 try requireDispatch()
                 if let mac {
                     guard let endpoint = peers.endpoint(for: mac) else {

@@ -41,6 +41,7 @@ final class RemoteOperations {
         var ended = false
         var dispatching = false
         var firstRunnerIndex: Int?
+        var waits = RunnerWaits()
         var environmentRepositoryID: Int?
         var authorizingHold: Hold?
 
@@ -81,7 +82,9 @@ final class RemoteOperations {
     private var pending: [HostRun.ID: (request: Pending, activity: RunActivity)] = [:]
     private var nextRunnerIndex = 0
 
-    func archiveOrder(peers: [PairedMac]) -> [PairedMac?] { runnerOrder(for: nil, peers: peers) }
+    func archiveOrder(peers: [PairedMac], manager: UUID) -> [PairedMac?] {
+        history.durations.estimates().ordered(runnerOrder(for: nil, peers: peers), manager: manager)
+    }
 
     /// nil represents this Mac. Retries keep their turn while a submission waits for capacity.
     fileprivate func runnerOrder(for request: Pending?, peers: [PairedMac]) -> [PairedMac?] {
@@ -1327,6 +1330,24 @@ extension RemoteOperation {
     }
 }
 
+/// A submission never loses eligibility on a Mac it has already tried, even if estimates change.
+struct RunnerWaits {
+    private var deadlines: [UUID: Date] = [:]
+
+    mutating func shouldWait(on mac: UUID, seconds: TimeInterval?, fastestBusy: TimeInterval?,
+                             requestedAt: Date, now: Date = .now) -> Bool {
+        let deadline: Date
+        if let seconds, let fastestBusy, seconds > fastestBusy {
+            deadline = requestedAt.addingTimeInterval(seconds - fastestBusy)
+        } else {
+            deadline = now
+        }
+        let earliest = min(deadlines[mac] ?? deadline, deadline)
+        deadlines[mac] = earliest
+        return now < earliest
+    }
+}
+
 /// Outcomes for which no checkout has been sent and another Mac can still take the job.
 enum HostAvailability: Error {
     case needsRuntimeDownload
@@ -1364,14 +1385,19 @@ extension HostSettingsModel {
                 HostRun(operation: operation, dashboard: $0)
             } : nil
             let send: RunHistory.DispatchReply
+            let estimates: JobDurations.Estimates
             if let run {
-                send = operations.history.trackingDispatch(run, tracksQueue: request != nil, reply: reply)
+                let job = operation.durationKey
+                estimates = operations.history.durations.estimates(for: job)
+                send = operations.history.trackingDispatch(run, tracksQueue: request != nil,
+                                                            measuring: (job, management.hostID), reply: reply)
             } else {
+                estimates = .init()
                 send = { answer, _ in try await reply(answer) }
             }
             do {
                 try await dispatch(operation, from: dashboard, pending: request, activity: activity, includingManagedMacs: includingManagedMacs,
-                                   allowRuntimeDownload: allowRuntimeDownload, next: next, reply: send)
+                                   estimates: estimates, allowRuntimeDownload: allowRuntimeDownload, next: next, reply: send)
                 if request == nil, let run { operations.history.interrupt(run.id) }
             } catch {
                 if let run { operations.history.interrupt(run.id, holding: request?.hold != nil) }
@@ -1390,7 +1416,7 @@ extension HostSettingsModel {
 
     private func dispatch(
         _ operation: RemoteOperation, from dashboard: HostPairing.ID, pending request: RemoteOperations.Pending?, activity: RunActivity,
-        includingManagedMacs: Bool, allowRuntimeDownload: Bool,
+        includingManagedMacs: Bool, estimates: JobDurations.Estimates, allowRuntimeDownload: Bool,
         next: @escaping @Sendable () async throws -> HostLinkRequest,
         reply send: @escaping RunHistory.DispatchReply
     ) async throws {
@@ -1426,8 +1452,18 @@ extension HostSettingsModel {
         }
         let peers = includingManagedMacs ? managedMacs.nativeMacs : []
         operations.forgetRemovedPeers(request, keeping: peers)
-        for runner in operations.runnerOrder(for: request, peers: peers) {
+        let rotation = operations.runnerOrder(for: request, peers: peers)
+        var fastestBusy: TimeInterval?
+        var waitingForFasterRunner = false
+        for runner in estimates.ordered(rotation, manager: management.hostID) {
             try request?.checkWaiting()
+            let id = runner?.id ?? management.hostID
+            let seconds = estimates.seconds[id]
+            if includingManagedMacs, let request, let submission = operation.submission,
+               request.waits.shouldWait(on: id, seconds: seconds, fastestBusy: fastestBusy, requestedAt: submission.requestedAt) {
+                waitingForFasterRunner = true
+                continue
+            }
             if let mac = runner {
                 // The runner knows only its manager's pairing. Keep different dashboards' checkout folders distinct.
                 var routed = RemoteOperation(
@@ -1444,9 +1480,14 @@ extension HostSettingsModel {
                     }
                     continue
                 }
+                var verified = false
                 do {
                     do {
-                        _ = try await managedMacs.synchronizedSettings(of: mac, at: endpoint)
+                        let report = try await managedMacs.synchronizedSettings(of: mac, at: endpoint)
+                        verified = report.hostState == .running && !report.isPaused
+                        if case .xcode(let build) = operation.command {
+                            verified = verified && build.confirmedByBusyReply(from: report, allowRuntimeDownload: allowRuntimeDownload)
+                        }
                         routed.submissionHold = try await operations.retainSubmission(request, on: mac, at: endpoint)
                     } catch let error as HostLinkError where error.isConnectionFailure {
                         throw HostAvailability.retryDispatch(error.localizedDescription)
@@ -1477,6 +1518,7 @@ extension HostSettingsModel {
                     needsDownload = true
                 } catch HostAvailability.busy {
                     busy = true
+                    if verified, fastestBusy == nil { fastestBusy = seconds }
                 } catch HostAvailability.retryDispatch(let reason) {
                     if operations.canRetryDispatch(request, on: mac.id) { busy = true }
                     else {
@@ -1504,16 +1546,18 @@ extension HostSettingsModel {
                 let labels: [String]
                 let workload: RunnerWorkload
                 let workflowXcode: String?
+                let verified: Bool
                 switch operation.command {
                 case .workflow(let workflow):
                     workflowXcode = try jobXcode ?? installation.developerDirectory()?.path
                     (labels, workload) = try await operations.route(for: workflow, jobXcode: workflowXcode)
+                    verified = true
                 case .xcode(let build):
                     labels = []
                     workload = build.workload
                     workflowXcode = nil
-                    try await build.checkDestination(savedXcode: installation.developerDirectory(), jobXcode: jobXcode,
-                                                     allowRuntimeDownload: allowRuntimeDownload)
+                    verified = try await build.checkDestination(savedXcode: installation.developerDirectory(), jobXcode: jobXcode,
+                                                                allowRuntimeDownload: allowRuntimeDownload)
                 }
                 let workloadPool = workload.pool(in: pool)
                 let configuration = try workloadPool.configuration()
@@ -1523,6 +1567,7 @@ extension HostSettingsModel {
                 let admission = configuration == nil ? pool : workloadPool
                 guard let reservation = try await operations.reserve(operation, pending: request, in: admission, workload: workload) else {
                     busy = true
+                    if verified, hostState == .running, !isPaused, fastestBusy == nil { fastestBusy = seconds }
                     continue
                 }
                 selected = (reservation, workload, labels, workflowXcode)
@@ -1581,7 +1626,8 @@ extension HostSettingsModel {
         if needsDownload || busy {
             // A lost reply on this attempt can be retried while its submission hold is alive.
             expectsRetry = true
-            try await reply(.operation(needsDownload ? .needsRuntimeDownload : .busy))
+            // A retry allowing downloads can no longer tell whether a busy peer has the runtime installed.
+            try await reply(.operation(needsDownload && !waitingForFasterRunner ? .needsRuntimeDownload : .busy))
         } else {
             try await reply(.operation(.unavailable(reasons.joined(separator: " "))))
         }
@@ -1670,20 +1716,41 @@ extension XcodeInvocation {
     }
 
     /// The dashboard joins each option to its value, except for empty values, which ArgumentParser reads separately.
-    func checkDestination(savedXcode: URL?, jobXcode: String? = nil, allowRuntimeDownload: Bool) async throws {
+    private func value(_ key: String) -> String? {
         let options = self.options
-        func value(_ key: String) -> String? {
-            for index in options.indices.reversed() {
-                let argument = options[index]
-                if argument.hasPrefix(key) { return String(argument.dropFirst(key.count)) }
-                if argument == key.dropLast(), options.dropFirst(index + 1).first == "" { return "" }
-            }
-            return nil
+        for index in options.indices.reversed() {
+            let argument = options[index]
+            if argument.hasPrefix(key) { return String(argument.dropFirst(key.count)) }
+            if argument == key.dropLast(), options.dropFirst(index + 1).first == "" { return "" }
         }
-        let explicitDirectory = value("--developer-directory=")
+        return nil
+    }
+
+    private func developerDirectory(jobXcode: String?, fallback: String?) -> String? {
+        value("--developer-directory=") ?? value("--environment=DEVELOPER_DIR=") ?? jobXcode ?? fallback
+    }
+
+    // The CLI resolves an explicit path against its checkout, as does a managed Simulator's
+    // DEVELOPER_DIR. For other destinations xcrun interprets an empty environment value itself.
+    private func requiresCheckout(_ developer: String?) -> Bool {
+        guard let developer, !developer.hasPrefix("/") else { return false }
+        return value("--developer-directory=") != nil || value("--simulator-runtime=") != nil || !developer.isEmpty
+    }
+
+    fileprivate func confirmedByBusyReply(from report: HostSettingsReport, allowRuntimeDownload: Bool) -> Bool {
+        if allowRuntimeDownload, value("--simulator-runtime=") != nil { return false }
+        let jobXcode = report.jobOptions?.environment.first { $0.isEnabled && $0.name == "DEVELOPER_DIR" }?.value
+        return !requiresCheckout(developerDirectory(jobXcode: jobXcode, fallback: nil))
+    }
+
+    /// Returns whether the destination is known to be ready before accepting the checkout.
+    @discardableResult
+    func checkDestination(savedXcode: URL?, jobXcode: String? = nil, allowRuntimeDownload: Bool) async throws -> Bool {
         let runtime = value("--simulator-runtime=")
-        let developer = explicitDirectory ?? value("--environment=DEVELOPER_DIR=")
-            ?? jobXcode ?? ProcessInfo.processInfo.environment["DEVELOPER_DIR"] ?? savedXcode?.path(percentEncoded: false)
+        let developer = developerDirectory(jobXcode: jobXcode,
+                                           fallback: ProcessInfo.processInfo.environment["DEVELOPER_DIR"] ?? savedXcode?.path(percentEncoded: false))
+        if requiresCheckout(developer) { return false }
+        var installedDestination = true
         let environment: Subprocess.Environment = developer.map { .inherit.updating(["DEVELOPER_DIR": $0]) } ?? .inherit
         func xcrun(_ arguments: [String]) async throws -> Data {
             let result = try await Subprocess.run(
@@ -1693,10 +1760,6 @@ extension XcodeInvocation {
             guard result.terminationStatus.isSuccess else { throw RemoteOperationFailure(result.standardError) }
             return Data(result.standardOutput)
         }
-        // The CLI resolves an explicit path against its checkout, as does a managed Simulator's
-        // DEVELOPER_DIR. For other destinations xcrun interprets an empty environment value itself.
-        if let developer, !developer.hasPrefix("/"),
-           explicitDirectory != nil || runtime != nil || !developer.isEmpty { return }
         _ = try await xcrun(["--find", "xcodebuild"])
         if let runtime, let type = value("--simulator-device-type=") {
             struct DeviceType: Decodable { let identifier: String }
@@ -1736,6 +1799,7 @@ extension XcodeInvocation {
                     throw RemoteOperationFailure("This Xcode has no \(type) device type.")
                 }
                 guard allowRuntimeDownload else { throw HostAvailability.needsRuntimeDownload }
+                installedDestination = false
             }
         }
         struct Device: Decodable {
@@ -1819,5 +1883,49 @@ extension XcodeInvocation {
                     && fields["OS"].map { $0 == "latest" || device.operatingSystemVersion?.split(separator: " ").first.map(String.init) == $0 } != false
             }) else { throw RemoteOperationFailure("No available destination matching \(specifier).") }
         }
+        return installedDestination
+    }
+}
+
+extension RemoteOperation {
+    var durationKey: JobDurations.Job {
+        switch command {
+        case .xcode(let build):
+            return .direct(repository: githubRepository?.lowercased() ?? repository, directory: directory,
+                           action: build.action.rawValue, options: build.durationOptions)
+        case .workflow(let workflow):
+            // A detached checkout can have the revision itself as its ref.
+            let ref = workflow.ref == workflow.sha ? "" : workflow.ref
+            return .direct(repository: workflow.repository.lowercased(), directory: "", action: "workflow",
+                           options: [workflow.file, workflow.event, ref, workflow.base])
+        }
+    }
+}
+
+extension XcodeInvocation {
+    /// Keep only the selectors for the work. In particular, never persist the command or its environment.
+    fileprivate var durationOptions: [String] {
+        let selectors = ["--workspace=", "--project=", "--package=", "--scheme=", "--xcconfig=",
+                         "--simulator-runtime=", "--simulator-device-type=", "--destination="]
+        var result = selectors.compactMap { key in value(key).map { key + $0 } }
+        if options.contains("--fresh-simulator") { result.append("--fresh-simulator") }
+        for option in options where option.hasPrefix("--only-testing=") || option.hasPrefix("--skip-testing=") {
+            result.append(String(option.dropFirst()))
+        }
+        let forwarded = additionalArguments
+        result += RunnerWorkload.forwardedDestinations(in: forwarded).map { "-destination=" + $0 }
+        let names: Set<String> = ["-configuration", "-testPlan", "-only-testing", "-skip-testing",
+                                  "-only-test-configuration", "-skip-test-configuration", "-sdk", "-arch", "-test-iterations"]
+        var arguments = forwarded[...]
+        while let argument = arguments.popFirst() {
+            if names.contains(argument), let value = arguments.popFirst() {
+                result.append(argument + "=" + value)
+            } else if argument.hasPrefix("-only-testing:") || argument.hasPrefix("-skip-testing:") {
+                result.append(argument.replacing(":", with: "=", maxReplacements: 1))
+            } else if let separator = argument.firstIndex(of: "="), names.contains(String(argument[..<separator])) {
+                result.append(argument)
+            }
+        }
+        return result.sorted()
     }
 }
