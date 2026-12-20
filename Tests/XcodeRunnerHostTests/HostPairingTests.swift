@@ -4020,6 +4020,19 @@ struct HostPairingTests {
         #expect(try GitHubHostConfiguration.load(from: record).viewOnly.contains(organizationRepository.id))
         #expect(host.github.selectedPublicRepositories == [publicRepo])
 
+        // A rejected second scope must not leave the acknowledged first edit in the draft.
+        let remove = RepositoryEdits(scope: .privateRunners, login: "owner", added: [], removed: [privateRepo.id])
+        let stale = RepositoryEdits(scope: .other, login: "owner", added: [], removed: [publicRepo.id])
+        native.selection.remove(privateRepo.id)
+        await dashboard.applyRepositorySelection([remove, stale], of: shown.id)
+        #expect(settings.githubError?.contains("Private repository changes were saved") == true)
+        #expect(!native.hasEdits)
+        #expect(host.github.savedRepositoryIDs == [repository.id, organizationRepository.id, publicRepo.id])
+        await dashboard.checkStatus(of: shown.id, at: endpoint)
+        native.selection.insert(privateRepo.id)
+        native.save()
+        try await waitUntil { !native.isSaving && !host.github.isSavingSelection }
+
         #expect(panes.general.accountErrors.isEmpty)
         panes.general.signOut(confirmedLogin: "previous-account")
         try await waitUntil { panes.general.accountErrors.first?.contains("account changed") == true }

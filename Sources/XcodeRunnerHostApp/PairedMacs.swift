@@ -1678,6 +1678,7 @@ final class PairedMacs: MacList {
         }
         // The manager acknowledges each scope before it finishes registering runners. On one connection
         // it finishes that work before reading the next edit. Keep each acknowledgment if a later edit fails.
+        var savedPrivateSelection = false
         await changeGitHub(of: id) { mac, settings in
             guard let endpoint = endpoints[id] else { throw notFound(mac) }
             if let mismatch = advertisedMismatches[id] { throw HostLinkError.incompatible(mismatch) }
@@ -1687,8 +1688,12 @@ final class PairedMacs: MacList {
                 for edit in edits {
                     let report = try await link.request(.github(.editRepositories(edit))).githubReport()
                     settings.show(report)
+                    if edit.scope == .privateRunners { savedPrivateSelection = true }
                 }
             }
+        }
+        if savedPrivateSelection, let settings = settings[id], let error = settings.githubError {
+            settings.githubError = "Private repository changes were saved. Check Other Repositories. \(error)"
         }
     }
 

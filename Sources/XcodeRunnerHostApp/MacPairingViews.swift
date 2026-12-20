@@ -1,5 +1,19 @@
 import SwiftUI
 
+/// A problem can appear or clear without inserting a row above the controls.
+struct GeneralSectionHeader: View {
+    let title: LocalizedStringKey
+    let messages: [String]
+
+    var body: some View {
+        LabeledContent {
+            if let first = messages.first { StatusDetails(title: first, messages: messages) }
+        } label: {
+            Text(title).bold()
+        }
+    }
+}
+
 /// Turning off Manager starts a pairing window. Turning it back on cancels the wait
 /// or asks for confirmation before ending an existing pairing.
 @MainActor
@@ -29,11 +43,8 @@ struct MacRoleRows: View {
             Text("Remove \(managedMacCount == 1 ? "the managed runner" : "all \(managedMacCount) managed runners") before turning off Manager.")
                 .font(.callout).foregroundStyle(.secondary)
         }
-        PairingMessages(management: management, role: .manager)
-        if let message = service.managedMacs.pairingMessage { ErrorText(message) }
         Toggle("Runner", isOn: Binding(get: { isRunner }, set: { service.setPaused(!$0) }))
             .accessibilityIdentifier("runner-role")
-        if let error = service.pauseError { ErrorText(error) }
     }
 
     private func setHost(_ isHost: Bool) {
@@ -55,7 +66,7 @@ struct HostDashboardsSection: View {
     @State private var removing: HostPairing?
 
     var body: some View {
-        Section("Dashboards") {
+        Section {
             ForEach(management.dashboards) { dashboard in
                 LabeledContent(dashboard.name) {
                     if let mismatch = management.versionMismatches[dashboard.id] {
@@ -79,7 +90,10 @@ struct HostDashboardsSection: View {
                     allow
                 }
             }
-            PairingMessages(management: management, role: .dashboard)
+        } header: {
+            GeneralSectionHeader(title: "Dashboards", messages: [
+                management.pairingMessage(for: .dashboard), management.errorMessage(for: .dashboard)
+            ].compactMap { $0 })
         }
         .confirmationDialog(
             "Remove \(removing?.name ?? "the dashboard")?",
@@ -89,18 +103,6 @@ struct HostDashboardsSection: View {
         } message: { dashboard in
             Text(management.removalConsequence(of: dashboard))
         }
-    }
-}
-
-private struct PairingMessages: View {
-    let management: HostManagement
-    let role: PairingRole
-
-    var body: some View {
-        if let message = management.pairingMessage(for: role) {
-            Text(message).font(.callout).foregroundStyle(.secondary)
-        }
-        if let error = management.errorMessage(for: role) { ErrorText(error) }
     }
 }
 

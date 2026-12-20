@@ -337,8 +337,7 @@ final class MacPaneModel: PaneSaving {
     }
 
     var canEditPublicStorage: Bool {
-        guard let vm = publicVM, let storage = vm.details?.storage else { return false }
-        return vm.target != nil && vm.state != .offline && storage.pending == nil && !savingPublicStorage && !isChangingPause && !changingVMCount
+        publicVM != nil && showsSave && !savingPublicStorage && !isChangingPause && !changingVMCount
     }
 
     var saveProgress: (completed: Int, total: Int)? { savingPublicStorage ? (0, 1) : draft?.save.progress }

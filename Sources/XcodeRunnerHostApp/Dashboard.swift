@@ -639,6 +639,8 @@ final class DashboardWindowModel {
         switch shownPane {
         case .runs, .settings(.runners):
             messages.append(browser.report?.warning)
+        case .settings(.general):
+            messages += manager.localSettings?.managedMacs.settingsSyncErrors() ?? []
         case .settings(.mac):
             messages.append(panes.mac.activityError)
         case .settings(.managedMac(let id)):

@@ -80,17 +80,15 @@ struct OverviewView: View {
                 }
                 .disabled(model.connection != nil)
             }
-            if let errors = model.manager.localSettings?.managedMacs.settingsSyncErrors(), !errors.isEmpty {
-                Section { ForEach(errors, id: \.self) { ErrorText($0) } }
-            }
         }
         .formStyle(.grouped)
     }
 
     private var thisMac: some View {
         let pairing = window.pairing
-        return Section("This Mac") {
-            if let service = window.service {
+        let service = window.service
+        return Section {
+            if let service {
                 MacRoleRows(service: service)
             }
             if let login = window.login {
@@ -99,7 +97,7 @@ struct OverviewView: View {
             }
             let grant = pairing.grantedHost
             let host = pairing.dashboardHost
-            if let management = window.service?.management, let manager = management.manager {
+            if let management = service?.management, let manager = management.manager {
                 LabeledContent("Managed by") {
                     Text(manager.name)
                     if let mismatch = management.versionMismatches[manager.id] {
@@ -107,11 +105,13 @@ struct OverviewView: View {
                             "\(mismatch.explanation(of: manager.name, for: .thisMac)) Until then, \(manager.name) cannot manage this Mac."
                         ])
                     }
-                    if let grant, window.manager?.remoteHost?.hostID != grant.hostID {
-                        Button("Show Group") { window.showGroup() }
-                    }
                     if let host, host.hostID == grant?.hostID {
+                        if window.manager?.pairingID != host.id {
+                            Button("Show Group") { window.showPairedHost() }
+                        }
                         DisconnectHostMenu(pairing: pairing)
+                    } else if let grant, window.manager?.remoteHost?.hostID != grant.hostID {
+                        Button("Show Group") { window.showGroup() }
                     }
                 }
             }
@@ -119,7 +119,7 @@ struct OverviewView: View {
                 LabeledContent(host.name) {
                     if window.manager?.pairingID != host.id {
                         Button("Show Group") { window.showPairedHost() }
-                    } else if window.service != nil, grant == nil {
+                    } else if service != nil, grant == nil {
                         Button("Show This Mac Only") { window.showThisMac() }
                     }
                     DisconnectHostMenu(pairing: pairing)
@@ -128,7 +128,11 @@ struct OverviewView: View {
                 Text(recovery)
                 DisconnectHostMenu(pairing: pairing)
             }
-            if let message = pairing.pairingMessage { ErrorText(message) }
+        } header: {
+            GeneralSectionHeader(title: "This Mac", messages: [
+                service?.management.pairingMessage(for: .manager), service?.management.errorMessage(for: .manager),
+                service?.managedMacs.pairingMessage, service?.pauseError, pairing.pairingMessage
+            ].compactMap { $0 })
         }
     }
 
@@ -183,11 +187,7 @@ struct OverviewView: View {
             }
             .disabled(model.connection != nil || model.manager.isWaitingForGitHub)
         } header: {
-            LabeledContent("GitHub") {
-                if !model.accountErrors.isEmpty {
-                    StatusDetails(title: "Account error", messages: model.accountErrors)
-                }
-            }
+            GeneralSectionHeader(title: "GitHub", messages: model.accountErrors)
         }
     }
 
