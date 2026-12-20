@@ -620,13 +620,8 @@ final class HostManagement {
         return [work.message(), pairing].compactMap { $0 }.joined(separator: " ")
     }
 
-    private var hasRunnerDashboards: Bool {
+    var hasRunnerDashboards: Bool {
         manager == nil && settings?.managedMacs.runnerDashboards.isEmpty == false
-    }
-
-    var dashboardLabel: String {
-        if !dashboards.isEmpty { return "Add another dashboard" }
-        return hasRunnerDashboards ? "Shown on runners this Mac manages" : "Not shown on another Mac"
     }
 
     func removalConsequence(of dashboard: HostPairing) -> String {

@@ -35,15 +35,18 @@ struct OverviewView: View {
 
     private var settings: some View {
         Form {
+            if let github = model.github, window != nil || github.managerName != nil || github.accountLogin == nil {
+                account(github).disabled(model.connection != nil || model.manager.isWaitingForGitHub)
+            }
             if let window {
+                if let service = window.service {
+                    HostDashboardsSection(management: service.management)
+                }
                 thisMac(window)
             }
             Group {
                 if let github = model.github {
-                    let showsAccount = model.scope == .other || github.managerName != nil || github.accountLogin == nil
-                    if showsAccount {
-                        account(github).disabled(model.manager.isWaitingForGitHub)
-                    }
+                    let showsAccount = window != nil || github.managerName != nil || github.accountLogin == nil
                     if let error = github.configurationReadError {
                         Section {
                             ErrorText("Cannot save your repository selection. \(error)")
@@ -85,43 +88,34 @@ struct OverviewView: View {
         }
     }
 
-    @ViewBuilder
     private func thisMac(_ window: DashboardWindowModel) -> some View {
-        if let service = window.service {
-            MacRolesSection(service: service)
-            HostDashboardsSection(management: service.management)
-            let pairing = window.pairing
-            if !pairing.macs.isEmpty || pairing.pairingMessage != nil || (pairing.grantedHost != nil && !window.showingPairedHost) {
-                Section("Dashboard on This Mac") {
-                    if let grant = pairing.grantedHost, window.manager?.remoteHost?.hostID != grant.hostID {
-                        LabeledContent(grant.name) { Button("Show Group") { window.showGroup() } }
-                    }
-                    if let host = pairing.dashboardHost {
-                        LabeledContent(host.name) {
-                            if window.manager?.pairingID != host.id {
-                                Button("Show Group") { window.showPairedHost() }
-                            } else if pairing.grantedHost == nil {
-                                Button("Show This Mac Only") { window.showThisMac() }
-                            }
-                        }
-                    }
-                    if let recovery = pairing.legacyHostMessage { Text(recovery) }
-                    if let message = pairing.managedHostPairingMessage { Text(message) }
-                    if !pairing.macs.isEmpty {
-                        DisconnectHostMenu(pairing: pairing)
-                    }
-                    if let message = pairing.pairingMessage { ErrorText(message) }
-                }
+        let pairing = window.pairing
+        return Section("This Mac") {
+            if let service = window.service {
+                MacRoleRows(service: service)
             }
-        }
-        if let login = window.login {
-            Section("Dashboard on This Mac") {
+            if let login = window.login {
+                if let setup = login.setup { ThisMacSetupRow(setup: setup, window: window) }
                 DashboardLoginToggle(login: login)
-                if let message = window.pairing.pairingMessage { ErrorText(message) }
             }
-            if let setup = login.setup {
-                ThisMacSection(setup: setup, window: window)
+            if let grant = pairing.grantedHost, window.manager?.remoteHost?.hostID != grant.hostID {
+                LabeledContent(grant.name) { Button("Show Group") { window.showGroup() } }
             }
+            if let host = pairing.dashboardHost {
+                LabeledContent(host.name) {
+                    if window.manager?.pairingID != host.id {
+                        Button("Show Group") { window.showPairedHost() }
+                    } else if window.service != nil, pairing.grantedHost == nil {
+                        Button("Show This Mac Only") { window.showThisMac() }
+                    }
+                    DisconnectHostMenu(pairing: pairing)
+                }
+            } else if let recovery = pairing.legacyHostMessage {
+                Text(recovery)
+                DisconnectHostMenu(pairing: pairing)
+            }
+            if let message = pairing.managedHostPairingMessage { Text(message) }
+            if let message = pairing.pairingMessage { ErrorText(message) }
         }
     }
 
@@ -133,10 +127,6 @@ struct OverviewView: View {
     /// Only the manager needs to sign in.
     private func account(_ github: GitHubReport) -> some View {
         Section {
-            if let manager = github.managerName {
-                Text("\(manager) registers runners on \(model.manager.mac.object) for the repositories you select on the manager.")
-                    .foregroundStyle(.secondary)
-            }
             if let login = github.accountLogin {
                 LabeledContent("Connected account") {
                     HStack {
@@ -176,8 +166,6 @@ struct OverviewView: View {
                 }
                 Button("Cancel") { model.manager.cancelSignIn() }
             } else if github.hasRestored, github.managerName == nil {
-                Text("Connect GitHub to register runners for your repositories. The sign-in is saved in \(model.manager.mac.possessive) Keychain.")
-                    .foregroundStyle(.secondary)
                 Button("Connect GitHub…") { model.manager.signIn() }
                     .disabled(github.isBusy)
                     .accessibilityIdentifier("github-sign-in")

@@ -154,7 +154,6 @@ struct DashboardLoginToggle: View {
 
     var body: some View {
         Toggle("Open dashboard at login", isOn: Binding(get: { login.enabled }, set: login.changeOpenAtLogin))
-            .onAppear { login.refreshLoginItem() }
     }
 }
 
@@ -592,6 +591,7 @@ final class DashboardWindowModel {
 
     func start() {
         guard windowObservation == nil else { return }
+        login?.refreshLoginItem()
         if pairing.dashboardUpdates == nil {
             managerSettings.poll { [weak self, pairing] in
                 if let host = self?.manager?.remoteHost ?? pairing.dashboardHost { await pairing.refresh(host.id) }

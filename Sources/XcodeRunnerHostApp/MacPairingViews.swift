@@ -3,7 +3,7 @@ import SwiftUI
 /// Turning off Manager starts a pairing window. Turning it back on cancels the wait
 /// or asks for confirmation before ending an existing pairing.
 @MainActor
-struct MacRolesSection: View {
+struct MacRoleRows: View {
     let service: HostSettingsModel
     private var management: HostManagement { service.management }
     private var canStopHosting: Bool { service.canAllowManagement && management.pairingWindow == nil }
@@ -13,55 +13,36 @@ struct MacRolesSection: View {
         let isHost = management.manager == nil && management.pairingWindow?.role != .manager
         let isRunner = !service.isPaused
         let managedMacCount = service.managedMacs.macs.count
-        Section {
-            Toggle(isOn: Binding(get: { isHost }, set: setHost)) {
-                Text("Manager")
-                Text("Signs in to GitHub, registers runners, and assigns runs to them.")
-            }
-            // Remove all managed runners before turning off Manager.
+        Toggle("Manager", isOn: Binding(get: { isHost }, set: setHost))
             .disabled(management.isStoppingManagement || (isHost && !canStopHosting))
             .accessibilityIdentifier("host-role")
-            if let manager = management.manager {
-                LabeledContent("Managed by") {
-                    Text(manager.name)
-                    if let mismatch = management.versionMismatches[manager.id] {
-                        StatusDetails(title: "Update required", messages: [
-                            "\(mismatch.explanation(of: manager.name, for: .thisMac)) Until then, \(manager.name) cannot manage this Mac."
-                        ])
-                    }
-                }
-            } else if let window = management.pairingWindow, window.role == .manager {
-                PairingWindowRows(management: management, window: window)
-            } else {
-                if managedMacCount > 0 {
-                    Text("Remove \(managedMacCount == 1 ? "the managed runner" : "all \(managedMacCount) managed runners") before turning off Manager.")
-                        .font(.callout).foregroundStyle(.secondary)
+            .confirmationDialog(
+                "Stop management by \(management.manager?.name ?? "the manager")?", isPresented: $isConfirmingStop
+            ) {
+                Button("Stop Management", role: .destructive) { Task { await management.stopManagement() } }
+            } message: {
+                Text(management.stopManagementConsequence)
+            }
+        if let manager = management.manager {
+            LabeledContent("Managed by") {
+                Text(manager.name)
+                if let mismatch = management.versionMismatches[manager.id] {
+                    StatusDetails(title: "Update required", messages: [
+                        "\(mismatch.explanation(of: manager.name, for: .thisMac)) Until then, \(manager.name) cannot manage this Mac."
+                    ])
                 }
             }
-            PairingMessages(management: management, role: .manager)
-            if let message = service.managedMacs.pairingMessage { ErrorText(message) }
-            Toggle(isOn: Binding(get: { isRunner }, set: { service.setPaused(!$0) })) {
-                Text("Runner")
-                Text("Runs jobs on this Mac.")
-            }
+        } else if let window = management.pairingWindow, window.role == .manager {
+            PairingWindowRows(management: management, window: window)
+        } else if managedMacCount > 0 {
+            Text("Remove \(managedMacCount == 1 ? "the managed runner" : "all \(managedMacCount) managed runners") before turning off Manager.")
+                .font(.callout).foregroundStyle(.secondary)
+        }
+        PairingMessages(management: management, role: .manager)
+        if let message = service.managedMacs.pairingMessage { ErrorText(message) }
+        Toggle("Runner", isOn: Binding(get: { isRunner }, set: { service.setPaused(!$0) }))
             .accessibilityIdentifier("runner-role")
-            if !isRunner {
-                Text("This Mac is paused. Runner services stop when their jobs finish. Runners stay registered and appear offline on GitHub.")
-                    .font(.callout).foregroundStyle(.secondary)
-            }
-            if let error = service.pauseError { ErrorText(error) }
-        } header: {
-            Text("This Mac · Roles")
-        } footer: {
-            Text("This Mac can be both a manager and a runner. Turning off Manager lets you pair this Mac with a manager on the same local network. Each Mac saves the pairing in its Keychain.")
-        }
-        .confirmationDialog(
-            "Stop management by \(management.manager?.name ?? "the manager")?", isPresented: $isConfirmingStop
-        ) {
-            Button("Stop Management", role: .destructive) { Task { await management.stopManagement() } }
-        } message: {
-            Text(management.stopManagementConsequence)
-        }
+        if let error = service.pauseError { ErrorText(error) }
     }
 
     private func setHost(_ isHost: Bool) {
@@ -83,7 +64,7 @@ struct HostDashboardsSection: View {
     @State private var removing: HostPairing?
 
     var body: some View {
-        Section {
+        Section("Dashboards") {
             ForEach(management.dashboards) { dashboard in
                 LabeledContent(dashboard.name) {
                     if let mismatch = management.versionMismatches[dashboard.id] {
@@ -98,19 +79,16 @@ struct HostDashboardsSection: View {
             if let window = management.pairingWindow, window.role == .dashboard {
                 PairingWindowRows(management: management, window: window)
             } else {
-                LabeledContent {
-                    Button("Allow Dashboard…") { management.allowDashboard() }
-                        .disabled(management.pairingWindow != nil)
-                        .accessibilityIdentifier("allow-dashboard")
-                } label: {
-                    Text(management.dashboardLabel)
+                let allow = Button("Allow Dashboard…") { management.allowDashboard() }
+                    .disabled(management.pairingWindow != nil)
+                    .accessibilityIdentifier("allow-dashboard")
+                if management.hasRunnerDashboards {
+                    LabeledContent("Shown on runners this Mac manages") { allow }
+                } else {
+                    allow
                 }
             }
             PairingMessages(management: management, role: .dashboard)
-        } header: {
-            Text("Dashboards")
-        } footer: {
-            Text("A paired dashboard can show this Mac and change its settings without signing in to GitHub or registering runners.")
         }
         .confirmationDialog(
             "Remove \(removing?.name ?? "the dashboard")?",

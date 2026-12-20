@@ -1302,10 +1302,11 @@ struct HostPairingTests {
         window.showPairedHost()
         #expect(window.manager?.remoteHost == old)
         #expect((window.panes?.localRunner != nil) == sameManager)
-        #expect(pairedHost.management.dashboardLabel == "Add another dashboard")
+        #expect(pairedHost.management.dashboards.map(\.id) == [old.id])
         await dashboard.remove(old.id)
         try await waitUntil { window.manager?.remoteHost == grant }
-        #expect(pairedHost.management.dashboardLabel == (sameManager ? "Shown on runners this Mac manages" : "Not shown on another Mac"))
+        #expect(pairedHost.management.dashboards.isEmpty)
+        #expect(pairedHost.management.hasRunnerDashboards == sameManager)
         #expect(runner.management.grantedHost == grant && dashboard.dashboardHost == nil)
         #expect(dashboard.managedHostPairingMessage == nil)
         #expect(host.authorizesDashboard(grant.id))
