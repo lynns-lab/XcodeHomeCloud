@@ -180,7 +180,7 @@ struct RunnerActivity {
 
         func checkStorage(_ name: String, freeBytes: Int64?) {
             // Leave room for a compiler cache the size of the public VM's 16G cache disk.
-            guard let freeBytes, freeBytes < 16_000_000_000 else { return }
+            guard let freeBytes, freeBytes < RunnerStorageSample.lowSpaceBytes else { return }
             let free = freeBytes.formatted(.byteCount(style: .decimal, spellsOutZero: false))
             warnings.append("\(name) is low on space (\(free) free). Remove unused files.")
         }

@@ -15,8 +15,7 @@ struct HostInstallationTests {
         defer { try? FileManager.default.removeItem(at: root) }
         let installation = HostInstallation(homeDirectory: root.appending(path: "Home"))
         let storage = try installation.initializeStorage(at: root.appending(path: "Job data"))
-        let budget = 128 * 1024
-        let store = CompilerStore(storage: storage, quota: Int64(budget))
+        let store = CompilerStore(storage: storage)
         let scope = CompilerScope(repository: 3, owner: 2, isPublic: true)
         var object = CompilerObject()
         object.blob.data = Data("compiler result".utf8)
@@ -68,32 +67,56 @@ struct HostInstallationTests {
         for isolated in [other, .init(repository: 5, owner: 2, isPublic: true), .init(repository: 3, owner: 4, isPublic: true)] {
             #expect(try await store.read(action, in: isolated) == nil)
         }
-        let neighbor = CompilerScope(repository: 4, owner: 2, isPublic: false)
-        try await store.commit([action: value, key: bytes], expecting: manifest, in: neighbor)
-        object.blob.data = Data(repeating: 1, count: budget + 1)
-        let oversized = try object.serializedData()
-        let bigKey = CacheKey(.object, hashing: oversized)
-        try await store.commit([bigKey: oversized], expecting: [bigKey], in: other)
-        #expect(try await store.read(bigKey, in: other) == nil)
-        #expect(try await store.read(action, in: other) == nil)
-        #expect(try await store.read(action, in: neighbor) == value)
         #expect(try await store.read(action, in: scope) == value)
-        // These payloads fit the logical budget, but overflow it once stored in B-tree pages.
-        var small: [CacheKey: Data] = [:]
-        for index in 0..<115 {
-            object.blob.data = Data(repeating: UInt8(index), count: 1024)
-            let blob = try object.serializedData()
-            small[CacheKey(.object, hashing: blob)] = blob
-        }
-        try await store.commit(small, expecting: Set(small.keys), in: scope)
-        let file = storage.compilationCacheDirectory.appending(path: "Shared/Public/Entries.sqlite")
-        let allocated = try #require(file.resourceValues(forKeys: [.fileSizeKey]).fileSize)
-        #expect(allocated <= budget)
         try FileManager.default.moveItem(at: storage.directory, to: root.appending(component: "Moved"))
         await #expect(throws: (any Error).self) {
             try await store.commit([key: bytes], expecting: [key], in: scope)
         }
         #expect(!FileManager.default.fileExists(atPath: storage.directory.path))
+    }
+
+    @Test func lowSpaceReclaimsOnlyOldSharedRepositoriesUntilSpaceRecovers() async throws {
+        let files = FileManager.default
+        let root = URL.temporaryDirectory.appending(component: UUID().uuidString)
+        defer { try? files.removeItem(at: root) }
+        let storage = try HostInstallation(homeDirectory: root.appending(path: "Home"))
+            .initializeStorage(at: root.appending(path: "Jobs"))
+        let old = CompilerScope(repository: 1, owner: 2, isPublic: true)
+        let recent = CompilerScope(repository: 1, owner: 2, isPublic: false)
+        let directory = storage.compilationCacheDirectory
+        let oldDatabase = directory.appending(path: "Shared/Public/\(old.filename)")
+        let local = directory.appending(component: "1")
+        let low = Mutex(false)
+        let store = CompilerStore(storage: storage) { _ in
+            let underPressure = low.withLock { $0 } && FileManager.default.fileExists(atPath: oldDatabase.path)
+            return RunnerStorageSample.lowSpaceBytes - (underPressure ? 1 : 0)
+        }
+        var object = CompilerObject()
+        object.blob.data = Data("compiler output".utf8)
+        let data = try object.serializedData()
+        let key = CacheKey(.object, hashing: data)
+        for scope in [old, recent] {
+            try await store.commit([key: data], expecting: [key], in: scope)
+        }
+        try files.createDirectory(at: local, withIntermediateDirectories: true)
+        let unrelated = oldDatabase.deletingLastPathComponent().appending(component: "3-4.sqlite")
+        try Data("unrelated".utf8).write(to: unrelated)
+        try await store.cleanIfNeeded()
+        #expect(try await store.read(key, in: old) == data)
+        #expect(try await store.read(key, in: recent) == data)
+        low.withLock { $0 = true }
+        await #expect(throws: POSIXError.self) {
+            try await store.commit([key: data], expecting: [key], in: recent)
+        }
+        try await store.cleanIfNeeded()
+        #expect(files.fileExists(atPath: oldDatabase.path))
+        try await store.cleanIfNeeded(at: Date().addingTimeInterval(SharedCompilerCache.batchInterval + 1))
+        #expect(try await store.read(key, in: old) == nil)
+        #expect(try await store.read(key, in: recent) == data)
+        #expect(files.fileExists(atPath: local.path))
+        #expect(try Data(contentsOf: unrelated) == Data("unrelated".utf8))
+        try await store.commit([key: data], expecting: [key], in: old)
+        #expect(try await store.read(key, in: old) == data)
     }
 
     @Test func linkedCacheRootsCanRepairAnInvalidObject() async throws {
@@ -119,7 +142,7 @@ struct HostInstallationTests {
         lookup.entries = ["value": key.digest]
         try await store.commit([key: data, action: try lookup.serializedData()], expecting: [key, action], in: scope)
         var connection: OpaquePointer?
-        try #require(sqlite3_open(cache.appending(path: "Shared/Public/Entries.sqlite").path, &connection) == SQLITE_OK)
+        try #require(sqlite3_open(cache.appending(path: "Shared/Public/\(scope.filename)").path, &connection) == SQLITE_OK)
         defer { sqlite3_close(connection) }
         try #require(sqlite3_exec(connection, "UPDATE entries SET payload=X'01' WHERE kind=1", nil, nil, nil) == SQLITE_OK)
         #expect(try await store.read(key, in: scope) == nil)

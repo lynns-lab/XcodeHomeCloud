@@ -227,6 +227,7 @@ actor CompilerJobSession {
 final class SharedCompilerCache {
     nonisolated static let log = Logger(subsystem: "lynnpd.xcodehomerunner", category: "Shared compiler cache")
     nonisolated static let entryLimit = 100_000
+    nonisolated static let batchInterval: TimeInterval = 600
     nonisolated static let batchLimit = 256 * 1024 * 1024
     private weak var settings: HostSettingsModel?
     private let dedicatedManager: HostPairing?
@@ -251,6 +252,13 @@ final class SharedCompilerCache {
 
     init(manager: HostPairing) { dedicatedManager = manager }
     func attach(_ storage: HostInstallation.Storage) { store = CompilerStore(storage: storage) }
+
+    func cleanIfNeeded() async {
+        guard let settings, settings.management.manager == nil, let store else { return }
+        do { try await store.cleanIfNeeded() }
+        catch is CancellationError { }
+        catch { Self.log.notice("Could not check free space for the shared compiler cache.") }
+    }
 
     private func accepts(_ scope: CompilerScope) -> Bool {
         guard let settings, settings.management.manager == nil else { return false }
@@ -376,38 +384,37 @@ final class SharedCompilerCache {
 
     private func enqueue(_ scope: CompilerScope, manager: HostPairing?, job: CompilerJobID, values: [CacheKey: Data]) {
         guard currentManager == manager else { return }
-        let size = values.reduce(0) { $0 + $1.key.digest.count + $1.value.count }
-        if queuedBytes + size > Self.batchLimit {
+        // Different payloads for one action need separate offers until both jobs are verified.
+        func destination() -> (index: Int, added: Int) {
+            for (index, batch) in queue.enumerated() where batch.manager == manager && batch.scope == scope {
+                guard CompilerManifest.fits(batch.manifests, adding: values.count) else { continue }
+                var added = 0
+                let compatible = values.allSatisfy { key, value in
+                    if let existing = batch.values[key] { return existing == value }
+                    added += key.digest.count + value.count
+                    return true
+                }
+                if compatible { return (index, added) }
+            }
+            return (queue.count, values.reduce(0) { $0 + $1.key.digest.count + $1.value.count })
+        }
+        var target = destination()
+        if queuedBytes + target.added > Self.batchLimit {
             flush()
-            guard queuedBytes + size <= Self.batchLimit else {
+            target = destination()
+            guard queuedBytes + target.added <= Self.batchLimit else {
                 Self.log.notice("Compiler cache upload queue is full. Skipped one job.")
                 return
             }
         }
-        // A conflict needs a separate offer. Either job may fail verification independently.
-        let index: Int
-        if let compatible = queue.firstIndex(where: { batch in
-            batch.manager == manager && batch.scope == scope &&
-                CompilerManifest.fits(batch.manifests, adding: values.count) &&
-                values.allSatisfy { key, value in
-                    guard let existing = batch.values[key] else { return true }
-                    return existing == value
-                }
-        }) {
-            index = compatible
-        } else {
-            index = queue.count
-            queue.append(.init(manager: manager, scope: scope))
-        }
-        queue[index].manifests.append(.init(job: job, keys: Set(values.keys)))
-        for (key, value) in values where queue[index].values[key] == nil {
-            queue[index].values[key] = value
-            queuedBytes += key.digest.count + value.count
-        }
+        if target.index == queue.count { queue.append(.init(manager: manager, scope: scope)) }
+        queue[target.index].manifests.append(.init(job: job, keys: Set(values.keys)))
+        queue[target.index].values.merge(values) { existing, _ in existing }
+        queuedBytes += target.added
         if queuedBytes >= Self.batchLimit { flush() }
         else if timer == nil {
             timer = Task { [weak self] in
-                do { try await Task.sleep(for: .seconds(600)) } catch { return }
+                do { try await Task.sleep(for: .seconds(Self.batchInterval)) } catch { return }
                 self?.timer = nil
                 self?.flush()
             }

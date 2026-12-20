@@ -710,6 +710,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
                 }
                 remoteOperationMaintenance = Task {
                     while !Task.isCancelled {
+                        await settings.sharedCompilerCache.cleanIfNeeded()
                         await settings.operations.recoverLeftovers()
                         await settings.distribution.maintain()
                         do { try await Task.sleep(for: .seconds(300)) } catch { break }

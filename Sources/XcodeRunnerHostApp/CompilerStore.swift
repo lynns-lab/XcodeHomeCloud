@@ -12,20 +12,31 @@ struct CompilerScope: Codable, Hashable, Sendable {
     let owner: Int
     let isPublic: Bool
     var folder: String { isPublic ? "Public" : "Private" }
+    var filename: String { "\(owner)-\(repository).sqlite" }
 }
 
-/// One database per visibility. Each transaction makes a set of compiler outputs and their lookup keys visible together.
+/// One database per repository lets cleanup release space without rewriting live compiler objects
+/// or creating a large rollback journal on a nearly full disk.
 actor CompilerStore {
     private let storage: HostInstallation.Storage
-    private let quota: Int64
+    private let freeBytes: @Sendable (URL) throws -> Int64
+    private var lastUse: [String: Date] = [:]
+    private static let applicationID: Int32 = 0x58484343 // XHCC
     private let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
 
-    init(storage: HostInstallation.Storage, quota: Int64 = 8 * 1024 * 1024 * 1024) {
+    init(storage: HostInstallation.Storage, freeBytes: @escaping @Sendable (URL) throws -> Int64 = { url in
+        var volume = url
+        volume.removeAllCachedResourceValues()
+        guard let bytes = try volume.resourceValues(forKeys: [.volumeAvailableCapacityKey]).volumeAvailableCapacity else {
+            throw POSIXError(.EIO)
+        }
+        return Int64(bytes)
+    }) {
         self.storage = storage
-        self.quota = quota
+        self.freeBytes = freeBytes
     }
 
-    private func database<T>(_ scope: CompilerScope, write: Bool, _ body: (OpaquePointer) throws -> T) throws -> T? {
+    private func folder(_ visibility: String, write: Bool) throws -> URL? {
         try storage.checkSelectedVolume()
         // An installation may link its cache root to another volume. Do not follow links below that root.
         let root = storage.compilationCacheDirectory
@@ -38,7 +49,7 @@ actor CompilerStore {
         }
         defer { free(resolved) }
         var folder = URL(filePath: String(cString: resolved), directoryHint: .isDirectory)
-        for component in ["Shared", scope.folder] {
+        for component in ["Shared", visibility] {
             folder.append(component: component)
             if write, mkdir(folder.path, 0o700) != 0 && errno != EEXIST { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
             var info = stat()
@@ -48,8 +59,24 @@ actor CompilerStore {
             }
             guard info.st_mode & S_IFMT == S_IFDIR else { throw HostSettingsError("Unexpected link inside CompilationCache.") }
         }
-        let file = folder.appending(component: "Entries.sqlite")
-        if !write && !FileManager.default.fileExists(atPath: file.path) { return nil }
+        return folder
+    }
+
+    private func database<T>(_ scope: CompilerScope, write: Bool, lookup: Bool = false, _ body: (OpaquePointer) throws -> T) throws -> T? {
+        guard let directory = try folder(scope.folder, write: write) else { return nil }
+        let file = directory.appending(component: scope.filename)
+        var info = stat()
+        let exists = lstat(file.path, &info) == 0
+        if !exists {
+            guard errno == ENOENT else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
+            if !write { return nil }
+        }
+        if exists {
+            guard info.st_mode & S_IFMT == S_IFREG, info.st_uid == geteuid(), info.st_nlink == 1 else {
+                throw HostSettingsError("Unexpected shared cache file.")
+            }
+        }
+        if write, try freeBytes(directory) < RunnerStorageSample.lowSpaceBytes { throw POSIXError(.ENOSPC) }
         var connection: OpaquePointer?
         // The first lookup after a crash may have to roll back SQLite's hot journal.
         let flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_NOFOLLOW | (write ? SQLITE_OPEN_CREATE : 0)
@@ -57,19 +84,70 @@ actor CompilerStore {
         defer { sqlite3_close(connection) }
         guard code == SQLITE_OK, let connection else { throw HostSettingsError("Cannot open the shared compiler cache (\(code)).") }
         sqlite3_busy_timeout(connection, 500)
-        // Configure a new database before creating any tables. Evictions then release
-        // unused pages at commit without a separate full database rewrite.
+        if !exists {
+            try execute(connection, "PRAGMA application_id=\(Self.applicationID)")
+        } else {
+            guard try isCache(connection) else { throw HostSettingsError("Unexpected file in the shared compiler cache.") }
+        }
         try execute(connection, """
-            PRAGMA auto_vacuum=FULL;
             CREATE TABLE IF NOT EXISTS entries (
                 owner INTEGER, repository INTEGER, kind INTEGER, digest BLOB, payload BLOB, inserted INTEGER,
                 PRIMARY KEY(owner,repository,kind,digest)
             ) WITHOUT ROWID;
-            CREATE TABLE IF NOT EXISTS usage (
-                owner INTEGER, repository INTEGER, bytes INTEGER, updated INTEGER, PRIMARY KEY(owner,repository)
-            ) WITHOUT ROWID;
             """)
-        return try body(connection)
+        let result = try body(connection)
+        if lookup || write { lastUse[file.path] = Date() }
+        return result
+    }
+
+    private func isCache(_ db: OpaquePointer) throws -> Bool {
+        try statement(db, "PRAGMA application_id") { query in
+            sqlite3_step(query) == SQLITE_ROW && sqlite3_column_int(query, 0) == Self.applicationID
+        }
+    }
+
+    private func discard(_ file: URL) throws {
+        // Recheck the database marker before unlinking. The actor serializes this with every lookup and upload.
+        try storage.checkSelectedVolume()
+        var db: OpaquePointer?
+        let code = sqlite3_open_v2(file.path, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_NOFOLLOW, nil)
+        guard code == SQLITE_OK, let db else {
+            sqlite3_close(db)
+            throw HostSettingsError("Could not reopen the compiler cache (\(code)).")
+        }
+        let managed: Bool
+        do {
+            defer { sqlite3_close(db) }
+            managed = try isCache(db)
+        }
+        guard managed else { return }
+        guard unlink(file.path) == 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
+        lastUse[file.path] = nil
+    }
+
+    func cleanIfNeeded(at now: Date = Date()) throws {
+        let folders = try ["Public", "Private"].compactMap { try folder($0, write: false) }
+        var candidates: [(URL, Date)] = []
+        for directory in folders where try freeBytes(directory) < RunnerStorageSample.lowSpaceBytes {
+            let urls = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+            for file in urls where file.lastPathComponent.wholeMatch(of: /[0-9]+-[0-9]+\.sqlite/) != nil {
+                var info = stat()
+                guard lstat(file.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_uid == geteuid(), info.st_nlink == 1 else { continue }
+                let date = Date(timeIntervalSince1970: TimeInterval(info.st_mtimespec.tv_sec) + TimeInterval(info.st_mtimespec.tv_nsec) / 1e9)
+                // Leave the most recent upload window intact while its contributions are in flight.
+                let last = max(lastUse[file.path] ?? date, date)
+                if now.timeIntervalSince(last) >= SharedCompilerCache.batchInterval {
+                    candidates.append((file, last))
+                }
+            }
+        }
+        for (file, _) in candidates.sorted(by: { $0.1 < $1.1 }) {
+            try Task.checkCancellation()
+            let directory = file.deletingLastPathComponent()
+            guard try freeBytes(directory) < RunnerStorageSample.lowSpaceBytes else { continue }
+            do { try discard(file) }
+            catch { SharedCompilerCache.log.notice("Could not reclaim a shared compiler cache. Will retry on the next storage check.") }
+        }
     }
 
     private func execute(_ db: OpaquePointer, _ sql: String) throws {
@@ -98,7 +176,7 @@ actor CompilerStore {
     }
 
     func read(_ key: CacheKey, in scope: CompilerScope) throws -> Data? {
-        let value = try database(scope, write: false) { db -> Data? in
+        let value = try database(scope, write: false, lookup: true) { db -> Data? in
             try statement(db, "SELECT payload FROM entries WHERE owner=? AND repository=? AND kind=? AND digest=?") { query in
                 try bind(query, scope: scope, key: key)
                 let step = sqlite3_step(query)
@@ -120,18 +198,11 @@ actor CompilerStore {
             }
         }
         // Objects can have transitive dependants. Retire the affected repository together,
-        // as for quota eviction, so a rebuilt action can point to a different object.
-        try database(scope, write: true) { db in
-            try execute(db, "BEGIN IMMEDIATE")
-            try evict(db, owner: Int64(scope.owner), repository: Int64(scope.repository))
-            try execute(db, "COMMIT")
+        // so a rebuilt action can point to a different object.
+        if let directory = try folder(scope.folder, write: false) {
+            try discard(directory.appending(component: scope.filename))
         }
         return nil
-    }
-
-    private func evict(_ db: OpaquePointer, owner: Int64, repository: Int64) throws {
-        let filter = "WHERE owner=\(owner) AND repository=\(repository)"
-        try execute(db, "DELETE FROM entries \(filter); DELETE FROM usage \(filter)")
     }
 
     func missing(_ keys: Set<CacheKey>, in scope: CompilerScope) throws -> Set<CacheKey> {
@@ -183,7 +254,6 @@ actor CompilerStore {
         try database(scope, write: true) { db in
             try execute(db, "BEGIN IMMEDIATE")
             // SQLite rolls back an unfinished transaction when the connection closes.
-            var added: Int64 = 0
             try statement(db, "INSERT OR IGNORE INTO entries VALUES (?,?,?,?,?,unixepoch())") { query in
                 for (key, payload) in entries {
                     try Task.checkCancellation()
@@ -191,7 +261,6 @@ actor CompilerStore {
                     try bind(query, scope: scope, key: key)
                     guard data.withUnsafeBytes({ sqlite3_bind_blob(query, 5, $0.baseAddress, Int32($0.count), transient) }) == SQLITE_OK,
                           sqlite3_step(query) == SQLITE_DONE else { throw failure(db) }
-                    if sqlite3_changes(db) == 1 { added += Int64(data.count + key.digest.count) }
                 }
             }
             // A concurrent eviction during upload must not leave lookup keys pointing at missing objects.
@@ -201,26 +270,6 @@ actor CompilerStore {
                     let result = sqlite3_step(query)
                     if result == SQLITE_DONE { throw Incomplete() }
                     guard result == SQLITE_ROW else { throw failure(db) }
-                }
-            }
-            if added > 0 {
-                try execute(db, """
-                    INSERT INTO usage VALUES (\(scope.owner),\(scope.repository),\(added),unixepoch())
-                    ON CONFLICT(owner,repository) DO UPDATE SET bytes=bytes+excluded.bytes, updated=excluded.updated;
-                    """)
-                // Compiler values are opaque. Evict entire repositories, never an individual referenced object.
-                while let victim = try statement(db, """
-                    SELECT owner,repository FROM usage
-                    WHERE (SELECT (page_count - freelist_count) * page_size
-                           FROM pragma_page_count, pragma_freelist_count, pragma_page_size) > \(quota)
-                    ORDER BY (bytes > \(quota)) DESC, updated, owner, repository LIMIT 1
-                    """, { query -> (Int64, Int64)? in
-                        let step = sqlite3_step(query)
-                        if step == SQLITE_DONE { return nil }
-                        guard step == SQLITE_ROW else { throw failure(db) }
-                        return (sqlite3_column_int64(query, 0), sqlite3_column_int64(query, 1))
-                    }) {
-                    try evict(db, owner: victim.0, repository: victim.1)
                 }
             }
             try execute(db, "COMMIT")

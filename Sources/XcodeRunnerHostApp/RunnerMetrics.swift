@@ -33,6 +33,7 @@ struct RunnerVolume: Codable, Equatable, Identifiable, Sendable {
 
 /// Only the Mac reading the disk knows how long a filesystem call has been stalled.
 struct RunnerStorageSample: Sendable {
+    static let lowSpaceBytes: Int64 = 16_000_000_000
     static let interval = Duration.seconds(15)
     let startedAt: ContinuousClock.Instant
     let freeBytes: Int64
