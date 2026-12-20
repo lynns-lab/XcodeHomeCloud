@@ -75,7 +75,6 @@ private struct RunnerTable: View {
     let manager: ManagerSource
     let inventory: [RunnerMacStatus]
     @State private var selection: Row.ID?
-    @State private var collapsed: Set<Row.ID> = []
 
     private enum Row: Identifiable {
         case runner(RunnerMacStatus)
@@ -100,20 +99,42 @@ private struct RunnerTable: View {
         }
     }
 
-    var body: some View {
+    // Inserting rows both in the middle and at the end makes AppKit reenter its row-height
+    // calculation. Grow the table at the end, but keep selection tied to the runner or run.
+    private struct Line: Identifiable {
+        let id: Int
+        let row: Row
+    }
+
+    private var lines: [Line] {
         let active = RunsByRunner(model.runnerHistory, inventory: inventory)
-        Table(of: Row.self, selection: $selection) {
-            TableColumn("Runner") { row in
-                switch row {
+        var lines: [Line] = []
+        func append(_ row: Row, runs: [RunsByRunner.Row]) {
+            lines.append(Line(id: lines.count, row: row))
+            for run in runs { lines.append(Line(id: lines.count, row: .run(run))) }
+        }
+        for mac in inventory { append(.runner(mac), runs: active.byRunner[mac.id] ?? []) }
+        if !active.waiting.isEmpty { append(.waiting, runs: active.waiting) }
+        if !active.unidentified.isEmpty { append(.unidentified, runs: active.unidentified) }
+        return lines
+    }
+
+    var body: some View {
+        let lines = lines
+        let selectedLine = Binding<Int?>(
+            get: { lines.first { $0.row.id == selection }?.id },
+            set: { index in selection = lines.first { $0.id == index }?.row.id }
+        )
+        Table(lines, selection: selectedLine) {
+            TableColumn("Runner") { line in
+                switch line.row {
                 case .runner(let mac):
                     let activity = mac.id.map { model.runnerActivity($0, sample: mac, managed: manager.managedMacs) }
                         ?? manager.activity(sample: mac)
                     if let status = activity.sidebarStatus, let warning = status.warning,
                        mac.id != nil || model.connectionFailure == nil {
-                        Label {
-                            Text(mac.name)
-                        } icon: {
-                            RunnerWarning(status: status, warning: warning)
+                        LabeledContent(mac.name) {
+                            RunnerWarning(status: status, warning: warning).id(mac.id)
                         }
                     } else {
                         Text(mac.name)
@@ -121,42 +142,25 @@ private struct RunnerTable: View {
                 case .run(let run):
                     Text("\(run.requestedAt, style: .timer) · \(run.title)")
                         .monospacedDigit().lineLimit(1).help(run.title)
+                        .foregroundStyle(.secondary).padding(.leading)
                 case .waiting: Text("Waiting for a Runner")
                 case .unidentified: Text("Runner Not Identified")
                 }
             }
             .width(min: 150, ideal: 195)
-            TableColumn("Simulator") { capacity($0, .simulator) }.width(min: 63)
-            TableColumn("macOS") { capacity($0, .macOS) }.width(min: 48)
-            TableColumn("Short checks") { capacity($0, .checks) }.width(min: 78)
-            TableColumn("Public VMs") { row in
-                if case .runner(let mac) = row, let value = mac.publicVM?.availability {
+            TableColumn("Simulator") { capacity($0.row, .simulator) }.width(min: 63)
+            TableColumn("macOS") { capacity($0.row, .macOS) }.width(min: 48)
+            TableColumn("Short checks") { capacity($0.row, .checks) }.width(min: 78)
+            TableColumn("Public VMs") { line in
+                if case .runner(let mac) = line.row, let value = mac.publicVM?.availability {
                     Text(value).monospacedDigit()
                 }
             }
             .width(min: 78)
-        } rows: {
-            ForEach(inventory) { mac in
-                group(.runner(mac), runs: active.byRunner[mac.id] ?? [])
-            }
-            if !active.waiting.isEmpty { group(.waiting, runs: active.waiting) }
-            if !active.unidentified.isEmpty { group(.unidentified, runs: active.unidentified) }
         }
-        .contextMenu(forSelectionType: Row.ID.self) { _ in } primaryAction: { ids in
-            if case .runner(let pane) = ids.first { model.pane = .settings(pane) }
-        }
-    }
-
-    @TableRowBuilder<Row>
-    private func group(_ row: Row, runs: [RunsByRunner.Row]) -> some TableRowContent<Row> {
-        if runs.isEmpty {
-            TableRow(row)
-        } else {
-            DisclosureTableRow(row, isExpanded: Binding(
-                get: { !collapsed.contains(row.id) },
-                set: { if $0 { collapsed.remove(row.id) } else { collapsed.insert(row.id) } }
-            )) {
-                ForEach(runs) { TableRow(Row.run($0)) }
+        .contextMenu(forSelectionType: Line.ID.self) { _ in } primaryAction: { ids in
+            if case .runner(let pane) = lines.first(where: { $0.id == ids.first })?.row.id {
+                model.pane = .settings(pane)
             }
         }
     }
