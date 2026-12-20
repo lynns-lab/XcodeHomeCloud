@@ -584,6 +584,7 @@ with tempfile.TemporaryDirectory(prefix='RunnerHost admission ') as temporary:
             assert offer['scaleSetAssignTime'] == '2026-01-01T12:01:00.000Z'
             queued = next(record for record in records if record['event'] == 'admissionQueued')
             assert queued['jobID'] == offer['jobID'] and queued['pollID'] == offer['pollID']
+            assert queued['jobDisplayName'] == offer['jobDisplayName'] == 'fixture job details'
             assert any(record['event'] == 'availableJobsLookupFailed' and record['httpStatus'] == 503
                        and record['pollID'] == offer['pollID'] for record in records)
             response = next(record for record in records if record['event'] == 'pollResponded' and record['pollID'] == offer['pollID'])
@@ -619,7 +620,7 @@ with tempfile.TemporaryDirectory(prefix='RunnerHost admission ') as temporary:
             assert events[3]['acquired'] is True and events[4]['runnerID'] == request_id
             assert events[5]['runnerAssignTime'] == '2026-01-01T12:02:00.000Z'
             recorded = timeline.read_text()
-            assert not any(value in recorded for value in ('fixture job details', 'fixture/Project', str(job), 'renewed-queue'))
+            assert not any(value in recorded for value in ('fixture/Project', str(job), 'renewed-queue'))
             pid = json.loads((job/'sent-stale-demand').read_text())['pid']
             assert json.loads((job/'pid.json').read_text())['pid'] == pid and alive(pid) and not (job/'stopping').exists()
             (job/'no-work').touch()

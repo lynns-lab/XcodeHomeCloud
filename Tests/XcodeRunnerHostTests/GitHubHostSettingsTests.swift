@@ -214,6 +214,8 @@ struct GitHubHostSettingsTests {
         let (github, transport) = try await actionsHost(at: root, replies: replies + [.init(path: path + "/43", body: "", status: 500)] + refresh)
         let peer = PairedMac(pairing: .init(id: UUID(), name: "Peer", key: Data(repeating: 7, count: 32)), hostID: UUID())
         let host = try manager(at: root, github: github, peers: [peer])
+        let timeline = GitHubJobTimeline(logsDirectory: root)
+        github.queueTimeline = timeline
         if cached { _ = try await github.runnerAdmission(repositoryID: 1, access: .queuedJobs) }
         host.hostState = .running
         host.runners = [.init(directory: root, name: "bootstrap", state: .running, configurationError: nil,
@@ -230,8 +232,8 @@ struct GitHubHostSettingsTests {
             .init(job: job, mac: host.management.hostID, startedAt: end.addingTimeInterval(-10), exitedAt: end),
             .init(job: job, mac: peer.id, startedAt: end.addingTimeInterval(-70), exitedAt: end)
         ])
-        func offer(run: Int64 = 42, name: String = "Test / iOS", at time: Date = .distantFuture) -> GitHubJobOffer {
-            .init(repositoryID: 1, runID: run, name: name, labels: ["macOS"], queuedAt: time)
+        func offer(repository: Int = 1, run: Int64 = 42, name: String = "Test / iOS", at time: Date = .distantFuture) -> GitHubJobOffer {
+            .init(repositoryID: repository, runID: run, name: name, labels: ["macOS"], queuedAt: time)
         }
         let request = offer()
         async let first = github.jobWait(for: request, on: peer.id)
@@ -254,6 +256,32 @@ struct GitHubHostSettingsTests {
         #expect(try await github.jobWait(for: offer()) == 0)
         host.setPaused(true)
         #expect(await github.jobWait(for: offer(), on: peer.id) == 0)
+        #expect(await github.jobWait(for: offer(repository: 2), on: peer.id) == 0)
+        await timeline.flush()
+        let entries = try timelineEntries(at: root.appending(path: "github-job-timeline.jsonl"))
+        let answers = entries.filter { $0["event"] as? String == "jobWaitAnswered" }
+        #expect(answers.map { $0["reason"] as? String } == [
+            "waitForFasterRunner", "waitForFasterRunner", "waitForFasterRunner", "waitForFasterRunner",
+            "waitElapsed", "estimateUnavailable", "estimateUnavailable", "workflowUnavailable",
+            "noFasterRunner", "noFasterRunner", "ineligible"
+        ])
+        #expect(answers.map { $0["waitSeconds"] as? Double } == [60, 60, 60, remaining, 0, 0, 0, 0, 0, 0, 0])
+        let answer = try #require(answers.first)
+        #expect(answer["workload"] as? String == "all")
+        #expect(answer["repositoryID"] as? Int == request.repositoryID)
+        #expect(answer["workflowRunID"] as? Int64 == request.runID)
+        #expect(answer["jobDisplayName"] as? String == request.name)
+        #expect(answer["queueTime"] as? String == request.queuedAt.ISO8601Format(.init(includingFractionalSeconds: true)))
+        #expect(answer["requestedLabels"] as? [String] == request.labels)
+        #expect(answer["requestingMac"] as? String == peer.id.uuidString)
+        #expect(answer["estimatedSeconds"] as? Double == 70)
+        #expect(answer["fastestSeconds"] as? Double == 10)
+        let elapsed = try #require(answers.first { $0["reason"] as? String == "waitElapsed" })
+        #expect(elapsed["estimatedSeconds"] as? Double == 70)
+        #expect(elapsed["fastestSeconds"] as? Double == 10)
+        let local = try #require(answers.first { $0["requestingMac"] as? String == "manager" })
+        #expect(local["estimatedSeconds"] as? Double == 10)
+        #expect(local["fastestSeconds"] == nil)
         #expect(await transport.requests.filter { $0.url?.path == path + "/42" }.count == (cached ? 0 : 1))
         if !cached {
             guard case .actionJobs = await github.actions(in: 1, attempt: .init(run: 42, number: nil))
@@ -301,7 +329,10 @@ struct GitHubHostSettingsTests {
         defer { await worker.management.shutDown(); await host.managedMacs.shutDown() }
         try await waitUntil { worker.management.managementPort != nil }
         await host.managedMacs.checkStatus(of: peer.id, at: try local(worker.management.managementPort))
+        // Even a timeline that cannot write a single entry must not change the answer.
+        github.queueTimeline = GitHubJobTimeline(logsDirectory: root, maximumBytes: 0)
         #expect(try await github.jobWait(for: offer) == 60)
+        await github.queueTimeline?.flush()
         await host.operations.history.flush()
     }
 

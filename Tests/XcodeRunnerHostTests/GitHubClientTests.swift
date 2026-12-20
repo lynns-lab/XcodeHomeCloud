@@ -40,6 +40,12 @@ actor GitHubTestTransport {
     var client: GitHubClient { GitHubClient(transport: { try await self.send($0) }) }
 }
 
+func timelineEntries(at url: URL) throws -> [[String: Any]] {
+    try Data(contentsOf: url).split(separator: 0x0a).map {
+        try #require(JSONSerialization.jsonObject(with: Data($0)) as? [String: Any])
+    }
+}
+
 struct GitHubClientTests {
     @Test func compilerContributionsBelongToTheAuthenticatedMac() {
         let id = UUID()
@@ -832,10 +838,12 @@ struct GitHubClientTests {
                 return try await transport.send(request)
             })
         var started = false
+        let timeline = GitHubJobTimeline(logsDirectory: root)
         try await set.listen(pool: pool,
-            trace: .init(timeline: GitHubJobTimeline(logsDirectory: root), repositoryID: repository, workload: .simulator, listener: .init(name: listener)),
+            trace: .init(timeline: timeline, repositoryID: repository, workload: .simulator, listener: .init(name: listener)),
             hasCapacity: { true }, jobCapacity: capacity, workerIsRunning: { false },
             whileAuthorized: { #expect($0 == .acceptJob) }, begin: {}, finish: {}, run: { _, _, _ in started = true })
+        await timeline.flush()
         #expect(started)
         #expect(await transport.requests.count == replies.count)
         return try await worker.requests.compactMap(\.httpBody).flatMap { try JSONDecoder().decode([Int64].self, from: $0) }
@@ -912,6 +920,17 @@ struct GitHubClientTests {
         let retried = try await nativeJob(at: root, capacity: capacity, messages: [], lookup: [slow])
         #expect(retried == [7])
         #expect(questions == 2)
+        let entries = try timelineEntries(at: root.appending(path: "github-job-timeline.jsonl"))
+        let holds = entries.filter { $0["event"] as? String == "jobHeld" }
+        #expect(holds.count == 1)
+        let hold = try #require(holds.first)
+        #expect(hold["source"] as? String == "offer")
+        #expect(hold["runnerRequestID"] as? Int == 7)
+        #expect(hold["workflowRunID"] as? Int == 42)
+        #expect(hold["jobDisplayName"] as? String == "slow")
+        #expect(hold["queueTime"] as? String == "2026-12-20T09:00:00.000Z")
+        #expect(hold["requestedLabels"] as? [String] == ["macOS"])
+        #expect(hold["waitSeconds"] as? Double == 30)
     }
 
     @MainActor @Test(.timeLimit(.minutes(1)))
@@ -937,7 +956,7 @@ struct GitHubClientTests {
         #expect(acquired == [8])
     }
 
-    enum OfferScenario: CaseIterable { case released, timeout, assigned, count, missingName, missingRun, missingTime }
+    enum OfferScenario: CaseIterable { case released, timeout, assigned, count, missingName, emptyName, missingRun, zeroRun, missingTime }
 
     @MainActor @Test(.timeLimit(.minutes(1)), arguments: OfferScenario.allCases)
     func onlyIdentifiableUnassignedOffersWaitForTheManager(_ scenario: OfferScenario) async throws {
@@ -950,7 +969,9 @@ struct GitHubClientTests {
         case .assigned: [slow.replacing("JobAvailable", with: "JobAssigned") + "," + next]
         case .count: []
         case .missingName: [slow.replacing("jobDisplayName", with: "unknown")]
+        case .emptyName: [slow.replacing("slow", with: "")]
         case .missingRun: [slow.replacing("workflowRunId", with: "unknown")]
+        case .zeroRun: [slow.replacing("42", with: "0")]
         case .missingTime: [slow.replacing("queueTime", with: "unknown")]
         }
         var questions = 0
@@ -958,12 +979,23 @@ struct GitHubClientTests {
         capacity.waits["runner"] = GitHubRunnerScaleSet.Waits { _ in
             questions += 1
             if scenario == .timeout { throw HostLinkError.timedOut }
-            #expect(scenario == .released)
-            return questions == 1 ? 60 : 0
+            return scenario == .released && questions == 1 ? 60 : 0
         }
         let acquired = try await nativeJob(at: root, capacity: capacity, messages: messages, assigned: scenario == .count ? 1 : 0)
         #expect(acquired == (scenario == .assigned || scenario == .count ? [] : [7]))
         #expect(questions == (scenario == .released ? 2 : scenario == .timeout ? 1 : 0))
+        let entries = try timelineEntries(at: root.appending(path: "github-job-timeline.jsonl"))
+        #expect(entries.count { $0["event"] as? String == "jobHeld" } == (scenario == .released ? 1 : 0))
+        let admission = try #require(entries.first { $0["event"] as? String == "admissionQueued" })
+        if scenario == .emptyName {
+            #expect(admission["jobDisplayName"] as? String == "")
+        } else if scenario == .zeroRun {
+            #expect(admission["workflowRunID"] as? Int == 0)
+        } else if scenario == .released {
+            let offer = try #require(entries.first { $0["event"] as? String == "offerReceived" })
+            #expect(offer["jobDisplayName"] as? String == "slow")
+            #expect(admission["jobDisplayName"] as? String == "slow")
+        }
     }
 
     @MainActor @Test func recordsAnOfferEvenWhenTheCapacityWatcherReissuesItsPoll() async throws {
@@ -1126,12 +1158,6 @@ struct GitHubClientTests {
         await restarted.flush()
         #expect(try timelineEntries(at: archived).map { $0["runnerRequestID"] as? Int } == [5])
         #expect(try timelineEntries(at: current).map { $0["runnerRequestID"] as? Int } == [6])
-    }
-
-    private func timelineEntries(at url: URL) throws -> [[String: Any]] {
-        try Data(contentsOf: url).split(separator: 0x0a).map {
-            try #require(JSONSerialization.jsonObject(with: Data($0)) as? [String: Any])
-        }
     }
 
     @Test func repositoryLookupUsesTheRegistrationNameAndReturnsTheStableIdentifier() async throws {

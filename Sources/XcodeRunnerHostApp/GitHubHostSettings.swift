@@ -1171,14 +1171,28 @@ extension GitHubHostSettings {
     }
 
     func jobWait(for offer: GitHubJobOffer, on mac: UUID) async -> TimeInterval {
+        func answer(_ wait: TimeInterval, reason: String, estimated: TimeInterval? = nil, fastest: TimeInterval? = nil) -> TimeInterval {
+            queueTimeline?.record(.init(
+                event: .jobWaitAnswered, workload: "all", repositoryID: offer.repositoryID,
+                workflowRunID: offer.runID, jobDisplayName: offer.name, requestedLabels: offer.labels, queueTime: offer.queuedAt,
+                requestingMac: mac == management?.hostID ? "manager" : mac.uuidString,
+                waitSeconds: wait, estimatedSeconds: estimated, fastestSeconds: fastest, reason: reason
+            ))
+            return wait
+        }
+
         guard management?.manager == nil, !isShuttingDown, let host = management?.settings, let accountID = account?.id,
               !changedVisibility.contains(offer.repositoryID),
-              configuration.repositories.contains(where: { $0.id == offer.repositoryID && approvedScope($0) == .privateRunners }),
-              let path = await workflow(for: offer, accountID: accountID), !path.isEmpty else { return 0 }
+              configuration.repositories.contains(where: { $0.id == offer.repositoryID && approvedScope($0) == .privateRunners }) else {
+            return answer(0, reason: "ineligible")
+        }
+        guard let path = await workflow(for: offer, accountID: accountID), !path.isEmpty else {
+            return answer(0, reason: "workflowUnavailable")
+        }
         let job = JobDurations.Job.github(route: .runner, repository: offer.repositoryID,
                                           workflow: GitHubClient.JobTiming.workflowPath(path), name: offer.name)
         let times = host.operations.history.durations.estimates(for: job).seconds
-        guard let seconds = times[mac] else { return 0 }
+        guard let seconds = times[mac] else { return answer(0, reason: "estimateUnavailable") }
         let peers = host.managedMacs
         var fastest = seconds
         for (id, time) in times where time < fastest {
@@ -1192,7 +1206,9 @@ extension GitHubHostSettings {
             }
             if report.canTake(offer) { fastest = time }
         }
-        return max(0, seconds - fastest - max(0, Date().timeIntervalSince(offer.queuedAt)))
+        let wait = max(0, seconds - fastest - max(0, Date().timeIntervalSince(offer.queuedAt)))
+        if fastest == seconds { return answer(wait, reason: "noFasterRunner", estimated: seconds) }
+        return answer(wait, reason: wait > 0 ? "waitForFasterRunner" : "waitElapsed", estimated: seconds, fastest: fastest)
     }
 
     private func workflow(for offer: GitHubJobOffer, accountID: Int) async -> String? {

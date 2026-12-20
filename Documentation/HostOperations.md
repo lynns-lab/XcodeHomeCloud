@@ -66,6 +66,7 @@ For a specific wait, inspect `logs/github-job-timeline.jsonl` on the runner. Ent
 | --- | --- |
 | Did the manager discover the job? | On the manager, `queueRead` reports the repository request. On the runner, match the Actions job ID to `queueObserved.candidateJobID` and the run to `workflowRunID`. |
 | Did the runner offer capacity? | Match `pollSent` and `pollResponded` by `pollID`. For zero capacity, check `capacityReason` and the workload’s `poolSample`. |
+| Did the runner wait for a faster Mac? | Check `jobHeld.waitSeconds` on the runner. On the manager, `jobWaitAnswered` gives `waitSeconds` and `reason` for each request, even when the wait is zero. |
 | How long did it wait locally? | Compare `admissionQueued` with `slotAcquired`. The workload pool’s `slot-admissions.jsonl` also covers local CLI jobs. |
 | Which job ran? | Follow the listener session from offer or assignment through `runnerLaunched` and `jobStarted`. GitHub may send a different job to the runner than the candidate it offered capacity for. |
 

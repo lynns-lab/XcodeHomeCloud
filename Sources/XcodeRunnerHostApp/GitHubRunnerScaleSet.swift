@@ -76,6 +76,7 @@ package struct GitHubRunnerScaleSet: Sendable {
             func record(in entry: inout GitHubJobTimeline.Entry) {
                 entry.workflowRunID = workflowRunId
                 entry.jobID = jobId
+                entry.jobDisplayName = jobDisplayName
                 entry.requestedLabels = requestLabels
                 entry.queueTime = GitHubRunnerScaleSet.serverTime(queueTime)
                 entry.scaleSetAssignTime = GitHubRunnerScaleSet.serverTime(scaleSetAssignTime)
@@ -166,24 +167,32 @@ package struct GitHubRunnerScaleSet: Sendable {
             }
         }
 
-        fileprivate func shouldWait(_ job: AvailableJob, in repository: Int) async throws -> Bool {
+        fileprivate func shouldWait(_ job: AvailableJob, trace: GitHubJobTimeline.Context) async throws -> Bool {
             let existing = holds.first { $0.job.matches(job) }
             // Keep an elapsed deadline until GitHub drops the offer. A failed admission can
             // reopen the session while the same job is still available.
             if let existing, existing.until <= now() { return false }
-            guard let details = job.details, job.runnerRequestId != 0 || details.jobId != nil, let run = details.workflowRunId,
-                  let name = details.jobDisplayName, !name.isEmpty, let labels = details.requestLabels,
-                  let time = serverTime(details.queueTime) else {
+            guard let details = job.details, job.runnerRequestId != 0 || details.jobId != nil,
+                  let run = details.workflowRunId, run != 0, let name = details.jobDisplayName, !name.isEmpty,
+                  let labels = details.requestLabels, let time = serverTime(details.queueTime) else {
                 holds.removeAll { $0.job.matches(job) }
                 return false
             }
-            let offer = GitHubJobOffer(repositoryID: repository, runID: run, name: name, labels: labels, queuedAt: time)
+            let offer = GitHubJobOffer(repositoryID: trace.repositoryID, runID: run, name: name, labels: labels, queuedAt: time)
             let seconds = (try? await ask(offer)) ?? 0
             try Task.checkCancellation()
             holds.removeAll { $0.job.matches(job) }
             guard seconds > 0 else { return false }
             let until = now().advanced(by: .seconds(seconds))
             holds.append(Hold(job: job, offer: offer, until: min(existing?.until ?? until, until)))
+            if existing == nil {
+                trace.record(.jobHeld) {
+                    details.record(in: &$0)
+                    $0.runnerRequestID = job.runnerRequestId
+                    $0.source = job.source
+                    $0.waitSeconds = seconds
+                }
+            }
             return true
         }
     }
@@ -774,7 +783,7 @@ package struct GitHubRunnerScaleSet: Sendable {
             for job in offers.sorted(by: { age($0.details) < age($1.details) }) {
                 // A truncated message and the lookup can both contain this offer.
                 if deferred.contains(where: job.matches) { continue }
-                if try await waits?.shouldWait(job, in: trace.repositoryID) == true {
+                if try await waits?.shouldWait(job, trace: trace) == true {
                     deferred.append(job)
                     capacity?.withdrawHeldJobs(for: trace.listener.name)
                     continue

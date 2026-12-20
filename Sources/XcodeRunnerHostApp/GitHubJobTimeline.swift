@@ -11,6 +11,7 @@ final class GitHubJobTimeline: Sendable {
         case listenerConnecting, listenerUnavailable, sessionOpened, sessionStopped
         case pollSent, pollResponded, pollInterrupted, messageUndecodable
         case offerReceived, assignmentReceived, jobStarted, jobCompleted
+        case jobWaitAnswered, jobHeld
         case admissionQueued, slotAcquired, githubAcquireStarted, githubAcquireFinished
         case runnerLaunched, workerObserved, admissionEnded
         case dashboardOperationStopped, storagePreparationDelayed
@@ -78,6 +79,7 @@ final class GitHubJobTimeline: Sendable {
         var runnerID: Int?
         var workflowRunID: Int64?
         var jobID: UUID?
+        var jobDisplayName: String?
         var requestedLabels: [String]?
         var requestedAt: Date?
         var priorityAt: Date?
@@ -85,6 +87,10 @@ final class GitHubJobTimeline: Sendable {
         var candidateJobID: Int64?
         var submissionID: UUID?
         var queueTime: Date?
+        var requestingMac: String?
+        var waitSeconds: TimeInterval?
+        var estimatedSeconds: TimeInterval?
+        var fastestSeconds: TimeInterval?
         var scaleSetAssignTime: Date?
         var runnerAssignTime: Date?
         var finishTime: Date?
