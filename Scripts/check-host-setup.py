@@ -528,6 +528,7 @@ with tempfile.TemporaryDirectory(prefix="Hosted CLI unavailable storage ") as te
                     process.kill()
                     process.communicate()
 
+    environment["XCODE_RUNNER_HOST_STORAGE_UUID"] = "00000000-0000-0000-0000-000000000000"
     override_build = root / "Override Build"
     override_cache = root / "Override Cache"
     result = subprocess.run(build[:-3] + ["--output-directory", str(override_build),

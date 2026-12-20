@@ -15,27 +15,8 @@ final class VMStorage {
         init(_ url: URL, new: Bool = false) throws {
             directory = new ? url.standardizedFileURL : url.standardizedFileURL.resolvingSymlinksInPath()
             let existing = new ? directory.deletingLastPathComponent() : directory
-            var info = statfs()
-            guard statfs(existing.path, &info) == 0 else {
-                throw HostSettingsError("Mount the disk and make sure \(existing.path) exists.")
-            }
-            let type = withUnsafeBytes(of: info.f_fstypename) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
-            guard type == "apfs", info.f_flags & UInt32(MNT_LOCAL | MNT_IGNORE_OWNERSHIP) == UInt32(MNT_LOCAL),
-                  let uuid = try existing.resourceValues(forKeys: [.volumeUUIDStringKey]).volumeUUIDString else {
-                throw HostSettingsError("Choose a local APFS volume with ownership enabled.")
-            }
-            // A second local account must not be able to replace a template directory between jobs.
-            var parent = existing.resolvingSymlinksInPath()
-            while parent.path != "/" {
-                var attributes = stat()
-                guard lstat(parent.path, &attributes) == 0,
-                      attributes.st_uid == geteuid() || attributes.st_uid == 0,
-                      attributes.st_mode & 0o022 == 0 || attributes.st_mode & 0o1000 != 0 else {
-                    throw HostSettingsError("Use a private folder. Other accounts can replace files in \(parent.path).")
-                }
-                parent.deleteLastPathComponent()
-            }
-            volume = uuid
+            do { volume = try HostInstallation.Storage.protectedVolume(containing: existing) }
+            catch let error as HostInstallation.ConfigurationError { throw HostSettingsError(error.localizedDescription) }
             if new { inode = nil }
             else {
                 var identity = stat()
@@ -100,6 +81,12 @@ final class VMStorage {
         let requested = url.standardizedFileURL
         let parent = requested.deletingLastPathComponent().resolvingSymlinksInPath()
         return parent.appending(component: requested.lastPathComponent, directoryHint: .isDirectory)
+    }
+
+    static func createImageDirectory(at path: String?, storage: URL?) throws -> URL {
+        if let path { return try createImageDirectory(URL(filePath: path, directoryHint: .isDirectory)) }
+        guard let storage else { throw HostSettingsError("Wait for runner storage or choose an image folder.") }
+        return try createImageDirectory(storage.appending(path: "PublicVM-\(UUID())"))
     }
 
     @discardableResult

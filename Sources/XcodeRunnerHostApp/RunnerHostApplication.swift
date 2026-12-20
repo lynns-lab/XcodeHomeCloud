@@ -121,6 +121,7 @@ public enum RunnerHostApplication {
                 return
             }
             if let cache = options.deleteObsoleteCompilationCache {
+                let installation = options.installation
                 guard let parent = options.parentProcessID, parent == getppid() else {
                     throw ValidationError("The compilation cache deletion helper requires the service’s process ID.")
                 }
@@ -134,7 +135,11 @@ public enum RunnerHostApplication {
                             let error = NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
                             throw ValidationError("Could not throttle deletion I/O: \(error.localizedDescription)")
                         }
-                        try CompilationCacheMaintenance(directory: URL(filePath: cache)).deleteStaged()
+                        let storage = try installation.storage()
+                        guard let storage, storage.compilationCacheDirectory.path == cache else {
+                            throw ValidationError("The active compilation cache changed.")
+                        }
+                        try CompilationCacheMaintenance(directory: storage.compilationCacheDirectory, storage: storage).deleteStaged()
                         Darwin.exit(EXIT_SUCCESS)
                     } catch {
                         CompilationCacheMaintenance.log("Cache deletion helper failed (1 error): \(error.localizedDescription).")
@@ -696,7 +701,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
                     }
                 }
                 let cache = storage.compilationCacheDirectory
-                let maintenance = CompilationCacheMaintenance(directory: cache)
+                let maintenance = CompilationCacheMaintenance(directory: cache, storage: storage)
                 compilationCacheMaintenance = Task {
                     async let staging: Void = maintenance.watchForObsoleteGenerations()
                     async let deletion: Void = deleteObsoleteCompilationCache(in: cache)
@@ -1063,7 +1068,8 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
         while !Task.isCancelled {
             do {
                 let result = try await Subprocess.run(.path(.init(executable.path)),
-                    arguments: ["--delete-obsolete-compilation-cache", cache.path, "--parent-process-id", String(getpid())],
+                    arguments: ["--delete-obsolete-compilation-cache", cache.path, "--parent-process-id", String(getpid()),
+                                "--home-directory", installation.homeDirectory.path],
                     platformOptions: options, output: .discarded, error: .currentStandardError
                 )
                 if !Task.isCancelled, !result.terminationStatus.isSuccess {
@@ -1078,9 +1084,15 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
         }
     }
 
+    private func requireJobStorage() async throws {
+        guard let storage = settings.operations.storage else { throw HostSettingsError("Runner storage is unavailable.") }
+        try await RemoteOperations.requireStorage(storage)
+    }
+
     private func reconcile() async throws {
         settings.refreshPause()
         guard let root else { return }
+        try await requireJobStorage()
         let scan = try RunnerDirectory.scan(root)
         if let unreadable = scan.unreadable.first { throw unreadable.error }
         let removed = try scan.directories.filter { try $0.isRemoved() }
@@ -1111,6 +1123,8 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
         try Task.checkCancellation()
         // The service of a removed runner stopped above, so its folder is no longer in use.
         for directory in removed where runners[directory.url] == nil {
+            try await requireJobStorage()
+            guard try directory.isRemoved() else { continue }
             try FileManager.default.removeItem(at: directory.url)
             print("Removed \(directory.name).")
         }
@@ -1244,6 +1258,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
                                                   workload: kind, listener: .init(name: registration.name))
             trace.record(.listenerConnecting)
             do {
+                try await requireJobStorage()
                 struct WorkSettings: Decodable { let workFolder: String }
                 let work = try directory.registration(as: WorkSettings.self).workFolder
                 let workFolder = URL(filePath: work, relativeTo: directory.url).standardizedFileURL.path(percentEncoded: false)
@@ -1279,7 +1294,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
                     defer { settings.github.reservations.finish(directory.url) }
                     set = try await GitHubRunnerScaleSet.connect(grant: grant, name: name, labels: labels,
                                                                owner: name, sessionFile: directory.url.appending(path: ".xcode-home-runner-session.json"),
-                                                               renewGrant: renew, transport: transport)
+                                                               renewGrant: renew, sessionStorage: settings.operations.storage, transport: transport)
                 }
                 let capacity = githubCapacity[kind]
                 capacity?.labels[name] = set.needsLabelRefresh ? nil : Set((set.labels + [name]).map { $0.lowercased() })
@@ -1303,6 +1318,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
                               try directory.unregisteringRepository() == nil else { throw CancellationError() }
                         _ = try await self.authorization(registration.repositoryID, access)
                         if access == .acceptJob { try await validateXcode() }
+                        try await self.requireJobStorage()
                         try Task.checkCancellation()
                     }, begin: {
                         guard try directory.jobRegistration() == registration else { throw CancellationError() }
@@ -1314,6 +1330,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
                         self.runners[directory.url]?.state = .listening
                     }, run: { slot, registered, launched in
                         try await set.runNativeJob(name: name, workFolder: workFolder, registered: registered) { configuration in
+                            try await self.requireJobStorage()
                             let runtime = try await Self.jobRuntime(in: directory.url, pinsXcode: pinnedDeveloperDirectory != nil, installation: self.installation)
                             if pinnedDeveloperDirectory != nil { try await validateXcode() }
                             try await self.launchJob(runtime, name: directory.name, configuration: configuration,
@@ -1433,6 +1450,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
 
     private func launchJob(_ directory: URL, name: String, configuration: String, slot: Int32, pinnedDeveloperDirectory: String?,
                            launched: @MainActor @Sendable () -> Void) async throws {
+        try await requireJobStorage()
         let log = logs.appending(path: name + ".log")
         let descriptor = open(log.path(percentEncoded: false), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0o600)
         guard descriptor >= 0 else {

@@ -372,8 +372,8 @@ final class RemoteOperations {
                 // Git working copies may borrow objects by absolute path. A storage move needs a new workspace.
                 let identity = [key, operation.directory, build.projectArgument].joined(separator: "\0")
                 let packageKey = SHA256.hash(data: Data(identity.utf8)).map { String(format: "%02x", $0) }.joined()
-                hostEnvironment["XCODE_RUNNER_PACKAGE_WORKSPACES"] = storage.directory
-                    .appending(path: "RemotePackages/" + packageKey).path(percentEncoded: false)
+                hostEnvironment["XCODE_RUNNER_PACKAGE_WORKSPACES"] = storage.remotePackagesDirectory
+                    .appending(path: packageKey).path(percentEncoded: false)
                 arguments = [build.action.rawValue, "--output-directory=\(folders.output.url.path(percentEncoded: false))"]
                     + (slot.map { ["--reserved-slot=\($0.descriptor)"] } ?? []) + build.arguments
             }
@@ -411,7 +411,7 @@ final class RemoteOperations {
             } else {
                 values = localValues
             }
-            try await Self.receiveCheckout(into: checkout, archive: archive, next: receive)
+            try await Self.receiveCheckout(into: checkout, archive: archive, storage: storage, next: receive)
         } catch let left as DashboardLeft {
             recordStop(operation, workload: workload, output: output, reason: Self.stopReason(for: left.reason))
             _ = cleanInBackground(folders, activity: activity)
@@ -438,11 +438,13 @@ final class RemoteOperations {
             group.addTask {
                 do {
                     try await slot?.reservation.waitUntilReady()
+                    try await Self.requireStorage(storage)
                     try await Self.unpackCheckout(at: checkout, archive: archive, lease: descriptor)
                     if folders.isWorkflow {
                         try await self.operationStorage.recordWorkflowStart(folders)
                     }
                     try Task.checkCancellation()
+                    try await Self.requireStorage(storage)
                     try await Self.execute(
                         operation, in: checkout, output: output, tool: executable, arguments: arguments, environment: environment,
                         values: values, slot: slot?.descriptor, lease: descriptor, runner: runner, processes: processes, reply: reply
@@ -552,10 +554,13 @@ final class RemoteOperations {
 
     func recoverLeftovers() async {
         guard let storage else { return }
+        do { try await Self.requireStorage(storage) }
+        catch { return }
         await operationStorage.recover(in: storage)
     }
 
     @concurrent nonisolated static func requireStorage(_ storage: HostInstallation.Storage) async throws {
+        try storage.checkSelectedVolume()
         // Creating the folders of storage that is not mounted would run the operation on the startup volume.
         for location in [storage.workDirectory, storage.buildDirectory] {
             var isDirectory: ObjCBool = false
@@ -572,10 +577,11 @@ final class RemoteOperations {
     ///
     /// Throws `DashboardLeft` when the connection ends first, and otherwise why this Mac could not keep the files.
     @concurrent private nonisolated static func receiveCheckout(
-        into checkout: URL, archive: URL, next: @Sendable () async throws -> HostLinkRequest
+        into checkout: URL, archive: URL, storage: HostInstallation.Storage, next: @Sendable () async throws -> HostLinkRequest
     ) async throws {
         var saving: Result<FileHandle, any Error>
         do {
+            try await requireStorage(storage)
             try FileManager.default.createDirectory(at: checkout, withIntermediateDirectories: true)
             guard FileManager.default.createFile(atPath: archive.path(percentEncoded: false), contents: nil) else {
                 throw CocoaError(.fileWriteUnknown, userInfo: [NSURLErrorKey: archive])

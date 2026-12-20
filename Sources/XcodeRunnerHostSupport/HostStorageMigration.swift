@@ -5,15 +5,11 @@ extension HostInstallation {
     private var requestedStorageRecord: URL { hostRoot.appending(path: "requested-storage-directory") }
     private var migrationRecord: URL { hostRoot.appending(path: "storage-migration.json") }
 
-    package func requestedStorageDirectory() throws -> URL? {
-        let data: Data
-        do { data = try Data(contentsOf: requestedStorageRecord) }
-        catch let error as CocoaError where error.code == .fileReadNoSuchFile { return nil }
-        guard let path = String(data: data, encoding: .utf8), path.hasPrefix("/") else {
-            throw StorageMigrationError("Could not read the saved storage folder. Choose and save a folder again.")
-        }
-        return URL(filePath: path)
+    func requestedStorage() throws -> Storage? {
+        try readStorage(from: requestedStorageRecord)
     }
+
+    package func requestedStorageDirectory() throws -> URL? { try requestedStorage()?.directory }
 
     @concurrent package func requestStorageDirectory(_ directory: URL) async throws -> URL {
         let resolved = directory.resolvingSymlinksInPath()
@@ -22,29 +18,44 @@ extension HostInstallation {
         }
         let physical = try resolved.compilerCanonicalURL()
         try await withStorageLock {
-            if let active = try activeStorageForChange(), physical != active.directory {
-                _ = try migrationSources(from: active, to: Storage(directory: physical))
+            let active = try activeStorageForChange()
+            var target = Storage(directory: physical)
+            if active?.volumeUUID != nil {
+                let expected = active?.directory.path == physical.path ? active?.volumeUUID : nil
+                let uuid = try Storage.protectedVolume(containing: physical, expected: expected)
+                target = Storage(directory: physical, volumeUUID: uuid)
+                try target.checkSelectedVolume()
             }
-            try Data(physical.path(percentEncoded: false).utf8).write(to: requestedStorageRecord, options: .atomic)
+            if let active, physical != active.directory {
+                // A request can be saved while the selected disk is offline. Migration repeats the check at launch.
+                if try active.volumeUUID == nil || migrationItemExists(at: active.directory) {
+                    _ = try migrationSources(from: active, to: target)
+                } else {
+                    try validateDestination(target, from: active)
+                }
+            }
+            try save(target, to: requestedStorageRecord)
         }
         return physical
     }
 
     // The service calls this only after obtaining ownership of its runners, before starting services.
     @concurrent package func prepareStorageForLaunch() async throws -> Storage {
-        try await withStorageLock { try prepareStorageWhileLocked(requested: requestedStorageDirectory()) }
+        try await withStorageLock { try prepareStorageWhileLocked(requested: requestedStorage()) }
     }
 
     @concurrent package func waitForStorageForLaunch(
         onRetry: @Sendable () async -> Void = {},
         onUnavailable: @Sendable (any Error) async -> Void
     ) async throws -> Storage {
-        let requested = try await withStorageLock { try requestedStorageDirectory() }
+        let requested = try await withStorageLock { try requestedStorage() }
         while true {
             do { return try await withStorageLock { try prepareStorageWhileLocked(requested: requested) } }
             catch {
                 switch error {
                 case let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile:
+                    break
+                case ConfigurationError.wrongVolume:
                     break
                 case let error as POSIXError where error.code == .ENOENT:
                     break
@@ -65,12 +76,14 @@ extension HostInstallation {
         }
     }
 
-    private func prepareStorageWhileLocked(requested: URL?) throws -> Storage {
+    private func prepareStorageWhileLocked(requested: Storage?) throws -> Storage {
         let active = try activeStorageForChange()
         if let journal = try readMigrationJournal() {
+            try Storage(directory: journal.target, volumeUUID: journal.targetVolume).checkSelectedVolume()
             if active?.directory == journal.target {
                 try cleanCommittedMigration(journal)
             } else {
+                try active?.checkSelectedVolume()
                 do { try rollBack(journal) }
                 catch {
                     throw StorageMigrationError("The previous storage change was interrupted and could not be restored: \(error.localizedDescription). Runner services remain stopped.")
@@ -79,12 +92,18 @@ extension HostInstallation {
             }
         }
         try Task.checkCancellation()
-        if let active, let requested, requested != active.directory {
+        if let active, let requested, requested.directory != active.directory {
             let migrated = try migrateStorage(from: active, to: requested)
             try validateHostedWorkDirectories(storage: migrated)
             return migrated
         }
-        let prepared = try prepareStorageDirectory(at: active == nil ? requested : nil, creatingParent: requested == nil)
+        let prepared: Storage
+        if active == nil, let requested {
+            prepared = try commitStorageDirectory(requested.directory, creatingParent: false,
+                                                  volumeUUID: requested.volumeUUID, initialSetup: true)
+        } else {
+            prepared = try prepareStorageDirectory(at: nil, creatingParent: requested == nil)
+        }
         try validateHostedWorkDirectories(storage: prepared)
         return prepared
     }
@@ -97,6 +116,7 @@ extension HostInstallation {
     private struct MigrationJournal: Codable {
         let source: URL
         let target: URL
+        let targetVolume: String?
         let staging: URL
         let token: String
         let registrations: [RegistrationBackup]
@@ -112,16 +132,13 @@ extension HostInstallation {
     }
 
     // Check the selection without touching runner data. Re-read the sources at launch before copying them.
-    private func migrationSources(from source: Storage, to target: Storage) throws -> (
-        registrations: [RegistrationBackup], directories: [URL?], runnerWorkCopies: [(name: String, source: URL)]
-    ) {
+    private func validateDestination(_ target: Storage, from source: Storage) throws {
         for name in MigrationJournal.directoryNames {
             let destination = target.directory.appending(path: name)
             if try migrationItemExists(at: destination) {
                 throw StorageMigrationError("The chosen folder already contains \(name). Choose a different folder so existing files are preserved.")
             }
         }
-        let registrations = try hostedRegistrationBackups(storage: source, changingStorage: true)
         // Runners stay in their folder when the storage changes. A target that shares a runner folder with
         // earlier storage would leave the service with runners it cannot start, so refuse it before the commit.
         let targetRunners = runnersRoot(for: target)
@@ -132,6 +149,13 @@ extension HostInstallation {
                         + "Remove them before choosing this folder. \(error.localizedDescription)")
             }
         }
+    }
+
+    private func migrationSources(from source: Storage, to target: Storage) throws -> (
+        registrations: [RegistrationBackup], directories: [URL?], runnerWorkCopies: [(name: String, source: URL)]
+    ) {
+        try validateDestination(target, from: source)
+        let registrations = try hostedRegistrationBackups(storage: source, changingStorage: true)
         let physicalSources = try MigrationJournal.directoryNames.map { name in
             try copySource(at: source.directory.appending(path: name))?.directory
         }
@@ -153,15 +177,17 @@ extension HostInstallation {
         return (registrations, physicalSources, runnerWorkCopies)
     }
 
-    private func migrateStorage(from source: Storage, to directory: URL) throws -> Storage {
+    private func migrateStorage(from source: Storage, to requested: Storage) throws -> Storage {
         let manager = FileManager.default
         // A new folder can be saved while the service waits for the original volume to return.
         try source.requireAvailableParent()
-        let target = Storage(directory: try directory.resolvingSymlinksInPath().compilerCanonicalURL())
+        try requested.checkSelectedVolume()
+        let target = Storage(directory: try requested.directory.resolvingSymlinksInPath().compilerCanonicalURL(),
+                             volumeUUID: requested.volumeUUID)
         let (registrations, physicalSources, runnerWorkCopies) = try migrationSources(from: source, to: target)
         let token = UUID().uuidString
         let journal = MigrationJournal(
-            source: source.directory, target: target.directory,
+            source: source.directory, target: target.directory, targetVolume: target.volumeUUID,
             staging: target.directory.appending(path: ".xcode-runner-migration-\(token)"),
             token: token, registrations: registrations
         )
@@ -192,6 +218,8 @@ extension HostInstallation {
                 try Data(token.utf8).write(to: staged.appending(path: journal.ownershipName), options: .withoutOverwriting)
                 try manager.moveItem(at: staged, to: target.directory.appending(path: name))
             }
+            try source.checkSelectedVolume()
+            try target.checkSelectedVolume()
             let workDirectory = try target.workDirectory.compilerCanonicalURL()
             for registration in registrations {
                 try Task.checkCancellation()
@@ -204,7 +232,7 @@ extension HostInstallation {
             }
             try Task.checkCancellation()
             let committed: Storage
-            do { committed = try commitStorageDirectory(target.directory, creatingParent: false) }
+            do { committed = try commitStorageDirectory(target.directory, creatingParent: false, volumeUUID: target.volumeUUID) }
             catch {
                 // An atomic write can report failure after replacement. Read back before restoring runners.
                 let saved: Storage?
@@ -228,8 +256,11 @@ extension HostInstallation {
             if didCommit {
                 throw StorageMigrationError("The new storage folder was saved, but migration cleanup failed: \(error.localizedDescription). Restart XcodeHomeRunner to finish cleanup before runner services start.")
             }
-            do { try rollBack(journal) }
-            catch let rollbackError {
+            do {
+                try source.checkSelectedVolume()
+                try target.checkSelectedVolume()
+                try rollBack(journal)
+            } catch let rollbackError {
                 throw StorageMigrationError("Could not change the storage folder: \(error.localizedDescription). Restoring the original settings also failed: \(rollbackError.localizedDescription). Runner services remain stopped.")
             }
             throw StorageMigrationError("Could not change the storage folder: \(error.localizedDescription). The original storage and runner settings have been preserved.")
@@ -304,7 +335,7 @@ extension HostInstallation {
         }.pathComponents
     }
 
-    private func validateHostedWorkDirectories(storage: Storage) throws {
+    func validateHostedWorkDirectories(storage: Storage) throws {
         _ = try hostedRegistrationBackups(storage: storage)
     }
 

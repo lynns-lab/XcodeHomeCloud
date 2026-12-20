@@ -314,7 +314,7 @@ struct BuildOptions: ParsableArguments {
             developerDirectory: developerDirectory.map(Self.url) ?? (inheritsXcode ? nil : host?.developerDirectory)
         )
         if let host, let cache {
-            let maintenance = CompilationCacheMaintenance(directory: host.storage.compilationCacheDirectory)
+            let maintenance = CompilationCacheMaintenance(directory: host.storage.compilationCacheDirectory, storage: host.storage)
             runner.prepareHostedCompilationCache = { await maintenance.stageBeforeBuild(cache.directory) }
         }
         runner.removesImplicitDerivedData = action == .test || action == .testWithoutBuilding
@@ -330,6 +330,26 @@ struct BuildOptions: ParsableArguments {
         defer { withExtendedLifetime(operationLease) {} }
         if host != nil, let path = ProcessInfo.processInfo.environment["XCODE_RUNNER_PACKAGE_WORKSPACES"] {
             runner.packageWorkspacesDirectory = URL(filePath: path)
+        }
+        if let storage = host?.storage, storage.volumeUUID != nil {
+            let root = storage.directory.standardizedFileURL.pathComponents
+            let paths = [request.source.workingDirectory, request.outputDirectory, request.derivedDataDirectory, request.compilationCache?.directory,
+                         runner.packageWorkspacesDirectory].compactMap { $0 }
+            runner.validateHostedStorage = {
+                for path in paths {
+                    var ancestor = path.standardizedFileURL
+                    if !ancestor.pathComponents.starts(with: root) {
+                        while ancestor.path != "/", !FileManager.default.fileExists(atPath: ancestor.path) {
+                            ancestor.deleteLastPathComponent()
+                        }
+                        let resolved = ancestor.resolvingSymlinksInPath()
+                        guard let physical = try resolved.resourceValues(forKeys: [.canonicalPathKey]).canonicalPath,
+                              URL(filePath: physical).pathComponents.starts(with: root) else { continue }
+                    }
+                    try storage.checkSelectedVolume()
+                    return
+                }
+            }
         }
         runner.buildServiceExecutableURL = buildServicePath.map(Self.url) ?? host?.buildServiceExecutableURL
         let requestedPool = poolDirectory.map(Self.url)

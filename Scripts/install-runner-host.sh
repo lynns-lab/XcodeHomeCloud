@@ -3,6 +3,8 @@ set -euo pipefail
 umask 077
 
 usage="Usage: install-runner-host.sh APP [STORAGE_DIRECTORY]; drain jobs before updating"
+verify_only=0
+if [[ $# -gt 0 && "$1" == --verify-app ]]; then verify_only=1; shift; fi
 source_app=${1:?$usage}
 if [[ $# -gt 2 ]]; then echo "$usage" >&2; exit 2; fi
 identifier=lynnpd.xcodehomerunner
@@ -22,6 +24,7 @@ d=plistlib.loads((Path(sys.argv[1])/"Contents/Info.plist").read_bytes())
 if d["CFBundleIdentifier"] != "lynnpd.xcodehomerunner" or d["CFBundleExecutable"] != "XcodeHomeRunner":
     raise RuntimeError("The app is not an XcodeHomeRunner bundle")
 PY
+if [[ "$verify_only" -eq 1 ]]; then exit 0; fi
 validate_storage() {
     python3 - "$source_cli" "$1" <<'PYTHON'
 import subprocess

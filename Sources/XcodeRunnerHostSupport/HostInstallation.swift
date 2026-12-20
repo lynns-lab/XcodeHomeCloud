@@ -53,7 +53,9 @@ package struct HostInstallation: Sendable {
 
     /// The runner installations of the saved storage, or the legacy folder before storage is configured.
     package func runnersRoot() throws -> URL {
-        try storage().map(runnersRoot(for:)) ?? legacyRunnersRoot
+        guard let storage = try storage() else { return legacyRunnersRoot }
+        try storage.checkSelectedVolume()
+        return runnersRoot(for: storage)
     }
 
     /// The runner folders of the saved storage.
@@ -63,7 +65,8 @@ package struct HostInstallation: Sendable {
 
     /// The runner folders of a storage.
     package func runnerDirectories(for storage: Storage) throws -> RunnerDirectoryScan {
-        try RunnerDirectory.scan(runnersRoot(for: storage))
+        try storage.checkSelectedVolume()
+        return try RunnerDirectory.scan(runnersRoot(for: storage))
     }
     private var storageRecord: URL { hostRoot.appending(path: "storage-directory") }
     private var buildServiceRecord: URL { hostRoot.appending(path: "build-service-path") }
@@ -183,11 +186,15 @@ package struct HostInstallation: Sendable {
     package struct Storage: Sendable {
         package let directory: URL
 
-        package init(directory: URL) {
+        package let volumeUUID: String?
+
+        package init(directory: URL, volumeUUID: String? = nil) {
             self.directory = directory
+            self.volumeUUID = volumeUUID
         }
 
         package var workDirectory: URL { directory.appending(path: "Work") }
+        package var remotePackagesDirectory: URL { directory.appending(path: "RemotePackages") }
         package var compilationCacheDirectory: URL { directory.appending(path: "CompilationCache") }
         package var buildDirectory: URL { directory.appending(path: "Build") }
         /// Runner installations, unless the path contains whitespace. See `HostInstallation.runnersRoot(for:)`.
@@ -216,7 +223,63 @@ package struct HostInstallation: Sendable {
             }
         }
 
+        package static func protectedVolume(containing existing: URL, expected: String? = nil) throws -> String {
+            // The service keeps the URL across disconnects. Do not reuse its cached volume metadata.
+            let current = URL(filePath: existing.path, directoryHint: .isDirectory)
+            let identity = try current.resourceValues(forKeys: [.volumeUUIDStringKey]).volumeUUIDString
+            if let expected, expected != identity { throw ConfigurationError.wrongVolume(existing) }
+            var info = statfs()
+            guard statfs(existing.path, &info) == 0 else {
+                throw ConfigurationError.unsafeStorage("Mount the disk and make sure \(existing.path) exists.")
+            }
+            let type = withUnsafeBytes(of: info.f_fstypename) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
+            if expected != nil, info.f_flags & UInt32(MNT_RDONLY) != 0 { throw POSIXError(.EROFS) }
+            guard type == "apfs", info.f_flags & UInt32(MNT_LOCAL | MNT_IGNORE_OWNERSHIP) == UInt32(MNT_LOCAL),
+                  let uuid = identity else {
+                throw ConfigurationError.unsafeStorage("Choose a local APFS volume with ownership enabled.")
+            }
+            // Another account must not be able to replace the selected folder between jobs.
+            var parent = existing.resolvingSymlinksInPath()
+            while parent.path != "/" {
+                var attributes = stat()
+                guard lstat(parent.path, &attributes) == 0,
+                      attributes.st_uid == geteuid() || attributes.st_uid == 0,
+                      attributes.st_mode & 0o022 == 0 || attributes.st_mode & 0o1000 != 0 else {
+                    throw ConfigurationError.unsafeStorage("Use a private folder. Other accounts can replace files in \(parent.path).")
+                }
+                parent.deleteLastPathComponent()
+            }
+            return uuid
+        }
+
+        package func checkSelectedVolume() throws {
+            guard let volumeUUID else { return }
+            // Report a missing disk separately so the service can wait for it to return.
+            var root = stat()
+            guard lstat(directory.path, &root) == 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
+            _ = try Self.protectedVolume(containing: directory, expected: volumeUUID)
+            guard root.st_mode & S_IFMT == S_IFDIR, root.st_uid == geteuid() else {
+                throw ConfigurationError.unsafeStorage("Use a folder owned by this account at \(directory.path).")
+            }
+            try checkJobFolders(on: root.st_dev, checkOwner: true)
+        }
+
+        package func checkJobFolders(on device: dev_t, checkOwner: Bool) throws {
+            for location in [workDirectory, buildDirectory, compilationCacheDirectory, runnersDirectory, remotePackagesDirectory] {
+                var info = stat()
+                if lstat(location.path, &info) != 0 {
+                    if errno == ENOENT { continue }
+                    throw POSIXError(.init(rawValue: errno) ?? .EIO)
+                }
+                guard info.st_mode & S_IFMT == S_IFDIR, info.st_dev == device,
+                      !checkOwner || info.st_uid == geteuid(), info.st_mode & 0o022 == 0 else {
+                    throw ConfigurationError.unsafeStorage("Use a private folder on the selected disk at \(location.path).")
+                }
+            }
+        }
+
         package func requireAvailableParent() throws {
+            try checkSelectedVolume()
             guard try directory.resolvingSymlinksInPath().resourceValues(forKeys: [.isDirectoryKey]).isDirectory == true else {
                 throw NSError(domain: NSPOSIXErrorDomain, code: Int(ENOTDIR), userInfo: [NSURLErrorKey: directory])
             }
@@ -229,10 +292,49 @@ package struct HostInstallation: Sendable {
         }
     }
 
-    package func storage() throws -> Storage? {
+    private struct VolumeSelection: Codable {
+        let path: String
+        let uuid: String
+    }
+
+    @discardableResult
+    @concurrent package func initializeStorage(on volumeUUID: String?, at directory: URL?) async throws -> Storage? {
+        try await withStorageLock {
+            let requested = try requestedStorage()
+            if let requested, let directory { try requested.requireMatchingDirectory(directory) }
+            if let existing = try storage() {
+                if let directory { try existing.requireMatchingDirectory(directory) }
+                return nil
+            }
+            if let saved = requested?.volumeUUID, let volumeUUID, saved != volumeUUID, let requested {
+                throw ConfigurationError.wrongVolume(requested.directory)
+            }
+            return try commitStorageDirectory(directory ?? requested?.directory ?? defaultStorageDirectory,
+                                              creatingParent: directory == nil && requested == nil,
+                                              volumeUUID: requested?.volumeUUID ?? volumeUUID, initialSetup: true)
+        }
+    }
+
+    /// Forget only the selection created by this failed setup. Keep the job folders intact.
+    package func discardInitialSelection(_ created: Storage) throws {
+        try withStorageLock {
+            guard let saved = try storage(), saved.directory.path == created.directory.path,
+                  saved.volumeUUID == created.volumeUUID else { return }
+            try FileManager.default.removeItem(at: storageRecord)
+        }
+    }
+
+    package func storage() throws -> Storage? { try readStorage(from: storageRecord) }
+
+    func readStorage(from storageRecord: URL) throws -> Storage? {
         let data: Data
         do { data = try Data(contentsOf: storageRecord) }
         catch let error as CocoaError where error.code == .fileReadNoSuchFile { return nil }
+        if data.first == UInt8(ascii: "{") {
+            let selection = try JSONDecoder().decode(VolumeSelection.self, from: data)
+            guard selection.path.hasPrefix("/") else { throw ConfigurationError.invalidStorageRecord(storageRecord) }
+            return Storage(directory: URL(filePath: selection.path), volumeUUID: selection.uuid)
+        }
         guard let path = String(data: data, encoding: .utf8), !path.isEmpty, path.hasPrefix("/") else {
             throw ConfigurationError.invalidStorageRecord(storageRecord)
         }
@@ -258,13 +360,21 @@ package struct HostInstallation: Sendable {
         try withStorageLock { try commitStorageDirectory(directory, creatingParent: false) }
     }
 
-    package func commitStorageDirectory(_ directory: URL, creatingParent: Bool) throws -> Storage {
-        let requested = Storage(directory: directory)
+    package func commitStorageDirectory(_ directory: URL, creatingParent: Bool, volumeUUID: String? = nil,
+                                initialSetup: Bool = false) throws -> Storage {
+        let requested = Storage(directory: directory, volumeUUID: volumeUUID)
         try requested.prepare(creatingParent: creatingParent)
-        let storage = Storage(directory: try requested.directory.resolvingSymlinksInPath().compilerCanonicalURL())
+        let storage = Storage(directory: try requested.directory.resolvingSymlinksInPath().compilerCanonicalURL(), volumeUUID: volumeUUID)
+        if initialSetup { try validateHostedWorkDirectories(storage: storage) }
         try FileManager.default.createDirectory(at: hostRoot, withIntermediateDirectories: true)
-        try Data(storage.directory.path(percentEncoded: false).utf8).write(to: storageRecord, options: .atomic)
+        try save(storage, to: storageRecord)
         return storage
+    }
+
+    func save(_ storage: Storage, to storageRecord: URL) throws {
+        let path = storage.directory.path
+        let data = try storage.volumeUUID.map { try JSONEncoder().encode(VolumeSelection(path: path, uuid: $0)) } ?? Data(path.utf8)
+        try data.write(to: storageRecord, options: .atomic)
     }
 
     package func withStorageLock<Result>(_ operation: () throws -> Result) throws -> Result {
@@ -337,6 +447,7 @@ package struct HostInstallation: Sendable {
             "XCODE_RUNNER_HOST_STORAGE_DIRECTORY": storage.directory.path(percentEncoded: false),
             "XCODE_RUNNER_HOST_ROOT": hostRoot.path(percentEncoded: false),
         ]
+        values["XCODE_RUNNER_HOST_STORAGE_UUID"] = storage.volumeUUID
         values["XCODE_RUNNER_HOST_EXECUTABLE"] = hostExecutable?.path(percentEncoded: false)
         configureGitTransport(in: &values)
         return values
@@ -374,6 +485,8 @@ package struct HostInstallation: Sendable {
 
     package enum ConfigurationError: LocalizedError {
         case invalidStorageRecord(URL)
+        case wrongVolume(URL)
+        case unsafeStorage(String)
         case invalidBuildServiceRecord(URL)
         case invalidDeveloperDirectoryRecord(URL)
         case alreadyConfigured(URL)
@@ -381,6 +494,8 @@ package struct HostInstallation: Sendable {
 
         package var errorDescription: String? {
             switch self {
+            case .unsafeStorage(let reason): reason
+            case .wrongVolume(let url): "Reconnect the selected storage volume for \(url.path)."
             case .invalidStorageRecord(let url): "Invalid storage configuration at \(url.path(percentEncoded: false))."
             case .invalidBuildServiceRecord(let url): "Invalid build service configuration at \(url.path(percentEncoded: false))."
             case .invalidDeveloperDirectoryRecord(let url): "Invalid Xcode configuration at \(url.path(percentEncoded: false))."

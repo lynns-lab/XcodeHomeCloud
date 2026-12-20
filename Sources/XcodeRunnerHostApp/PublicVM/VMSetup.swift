@@ -89,9 +89,8 @@ extension VMDeployment {
                         localRestore = nil
                     }
                     settings.vmSetup?.step = "Checking Xcode and Swift package support"
-                    let destination = path.map { URL(filePath: $0, directoryHint: .isDirectory) }
-                        ?? settings.installation.hostRoot.appending(path: "PublicVM-\(UUID())")
-                    directory = try VMStorage.createImageDirectory(destination)
+                    if path == nil { try settings.installation.storage()?.requireAvailableParent() }
+                    directory = try VMStorage.createImageDirectory(at: path, storage: settings.activeStorageDirectory)
                 }
                 settings.vmSetup?.directory = directory.path
                 let record = storageRecord(directory, repositoryID: nil, pairing: pairing, installation: settings.installation)
@@ -149,6 +148,10 @@ extension VMDeployment {
         return image
     }
 
+    @concurrent private static func stageDownload(_ source: URL, at destination: URL) async throws {
+        try FileManager.default.moveItem(at: source, to: destination)
+    }
+
     private static func createImage(_ storage: VMStorage, xcode: String, restore: VZMacOSRestoreImage?, acceptGuestMacOSLicense: Bool,
                                     builds: [String], settings: HostSettingsModel) async throws {
         let directory = storage.directory
@@ -193,13 +196,22 @@ extension VMDeployment {
             settings.vmSetup?.step = "Downloading macOS from Apple"
             let latest = try await VZMacOSRestoreImage.latestSupported
             let (url, response) = try await URLSession.shared.download(from: latest.url)
+            let ipsw = directory.appending(path: "Restore.ipsw")
+            var download = url
             try await VMImage.withCleanup {
                 guard (response as? HTTPURLResponse)?.statusCode == 200 else {
                     throw HostSettingsError("Could not download the macOS restore image.")
                 }
-                let image = try await restoreImage(at: url, acceptGuestMacOSLicense: acceptGuestMacOSLicense)
+                try storage.checkActive()
+                try await stageDownload(url, at: ipsw)
+                download = ipsw
+                try storage.checkActive()
+                let image = try await restoreImage(at: ipsw, acceptGuestMacOSLicense: acceptGuestMacOSLicense)
                 try await install(image, runtimeBytes: bytes)
-            } cleanup: { try FileManager.default.removeItem(at: url) }
+            } cleanup: {
+                if download == ipsw { try storage.checkActive() }
+                try FileManager.default.removeItem(at: download)
+            }
         }
         try Task.checkCancellation()
         settings.vmSetup?.step = "Copying and verifying Xcode"

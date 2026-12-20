@@ -4,6 +4,7 @@ import ParameterStoreKit
 import Synchronization
 import Testing
 import XcodeRunnerKit
+@testable import XcodeRunnerHostApp
 @testable import XcodeRunnerHostSupport
 
 struct HostInstallationTests {
@@ -249,6 +250,53 @@ struct HostInstallationTests {
         }
         #expect(try installation.storage()?.directory == storage.directory)
         #expect(try Data(contentsOf: retained) == Data("checkout".utf8))
+    }
+
+    @Test func managedStorageChecksTheSelectedVolumeAtSetupAndLaunch() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let installation = HostInstallation(homeDirectory: root)
+        let directory = root.appending(path: "External Disk/XcodeRunnerKit")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let uuid = try #require(directory.resourceValues(forKeys: [.volumeUUIDStringKey]).volumeUUIDString)
+        let other = UUID().uuidString
+        await #expect(throws: HostInstallation.ConfigurationError.self) {
+            _ = try await installation.initializeStorage(on: other, at: directory)
+        }
+        #expect(try installation.storage() == nil)
+        let work = directory.appending(path: "Work")
+        try FileManager.default.createSymbolicLink(at: work, withDestinationURL: root)
+        await #expect(throws: HostInstallation.ConfigurationError.self) { _ = try await installation.initializeStorage(on: uuid, at: directory) }
+        try FileManager.default.removeItem(at: work)
+        let pending = HostInstallation(homeDirectory: root.appending(path: "Pending"))
+        _ = try await pending.requestStorageDirectory(root)
+        await #expect(throws: HostInstallation.ConfigurationError.self) {
+            _ = try await pending.initializeStorage(on: uuid, at: directory)
+        }
+        let internalSelection = try await installation.initializeStorage(on: nil, at: nil)
+        try installation.discardInitialSelection(#require(internalSelection))
+        #expect(try installation.storage() == nil)
+        let initial = try await installation.initializeStorage(on: uuid, at: directory)
+        try installation.discardInitialSelection(#require(initial))
+        #expect(try installation.storage() == nil)
+        try await installation.initializeStorage(on: uuid, at: directory)
+        let saved = try await installation.prepareStorageForLaunch()
+        #expect(try saved.directory == directory.compilerCanonicalURL())
+        try await RemoteOperations.requireStorage(saved)
+        let record = installation.hostRoot.appending(path: "storage-directory")
+        let original = try String(contentsOf: record, encoding: .utf8)
+        try Data(original.replacingOccurrences(of: uuid, with: other).utf8).write(to: record)
+        let replaced = try #require(try installation.storage())
+        let maintenance = CompilationCacheMaintenance(directory: replaced.compilationCacheDirectory, storage: replaced)
+        #expect(throws: HostInstallation.ConfigurationError.self) { try maintenance.deleteStaged() }
+        #expect(throws: HostInstallation.ConfigurationError.self) { try installation.runnerDirectories() }
+        #expect(throws: HostInstallation.ConfigurationError.self) { try installation.runnerDirectories(for: replaced) }
+        await #expect(throws: HostInstallation.ConfigurationError.self) {
+            try await RemoteOperations.requireStorage(replaced)
+        }
+        await #expect(throws: HostInstallation.ConfigurationError.self) {
+            _ = try await installation.prepareStorageForLaunch()
+        }
     }
 
     @Test func initialSelectionStoresThePhysicalParentOfAnAlias() throws {

@@ -155,6 +155,7 @@ package struct GitHubRunnerScaleSet: Sendable {
     let needsLabelRefresh: Bool
     private let hasStaleRoutingLabels: Bool
     private let sessionFile: URL
+    private let sessionStorage: HostInstallation.Storage?
     private struct SavedSession: Codable { let set: Int; let session: UUID }
     let session: Session
     private let endpoint: URL
@@ -200,7 +201,7 @@ package struct GitHubRunnerScaleSet: Sendable {
 
     static func connect(
         grant: Grant, name: String, labels: [String], owner: String, sessionFile: URL, renewGrant: @escaping @Sendable () async throws -> Grant,
-        serviceOwned: Bool = false, transport: @escaping GitHubClient.Transport = { try await URLSession.shared.data(for: $0) }
+        serviceOwned: Bool = false, sessionStorage: HostInstallation.Storage? = nil, transport: @escaping GitHubClient.Transport = { try await URLSession.shared.data(for: $0) }
     ) async throws -> Self {
         let credentials = try await credentials(repository: grant.repository, registrationToken: grant.registrationToken, transport: transport)
         let sets = credentials.url.appending(path: "_apis/runtime/runnerscalesets")
@@ -266,6 +267,7 @@ package struct GitHubRunnerScaleSet: Sendable {
             do { session = try await openSession() }
             catch let conflict as GitHubError {
                 guard case .response(status: 409, message: _) = conflict else { throw conflict }
+                try sessionStorage?.checkSelectedVolume()
                 let saved: SavedSession
                 do { saved = try JSONDecoder().decode(SavedSession.self, from: Data(contentsOf: sessionFile)) }
                 catch CocoaError.fileReadNoSuchFile { throw conflict }
@@ -274,8 +276,10 @@ package struct GitHubRunnerScaleSet: Sendable {
                 catch GitHubError.response(status: 404, message: _) { }
                 session = try await openSession()
             }
-            do { try JSONEncoder().encode(SavedSession(set: id, session: session.sessionId)).write(to: sessionFile, options: .atomic) }
-            catch {
+            do {
+                try sessionStorage?.checkSelectedVolume()
+                try JSONEncoder().encode(SavedSession(set: id, session: session.sessionId)).write(to: sessionFile, options: .atomic)
+            } catch {
                 let original = error
                 do { try await delete(versioned(sessions.appending(path: session.sessionId.uuidString)), token: credentials.token, transport: transport) }
                 catch { throw HostSettingsError("\(original.localizedDescription) Could not close the new GitHub session: \(error.localizedDescription)") }
@@ -308,7 +312,7 @@ package struct GitHubRunnerScaleSet: Sendable {
         let observedLabels = existing == nil ? scaleSet.labels : updatedLabels ?? scaleSet.labels
         return Self(id: id, labels: observedLabels.map(\.name).sorted(),
                     needsLabelRefresh: needsLabelRefresh, hasStaleRoutingLabels: hasStaleRoutingLabels,
-                    sessionFile: sessionFile, session: session, endpoint: endpoint,
+                    sessionFile: sessionFile, sessionStorage: sessionStorage, session: session, endpoint: endpoint,
                     runnersURL: runners,
                     admin: admin, queue: queue, transport: transport)
     }
@@ -989,6 +993,7 @@ package struct GitHubRunnerScaleSet: Sendable {
                 try await Self.delete(Self.versioned(endpoint.appending(path: "sessions/" + session.sessionId.uuidString)), token: credentials.token, transport: transport)
             }
         } catch GitHubError.response(status: 404, message: _) { }
+        try sessionStorage?.checkSelectedVolume()
         do { try FileManager.default.removeItem(at: sessionFile) } catch CocoaError.fileNoSuchFile { }
     }
 

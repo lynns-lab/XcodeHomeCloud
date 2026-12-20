@@ -105,7 +105,7 @@ private struct VMSetupSheet: View {
                             .onChange(of: restore) { acceptedMacOS = false }
                     }
                     pathField(existing ? "Image folder" : "New image folder", path: $image,
-                              prompt: existing ? "Required" : "Managed by XcodeHomeRunner", folder: true)
+                              prompt: existing ? "Required" : "Use runner storage", folder: true)
                 } footer: {
                     Text("Paths are on \(model.mac.object). Use a private APFS folder with ownership enabled.")
                 }
