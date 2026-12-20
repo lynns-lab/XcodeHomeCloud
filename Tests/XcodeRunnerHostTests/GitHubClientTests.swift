@@ -172,7 +172,7 @@ struct GitHubClientTests {
             throw HostLinkError.unexpectedReply
         }
         #expect(previous.map(\.id) == [12])
-        #expect(HostLink.version == 52)
+        #expect(HostLink.version == 53)
     }
 
     @Test func workflowFileUsesTheAttemptCommitAndTheSharedQuota() async throws {
@@ -917,7 +917,7 @@ struct GitHubClientTests {
                     #expect(activities.active == 1)
                     #expect(await transport.requests.last?.url?.path.hasSuffix("generatejitconfig") == true)
                     retired = true
-                }, authorize: {})
+                }, authorize: { nil })
             }
             #expect(!startupFailure)
         } catch let error as HostSettingsError where startupFailure {
@@ -982,11 +982,55 @@ struct GitHubClientTests {
         }
     }
 
+    @Test func networkRulesApplyToBothTheProxyAndNativeSigningTools() throws {
+        let policy = try JSONDecoder().decode(VMNetworkPolicy.self, from: Data("""
+        {
+          "ownerID": 42,
+          "jobs": {"allow": ["Cache.Example.org"], "deny": ["blocked.example.org", "github.com"]},
+          "signing": {"allow": ["ticket.example.org", "blocked.example.org"], "deny": ["timestamp.apple.com"]},
+          "publishing": {"allow": ["cdn.example.org"], "deny": ["uploads.github.com"]}
+        }
+        """.utf8))
+        func permits(_ host: String, _ access: VMEgress.Access) -> Bool {
+            VMEgress.destination("CONNECT \(host):443 HTTP/1.1", access: access, policy: policy) != nil
+        }
+        for role: VMEgress.Access in [[], .sign, .publish] {
+            #expect(permits("cache.example.org", role))
+            #expect(!permits("github.com", role))
+            #expect(!permits("blocked.example.org", role))
+            #expect(permits("ticket.example.org", role) == (role == .sign))
+            #expect(permits("cdn.example.org", role) == (role == .publish))
+        }
+        #expect(!permits("uploads.github.com", .publish))
+        #expect(!permits("timestamp.apple.com", .sign))
+        let hosts = policy.signingServices.map(\.host)
+        #expect(!hosts.contains("timestamp.apple.com"))
+        #expect(!hosts.contains("blocked.example.org"))
+        #expect(!hosts.contains("cdn.example.org"))
+        #expect(hosts.contains("ticket.example.org"))
+        #expect(hosts.contains("notary-artifacts-prod.s3.amazonaws.com"))
+        let file = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: file) }
+        try Data(#"{"ownerID":42,"jobs":{"denyHosts":["github.com"]}}"#.utf8).write(to: file)
+        #expect(throws: HostSettingsError.self) { try VMNetworkPolicy.load(at: file) }
+        try Data(#"{"ownerID":42,"jobs":{},"jobs":{"deny":["github.com"]}}"#.utf8).write(to: file)
+        #expect(throws: HostSettingsError.self) { try VMNetworkPolicy.load(at: file) }
+        let hostsToAdd = (0..<129).map { "additional-\($0).example.org" }
+        let large: [String: Any] = ["ownerID": 42, "signing": ["allow": hostsToAdd],
+                                    "release": ["workflow": "release.yml", "branch": "main", "environment": "signing"]]
+        try JSONSerialization.data(withJSONObject: large).write(to: file)
+        #expect(throws: HostSettingsError.self) { try VMNetworkPolicy.load(at: file) }
+        for name in ["*", "*.example.org", "a.b\nlocalhost", "192.168.0.1", "example.org:443", "https://example.org"] {
+            let data = try JSONSerialization.data(withJSONObject: ["ownerID": 42, "signing": ["allow": [name]]])
+            #expect(throws: HostSettingsError.self) { try JSONDecoder().decode(VMNetworkPolicy.self, from: data) }
+        }
+    }
+
     @Test func onlyTheSelectedServiceCanBeReachedFromEachJob() {
         for (host, role): (String, VMEgress.Access) in [
             ("pypi.org", .pypi), ("files.pythonhosted.org", .pypi), ("uploads.github.com", .publish),
             ("appstoreconnect.apple.com", .sign), ("notary-submissions-prod.s3.us-west-2.amazonaws.com", .sign),
-            ("api.apple-cloudkit.com", .sign)
+            ("api.apple-cloudkit.com", .sign), ("notary-artifacts-prod.s3.amazonaws.com", .sign)
         ] {
             for access: VMEgress.Access in [[], .pypi, .sign, .publish, [.pypi, .sign], [.pypi, .publish]] {
                 let result = VMEgress.destination("CONNECT \(host):443 HTTP/1.1", access: access)

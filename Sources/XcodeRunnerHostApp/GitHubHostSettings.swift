@@ -8,6 +8,7 @@ import XcodeRunnerGitHub
 import XcodeRunnerHostProtocol
 import XcodeRunnerHostSupport
 import XcodeRunnerKit
+import XcodeRunnerVM
 
 struct GitHubHostConfiguration: Codable, Equatable {
     var repositories: [GitHubRepository] = []
@@ -1143,7 +1144,7 @@ extension GitHubHostSettings {
             throw HostSettingsError("The repository is no longer selected on the manager.")
         }
         let scope = approvedScope(saved)
-        let publicVM = access == .connectPublicVM || access == .acceptPublicVMJob || access == .acceptPublicVMNetworkJob
+        let publicVM = access == .connectPublicVM || access == .acceptPublicVMJob
         guard !changedVisibility.contains(repositoryID),
               access == .checkConnection || scope == (publicVM ? .publicRunners : .privateRunners) else {
             throw HostSettingsError("Select this repository again to authorize its current execution environment.")
@@ -1151,10 +1152,14 @@ extension GitHubHostSettings {
         if access == .checkConnection { return .completed }
         if access == .queuedJobs { return try await queueSnapshot(repositoryID: repositoryID, accountID: accountID) }
         let reply: HostLinkReply = try await authenticated { token in
-            if access == .acceptPublicVMNetworkJob {
+            if access == .acceptPublicVMJob {
                 let entry = try await client.admittedRepository(repositoryID, publicVM: true, accessToken: token)
-                guard let owner = entry.ownerID else { throw HostSettingsError("GitHub did not identify the repository owner.") }
-                return .publicVMOwner(owner)
+                let file = installation.hostRoot.appending(path: "PublicVM/Network/\(repositoryID).json")
+                let policy = try VMNetworkPolicy.load(at: file)
+                if let policy, entry.ownerID != policy.ownerID {
+                    throw HostSettingsError("Check the owner ID in the manager’s network policy for repository \(repositoryID).")
+                }
+                return .publicVMNetwork(policy)
             }
             let grant = try await client.authorizeJob(
                 in: repositoryID, issueToken: access == .connect || access == .connectPublicVM,

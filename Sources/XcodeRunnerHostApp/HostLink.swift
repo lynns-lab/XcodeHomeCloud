@@ -11,6 +11,7 @@ import X509
 import XcodeRunnerHostProtocol
 import XcodeRunnerHostSupport
 import XcodeRunnerKit
+import XcodeRunnerVM
 
 /// What the Mac that asks to pair does with the other Mac.
 enum PairingRole: String, Codable, Sendable {
@@ -359,7 +360,7 @@ enum HostLinkReply: Codable, Sendable {
     case publicRunnerChange(PublicRunnerChange)
     case publicRunnerPlan([GitHubRepository], change: PublicRunnerChange?)
     case runnerGrant(GitHubRunnerScaleSet.Grant)
-    case publicVMOwner(Int)
+    case publicVMNetwork(VMNetworkPolicy?)
     case finishingGitHubJob
     case activity([RunnerMetricSample])
     case simulatorRuntimes(SimulatorRuntimeReply)
@@ -531,7 +532,7 @@ enum HostLink {
     /// The TXT record key of both services holding `version`, so a Mac can tell before it connects.
     static let versionKeyName = "version"
     /// Increment whenever the protocol changes. Each connection requires an exact match.
-    static let version = 52
+    static let version = 53
 
     private struct Greeting: Codable, Sendable {
         let version: Int

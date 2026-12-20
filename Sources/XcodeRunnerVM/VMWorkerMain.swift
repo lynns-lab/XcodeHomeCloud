@@ -34,7 +34,7 @@ import XcodeRunnerHostProtocol
                     guard wire.isWaiting else { throw HostSettingsError("The idle VM disconnected.") }
                     try await listener.resumeForJob()
                     try await control.send(VMReport(exitStatus: 0))
-                    let task = try await control.receive(VMTask.self, timeout: .seconds(180))
+                    let task = try await control.receive(VMTask.self, timeout: .seconds(180), limit: VMWire.jobLimit)
                     if case .sealCache = task { throw HostSettingsError("Cache authoring is unavailable in a worker.") }
                     if case .networkJob(let jit, let repository, let policy) = task {
                         listener.configure(repository: repository, policy: policy)

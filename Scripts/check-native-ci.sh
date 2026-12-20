@@ -18,11 +18,14 @@ trap cancel_jobs INT TERM
 app="$RUNNER_TEMP/RunnerHost/XcodeHomeRunner.app"
 cli="$RUNNER_TEMP/bin/xcode-runner"
 
-# The package tests have their own pool and DerivedData.
+# The tests and the probe builds share two slots and a compiler store.
+probe_temp="$RUNNER_TEMP"
+"$cli" pool configure --pool-directory "$RUNNER_TEMP/Pool" --maximum-concurrent-jobs 2 &
+# If setup fails, fail the tests but still run all six standalone checks.
+wait "$!" || probe_temp=
 (
     trap cancel_jobs TERM
-    "$cli" pool configure --pool-directory "$RUNNER_TEMP/Pool" --maximum-concurrent-jobs 2 &
-    wait "$!"
+    [[ -n "$probe_temp" ]] || exit 1
     "$cli" test --local \
         --package "$GITHUB_WORKSPACE" --scheme XcodeRunnerKit-Package \
         --destination 'platform=macOS,arch=arm64' \
@@ -41,7 +44,7 @@ check() {
     local script=$1 start=$SECONDS result=passed
     shift
     echo "Running $script"
-    python3 "Scripts/$script" "$@" 2>&1 | LC_ALL=C sed -u "s/^/[$script] /" &
+    XCODE_RUNNER_CI_TEMP="$probe_temp" python3 "Scripts/$script" "$@" 2>&1 | LC_ALL=C sed -u "s/^/[$script] /" &
     if ! wait "$!"; then
         echo "::error::$script failed"
         result=failed
