@@ -51,22 +51,21 @@ actor CompilerStore {
         let file = folder.appending(component: "Entries.sqlite")
         if !write && !FileManager.default.fileExists(atPath: file.path) { return nil }
         var connection: OpaquePointer?
-        let flags = (write ? SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE : SQLITE_OPEN_READONLY) | SQLITE_OPEN_NOFOLLOW
+        // The first lookup after a crash may have to roll back SQLite's hot journal.
+        let flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_NOFOLLOW | (write ? SQLITE_OPEN_CREATE : 0)
         let code = sqlite3_open_v2(file.path, &connection, flags, nil)
         defer { sqlite3_close(connection) }
         guard code == SQLITE_OK, let connection else { throw HostSettingsError("Cannot open the shared compiler cache (\(code)).") }
         sqlite3_busy_timeout(connection, 500)
-        if write {
-            try execute(connection, """
-                CREATE TABLE IF NOT EXISTS entries (
-                    owner INTEGER, repository INTEGER, kind INTEGER, digest BLOB, payload BLOB, inserted INTEGER,
-                    PRIMARY KEY(owner,repository,kind,digest)
-                ) WITHOUT ROWID;
-                CREATE TABLE IF NOT EXISTS usage (
-                    owner INTEGER, repository INTEGER, bytes INTEGER, updated INTEGER, PRIMARY KEY(owner,repository)
-                ) WITHOUT ROWID;
-                """)
-        }
+        try execute(connection, """
+            CREATE TABLE IF NOT EXISTS entries (
+                owner INTEGER, repository INTEGER, kind INTEGER, digest BLOB, payload BLOB, inserted INTEGER,
+                PRIMARY KEY(owner,repository,kind,digest)
+            ) WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS usage (
+                owner INTEGER, repository INTEGER, bytes INTEGER, updated INTEGER, PRIMARY KEY(owner,repository)
+            ) WITHOUT ROWID;
+            """)
         return try body(connection)
     }
 

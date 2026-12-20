@@ -2,6 +2,7 @@ import AppKit
 import ComputeKit
 import CryptoKit
 import Dispatch
+import CompilerCacheKit
 import Foundation
 import Network
 import Observation
@@ -371,13 +372,19 @@ struct HostPairingTests {
                 from: mac.pairing, reply: { guard case .completed = $0 else { throw HostLinkError.unexpectedReply } },
                 next: { throw CancellationError() })
         }
+        let privateRead = CompilerRequest.read(.init(repository: 7, owner: 1, isPublic: false),
+                                               CacheKey(.action, hashing: Data("task".utf8)))
         try await reportDedicated()
         #expect(host.managedMacs.mac(mac.id)?.dashboardGrant == nil)
+        #expect(!host.managedMacs.allowsCompilerCache(privateRead, from: mac.pairing))
+        #expect(!host.managedMacs.allowsCompilerCache(.open(repository: 7, isPublic: nil, job: nil), from: mac.pairing))
+        #expect(host.managedMacs.allowsCompilerCache(.open(repository: 7, isPublic: true, job: nil), from: mac.pairing))
         worker.publicVM = .init(repositoryID: 7, repository: nil, state: .waitingForJob)
         try await waitUntil { worker.management.managementPort != nil }
         await host.managedMacs.checkStatus(of: mac.id, at: try local(worker.management.managementPort))
         let first = try #require(worker.management.dashboardGrant)
         #expect(host.authorizesDashboard(first.id))
+        #expect(host.managedMacs.allowsCompilerCache(privateRead, from: mac.pairing))
         await worker.management.shutDown()
         let manager = try #require(worker.management.manager)
         #expect(try HostManagement.dedicatedManager(in: store) == manager)
@@ -389,6 +396,7 @@ struct HostPairingTests {
         if reportsToManager {
             try await reportDedicated()
             #expect(!host.authorizesDashboard(first.id) && peers.read() == unreadable)
+            #expect(!host.managedMacs.allowsCompilerCache(privateRead, from: mac.pairing))
             try peers.write(original)
             try await reportDedicated()
             #expect(host.managedMacs.mac(mac.id)?.dashboardGrant == nil)
