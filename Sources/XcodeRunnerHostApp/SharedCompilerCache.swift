@@ -79,16 +79,23 @@ private final class CompilerReader: Sendable {
     func read(_ key: CacheKey) async throws -> Data? {
         let (response, reply) = AsyncStream<Data?>.makeStream()
         guard case .enqueued = requests.yield(Lookup(key: key, reply: reply)) else { throw HostLinkError.rejected }
-        return try await HostLink.within(.seconds(4)) {
-            for await value in response { return value }
-            throw HostLinkError.unexpectedReply
+        do {
+            return try await HostLink.within(.seconds(4)) {
+                for await value in response { return value }
+                throw HostLinkError.unexpectedReply
+            }
+        } catch {
+            close()
+            throw error
         }
     }
 
-    deinit {
+    private func close() {
         requests.finish()
         connection.cancel()
     }
+
+    deinit { close() }
 }
 
 /// A session belongs to one listener job. Guest messages have no authority to select a scope or grant write access.

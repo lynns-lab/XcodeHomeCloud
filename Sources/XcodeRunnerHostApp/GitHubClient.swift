@@ -571,6 +571,7 @@ struct GitHubClient: Sendable {
             let commit: Commit
         }
         struct Comparison: Decodable { let status: String }
+        struct Reference: Decodable { let ref: String }
         struct Job: Decodable {
             let runner_id: Int?
             let runner_name: String?
@@ -598,7 +599,10 @@ struct GitHubClient: Sendable {
         do {
             let branch: Branch = try await load("\(base)/branches/\(repo.default_branch)")
             guard branch.name == repo.default_branch, !scope.isPublic || branch.protected else { return .read }
-            // A tag can be named after the branch. Only accept code that actually landed on that branch.
+            // GitHub reports only a short name for a push. If a tag has the same name as
+            // the branch, the manager cannot independently disambiguate the run.
+            let tags: [Reference] = try await load("\(base)/git/matching-refs/tags/\(repo.default_branch)")
+            guard !tags.contains(where: { $0.ref == "refs/tags/\(repo.default_branch)" }) else { return .read }
             if run.head_sha != branch.commit.sha {
                 let comparison: Comparison = try await load("\(base)/compare/\(run.head_sha)...\(branch.commit.sha)")
                 guard comparison.status == "ahead" else { return .read }

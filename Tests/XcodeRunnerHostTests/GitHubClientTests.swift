@@ -60,7 +60,7 @@ struct GitHubClientTests {
         let scope = CompilerScope(repository: 7, owner: 2, isPublic: true)
         let job = CompilerJobID(run: 8, runner: 11, name: "vm")
         func access(event: String = "push", visibility: String = "public", owner: Int = 2, protected: Bool = true, runner: Int = 11,
-                    head: String = "current", branchStatus: Int = 200, completed: Bool = true,
+                    head: String = "current", tag: String = "main-preview", branchStatus: Int = 200, completed: Bool = true,
                     conclusion: String = "success") async throws -> GitHubClient.CompilerAccess {
             let path = "/repositories/7"
             let transport = GitHubTestTransport([
@@ -68,6 +68,7 @@ struct GitHubClientTests {
                       body: #"{"id":8,"run_attempt":2,"event":"\#(event)","head_repository":{"id":7},"head_branch":"main","head_sha":"current"}"#),
                 .init(path: path, body: #"{"id":7,"visibility":"\#(visibility)","owner":{"id":\#(owner)},"default_branch":"main"}"#),
                 .init(path: path + "/branches/main", body: #"{"name":"main","protected":\#(protected),"commit":{"sha":"\#(head)"}}"#, status: branchStatus),
+                .init(path: path + "/git/matching-refs/tags/main", body: #"[{"ref":"refs/tags/\#(tag)"}]"#),
             ] + (head == "current" ? [] : [
                 .init(path: path + "/compare/current...\(head)", body: #"{"status":"diverged"}"#)
             ]) + [
@@ -94,6 +95,8 @@ struct GitHubClientTests {
         #expect(try await access(protected: false, completed: false) == .read)
         #expect(try await access(protected: false) == .read)
         #expect(try await access(runner: 12) == .read)
+        #expect(try await access(tag: "main", completed: false) == .read)
+        #expect(try await access(tag: "main") == .read)
         #expect(try await access(head: "unrelated") == .read)
         #expect(try await access(conclusion: "failure") == .read)
     }

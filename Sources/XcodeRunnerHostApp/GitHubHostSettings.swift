@@ -842,9 +842,12 @@ final class GitHubHostSettings {
     func compilerScope(repository id: Int, isPublic requiredVisibility: Bool?) -> CompilerScope? {
         guard account != nil, !isShuttingDown, management?.manager == nil,
               listingGeneration == accountGeneration, let owner = appAccess.repositoryOwnerIDs[id] else { return nil }
-        let isPublic = selectedPublicRepositories.contains { $0.id == id }
+        guard let saved = configuration.repositories.first(where: { $0.id == id }),
+              let current = repositories.first(where: { $0.id == id }),
+              approvedScope(saved) == RepositoryScope(current) else { return nil }
+        let isPublic = RepositoryScope(current) == .publicRunners
         guard requiredVisibility == nil || isPublic == requiredVisibility,
-              isPublic || selectedPrivateRepository(id) != nil else { return nil }
+              isPublic || current.allowsNativeRunner else { return nil }
         return CompilerScope(repository: id, owner: owner, isPublic: isPublic)
     }
 
