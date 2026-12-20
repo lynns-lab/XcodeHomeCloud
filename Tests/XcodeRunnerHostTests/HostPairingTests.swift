@@ -2556,9 +2556,14 @@ struct HostPairingTests {
             return try await thisMac.answer(pairing: request)
         }, hasHost: { isInstalled })
         let host = PairedMacs(store: MemorySecretStore(), name: "Manager", role: .manager, browses: false)
+        let login = DashboardLogin(setup: setup, isEnabled: { !isInstalled })
+        login.refreshLoginItem()
+        #expect(login.enabled)
 
-        setup.start()
+        let sheet = AddMacModel(macs: host, thisMac: login.setup)
+        sheet.thisMac?.start()
         try await waitUntil { setup.phase == .waiting }
+        #expect(!login.enabled)
         #expect(thisMac.management.pairingWindow?.role == .manager)
         try await waitUntil { thisMac.management.pairingWindow?.port != nil }
 

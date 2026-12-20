@@ -94,7 +94,15 @@ extension PairedMacs {
 @MainActor @Observable
 final class DashboardLogin {
     private(set) var enabled = false
-    let setup = ThisMacSetup.forSheet(role: .manager)
+    let setup: ThisMacSetup?
+    private let isEnabled: @MainActor () -> Bool
+
+    init(setup: ThisMacSetup? = .forDashboard(),
+         isEnabled: @escaping @MainActor () -> Bool = { SMAppService.mainApp.status == .enabled }) {
+        self.setup = setup
+        self.isEnabled = isEnabled
+        setup?.didInstall = { [weak self] in self?.refreshLoginItem() }
+    }
 
     // macOS uses notRegistered both on first launch and after the person removes the login item.
     private static let didSetUpLoginItem = "didSetUpDashboardLoginItem"
@@ -121,7 +129,7 @@ final class DashboardLogin {
     }
 
     func refreshLoginItem() {
-        enabled = SMAppService.mainApp.status == .enabled
+        enabled = isEnabled()
     }
 
     private func registerLoginItemIfNeeded() throws {

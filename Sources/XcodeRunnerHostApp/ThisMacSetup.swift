@@ -20,12 +20,11 @@ final class ThisMacSetup {
         case failed(String)
     }
 
-    /// General and the Add Runner sheet share the installation and the service's current pairing state.
-    private static var started: ThisMacSetup?
     /// Whether this setup installed the service.
     private var isInstalled = false
 
     private(set) var phase: Phase
+    @ObservationIgnored var didInstall: (@MainActor () -> Void)?
     private let updates = RefreshTask()
     @ObservationIgnored private var visibleSections = 0
     private let install: @MainActor () async throws -> Void
@@ -47,14 +46,10 @@ final class ThisMacSetup {
         phase = .offered
     }
 
-    /// Offers setup in Add Runner only on a dashboard. Macs with the service already installed pair in General.
-    static func forSheet(role: PairingRole) -> ThisMacSetup? {
-        guard role == .manager else { return nil }
-        if let started { return started }
+    /// General and Add Runner share the dashboard's setup and pairing state.
+    static func forDashboard() -> ThisMacSetup? {
         guard !HostControl.runsHost, installer != nil else { return nil }
-        let setup = ThisMacSetup()
-        started = setup
-        return setup
+        return ThisMacSetup()
     }
 
     /// The installer in this app.
@@ -74,7 +69,10 @@ final class ThisMacSetup {
         Task {
             do {
                 // Reinstalling would stop the service and its active jobs.
-                if !isInstalled, !hasHost() { try await install() }
+                if !isInstalled, !hasHost() {
+                    try await install()
+                    didInstall?()
+                }
                 isInstalled = true
                 try await waitForManager()
                 phase = .waiting
