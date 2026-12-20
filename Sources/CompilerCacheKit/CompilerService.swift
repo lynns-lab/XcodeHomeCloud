@@ -40,6 +40,7 @@ package struct CacheKey: Hashable, Codable, Sendable {
 package enum CacheOperation: Codable, Sendable {
     case read(CacheKey)
     case stage(CacheKey, Data)
+    case discard
 }
 
 package struct CacheMessage: Codable, Sendable {
@@ -210,7 +211,12 @@ private struct Endpoints: RegistrableRPCService {
         }
         let data = try object.serializedData()
         let key = CacheKey(.object, hashing: data)
-        if key.accepts(data) { _ = await exchange(CacheMessage(.stage(key, data))) }
+        // The serialized object includes the envelope and references in addition to the file bytes.
+        guard key.accepts(data) else {
+            _ = await exchange(CacheMessage(.discard))
+            throw POSIXError(.EFBIG)
+        }
+        _ = await exchange(CacheMessage(.stage(key, data)))
         var response = CompilerSaved()
         response.identifier.data = key.digest
         return response

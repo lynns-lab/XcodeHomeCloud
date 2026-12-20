@@ -56,10 +56,15 @@ struct GitHubClientTests {
             ] + (head == "current" ? [] : [
                 .init(path: path + "/compare/current...\(head)", body: #"{"status":"diverged"}"#)
             ]) + [
-                .init(path: path + "/actions/runs/8/attempts/2/jobs",
+                .init(path: path + "/actions/runs/8/jobs",
                       body: #"{"jobs":[{"runner_id":\#(runner),"runner_name":"vm","status":"completed","conclusion":"\#(conclusion)"}]}"#)
             ])
-            return try await transport.client.compilerAccess(job, in: scope, token: "fixture", completed: completed)
+            let access = try await transport.client.compilerAccess(job, in: scope, token: "fixture", completed: completed)
+            if access == .contribute {
+                let query = await transport.requests.last?.url?.query()
+                #expect(query?.contains("filter=all") == true)
+            }
+            return access
         }
         #expect(try await access() == .contribute)
         #expect(try await access(event: "pull_request") == .read)

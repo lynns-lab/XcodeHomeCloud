@@ -22,7 +22,7 @@ struct CompilerManifest: Codable, Sendable {
 }
 
 enum CompilerRequest: Codable, Sendable {
-    case open(repository: Int, isPublic: Bool, job: CompilerJobID?)
+    case open(repository: Int, isPublic: Bool?, job: CompilerJobID?)
     case read(CompilerScope, CacheKey)
     case offer(CompilerScope, [CompilerManifest])
     case upload(CacheKey, Data)
@@ -112,6 +112,10 @@ actor CompilerSession {
                 SharedCompilerCache.log.notice("Compiler cache disconnected. Using the local cache for this job.")
                 return nil
             }
+        case .discard:
+            skippedUpload = true
+            pending.removeAll()
+            return nil
         case .stage(let key, let data):
             guard !skippedUpload, submit != nil, pending[key] == nil else { return nil }
             size += data.count + key.digest.count
@@ -235,13 +239,13 @@ final class SharedCompilerCache {
         return settings.github.compilerScope(repository: scope.repository, isPublic: scope.isPublic) == scope
     }
 
-    func open(repository: Int, isPublic: Bool, job: CompilerJobID?) async -> CompilerSession? {
+    func open(repository: Int, isPublic: Bool?, job: CompilerJobID?) async -> CompilerSession? {
         let manager = currentManager
         guard manager != nil || store != nil else { return nil }
         do {
             let grant = try await request(.open(repository: repository, isPublic: isPublic, job: job), manager: manager)
             guard case .available(let scope, let writable) = grant,
-                  scope.repository == repository, scope.isPublic == isPublic else { return nil }
+                  scope.repository == repository, isPublic == nil || scope.isPublic == isPublic else { return nil }
             let submit: (@Sendable ([CacheKey: Data]) async -> Void)?
             if writable, let job {
                 submit = { [weak self] values in await self?.enqueue(scope, manager: manager, job: job, values: values) }
@@ -324,8 +328,13 @@ final class SharedCompilerCache {
         guard let settings, let store, accepts(scope), paired(), CompilerManifest.fits(manifests) else { throw HostLinkError.rejected }
         var approved = Set<CacheKey>()
         for manifest in manifests {
-            if try await settings.github.compilerAccess(manifest.job, in: scope, completed: true) == .contribute {
-                approved.formUnion(manifest.keys)
+            do {
+                if try await settings.github.compilerAccess(manifest.job, in: scope, completed: true) == .contribute {
+                    approved.formUnion(manifest.keys)
+                }
+            } catch {
+                try Task.checkCancellation()
+                Self.log.notice("Skipping compiler results for unverified run \(manifest.job.run).")
             }
         }
         guard accepts(scope) else { throw HostLinkError.rejected }

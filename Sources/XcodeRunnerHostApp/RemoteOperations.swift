@@ -450,7 +450,7 @@ final class RemoteOperations {
                     var jobEnvironment = environment
                     let service: CompilerService?
                     if let id = cacheRepositoryID {
-                        let session = await self.sharedCompilerCache?.open(repository: id, isPublic: false, job: nil)
+                        let session = await self.sharedCompilerCache?.open(repository: id, isPublic: nil, job: nil)
                         service = await session?.serve(repository: id, storage: storage)
                     } else {
                         service = nil

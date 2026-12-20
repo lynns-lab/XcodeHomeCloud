@@ -484,11 +484,12 @@ struct GitHubClient: Sendable {
     }
 
     private func pages<Element: Sendable>(
-        path: String, accessToken: String, cachePolicy: URLRequest.CachePolicy = .useProtocolCachePolicy,
+        path: String, accessToken: String, query: [URLQueryItem] = [],
+        cachePolicy: URLRequest.CachePolicy = .useProtocolCachePolicy,
         decode: (Data) throws -> [Element]
     ) async throws -> [Element] {
         var unused: [URL: Page<[Element]>] = [:]
-        return try await pages(path: path, accessToken: accessToken, source: nil, cachePolicy: cachePolicy,
+        return try await pages(path: path, accessToken: accessToken, query: query, source: nil, cachePolicy: cachePolicy,
                                previous: [:], saving: &unused, decode: decode)
     }
 
@@ -563,7 +564,6 @@ struct GitHubClient: Sendable {
             let head_sha: String
             let head_repository: Source?
             let event: String
-            let run_attempt: Int
         }
         struct Branch: Decodable {
             struct Commit: Decodable { let sha: String }
@@ -606,7 +606,9 @@ struct GitHubClient: Sendable {
             return .read
         }
         if !completed { return .contribute }
-        let jobs: [Job] = try await pages(path: "\(runPath)/attempts/\(run.run_attempt)/jobs", accessToken: token, cachePolicy: fresh) {
+        // A rerun may have started since this one-job listener exited. Its runner ID is unique across attempts.
+        let jobs: [Job] = try await pages(path: "\(runPath)/jobs", accessToken: token,
+                                         query: [.init(name: "filter", value: "all")], cachePolicy: fresh) {
             try JSONDecoder().decode(Jobs.self, from: $0).jobs
         }
         return jobs.contains {
