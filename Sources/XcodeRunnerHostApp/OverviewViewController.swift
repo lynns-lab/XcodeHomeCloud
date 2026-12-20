@@ -142,7 +142,8 @@ struct OverviewView: View {
     /// A managed runner can sign out of an earlier account stored in its Keychain.
     /// Only the manager needs to sign in.
     private func account(_ github: GitHubReport) -> some View {
-        Section {
+        let showsConnect = github.hasRestored && github.managerName == nil && github.accountLogin == nil && !github.isConnecting
+        return Section {
             Group {
                 if let login = github.accountLogin {
                     LabeledContent("Connected account") {
@@ -178,7 +179,7 @@ struct OverviewView: View {
                         Link("Open GitHub", destination: code.verificationURI)
                     }
                     Button("Cancel") { model.manager.cancelSignIn() }
-                } else if github.hasRestored, github.managerName == nil {
+                } else if showsConnect {
                     Button("Connect GitHub…") { model.manager.signIn() }
                         .disabled(github.isBusy)
                         .accessibilityIdentifier("github-sign-in")
@@ -187,6 +188,10 @@ struct OverviewView: View {
             .disabled(model.connection != nil || model.manager.isWaitingForGitHub)
         } header: {
             GeneralSectionHeader(title: "GitHub", messages: model.accountErrors)
+        } footer: {
+            if showsConnect {
+                Text("GitHub credentials will be saved in the Keychain on \(model.manager.name).")
+            }
         }
     }
 
