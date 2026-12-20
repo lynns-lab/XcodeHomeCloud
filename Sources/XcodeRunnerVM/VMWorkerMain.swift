@@ -15,6 +15,12 @@ import XcodeRunnerHostProtocol
             exitWatch.resume()
             defer { exitWatch.cancel() }
             guard getppid() == parent else { return }
+            let cacheFD = fcntl(STDERR_FILENO, F_DUPFD_CLOEXEC, 3)
+            defer { if cacheFD >= 0 { close(cacheFD) } }
+            let null = open("/dev/null", O_WRONLY | O_CLOEXEC)
+            let redirected = null >= 0 && dup2(null, STDERR_FILENO) >= 0
+            if null >= 0 { close(null) }
+            let cacheWire = cacheFD >= 0 && redirected ? try? VMWire(cacheFD) : nil
             let control = try VMWire(STDIN_FILENO)
             do {
                 let folder = try await control.receive(VMFiles.GuestFolder.self, timeout: .seconds(30))
@@ -35,13 +41,24 @@ import XcodeRunnerHostProtocol
                     try await listener.resumeForJob()
                     try await control.send(VMReport(exitStatus: 0))
                     let task = try await control.receive(VMTask.self, timeout: .seconds(180), limit: VMWire.jobLimit)
-                    if case .sealCache = task { throw HostSettingsError("Cache authoring is unavailable in a worker.") }
-                    if case .networkJob(let jit, let repository, let policy) = task {
-                        listener.configure(repository: repository, policy: policy)
-                        try await wire.send(VMTask.run(jit: jit))
-                    } else {
+                    let relay: VMWire?
+                    switch task {
+                    case .sealCache:
+                        throw HostSettingsError("Cache authoring is unavailable in a worker.")
+                    case .networkJob(let jit, _, _, let cache), .run(let jit, let cache):
+                        if case .networkJob(_, let repository, let policy, _) = task {
+                            listener.configure(repository: repository, policy: policy)
+                        }
+                        relay = cache == true ? cacheWire : nil
+                        try await wire.send(VMTask.run(jit: jit, cache: relay != nil))
+                    case .writeMarkers, .checkIsolation:
+                        relay = nil
                         try await wire.send(task)
                     }
+                    async let _: Void = {
+                        if let relay { await listener.relayCompiler(to: relay) }
+                    }()
+
                     let result = try await wire.receive(VMReport.self, timeout: .seconds(6 * 24 * 3600))
                     try await control.send(result)
                 }

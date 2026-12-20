@@ -1,3 +1,4 @@
+@testable import CompilerCacheKit
 import CryptoExtras
 import Foundation
 import Synchronization
@@ -1083,6 +1084,68 @@ struct GitHubClientTests {
 
     #if arch(arm64)
     @available(macOS 27, *)
+    @Test(arguments: [true, false])
+    func compilerUploadsRequireAnExplicitFinish(interrupted: Bool) async throws {
+        var sockets: [Int32] = [-1, -1]
+        try #require(socketpair(AF_UNIX, SOCK_STREAM, 0, &sockets) == 0)
+        defer { close(sockets[0]) }
+        let host = try VMWire(sockets[0])
+        let guest = try GuestCompilerCache(connection: FileHandle(fileDescriptor: sockets[1], closeOnDealloc: true))
+        let sent = Mutex(false)
+        let session = CompilerJobSession { _ in
+            CompilerSession(read: { _ in nil }, submit: { _ in sent.withLock { $0 = true } })
+        }
+        async let serve: Void = VMImage.serveCompiler(session, on: host)
+        let key = CacheKey(.action, hashing: Data("task".utf8))
+        var value = CompilerActionValue()
+        value.entries = ["value": Data(repeating: 1, count: 32)]
+        _ = await guest.request(CacheMessage(.stage(key, try value.serializedData()), runID: 18))
+        if interrupted {
+            _ = write(sockets[1], "{", 1)
+        } else {
+            await guest.finish()
+        }
+        shutdown(sockets[1], SHUT_WR)
+        await serve
+        #expect(sent.withLock { $0 } == !interrupted)
+    }
+
+    @Test(arguments: [true, false])
+    func aQueuedCompilerMissDoesNotInterruptTheActiveLookup(acknowledge: Bool) async throws {
+        var sockets: [Int32] = [-1, -1]
+        try #require(socketpair(AF_UNIX, SOCK_STREAM, 0, &sockets) == 0)
+        defer { close(sockets[0]) }
+        let host = try VMWire(sockets[0])
+        let guest = try GuestCompilerCache(connection: FileHandle(fileDescriptor: sockets[1], closeOnDealloc: true))
+        let key = CacheKey(.action, hashing: Data("task".utf8))
+        let message = CacheMessage(.read(key), runID: 18)
+        if !acknowledge {
+            _ = await guest.request(CacheMessage(.discard, runID: 18), timeout: .zero)
+            #expect(host.isWaiting)
+        }
+        async let active = guest.request(message)
+        _ = try await host.receive(VMCacheRequest.self, timeout: .seconds(2), limit: VMWire.cacheLimit)
+        let queued = await guest.request(message, timeout: .milliseconds(50))
+        #expect(queued == nil)
+        #expect(host.isWaiting)
+        let result = Data("result".utf8)
+        if acknowledge {
+            let upload = CacheMessage(.stage(key, result), runID: 18)
+            _ = await guest.request(upload, timeout: .milliseconds(50))
+        }
+        try await host.send(VMCacheReply(result, available: true, acceptsWrites: true))
+        let dropped = try await host.receive(VMCacheRequest.self, timeout: .seconds(2), limit: VMWire.cacheLimit)
+        guard case .exchange(let message) = dropped, case .discard = message.operation else { throw HostLinkError.unexpectedReply }
+        if acknowledge {
+            try await host.send(VMCacheReply(nil, available: true, acceptsWrites: false))
+        } else {
+            shutdown(host.fd, SHUT_WR)
+        }
+        let answer = await active
+        #expect(answer == result)
+    }
+
+    @available(macOS 27, *)
     @MainActor @Test(arguments: [
         (VMReport(exitStatus: 0), nil),
         (VMReport(exitStatus: 4), "The guest Actions listener ended with status 4."),
@@ -1111,9 +1174,30 @@ struct GitHubClientTests {
         defer { for fd in sockets { close(fd) } }
         let host = try VMWire(sockets[0])
         let guest = try VMWire(sockets[1])
+        var channel: [Int32] = [-1, -1]
+        try #require(socketpair(AF_UNIX, SOCK_STREAM, 0, &channel) == 0)
+        defer { for fd in channel { close(fd) } }
+        let cacheHost = try VMWire(channel[0])
+        let cacheGuest = try VMWire(channel[1])
+        let key = CacheKey(.action, hashing: Data("task".utf8))
+        let output = Data(repeating: 42, count: VMWire.messageLimit + 1)
         let agent = Task {
+            defer { shutdown(guest.fd, SHUT_WR) }
             let job = try await guest.receive(VMTask.self, timeout: .seconds(5))
-            guard case .run("one-job") = job else { throw HostLinkError.unexpectedReply }
+            guard case .run("one-job", let access) = job else { throw HostLinkError.unexpectedReply }
+            if report.error == nil {
+                #expect(access == true)
+                try await cacheGuest.send(VMCacheRequest.exchange(CacheMessage(.read(key), runID: 18)))
+                let answer = try await cacheGuest.receive(VMCacheReply.self, timeout: .seconds(5), limit: VMWire.cacheLimit)
+                #expect(answer.value == output)
+                #expect(answer.available)
+                #expect(!answer.acceptsWrites)
+                // An interrupted cache frame must not prevent the final listener report.
+                _ = write(cacheGuest.fd, "{", 1)
+                shutdown(cacheGuest.fd, SHUT_WR)
+            } else {
+                #expect(access == false)
+            }
             try await guest.send(report)
         }
         defer { agent.cancel() }
@@ -1125,7 +1209,14 @@ struct GitHubClientTests {
                 try await slot.claim(1, name: "example/project")
                 defer { slot.release() }
                 try slot.consume(1)
-                try await VMImage.dispatchJob(on: host, set: set, name: "runner", registered: { #expect($0 == 9) }, launched: {
+                try await VMImage.dispatchJob(on: host, set: set, name: "runner", cacheWire: cacheHost, openCache: { runner in
+                    #expect(runner == 9)
+                    guard report.error == nil else { return nil }
+                    return CompilerJobSession { run in
+                        #expect(run == 18)
+                        return CompilerSession(read: { $0 == key ? output : nil }, submit: nil)
+                    }
+                }, registered: { #expect($0 == 9) }, launched: {
                     #expect(activities.active == 1)
                 }, retire: {
                     #expect(activities.active == 1)

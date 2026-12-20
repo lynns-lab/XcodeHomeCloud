@@ -26,11 +26,15 @@ wait "$!" || probe_temp=
 (
     trap cancel_jobs TERM
     [[ -n "$probe_temp" ]] || exit 1
+    cache=()
+    if [[ -z "${XCODE_RUNNER_CACHE_CONFIG:-}" ]]; then
+        cache=(--compilation-cache "$RUNNER_TEMP/PackageCAS")
+    fi
     "$cli" test --local \
         --package "$GITHUB_WORKSPACE" --scheme XcodeRunnerKit-Package \
         --destination 'platform=macOS,arch=arm64' \
         --pool-directory "$RUNNER_TEMP/Pool" \
-        --compilation-cache "$RUNNER_TEMP/PackageCAS" --map-source-directory --cache-diagnostics \
+        ${cache[@]+"${cache[@]}"} --map-source-directory --cache-diagnostics \
         --output-directory "$RUNNER_TEMP/XcodeRunnerKit-macos" \
         -- -parallel-testing-enabled NO -jobs 3 2>&1 | tee "$RUNNER_TEMP/test.log" &
     wait "$!"
