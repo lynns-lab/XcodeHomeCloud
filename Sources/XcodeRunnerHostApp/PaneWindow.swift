@@ -168,7 +168,7 @@ final class WindowPanes {
         case .repositories: needsRepositoryRefresh = true
         case .environments:
             if case .shared = environments.selectedEnvironment { manager.localSettings?.refreshJobOptions() }
-            else { environments.updateEnvironment(visible: true, refresh: true) }
+            environments.updateEnvironment(visible: true, refresh: true)
         default: break
         }
     }

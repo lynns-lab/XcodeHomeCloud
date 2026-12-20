@@ -52,6 +52,16 @@ enum ManagerSource {
         }
     }
 
+    func releaseKeys(_ request: ReleaseKeyRequest) async throws -> ReleaseKeyReport {
+        switch self {
+        case .local(let settings): return try await settings.manageReleaseKeys(request)
+        case .remote(let hosts, let host):
+            guard case .releaseKeys(let result) = try await hosts.dashboardReply(.releaseKeys(request), from: host)
+            else { throw HostLinkError.unexpectedReply }
+            return result
+        }
+    }
+
     func distribution(_ request: DistributionRequest) async throws -> DistributionReport {
         switch self {
         case .local(let settings):
@@ -193,6 +203,7 @@ final class OverviewModel: PaneSaving {
     }
 
     enum EnvironmentSelection: Hashable {
+        case releaseKey(UUID)
         case shared(HostJobOptions.Kind)
         case repository(Int)
     }
@@ -203,6 +214,7 @@ final class OverviewModel: PaneSaving {
     }
     private var optionsAtEditStart: HostJobOptions?
     private(set) var repositoryEnvironment: RepositoryEnvironmentModel?
+    let keychain = ReleaseKeychainModel()
 
     var environmentRepositories: [GitHubRepository] {
         guard let github else { return [] }
@@ -211,6 +223,7 @@ final class OverviewModel: PaneSaving {
 
     var environmentTitle: String {
         switch selectedEnvironment {
+        case .releaseKey(let id): keychain.keys.first { $0.id == id }?.name ?? "Manager Keychain"
         case .shared(.buildSettings): "Build Settings"
         case .shared(.environment): "Environment Variables"
         case .repository(let id): environmentRepositories.first { $0.id == id }?.fullName ?? "Environments"
@@ -235,6 +248,7 @@ final class OverviewModel: PaneSaving {
 
     func addEnvironmentEntry() {
         switch selectedEnvironment {
+        case .releaseKey: keychain.editor = ReleaseKeyEditorDraft()
         case .shared: editingOption = HostJobOptions.Entry()
         case .repository: selectedRepositoryEnvironment?.entries?.editing = RepositoryEntry(name: "")
         case nil: break
@@ -242,6 +256,7 @@ final class OverviewModel: PaneSaving {
     }
 
     func updateEnvironment(visible: Bool, refresh: Bool = false) {
+        keychain.update(manager, visible: visible && connection == nil && github?.managerName == nil, refresh: refresh)
         if let current = repositoryEnvironment,
            current.login != github?.accountLogin || !environmentRepositories.contains(current.repository) {
             current.stop()

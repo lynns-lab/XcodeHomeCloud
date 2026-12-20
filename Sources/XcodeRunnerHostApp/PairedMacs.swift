@@ -1933,7 +1933,7 @@ extension HostLinkRequest {
         switch self {
         case .runs, .settings(.read), .installDashboardGrant, .github(.read):
             HostLink.requestTimeout
-        case .repositoryEntries, .distribution, .buildArchive, .archiveChunk, .actions, .settings, .syncJobOptions, .github, .runnerAdmission, .retirePublicRunner, .publicRepositories, .publicRunner, .publicRunnerReport, .fetchPackage, .packageData, .packageEnd:
+        case .releaseKeys, .repositoryEntries, .distribution, .buildArchive, .archiveChunk, .actions, .settings, .syncJobOptions, .github, .runnerAdmission, .retirePublicRunner, .publicRepositories, .publicRunner, .publicRunnerReport, .fetchPackage, .packageData, .packageEnd:
             PairedMacs.changeTimeout
         case .macs(let request):
             // The manager reads or changes one of its Macs before it answers, within its own time limits.

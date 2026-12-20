@@ -569,6 +569,7 @@ final class HostSettingsModel {
     var runsFromManager: [UUID: HostRun] = [:]
     var archivesFromManager = 0
     let repositoryStore: (Int) -> any SecretStore
+    @ObservationIgnored lazy var releaseKeys = ReleaseKeychain(store: KeychainSecretStore.releaseKeys(hostRoot: installation.hostRoot))
     @ObservationIgnored lazy var distribution = DistributionManager(root: installation.hostRoot.appending(path: "Distribution"), service: LocalDistributionService(settings: self))
 
     var activeRuns: RunReport {

@@ -396,6 +396,14 @@ final class HostManagement {
                             return
                         }
                         try await settings.acceptArchive(job, next: next, reply: reply)
+                    case .releaseKeys(let request):
+                        guard role == .dashboard, let settings = await self.settings else {
+                            return try await reply(.refused("Only a dashboard can manage release keys."))
+                        }
+                        let answer: HostLinkReply
+                        do { answer = .releaseKeys(try await settings.manageReleaseKeys(request, from: pairing.id)) }
+                        catch { answer = .refused(error.localizedDescription) }
+                        try await reply(answer)
                     case .repositoryEntries(let request):
                         guard role == .dashboard, let settings = await self.settings else {
                             try await reply(.refused("You need dashboard access to edit repository settings."))
