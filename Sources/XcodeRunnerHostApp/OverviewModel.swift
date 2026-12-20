@@ -368,7 +368,7 @@ final class OverviewModel: PaneSaving {
     var canRetryRegistration: Bool {
         guard canManageRepositories, let github, !github.isBusy,
               !isSaving, !github.isLoadingRepositories, !manager.isWaitingForGitHub, selection == savedSelection else { return false }
-        if github.errorMessage != nil { return true }
+        if github.registrationNeedsRetry { return true }
         let visible = visibleIDs.union(unlisted.map(\.id))
         return github.runnerStatuses.contains { visible.contains($0.id) && $0.errorMessage != nil }
     }

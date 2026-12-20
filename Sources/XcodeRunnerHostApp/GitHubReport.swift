@@ -137,5 +137,13 @@ struct GitHubReport: Codable, Equatable, Sendable {
         return savedRepositoryIDs.subtracting(retained).union(draft.intersection(retained))
     }
 
-    var hasRegistrationError: Bool { errorMessage != nil || runnerStatuses.contains { $0.errorMessage != nil } }
+    // The report carries a single message for the whole GitHub account, including list and sign-in failures.
+    static let pendingRegistration = "Repository selection was saved. Runner registration changes are pending until storage is ready."
+    static let synchronizationFailure = "Could not synchronize runners: "
+
+    var registrationNeedsRetry: Bool {
+        errorMessage == Self.pendingRegistration || errorMessage?.hasPrefix(Self.synchronizationFailure) == true
+    }
+
+    var hasRegistrationError: Bool { registrationNeedsRetry || runnerStatuses.contains { $0.errorMessage != nil } }
 }

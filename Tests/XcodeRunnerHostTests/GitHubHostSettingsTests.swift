@@ -1451,7 +1451,9 @@ struct GitHubHostSettingsTests {
                 .init(path: "/user/installations/10/repositories", body: #"{"repositories":[{"id":\#(id),"full_name":"team/App\#(id)","private":true,"visibility":"private"}]}"#),
             ]
         }
-        let (github, transport) = try await actionsHost(at: root, replies: listings)
+        let (github, transport) = try await actionsHost(at: root, replies: listings + [
+            .init(path: "/user/installations", body: #"{"message":"No access."}"#, status: 403),
+        ])
         let settings = HostSettingsModel(installation: HostInstallation(homeDirectory: root), github: github,
             management: HostManagement(store: MemorySecretStore(), name: "Manager", advertises: false),
             managedMacs: PairedMacs(store: MemorySecretStore(), name: "Manager", role: .manager, browses: false),
@@ -1469,7 +1471,12 @@ struct GitHubHostSettingsTests {
         window.refresh()
         try await waitUntil { pane.repositories.last?.id == 4 }
         #expect(pane.selection.isEmpty && pane.canSave)
-        #expect(await transport.requests.count == 8)
+        pane.revert()
+        window.refresh()
+        try await waitUntil { github.errorMessage != nil }
+        #expect(pane.repositoryMessages.first?.contains("No access.") == true)
+        #expect(!pane.canRetryRegistration)
+        #expect(await transport.requests.count == 9)
     }
 
     @Test func reloadingRepositoriesDiscardsActionsOnlyForRepositoriesGitHubNoLongerLists() async throws {

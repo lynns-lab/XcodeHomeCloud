@@ -443,7 +443,7 @@ final class GitHubHostSettings {
             show(access, generation: generation)
             errorMessage = packageAccessError
         } catch is CancellationError {
-        } catch { await handleGitHubFailure(error, operation: "load repositories") }
+        } catch { await handleGitHubFailure(error, prefix: "Could not load repositories: ") }
     }
 
     /// Shows what GitHub listed for the app's installations.
@@ -595,9 +595,7 @@ final class GitHubHostSettings {
         if let manager = management?.manager {
             return "Repository selection was saved. \(manager.name) registers this Mac's runners."
         }
-        guard storageIsReady else {
-            return "Repository selection was saved. Runner registration changes are pending until storage is ready."
-        }
+        guard storageIsReady else { return GitHubReport.pendingRegistration }
         await synchronize()
         if isShuttingDown {
             return "Repository selection was saved. Runner registration changes will resume when XcodeHomeRunner restarts."
@@ -707,7 +705,7 @@ final class GitHubHostSettings {
                 try updateConfiguration { $0.unlinkedRepositories.removeAll { finished.contains($0.id) } }
             }
         } catch is CancellationError {
-        } catch { await handleGitHubFailure(error, operation: "synchronize runners") }
+        } catch { await handleGitHubFailure(error, prefix: GitHubReport.synchronizationFailure) }
     }
 
     /// Reconciles one Mac's runners. A Mac without a job limit only removes the runners of unlinked repositories.
@@ -1048,9 +1046,9 @@ final class GitHubHostSettings {
         }
     }
 
-    private func handleGitHubFailure(_ error: any Error, operation: String) async {
+    private func handleGitHubFailure(_ error: any Error, prefix: String) async {
         await clearInvalidAccount(after: error)
-        errorMessage = "Could not \(operation): \(error.localizedDescription)"
+        errorMessage = prefix + error.localizedDescription
     }
 
     private func clearQueueReads() {
