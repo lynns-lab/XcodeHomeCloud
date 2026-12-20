@@ -954,7 +954,12 @@ struct GitHubClientTests {
 
     #if arch(arm64)
     @available(macOS 27, *)
-    @MainActor @Test(arguments: [false, true]) func onlyTheSingleJobConfigurationCrossesTheGuestSocket(startupFailure: Bool) async throws {
+    @MainActor @Test(arguments: [
+        (VMReport(exitStatus: 0), nil),
+        (VMReport(exitStatus: 4), "The guest Actions listener exited with status 4."),
+        (VMReport(error: "Proxy unavailable"), "The guest Actions listener could not start. Proxy unavailable")
+    ])
+    func onlyTheSingleJobConfigurationCrossesTheGuestSocket(report: VMReport, expectedError: String?) async throws {
         let activities = RunActivityCounter()
         let sets = "/_apis/runtime/runnerscalesets"
         let transport = GitHubTestTransport([
@@ -980,7 +985,7 @@ struct GitHubClientTests {
         let agent = Task {
             let job = try await guest.receive(VMTask.self, timeout: .seconds(5))
             guard case .run("one-job") = job else { throw HostLinkError.unexpectedReply }
-            try await guest.send(startupFailure ? VMReport(error: "Proxy unavailable") : VMReport(exitStatus: 0))
+            try await guest.send(report)
         }
         defer { agent.cancel() }
         var retired = false
@@ -999,9 +1004,9 @@ struct GitHubClientTests {
                     retired = true
                 }, authorize: { nil })
             }
-            #expect(!startupFailure)
-        } catch let error as HostSettingsError where startupFailure {
-            #expect(error.message.contains("Proxy unavailable"))
+            #expect(expectedError == nil)
+        } catch let error as HostSettingsError {
+            #expect(error.message == expectedError)
         }
         try await agent.value
         #expect(retired)

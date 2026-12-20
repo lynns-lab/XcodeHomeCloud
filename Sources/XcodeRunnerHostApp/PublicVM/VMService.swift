@@ -769,8 +769,11 @@ extension VMImage {
                 let description = String(message.unicodeScalars.prefix(512).filter { !CharacterSet.controlCharacters.contains($0) })
                 throw HostSettingsError("The guest Actions listener could not start. \(description)")
             }
-            guard outcome.exitStatus == 0 else {
+            guard let status = outcome.exitStatus else {
                 throw HostSettingsError("The guest Actions listener failed.")
+            }
+            if status != 0 {
+                throw HostSettingsError("The guest Actions listener exited with status \(status).")
             }
         } cleanup: {
             try await withCleanup {
