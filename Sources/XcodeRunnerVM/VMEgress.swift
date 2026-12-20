@@ -19,16 +19,6 @@ package struct VMNetworkPolicy: Codable, Sendable {
         catch CocoaError.fileReadNoSuchFile { return nil }
     }
 
-    package static let packagesLabel = "xcode-runnerkit-pypi"
-    package static let releaseLabel = "xcode-runnerkit-release"
-
-    package func labels(releaseCapable: Bool) -> [String] {
-        var labels: [String] = []
-        if pypi { labels.append(Self.packagesLabel) }
-        if releaseCapable && release != nil { labels.append(Self.releaseLabel) }
-        return labels
-    }
-
     #if arch(arm64)
     package func authorize(_ token: String, signing: Bool, repositoryID: Int, audience: String, keys: Data, now: Date) throws -> VMEgress.Access {
         struct Header: Decodable { let alg, kid: String }

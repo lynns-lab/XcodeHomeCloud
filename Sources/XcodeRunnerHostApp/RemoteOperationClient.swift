@@ -178,7 +178,7 @@ extension Checkout {
         }
         let workflows = try JSONDecoder().decode(Workflows.self, from: Data(references.standardOutput.utf8))
         // Only the workflow engine evaluates which matrix entries survive exclusions.
-        guard !workflows.directLabels.contains(where: { PublicRunnerStatus.reservedLabels.contains($0.lowercased()) }) else {
+        guard !workflows.directLabels.contains(where: { $0.lowercased() == PublicRunnerStatus.label }) else {
             throw RemoteOperationFailure("Use GitHub Actions to dispatch jobs with the public VM label.")
         }
         let localWorkflows = workflows.definitions
