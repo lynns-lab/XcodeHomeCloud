@@ -4,7 +4,7 @@
 
 ## Install
 
-Copy the signed XcodeHomeRunner.app to the Mac you’ll use as a manager or runner. In the folder containing the app, run the installer as the runner account.
+[Build XcodeHomeRunner from source](Development.md) or use an existing signed copy. Copy the signed XcodeHomeRunner.app to the Mac you’ll use as a manager or runner. In the folder containing the app, run the installer as the runner account.
 
 ```sh
 bash XcodeHomeRunner.app/Contents/Resources/HostSetup/install-runner-host.sh XcodeHomeRunner.app

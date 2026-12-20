@@ -1,23 +1,16 @@
 # Build XcodeHomeRunner from source
 
-Open `XcodeRunnerKit.xcworkspace` with Swift 6.4 or later on macOS 26 or later. Keep the workspace and package copies of `Package.resolved` in sync. Local signing overrides belong in `App/Configurations/Signing.local.xcconfig`.
+Open `XcodeRunnerKit.xcworkspace` with Swift 6.4 or later on macOS 26 or later. Local signing overrides belong in `App/Configurations/Signing.local.xcconfig`.
 
-To build the distribution app, sign in to Xcode with the team’s Developer ID Application certificate and run the build script.
+To build a signed app for a manager or runner, sign in to Xcode with your team's Developer ID Application certificate. Replace `TEAM_ID` with your team ID and run the script from the repository root.
 
 ```sh
 bash Scripts/build-runner-host.sh TEAM_ID .build/RunnerHost
 ```
 
-Distribute `.build/RunnerHost/XcodeHomeRunner.app`. It includes the CLI, service installer and first-launch helper.
+Follow the [installation steps](NativeHost.md#install) with `.build/RunnerHost/XcodeHomeRunner.app`. The app includes the CLI, service installer and first-launch helper.
 
-## Tests
-
-[CI](../.github/workflows/native-ci.yml) runs the package tests and checks the CLI and XcodeHomeRunner. For changes to Simulator leasing, cleanup or iOS destinations, also run the device checks.
-
-```sh
-swift build -c release --product xcode-runner
-DEVELOPER_DIR="$(xcode-select -p)" python3 Scripts/check-simulators.py .build/release/xcode-runner
-```
+For a local build with ad hoc signing, pass `-` in place of `TEAM_ID`.
 
 ## Install the workflow engine
 
