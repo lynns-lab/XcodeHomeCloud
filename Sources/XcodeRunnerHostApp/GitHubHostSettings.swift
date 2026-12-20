@@ -58,8 +58,7 @@ final class GitHubHostSettings {
     private var queueAccessDenied: Set<Int> = []
 
     private final class CompletedRuns {
-        var pages = GitHubClient.CompletedPages()
-        var initialAttempts: [Int64: Int]?
+        var page: GitHubClient.Page<[GitHubClient.CompletedRun]>?
         var read: [ActionAttempt: Date] = [:]
     }
     @ObservationIgnored private var completedRuns: [Int: CompletedRuns] = [:]
@@ -1223,26 +1222,17 @@ extension GitHubHostSettings {
                 if self.completedRuns[repository] === history { self.completionTasks[repository] = nil }
             }
             guard let listing = try? await client.completedRuns(in: repository, accessToken: token, quota: quota,
-                                                               previous: history.pages), !Task.isCancelled else { return }
-            history.pages = listing.pages
+                                                               previous: history.page), !Task.isCancelled else { return }
+            history.page = listing
             let cutoff = JobDurations.cutoff(at: .now)
-            let recent = listing.runs.filter { $0.updatedAt >= cutoff }.sorted { $0.updatedAt > $1.updatedAt }
-            if history.initialAttempts == nil {
-                history.initialAttempts = Dictionary(recent.map { ($0.id, $0.runAttempt) }, uniquingKeysWith: max)
-            }
+            let recent = listing.contents.filter { $0.updatedAt >= cutoff }.sorted { $0.updatedAt > $1.updatedAt }
             // A run leaves the completed list while a new attempt is active.
             history.read = history.read.filter { $0.value >= cutoff }
-            // Backfill one sample window per admission. New completions don't compete with that backlog.
-            var remaining = JobDurations.sampleLimit
             var timings: [GitHubClient.JobTiming] = []
             runs: for run in recent {
                 for number in stride(from: run.runAttempt, through: 1, by: -1) {
                     let attempt = ActionAttempt(run: run.id, number: number)
                     guard history.read[attempt] == nil else { continue }
-                    if let initial = history.initialAttempts?[run.id], number <= initial {
-                        guard remaining > 0 else { break }
-                        remaining -= 1
-                    }
                     do {
                         timings += try await client.completedJobs(in: repository, run: run, number: number, accessToken: token,
                                                                  quota: quota, queue: queueSnapshots[repository])
