@@ -383,9 +383,9 @@ struct HostSettingsTests {
         #expect(!settings.isPaused && controls.shouldDrain)
         #expect(settings.publicVM?.availability == "Paused")
         settings.setPaused(true)
-        #expect(settings.runnerSlots.runnerDetail == "Paused")
+        #expect(RunnerActivity(sample: nil, report: HostSettingsReport(settings)).runnerDetail == "Paused")
         settings.setPaused(false)
-        #expect(settings.runnerSlots.runnerDetail == nil)
+        #expect(RunnerActivity(sample: nil, report: HostSettingsReport(settings)).runnerDetail == nil)
         #expect(controls.shouldDrain)
         let restarted = PublicRunnerControls(installation: settings.installation)
         restarted.attach(to: settings, count: 2)
@@ -559,10 +559,12 @@ struct HostSettingsTests {
 
         for state in [HostState.starting, .preparingStorage, .stillPreparingStorage, .stopping] {
             host.hostState = state
+            #expect(RunnerActivity(sample: nil, report: HostSettingsReport(host)).runnerDetail == state.rawValue)
             #expect(window.sidebarGroups.last?.rows.last?.status == nil)
         }
         host.storageDidBecomeUnavailable(CocoaError(.fileReadNoSuchFile))
         let waiting = RunnerActivity(sample: nil, report: HostSettingsReport(host))
+        #expect(waiting.runnerDetail == nil)
         #expect(waiting.sidebarStatus?.symbol == "clock")
         #expect(waiting.sidebarStatus?.warning == host.storageError)
         #expect(window.sidebarGroups.last?.rows.last?.status == RunnerStatus(
@@ -583,6 +585,7 @@ struct HostSettingsTests {
 
         host.setPaused(false)
         let unpaused = RunnerActivity(sample: nil, report: HostSettingsReport(host))
+        #expect(unpaused.runnerDetail == nil)
         #expect(unpaused.sidebarStatus?.warning == host.storageError)
         #expect(window.sidebarGroups.last?.rows.last?.status == RunnerStatus(
             symbol: "exclamationmark.triangle.fill", color: .systemRed, warning: host.storageError
@@ -635,6 +638,7 @@ struct HostSettingsTests {
 
         let unavailable = RunnerMacStatus(name: "Manager", slots: RunnerSlots(state: "unavailable", reason: "Storage unavailable."))
         let missingStorage = RunnerActivity(sample: unavailable, report: nil)
+        #expect(missingStorage.runnerDetail == nil)
         #expect(missingStorage.sidebarStatus?.symbol == "exclamationmark.triangle.fill")
         #expect(missingStorage.sidebarStatus?.warning == "Storage unavailable.")
     }
@@ -934,7 +938,7 @@ struct HostSettingsTests {
         let slots = await host.readRunnerSlots()
         #expect(slots == RunnerSlots(state: "available", available: 1, limit: 2, active: 0, waiting: 1))
         #expect(slots.activity == "0 running · 1 waiting")
-        #expect(slots.runnerDetail == "0 of 2 in use · 1 waiting")
+        #expect(RunnerActivity(sample: nil, report: HostSettingsReport(host)).runnerDetail == "0 of 2 in use · 1 waiting")
         await host.refreshPoolStatus()
         #expect(host.poolStatus?.usage == "0 in use by all jobs · 1 waiting")
         let spare = try #require(try await pool.reserveAvailableSlot())
@@ -944,7 +948,9 @@ struct HostSettingsTests {
                 await host.refreshPoolStatus()
                 let usage = await host.poolStatus?.usage
                 #expect(usage == "2 in use by all jobs")
-                #expect(await host.readRunnerSlots().runnerDetail == "2 of 2 in use")
+                let sample = await RunnerMacStatus(name: "Runner", slots: host.readRunnerSlots())
+                let detail = await RunnerActivity(sample: sample, report: nil).runnerDetail
+                #expect(detail == "2 of 2 in use")
             }
         }
     }
@@ -1605,6 +1611,10 @@ struct HostSettingsTests {
         #expect(pane.canSave)
         settings.storagePreparationIsTakingLonger()
         #expect(pane.report?.hostState == .stillPreparingStorage)
+        let sample = await RunnerMacStatus(name: "Runner", slots: settings.readRunnerSlots())
+        let activity = RunnerActivity(sample: sample, report: pane.report)
+        #expect(activity.sidebarStatus == nil)
+        #expect(activity.runnerDetail == "Still preparing storage")
         #expect(!pane.canSave)
     }
 

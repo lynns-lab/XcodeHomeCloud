@@ -148,6 +148,27 @@ struct RunnerActivity {
     private var slots: RunnerSlots? { sample?.slots ?? report?.runnerSlots }
     private var vm: PublicRunnerStatus? { sample?.publicVM ?? report?.publicVM }
 
+    private var serviceWarning: String? {
+        guard let report, report.hostState == .waitingForStorage || report.hostState == .needsAttention else { return nil }
+        return report.storageError ?? report.stateTitle
+    }
+
+    var runnerDetail: String? {
+        guard let slots, sample?.isDedicatedVM != true else { return nil }
+        var parts: [String] = []
+        // A saved pause can mask a service that is still starting.
+        if let report, report.hostState != .running, slots.state == "unavailable" || slots.state == "paused" {
+            if serviceWarning == nil { parts.append(report.stateTitle) }
+        } else if slots.state == "paused" {
+            parts.append("Paused")
+        }
+        if slots.workloads == nil, let active = slots.active, let limit = slots.limit, let waiting = slots.waiting {
+            parts.append("\(active) of \(limit) in use")
+            if waiting > 0 { parts.append("\(waiting) waiting") }
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+
     private var resourceWarnings: [String] {
         guard connection == .online, relayIsOnline else { return [] }
         let onlineVM = vm.flatMap { $0.state == .offline ? nil : $0 }
@@ -200,10 +221,7 @@ struct RunnerActivity {
         guard connection != .checking else { return nil }
         var messages = warnings
         let needsAttention = !messages.isEmpty
-        if let report, report.hostState == .waitingForStorage || report.hostState == .needsAttention {
-            let reason = report.storageError ?? report.stateTitle
-            if !messages.contains(reason) { messages.append(reason) }
-        }
+        if let serviceWarning, !messages.contains(serviceWarning) { messages.append(serviceWarning) }
         guard !messages.isEmpty else { return nil }
         let warning = messages.joined(separator: " ")
         if disconnected { return .init(symbol: connection.systemImage, color: connection.tint, warning: warning) }
