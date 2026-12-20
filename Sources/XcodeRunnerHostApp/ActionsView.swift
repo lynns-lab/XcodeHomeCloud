@@ -449,8 +449,8 @@ private struct ActionRunDetails: View {
                 Section("Jobs") {
                     ActionJobGraphView(layout: layout, details: details, macs: macs)
                 }
-                if let steps = details.selectedJob?.steps, !steps.isEmpty {
-                    Section("Steps") { ActionSteps(steps: steps) }
+                if let job = details.selectedJob, let steps = job.steps, !steps.isEmpty {
+                    Section(job.name) { ActionSteps(steps: steps) }
                 }
             } else if !jobs.isEmpty {
                 Section("Jobs") {
