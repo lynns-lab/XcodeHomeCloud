@@ -13,7 +13,11 @@ package enum VMTask: Codable, Sendable {
 
 package struct VMCacheReply: Codable, Sendable {
     package let value: Data?
-    package init(_ value: Data?) { self.value = value }
+    package let acceptsWrites: Bool
+    package init(_ value: Data?, acceptsWrites: Bool) {
+        self.value = value
+        self.acceptsWrites = acceptsWrites
+    }
 }
 
 struct VMReleaseRequest: Codable, Sendable {

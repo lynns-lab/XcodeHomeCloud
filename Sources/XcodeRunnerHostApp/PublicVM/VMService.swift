@@ -779,7 +779,8 @@ extension VMImage {
                 outcome = try await wire.receive(VMReport.self, timeout: ContinuousClock.now.duration(to: deadline), limit: VMWire.cacheLimit)
                 guard let operation = outcome.cache else { break }
                 let response = await session?.handle(operation)
-                try await wire.send(VMCacheReply(response), limit: VMWire.cacheLimit)
+                let reply = await VMCacheReply(response, acceptsWrites: session?.acceptsWrites == true)
+                try await wire.send(reply, limit: VMWire.cacheLimit)
             }
             if let message = outcome.error {
                 let description = String(message.unicodeScalars.prefix(512).filter { !CharacterSet.controlCharacters.contains($0) })

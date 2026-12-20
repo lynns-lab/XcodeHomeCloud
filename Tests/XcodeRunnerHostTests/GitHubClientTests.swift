@@ -45,7 +45,7 @@ struct GitHubClientTests {
         let scope = CompilerScope(repository: 7, owner: 2, isPublic: true)
         let job = CompilerJobID(run: 8, runner: 11, name: "vm")
         func access(event: String = "push", owner: Int = 2, protected: Bool = true, runner: Int = 11,
-                    head: String = "current",
+                    head: String = "current", completed: Bool = true,
                     conclusion: String = "success") async throws -> GitHubClient.CompilerAccess {
             let path = "/repositories/7"
             let transport = GitHubTestTransport([
@@ -59,12 +59,13 @@ struct GitHubClientTests {
                 .init(path: path + "/actions/runs/8/attempts/2/jobs",
                       body: #"{"jobs":[{"runner_id":\#(runner),"runner_name":"vm","status":"completed","conclusion":"\#(conclusion)"}]}"#)
             ])
-            return try await transport.client.compilerAccess(job, in: scope, token: "fixture", completed: true)
+            return try await transport.client.compilerAccess(job, in: scope, token: "fixture", completed: completed)
         }
         #expect(try await access() == .contribute)
         #expect(try await access(event: "pull_request") == .read)
         #expect(try await access(event: "workflow_dispatch") == .denied)
         #expect(try await access(owner: 3) == .denied)
+        #expect(try await access(protected: false, completed: false) == .read)
         #expect(try await access(protected: false) == .read)
         #expect(try await access(runner: 12) == .read)
         #expect(try await access(head: "unrelated") == .read)
@@ -941,6 +942,7 @@ struct GitHubClientTests {
                 try await guest.send(query)
                 let answer = try await guest.receive(VMCacheReply.self, timeout: .seconds(5), limit: VMWire.cacheLimit)
                 #expect(answer.value == output)
+                #expect(!answer.acceptsWrites)
             }
             try await guest.send(startupFailure ? VMReport(error: "Proxy unavailable") : VMReport(exitStatus: 0))
         }

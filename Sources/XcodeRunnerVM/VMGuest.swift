@@ -348,6 +348,7 @@ private actor GuestCompilerCache {
     let wire: VMWire
     let access: Bool?
     private var closed = false
+    private var acceptsWrites = true
     private var busy = false
     private var waiting: [CheckedContinuation<Void, Never>] = []
 
@@ -383,11 +384,14 @@ private actor GuestCompilerCache {
         await acquire()
         defer { release() }
         guard !closed else { return nil }
+        if case .stage = operation.operation, !acceptsWrites { return nil }
         var request = VMReport()
         request.cache = operation
         do {
             try await wire.send(request, limit: VMWire.cacheLimit)
-            return try await wire.receive(VMCacheReply.self, timeout: .seconds(45), limit: VMWire.cacheLimit).value
+            let reply = try await wire.receive(VMCacheReply.self, timeout: .seconds(45), limit: VMWire.cacheLimit)
+            acceptsWrites = reply.acceptsWrites
+            return reply.value
         } catch {
             closed = true
             NSLog("Lost the shared compiler cache connection. Compiling locally.")

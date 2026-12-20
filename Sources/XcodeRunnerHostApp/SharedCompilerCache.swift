@@ -93,6 +93,8 @@ actor CompilerSession {
         self.submit = submit
     }
 
+    var acceptsWrites: Bool { !ended && !failed && !skippedUpload && submit != nil }
+
     func handle(_ operation: CacheOperation) async -> Data? {
         guard !ended, !failed else { return nil }
         switch operation {
@@ -169,6 +171,13 @@ actor CompilerJobSession {
         opening?.cancel()
         SharedCompilerCache.log.notice("Compiler cache timed out. Continuing locally.")
         return nil
+    }
+
+    var acceptsWrites: Bool {
+        get async {
+            guard !disconnected, !ended else { return false }
+            return await opening?.value?.acceptsWrites == true
+        }
     }
 
     func finish() async {
@@ -283,18 +292,6 @@ final class SharedCompilerCache {
     /// Called only by the reverse service authenticated with a managed runner's pairing key.
     func respond(to request: CompilerRequest, paired: () -> Bool, reply: @Sendable (HostLinkReply) async throws -> Void,
                  next: @escaping @Sendable () async throws -> HostLinkRequest) async throws {
-        if case .read(let scope, let first) = request {
-            var key = first
-            while paired() {
-                let result = try await local(.read(scope, key))
-                guard paired() else { throw HostLinkError.rejected }
-                try await reply(.compilerCache(result))
-                guard case .compilerCache(.read(let requested, let nextKey)) = try await HostLink.within(.seconds(300), next),
-                      requested == scope else { throw HostLinkError.unexpectedReply }
-                key = nextKey
-            }
-            return
-        }
         guard case .offer(let scope, let manifests) = request else {
             let result = try await local(request)
             guard paired() else { throw HostLinkError.rejected }
