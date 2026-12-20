@@ -1,10 +1,36 @@
-"""Build the separate-process probe against the production Swift package."""
+"""Build the separate-process probes against the production Swift package."""
 from pathlib import Path
 import json
+import os
 import shutil
 import subprocess
 
 REPO = Path(__file__).resolve().parents[1]
+
+
+def build_probe(package, product, *, scheme=None, locked=False):
+    # SwiftPM's swift build does not use the Xcode compilation cache. In CI
+    # use the package tests' path mappings, with separate DerivedData per probe.
+    if temporary := os.environ.get("XCODE_RUNNER_CI_TEMP"):
+        root = Path(temporary)
+        derived = root / product / "DerivedData"
+        subprocess.run([
+            root / "bin/xcode-runner", "build", "--local", "--package", package,
+            "--scheme", scheme or product, "--destination", "platform=macOS,arch=arm64",
+            "--pool-directory", root / "Pool", "--derived-data", derived,
+            "--output-directory", root / product,
+            "--compilation-cache", root / "PackageCAS", "--map-source-directory", "--cache-diagnostics",
+            "--", "-configuration", "Debug", "-jobs", "3",
+            *(["-disableAutomaticPackageResolution"] if locked else []),
+        ], check=True)
+        return derived / "Build/Products/Debug" / product
+
+    arguments = ["xcrun", "swift", "build", "--package-path", package]
+    if locked:
+        arguments.extend(["--scratch-path", package / "Build", "--disable-automatic-resolution"])
+    subprocess.run([*arguments, "--product", product], check=True)
+    products = subprocess.check_output([*arguments, "--show-bin-path"], text=True)
+    return Path(products.strip()) / product
 
 
 def build_execution_pool_probe(destination):
@@ -29,13 +55,5 @@ let package = Package(
         manifest_path.write_text(manifest)
     shutil.copy2(REPO / "Tests/Fixtures/ExecutionPoolProbe.swift", sources)
     shutil.copy2(REPO / "Package.resolved", package)
-    arguments = [
-        "xcrun", "swift", "build",
-        "--package-path", str(package),
-        "--scratch-path", str(package / "Build"),
-        "--disable-automatic-resolution",
-    ]
-    subprocess.run([*arguments, "--product", "execution-pool-probe"], check=True)
-    products = subprocess.run([*arguments, "--show-bin-path"], check=True,
-                              capture_output=True, text=True)
-    shutil.copy2(Path(products.stdout.strip()) / "execution-pool-probe", destination)
+    probe = build_probe(package, "execution-pool-probe", scheme="ExecutionPoolProbe", locked=True)
+    shutil.copy2(probe, destination)

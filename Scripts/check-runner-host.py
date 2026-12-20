@@ -14,6 +14,7 @@ import sys
 import tempfile
 import time
 import zlib
+from execution_pool_probe import build_probe
 
 # Pass an ad-hoc signed app from build-runner-host.sh; the installer must reject it.
 if len(sys.argv) != 3:
@@ -253,9 +254,7 @@ with tempfile.TemporaryDirectory(prefix='Dashboard test ') as temporary:
 
 
 # The probe runs the same service with a local Actions message queue and a registration grant.
-probe_build = ['xcrun', 'swift', 'build', '--package-path', str(scripts.parent), '--product', 'RunnerHostProbe']
-subprocess.run(probe_build, check=True)
-executable = str(Path(subprocess.check_output(probe_build + ['--show-bin-path'], text=True).strip()) / 'RunnerHostProbe')
+executable = str(build_probe(scripts.parent, 'RunnerHostProbe'))
 
 with tempfile.TemporaryDirectory(prefix='RunnerHost test 日本語 ') as temporary:
     root = Path(temporary)
