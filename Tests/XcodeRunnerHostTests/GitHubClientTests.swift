@@ -490,7 +490,8 @@ struct GitHubClientTests {
 
     #if arch(arm64)
     enum InitialDemand: CaseIterable {
-        case olderOffer, missingAvailableCount, assigned, twoAssignments, assignmentDetails, assignedOffer, withdrawnAssignment
+        case olderOffer, missingAvailableCount, assigned, twoAssignments, assignmentDetails, assignedOffer
+        case withdrawnAssignment, withdrawnByJobID, differentAssignment, assignedByJobID
     }
 
     @available(macOS 27, *)
@@ -506,10 +507,11 @@ struct GitHubClientTests {
 
         let messages = AsyncStream<Void>.makeStream()
         let assignments = switch demand {
-        case .twoAssignments, .assignmentDetails: [1, 2]
-        case .assignedOffer, .withdrawnAssignment: [2]
+        case .twoAssignments, .assignmentDetails, .differentAssignment, .assignedByJobID: [1, 2]
+        case .assignedOffer, .withdrawnAssignment, .withdrawnByJobID: [2]
         default: [Int]()
         }
+        let withdrawn = demand == .withdrawnAssignment || demand == .withdrawnByJobID
         let repositories: Set<Int> = assignments.isEmpty || demand == .assignmentDetails ? [1, 2] : [1, 2, 3]
         try await PublicVMSlot.listen(to: repositories, pool: pool) { id, initialRead in
             if id == 3 {
@@ -525,6 +527,7 @@ struct GitHubClientTests {
             }
             let older = demand == .assignedOffer ? 1 : 2
             let time = id == older ? "2026-12-20T08:00:00Z" : "2026-12-20T09:00:00Z"
+            let job = UUID()
             let statistics: String
             var replies = [GitHubTestTransport.Reply]()
             if demand == .twoAssignments {
@@ -534,18 +537,27 @@ struct GitHubClientTests {
             } else {
                 statistics = demand == .missingAvailableCount && id == 2
                     ? #"{"totalAssignedJobs":0}"# : #"{"totalAssignedJobs":0,"totalAvailableJobs":1}"#
-                replies.append(.init(path: sets + "/1/acquirablejobs", body: #"{"value":[{"runnerRequestId":7,"queueTime":"\#(time)"}]}"#))
+                replies.append(.init(path: sets + "/1/acquirablejobs", body: #"{"value":[{"runnerRequestId":7,"jobId":"\#(job)","queueTime":"\#(time)"}]}"#))
                 if !assignments.contains(id) { replies.append(.init(path: sets + "/1/acquirejobs", body: #"{"value":[7]}"#)) }
             }
             if assignments.contains(id) {
-                let withdrawn = demand == .withdrawnAssignment
-                let assignment = #"[{"messageType":"JobAssigned","runnerRequestId":\#(withdrawn ? 8 : 7),"queueTime":"\#(time)"}]"#
+                let assignment = switch demand {
+                case .assignedByJobID where id == 2:
+                    #"[{"messageType":"JobAssigned","jobId":"\#(job)"}]"#
+                case .differentAssignment:
+                    #"[{"messageType":"JobAssigned","runnerRequestId":\#(id == 1 ? 7 : 8)}]"#
+                case .withdrawnAssignment:
+                    #"[{"messageType":"JobAssigned","runnerRequestId":8}]"#
+                default:
+                    #"[{"messageType":"JobAssigned","runnerRequestId":7,"queueTime":"\#(time)"}]"#
+                }
                 let message = String(decoding: try JSONEncoder().encode(assignment), as: UTF8.self)
-                replies.append(.init(path: "/queue", body: #"{"messageId":1,"body":\#(message)}"#, beforeReply: {
+                replies.append(.init(path: "/queue", body: #"{"messageId":1,"body":\#(message),"statistics":{"totalAssignedJobs":1}}"#, beforeReply: {
                     if demand == .assignmentDetails && id == 2 { try? await Task.sleep(for: .milliseconds(250)) }
                 }))
                 if withdrawn {
-                    let completion = #"[{"messageType":"JobCompleted","runnerRequestId":8}]"#
+                    let completion = demand == .withdrawnByJobID
+                        ? #"[{"messageType":"JobCompleted","jobId":"\#(job)"}]"# : #"[{"messageType":"JobCompleted","runnerRequestId":8}]"#
                     let body = String(decoding: try JSONEncoder().encode(completion), as: UTF8.self)
                     replies.append(.init(path: "/queue/1", body: ""))
                     replies.append(.init(path: "/queue", body: #"{"messageId":2,"body":\#(body)}"#))
@@ -563,7 +575,7 @@ struct GitHubClientTests {
             let set = try await GitHubRunnerScaleSet.connect(grant: grant, name: "runner", labels: [], owner: "runner",
                 sessionFile: directory.appending(path: "\(id).json"), renewGrant: { grant }, transport: { request in
                     if request.url?.path == sets + "/1" { return try await status.send(request) }
-                    let last = demand == .withdrawnAssignment ? "lastMessageId=2" : "lastMessageId=1"
+                    let last = withdrawn ? "lastMessageId=2" : "lastMessageId=1"
                     if request.url?.path == "/queue", !assignments.contains(id) || request.url?.query == last {
                         try await Task.sleep(for: .seconds(10))
                         throw URLError(.timedOut)
@@ -577,7 +589,8 @@ struct GitHubClientTests {
         }
 
         await timeline.flush()
-        if demand == .withdrawnAssignment { #expect(started.withLock { $0 } == [1]) }
+        if withdrawn { #expect(started.withLock { $0 } == [1]) }
+        else if demand == .differentAssignment { #expect(started.withLock { $0.first } == 1) }
         else { #expect(started.withLock { $0.first } == 2) }
     }
     #endif
