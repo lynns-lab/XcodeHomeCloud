@@ -839,6 +839,27 @@ final class GitHubHostSettings {
         }
     }
 
+    func compilerScope(repository id: Int, isPublic requiredVisibility: Bool?) -> CompilerScope? {
+        guard account != nil, !isShuttingDown, management?.manager == nil,
+              listingGeneration == accountGeneration, let owner = appAccess.repositoryOwnerIDs[id] else { return nil }
+        guard let saved = configuration.repositories.first(where: { $0.id == id }),
+              let current = repositories.first(where: { $0.id == id }),
+              approvedScope(saved) == RepositoryScope(current) else { return nil }
+        let isPublic = RepositoryScope(current) == .publicRunners
+        guard requiredVisibility == nil || isPublic == requiredVisibility,
+              isPublic || current.allowsNativeRunner else { return nil }
+        return CompilerScope(repository: id, owner: owner, isPublic: isPublic)
+    }
+
+    func compilerAccess(_ job: CompilerJobID, in scope: CompilerScope, completed: Bool) async throws -> GitHubClient.CompilerAccess {
+        guard let account, compilerScope(repository: scope.repository, isPublic: scope.isPublic) == scope else { return .denied }
+        let quota = quota(for: account.id)
+        let allowed = try await authenticated { token in
+            try await client.compilerAccess(job, in: scope, token: token, quota: quota, completed: completed)
+        }
+        return compilerScope(repository: scope.repository, isPublic: scope.isPublic) == scope ? allowed : .denied
+    }
+
     func selectedPrivateRepository(_ id: Int) -> GitHubRepository? {
         guard management?.manager == nil, !isShuttingDown, account != nil,
               let approved = configuration.repositories.first(where: { $0.id == id }),

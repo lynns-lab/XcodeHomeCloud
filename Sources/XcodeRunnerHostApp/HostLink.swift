@@ -79,6 +79,7 @@ struct DashboardGrant: Codable, Equatable, Sendable {
 
 /// A request from a manager or a dashboard to a Mac paired with it.
 enum HostLinkRequest: Codable, Sendable {
+    case compilerCache(CompilerRequest)
     case fetchPackage(PackageFetch)
     case runnerAdmission(repositoryID: Int, access: GitHubRunnerAccess)
     case retirePublicRunner(repositoryID: Int, slot: Int)
@@ -348,6 +349,7 @@ enum RemoteOperationEvent: Codable, Sendable {
 }
 
 enum HostLinkReply: Codable, Sendable {
+    case compilerCache(CompilerReply)
     case queuedJobs([GitHubQueuedJob], refreshAfter: TimeInterval? = nil)
     case queueReadPaused(retryAfter: TimeInterval)
     case actionRuns([ActionRun], refreshAfter: TimeInterval? = nil, readAt: Date? = nil)
@@ -534,7 +536,7 @@ enum HostLink {
     /// The TXT record key of both services holding `version`, so a Mac can tell before it connects.
     static let versionKeyName = "version"
     /// Increment whenever the protocol changes. Each connection requires an exact match.
-    static let version = 54
+    static let version = 55
 
     private struct Greeting: Codable, Sendable {
         let version: Int
