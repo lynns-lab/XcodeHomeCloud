@@ -1,3 +1,4 @@
+@testable import CompilerCacheKit
 import Darwin
 import Foundation
 import ParameterStoreKit
@@ -8,6 +9,42 @@ import XcodeRunnerKit
 @testable import XcodeRunnerHostSupport
 
 struct HostInstallationTests {
+    @Test func compilerServiceRecognizesEmbeddedResultsAndRemoteReferences() throws {
+        var object = CompilerObject()
+        object.blob.data = Data("output".utf8)
+        let bytes = try object.serializedData()
+        let key = CacheKey(.object, hashing: bytes)
+        #expect(key.accepts(bytes))
+        object.blob.filePath = "/private/tmp/output"
+        let external = try object.serializedData()
+        #expect(!CacheKey(.object, hashing: external).accepts(external))
+
+        let action = CacheKey(.action, hashing: Data("input".utf8))
+        var lookup = CompilerActionValue()
+        var primary = CompilerActionResult()
+        primary.primary.reference.id = key.digest
+        lookup.entries = ["value": try primary.serializedData()]
+        #expect(try action.references(in: lookup.serializedData()) == [key])
+        primary.primary = .init()
+        primary.primary.embedded = Data(repeating: 1, count: 28)
+        let embedded = try primary.serializedData()
+        #expect(embedded.count == 32)
+        lookup.entries = ["value": embedded]
+        #expect(try action.references(in: lookup.serializedData()).isEmpty)
+        lookup.entries = ["value": key.digest]
+        #expect(try action.references(in: lookup.serializedData()) == [key])
+    }
+
+    @Test func compilerServiceKeepsItsJobSocketLocal() async throws {
+        let directory = URL.temporaryDirectory.appending(component: UUID().uuidString)
+        let service = try await CompilerService.start(root: directory, github: true) { _ in nil }
+        defer { withExtendedLifetime(service) {} }
+        let attributes = try FileManager.default.attributesOfItem(atPath: service.socket.deletingLastPathComponent().path)
+        #expect((attributes[.posixPermissions] as? NSNumber)?.intValue == 0o700)
+        #expect(FileManager.default.isExecutableFile(atPath: service.startHook.path))
+        #expect(FileManager.default.fileExists(atPath: service.socket.path))
+    }
+
     @Test func compilationCacheMaintenancePreservesLiveAndUnrecognizedGenerations() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
