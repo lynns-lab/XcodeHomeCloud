@@ -57,6 +57,13 @@ final class GitHubHostSettings {
     @ObservationIgnored private var queueSnapshots: [Int: GitHubClient.QueueSnapshot] = [:]
     private var queueAccessDenied: Set<Int> = []
 
+    private final class CompletedRuns {
+        var page: GitHubClient.Page<[GitHubClient.CompletedRun]>?
+        var read: [ActionAttempt: Date] = [:]
+    }
+    @ObservationIgnored private var completedRuns: [Int: CompletedRuns] = [:]
+    @ObservationIgnored private(set) var completionTasks: [Int: Task<Void, Never>] = [:]
+
     private struct ActionKey: Hashable {
         let repository: Int
         let attempt: ActionAttempt?
@@ -968,6 +975,9 @@ final class GitHubHostSettings {
                 }
                 guard current() else { throw GitHubError.authenticationChanged }
                 result = CachedActions(snapshot: snapshot, checked: queueNow())
+                if case .jobs(let jobs, let attempt, _) = snapshot {
+                    record(GitHubClient.JobTiming.successes(in: jobs, workflow: attempt.contents.path), in: key.repository)
+                }
                 accessToken = token
             }
         } catch where !current() {
@@ -1058,6 +1068,10 @@ final class GitHubHostSettings {
     }
 
     private func clearActionReads(where matches: (Int) -> Bool = { _ in true }) {
+        for repository in Array(completedRuns.keys) where matches(repository) {
+            completionTasks.removeValue(forKey: repository)?.cancel()
+            completedRuns[repository] = nil
+        }
         for key in Array(actionReads.keys) where matches(key.repository) {
             actionReads.removeValue(forKey: key)?.task?.cancel()
         }
@@ -1172,7 +1186,7 @@ extension GitHubHostSettings {
         }
         if access == .checkConnection { return .completed }
         if access == .queuedJobs { return try await queueSnapshot(repositoryID: repositoryID, accountID: accountID) }
-        let reply: HostLinkReply = try await authenticated { token in
+        let (reply, token): (HostLinkReply, String) = try await authenticated { token in
             if access == .acceptPublicVMJob {
                 let entry = try await client.admittedRepository(repositoryID, publicVM: true, accessToken: token)
                 let file = installation.hostRoot.appending(path: "PublicVM/Network/\(repositoryID).json")
@@ -1180,19 +1194,89 @@ extension GitHubHostSettings {
                 if let policy, entry.ownerID != policy.ownerID {
                     throw HostSettingsError("Check the owner ID in the manager’s network policy for repository \(repositoryID).")
                 }
-                return .publicVMNetwork(policy)
+                return (.publicVMNetwork(policy), token)
             }
             let grant = try await client.authorizeJob(
                 in: repositoryID, issueToken: access == .connect || access == .connectPublicVM,
                 publicVM: publicVM, accessToken: token
             )
-            return grant.map(HostLinkReply.runnerGrant) ?? .completed
+            return (grant.map(HostLinkReply.runnerGrant) ?? .completed, token)
         }
         guard account?.id == accountID, !changedVisibility.contains(repositoryID),
               configuration.repositories.contains(where: { $0.id == repositoryID && approvedScope($0) == scope }) else {
             throw GitHubError.authenticationChanged
         }
+        if access == .acceptJob || access == .acceptPublicVMJob {
+            readCompletedRuns(in: repositoryID, token: token, quota: quota(for: accountID))
+        }
         return reply
+    }
+
+    private func readCompletedRuns(in repository: Int, token: String, quota: GitHubClient.QueueQuota) {
+        guard !isShuttingDown, management?.manager == nil, management?.settings != nil, completionTasks[repository] == nil else { return }
+        let history = completedRuns[repository] ?? CompletedRuns()
+        completedRuns[repository] = history
+        // Use the token that just authorized the job. A background failure must not refresh or invalidate it.
+        completionTasks[repository] = Task {
+            defer {
+                if self.completedRuns[repository] === history { self.completionTasks[repository] = nil }
+            }
+            guard let listing = try? await client.completedRuns(in: repository, accessToken: token, quota: quota,
+                                                               previous: history.page), !Task.isCancelled else { return }
+            history.page = listing
+            let cutoff = JobDurations.cutoff(at: .now)
+            let recent = listing.contents.filter { $0.updatedAt >= cutoff }.sorted { $0.updatedAt > $1.updatedAt }
+            // A run leaves the completed list while a new attempt is active.
+            history.read = history.read.filter { $0.value >= cutoff }
+            var timings: [GitHubClient.JobTiming] = []
+            runs: for run in recent {
+                for number in stride(from: run.runAttempt, through: 1, by: -1) {
+                    let attempt = ActionAttempt(run: run.id, number: number)
+                    guard history.read[attempt] == nil else { continue }
+                    do {
+                        timings += try await client.completedJobs(in: repository, run: run, number: number, accessToken: token,
+                                                                 quota: quota, queue: queueSnapshots[repository])
+                        history.read[attempt] = run.updatedAt
+                    } catch is GitHubClient.QueueQuota.Pause {
+                        break runs
+                    } catch GitHubError.response(401, _) {
+                        break runs
+                    } catch {
+                        if Task.isCancelled { return }
+                        // Leave just this attempt unread for the next admission.
+                    }
+                }
+            }
+            if !Task.isCancelled { record(timings, in: repository) }
+        }
+    }
+
+    private func record(_ timings: [GitHubClient.JobTiming], in repository: Int) {
+        guard !timings.isEmpty, let host = management?.settings else { return }
+        var registrations: [String: [(UUID, JobDurations.GitHubRoute)]] = [:]
+        func register(_ mac: UUID, runners: [RunnerSettingsRow]) {
+            for slot in PublicRunnerStatus.supportedVMCounts {
+                let name = PublicRunnerStatus.listenerName(pairing: mac, slot: slot)
+                registrations[name, default: []].append((mac, .publicVM))
+            }
+            for runner in runners where runner.jobRepositoryID == repository {
+                if let name = runner.jobName { registrations[name, default: []].append((mac, .runner)) }
+            }
+        }
+        register(host.management.hostID, runners: host.runners)
+        for mac in host.managedMacs.macs {
+            register(mac.id, runners: host.managedMacs.settings(of: mac.id)?.report?.runners ?? [])
+        }
+        var samples: [JobDurations.Sample] = []
+        var ambiguous: [JobDurations.Sample] = []
+        for timing in timings {
+            guard let matches = registrations[timing.runner], matches.count == 1, let (mac, route) = matches.first else { continue }
+            let job = JobDurations.Job.github(route: route, repository: repository, workflow: timing.workflow, name: timing.name)
+            let sample = JobDurations.Sample(job: job, mac: mac, startedAt: timing.startedAt, exitedAt: timing.completedAt)
+            if timing.ambiguous { ambiguous.append(sample) }
+            else { samples.append(sample) }
+        }
+        host.operations.history.durations.record(samples, removing: ambiguous)
     }
 
     private func quota(for accountID: Int) -> GitHubClient.QueueQuota {
@@ -1228,6 +1312,7 @@ extension GitHubHostSettings {
             let expires = current.expires ?? nextQueueRefresh(startedAt: read.started)
             if current.expires == nil {
                 queueSnapshots[repositoryID] = snapshot
+                record(snapshot.timings, in: repositoryID)
                 queueAccessDenied.remove(repositoryID)
                 queueReads[repositoryID]?.expires = expires
             }

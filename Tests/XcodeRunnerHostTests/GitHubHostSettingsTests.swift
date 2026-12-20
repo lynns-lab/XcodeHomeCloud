@@ -113,6 +113,214 @@ struct GitHubHostSettingsTests {
         return (model, transport)
     }
 
+    private func manager(at root: URL, github: GitHubHostSettings, peers: [PairedMac] = []) throws -> HostSettingsModel {
+        let store = MemorySecretStore()
+        try store.write(JSONEncoder().encode(peers))
+        return HostSettingsModel(installation: HostInstallation(homeDirectory: root), github: github,
+            management: HostManagement(store: MemorySecretStore(), name: "Manager", advertises: false),
+            managedMacs: PairedMacs(store: store, name: "Manager", role: .manager, browses: false),
+            installedXcodes: { [] })
+    }
+
+    private func measuredJob(_ id: Int, name: String, runner: String, seconds: Int = 12, conclusion: String = "success") -> String {
+        let end = Date.now
+        let start = end.addingTimeInterval(-Double(seconds))
+        return """
+        {"id":\(id),"name":"\(name)","status":"completed","conclusion":"\(conclusion)","runner_name":"\(runner)",
+         "started_at":"\(start.ISO8601Format())","completed_at":"\(end.ISO8601Format())"}
+        """
+    }
+
+    @Test(arguments: [false, true])
+    func queueAndActionsRecordSuccessfulJobsOncePerMac(queue: Bool) async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let peer = PairedMac(pairing: HostPairing(id: UUID(), name: "Peer", key: Data()), hostID: UUID())
+        let path = "/repositories/1/actions/runs"
+        let attempt = path + "/42/attempts/2"
+        let run = #"{"id":42,"run_attempt":2,"created_at":"2026-01-01T01:00:00Z","path":".github/workflows/ci.yml@main","status":"in_progress"}"#
+        let local = "local-ci-0123456789abcdef"
+        let first = [
+            measuredJob(1, name: "iOS 27 / iPhone", runner: local),
+            measuredJob(2, name: "macOS", runner: "peer", seconds: 25),
+            measuredJob(3, name: "Duplicate", runner: local),
+            measuredJob(4, name: "Failure", runner: local, conclusion: "failure"),
+            measuredJob(5, name: "Cancelled", runner: local, conclusion: "cancelled"),
+            measuredJob(6, name: "Skipped", runner: local, conclusion: "skipped"),
+            measuredJob(7, name: "Unknown", runner: "local-ci-1111111111111111"),
+            measuredJob(8, name: "Other repo", runner: "other"),
+            #"{"id":9,"name":"Running","status":"in_progress","runner_name":"peer"}"#
+        ]
+        let listings: [GitHubTestTransport.Reply] = queue
+            ? [.init(path: path, body: #"{"workflow_runs":[\#(run)]}"#)] + Array(repeating: .init(path: path, body: #"{"workflow_runs":[]}"#), count: 4)
+            : [.init(path: attempt, body: run)]
+        func replies(_ second: String) -> [GitHubTestTransport.Reply] {
+            listings + [
+                .init(path: attempt + "/jobs", body: #"{"jobs":[\#(first.joined(separator: ","))]}"#, headers: ["Link": "<next>; rel=\"next\""]),
+                .init(path: attempt + "/jobs", body: #"{"jobs":[\#(second)]}"#)
+            ]
+        }
+        let queued = #"{"id":10,"name":"Next","status":"queued","labels":["macOS"]}"#
+        let dependent = #"{"id":11,"name":"Duplicate","status":"waiting"}"#
+        var now = ContinuousClock.now
+        let (model, transport) = try await actionsHost(at: root, replies: replies(queued) + replies(queued + "," + dependent), now: { now })
+        let host = try manager(at: root, github: model, peers: [peer])
+        func row(_ name: String, repository: Int = 1) -> RunnerSettingsRow {
+            .init(directory: root.appending(path: "local"), name: "bootstrap", state: .listening,
+                  configurationError: nil, jobName: name, jobRepositoryID: repository)
+        }
+        host.runners = [row("peer")]
+        host.managedMacs.settings(of: peer.id)?.show(HostSettingsReport(host))
+        host.runners = [row(local), row("other", repository: 2)]
+        for count in [10, 11] {
+            if queue {
+                guard case .queuedJobs(let jobs, _) = try await model.runnerAdmission(repositoryID: 1, access: .queuedJobs)
+                else { throw HostLinkError.unexpectedReply }
+                #expect(jobs.map(\.id) == [10])
+            } else {
+                guard case .actionJobs(let jobs, _, _, _, _, _) = await model.actions(in: 1, attempt: .init(run: 42, number: 2))
+                else { throw HostLinkError.unexpectedReply }
+                #expect(jobs.count == count)
+            }
+            now = now.advanced(by: .seconds(90))
+        }
+        #expect(await transport.requests.filter { $0.url?.path == attempt + "/jobs" }.count == 4)
+        await host.operations.history.flush()
+        let file = host.installation.hostRoot.appending(path: "JobDurations.json")
+        let samples = try JSONDecoder().decode([JobDurations.Sample].self, from: Data(contentsOf: file))
+        #expect(samples.count == 2)
+        let restored = JobDurations(root: host.installation.hostRoot)
+        let phone = JobDurations.Job.github(route: .runner, repository: 1, workflow: ".github/workflows/ci.yml", name: "iOS 27 / iPhone")
+        let mac = JobDurations.Job.github(route: .runner, repository: 1, workflow: ".github/workflows/ci.yml", name: "macOS")
+        #expect(restored.estimates(for: phone).seconds == [host.management.hostID: 12])
+        #expect(restored.estimates(for: mac).seconds == [peer.id: 25])
+    }
+
+    private func admissionReplies(publicVM: Bool) -> [GitHubTestTransport.Reply] {
+        publicVM ? [
+            .init(path: "/repositories/1", body: #"{"id":1,"full_name":"owner/Project1","private":false,"visibility":"public"}"#),
+            .init(path: "/repositories/1/actions/permissions/fork-pr-contributor-approval", body: #"{"approval_policy":"all_external_contributors"}"#)
+        ] : [
+            .init(path: "/repositories/1", body: #"{"id":1,"full_name":"owner/Project1","private":true,"visibility":"private"}"#),
+            .init(path: "/repositories/1/actions/permissions/fork-pr-workflows-private-repos", body: #"{"run_workflows_from_fork_pull_requests":false}"#)
+        ]
+    }
+
+    @Test(arguments: [false, true])
+    func admissionReadsFinishedRunsWithoutWaiting(publicVM: Bool) async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let path = "/repositories/1/actions/runs"
+        let admission = admissionReplies(publicVM: publicVM)
+        let (pending, release) = AsyncStream<Void>.makeStream()
+        defer { release.finish() }
+        let peer = PairedMac(pairing: HostPairing(id: UUID(), name: "Peer", key: Data()), hostID: UUID())
+        let runner = publicVM ? PublicRunnerStatus.listenerName(pairing: peer.id, slot: 2) : "listener"
+        let job = measuredJob(1, name: "Build", runner: runner)
+        let second = measuredJob(2, name: "Test", runner: PublicRunnerStatus.listenerName(pairing: peer.id, slot: 1))
+        let unknown = measuredJob(3, name: "Other", runner: PublicRunnerStatus.listenerName(pairing: UUID(), slot: 1))
+        let run = #"{"id":42,"run_attempt":1,"status":"completed","conclusion":"failure","path":".github/workflows/ci.yml","updated_at":"\#(Date.now.ISO8601Format())"}"#
+        let (model, transport) = try await actionsHost(at: root, isPrivate: !publicVM, replies: admission + [
+            .init(path: path, body: "{}", status: 500, beforeReply: {
+                for await _ in pending { break }
+            })
+        ] + admission + admission + [
+            .init(path: path, body: #"{"workflow_runs":[\#(run)]}"#, headers: ["ETag": "runs", "Link": "<next>; rel=\"next\""]),
+            .init(path: path + "/42/attempts/1/jobs", body: #"{"jobs":[\#(job),\#(second),\#(unknown)]}"#)
+        ] + admission + [
+            .init(path: path, body: "", status: 304, headers: [
+                "X-RateLimit-Remaining": "500", "X-RateLimit-Limit": "5000",
+                "X-RateLimit-Reset": String(Int(Date.now.timeIntervalSince1970) + 600)
+            ])
+        ] + admission)
+        let host = try manager(at: root, github: model, peers: [peer])
+        host.runners = [.init(directory: root, name: "bootstrap", state: .listening, configurationError: nil,
+                              jobName: "listener", jobRepositoryID: 1)]
+        func accept() async throws {
+            let reply = try await model.runnerAdmission(repositoryID: 1, access: publicVM ? .acceptPublicVMJob : .acceptJob)
+            if publicVM {
+                guard case .publicVMNetwork = reply else { throw HostLinkError.unexpectedReply }
+            } else {
+                guard case .completed = reply else { throw HostLinkError.unexpectedReply }
+            }
+        }
+        try await accept()
+        let blocked = try #require(model.completionTasks[1])
+        try await waitUntil { await transport.requests.last?.url?.path == path }
+        try await accept()
+        #expect(model.completionTasks[1] == blocked)
+        release.yield(())
+        await blocked.value
+        // Retry the failed listing, revalidate it, then keep the remaining quota for admission.
+        for count in [2, 3, 3] {
+            try await accept()
+            await model.completionTasks[1]?.value
+            #expect(await transport.requests.filter { $0.url?.path == path }.count == count)
+        }
+        let requests = await transport.requests.filter { $0.url?.path == path }
+        #expect(requests.allSatisfy { $0.url?.query()?.contains("status=completed") == true })
+        #expect(requests.allSatisfy { $0.url?.query()?.contains("per_page=30") == true })
+        #expect(requests.last?.value(forHTTPHeaderField: "If-None-Match") == "runs")
+        await host.operations.history.flush()
+        let file = host.installation.hostRoot.appending(path: "JobDurations.json")
+        let samples = try JSONDecoder().decode([JobDurations.Sample].self, from: Data(contentsOf: file))
+        #expect(samples.count == 2)
+        let build = JobDurations.Job.github(route: publicVM ? .publicVM : .runner, repository: 1,
+                                            workflow: ".github/workflows/ci.yml", name: "Build")
+        let test = JobDurations.Job.github(route: .publicVM, repository: 1, workflow: ".github/workflows/ci.yml", name: "Test")
+        #expect(samples.first { $0.job == build }?.mac == (publicVM ? peer.id : host.management.hostID))
+        #expect(samples.first { $0.job == test }?.mac == peer.id)
+    }
+
+    @Test func admissionsRetryOnlyUnreadAttemptsAndIncludeReruns() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let path = "/repositories/1/actions/runs"
+        let admission = admissionReplies(publicVM: false)
+        let now = Date.now
+        func run(_ id: Int, attempt: Int = 1) -> String {
+            let updated = now.addingTimeInterval(Double(id - 42)).ISO8601Format()
+            return #"{"id":\#(id),"run_attempt":\#(attempt),"path":".github/workflows/ci.yml","updated_at":"\#(updated)"}"#
+        }
+        func page(_ runs: String...) -> GitHubTestTransport.Reply {
+            .init(path: path, body: #"{"workflow_runs":[\#(runs.joined(separator: ","))]}"#)
+        }
+        let build = measuredJob(1, name: "Build", runner: "listener", seconds: 10)
+        let rerun = measuredJob(2, name: "Build", runner: "listener", seconds: 30)
+        let test = measuredJob(3, name: "Test", runner: "listener")
+        let last = path + "/41/attempts/1/jobs"
+        let first: [GitHubTestTransport.Reply] = [page(run(42, attempt: 5), run(41))] + (2...5).reversed().map {
+            .init(path: path + "/42/attempts/\($0)/jobs", body: #"{"jobs":[]}"#)
+        } + [
+            .init(path: path + "/42/attempts/1/jobs", body: #"{"jobs":[\#(build)]}"#),
+            .init(path: last, body: "{}", status: 500)
+        ]
+        // Run 42 leaves the completed list while its next attempt is active.
+        let retry: [GitHubTestTransport.Reply] = [
+            page(run(41)), .init(path: last, body: #"{"jobs":[]}"#, headers: ["Link": "<next>; rel=\"next\""]),
+            .init(path: last, body: #"{"jobs":[\#(test)]}"#)
+        ]
+        let next: [GitHubTestTransport.Reply] = [
+            page(run(42, attempt: 6), run(41)),
+            .init(path: path + "/42/attempts/6/jobs", body: #"{"jobs":[\#(rerun)]}"#)
+        ]
+        let (model, _) = try await actionsHost(at: root, replies: admission + first + admission + retry + admission + next)
+        let host = try manager(at: root, github: model)
+        host.runners = [.init(directory: root, name: "bootstrap", state: .listening, configurationError: nil,
+                              jobName: "listener", jobRepositoryID: 1)]
+        let durations = host.operations.history.durations
+        let buildKey = JobDurations.Job.github(route: .runner, repository: 1, workflow: ".github/workflows/ci.yml", name: "Build")
+        let testKey = JobDurations.Job.github(route: .runner, repository: 1, workflow: ".github/workflows/ci.yml", name: "Test")
+        for seconds in [10.0, 10.0, 20.0] {
+            guard case .completed = try await model.authorizeRunner(repositoryID: 1, access: .acceptJob)
+            else { throw HostLinkError.unexpectedReply }
+            await model.completionTasks[1]?.value
+            #expect(durations.estimates(for: buildKey).seconds[host.management.hostID] == seconds)
+        }
+        #expect(durations.estimates(for: testKey).seconds[host.management.hostID] == 12)
+        await host.operations.history.flush()
+    }
+
     @Test func networkPolicyFollowsPublicJobAdmission() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

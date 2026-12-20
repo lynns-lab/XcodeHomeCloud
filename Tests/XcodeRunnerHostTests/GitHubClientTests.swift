@@ -103,8 +103,14 @@ struct GitHubClientTests {
 
     @Test func queuedJobsUseTheCurrentAttemptAndExcludeBlockedDependencies() async throws {
         let path = "/repositories/7/actions/runs"
-        let active = #"{"id":8,"run_attempt":2,"created_at":"2026-01-01T01:00:00Z","run_started_at":"2026-01-03T01:00:00Z"}"#
-        let jobs = #"{"jobs":[{"id":3,"created_at":"2026-01-03T02:00:00Z","status":"queued","name":"after build","labels":["macOS"]},{"id":4,"created_at":"2026-01-03T01:00:00Z","status":"waiting","name":"approval","labels":["macOS"]}]}"#
+        let active = #"{"id":8,"run_attempt":2,"created_at":"2026-01-01T01:00:00Z","run_started_at":"2026-01-03T01:00:00Z","path":false}"#
+        let jobs = """
+        {"jobs":[
+          {"id":3,"created_at":"2026-01-03T02:00:00Z","status":"queued","name":"after build","labels":["macOS"]},
+          {"id":4,"created_at":"2026-01-03T01:00:00Z","status":"waiting","name":"approval","labels":["macOS"]},
+          {"id":5,"status":"completed","name":"build","conclusion":"success","started_at":"invalid"}
+        ]}
+        """
         let transport = GitHubTestTransport([
             .init(path: path, body: #"{"workflow_runs":[]}"#),
             .init(path: path, body: #"{"workflow_runs":[\#(active)]}"#),
