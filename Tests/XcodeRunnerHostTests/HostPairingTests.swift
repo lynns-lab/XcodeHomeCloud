@@ -1465,24 +1465,32 @@ struct HostPairingTests {
         #expect(panes.environments[jobOptions: .environment] == [value])
         #expect(panes.environments[jobOptions: .buildSettings] == [draft])
 
-        var edit = value
-        edit.name = "ZONE"
-        edit.value = "test"
-        var disabled = value
-        disabled.isEnabled = false
-        _ = try manager.installation.parameters.update([.environment: [disabled]])
+        let environments = panes.environments
+        environments.revert()
+        environments.editingOption = value
+        var remote = value
+        remote.value = "west"
+        remote.isEnabled = false
+        _ = try manager.installation.parameters.update([.environment: [remote], .buildSettings: [draft]])
         window.refresh()
-        panes.environments.updateJobOption(edit, in: .environment)
-        var expected = edit
-        expected.isEnabled = false
-        #expect(panes.environments[jobOptions: .environment] == [expected])
+        #expect(environments[jobOptions: .environment] == [value])
+        #expect(environments[jobOptions: .buildSettings].isEmpty)
+        environments.editingOption = nil
+        #expect(environments[jobOptions: .environment] == [remote])
+        #expect(environments[jobOptions: .buildSettings] == [draft])
+        #expect(!environments.hasEdits)
 
-        panes.environments.revert()
-        _ = try manager.installation.parameters.update([.environment: []])
+        environments.editingOption = remote
+        var edit = remote
+        edit.name = "ZONE"
+        _ = try manager.installation.parameters.update([.environment: [value]])
         window.refresh()
-        panes.environments.updateJobOption(edit, in: .environment)
-        #expect(panes.environments[jobOptions: .environment] == [edit])
-        #expect(manager.jobOptions?.environment.isEmpty == true && panes.environments.hasEdits)
+        #expect(environments[jobOptions: .environment] == [remote])
+        environments.updateJobOption(edit, in: .environment)
+        environments.editingOption = nil
+        window.refresh()
+        #expect(environments[jobOptions: .environment] == [edit])
+        #expect(manager.jobOptions?.environment == [value] && environments.hasEdits)
         window.stop()
         #expect(window.runnerSamples?.isEmpty == true)
     }
@@ -3981,6 +3989,12 @@ struct HostPairingTests {
         #expect(settings.github?.errorMessage?.contains("pending until storage is ready") == true)
 
         #expect(!reopened.canSave && reopened.canRetryRegistration)
+        dashboard.browsingStateChanged(.waiting(.posix(.ENETDOWN)))
+        #expect(reopened.connection != nil && reopened.github?.registrationNeedsRetry == true)
+        #expect(!reopened.showsRetryRegistration && !reopened.canRetryRegistration)
+        dashboard.browsingStateChanged(.ready)
+        await dashboard.checkStatus(of: shown.id, at: endpoint)
+        #expect(reopened.showsRetryRegistration && reopened.canRetryRegistration)
         // Another dashboard edits the manager before this one retries registration.
 
         let latest: Set<Int> = [repository.id, organizationRepository.id]

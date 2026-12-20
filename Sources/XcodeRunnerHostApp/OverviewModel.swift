@@ -198,7 +198,10 @@ final class OverviewModel: PaneSaving {
     }
 
     var selectedEnvironment: EnvironmentSelection? = .shared(.buildSettings)
-    var editingOption: HostJobOptions.Entry?
+    var editingOption: HostJobOptions.Entry? {
+        didSet { optionsAtEditStart = editingOption == nil ? nil : manager.jobOptions }
+    }
+    private var optionsAtEditStart: HostJobOptions?
     private(set) var repositoryEnvironment: RepositoryEnvironmentModel?
 
     var environmentRepositories: [GitHubRepository] {
@@ -420,7 +423,7 @@ final class OverviewModel: PaneSaving {
     }
 
     var showsRetryRegistration: Bool {
-        guard canManageRepositories, let github else { return false }
+        guard connection == nil, canManageRepositories, let github else { return false }
         if github.registrationNeedsRetry { return true }
         let visible = visibleIDs.union(unlisted.map(\.id))
         return github.runnerStatuses.contains { visible.contains($0.id) && $0.errorMessage != nil }
@@ -431,7 +434,7 @@ final class OverviewModel: PaneSaving {
             !manager.isWaitingForGitHub && selection == savedSelection
     }
 
-    var jobOptions: HostJobOptions? { manager.jobOptions }
+    var jobOptions: HostJobOptions? { optionsAtEditStart ?? manager.jobOptions }
     private var draft: HostSettingsDraft? { manager.draft }
     var jobOptionsError: String? { manager.jobOptionsError }
 
@@ -446,8 +449,8 @@ final class OverviewModel: PaneSaving {
     func updateJobOption(_ entry: HostJobOptions.Entry, in kind: HostJobOptions.Kind) {
         var rows = self[jobOptions: kind]
         if let index = rows.firstIndex(where: { $0.id == entry.id }) {
-            rows[index].name = entry.name
-            rows[index].value = entry.value
+            guard rows[index] != entry else { return }
+            rows[index] = entry
         } else {
             rows.append(entry)
         }
