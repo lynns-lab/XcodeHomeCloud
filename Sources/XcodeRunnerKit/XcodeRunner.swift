@@ -13,6 +13,7 @@ public struct XcodeRunner: Sendable {
     public var buildServiceExecutableURL: URL?
     package var packageWorkspacesDirectory: URL?
     package var remoteOperationLease: Int32?
+    package var validateHostedStorage: (@Sendable () throws -> Void)?
     package var prepareHostedCompilationCache: (@Sendable () async -> Void)?
     package var removesImplicitDerivedData = false
     public var executionPool: HostExecutionPool?
@@ -147,6 +148,8 @@ public struct XcodeRunner: Sendable {
         let bundleURL = directory.appending(path: "Results.xcresult")
         do {
             try Task.checkCancellation()
+            // The disk may have changed while this request waited for a slot or a Simulator.
+            try validateHostedStorage?()
             try Self.createDirectory(request.outputDirectory, ifMissing: true)
             try Self.createDirectory(directory, ifMissing: false)
         } catch {

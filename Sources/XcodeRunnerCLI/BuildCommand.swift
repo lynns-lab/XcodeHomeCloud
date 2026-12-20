@@ -331,6 +331,14 @@ struct BuildOptions: ParsableArguments {
         if host != nil, let path = ProcessInfo.processInfo.environment["XCODE_RUNNER_PACKAGE_WORKSPACES"] {
             runner.packageWorkspacesDirectory = URL(filePath: path)
         }
+        if let storage = host?.storage, storage.volumeUUID != nil {
+            let root = storage.directory.standardizedFileURL.pathComponents
+            let paths = [request.outputDirectory, request.derivedDataDirectory, request.compilationCache?.directory,
+                         runner.packageWorkspacesDirectory].compactMap { $0 }
+            if paths.contains(where: { $0.standardizedFileURL.pathComponents.starts(with: root) }) {
+                runner.validateHostedStorage = { try storage.checkSelectedVolume() }
+            }
+        }
         runner.buildServiceExecutableURL = buildServicePath.map(Self.url) ?? host?.buildServiceExecutableURL
         let requestedPool = poolDirectory.map(Self.url)
         let workload = simulatorRuntime == nil ? RunnerWorkload(destination: destinations.first ?? "platform=macOS", additionalArguments: request.arguments) : .simulator

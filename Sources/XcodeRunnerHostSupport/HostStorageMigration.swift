@@ -78,6 +78,7 @@ extension HostInstallation {
             if active?.directory == journal.target {
                 try cleanCommittedMigration(journal)
             } else {
+                try active?.checkSelectedVolume()
                 do { try rollBack(journal) }
                 catch {
                     throw StorageMigrationError("The previous storage change was interrupted and could not be restored: \(error.localizedDescription). Runner services remain stopped.")
@@ -239,8 +240,10 @@ extension HostInstallation {
             if didCommit {
                 throw StorageMigrationError("The new storage folder was saved, but migration cleanup failed: \(error.localizedDescription). Restart XcodeHomeRunner to finish cleanup before runner services start.")
             }
-            do { try rollBack(journal) }
-            catch let rollbackError {
+            do {
+                try source.checkSelectedVolume()
+                try rollBack(journal)
+            } catch let rollbackError {
                 throw StorageMigrationError("Could not change the storage folder: \(error.localizedDescription). Restoring the original settings also failed: \(rollbackError.localizedDescription). Runner services remain stopped.")
             }
             throw StorageMigrationError("Could not change the storage folder: \(error.localizedDescription). The original storage and runner settings have been preserved.")
