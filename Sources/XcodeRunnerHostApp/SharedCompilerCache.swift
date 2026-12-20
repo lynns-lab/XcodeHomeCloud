@@ -9,6 +9,15 @@ struct CompilerJobID: Codable, Hashable, Sendable {
     let run: Int64
     let runner: Int
     let name: String
+
+    func belongs(to pairing: UUID, isPublic: Bool, runners: [RunnerSettingsRow]) -> Bool {
+        if isPublic {
+            return PublicRunnerStatus.supportedVMCounts.contains {
+                name == PublicRunnerStatus.listenerName(pairing: pairing, slot: $0)
+            }
+        }
+        return runners.contains { $0.name == name }
+    }
 }
 
 struct CompilerManifest: Codable, Sendable {
@@ -183,7 +192,8 @@ actor CompilerJobSession {
     var acceptsWrites: Bool {
         get async {
             guard !disconnected, !ended else { return false }
-            return await opening?.value?.acceptsWrites == true
+            guard let opening else { return open != nil }
+            return await opening.value?.acceptsWrites == true
         }
     }
 
@@ -195,7 +205,9 @@ actor CompilerJobSession {
     nonisolated func serve(repository: Int, storage: HostInstallation.Storage?) async -> CompilerService? {
         guard let directory = storage?.compilationCacheDirectory.appending(component: String(repository)) else { return nil }
         do {
-            return try await CompilerService.start(root: directory, github: open != nil) { [self] in await handle($0) }
+            return try await CompilerService.start(root: directory, github: open != nil, acceptsWrites: { [self] in
+                await acceptsWrites
+            }) { [self] in await handle($0) }
         } catch {
             SharedCompilerCache.log.notice("Compiler cache socket unavailable. Continuing with the local cache.")
             return nil
@@ -297,7 +309,8 @@ final class SharedCompilerCache {
     }
 
     /// Called only by the reverse service authenticated with a managed runner's pairing key.
-    func respond(to request: CompilerRequest, paired: () -> Bool, reply: @Sendable (HostLinkReply) async throws -> Void,
+    func respond(to request: CompilerRequest, paired: () -> Bool, ownsRunner: (CompilerJobID, Bool) -> Bool,
+                 reply: @Sendable (HostLinkReply) async throws -> Void,
                  next: @escaping @Sendable () async throws -> HostLinkRequest) async throws {
         guard case .offer(let scope, let manifests) = request else {
             let result = try await local(request)
@@ -305,7 +318,9 @@ final class SharedCompilerCache {
             try await reply(.compilerCache(result))
             return
         }
-        try await receive(scope, manifests: manifests, paired: paired) { missing in
+        try await receive(scope, manifests: manifests, paired: {
+            paired() && manifests.allSatisfy { ownsRunner($0.job, scope.isPublic) }
+        }) { missing in
             try await reply(.compilerCache(.missing(missing)))
             var received: [CacheKey: Data] = [:]
             var bytes = 0
@@ -323,7 +338,7 @@ final class SharedCompilerCache {
 
     private func receive(_ scope: CompilerScope, manifests: [CompilerManifest], paired: () -> Bool = { true },
                          collect: (Set<CacheKey>) async throws -> [CacheKey: Data]) async throws {
-        guard let settings, let store, accepts(scope), paired(), CompilerManifest.fits(manifests) else { throw HostLinkError.rejected }
+        guard let settings, let store, accepts(scope), CompilerManifest.fits(manifests), paired() else { throw HostLinkError.rejected }
         var approved = Set<CacheKey>()
         for manifest in manifests {
             do {

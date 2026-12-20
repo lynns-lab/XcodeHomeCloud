@@ -151,6 +151,8 @@ actor CompilerStore {
         guard entries.allSatisfy({ manifest.contains($0.key) && $0.key.accepts($0.value) }) else {
             throw HostSettingsError("Rejected a damaged compiler cache entry.")
         }
+        var required = manifest
+        for (key, bytes) in entries { required.formUnion(try key.references(in: bytes)) }
         try database(scope, write: true) { db in
             try execute(db, "BEGIN IMMEDIATE")
             // SQLite rolls back an unfinished transaction when the connection closes.
@@ -167,7 +169,7 @@ actor CompilerStore {
             }
             // A concurrent eviction during upload must not leave lookup keys pointing at missing objects.
             try statement(db, "SELECT 1 FROM entries WHERE owner=? AND repository=? AND kind=? AND digest=?") { query in
-                for key in manifest where entries[key] == nil {
+                for key in required where entries[key] == nil {
                     try bind(query, scope: scope, key: key)
                     guard sqlite3_step(query) == SQLITE_ROW else { throw HostSettingsError("The compiler cache rotated during upload.") }
                 }

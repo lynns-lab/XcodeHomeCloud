@@ -882,6 +882,8 @@ final class PairedMacs: MacList {
             do {
                 try await owner.sharedCompilerCache.respond(to: operation, paired: {
                     self.mac(pairing.id)?.pairing == pairing
+                }, ownsRunner: { job, isPublic in
+                    job.belongs(to: pairing.id, isPublic: isPublic, runners: self.settings(of: pairing.id)?.report?.runners ?? [])
                 }, reply: reply, next: next)
             } catch {
                 try await reply(.refused("Compiler cache unavailable."))

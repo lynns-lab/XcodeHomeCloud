@@ -226,7 +226,7 @@ Grant the GitHub App **Contents: read** on the dependency repositories, sign in 
 
 Use an Apple silicon Mac with macOS 27 or later and a signed installation of XcodeHomeRunner. Keep the VM limit at zero on Macs that hold signing keys or sensitive data. A dedicated Mac reduces the impact of a failure in XcodeHomeRunner or the virtualization software. Keep the image on a private local APFS volume. Anyone who can change the template can change every subsequent job.
 
-For each enabled VM slot, the service starts a sandboxed helper and gives it a bookmark to a disposable APFS copy of the template. The helper prepares one macOS guest with a trusted Xcode build. Each job gets a fresh system disk overlay, auxiliary storage, machine identity and compiler cache overlay. The service stops the VM and discards these writes after one job. The next job waits until the replacement guest has warmed up. No job can publish a cache. The template and cache must contain only material you would publish.
+For each enabled VM slot, the service starts a sandboxed helper and gives it a bookmark to a disposable APFS copy of the template. The helper prepares one macOS guest with a trusted Xcode build. Each job gets a fresh system disk overlay, auxiliary storage, machine identity and compiler cache overlay. The service stops the VM and discards these writes after one job. The next job waits until the replacement guest has warmed up. Only setup can replace the template and its cache seed. Both must contain only public material. Successful pushes to protected default branches can contribute individual compiler results to the manager’s separate public store.
 
 ### Prepare the guest
 

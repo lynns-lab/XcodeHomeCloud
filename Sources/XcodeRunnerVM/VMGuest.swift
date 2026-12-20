@@ -376,7 +376,9 @@ private actor GuestCompilerCache {
     static func start() async -> CompilerService? {
         do {
             let bridge = try GuestCompilerCache()
-            return try await CompilerService.start(root: VMGuest.cache.appending(component: "CAS"), github: true) {
+            return try await CompilerService.start(root: VMGuest.cache.appending(component: "CAS"), github: true, acceptsWrites: {
+                await bridge.canStage
+            }) {
                 await bridge.request($0)
             }
         } catch {
@@ -384,6 +386,8 @@ private actor GuestCompilerCache {
             return nil
         }
     }
+
+    private var canStage: Bool { !closed && acceptsWrites }
 
     private func acquire() async {
         if busy { await withCheckedContinuation { waiting.append($0) } }

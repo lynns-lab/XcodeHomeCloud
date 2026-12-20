@@ -34,6 +34,11 @@ package struct CacheKey: Hashable, Codable, Sendable {
         }
     }
 
+    package func references(in bytes: Data) throws -> [Self] {
+        guard kind == .object else { return [] }
+        return try CompilerObject(serializedBytes: bytes).references.map { .object($0.data) }
+    }
+
     static func object(_ id: Data) -> Self { .init(objectID: id) }
 }
 
@@ -62,7 +67,7 @@ private actor Pickup {
 
     init(file: URL) { self.file = file }
 
-    func message(_ operation: CacheOperation) -> CacheMessage? {
+    func current() -> (run: Int64, branchPush: Bool)? {
         if job == nil {
             let descriptor = open(file.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
             guard descriptor >= 0 else { return nil }
@@ -72,7 +77,11 @@ private actor Pickup {
             guard fields.count == 2, let run = Int64(fields[0]), run > 0 else { return nil }
             job = (run, fields[1] == "branch")
         }
-        guard let job else { return nil }
+        return job
+    }
+
+    func message(_ operation: CacheOperation) -> CacheMessage? {
+        guard let job = current() else { return nil }
         if case .stage = operation, !job.branchPush { return nil }
         return CacheMessage(operation, runID: job.run)
     }
@@ -86,24 +95,29 @@ package final class CompilerService: Sendable {
     private let server: GRPCServer<HTTP2ServerTransport.Posix>
     private let serving: Task<Void, Error>
 
-    private init(folder: URL, root: URL, exchange: @escaping CacheExchange) {
+    private init(folder: URL, root: URL, acceptsWrites: @escaping @Sendable () async -> Bool, exchange: @escaping CacheExchange) {
         socket = folder.appending(path: "cache.sock")
         let server = GRPCServer(
             transport: .http2NIOPosix(address: .unixDomainSocket(path: socket.path), transportSecurity: .plaintext,
                                      config: .defaults { $0.rpc.maxRequestPayloadSize = CacheKey.maxBytes }),
-            services: [Endpoints(plugin: root.appending(path: "plugin"), exchange: exchange)]
+            services: [Endpoints(plugin: root.appending(path: "plugin"), acceptsWrites: acceptsWrites, exchange: exchange)]
         )
         self.server = server
         serving = Task { try await server.serve() }
     }
 
-    package static func start(root: URL, github: Bool = false, exchange: @escaping CacheExchange) async throws -> CompilerService {
+    package static func start(root: URL, github: Bool = false,
+                              acceptsWrites: @escaping @Sendable () async -> Bool = { false },
+                              exchange: @escaping CacheExchange) async throws -> CompilerService {
         // The per-user temporary directory plus a UUID can exceed sockaddr_un.sun_path.
         let folder = URL(filePath: "/private/tmp").appending(component: "xhr-" + UUID().uuidString)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         let file = folder.appending(component: "job")
         let pickup = github ? Pickup(file: file) : nil
-        let service = CompilerService(folder: folder, root: root) { request in
+        let service = CompilerService(folder: folder, root: root, acceptsWrites: {
+            guard await pickup?.current()?.branchPush == true else { return false }
+            return await acceptsWrites()
+        }) { request in
             guard let pickup else { return await exchange(request) }
             guard let message = await pickup.message(request.operation) else { return nil }
             return await exchange(message)
@@ -140,6 +154,7 @@ package final class CompilerService: Sendable {
 
 private struct Endpoints: RegistrableRPCService {
     let plugin: URL
+    let acceptsWrites: @Sendable () async -> Bool
     let exchange: CacheExchange
 
     private struct Codec<Message: SwiftProtobuf.Message>: MessageSerializer, MessageDeserializer {
@@ -189,20 +204,22 @@ private struct Endpoints: RegistrableRPCService {
     }
 
     private func record(_ request: CompilerEntry) async -> CompilerSaved {
+        guard await acceptsWrites() else { return CompilerSaved() }
         _ = await exchange(CacheMessage(.stage(CacheKey(.action, hashing: request.key), request.value)))
         return CompilerSaved()
     }
 
     // The plugin expects an opaque identifier even for read-only jobs. Keep this ID local to
     // the job and drop its whole contribution so no action referring to it can be published.
-    private func skipUpload() async -> CompilerSaved {
-        _ = await exchange(CacheMessage(.discard))
+    private func skipUpload(discard: Bool = true) async -> CompilerSaved {
+        if discard { _ = await exchange(CacheMessage(.discard)) }
         var response = CompilerSaved()
         response.identifier.data = CacheKey(.object, hashing: Data(UUID().uuidString.utf8)).digest
         return response
     }
 
     private func save(_ request: CompilerSave) async throws -> CompilerSaved {
+        guard await acceptsWrites() else { return await skipUpload(discard: false) }
         var object = request.data
         // Xcode passes large outputs as temporary files. A path never leaves this machine.
         if case .filePath(let path) = object.blob.contents {

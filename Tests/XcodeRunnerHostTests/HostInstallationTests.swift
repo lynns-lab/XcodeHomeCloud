@@ -25,6 +25,16 @@ struct HostInstallationTests {
         let action = CacheKey(.action, hashing: Data("inputs".utf8))
         let manifest: Set<CacheKey> = [key, action]
         #expect(try await store.missing(manifest, in: scope) == manifest)
+        var parent = object
+        var reference = CompilerBlob()
+        reference.data = key.digest
+        parent.references = [reference]
+        let parentData = try parent.serializedData()
+        let parentKey = CacheKey(.object, hashing: parentData)
+        await #expect(throws: (any Error).self) {
+            try await store.commit([parentKey: parentData], expecting: [parentKey], in: scope)
+        }
+        #expect(try await store.read(parentKey, in: scope) == nil)
         await #expect(throws: (any Error).self) {
             try await store.commit([action: value], expecting: manifest, in: scope)
         }

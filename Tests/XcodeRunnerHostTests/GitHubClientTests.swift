@@ -41,6 +41,14 @@ actor GitHubTestTransport {
 }
 
 struct GitHubClientTests {
+    @Test func compilerContributionsBelongToTheAuthenticatedMac() {
+        let id = UUID()
+        let job = CompilerJobID(run: 8, runner: 11, name: PublicRunnerStatus.listenerName(pairing: id, slot: 2))
+        #expect(job.belongs(to: id, isPublic: true, runners: []))
+        #expect(!job.belongs(to: UUID(), isPublic: true, runners: []))
+        #expect(!job.belongs(to: id, isPublic: false, runners: []))
+    }
+
     @Test func compilerContributionsRequireSuccessfulJobsFromTheProtectedDefaultBranch() async throws {
         let scope = CompilerScope(repository: 7, owner: 2, isPublic: true)
         let job = CompilerJobID(run: 8, runner: 11, name: "vm")
