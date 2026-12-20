@@ -153,9 +153,13 @@ struct ActionRunner {
 
     private func matches(_ registration: String) -> Bool {
         if runners.contains(where: { $0.name == registration }) { return true }
-        return PublicRunnerStatus.supportedVMCounts.contains {
+        if PublicRunnerStatus.supportedVMCounts.contains(where: {
             PublicRunnerStatus.listenerName(pairing: pairing, slot: $0) == registration
-        }
+        }) { return true }
+        // If two Macs share the first 42 characters and only one is known here, its name can appear for the other Mac’s jobs.
+        let suffix = registration.suffix(16)
+        guard suffix.count == 16, suffix.allSatisfy(\.isHexDigit) else { return false }
+        return runners.contains { "\($0.directory.lastPathComponent.prefix(42))-ci-\(suffix)" == registration }
     }
 
     static func mac(for registration: String, in macs: [Self]) -> String? {

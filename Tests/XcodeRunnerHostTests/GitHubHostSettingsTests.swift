@@ -230,21 +230,30 @@ struct GitHubHostSettingsTests {
         #expect(details.estimatedDuration(for: action(7, attempt: 2, conclusion: "success")) == nil)
     }
 
-    @Test func jobRunnersIdentifyOnlyOneKnownMac() {
-        let folder = "xcrk-mini-local-reader-123456789abcdef123456789-2"
-        let registration = "\(folder.prefix(42))-ci-0123456789abcdef"
-        let runner = RunnerSettingsRow(directory: URL(filePath: "/tmp/\(folder)"), name: registration, state: .listening,
-                                       configurationError: nil)
-        let mini = ActionRunner(name: "Mini", pairing: UUID(), runners: [runner])
+    @Test func jobRunnersIdentifyOnlyOneKnownMac() throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let repository = GitHubRepository(id: 1, fullName: "owner/ReaderKitExample")
+        func runner(on mac: String) throws -> (ActionRunner, String) {
+            let folder = RunnerProvisioner.runnerName(hostName: mac, repository: repository, slot: 1)
+            let directory = RunnerDirectory(url: root.appending(path: folder))
+            try FileManager.default.createDirectory(at: directory.url, withIntermediateDirectories: true)
+            try JSONEncoder().encode(["agentName": folder]).write(to: directory.registrationFile)
+            let job = try directory.configureJobRunner(repositoryID: repository.id, labels: [], workloadLabel: nil)
+            let row = RunnerSettingsRow.read(directory, state: .listening)
+            return (ActionRunner(name: mac, pairing: UUID(), runners: [row]), job.name)
+        }
+        let (mini, registration) = try runner(on: "Mac mini for native builds A")
         let studio = ActionRunner(name: "Studio", pairing: UUID(), runners: [])
-        let other = "\(folder.prefix(42))-ci-fedcba9876543210"
-        #expect(ActionRunner.mac(for: other, in: [mini, studio]) == nil)
-        #expect(ActionRunner.mac(for: registration, in: [mini, studio]) == "Mini")
+        #expect(ActionRunner.mac(for: registration, in: [mini, studio]) == mini.name)
+        #expect(ActionRunner.mac(for: mini.runners[0].name, in: [mini, studio]) == mini.name)
+        #expect(ActionRunner.mac(for: String(registration.dropLast()), in: [mini, studio]) == nil)
         #expect(ActionRunner.mac(for: "unknown", in: [mini, studio]) == nil)
         let vm = PublicRunnerStatus.listenerName(pairing: studio.pairing, slot: 2)
         #expect(ActionRunner.mac(for: vm, in: [mini, studio]) == "Studio")
-        let duplicate = ActionRunner(name: "Air", pairing: UUID(), runners: [runner])
-        #expect(ActionRunner.mac(for: registration, in: [mini, duplicate]) == nil)
+        let (other, otherRegistration) = try runner(on: "Mac mini for native builds B")
+        #expect(ActionRunner.mac(for: registration, in: [mini, other]) == nil)
+        #expect(ActionRunner.mac(for: otherRegistration, in: [mini, other]) == nil)
     }
 
     @Test func actionDetailsSelectTheFirstFailureThenARunningJobThenTheFirstJob() {
