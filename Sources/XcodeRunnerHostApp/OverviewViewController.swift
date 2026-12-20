@@ -4,12 +4,12 @@ import SwiftUI
 import XcodeRunnerHostProtocol
 import XcodeRunnerHostSupport
 
-/// The Settings pane: a Mac's roles, GitHub sign-in, repositories, and pairings with other Macs.
+/// General and the repository panes: a Mac's roles, GitHub sign-in, repositories, and pairings with other Macs.
 @MainActor
 final class OverviewViewController: NSHostingController<OverviewView>, SavingPaneViewController {
     let saving: any PaneSaving
 
-    init(model: OverviewModel, window: DashboardWindowModel? = nil) {
+    init(model: OverviewModel, window: DashboardWindowModel) {
         saving = model
         super.init(rootView: OverviewView(model: model, window: window))
         // The split view and the window decide the pane's size.
@@ -22,27 +22,21 @@ final class OverviewViewController: NSHostingController<OverviewView>, SavingPan
 @MainActor
 struct OverviewView: View {
     @Bindable var model: OverviewModel
-    let window: DashboardWindowModel?
+    let window: DashboardWindowModel
     @State private var loginToDisconnect: String?
 
     var body: some View {
-        if window == nil, model.waitingForSettings {
+        if model.pane == .general {
+            general
+        } else if model.waitingForSettings {
             ContentUnavailableView("Waiting for \(model.manager.name)", systemImage: "network")
-        } else {
-            settings
-        }
-    }
-
-    private var settings: some View {
-        Form {
-            if let window {
-                thisMac(window)
-            }
-            Group {
-                if let github = model.github {
-                    let showsAccount = model.scope == .other || github.managerName != nil || github.accountLogin == nil
-                    if showsAccount {
-                        account(github).disabled(model.manager.isWaitingForGitHub)
+        } else if let github = model.github {
+            if let manager = github.managerName {
+                ContentUnavailableView("Managed by \(manager)", systemImage: "desktopcomputer")
+            } else {
+                Form {
+                    if github.accountLogin == nil {
+                        Button("Connect GitHub in General…") { window.pane = .settings(.general) }
                     }
                     if let error = github.configurationReadError {
                         Section {
@@ -50,78 +44,86 @@ struct OverviewView: View {
                             Button("Reload", systemImage: "arrow.clockwise") { model.manager.reloadRepositories() }
                                 .disabled(!github.canReloadRepositories || model.manager.isWaitingForGitHub)
                                 .accessibilityIdentifier("reload-repositories")
-                            if !showsAccount { githubActionError }
+                            githubActionError
+                            if let error = github.errorMessage, github.accountLogin != nil { ErrorText(error) }
                         }
-                    }
-                    if github.managerName == nil {
-                        if github.configurationReadError == nil, github.accountLogin != nil || !github.runnerStatuses.isEmpty,
-                           model.scope != .other || !model.repositories.isEmpty || !unlisted(github).isEmpty {
-                            repositories(github).disabled(model.manager.isWaitingForGitHub)
-                        } else if let error = github.errorMessage, github.accountLogin != nil {
-                            ErrorText(error)
-                            if model.canRetryRegistration {
-                                Button("Retry Registration") { model.retryRegistration() }
-                            }
-                        }
-                    }
-                    if model.scope == .other, github.managerName == nil {
-                        Section("Pairing") {
-                            Button("Add Runner…") { model.addManagedMac() }
-                                .disabled(!model.manager.canAddManagedMac)
-                                .accessibilityIdentifier("add-mac")
-                        }
+                    } else if github.accountLogin != nil || !github.runnerStatuses.isEmpty {
+                        repositories(github).disabled(model.manager.isWaitingForGitHub)
                     }
                 }
+                .disabled(model.connection != nil)
+                .formStyle(.grouped)
+                .onChange(of: model.github?.accountLogin) {
+                    model.query = ""
+                    model.owner = ""
+                }
             }
-            .disabled(model.connection != nil)
-            if let errors = model.manager.localSettings?.managedMacs.settingsSyncErrors(), !errors.isEmpty {
-                Section { ForEach(errors, id: \.self) { ErrorText($0) } }
-            }
-        }
-        .formStyle(.grouped)
-        .onChange(of: model.github?.accountLogin) {
-            model.query = ""
-            model.owner = ""
         }
     }
 
-    @ViewBuilder
-    private func thisMac(_ window: DashboardWindowModel) -> some View {
-        if let service = window.service {
-            MacRolesSection(service: service)
-            HostDashboardsSection(management: service.management)
-            let pairing = window.pairing
-            if !pairing.macs.isEmpty || pairing.pairingMessage != nil || (pairing.grantedHost != nil && !window.showingPairedHost) {
-                Section("Dashboard on This Mac") {
-                    if let grant = pairing.grantedHost, window.manager?.remoteHost?.hostID != grant.hostID {
-                        LabeledContent(grant.name) { Button("Show Group") { window.showGroup() } }
+    private var general: some View {
+        Form {
+            if let github = model.github, github.accountLogin != nil || github.isConnecting
+                || (github.hasRestored && github.managerName == nil) || !model.accountErrors.isEmpty {
+                account(github)
+            }
+            if let service = window.service {
+                HostDashboardsSection(management: service.management)
+            }
+            thisMac
+        }
+        .formStyle(.grouped)
+    }
+
+    private var thisMac: some View {
+        let pairing = window.pairing
+        let service = window.service
+        return Section {
+            if let service {
+                MacRoleRows(service: service)
+            }
+            if let login = window.login {
+                if let setup = login.setup { ThisMacSetupRow(setup: setup, window: window) }
+                DashboardLoginToggle(login: login)
+            }
+            let grant = pairing.grantedHost
+            let host = pairing.dashboardHost
+            if let management = service?.management, let manager = management.manager {
+                LabeledContent("Managed by") {
+                    Text(manager.name)
+                    if let mismatch = management.versionMismatches[manager.id] {
+                        StatusDetails(title: "Update required", messages: [
+                            "\(mismatch.explanation(of: manager.name, for: .thisMac)) Until then, \(manager.name) cannot manage this Mac."
+                        ])
                     }
-                    if let host = pairing.dashboardHost {
-                        LabeledContent(host.name) {
-                            if window.manager?.pairingID != host.id {
-                                Button("Show Group") { window.showPairedHost() }
-                            } else if pairing.grantedHost == nil {
-                                Button("Show This Mac Only") { window.showThisMac() }
-                            }
+                    if let host, host.hostID == grant?.hostID {
+                        if window.manager?.pairingID != host.id {
+                            Button("Show Group") { window.showPairedHost() }
                         }
-                    }
-                    if let recovery = pairing.legacyHostMessage { Text(recovery) }
-                    if let message = pairing.managedHostPairingMessage { Text(message) }
-                    if !pairing.macs.isEmpty {
                         DisconnectHostMenu(pairing: pairing)
+                    } else if let grant, window.manager?.remoteHost?.hostID != grant.hostID {
+                        Button("Show Group") { window.showGroup() }
                     }
-                    if let message = pairing.pairingMessage { ErrorText(message) }
                 }
             }
-        }
-        if let login = window.login {
-            Section("Dashboard on This Mac") {
-                DashboardLoginToggle(login: login)
-                if let message = window.pairing.pairingMessage { ErrorText(message) }
+            if let host, host.hostID != grant?.hostID {
+                LabeledContent(host.name) {
+                    if window.manager?.pairingID != host.id {
+                        Button("Show Group") { window.showPairedHost() }
+                    } else if service != nil, grant == nil {
+                        Button("Show This Mac Only") { window.showThisMac() }
+                    }
+                    DisconnectHostMenu(pairing: pairing)
+                }
+            } else if let recovery = pairing.legacyHostMessage {
+                Text(recovery)
+                DisconnectHostMenu(pairing: pairing)
             }
-            if let setup = login.setup {
-                ThisMacSection(setup: setup, window: window)
-            }
+        } header: {
+            GeneralSectionHeader(title: "This Mac", messages: [
+                service?.management.pairingMessage(for: .manager), service?.management.errorMessage(for: .manager),
+                service?.managedMacs.pairingMessage, service?.pauseError, pairing.pairingMessage
+            ].compactMap { $0 })
         }
     }
 
@@ -132,14 +134,11 @@ struct OverviewView: View {
     /// A managed runner can sign out of an earlier account stored in its Keychain.
     /// Only the manager needs to sign in.
     private func account(_ github: GitHubReport) -> some View {
-        Section {
-            if let manager = github.managerName {
-                Text("\(manager) registers runners on \(model.manager.mac.object) for the repositories you select on the manager.")
-                    .foregroundStyle(.secondary)
-            }
-            if let login = github.accountLogin {
-                LabeledContent("Connected account") {
-                    HStack {
+        let showsConnect = github.hasRestored && github.managerName == nil && github.accountLogin == nil && !github.isConnecting
+        return Section {
+            Group {
+                if let login = github.accountLogin {
+                    LabeledContent("Connected account") {
                         Text(login)
                         Button("Disconnect…", role: .destructive) { loginToDisconnect = login }
                             .disabled(!github.canDisconnect)
@@ -149,7 +148,7 @@ struct OverviewView: View {
                                 presenting: loginToDisconnect
                             ) { confirmedLogin in
                                 Button("Cancel", role: .cancel) {}
-                                Button("Disconnect", role: .destructive) { model.manager.signOut(confirmedLogin: confirmedLogin) }
+                                Button("Disconnect", role: .destructive) { model.signOut(confirmedLogin: confirmedLogin) }
                             } message: { confirmedLogin in
                                 if let manager = github.managerName {
                                     Text("This signs out \(confirmedLogin). \(manager) will continue managing this Mac’s runners.")
@@ -158,56 +157,51 @@ struct OverviewView: View {
                                 }
                             }
                     }
+                    if github.managerName == nil {
+                        Link("Add Organization…", destination: github.addOrganizationURL)
+                            .accessibilityIdentifier("add-github-organization")
+                    }
+                } else if github.isConnecting {
+                    if let code = github.signInCode {
+                        LabeledContent("Code", value: code.userCode)
+                            .font(.title3.monospaced())
+                            .textSelection(.enabled)
+                        Text("Enter this code on the GitHub page that opened, then authorize the app. Enter it only on a page you opened from these settings.")
+                            .font(.callout).foregroundStyle(.secondary)
+                        Link("Open GitHub", destination: code.verificationURI)
+                    }
+                    Button("Cancel") { model.manager.cancelSignIn() }
+                } else if showsConnect {
+                    Button("Connect GitHub…") { model.manager.signIn() }
+                        .disabled(github.isBusy)
+                        .accessibilityIdentifier("github-sign-in")
                 }
-                if github.managerName == nil {
-                    Link("Add Organization…", destination: github.addOrganizationURL)
-                        .accessibilityIdentifier("add-github-organization")
-                }
-            } else if github.isConnecting {
-                if let code = github.signInCode {
-                    LabeledContent("Code", value: code.userCode)
-                        .font(.title3.monospaced())
-                        .textSelection(.enabled)
-                    Text("Enter this code on the GitHub page that opened, then authorize the app. Enter it only on a page you opened from these settings.")
-                        .font(.callout).foregroundStyle(.secondary)
-                    Link("Open GitHub", destination: code.verificationURI)
-                } else if model.connection == nil {
-                    ProgressView("Contacting GitHub…")
-                }
-                Button("Cancel") { model.manager.cancelSignIn() }
-            } else if github.hasRestored, github.managerName == nil {
-                Text("Connect GitHub to register runners for your repositories. The sign-in is saved in \(model.manager.mac.possessive) Keychain.")
-                    .foregroundStyle(.secondary)
-                Button("Connect GitHub…") { model.manager.signIn() }
-                    .disabled(github.isBusy)
-                    .accessibilityIdentifier("github-sign-in")
             }
-            githubActionError
-            // The repositories' section shows this on a Mac that is signed in and selects its repositories.
-            if github.accountLogin == nil || github.managerName != nil, let error = github.errorMessage { ErrorText(error) }
+            .disabled(model.connection != nil || model.manager.isWaitingForGitHub)
         } header: {
-            Text("GitHub")
+            GeneralSectionHeader(title: "GitHub", messages: model.accountErrors)
+        } footer: {
+            if showsConnect {
+                Text("GitHub credentials will be saved in the Keychain on \(model.manager.name).")
+            }
         }
-    }
-
-    private func unlisted(_ github: GitHubReport) -> [RepositoryRunnerReport] {
-        guard model.scope == .other else { return [] }
-        let listed = Set(github.selectableRepositories.map(\.id))
-        return github.runnerStatuses.filter { !listed.contains($0.id) }
     }
 
     @ViewBuilder private func repositories(_ github: GitHubReport) -> some View {
         let isSignedIn = github.accountLogin != nil
         let statuses = Dictionary(github.runnerStatuses.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-        let choices = github.repositories(in: model.scope)
+        let choices = model.repositories
+        let unlisted = model.unlisted
         let selection = model.selection
-        let owners = Set(choices.map(\.ownerName)).sorted()
+        let owners = Set(choices.map(\.ownerName) + unlisted.map { String($0.fullName.prefix { $0 != "/" }) }).sorted()
         let currentOwner = owners.contains(model.owner) ? model.owner : ""
-        let filtered = !isSignedIn ? choices.filter { statuses[$0.id] != nil } : choices.filter {
-            (currentOwner.isEmpty || $0.ownerName == currentOwner) && (model.query.isEmpty || $0.fullName.localizedStandardContains(model.query))
+        let matches = { (name: String) in
+            (currentOwner.isEmpty || name.hasPrefix(currentOwner + "/")) && (model.query.isEmpty || name.localizedStandardContains(model.query))
         }
-        Section {
-            if isSignedIn {
+        let filtered = choices.filter { !isSignedIn || matches($0.fullName) }
+        let unavailable = unlisted.filter { !isSignedIn || matches($0.fullName) }
+        if isSignedIn {
+            Section {
                 HStack {
                     Button("Add Repositories on GitHub…") { model.manager.addRepositories() }
                         .disabled(github.isBusy)
@@ -215,10 +209,12 @@ struct OverviewView: View {
                     if model.connection == nil, github.isSavingSelection || github.isSynchronizing {
                         ProgressView().controlSize(.small).accessibilityLabel("Synchronizing runner registrations")
                     }
-                    Text("\(selection.count) of \(choices.count) selected").foregroundStyle(.secondary)
+                    if !choices.isEmpty {
+                        Text("\(selection.count) of \(choices.count) selected").foregroundStyle(.secondary)
+                    }
                 }
-                if model.scope != .other { githubActionError }
-                if !choices.isEmpty {
+                githubActionError
+                if !owners.isEmpty {
                     TextField("Search repositories", text: $model.query, prompt: Text("Owner or repository name"))
                         .accessibilityIdentifier("repository-search")
                     Picker("Owner", selection: Binding(get: { currentOwner }, set: { model.owner = $0 })) {
@@ -242,77 +238,85 @@ struct OverviewView: View {
                         if let show = model.showRunners { Button("All Runners", action: show) }
                     }
                 }
-                if let warning = github.queueAccessWarning, model.scope != .publicRunners { ErrorText(warning) }
-                if filtered.isEmpty && !github.isLoadingRepositories {
-                    Text(choices.isEmpty ? "Add repositories on GitHub, then reload this list." : "No matching repositories.")
+                if let warning = github.queueAccessWarning, model.scope == .privateRunners { ErrorText(warning) }
+                if filtered.isEmpty && unavailable.isEmpty && !github.isLoadingRepositories {
+                    Text(owners.isEmpty ? "Add repositories on GitHub, then reload this list." : "No matching repositories.")
                         .foregroundStyle(.secondary)
                 }
-            }
-        } header: {
-            HStack {
-                Text(model.scope == .other ? model.scope.title : "GitHub Actions")
-                Spacer()
-                // The list reloads in place, so its progress takes the button's place.
-                if github.isLoadingRepositories && model.connection == nil {
-                    ProgressView()
-                        .controlSize(.mini)
-                        .accessibilityLabel("Loading repositories")
-                        .transition(.opacity)
-                } else if isSignedIn {
-                    Button("Reload", systemImage: "arrow.clockwise") { model.manager.reloadRepositories() }
-                        .labelStyle(.iconOnly)
-                        .buttonStyle(.borderless)
-                        .disabled(!github.canReloadRepositories)
-                        .help("Reload the repositories that the app is installed on")
-                        .accessibilityIdentifier("reload-repositories")
-                        .transition(.opacity)
+            } header: {
+                HStack {
+                    Text("GitHub Actions")
+                    Spacer()
+                    // The list reloads in place, so its progress takes the button's place.
+                    if github.isLoadingRepositories && model.connection == nil {
+                        ProgressView()
+                            .controlSize(.mini)
+                            .accessibilityLabel("Loading repositories")
+                            .transition(.opacity)
+                    } else {
+                        Button("Reload", systemImage: "arrow.clockwise") { model.manager.reloadRepositories() }
+                            .labelStyle(.iconOnly)
+                            .buttonStyle(.borderless)
+                            .disabled(!github.canReloadRepositories)
+                            .help("Reload the repositories that the app is installed on")
+                            .accessibilityIdentifier("reload-repositories")
+                            .transition(.opacity)
+                    }
                 }
+                .animation(.default, value: github.isLoadingRepositories)
             }
-            .animation(.default, value: github.isLoadingRepositories)
         }
         ForEach([true, false], id: \.self) { enabled in
             let group = filtered.filter { selection.contains($0.id) == enabled }
             if !group.isEmpty {
                 Section("\(enabled ? "Enabled" : "Disabled") (\(group.count))") {
                     ForEach(group) { repository in
-                        Toggle(isOn: Binding(
-                            get: { selection.contains(repository.id) },
-                            set: { selected in
-                                if selected { model.selection.insert(repository.id) } else { model.selection.remove(repository.id) }
-                            }
-                        )) {
-                            Text(repository.fullName)
-                            if github.changedVisibility.contains(repository.id) {
-                                Text("Visibility changed. Deselect and save, then select again to authorize jobs.")
-                            } else if github.savedRepositoryIDs.contains(repository.id), let state = model.publicAvailability(for: repository.id) {
-                                Text(state)
-                            } else if repository.visibility == "internal" {
-                                Text("Internal · Native execution disabled")
-                            } else if model.scope == .other {
-                                Text("Visibility unverified · Runner registration unavailable")
-                            }
-                            if let status = statuses[repository.id] { registrationStatus(status) }
-                        }
-                        .disabled(model.isSavingRepositories || github.isBusy || !isSignedIn)
+                        repositoryToggle(repository, selected: selection.contains(repository.id), github: github, status: statuses[repository.id])
                     }
                 }
             }
         }
-        Section {
-            // A repository that the app can no longer reach has no switch, and its runners are listed all the same.
-            ForEach(unlisted(github)) { status in
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(status.fullName)
-                    registrationStatus(status)
+        if !filtered.isEmpty, model.scope != .other {
+            Section {
+            } footer: {
+                if model.scope == .publicRunners {
+                    Text("Public jobs require a single-use VM and approval for all external contributors on GitHub.")
+                } else {
+                    Text("Selected private repositories use native runners on your Macs.")
                 }
             }
-        } footer: {
-            switch model.scope {
-            case .privateRunners: Text("Selected private repositories use native runners on your Macs.")
-            case .publicRunners: Text("Public jobs require a single-use VM and approval for all external contributors on GitHub.")
-            case .other: Text("Internal repositories and repositories with unknown visibility cannot register native runners.")
+        }
+        if !unavailable.isEmpty {
+            Section {
+                ForEach(unavailable) { status in
+                    LabeledContent(status.fullName) { registrationStatus(status) }
+                }
             }
         }
+    }
+
+    private func repositoryToggle(
+        _ repository: GitHubRepository, selected: Bool, github: GitHubReport, status: RepositoryRunnerReport?
+    ) -> some View {
+        Toggle(isOn: Binding(
+            get: { selected },
+            set: { selected in
+                if selected { model.selection.insert(repository.id) } else { model.selection.remove(repository.id) }
+            }
+        )) {
+            Text(repository.fullName)
+            if github.changedVisibility.contains(repository.id) {
+                Text("Visibility changed. Deselect and save, then select again to authorize jobs.")
+            } else if github.savedRepositoryIDs.contains(repository.id), let state = model.publicAvailability(for: repository.id) {
+                Text(state)
+            } else if repository.visibility == "internal" {
+                Text("Internal · Native execution disabled")
+            } else if model.scope == .other {
+                Text("Visibility unverified · Runner registration unavailable")
+            }
+            if let status { registrationStatus(status) }
+        }
+        .disabled(model.isSavingRepositories || github.isBusy || github.accountLogin == nil)
     }
 
     /// Pending changes and errors that affect this repository's selection.

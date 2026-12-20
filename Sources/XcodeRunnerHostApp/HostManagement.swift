@@ -88,7 +88,7 @@ final class HostManagement {
 
     var errorMessage: String? { errorMessage(for: nil) }
 
-    /// Commands ask for all errors. Settings shows each error in the section for that pairing.
+    /// Commands ask for all errors. General shows each error in the section for that pairing.
     func errorMessage(for role: PairingRole?) -> String? {
         var errors: [String] = []
         if let pairingError, role == nil || role == pairingError.role { errors.append(pairingError.message) }
@@ -622,11 +622,6 @@ final class HostManagement {
 
     private var hasRunnerDashboards: Bool {
         manager == nil && settings?.managedMacs.runnerDashboards.isEmpty == false
-    }
-
-    var dashboardLabel: String {
-        if !dashboards.isEmpty { return "Add another dashboard" }
-        return hasRunnerDashboards ? "Shown on runners this Mac manages" : "Not shown on another Mac"
     }
 
     func removalConsequence(of dashboard: HostPairing) -> String {

@@ -9,7 +9,7 @@ struct VMSetupRow: View {
     @State private var inventory: GuestRuntimes?
 
     var body: some View {
-        LabeledContent("Public VMs") {
+        LabeledContent("VM image") {
             if let step = status.step {
                 if model.isOnline { ProgressView().controlSize(.small) }
                 Text(step).foregroundStyle(.secondary)
@@ -24,9 +24,6 @@ struct VMSetupRow: View {
             if let directory = status.directory {
                 LabeledContent("Image folder") { Text(directory).textSelection(.enabled) }
             }
-        } else if !status.isRunning {
-            Text("Set up a macOS image before choosing how many public jobs can run at once.")
-                .font(.callout).foregroundStyle(.secondary)
         }
     }
 }

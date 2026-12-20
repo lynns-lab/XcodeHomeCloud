@@ -173,15 +173,6 @@ final class RunBrowser {
         }
     }
 
-    func runnerHistory(jobs: [DashboardJob]) -> RunReport {
-        var history = report ?? RunReport(runs: [])
-        if failure != nil {
-            let finished = Set(jobs.compactMap { $0.exitCode == nil ? nil : $0.id })
-            history.runs.removeAll { $0.finishedAt == nil && finished.contains($0.id) }
-        }
-        return history
-    }
-
     func start(manager: ManagerSource, jobs: DashboardJobs) {
         guard observation == nil else { return }
         observation = WindowObservation { [weak self] in
@@ -899,15 +890,15 @@ private struct WorkflowSetup: View {
         } else if report?.accountLogin == nil {
             ContentUnavailableView {
                 Label("Connect GitHub", systemImage: "arrow.triangle.branch")
-            } actions: { Button("Open Settings") { model.pane = .settings(.overview) } }
+            } actions: { Button("Open General") { model.pane = .settings(.general) } }
         } else {
             ContentUnavailableView {
                 Label("Select repositories", systemImage: "folder")
             } actions: {
                 Button("Private Repositories") { model.pane = .settings(.repositories(.privateRunners)) }
                 Button("Public Repositories") { model.pane = .settings(.repositories(.publicRunners)) }
-                if report?.repositories(in: .other).isEmpty == false {
-                    Button("Other Repositories") { model.pane = .settings(.overview) }
+                if let report, report.configurationReadError == nil, !report.repositories(in: .other).isEmpty {
+                    Button("Other Repositories") { model.pane = .settings(.repositories(.other)) }
                 }
             }
         }

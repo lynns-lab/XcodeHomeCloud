@@ -2,7 +2,6 @@ import ComputeKit
 import Foundation
 import XcodeRunnerHostProtocol
 import XcodeRunnerKit
-import XcodeRunnerVM
 
 /// The manager uses its runner pairings to handle dashboard requests, then returns the updated list.
 enum ManagedMacsRequest: Codable, Sendable {
@@ -73,7 +72,6 @@ struct PublicRunnerChange: Codable, Sendable {
 /// A dedicated public service reports over its pairing. It has no native job slots or editable native runner settings.
 struct PublicRunnerStatus: Codable, Equatable, Sendable {
     static let label = "xcode-runnerkit-public"
-    static let reservedLabels = [label, VMNetworkPolicy.packagesLabel, VMNetworkPolicy.releaseLabel]
     static let supportedVMCounts = 1...2
 
     // Older dashboards require a numeric target on every Mac. Zero is reserved for a pool,
@@ -132,9 +130,12 @@ struct PublicRunnerStatus: Codable, Equatable, Sendable {
         return details?.slots?.filter { $0.state == .waitingForJob }.count ?? 0
     }
 
-    var availability: String {
-        guard let count = details?.vmCount, state != .offline, count > 0 else { return state.rawValue }
-        return "\(readyCount) of \(count) ready · \(state.rawValue)"
+    var availability: String? {
+        guard state != .offline else { return nil }
+        guard let count = details?.vmCount else { return state.rawValue }
+        if count == 0 { return "Off" }
+        if details?.isPaused == true { return "Paused" }
+        return "\(readyCount) of \(count) ready"
     }
 
     var target: PublicRunnerChange.Target? {

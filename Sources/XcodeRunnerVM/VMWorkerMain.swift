@@ -25,9 +25,7 @@ import XcodeRunnerHostProtocol
                     guard let guest = listener.guest else { throw HostSettingsError("Missing VM preflight.") }
                     listener.onStart = { FileHandle.standardOutput.write(Data([1])) }
                     try await listener.pauseWhileWaiting()
-                    var report = VMReport(usage: guest.preflight, macOS: guest.macOS, xcode: guest.xcode, iOSRuntimes: guest.iOSRuntimes)
-                    report.supportsRelease = listener.supportsRelease
-                    try await control.send(report)
+                    try await control.send(VMReport(usage: guest.preflight, macOS: guest.macOS, xcode: guest.xcode, iOSRuntimes: guest.iOSRuntimes))
                     while control.isWaiting {
                         guard wire.isWaiting else { throw HostSettingsError("The idle VM disconnected.") }
                         try await Task.sleep(for: .milliseconds(250))

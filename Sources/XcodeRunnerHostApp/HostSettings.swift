@@ -84,7 +84,7 @@ enum RunnerLabels {
             guard !label.isEmpty, !label.contains(","), !label.contains(where: \.isNewline) else {
                 throw HostSettingsError("A runner label cannot be empty or contain a comma.")
             }
-            guard !PublicRunnerStatus.reservedLabels.contains(label) else { throw HostSettingsError("The public runner label is reserved for isolated VMs.") }
+            guard label != PublicRunnerStatus.label else { throw HostSettingsError("The public runner label is reserved for isolated VMs.") }
             guard !["self-hosted", "macos", "arm64", "xcode-runnerkit"].contains(label),
                   RunnerWorkload(rawValue: label) == nil else {
                 throw HostSettingsError("Every runner already has the label \(label).")
@@ -247,36 +247,6 @@ extension HostSettingsReport {
 
     static let poolSetupMessage = "Set a limit to configure the shared execution pool."
 
-    var admissionMessage: String? {
-        if showsPaused { return "Runner services stop after the jobs that they run, and no new jobs start." }
-        if !hasLoadedPoolStatus { return "Checking the execution pool…" }
-        if poolError != nil { return nil }
-        guard let poolStatus else { return Self.poolSetupMessage }
-        let queues = [poolStatus] + workloadStatuses.values
-        if queues.contains(where: { $0.configuration.maximumConcurrentJobs == 0 && $0.usedSlots > 0 }) {
-            return "Existing jobs will finish. Disabled workloads accept no new jobs until you raise their limits."
-        }
-        if queues.contains(where: { $0.usedSlots > $0.configuration.maximumConcurrentJobs }) {
-            return "Existing jobs will finish. New jobs for an over-limit workload wait until it has a free slot."
-        }
-        if !workloadStatuses.isEmpty {
-            if jobCounts?.limit == 0 {
-                if (poolStatus.configuration.vmCount ?? 0) > 0, poolStatus.configuration.shareSimulatorSlots != true {
-                    return "Only public VM jobs are enabled."
-                }
-                return "Set a limit above zero to accept jobs."
-            }
-            if poolStatus.configuration.shareSimulatorSlots == true {
-                return "Public VM jobs use Simulator slots. Idle VMs stop when a Simulator needs a slot."
-            }
-            return "Each job uses a slot for its workload. A limit of zero disables new jobs for that workload."
-        }
-        if poolStatus.activeJobCount == poolStatus.configuration.maximumConcurrentJobs {
-            return "New jobs wait for an available slot."
-        }
-        return "New jobs can start while slots are available."
-    }
-
     /// Whether a saved storage folder waits for the next service launch.
     var storageChangeIsPending: Bool { savedStorageDirectory != nil && savedStorageDirectory != activeStorageDirectory }
 
@@ -291,10 +261,7 @@ extension HostSettingsReport {
         if storageChangeIsPending {
             return "Saved. The folder will change when XcodeHomeRunner restarts. \(requirement) Finish work using runner storage before restarting."
         }
-        if activeStorageDirectory != nil {
-            return "Runner checkouts, build results, and the shared compiler cache use this folder. \(requirement)"
-        }
-        return "Choose one folder for runner checkouts, build results, and the shared compiler cache. \(requirement)"
+        return requirement
     }
 }
 

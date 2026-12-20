@@ -181,7 +181,8 @@ final class MacPaneModel: PaneSaving {
         }
     }
 
-    private(set) var vmChangeError: String?
+    private(set) var vmPauseError: String?
+    private(set) var vmStorageError: String?
     private(set) var changingVM = false
 
     func prepareVM(_ setup: VMSetupRequest) async throws {
@@ -194,7 +195,7 @@ final class MacPaneModel: PaneSaving {
     func changeVM(_ operation: PublicRunnerChange.Operation, target: PublicRunnerChange.Target) {
         guard !changingVM else { return }
         changingVM = true
-        vmChangeError = nil
+        if case .saveStorage = operation { vmStorageError = nil } else { vmPauseError = nil }
         Task {
             defer { changingVM = false }
             do {
@@ -202,7 +203,10 @@ final class MacPaneModel: PaneSaving {
                 case .thisMac(let settings): try await settings.changeVM(operation, target: target)
                 case .listed(let macs, let id): try await macs.changePublic(operation, target: target, of: id)
                 }
-            } catch { vmChangeError = error.localizedDescription }
+            } catch {
+                if case .saveStorage = operation { vmStorageError = error.localizedDescription }
+                else { vmPauseError = error.localizedDescription }
+            }
         }
     }
 
@@ -337,8 +341,7 @@ final class MacPaneModel: PaneSaving {
     }
 
     var canEditPublicStorage: Bool {
-        guard let vm = publicVM, let storage = vm.details?.storage else { return false }
-        return vm.target != nil && vm.state != .offline && storage.pending == nil && !savingPublicStorage && !isChangingPause && !changingVMCount
+        publicVM != nil && showsSave && !savingPublicStorage && !isChangingPause && !changingVMCount
     }
 
     var saveProgress: (completed: Int, total: Int)? { savingPublicStorage ? (0, 1) : draft?.save.progress }
@@ -366,7 +369,12 @@ final class MacPaneModel: PaneSaving {
         return RunnerSetting.allCases.filter { fields.contains($0) && !isSaving($0) }
     }
 
-    var showsSave: Bool { publicVM?.details?.storage != nil || report != nil }
+    var showsSave: Bool {
+        guard isOnline else { return false }
+        guard let vm = publicVM else { return report != nil }
+        guard let storage = vm.details?.storage else { return false }
+        return vm.target != nil && vm.state != .offline && storage.pending == nil
+    }
     var canSave: Bool { isOnline && (publicVM != nil ? canEditPublicStorage && hasEdits : !fieldsToSave.isEmpty) }
 
     var hasEdits: Bool {
