@@ -132,8 +132,11 @@ final class CompilerBuffer: Sendable {
         private let buffer: CompilerBuffer
         private let record: Record
         var data: Data { record.data }
+        var size: Int { record.size }
+        let reused: Bool
 
-        fileprivate init(_ record: Record, in buffer: CompilerBuffer) {
+        fileprivate init(_ record: Record, in buffer: CompilerBuffer, reused: Bool) {
+            self.reused = reused
             self.record = record
             self.buffer = buffer
         }
@@ -146,10 +149,15 @@ final class CompilerBuffer: Sendable {
     }
 
     private let state = Mutex(State())
-    private let capacity: Int
+    fileprivate let capacity: Int
     init(capacity: Int = SharedCompilerCache.batchLimit) { self.capacity = capacity }
 
     var full: Bool { state.withLock { $0.used >= capacity } }
+
+    func canReserve(_ key: CacheKey, _ data: Data) -> Bool {
+        let record = Record(key: key, data: data)
+        return state.withLock { $0.used + record.size <= capacity || $0.counts[record] != nil }
+    }
 
     func reserve(_ key: CacheKey, _ data: Data) -> Entry? {
         let record = Record(key: key, data: data)
@@ -157,12 +165,12 @@ final class CompilerBuffer: Sendable {
             if let index = state.counts.index(forKey: record) {
                 let stored = state.counts[index].key
                 state.counts[stored, default: 0] += 1
-                return Entry(stored, in: self)
+                return Entry(stored, in: self, reused: true)
             }
             guard state.used + record.size <= capacity else { return nil }
             state.used += record.size
             state.counts[record] = 1
-            return Entry(record, in: self)
+            return Entry(record, in: self, reused: false)
         }
     }
 
@@ -182,10 +190,14 @@ actor CompilerSession {
     private let read: @Sendable (CacheKey) async throws -> Data?
     private let submit: (@Sendable ([CacheKey: CompilerBuffer.Entry]) async -> Void)?
     private var pending: [CacheKey: CompilerBuffer.Entry] = [:]
+    private var unreferenced: [CacheKey: CompilerBuffer.Entry] = [:]
+    private var resolvedObjects: Set<CacheKey> = []
     private let buffer: CompilerBuffer
     private let onPressure: @Sendable () async -> Void
     private var failed = false
-    private var skippedUpload = false
+    private var discarded = false
+    private var committedBytes = 0
+    private var underPressure = false
     private var ended = false
 
     init(buffer: CompilerBuffer = CompilerBuffer(), onPressure: @escaping @Sendable () async -> Void = {},
@@ -198,35 +210,73 @@ actor CompilerSession {
     }
 
     var available: Bool { !ended && !failed }
-    var acceptsWrites: Bool { available && !skippedUpload && submit != nil }
+    // This flag is cached by the guest. Temporary pressure must not revoke a job's write access.
+    var acceptsWrites: Bool {
+        available && !discarded && submit != nil && pending.count < SharedCompilerCache.entryLimit
+            && buffer.capacity - committedBytes > 32 // A digest and its payload must both fit.
+    }
 
     func handle(_ operation: CacheOperation) async -> Data? {
         guard !ended, !failed else { return nil }
         switch operation {
         case .read(let key):
             guard key.digest.count == 32 else { return nil }
-            do { return try await read(key) }
-            catch {
+            do {
+                let result = try await read(key)
+                if result != nil, key.kind == .object, acceptsWrites, resolvedObjects.count < SharedCompilerCache.entryLimit {
+                    resolvedObjects.insert(key)
+                }
+                return result
+            } catch {
                 failed = true
+                unreferenced.removeAll()
                 pending.removeAll()
                 SharedCompilerCache.log.notice("Compiler cache disconnected. Using the local cache for this job.")
                 return nil
             }
         case .discard:
-            skippedUpload = true
+            discarded = true
+            unreferenced.removeAll()
             pending.removeAll()
             return nil
         case .stage(let key, let data):
-            guard !skippedUpload, submit != nil, pending[key] == nil else { return nil }
-            guard pending.count < SharedCompilerCache.entryLimit, key.accepts(data),
-                  let entry = buffer.reserve(key, data) else {
-                skippedUpload = true
-                pending.removeAll()
-                await onPressure()
-                SharedCompilerCache.log.notice("Discarded an oversized or invalid compiler cache submission.")
+            guard acceptsWrites, pending[key] == nil, unreferenced[key] == nil,
+                  key.digest.count + data.count <= buffer.capacity - committedBytes else { return nil }
+            // Reservations deduplicate against other jobs even if no free bytes remain.
+            guard !underPressure || buffer.canReserve(key, data) else {
+                unreferenced.removeAll()
                 return nil
             }
-            pending[key] = entry
+            // Xcode gets an object ID from a save before referencing that output.
+            guard key.accepts(data), let references = try? key.references(in: data),
+                  references.allSatisfy({ pending[$0] != nil || unreferenced[$0] != nil || resolvedObjects.contains($0) })
+            else { return nil }
+            guard let entry = buffer.reserve(key, data) else {
+                unreferenced.removeAll()
+                guard !underPressure else { return nil }
+                underPressure = true
+                await onPressure()
+                return nil
+            }
+            if !entry.reused { underPressure = false }
+            if key.kind == .object {
+                unreferenced[key] = entry
+            } else {
+                // Promote each object once, when the first complete action needs it.
+                var needed = references
+                while let object = needed.popLast() {
+                    guard let output = unreferenced.removeValue(forKey: object) else { continue }
+                    guard let children = try? object.references(in: output.data) else { return nil }
+                    pending[object] = output
+                    committedBytes += output.size
+                    needed.append(contentsOf: children)
+                }
+                pending[key] = entry
+                committedBytes += entry.size
+            }
+            if !acceptsWrites || pending.count + unreferenced.count >= SharedCompilerCache.entryLimit {
+                unreferenced.removeAll()
+            }
             return nil
         }
     }
@@ -234,6 +284,7 @@ actor CompilerSession {
     func finish() async {
         guard !ended else { return }
         ended = true
+        unreferenced.removeAll()
         defer { pending.removeAll() }
         if !failed, !pending.isEmpty { await submit?(pending) }
     }
