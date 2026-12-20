@@ -25,6 +25,8 @@ struct HostInstallationTests {
         primary.primary.reference.id = key.digest
         lookup.entries = ["value": try primary.serializedData()]
         #expect(try action.references(in: lookup.serializedData()) == [key])
+        #expect(try action.accepts(lookup.serializedData()))
+        #expect(!action.accepts(Data([0xff])))
         primary.primary = .init()
         primary.primary.embedded = Data(repeating: 1, count: 28)
         let embedded = try primary.serializedData()

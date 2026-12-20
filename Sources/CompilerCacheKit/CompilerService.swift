@@ -25,7 +25,7 @@ package struct CacheKey: Hashable, Codable, Sendable {
     package func accepts(_ bytes: Data) -> Bool {
         guard digest.count == SHA256.byteCount, bytes.count <= Self.maxBytes else { return false }
         switch kind {
-        case .action: return !bytes.isEmpty
+        case .action: return (try? references(in: bytes)) != nil
         case .object:
             guard self == CacheKey(.object, hashing: bytes),
                   let object = try? CompilerObject(serializedBytes: bytes),
