@@ -44,9 +44,16 @@ struct GitHubClientTests {
     @Test func compilerContributionsBelongToTheAuthenticatedMac() {
         let id = UUID()
         let job = CompilerJobID(run: 8, runner: 11, name: PublicRunnerStatus.listenerName(pairing: id, slot: 2))
-        #expect(job.belongs(to: id, isPublic: true, runners: []))
-        #expect(!job.belongs(to: UUID(), isPublic: true, runners: []))
-        #expect(!job.belongs(to: id, isPublic: false, runners: []))
+        let scope = CompilerScope(repository: 3, owner: 2, isPublic: true)
+        #expect(job.belongs(to: id, scope: scope, runners: []))
+        #expect(!job.belongs(to: UUID(), scope: scope, runners: []))
+        let native = CompilerScope(repository: 4, owner: 2, isPublic: false)
+        let row = RunnerSettingsRow(directory: .temporaryDirectory, name: "bootstrap", state: .listening,
+                                    configurationError: nil, jobName: "listener", jobRepositoryID: 4)
+        let listener = CompilerJobID(run: 8, runner: 11, name: "listener")
+        #expect(!job.belongs(to: id, scope: native, runners: [row]))
+        #expect(listener.belongs(to: id, scope: native, runners: [row]))
+        #expect(!listener.belongs(to: id, scope: .init(repository: 5, owner: 2, isPublic: false), runners: [row]))
     }
 
     @Test func compilerContributionsRequireSuccessfulJobsFromTheProtectedDefaultBranch() async throws {

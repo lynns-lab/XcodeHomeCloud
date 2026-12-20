@@ -10,13 +10,13 @@ struct CompilerJobID: Codable, Hashable, Sendable {
     let runner: Int
     let name: String
 
-    func belongs(to pairing: UUID, isPublic: Bool, runners: [RunnerSettingsRow]) -> Bool {
-        if isPublic {
+    func belongs(to pairing: UUID, scope: CompilerScope, runners: [RunnerSettingsRow]) -> Bool {
+        if scope.isPublic {
             return PublicRunnerStatus.supportedVMCounts.contains {
                 name == PublicRunnerStatus.listenerName(pairing: pairing, slot: $0)
             }
         }
-        return runners.contains { $0.name == name }
+        return runners.contains { $0.jobName == name && $0.jobRepositoryID == scope.repository }
     }
 }
 
@@ -309,7 +309,7 @@ final class SharedCompilerCache {
     }
 
     /// Called only by the reverse service authenticated with a managed runner's pairing key.
-    func respond(to request: CompilerRequest, paired: () -> Bool, ownsRunner: (CompilerJobID, Bool) -> Bool,
+    func respond(to request: CompilerRequest, paired: () -> Bool, ownsRunner: (CompilerJobID, CompilerScope) -> Bool,
                  reply: @Sendable (HostLinkReply) async throws -> Void,
                  next: @escaping @Sendable () async throws -> HostLinkRequest) async throws {
         guard case .offer(let scope, let manifests) = request else {
@@ -319,7 +319,7 @@ final class SharedCompilerCache {
             return
         }
         try await receive(scope, manifests: manifests, paired: {
-            paired() && manifests.allSatisfy { ownsRunner($0.job, scope.isPublic) }
+            paired() && manifests.allSatisfy { ownsRunner($0.job, scope) }
         }) { missing in
             try await reply(.compilerCache(.missing(missing)))
             var received: [CacheKey: Data] = [:]

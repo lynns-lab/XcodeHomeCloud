@@ -1156,7 +1156,10 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
             if state == .starting, registrations[runner.url] == nil, settings.management.manager != nil {
                 problem = "Waiting for GitHub runner configuration. Update the manager to a version that supports job reservations."
             }
-            return RunnerSettingsRow.read(runner, state: state, problem: problem)
+            var row = RunnerSettingsRow.read(runner, state: state, problem: problem)
+            row.jobName = registrations[runner.url]?.name
+            row.jobRepositoryID = registrations[runner.url]?.repositoryID
+            return row
         }
     }
 

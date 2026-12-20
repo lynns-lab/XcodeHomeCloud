@@ -44,6 +44,9 @@ struct RunnerSettingsRow: Codable, Equatable, Identifiable, Sendable {
     let name: String
     let state: RunnerServiceState
     let configurationError: String?
+    // The offline bootstrap registration has a different name from the ephemeral job listener.
+    var jobName: String?
+    var jobRepositoryID: Int?
 
     var id: URL { directory }
 
