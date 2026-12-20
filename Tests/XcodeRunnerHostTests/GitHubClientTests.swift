@@ -849,7 +849,8 @@ struct GitHubClientTests {
         return try await worker.requests.compactMap(\.httpBody).flatMap { try JSONDecoder().decode([Int64].self, from: $0) }
     }
 
-    @MainActor @Test func aHeldOfferLetsTheSameListenerTakeTheNextJob() async throws {
+    @MainActor @Test(arguments: [false, true])
+    func aHeldOfferLetsTheSameListenerTakeTheNextJob(timeout: Bool) async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let pool = HostExecutionPool(directory: root.appending(path: "pool"))
@@ -859,13 +860,19 @@ struct GitHubClientTests {
         var asked: [String] = []
         capacity.waits["runner"] = GitHubRunnerScaleSet.Waits { offer in
             asked.append(offer.name)
-            return offer.name == "slow" ? 60 : 0
+            if asked.count == 3, timeout { throw HostLinkError.timedOut }
+            return asked.count == 1 ? 60 : 0
         }
         capacity.queues[1] = [.init(id: 9, runID: 42, requestedAt: .distantPast, queuedAt: nil, labels: ["macos"], name: "slow")]
         try await capacity.schedule(listening: [1: ["runner"]], pool: pool, freeSlots: 1, waitingJobs: 0, enabled: true)
         let acquired = try await nativeJob(at: root, capacity: capacity, messages: [slow + "," + next])
         #expect(acquired == [8])
         #expect(asked == ["slow", "next"])
+
+        capacity.finishedSession("runner")
+        let recovered = try await nativeJob(at: root, capacity: capacity, messages: [], lookup: [#"{"runnerRequestId":7}"#])
+        #expect(asked == ["slow", "next", "slow"])
+        #expect(recovered == [7])
     }
 
     @MainActor @Test(.timeLimit(.minutes(1)), arguments: [false, true])
@@ -933,8 +940,8 @@ struct GitHubClientTests {
         #expect(hold["waitSeconds"] as? Double == 30)
     }
 
-    @MainActor @Test(.timeLimit(.minutes(1)))
-    func aWithdrawnOfferLeavesTheOtherDeadlineIntact() async throws {
+    @MainActor @Test(.timeLimit(.minutes(1)), arguments: [false, true])
+    func aWithdrawnOfferLeavesTheOtherDeadlineIntact(partial: Bool) async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         try await HostExecutionPool(directory: root.appending(path: "pool")).configure(maximumConcurrentJobs: 1)
@@ -950,7 +957,8 @@ struct GitHubClientTests {
             asked.append(offer.name)
             return offer.name == "slow" ? 20 : 30
         })
-        let acquired = try await nativeJob(at: root, capacity: capacity, messages: [next + "," + slow], lookup: [next, next])
+        let available = partial ? #"{"runnerRequestId":8,"requestLabels":["macOS"]}"# : next
+        let acquired = try await nativeJob(at: root, capacity: capacity, messages: [next + "," + slow], lookup: [available, available])
         #expect(asked == ["slow", "next", "next"])
         #expect(deadlines == [.seconds(20), .seconds(30)])
         #expect(acquired == [8])

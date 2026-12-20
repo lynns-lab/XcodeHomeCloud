@@ -172,22 +172,27 @@ package struct GitHubRunnerScaleSet: Sendable {
             // Keep an elapsed deadline until GitHub drops the offer. A failed admission can
             // reopen the session while the same job is still available.
             if let existing, existing.until <= now() { return false }
-            guard let details = job.details, job.runnerRequestId != 0 || details.jobId != nil,
-                  let run = details.workflowRunId, run != 0, let name = details.jobDisplayName, !name.isEmpty,
-                  let labels = details.requestLabels, let time = serverTime(details.queueTime) else {
-                holds.removeAll { $0.job.matches(job) }
-                return false
-            }
-            let offer = GitHubJobOffer(repositoryID: trace.repositoryID, runID: run, name: name, labels: labels, queuedAt: time)
+            let offer: GitHubJobOffer
+            let identified: AvailableJob
+            if let details = job.details, job.runnerRequestId != 0 || details.jobId != nil,
+               let run = details.workflowRunId, run != 0, let name = details.jobDisplayName, !name.isEmpty,
+               let labels = details.requestLabels, let time = serverTime(details.queueTime) {
+                offer = GitHubJobOffer(repositoryID: trace.repositoryID, runID: run, name: name, labels: labels, queuedAt: time)
+                identified = job
+            } else if let existing {
+                // A lookup can return just the request ID. Keep the original job UUID and queue time.
+                offer = existing.offer
+                identified = existing.job
+            } else { return false }
             let seconds = (try? await ask(offer)) ?? 0
             try Task.checkCancellation()
             holds.removeAll { $0.job.matches(job) }
             guard seconds > 0 else { return false }
             let until = now().advanced(by: .seconds(seconds))
-            holds.append(Hold(job: job, offer: offer, until: min(existing?.until ?? until, until)))
+            holds.append(Hold(job: identified, offer: offer, until: min(existing?.until ?? until, until)))
             if existing == nil {
                 trace.record(.jobHeld) {
-                    details.record(in: &$0)
+                    job.details?.record(in: &$0)
                     $0.runnerRequestID = job.runnerRequestId
                     $0.source = job.source
                     $0.waitSeconds = seconds

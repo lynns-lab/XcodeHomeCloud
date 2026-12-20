@@ -329,7 +329,7 @@ final class HostManagement {
                         }
                         do {
                             try await settings.applyJobOptions(options, from: pairing.id)
-                            try await reply(.settings(await HostSettingsReport(settings)))
+                            try await reply(.settings(await settings.nativeRunnerSettings))
                         } catch { try await reply(.refused(error.localizedDescription)) }
                     case .settings(let request):
                         guard let settings = await self.settings else {

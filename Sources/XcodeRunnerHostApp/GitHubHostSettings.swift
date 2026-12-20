@@ -51,6 +51,7 @@ final class GitHubHostSettings {
         let task: Task<GitHubClient.QueueSnapshot, any Error>
     }
     @ObservationIgnored private let queueNow: @MainActor () -> ContinuousClock.Instant
+    private let runReadTimeout: Duration
     @ObservationIgnored var queueTimeline: GitHubJobTimeline?
     @ObservationIgnored private var queueQuotas: [Int: GitHubClient.QueueQuota] = [:]
     @ObservationIgnored private var queueReads: [Int: QueueRead] = [:]
@@ -59,8 +60,19 @@ final class GitHubHostSettings {
 
     private final class RunRead {
         var page: GitHubClient.Page<GitHubClient.AttemptState>?
-        var task: Task<GitHubClient.Page<GitHubClient.AttemptState>?, Never>?
+        var task: Task<Void, Never>?
+        var readers: [UUID: AsyncStream<String>.Continuation] = [:]
         let started = Date()
+
+        func finish(_ result: GitHubClient.Page<GitHubClient.AttemptState>?) {
+            page = result
+            task = nil
+            for reader in readers.values {
+                if let path = result?.contents.path { reader.yield(path) }
+                reader.finish()
+            }
+            readers.removeAll()
+        }
     }
     @ObservationIgnored private var runReads: [ActionKey: RunRead] = [:]
 
@@ -210,7 +222,8 @@ final class GitHubHostSettings {
         installation: HostInstallation, pool: HostExecutionPool, app: GitHubApp = .xcodeHomeRunner,
         client: GitHubClient = .init(), authentication: GitHubAuthentication? = nil, provisioner: RunnerProvisioner? = nil,
         openURL: @escaping @MainActor (URL) -> Bool = { NSWorkspace.shared.open($0) },
-        queueNow: @escaping @MainActor () -> ContinuousClock.Instant = { .now }
+        queueNow: @escaping @MainActor () -> ContinuousClock.Instant = { .now },
+        runReadTimeout: Duration = HostLink.requestTimeout
     ) {
         self.installation = installation
         self.app = app
@@ -218,6 +231,7 @@ final class GitHubHostSettings {
         self.client = client
         self.openURL = openURL
         self.queueNow = queueNow
+        self.runReadTimeout = runReadTimeout
         self.record = installation.hostRoot.appending(path: "github-host.json")
         self.authentication = authentication
             ?? GitHubAuthentication(hostRoot: installation.hostRoot, clientID: app.clientID, client: client)
@@ -1126,6 +1140,7 @@ final class GitHubHostSettings {
     private func clearRunReads(where remove: (ActionKey, RunRead) -> Bool) {
         for (key, read) in runReads where remove(key, read) {
             read.task?.cancel()
+            read.finish(nil)
             runReads[key] = nil
         }
     }
@@ -1224,24 +1239,32 @@ extension GitHubHostSettings {
             previous = state
         } else { previous = nil }
         runReads[key] = read
-        let quota = quota(for: accountID)
-        let task = read.task ?? Task {
-            try? await HostLink.within(HostLink.requestTimeout) { @MainActor in
-                try await quota.check()
-                return try await self.authenticated { token in
-                    guard self.account?.id == accountID else { throw GitHubError.authenticationChanged }
-                    return try await self.client.run(attempt, in: repository, accessToken: token, quota: quota, previous: previous)
+        // A listener can stop waiting even while the shared read is behind another quota request.
+        let id = UUID()
+        let (paths, reader) = AsyncStream<String>.makeStream()
+        read.readers[id] = reader
+        defer { read.readers[id] = nil }
+        if read.task == nil {
+            let quota = quota(for: accountID)
+            read.task = Task {
+                do {
+                    try await quota.check()
+                    let page = try await authenticated { token in
+                        guard account?.id == accountID else { throw GitHubError.authenticationChanged }
+                        return try await client.run(attempt, in: repository, accessToken: token, quota: quota, previous: previous)
+                    }
+                    read.finish(page)
+                } catch {
+                    read.finish(nil)
                 }
             }
         }
-        read.task = task
-        let page = await task.value
-        guard runReads[key] === read else { return nil }
-        if read.task == task {
-            read.task = nil
-            read.page = page
+        let path = try? await HostLink.within(runReadTimeout) {
+            var iterator = paths.makeAsyncIterator()
+            return await iterator.next()
         }
-        return page?.contents.path
+        guard runReads[key] === read else { return nil }
+        return path
     }
 
     /// Only the manager uses its account token. Its runner receives a short-lived registration token.
