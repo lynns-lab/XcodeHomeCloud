@@ -1,6 +1,7 @@
 import CryptoKit
 import Darwin
 import DistributionKit
+import CompilerCacheKit
 import Foundation
 import Network
 import OSLog
@@ -25,6 +26,7 @@ final class RemoteOperations {
     private nonisolated static let logger = Logger(subsystem: "lynnpd.xcodehomerunner", category: "Dashboard operation")
     /// The storage that jobs use, once the runner prepared it.
     var storage: HostInstallation.Storage?
+    weak var sharedCompilerCache: SharedCompilerCache?
     let timeline: GitHubJobTimeline
     // The runner creates its settings before acquiring the installation lock.
     private(set) lazy var history = RunHistory(root: installation.hostRoot)
@@ -444,9 +446,20 @@ final class RemoteOperations {
                         try await self.operationStorage.recordWorkflowStart(folders)
                     }
                     try Task.checkCancellation()
+                    var jobEnvironment = environment
+                    let service: CompilerService?
+                    if let id = cacheRepositoryID,
+                       let session = await self.sharedCompilerCache?.open(repository: id, isPublic: nil, job: nil) {
+                        service = await CompilerJobSession(dashboard: session).serve(repository: id, storage: storage)
+                    } else {
+                        service = nil
+                    }
+                    defer { withExtendedLifetime(service) {} }
+                    jobEnvironment[CompilerService.variable] = service?.socket.path
                     try await Self.requireStorage(storage)
+                    try Task.checkCancellation()
                     try await Self.execute(
-                        operation, in: checkout, output: output, tool: executable, arguments: arguments, environment: environment,
+                        operation, in: checkout, output: output, tool: executable, arguments: arguments, environment: jobEnvironment,
                         values: values, slot: slot?.descriptor, lease: descriptor, runner: runner, processes: processes, reply: reply
                     )
                     return .ran(.success(()))

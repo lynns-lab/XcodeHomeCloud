@@ -40,6 +40,66 @@ actor GitHubTestTransport {
 }
 
 struct GitHubClientTests {
+    @Test func compilerContributionsBelongToTheAuthenticatedMac() {
+        let id = UUID()
+        let job = CompilerJobID(run: 8, runner: 11, name: PublicRunnerStatus.listenerName(pairing: id, slot: 2))
+        let scope = CompilerScope(repository: 3, owner: 2, isPublic: true)
+        #expect(job.belongs(to: id, scope: scope, runners: []))
+        #expect(!job.belongs(to: UUID(), scope: scope, runners: []))
+        let native = CompilerScope(repository: 4, owner: 2, isPublic: false)
+        let row = RunnerSettingsRow(directory: .temporaryDirectory, name: "bootstrap", state: .listening,
+                                    configurationError: nil, jobName: "listener", jobRepositoryID: 4)
+        let listener = CompilerJobID(run: 8, runner: 11, name: "listener")
+        #expect(!job.belongs(to: id, scope: native, runners: [row]))
+        #expect(listener.belongs(to: id, scope: native, runners: [row]))
+        #expect(!listener.belongs(to: id, scope: .init(repository: 5, owner: 2, isPublic: false), runners: [row]))
+    }
+
+    @Test func compilerContributionsRequireSuccessfulJobsFromTheProtectedDefaultBranch() async throws {
+        let scope = CompilerScope(repository: 7, owner: 2, isPublic: true)
+        let job = CompilerJobID(run: 8, runner: 11, name: "vm")
+        func access(event: String = "push", visibility: String = "public", owner: Int = 2, protected: Bool = true, runner: Int = 11,
+                    head: String = "current", tag: String = "main-preview", branchStatus: Int = 200, completed: Bool = true,
+                    conclusion: String = "success") async throws -> GitHubClient.CompilerAccess {
+            let path = "/repositories/7"
+            let transport = GitHubTestTransport([
+                .init(path: path + "/actions/runs/8",
+                      body: #"{"id":8,"run_attempt":2,"event":"\#(event)","head_repository":{"id":7},"head_branch":"main","head_sha":"current"}"#),
+                .init(path: path, body: #"{"id":7,"visibility":"\#(visibility)","owner":{"id":\#(owner)},"default_branch":"main"}"#),
+                .init(path: path + "/branches/main", body: #"{"name":"main","protected":\#(protected),"commit":{"sha":"\#(head)"}}"#, status: branchStatus),
+                .init(path: path + "/git/matching-refs/tags/main", body: #"[{"ref":"refs/tags/\#(tag)"}]"#),
+            ] + (head == "current" ? [] : [
+                .init(path: path + "/compare/current...\(head)", body: #"{"status":"diverged"}"#)
+            ]) + [
+                .init(path: path + "/actions/runs/8/jobs",
+                      body: #"{"jobs":[{"runner_id":\#(runner),"runner_name":"vm","status":"completed","conclusion":"\#(conclusion)"}]}"#)
+            ])
+            let store = visibility == "public" ? scope : CompilerScope(repository: 7, owner: 2, isPublic: false)
+            let access = try await transport.client.compilerAccess(job, in: store, token: "fixture", quota: .init(), completed: completed)
+            if access == .contribute {
+                let query = await transport.requests.last?.url?.query()
+                #expect(query?.contains("filter=all") == true)
+            }
+            return access
+        }
+        #expect(try await access() == .contribute)
+        #expect(try await access(visibility: "private") == .contribute)
+        #expect(try await access(visibility: "internal") == .denied)
+        #expect(try await access(event: "pull_request") == .read)
+        #expect(try await access(event: "workflow_dispatch") == .denied)
+        #expect(try await access(owner: 3) == .denied)
+        await #expect(throws: GitHubError.self) { try await access(branchStatus: 401, completed: false) }
+        #expect(try await access(branchStatus: 503, completed: false) == .read)
+        await #expect(throws: GitHubError.self) { try await access(branchStatus: 503) }
+        #expect(try await access(protected: false, completed: false) == .read)
+        #expect(try await access(protected: false) == .read)
+        #expect(try await access(runner: 12) == .read)
+        #expect(try await access(tag: "main", completed: false) == .read)
+        #expect(try await access(tag: "main") == .read)
+        #expect(try await access(head: "unrelated") == .read)
+        #expect(try await access(conclusion: "failure") == .read)
+    }
+
     @Test func queuedJobsUseTheCurrentAttemptAndExcludeBlockedDependencies() async throws {
         let path = "/repositories/7/actions/runs"
         let active = #"{"id":8,"run_attempt":2,"created_at":"2026-01-01T01:00:00Z","run_started_at":"2026-01-03T01:00:00Z"}"#
@@ -172,7 +232,7 @@ struct GitHubClientTests {
             throw HostLinkError.unexpectedReply
         }
         #expect(previous.map(\.id) == [12])
-        #expect(HostLink.version == 54)
+        #expect(HostLink.version == 55)
     }
 
     @Test func workflowFileUsesTheAttemptCommitAndTheSharedQuota() async throws {
@@ -991,7 +1051,8 @@ struct GitHubClientTests {
         let job = Task {
             defer { launch.finish() }
             try await set.runNativeJob(name: "runner", workFolder: "_work", registered: { #expect($0 == 9) },
-                                       beginActivity: activities.begin) { configuration in
+                                       beginActivity: activities.begin) { configuration, runner in
+                #expect(runner == 9)
                 #expect(configuration == "one-job")
                 #expect(activities.active == 1)
                 launch.yield(())

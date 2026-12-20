@@ -545,6 +545,87 @@ struct GitHubClient: Sendable {
         return try JSONDecoder().decode(Result.self, from: await self.request(request).0)
     }
 
+    enum CompilerAccess { case denied, read, contribute }
+
+    /// Never infer write access from a workflow's environment or a scale set's predicted workload.
+    func compilerAccess(_ job: CompilerJobID, in scope: CompilerScope, token: String, quota: QueueQuota, completed: Bool) async throws -> CompilerAccess {
+        struct Repository: Decodable {
+            struct Owner: Decodable { let id: Int }
+            let id: Int
+            let visibility: String
+            let owner: Owner
+            let default_branch: String
+        }
+        struct Run: Decodable {
+            struct Source: Decodable { let id: Int }
+            let id: Int64
+            let head_branch: String?
+            let head_sha: String
+            let head_repository: Source?
+            let event: String
+        }
+        struct Branch: Decodable {
+            struct Commit: Decodable { let sha: String }
+            let name: String
+            let protected: Bool
+            let commit: Commit
+        }
+        struct Comparison: Decodable { let status: String }
+        struct Reference: Decodable { let ref: String }
+        struct Job: Decodable {
+            let runner_id: Int?
+            let runner_name: String?
+            let conclusion: String?
+            let status: String
+        }
+        struct Jobs: Decodable { let jobs: [Job] }
+        let base = "repositories/\(scope.repository)"
+        let runPath = "\(base)/actions/runs/\(job.run)"
+        let fresh = URLRequest.CachePolicy.reloadIgnoringLocalAndRemoteCacheData
+        let source = ReadSource(quota: quota, repository: scope.repository, timeline: nil)
+        func load<T: Decodable & Sendable>(_ path: String) async throws -> T {
+            let url = URL(string: "https://api.github.com/")!.appending(path: path)
+            return try await page(url, accessToken: token, source: source, cachePolicy: fresh, previous: nil) {
+                try JSONDecoder().decode(T.self, from: $0)
+            }.contents
+        }
+        let run: Run = try await load(runPath)
+        guard run.id == job.run, ["push", "pull_request"].contains(run.event) else { return .denied }
+        let repo: Repository = try await load(base)
+        guard repo.id == scope.repository, repo.owner.id == scope.owner,
+              repo.visibility == (scope.isPublic ? "public" : "private") else { return .denied }
+        guard run.event == "push", run.head_repository?.id == scope.repository,
+              run.head_branch == repo.default_branch else { return .read }
+        do {
+            let branch: Branch = try await load("\(base)/branches/\(repo.default_branch)")
+            guard branch.name == repo.default_branch, !scope.isPublic || branch.protected else { return .read }
+            // GitHub reports only a short name for a push. If a tag has the same name as
+            // the branch, the manager cannot independently disambiguate the run.
+            let tags: [Reference] = try await load("\(base)/git/matching-refs/tags/\(repo.default_branch)")
+            guard !tags.contains(where: { $0.ref == "refs/tags/\(repo.default_branch)" }) else { return .read }
+            if run.head_sha != branch.commit.sha {
+                let comparison: Comparison = try await load("\(base)/compare/\(run.head_sha)...\(branch.commit.sha)")
+                guard comparison.status == "ahead" else { return .read }
+            }
+        } catch {
+            // Only writes depend on the branch endpoint. The repository was verified above.
+            if case GitHubError.response(401, _) = error { throw error }
+            guard !completed, !Task.isCancelled else { throw error }
+            return .read
+        }
+        if !completed { return .contribute }
+        // A rerun may have started since this one-job listener exited. Its runner ID is unique across attempts.
+        var unused: [URL: Page<[Job]>] = [:]
+        let jobs: [Job] = try await pages(path: "\(runPath)/jobs", accessToken: token,
+                                         query: [.init(name: "filter", value: "all")], source: source, cachePolicy: fresh,
+                                         previous: [:], saving: &unused) {
+            try JSONDecoder().decode(Jobs.self, from: $0).jobs
+        }
+        return jobs.contains {
+            $0.runner_id == job.runner && $0.runner_name == job.name && $0.status == "completed" && $0.conclusion == "success"
+        } ? .contribute : .read
+    }
+
     func verifyPrivateRepository(id: Int, name: String, accessToken: String) async throws {
         let path = "repositories/\(id)"
         let current: GitHubRepository = try await api(path: path, accessToken: accessToken, cachePolicy: .reloadIgnoringLocalCacheData)

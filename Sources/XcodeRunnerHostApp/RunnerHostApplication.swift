@@ -1,6 +1,7 @@
 import AppKit
 import ArgumentParser
 import Darwin
+import CompilerCacheKit
 import Foundation
 import Observation
 import ObservationBridge
@@ -509,14 +510,14 @@ private final class RunnerService {
 extension GitHubRunnerScaleSet {
     @MainActor func runNativeJob(
         name: String, workFolder: String, registered: (Int) -> Void,
-        beginActivity: RunActivity.Begin = RunActivity.begin, launch: (String) async throws -> Void
+        beginActivity: RunActivity.Begin = RunActivity.begin, launch: (String, Int) async throws -> Void
     ) async throws {
         let endActivity = beginActivity()
         defer { endActivity() }
         let configuration = try await configuration(name: name, workFolder: workFolder)
         registered(configuration.runner.id)
         do {
-            try await launch(configuration.encodedJITConfig)
+            try await launch(configuration.encodedJITConfig, configuration.runner.id)
         } catch {
             let original = error
             do { try await Task { try await removeRunner(configuration.runner.id) }.value }
@@ -709,6 +710,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
                 }
                 remoteOperationMaintenance = Task {
                     while !Task.isCancelled {
+                        await settings.sharedCompilerCache.cleanIfNeeded()
                         await settings.operations.recoverLeftovers()
                         await settings.distribution.maintain()
                         do { try await Task.sleep(for: .seconds(300)) } catch { break }
@@ -1155,7 +1157,10 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
             if state == .starting, registrations[runner.url] == nil, settings.management.manager != nil {
                 problem = "Waiting for GitHub runner configuration. Update the manager to a version that supports job reservations."
             }
-            return RunnerSettingsRow.read(runner, state: state, problem: problem)
+            var row = RunnerSettingsRow.read(runner, state: state, problem: problem)
+            row.jobName = registrations[runner.url]?.name
+            row.jobRepositoryID = registrations[runner.url]?.repositoryID
+            return row
         }
     }
 
@@ -1329,12 +1334,23 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
                         capacity?.finishedSession(name)
                         self.runners[directory.url]?.state = .listening
                     }, run: { slot, registered, launched in
-                        try await set.runNativeJob(name: name, workFolder: workFolder, registered: registered) { configuration in
+                        try await set.runNativeJob(name: name, workFolder: workFolder, registered: registered) { configuration, runner in
                             try await self.requireJobStorage()
                             let runtime = try await Self.jobRuntime(in: directory.url, pinsXcode: pinnedDeveloperDirectory != nil, installation: self.installation)
                             if pinnedDeveloperDirectory != nil { try await validateXcode() }
+                            let id = registration.repositoryID
+                            let cache = self.settings.sharedCompilerCache
+                            let session = CompilerJobSession { run in
+                                let job = CompilerJobID(run: run, runner: runner, name: name)
+                                return await cache.open(repository: id, isPublic: false, job: job)
+                            }
+                            let service = await session.serve(repository: id, storage: self.settings.operations.storage)
+                            defer {
+                                withExtendedLifetime(service) {}
+                                Task { await session.finish() }
+                            }
                             try await self.launchJob(runtime, name: directory.name, configuration: configuration,
-                                                     slot: slot, pinnedDeveloperDirectory: pinnedDeveloperDirectory, launched: launched)
+                                                     slot: slot, cache: service, pinnedDeveloperDirectory: pinnedDeveloperDirectory, launched: launched)
                         }
                     })
                 } catch {
@@ -1448,7 +1464,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
         return result
     }
 
-    private func launchJob(_ directory: URL, name: String, configuration: String, slot: Int32, pinnedDeveloperDirectory: String?,
+    private func launchJob(_ directory: URL, name: String, configuration: String, slot: Int32, cache: CompilerService?, pinnedDeveloperDirectory: String?,
                            launched: @MainActor @Sendable () -> Void) async throws {
         try await requireJobStorage()
         let log = logs.appending(path: name + ".log")
@@ -1465,6 +1481,11 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
         options.inheritOwnership(lockDescriptor, slot)
         options.teardownSequence = [.gracefulShutDown(allowedDurationToNextStep: .seconds(50))]
         var jobEnvironment = environment
+        if let cache, jobEnvironment["ACTIONS_RUNNER_HOOK_JOB_STARTED"] == nil,
+           ProcessInfo.processInfo.environment["ACTIONS_RUNNER_HOOK_JOB_STARTED"] == nil {
+            jobEnvironment[CompilerService.variable] = cache.socket.path
+            jobEnvironment["ACTIONS_RUNNER_HOOK_JOB_STARTED"] = cache.startHook.path
+        }
         installation.configureGitTransport(in: &jobEnvironment)
         if let pinnedDeveloperDirectory {
             jobEnvironment["DEVELOPER_DIR"] = pinnedDeveloperDirectory
