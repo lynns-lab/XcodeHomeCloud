@@ -59,6 +59,11 @@ package struct VMWire: Sendable {
 
     package init(_ fd: Int32) throws {
         self.fd = fd
+        // Large compiler replies may exceed the socket send buffer even with MSG_DONTWAIT.
+        let flags = fcntl(fd, F_GETFL)
+        guard flags >= 0, fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0 else {
+            throw POSIXError(.init(rawValue: errno) ?? .EIO)
+        }
         var enabled: Int32 = 1
         guard setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &enabled, socklen_t(MemoryLayout<Int32>.size)) == 0 else {
             throw POSIXError(.init(rawValue: errno) ?? .EIO)
@@ -90,10 +95,22 @@ package struct VMWire: Sendable {
         let deadline = ContinuousClock.now + .seconds(10)
         while !bytes.isEmpty {
             try Task.checkCancellation()
+            guard ContinuousClock.now < deadline else { throw HostSettingsError("Timed out writing to the VM.") }
             let n = bytes.withUnsafeBytes { Darwin.send(fd, $0.baseAddress, $0.count, MSG_DONTWAIT) }
             if n > 0 { bytes.removeFirst(n) }
-            else if n < 0, errno == EAGAIN, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(25)) }
+            else if n < 0, errno == EAGAIN { await waitFor(Int16(POLLOUT)) }
+            else if n < 0, errno == EINTR { continue }
             else { throw HostSettingsError("Failed to send a VM message.") }
+        }
+    }
+
+    private func waitFor(_ events: Int16) async {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .utility).async {
+                var event = pollfd(fd: fd, events: events, revents: 0)
+                _ = poll(&event, 1, 250)
+                continuation.resume()
+            }
         }
     }
 
@@ -111,13 +128,7 @@ package struct VMWire: Sendable {
             } else if n < 0, errno == EAGAIN {
                 if limit == Self.cacheLimit {
                     // A compiler can issue hundreds of successive lookups. Wake when a reply arrives.
-                    await withCheckedContinuation { continuation in
-                        DispatchQueue.global(qos: .utility).async {
-                            var event = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
-                            _ = poll(&event, 1, 250)
-                            continuation.resume()
-                        }
-                    }
+                    await waitFor(Int16(POLLIN))
                 } else {
                     try await Task.sleep(for: .milliseconds(100))
                 }

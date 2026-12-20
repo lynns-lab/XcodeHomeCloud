@@ -146,7 +146,7 @@ package enum VMGuest {
                 throw HostSettingsError("The guest has a shared directory.")
             }
             try execute(runner, ["pool", "configure", "--pool-directory", home.appending(path: "pool").path, "--maximum-concurrent-jobs", "1"])
-            let warm = try build(changed: false)
+            let warm = try await probeCache(changed: false)
             let version = ProcessInfo.processInfo.operatingSystemVersion
             let xcode = Bundle(url: URL(filePath: "/Applications/Xcode.app"))?.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
             let simulators = try await installedSimulators()
@@ -157,6 +157,8 @@ package enum VMGuest {
             let job = try await wire.receive(VMTask.self, timeout: nil)
             switch job {
             case .sealCache:
+                // Also warm Xcode's built-in backend for workflows with no manager connection.
+                _ = try build(changed: false, socket: nil)
                 try execute("/usr/sbin/diskutil", ["unmount", cache.path])
                 try await wire.send(VMReport(usage: warm))
             case .networkJob: throw HostSettingsError("Only the physical Mac can configure the network.")
@@ -174,10 +176,10 @@ package enum VMGuest {
                 try verifyNetwork()
                 if case .writeMarkers = job {
                     for marker in markers { try Data("changed".utf8).write(to: marker) }
-                    try await wire.send(VMReport(usage: try build(changed: true)))
+                    try await wire.send(VMReport(usage: try await probeCache(changed: true)))
                 } else {
                     for runtime in simulators { try verifySimulator(runtime) }
-                    try await wire.send(VMReport(usage: try build(changed: false)))
+                    try await wire.send(VMReport(usage: try await probeCache(changed: false)))
                 }
             }
         } catch {
@@ -294,7 +296,14 @@ package enum VMGuest {
         return process.terminationStatus
     }
 
-    private static func build(changed: Bool) throws -> CompilationCacheUsage {
+    private static func probeCache(changed: Bool) async throws -> CompilationCacheUsage {
+        // The verified seed must hit the same local backend as a real job, with no help from the manager.
+        let local = try await CompilerService.start(root: cache.appending(component: "CAS")) { _ in nil }
+        defer { withExtendedLifetime(local) {} }
+        return try build(changed: changed, socket: local.socket)
+    }
+
+    private static func build(changed: Bool, socket: URL?) throws -> CompilationCacheUsage {
         let root = home.appending(path: UUID().uuidString)
         let package = root.appending(path: "BuildProbe")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
@@ -305,6 +314,9 @@ package enum VMGuest {
             source += "\npublic func extraWork() -> Int { 17 }\n"
             try source.write(to: file, atomically: true, encoding: .utf8)
         }
+        let plugin = socket.map {
+            ["COMPILATION_CACHE_ENABLE_PLUGIN=YES", "COMPILATION_CACHE_REMOTE_SERVICE_PATH=\($0.path)"]
+        } ?? []
         let log = try execute(runner, [
             "test", "--local", "--package", package.path, "--scheme", "BuildProbe",
             "--pool-directory", home.appending(path: "pool").path,
@@ -312,7 +324,7 @@ package enum VMGuest {
             "--destination", "platform=macOS,arch=arm64", "--derived-data", root.appending(path: "DerivedData").path,
             "--compilation-cache", cache.appending(path: "CAS").path, "--map-source-directory", "--cache-diagnostics",
             "--output-directory", root.appending(path: "results").path, "--", "-parallel-testing-enabled", "NO", "-jobs", "3"
-        ])
+        ] + plugin)
         var notes = CompilationCacheNotes()
         notes.append(log)
         guard let usage = notes.finish() else { throw HostSettingsError("Xcode did not report cacheable tasks.") }

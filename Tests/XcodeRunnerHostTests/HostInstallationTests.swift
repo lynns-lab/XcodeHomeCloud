@@ -15,7 +15,7 @@ struct HostInstallationTests {
         defer { try? FileManager.default.removeItem(at: root) }
         let installation = HostInstallation(homeDirectory: root.appending(path: "Home"))
         let storage = try installation.initializeStorage(at: root.appending(path: "Job data"))
-        let store = CompilerStore(storage: storage, quota: 128)
+        let store = CompilerStore(storage: storage, quota: 144)
         let scope = CompilerScope(repository: 3, owner: 2, isPublic: true)
         let value = Data("compiler result".utf8)
         var object = CompilerObject()
@@ -59,13 +59,15 @@ struct HostInstallationTests {
         object.blob.data = Data("object".utf8)
         let data = try object.serializedData()
         let key = CacheKey(.object, hashing: data)
-        try await store.commit([key: data], expecting: [key], in: scope)
+        let action = CacheKey(.action, hashing: data)
+        try await store.commit([key: data, action: data], expecting: [key, action], in: scope)
         var connection: OpaquePointer?
         try #require(sqlite3_open(cache.appending(path: "Shared/Public/Entries.sqlite").path, &connection) == SQLITE_OK)
         defer { sqlite3_close(connection) }
         try #require(sqlite3_exec(connection, "UPDATE entries SET payload=X'01'", nil, nil, nil) == SQLITE_OK)
         #expect(try await store.read(key, in: scope) == nil)
-        #expect(try await store.missing([key], in: scope) == [key])
+        #expect(try await store.read(action, in: scope) == nil)
+        #expect(try await store.missing([key, action], in: scope) == [key, action])
         try await store.commit([key: data], expecting: [key], in: scope)
         #expect(try await store.read(key, in: scope) == data)
     }

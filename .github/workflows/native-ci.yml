@@ -43,7 +43,9 @@ jobs:
       - name: Identify the compiler cache
         id: compiler
         run: |
-          if [[ -n "${XCODE_RUNNER_CACHE_CONFIG:-}" ]]; then
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            echo "XCODE_RUNNER_CACHE_CONFIG=" >> "$GITHUB_ENV"
+          elif [[ -n "${XCODE_RUNNER_CACHE_CONFIG:-}" ]]; then
             echo "managed=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi

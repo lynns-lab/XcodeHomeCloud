@@ -1,4 +1,5 @@
 import CompilerCacheKit
+import CryptoKit
 import Darwin
 import Foundation
 import SQLite3
@@ -105,7 +106,17 @@ actor CompilerStore {
                 return Data(bytes: pointer, count: Int(sqlite3_column_bytes(query, 0)))
             }
         } ?? nil
-        guard let value, !key.accepts(value) else { return value }
+        guard let value else { return nil }
+        switch key.kind {
+        case .object:
+            if key.accepts(value) { return value }
+        case .action:
+            // Action keys identify inputs, so the result needs its own integrity check.
+            let payload = Data(value.dropFirst(SHA256.byteCount))
+            if key.accepts(payload), SHA256.hash(data: payload).elementsEqual(value.prefix(SHA256.byteCount)) {
+                return payload
+            }
+        }
         // A damaged result must be missing from the next offer so a trusted job can repair it.
         try database(scope, write: true) { db in
             try execute(db, "BEGIN IMMEDIATE")
@@ -145,8 +156,9 @@ actor CompilerStore {
             // SQLite rolls back an unfinished transaction when the connection closes.
             var added: Int64 = 0
             try statement(db, "INSERT OR IGNORE INTO entries VALUES (?,?,?,?,?,unixepoch())") { query in
-                for (key, data) in entries {
+                for (key, payload) in entries {
                     try Task.checkCancellation()
+                    let data = key.kind == .action ? Data(SHA256.hash(data: payload)) + payload : payload
                     try bind(query, scope: scope, key: key)
                     guard data.withUnsafeBytes({ sqlite3_bind_blob(query, 5, $0.baseAddress, Int32($0.count), transient) }) == SQLITE_OK,
                           sqlite3_step(query) == SQLITE_DONE else { throw failure(db) }
