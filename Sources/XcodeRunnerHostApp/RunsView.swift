@@ -79,8 +79,8 @@ struct MacRunStatus {
             self.init(code == 0 ? .succeeded : .failed, exitCode: code, skipped: skipped)
         case .failed(_, let code):
             self.init(.failed, exitCode: code, title: "Could not complete run")
-        case .stopped(let code):
-            self.init(.interrupted, exitCode: code, title: "Stopped")
+        case .stopped(let code, let skipped):
+            self.init(.interrupted, exitCode: code, skipped: skipped, title: "Stopped")
         }
     }
 
@@ -91,14 +91,13 @@ struct MacRunStatus {
             self = job
             return
         }
-        self.init(run.state, active: run.finishedAt == nil, exitCode: run.exitCode, skipped: run.skipped,
+        self.init(run.state, active: run.finishedAt == nil, exitCode: run.exitCode, skipped: run.workflowSkipped == true,
                   transferStopped: job?.transferStopped == true)
     }
 
     private init(_ state: HostRun.State, active: Bool = false, exitCode: Int32? = nil, skipped: Bool = false,
                  title: String? = nil, transferStopped: Bool = false) {
         self.active = active
-        self.skipped = state == .succeeded && skipped
         // An interrupted transfer preserves the command outcome. A result error fails the run.
         if state == .interrupted, let exitCode {
             self.state = exitCode == 0 ? .succeeded : .failed
@@ -109,6 +108,7 @@ struct MacRunStatus {
             self.transferStopped = transferStopped
             localTitle = title
         }
+        self.skipped = self.state == .succeeded && skipped
         visibleExitCode = active || self.state == .succeeded ? nil : exitCode
     }
 

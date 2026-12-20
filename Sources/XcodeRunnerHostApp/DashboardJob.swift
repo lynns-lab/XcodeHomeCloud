@@ -203,7 +203,7 @@ final class DashboardJob: Identifiable {
         case running(String)
         case finished(Int32, skipped: Bool)
         case failed(String, exitCode: Int32?)
-        case stopped(exitCode: Int32?)
+        case stopped(exitCode: Int32?, skipped: Bool)
     }
 
     private(set) var phase = Phase.running("Preparing checkout…")
@@ -353,7 +353,8 @@ final class DashboardJob: Identifiable {
                     })
                 completion = .finished(code, skipped: commandExit?.workflowSkipped == true)
             } catch {
-                completion = Task.isCancelled ? .stopped(exitCode: commandExit?.code)
+                completion = Task.isCancelled
+                    ? .stopped(exitCode: commandExit?.code, skipped: commandExit?.workflowSkipped == true)
                     : .failed(error.localizedDescription, exitCode: commandExit?.code)
             }
             listener?.cancel()

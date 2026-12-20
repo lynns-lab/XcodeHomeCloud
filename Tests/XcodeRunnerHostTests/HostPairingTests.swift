@@ -2874,7 +2874,7 @@ struct HostPairingTests {
             run.exitCode = 0
             check(error, "Success", .succeeded, transferStopped: true)
             run.workflowSkipped = true
-            check(nil, "Success", .succeeded, transferStopped: true)
+            check(nil, "Skipped", .succeeded, transferStopped: true)
             run.workflowSkipped = false
             run.exitCode = 65
             check(nil, "Failure", .failed, code: 65, transferStopped: true)
@@ -2895,10 +2895,11 @@ struct HostPairingTests {
             check(.failed("Disconnected.", exitCode: nil), "Could not complete run", .failed)
             check(.failed("Disconnected.", exitCode: 65), "Could not complete run", .failed, code: 65)
         case .stoppedAfterExit:
-            check(.stopped(exitCode: 0), "Success", .succeeded, transferStopped: true)
-            check(.stopped(exitCode: 65), "Failure", .failed, code: 65, transferStopped: true)
+            check(.stopped(exitCode: 0, skipped: false), "Success", .succeeded, transferStopped: true)
+            check(.stopped(exitCode: 0, skipped: true), "Skipped", .succeeded, transferStopped: true)
+            check(.stopped(exitCode: 65, skipped: false), "Failure", .failed, code: 65, transferStopped: true)
         case .stoppedBeforeExit:
-            check(.stopped(exitCode: nil), "Stopped", .interrupted)
+            check(.stopped(exitCode: nil, skipped: false), "Stopped", .interrupted)
         }
     }
 
