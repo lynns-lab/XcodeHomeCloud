@@ -40,7 +40,13 @@ jobs:
       - name: Identify the compiler cache
         id: compiler
         run: |
-          echo "version=$(xcodebuild -version | shasum -a 256 | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+          version=$(xcodebuild -version | shasum -a 256 | cut -d ' ' -f 1)
+          # Git trees include renames and file modes. A docs-only merge can
+          # reuse the same build without downloading the cache on main.
+          inputs=$(git ls-tree -z HEAD -- Package.swift App Sources Tests skills .swiftpm \
+            XcodeRunnerKit.xcworkspace Scripts .github/workflows/native-ci.yml | shasum -a 256 | cut -d ' ' -f 1)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "inputs=$inputs" >> "$GITHUB_OUTPUT"
       # Only the compiler store from public sources crosses guest boundaries.
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: cache
@@ -49,11 +55,7 @@ jobs:
           # Start each new main cache from the VM seed so PRs don't download
           # compiler outputs accumulated across previous revisions.
           lookup-only: ${{ github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}
-          # Documentation-only merges can reuse an exact match on main.
-          key: >-
-            package-cas-v1-${{ steps.compiler.outputs.version }}-${{ hashFiles('Package.resolved') }}-${{
-            hashFiles('Package.swift', 'App/**', 'Sources/**', 'Tests/**', 'skills/**',
-            '.swiftpm/**', 'XcodeRunnerKit.xcworkspace/**', 'Scripts/**', '.github/workflows/native-ci.yml') }}
+          key: package-cas-v1-${{ steps.compiler.outputs.version }}-${{ hashFiles('Package.resolved') }}-${{ steps.compiler.outputs.inputs }}
           restore-keys: |
             package-cas-v1-${{ steps.compiler.outputs.version }}-${{ hashFiles('Package.resolved') }}-
       - name: Build XcodeHomeRunner and the standalone CLI from this checkout
