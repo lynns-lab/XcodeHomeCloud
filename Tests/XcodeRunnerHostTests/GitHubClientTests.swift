@@ -59,14 +59,14 @@ struct GitHubClientTests {
     @Test func compilerContributionsRequireSuccessfulJobsFromTheProtectedDefaultBranch() async throws {
         let scope = CompilerScope(repository: 7, owner: 2, isPublic: true)
         let job = CompilerJobID(run: 8, runner: 11, name: "vm")
-        func access(event: String = "push", owner: Int = 2, protected: Bool = true, runner: Int = 11,
+        func access(event: String = "push", visibility: String = "public", owner: Int = 2, protected: Bool = true, runner: Int = 11,
                     head: String = "current", branchStatus: Int = 200, completed: Bool = true,
                     conclusion: String = "success") async throws -> GitHubClient.CompilerAccess {
             let path = "/repositories/7"
             let transport = GitHubTestTransport([
                 .init(path: path + "/actions/runs/8",
                       body: #"{"id":8,"run_attempt":2,"event":"\#(event)","head_repository":{"id":7},"head_branch":"main","head_sha":"current"}"#),
-                .init(path: path, body: #"{"id":7,"visibility":"public","owner":{"id":\#(owner)},"default_branch":"main"}"#),
+                .init(path: path, body: #"{"id":7,"visibility":"\#(visibility)","owner":{"id":\#(owner)},"default_branch":"main"}"#),
                 .init(path: path + "/branches/main", body: #"{"name":"main","protected":\#(protected),"commit":{"sha":"\#(head)"}}"#, status: branchStatus),
             ] + (head == "current" ? [] : [
                 .init(path: path + "/compare/current...\(head)", body: #"{"status":"diverged"}"#)
@@ -74,7 +74,8 @@ struct GitHubClientTests {
                 .init(path: path + "/actions/runs/8/jobs",
                       body: #"{"jobs":[{"runner_id":\#(runner),"runner_name":"vm","status":"completed","conclusion":"\#(conclusion)"}]}"#)
             ])
-            let access = try await transport.client.compilerAccess(job, in: scope, token: "fixture", quota: .init(), completed: completed)
+            let store = visibility == "public" ? scope : CompilerScope(repository: 7, owner: 2, isPublic: false)
+            let access = try await transport.client.compilerAccess(job, in: store, token: "fixture", quota: .init(), completed: completed)
             if access == .contribute {
                 let query = await transport.requests.last?.url?.query()
                 #expect(query?.contains("filter=all") == true)
@@ -82,6 +83,8 @@ struct GitHubClientTests {
             return access
         }
         #expect(try await access() == .contribute)
+        #expect(try await access(visibility: "private") == .contribute)
+        #expect(try await access(visibility: "internal") == .denied)
         #expect(try await access(event: "pull_request") == .read)
         #expect(try await access(event: "workflow_dispatch") == .denied)
         #expect(try await access(owner: 3) == .denied)

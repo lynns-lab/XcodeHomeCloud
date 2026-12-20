@@ -35,8 +35,18 @@ package struct CacheKey: Hashable, Codable, Sendable {
     }
 
     package func references(in bytes: Data) throws -> [Self] {
-        guard kind == .object else { return [] }
-        return try CompilerObject(serializedBytes: bytes).references.map { .object($0.data) }
+        if kind == .object {
+            return try CompilerObject(serializedBytes: bytes).references.map { .object($0.data) }
+        }
+        let action = try CompilerActionValue(serializedBytes: bytes)
+        guard let value = action.entries["value"] else { throw POSIXError(.EINVAL) }
+        // Some clients store the ID directly. Xcode packages one or more outputs in a result.
+        if value.count == SHA256.byteCount { return [.object(value)] }
+        let result = try CompilerActionResult(serializedBytes: value)
+        return try result.outputs.filter(\.hasReference).map { output in
+            guard output.reference.id.count == SHA256.byteCount else { throw POSIXError(.EINVAL) }
+            return .object(output.reference.id)
+        }
     }
 
     static func object(_ id: Data) -> Self { .init(objectID: id) }

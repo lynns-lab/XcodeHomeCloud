@@ -13,3 +13,14 @@ message Saved { Blob identifier = 2; }
 message Lookup { Blob identifier = 1; bool write_to_disk = 2; }
 message Result { uint32 outcome = 1; bytes payload = 3; }
 message Entry { bytes key = 1; bytes value = 2; }
+
+// Xcode stores opaque compilation results in the key/value service. Only
+// remote object IDs are needed to check that a result can be materialized.
+message ActionValue { map<string, bytes> entries = 1; }
+message ActionResult {
+    message Output {
+        message Reference { bytes id = 2; }
+        Reference reference = 2;
+    }
+    repeated Output outputs = 2;
+}

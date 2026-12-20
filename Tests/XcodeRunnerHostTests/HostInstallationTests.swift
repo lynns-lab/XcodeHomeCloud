@@ -15,14 +15,20 @@ struct HostInstallationTests {
         defer { try? FileManager.default.removeItem(at: root) }
         let installation = HostInstallation(homeDirectory: root.appending(path: "Home"))
         let storage = try installation.initializeStorage(at: root.appending(path: "Job data"))
-        let store = CompilerStore(storage: storage, quota: 144)
+        let store = CompilerStore(storage: storage, quota: 192)
         let scope = CompilerScope(repository: 3, owner: 2, isPublic: true)
-        let value = Data("compiler result".utf8)
         var object = CompilerObject()
-        object.blob.data = value
+        object.blob.data = Data("compiler result".utf8)
         let bytes = try object.serializedData()
         let key = CacheKey(.object, hashing: bytes)
         let action = CacheKey(.action, hashing: Data("inputs".utf8))
+        var output = CompilerActionResult.Output()
+        output.reference.id = key.digest
+        var result = CompilerActionResult()
+        result.outputs = [output]
+        var lookup = CompilerActionValue()
+        lookup.entries = ["value": try result.serializedData()]
+        let value = try lookup.serializedData()
         let manifest: Set<CacheKey> = [key, action]
         #expect(try await store.missing(manifest, in: scope) == manifest)
         var parent = object
@@ -36,7 +42,7 @@ struct HostInstallationTests {
         }
         #expect(try await store.read(parentKey, in: scope) == nil)
         await #expect(throws: (any Error).self) {
-            try await store.commit([action: value], expecting: manifest, in: scope)
+            try await store.commit([action: value], expecting: [action], in: scope)
         }
         #expect(try await store.read(action, in: scope) == nil)
         try await store.commit([action: value, key: bytes], expecting: manifest, in: scope)
@@ -47,8 +53,12 @@ struct HostInstallationTests {
             #expect(try await store.read(action, in: isolated) == nil)
         }
         let neighbor = CompilerScope(repository: 4, owner: 2, isPublic: false)
-        try await store.commit([action: value], expecting: [action], in: neighbor)
-        try await store.commit([action: Data(repeating: 1, count: 128)], expecting: [action], in: other)
+        try await store.commit([action: value, key: bytes], expecting: manifest, in: neighbor)
+        object.blob.data = Data(repeating: 1, count: 256)
+        let oversized = try object.serializedData()
+        let bigKey = CacheKey(.object, hashing: oversized)
+        try await store.commit([bigKey: oversized], expecting: [bigKey], in: other)
+        #expect(try await store.read(bigKey, in: other) == nil)
         #expect(try await store.read(action, in: other) == nil)
         #expect(try await store.read(action, in: neighbor) == value)
         #expect(try await store.read(action, in: scope) == value)
@@ -73,7 +83,9 @@ struct HostInstallationTests {
         let data = try object.serializedData()
         let key = CacheKey(.object, hashing: data)
         let action = CacheKey(.action, hashing: data)
-        try await store.commit([key: data, action: data], expecting: [key, action], in: scope)
+        var lookup = CompilerActionValue()
+        lookup.entries = ["value": key.digest]
+        try await store.commit([key: data, action: try lookup.serializedData()], expecting: [key, action], in: scope)
         var connection: OpaquePointer?
         try #require(sqlite3_open(cache.appending(path: "Shared/Public/Entries.sqlite").path, &connection) == SQLITE_OK)
         defer { sqlite3_close(connection) }

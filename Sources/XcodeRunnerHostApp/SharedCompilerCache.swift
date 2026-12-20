@@ -318,9 +318,7 @@ final class SharedCompilerCache {
             try await reply(.compilerCache(result))
             return
         }
-        try await receive(scope, manifests: manifests, paired: {
-            paired() && manifests.allSatisfy { ownsRunner($0.job, scope) }
-        }) { missing in
+        try await receive(scope, manifests: manifests, paired: paired, ownsRunner: { ownsRunner($0, scope) }) { missing in
             try await reply(.compilerCache(.missing(missing)))
             var received: [CacheKey: Data] = [:]
             var bytes = 0
@@ -337,13 +335,14 @@ final class SharedCompilerCache {
     }
 
     private func receive(_ scope: CompilerScope, manifests: [CompilerManifest], paired: () -> Bool = { true },
+                         ownsRunner: (CompilerJobID) -> Bool = { _ in true },
                          collect: (Set<CacheKey>) async throws -> [CacheKey: Data]) async throws {
         guard let settings, let store, accepts(scope), CompilerManifest.fits(manifests), paired() else { throw HostLinkError.rejected }
-        var approved = Set<CacheKey>()
-        for manifest in manifests {
+        var verified: [CompilerManifest] = []
+        for manifest in manifests where ownsRunner(manifest.job) {
             do {
                 if try await settings.github.compilerAccess(manifest.job, in: scope, completed: true) == .contribute {
-                    approved.formUnion(manifest.keys)
+                    verified.append(manifest)
                 }
             } catch {
                 try Task.checkCancellation()
@@ -351,11 +350,17 @@ final class SharedCompilerCache {
                 Self.log.notice("Skipping compiler results for unverified run \(manifest.job.run).")
             }
         }
-        guard accepts(scope) else { throw HostLinkError.rejected }
-        let missing = try await store.missing(approved, in: scope)
+        func eligible() -> Set<CacheKey> {
+            verified.reduce(into: Set<CacheKey>()) { keys, manifest in
+                if ownsRunner(manifest.job) { keys.formUnion(manifest.keys) }
+            }
+        }
+        guard paired(), accepts(scope) else { throw HostLinkError.rejected }
+        let missing = try await store.missing(eligible(), in: scope)
         let entries = try await collect(missing)
         guard paired(), accepts(scope), missing == Set(entries.keys) else { throw HostLinkError.rejected }
-        try await store.commit(entries, expecting: approved, in: scope)
+        let approved = eligible()
+        try await store.commit(entries.filter { approved.contains($0.key) }, expecting: approved, in: scope)
     }
 
     private func enqueue(_ scope: CompilerScope, manager: HostPairing?, job: CompilerJobID, values: [CacheKey: Data]) {
