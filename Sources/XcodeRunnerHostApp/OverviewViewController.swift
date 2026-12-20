@@ -113,7 +113,7 @@ struct OverviewView: View {
                 if let message = window.pairing.pairingMessage { ErrorText(message) }
             }
             if let setup = login.setup {
-                ThisMacSection(setup: setup)
+                ThisMacSection(setup: setup, window: window)
             }
         }
     }

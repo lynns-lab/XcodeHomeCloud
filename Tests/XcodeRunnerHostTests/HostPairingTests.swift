@@ -3459,6 +3459,10 @@ struct HostPairingTests {
         menuBar.menuNeedsUpdate(menuBar.statusMenu)
         #expect(menuBar.statusMenu.items.first?.title == "Managed")
         #expect(menuBar.statusMenu.items.first?.subtitle == "Starting · 0 running · 0 waiting · Limit 4")
+        let pairingMenu = NSMenu(title: "Pairing")
+        menuBar.menuNeedsUpdate(pairingMenu)
+        let addRunner = try #require(pairingMenu.item(withTitle: "Add Runner…"))
+        #expect(menuBar.validateMenuItem(addRunner))
 
         // A dashboard already paired with a manager refuses a second request before opening a connection.
         await #expect(throws: HostSettingsError.self) { try await first.pair(at: otherEndpoint) }
@@ -3482,6 +3486,9 @@ struct HostPairingTests {
         #expect(second.settings[alsoShown.id]?.readAt == readAt)
         menuBar.menuNeedsUpdate(menuBar.statusMenu)
         #expect(menuBar.statusMenu.items.first?.subtitle == "Not responding")
+        #expect(!menuBar.validateMenuItem(addRunner))
+        Dashboard(pairing: first).menuNeedsUpdate(pairingMenu)
+        #expect(pairingMenu.items.map(\.title) == ["Pair Manager…"])
 
         await host.management.shutDown()
         await runner.shutDown()
