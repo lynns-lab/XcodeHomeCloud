@@ -113,7 +113,8 @@ package final class CompilerService: Sendable {
         socket = folder.appending(path: "cache.sock")
         let server = GRPCServer(
             transport: .http2NIOPosix(address: .unixDomainSocket(path: socket.path), transportSecurity: .plaintext,
-                                     config: .defaults { $0.rpc.maxRequestPayloadSize = CacheKey.maxBytes }),
+                                     // Leave room for the key and protobuf framing before enforcing the object limit.
+                                     config: .defaults { $0.rpc.maxRequestPayloadSize = 2 * CacheKey.maxBytes }),
             services: [Endpoints(plugin: root.appending(path: "plugin"), acceptsWrites: acceptsWrites, exchange: exchange)]
         )
         self.server = server
@@ -219,6 +220,7 @@ private struct Endpoints: RegistrableRPCService {
 
     private func record(_ request: CompilerEntry) async -> CompilerSaved {
         guard await acceptsWrites() else { return CompilerSaved() }
+        guard request.value.count <= CacheKey.maxBytes else { return await skipUpload() }
         _ = await exchange(CacheMessage(.stage(CacheKey(.action, hashing: request.key), request.value)))
         return CompilerSaved()
     }

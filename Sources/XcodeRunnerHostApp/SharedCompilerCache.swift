@@ -114,7 +114,8 @@ actor CompilerSession {
         self.submit = submit
     }
 
-    var acceptsWrites: Bool { !ended && !failed && !skippedUpload && submit != nil }
+    var available: Bool { !ended && !failed }
+    var acceptsWrites: Bool { available && !skippedUpload && submit != nil }
 
     func handle(_ operation: CacheOperation) async -> Data? {
         guard !ended, !failed else { return nil }
@@ -176,12 +177,12 @@ actor CompilerJobSession {
             opening = Task { await open(run) }
         }
         // A slow volume or an API lookup can outlive cancellation. Never make the VM wait for it.
-        let (responses, continuation) = AsyncStream<(Data?, Bool)>.makeStream()
+        let (responses, continuation) = AsyncStream<(Data?, Bool, Bool)>.makeStream()
         let task = Task { [opening] in
             let session = await opening?.value
             guard !Task.isCancelled else { return }
             let result = await session?.handle(message.operation)
-            continuation.yield((result, await session?.acceptsWrites == true))
+            continuation.yield((result, await session?.available == true, await session?.acceptsWrites == true))
             continuation.finish()
         }
         let timeout = Task {
@@ -192,7 +193,8 @@ actor CompilerJobSession {
             timeout.cancel()
             task.cancel()
         }
-        for await (value, writable) in responses {
+        for await (value, active, writable) in responses {
+            if !active { disconnected = true }
             canUpload = canUpload && writable
             return disconnected || ended ? nil : value
         }
@@ -203,7 +205,8 @@ actor CompilerJobSession {
     }
 
     // This check also runs on concurrent saves. Only the bounded exchange above waits for GitHub.
-    var acceptsWrites: Bool { open != nil && !disconnected && !ended && canUpload }
+    var available: Bool { !disconnected && !ended }
+    var acceptsWrites: Bool { open != nil && available && canUpload }
 
     func finish() async {
         ended = true

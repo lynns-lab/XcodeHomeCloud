@@ -408,6 +408,7 @@ private actor GuestCompilerCache {
         do {
             try await wire.send(operation, limit: VMWire.cacheLimit)
             let reply = try await wire.receive(VMCacheReply.self, timeout: .seconds(45), limit: VMWire.cacheLimit)
+            closed = !reply.available
             acceptsWrites = reply.acceptsWrites
             return reply.value
         } catch {

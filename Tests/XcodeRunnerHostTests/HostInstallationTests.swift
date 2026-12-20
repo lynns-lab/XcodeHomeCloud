@@ -15,7 +15,7 @@ struct HostInstallationTests {
         defer { try? FileManager.default.removeItem(at: root) }
         let installation = HostInstallation(homeDirectory: root.appending(path: "Home"))
         let storage = try installation.initializeStorage(at: root.appending(path: "Job data"))
-        let store = CompilerStore(storage: storage)
+        let store = CompilerStore(storage: storage) { _ in RunnerStorageSample.lowSpaceBytes }
         let scope = CompilerScope(repository: 3, owner: 2, isPublic: true)
         var object = CompilerObject()
         object.blob.data = Data("compiler result".utf8)
@@ -132,7 +132,7 @@ struct HostInstallationTests {
             try files.removeItem(at: storage.compilationCacheDirectory)
         }
         try files.createSymbolicLink(at: storage.compilationCacheDirectory, withDestinationURL: cache)
-        let store = CompilerStore(storage: storage)
+        let store = CompilerStore(storage: storage) { _ in RunnerStorageSample.lowSpaceBytes }
         let scope = CompilerScope(repository: 1, owner: 2, isPublic: true)
         var object = CompilerObject()
         object.blob.data = Data("object".utf8)
@@ -168,6 +168,9 @@ struct HostInstallationTests {
         let key = CacheKey(.action, hashing: Data("key".utf8))
         let uploads = Mutex<[[CacheKey: Data]]>([])
         let submit: @Sendable ([CacheKey: Data]) async -> Void = { entries in uploads.withLock { $0.append(entries) } }
+        let unavailable = CompilerJobSession { _ in nil }
+        #expect(await unavailable.handle(CacheMessage(.read(key), runID: 1)) == nil)
+        #expect(await !unavailable.available)
         let disconnected = CompilerSession(read: { _ in throw POSIXError(.ENOTCONN) }, submit: submit)
         _ = await disconnected.handle(.stage(key, value))
         #expect(await disconnected.handle(.read(key)) == nil)

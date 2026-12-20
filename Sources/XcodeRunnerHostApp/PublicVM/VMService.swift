@@ -760,7 +760,7 @@ extension VMImage {
             while !Task.isCancelled {
                 let request = try await wire.receive(CacheMessage.self, timeout: nil, limit: VMWire.cacheLimit)
                 let response = await session.handle(request)
-                let reply = await VMCacheReply(response, acceptsWrites: session.acceptsWrites)
+                let reply = await VMCacheReply(response, available: session.available, acceptsWrites: session.acceptsWrites)
                 try await wire.send(reply, limit: VMWire.cacheLimit)
             }
         } catch {

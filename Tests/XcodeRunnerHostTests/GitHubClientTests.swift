@@ -1059,6 +1059,7 @@ struct GitHubClientTests {
                 try await cacheGuest.send(CacheMessage(.read(key), runID: 18))
                 let answer = try await cacheGuest.receive(VMCacheReply.self, timeout: .seconds(5), limit: VMWire.cacheLimit)
                 #expect(answer.value == output)
+                #expect(answer.available)
                 #expect(!answer.acceptsWrites)
                 // An interrupted cache frame must not prevent the final listener report.
                 _ = write(cacheGuest.fd, "{", 1)
