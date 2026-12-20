@@ -773,7 +773,8 @@ extension VMImage {
                 throw HostSettingsError("The guest Actions listener failed.")
             }
             if status != 0 {
-                throw HostSettingsError("The guest Actions listener exited with status \(status).")
+                // The guest reports only the termination status, which is a signal number after an uncaught signal.
+                throw HostSettingsError("The guest Actions listener ended with status \(status).")
             }
         } cleanup: {
             try await withCleanup {

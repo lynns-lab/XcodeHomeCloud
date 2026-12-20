@@ -956,7 +956,7 @@ struct GitHubClientTests {
     @available(macOS 27, *)
     @MainActor @Test(arguments: [
         (VMReport(exitStatus: 0), nil),
-        (VMReport(exitStatus: 4), "The guest Actions listener exited with status 4."),
+        (VMReport(exitStatus: 4), "The guest Actions listener ended with status 4."),
         (VMReport(error: "Proxy unavailable"), "The guest Actions listener could not start. Proxy unavailable")
     ])
     func onlyTheSingleJobConfigurationCrossesTheGuestSocket(report: VMReport, expectedError: String?) async throws {
