@@ -333,10 +333,21 @@ struct BuildOptions: ParsableArguments {
         }
         if let storage = host?.storage, storage.volumeUUID != nil {
             let root = storage.directory.standardizedFileURL.pathComponents
-            let paths = [request.outputDirectory, request.derivedDataDirectory, request.compilationCache?.directory,
+            let paths = [request.source.workingDirectory, request.outputDirectory, request.derivedDataDirectory, request.compilationCache?.directory,
                          runner.packageWorkspacesDirectory].compactMap { $0 }
-            if paths.contains(where: { $0.standardizedFileURL.pathComponents.starts(with: root) }) {
-                runner.validateHostedStorage = { try storage.checkSelectedVolume() }
+            runner.validateHostedStorage = {
+                for path in paths {
+                    var ancestor = path.standardizedFileURL
+                    if !ancestor.pathComponents.starts(with: root) {
+                        while ancestor.path != "/", !FileManager.default.fileExists(atPath: ancestor.path) {
+                            ancestor.deleteLastPathComponent()
+                        }
+                        guard let physical = try ancestor.resourceValues(forKeys: [.canonicalPathKey]).canonicalPath,
+                              URL(filePath: physical).pathComponents.starts(with: root) else { continue }
+                    }
+                    try storage.checkSelectedVolume()
+                    return
+                }
             }
         }
         runner.buildServiceExecutableURL = buildServicePath.map(Self.url) ?? host?.buildServiceExecutableURL

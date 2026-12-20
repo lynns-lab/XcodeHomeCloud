@@ -411,6 +411,7 @@ final class RemoteOperations {
             } else {
                 values = localValues
             }
+            try await Self.requireStorage(storage)
             try await Self.receiveCheckout(into: checkout, archive: archive, next: receive)
         } catch let left as DashboardLeft {
             recordStop(operation, workload: workload, output: output, reason: Self.stopReason(for: left.reason))
@@ -438,11 +439,13 @@ final class RemoteOperations {
             group.addTask {
                 do {
                     try await slot?.reservation.waitUntilReady()
+                    try await Self.requireStorage(storage)
                     try await Self.unpackCheckout(at: checkout, archive: archive, lease: descriptor)
                     if folders.isWorkflow {
                         try await self.operationStorage.recordWorkflowStart(folders)
                     }
                     try Task.checkCancellation()
+                    try await Self.requireStorage(storage)
                     try await Self.execute(
                         operation, in: checkout, output: output, tool: executable, arguments: arguments, environment: environment,
                         values: values, slot: slot?.descriptor, lease: descriptor, runner: runner, processes: processes, reply: reply

@@ -317,7 +317,9 @@ package struct HostInstallation: Sendable {
         }
     }
 
-    package func storage() throws -> Storage? {
+    package func storage() throws -> Storage? { try readStorage(from: storageRecord) }
+
+    func readStorage(from storageRecord: URL) throws -> Storage? {
         let data: Data
         do { data = try Data(contentsOf: storageRecord) }
         catch let error as CocoaError where error.code == .fileReadNoSuchFile { return nil }
@@ -358,10 +360,14 @@ package struct HostInstallation: Sendable {
         let storage = Storage(directory: try requested.directory.resolvingSymlinksInPath().compilerCanonicalURL(), volumeUUID: volumeUUID)
         if initialSetup { try validateHostedWorkDirectories(storage: storage) }
         try FileManager.default.createDirectory(at: hostRoot, withIntermediateDirectories: true)
-        let path = storage.directory.path
-        let data = try volumeUUID.map { try JSONEncoder().encode(VolumeSelection(path: path, uuid: $0)) } ?? Data(path.utf8)
-        try data.write(to: storageRecord, options: .atomic)
+        try save(storage, to: storageRecord)
         return storage
+    }
+
+    func save(_ storage: Storage, to storageRecord: URL) throws {
+        let path = storage.directory.path
+        let data = try storage.volumeUUID.map { try JSONEncoder().encode(VolumeSelection(path: path, uuid: $0)) } ?? Data(path.utf8)
+        try data.write(to: storageRecord, options: .atomic)
     }
 
     package func withStorageLock<Result>(_ operation: () throws -> Result) throws -> Result {
