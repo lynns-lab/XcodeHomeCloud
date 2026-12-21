@@ -691,11 +691,7 @@ final class HostSettingsModel {
     private(set) var storageError: String?
     private(set) var storageReadError: String?
     private(set) var savedStorageDirectory: URL? {
-        didSet {
-            runnerDraft.updateStorage(from: oldValue, to: savedStorageDirectory, wasUnreadable: storageReadError != nil)
-            if oldValue != savedStorageDirectory, savedStorageDirectory != activeStorageDirectory,
-               case .readable = xcodeStorageAccess { xcodeStorageAccess = .unknown }
-        }
+        didSet { runnerDraft.updateStorage(from: oldValue, to: savedStorageDirectory, wasUnreadable: storageReadError != nil) }
     }
     private(set) var savedDeveloperDirectory: URL? {
         didSet {

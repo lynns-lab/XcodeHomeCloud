@@ -123,7 +123,7 @@ final class ThisMacSetup {
     }
 
     private func refresh() async {
-        guard let report = try? await pairing(.read), !Task.isCancelled else { return }
+        guard let report = try? await pairing(.readForSetup), !Task.isCancelled else { return }
         xcodeStorageWarning = report.xcodeStorageWarning
         let current: Phase
         if report.manager != nil { current = .managed }

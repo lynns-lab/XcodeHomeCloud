@@ -25,8 +25,8 @@ enum XcodeStorageAccess: Equatable, Sendable {
         If Xcode isn’t listed, add it to Full Disk Access.
         """
 
-    static func warning(volume: String?, pool: HostExecutionPool.Status?) -> String? {
-        guard let volume, (pool?.configuration.macOSJobs ?? 0) > 0 else { return nil }
+    static func warning(volume: String?, pool: HostExecutionPool.Status?, duringSetup: Bool = false) -> String? {
+        guard let volume, duringSetup || (pool?.configuration.macOSJobs ?? 0) > 0 else { return nil }
         return "Xcode can’t read “\(volume)”. Until you allow access, this Mac won’t take macOS jobs from GitHub or run macOS tests."
     }
 

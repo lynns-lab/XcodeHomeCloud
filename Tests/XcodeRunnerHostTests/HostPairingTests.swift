@@ -2580,8 +2580,9 @@ struct HostPairingTests {
         // The service that the installer starts on this Mac, which answers once it is installed.
         let thisMac = managedMac(at: root)
         let storage = try thisMac.installation.initializeStorage()
-        try await thisMac.pool.configureHosted(.init(maximumConcurrentJobs: 1, macOSJobs: 1))
+        await thisMac.configureDefaultPool()
         await thisMac.refreshPoolStatus()
+        #expect(thisMac.poolStatus?.configuration.macOSJobs == 0)
         await thisMac.refreshXcodeStorageAccess(in: storage) { _, _, disclaim in .exited(disclaim ? 1 : 0) }
         var isInstalled = false
         let setup = ThisMacSetup(install: { disk in
@@ -2600,7 +2601,12 @@ struct HostPairingTests {
         #expect(setup.xcodeStorageWarning == nil)
         sheet.thisMac?.start()
         try await waitUntil { setup.phase == .waiting && setup.xcodeStorageWarning != nil }
-        #expect(setup.xcodeStorageWarning == HostSettingsReport(thisMac).xcodeStorageWarning)
+        let volume = try #require(thisMac.xcodeStorageAccess.deniedVolume)
+        #expect(setup.xcodeStorageWarning?.contains(volume) == true)
+        #expect(HostSettingsReport(thisMac).xcodeStorageWarning == nil)
+        #expect(try await thisMac.answer(pairing: .read).xcodeStorageWarning == nil)
+        await thisMac.refreshXcodeStorageAccess(in: storage) { _, _, _ in .exited(0) }
+        try await waitUntil { setup.xcodeStorageWarning == nil }
         #expect(!login.enabled)
         #expect(thisMac.management.pairingWindow?.role == .manager)
         try await waitUntil { thisMac.management.pairingWindow?.port != nil }

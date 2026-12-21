@@ -1612,7 +1612,6 @@ struct HostSettingsTests {
         let settings = HostSettingsModel(installation: installation)
         settings.storageDidBecomeAvailable(active)
         settings.hostState = .running
-        await settings.refreshXcodeStorageAccess(in: active) { _, _, _ in .exited(0) }
         #expect(HostSettingsReport(settings).storageMessage.contains("must not contain or be inside Work, CompilationCache, or Build."))
         let next = root.appending(path: "Next")
         try FileManager.default.createDirectory(at: next, withIntermediateDirectories: true)
@@ -1627,11 +1626,6 @@ struct HostSettingsTests {
         #expect(settings.savedStorageDirectory == (try installation.requestedStorageDirectory()))
         #expect(settings.savedStorageDirectory == physicalNext)
         #expect(settings.runnerDraft.storageDirectory == physicalNext.path(percentEncoded: false))
-        await settings.refreshXcodeStorageAccess(in: active) { _, file, disclaim in
-            #expect(file.deletingLastPathComponent().path == active.buildDirectory.path)
-            return .exited(disclaim ? 1 : 0)
-        }
-        #expect(settings.xcodeStorageAccess.deniedVolume != nil)
         #expect(HostSettingsReport(settings).storageMessage ==
             "Saved. The folder will change when XcodeHomeRunner restarts. For moves, the destination must not contain or be inside Work, CompilationCache, or Build. Finish work using runner storage before restarting.")
         #expect(settings.hostState == .running)
