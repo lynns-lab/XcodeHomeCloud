@@ -226,7 +226,7 @@ extension HostSettingsReport {
 
     var xcodeStorageWarning: String? {
         guard (poolStatus?.configuration.macOSJobs ?? 0) > 0 else { return nil }
-        return xcodeStorageAccessDeniedOnVolume.map(XcodeStorageAccess.warning)
+        return xcodeStorageAccessDeniedOnVolume.map { XcodeStorageAccess.warning(volume: $0, error: xcodeStoragePreparationError) }
     }
 
     /// Whether Save saves every pool setting, because the pool has none saved.
@@ -311,6 +311,7 @@ struct HostSettingsReport: Codable, Equatable, Sendable {
     let installedXcodes: [InstalledXcode]
     let savedXcodeIsMissing: Bool
     let xcodeStorageAccessDeniedOnVolume: String?
+    let xcodeStoragePreparationError: String?
     let xcodeError: String?
     let savedBuildService: URL?
     let savedBuildServiceIsMissing: Bool
@@ -361,6 +362,7 @@ struct HostSettingsReport: Codable, Equatable, Sendable {
         installedXcodes = settings.installedXcodes
         savedXcodeIsMissing = settings.savedXcodeIsMissing
         xcodeStorageAccessDeniedOnVolume = settings.xcodeStorageAccess.deniedVolume
+        xcodeStoragePreparationError = settings.xcodeStoragePreparationError
         xcodeError = settings.xcodeError
         savedBuildService = settings.savedBuildService
         savedBuildServiceIsMissing = settings.savedBuildServiceIsMissing
@@ -705,6 +707,7 @@ final class HostSettingsModel {
     private(set) var savedXcodeIsMissing = false
     private(set) var xcodeStorageAccess = XcodeStorageAccess.unknown
     private(set) var mountedJobStorage: HostInstallation.Storage?
+    private(set) var xcodeStoragePreparationError: String?
 
     var macOSStorage: HostInstallation.Storage? {
         guard case .readable(let directory, _) = xcodeStorageAccess, directory == mountedJobStorage?.directory else { return nil }
@@ -1038,18 +1041,21 @@ final class HostSettingsModel {
                 if current.directory.path != image.jobs.path { mounted = nil }
             } catch { mounted = nil }
         }
+        let previousCheck = mounted == nil ? XcodeStorageAccess.unknown : xcodeStorageAccess
         var access = XcodeStorageAccess.unknown
+        var preparationError: String?
         if mounted == nil {
             if canCheck { access = await xcodeStorageAccess.checking(storage, selection: selection, run: run) }
             do {
                 // Recovery needs the image even when Xcode is missing or cannot read it.
                 mounted = try await image.prepare(createIfNeeded: access.deniedVolume != nil, isExternal: isExternal)
             } catch {
+                preparationError = error.localizedDescription
                 if !Task.isCancelled { print("Could not prepare macOS job storage: \(error.localizedDescription)") }
             }
         }
         if let mounted, canCheck {
-            let check = await xcodeStorageAccess.checking(mounted, selection: selection, run: run)
+            let check = await previousCheck.checking(mounted, selection: selection, run: run)
             if case .readable = check {
                 access = check
             } else if access == .unknown {
@@ -1060,6 +1066,7 @@ final class HostSettingsModel {
         guard !Task.isCancelled else { return }
         mountedJobStorage = mounted
         guard selection == savedDeveloperDirectory, canCheck == (xcodeError == nil && !savedXcodeIsMissing) else { return }
+        xcodeStoragePreparationError = preparationError
         if access != xcodeStorageAccess { xcodeStorageAccess = access }
     }
 

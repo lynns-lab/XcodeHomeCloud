@@ -4329,7 +4329,14 @@ struct HostPairingTests {
                 return try await XcodeStorageAccess.runLipo(tool, file: file, disclaim: disclaim)
             }, isExternal: { _ in true })
         }
+        try Data("unrelated".utf8).write(to: storage.macOSJobImage)
         await check()
+        #expect(host.macOSStorage == nil)
+        #expect(HostPairingReport(host.management).xcodeStoragePreparationError?.contains(storage.macOSJobImage.path) == true)
+        #expect(try Data(contentsOf: storage.macOSJobImage) == Data("unrelated".utf8))
+        try FileManager.default.removeItem(at: storage.macOSJobImage)
+        await check()
+        #expect(host.xcodeStoragePreparationError == nil)
         let jobs = try #require(host.macOSStorage)
         #expect(jobs.directory.path == image.jobs.path)
         #expect(host.activeStorageDirectory == storage.directory)
@@ -4344,9 +4351,9 @@ struct HostPairingTests {
         #expect(hosted.storage.buildDirectory.path == jobs.buildDirectory.path)
         #expect(hosted.cacheStorage.directory.path == storage.directory.path)
         let mixed = XcodeInvocation(.test, arguments: ["--destination=platform=iOS Simulator", "--", "-destination", "platform=macOS"])
-        #expect(host.jobStorage(for: .simulator, command: .xcode(mixed))?.directory == jobs.directory)
+        #expect(try host.jobStorage(for: .simulator, command: .xcode(mixed))?.directory == jobs.directory)
         let simulator = XcodeInvocation(.test, arguments: ["--destination=platform=iOS Simulator"])
-        #expect(host.jobStorage(for: .simulator, command: .xcode(simulator))?.directory == storage.directory)
+        #expect(try host.jobStorage(for: .simulator, command: .xcode(simulator))?.directory == storage.directory)
         let previous = jobs.buildDirectory.appending(path: "retained")
         try Data("retained".utf8).write(to: previous)
         let again = try #require(try await image.prepare(createIfNeeded: false))
@@ -4363,6 +4370,9 @@ struct HostPairingTests {
         try await image.eject()
         await #expect(throws: (any Error).self) { try await slot.claim(1, on: host) }
         #expect(slot.selected == nil)
+        await host.refreshXcodeStorageAccess(in: storage) { _, _, disclaim in .exited(disclaim ? 1 : 0) }
+        #expect(host.macOSStorage == nil)
+        #expect(throws: HostAvailability.self) { try host.jobStorage(for: .simulator, command: .xcode(mixed)) }
         await check()
         #expect(host.macOSStorage?.volumeUUID == jobs.volumeUUID)
         #expect(try Data(contentsOf: previous) == Data("retained".utf8))

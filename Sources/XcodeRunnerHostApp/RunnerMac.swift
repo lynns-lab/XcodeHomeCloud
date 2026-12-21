@@ -22,11 +22,13 @@ enum XcodeStorageAccess: Equatable, Sendable {
 
     static func instructions(on mac: MacReference = .thisMac) -> String {
         let name = mac.name ?? "This Mac"
-        return "\(name) will retry automatically. Check that the disk is connected and has enough free space."
+        return "\(name) will retry automatically."
     }
 
-    static func warning(volume: String) -> String {
-        "Xcode can’t read job files on “\(volume)”. This Mac has paused macOS jobs from GitHub and direct macOS tests."
+    static func warning(volume: String, error: String?) -> String {
+        let reason = error.map { "Couldn’t prepare macOS jobs on “\(volume)”. \($0)" }
+            ?? "Xcode can’t read job files on “\(volume)”."
+        return "\(reason) This Mac has paused macOS jobs from GitHub and direct macOS tests."
     }
 
     typealias Run = @Sendable (_ lipo: URL, _ file: URL, _ disclaim: Bool) async throws -> Subprocess.TerminationStatus

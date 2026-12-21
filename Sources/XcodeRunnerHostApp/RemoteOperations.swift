@@ -1373,11 +1373,13 @@ enum HostAvailability: Error {
 }
 
 extension HostSettingsModel {
-    func jobStorage(for workload: RunnerWorkload, command: RemoteOperation.Command) -> HostInstallation.Storage? {
+    func jobStorage(for workload: RunnerWorkload, command: RemoteOperation.Command) throws -> HostInstallation.Storage? {
         // A workflow can run macOS tests even when a Simulator job determined the slot.
         switch command {
         case .workflow: return macOSStorage ?? operations.storage
-        case .xcode(let build): return workload == .macOS || build.testsOnMacOS ? macOSStorage ?? operations.storage : operations.storage
+        case .xcode(let build):
+            if let reason = macOSTestUnavailableReason(for: build) { throw HostAvailability.unavailable(reason) }
+            return workload == .macOS || build.testsOnMacOS ? macOSStorage ?? operations.storage : operations.storage
         }
     }
 

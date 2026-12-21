@@ -57,6 +57,7 @@ struct HostPairingReport: Codable, Equatable, Sendable {
     let message: String?
     let errorMessage: String?
     let xcodeStorageAccessDeniedOnVolume: String?
+    let xcodeStoragePreparationError: String?
 
     @MainActor init(_ management: HostManagement) {
         manager = management.manager.map(Mac.init)
@@ -71,6 +72,7 @@ struct HostPairingReport: Codable, Equatable, Sendable {
         message = management.pairingMessage
         errorMessage = management.errorMessage
         xcodeStorageAccessDeniedOnVolume = management.settings?.xcodeStorageAccess.deniedVolume
+        xcodeStoragePreparationError = management.settings?.xcodeStoragePreparationError
     }
 }
 
