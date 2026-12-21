@@ -1,9 +1,83 @@
+import Darwin
 import Foundation
 import NeoSimulatorDeviceIO
+import Subprocess
 import XcodeRunnerGitHub
 import XcodeRunnerHostProtocol
 import XcodeRunnerHostSupport
 import XcodeRunnerKit
+
+enum XcodeStorageAccess: Equatable, Sendable {
+    case unknown
+    case readable(storage: URL, developer: URL)
+    case denied(volume: String)
+
+    var deniedVolume: String? {
+        if case .denied(let volume) = self { volume } else { nil }
+    }
+
+    func allowsGitHubJobs(_ workload: RunnerWorkload) -> Bool {
+        workload != .macOS || deniedVolume == nil
+    }
+
+    static let instructions = """
+        In System Settings → Privacy & Security → Files and Folders, turn on Removable Volumes for Xcode. \
+        If Xcode isn’t listed, add it to Full Disk Access.
+        """
+
+    static func warning(volume: String?, pool: HostExecutionPool.Status?) -> String? {
+        guard let volume, (pool?.configuration.macOSJobs ?? 0) > 0 else { return nil }
+        return "Xcode can’t read “\(volume)”. Until you allow access, this Mac won’t take macOS jobs from GitHub or run macOS tests."
+    }
+
+    typealias Run = @Sendable (_ lipo: URL, _ file: URL, _ disclaim: Bool) async throws -> Subprocess.TerminationStatus
+
+    @concurrent
+    func checking(_ storage: HostInstallation.Storage, selection: URL?, run: Run) async -> Self {
+        do {
+            guard let developer = try await XcodeInstallationInspector().selectedDeveloperDirectory(
+                selection: selection?.path(percentEncoded: false)
+            ) else { return .unknown }
+            let readable = Self.readable(storage: storage.directory, developer: developer)
+            if self == readable { return self }
+            try await RemoteOperations.requireStorage(storage)
+            let lipo = developer.appending(path: "Toolchains/XcodeDefault.xctoolchain/usr/bin/lipo")
+            // A fresh installation has no test bundle yet. Use a small Mach-O as data, without execute permissions.
+            let file = storage.buildDirectory.appending(component: ".xcode-access-\(UUID().uuidString)")
+            try Data(contentsOf: URL(filePath: "/usr/bin/true")).write(to: file, options: .withoutOverwriting)
+            defer { try? FileManager.default.removeItem(at: file) }
+            guard try await run(lipo, file, false) == .exited(0),
+                  case .exited(let status) = try await run(lipo, file, true),
+                  !Task.isCancelled else { return .unknown }
+            if status == 0 { return readable }
+            let values = try file.resourceValues(forKeys: [.isRegularFileKey, .volumeLocalizedNameKey])
+            guard values.isRegularFile == true else { return .unknown }
+            return .denied(volume: values.volumeLocalizedName ?? storage.directory.path)
+        } catch {
+            return .unknown
+        }
+    }
+
+    static func runLipo(_ lipo: URL, file: URL, disclaim: Bool) async throws -> Subprocess.TerminationStatus {
+        var options = Subprocess.PlatformOptions()
+        if disclaim {
+            // macOS attributes xctest to Xcode. A normal child would inherit the runner's access instead.
+            options.preSpawnProcessConfigurator = { attributes, _ in
+                typealias Disclaim = @convention(c) (UnsafeMutablePointer<posix_spawnattr_t?>, CInt) -> CInt
+                let defaultHandle = UnsafeMutableRawPointer(bitPattern: -2) // RTLD_DEFAULT in dlfcn.h
+                guard let symbol = dlsym(defaultHandle, "responsibility_spawnattrs_setdisclaim") else {
+                    throw POSIXError(.ENOSYS)
+                }
+                let code = unsafeBitCast(symbol, to: Disclaim.self)(&attributes, 1)
+                if code != 0 { throw NSError(domain: NSPOSIXErrorDomain, code: Int(code)) }
+            }
+        }
+        return try await Subprocess.run(.path(.init(lipo.path(percentEncoded: false))),
+            arguments: ["-archs", file.path(percentEncoded: false)], platformOptions: options,
+            output: .discarded, error: .discarded
+        ).terminationStatus
+    }
+}
 
 /// Version labels describe the software on the executing Mac.
 enum RunnerEnvironment {

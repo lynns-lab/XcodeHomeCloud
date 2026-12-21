@@ -56,6 +56,7 @@ struct HostPairingReport: Codable, Equatable, Sendable {
     /// Why the last wait ended without a pairing.
     let message: String?
     let errorMessage: String?
+    let xcodeStorageWarning: String?
 
     @MainActor init(_ management: HostManagement) {
         manager = management.manager.map(Mac.init)
@@ -69,6 +70,9 @@ struct HostPairingReport: Codable, Equatable, Sendable {
         ended = management.endedPairing.map { Ended(id: $0.window, paired: $0.paired) }
         message = management.pairingMessage
         errorMessage = management.errorMessage
+        xcodeStorageWarning = XcodeStorageAccess.warning(
+            volume: management.settings?.xcodeStorageAccess.deniedVolume, pool: management.settings?.poolStatus
+        )
     }
 }
 

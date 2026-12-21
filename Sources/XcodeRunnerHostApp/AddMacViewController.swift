@@ -165,6 +165,9 @@ struct ThisMacSetupRow: View {
             case .managed:
                 Text("This Mac is paired with a manager.").foregroundStyle(.secondary)
             }
+            if let warning = setup.xcodeStorageWarning {
+                XcodeStorageWarning(message: warning, isLocal: true)
+            }
         }
         .task { await setup.refreshDisks() }
         .task {

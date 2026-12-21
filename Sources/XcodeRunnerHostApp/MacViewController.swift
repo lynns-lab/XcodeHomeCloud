@@ -62,6 +62,9 @@ struct MacPaneView: View {
                             if let connection = model.connection { MacConnectionRows(connection: connection) }
                             if let report {
                                 HostStatusRows(settings: report)
+                                if let warning = report.xcodeStorageWarning {
+                                    XcodeStorageWarning(message: warning, isLocal: model.mac.name == nil)
+                                }
                                 TakeJobsToggle(model: model, vm: nil)
                             }
                         }

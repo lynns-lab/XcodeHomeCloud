@@ -672,6 +672,99 @@ struct HostSettingsTests {
         }
     }
 
+    @Test(arguments: [true, false], [true, false])
+    func xcodeStorageAccessComparesTheSameFile(normal: Bool, disclaimed: Bool) async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let host = model(at: root)
+        let storage = try host.installation.initializeStorage()
+        try host.installation.saveDeveloperDirectory(root)
+        await host.refreshPoolStatus()
+        let developer = try #require(host.savedDeveloperDirectory).resolvingSymlinksInPath()
+        let paths = Mutex<[URL]>([])
+        await host.refreshXcodeStorageAccess(in: storage) { tool, file, disclaim in
+            #expect(tool == developer.appending(path: "Toolchains/XcodeDefault.xctoolchain/usr/bin/lipo"))
+            #expect(file.deletingLastPathComponent().path == storage.buildDirectory.path)
+            paths.withLock { $0.append(file) }
+            return .exited((disclaim ? disclaimed : normal) ? 0 : 1)
+        }
+        let files = paths.withLock { $0 }
+        let first = try #require(files.first)
+        #expect(files == (normal ? [first, first] : [first]))
+        #expect(!FileManager.default.fileExists(atPath: first.path))
+        if !normal {
+            #expect(host.xcodeStorageAccess == .unknown)
+        } else if disclaimed {
+            #expect(host.xcodeStorageAccess == .readable(storage: storage.directory, developer: developer))
+        } else {
+            let volume = try #require(storage.directory.resourceValues(forKeys: [.volumeLocalizedNameKey]).volumeLocalizedName)
+            #expect(host.xcodeStorageAccess == .denied(volume: volume))
+        }
+    }
+
+    @Test func xcodeStorageCheckRetriesFailuresAndFollowsTheSelectedXcode() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let host = model(at: root)
+        let storage = try host.installation.initializeStorage()
+        await host.refreshXcodeStorageAccess(in: storage) { _, _, disclaim in
+            if disclaim { throw POSIXError(.ENOSYS) }
+            return .exited(0)
+        }
+        #expect(host.xcodeStorageAccess == .unknown)
+        await host.refreshXcodeStorageAccess(in: storage) { _, _, _ in .exited(0) }
+        await host.refreshXcodeStorageAccess(in: storage) { _, _, _ in
+            Issue.record("An unchanged readable folder should not need another launch")
+            return .exited(1)
+        }
+        try host.installation.saveDeveloperDirectory(root)
+        await host.refreshPoolStatus()
+        await host.refreshXcodeStorageAccess(in: storage) { _, _, disclaim in .exited(disclaim ? 1 : 0) }
+        #expect(host.xcodeStorageAccess.deniedVolume != nil)
+        await host.refreshXcodeStorageAccess(in: storage) { _, _, disclaim in
+            disclaim ? .signaled(SIGKILL) : .exited(0)
+        }
+        #expect(host.xcodeStorageAccess == .unknown)
+        await host.refreshXcodeStorageAccess(in: storage) { _, file, disclaim in
+            if disclaim {
+                try FileManager.default.removeItem(at: file)
+                return .exited(1)
+            }
+            return .exited(0)
+        }
+        #expect(host.xcodeStorageAccess == .unknown)
+    }
+
+    @Test func xcodeStorageWarningFollowsTheMacOSLimitAndLeavesBuildSlotsAvailable() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let host = model(at: root)
+        let storage = try host.installation.initializeStorage()
+        host.storageDidBecomeAvailable(storage)
+        host.hostState = .running
+        try await host.pool.configureHosted(.init(maximumConcurrentJobs: 1, macOSJobs: 0))
+        await host.refreshPoolStatus()
+        await host.refreshXcodeStorageAccess(in: storage) { _, _, disclaim in .exited(disclaim ? 1 : 0) }
+        let volume = try #require(host.xcodeStorageAccess.deniedVolume)
+        #expect(HostSettingsReport(host).xcodeStorageWarning == nil)
+        #expect(HostPairingReport(host.management).xcodeStorageWarning == nil)
+        #expect(await host.readRunnerSlots().workloads?.compactMap(\.reason) == [])
+
+        try await host.pool.configureHosted(.init(macOSJobs: 1))
+        await host.refreshPoolStatus()
+        let slots = await host.readRunnerSlots()
+        #expect(slots.available == 2)
+        #expect(slots.workloads?.filter { $0.reason != nil }.map(\.id) == [RunnerWorkload.macOS.rawValue])
+        #expect(HostControl.Runners.summary(.init(name: "Runner", slots: slots)).contains("No GitHub jobs or direct tests."))
+        let report = HostSettingsReport(host)
+        let warning = try #require(report.xcodeStorageWarning)
+        #expect(warning.contains(volume))
+        #expect(RunnerActivity(sample: nil, report: report).sidebarStatus?.warning == warning)
+        await host.refreshXcodeStorageAccess(in: storage) { _, _, _ in .exited(0) }
+        #expect(HostSettingsReport(host).xcodeStorageWarning == nil)
+        #expect(host.runnerSlots.workloads?.compactMap(\.reason) == [])
+    }
+
     @Test func jobStorageWarningsUseTheActiveVolumesFreeSpace() {
         let host = model(at: URL.temporaryDirectory.appending(path: UUID().uuidString))
         host.hostState = .running
@@ -1519,6 +1612,7 @@ struct HostSettingsTests {
         let settings = HostSettingsModel(installation: installation)
         settings.storageDidBecomeAvailable(active)
         settings.hostState = .running
+        await settings.refreshXcodeStorageAccess(in: active) { _, _, _ in .exited(0) }
         #expect(HostSettingsReport(settings).storageMessage.contains("must not contain or be inside Work, CompilationCache, or Build."))
         let next = root.appending(path: "Next")
         try FileManager.default.createDirectory(at: next, withIntermediateDirectories: true)
@@ -1533,6 +1627,11 @@ struct HostSettingsTests {
         #expect(settings.savedStorageDirectory == (try installation.requestedStorageDirectory()))
         #expect(settings.savedStorageDirectory == physicalNext)
         #expect(settings.runnerDraft.storageDirectory == physicalNext.path(percentEncoded: false))
+        await settings.refreshXcodeStorageAccess(in: active) { _, file, disclaim in
+            #expect(file.deletingLastPathComponent().path == active.buildDirectory.path)
+            return .exited(disclaim ? 1 : 0)
+        }
+        #expect(settings.xcodeStorageAccess.deniedVolume != nil)
         #expect(HostSettingsReport(settings).storageMessage ==
             "Saved. The folder will change when XcodeHomeRunner restarts. For moves, the destination must not contain or be inside Work, CompilationCache, or Build. Finish work using runner storage before restarting.")
         #expect(settings.hostState == .running)

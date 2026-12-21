@@ -68,8 +68,13 @@ private struct RunnerTable: View {
 
     @ViewBuilder private func capacity(_ mac: RunnerMacStatus, _ kind: RunnerWorkload) -> some View {
         if let work = mac.slots.workloads?.first(where: { $0.id == kind.rawValue }) {
-            Text(work.capacity).monospacedDigit().help(work.capacity)
-                .foregroundStyle(work.limit == 0 ? .secondary : .primary)
+            if let reason = work.reason {
+                Label(work.capacity, systemImage: "exclamationmark.triangle").monospacedDigit().help(reason)
+                    .accessibilityHint(reason)
+            } else {
+                Text(work.capacity).monospacedDigit().help(work.capacity)
+                    .foregroundStyle(work.limit == 0 ? .secondary : .primary)
+            }
         }
     }
 }

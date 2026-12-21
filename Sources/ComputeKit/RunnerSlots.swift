@@ -7,6 +7,8 @@ public struct RunnerSlots: Codable, Equatable, Sendable {
         public let limit: Int
         public let active: Int
         public let waiting: Int
+        /// Why the Mac cannot take some jobs even when this workload has free slots.
+        public package(set) var reason: String?
         package var sharedVMJobs: Int?
 
         public var name: String {
@@ -19,7 +21,8 @@ public struct RunnerSlots: Codable, Equatable, Sendable {
         }
 
         public var summary: String {
-            Self.summary(limit: limit, active: active, waiting: waiting, sharedVMJobs: sharedVMJobs)
+            let counts = Self.summary(limit: limit, active: active, waiting: waiting, sharedVMJobs: sharedVMJobs)
+            return reason.map { "\(counts) · \($0)" } ?? counts
         }
 
         package static func summary(limit: Int, active: Int, waiting: Int, sharedVMJobs: Int? = nil) -> String {
@@ -30,7 +33,7 @@ public struct RunnerSlots: Codable, Equatable, Sendable {
             return "\(capacity)\(running)\(shared) · \(waiting) waiting"
         }
     }
-    public private(set) var workloads: [Workload]?
+    public package(set) var workloads: [Workload]?
 
     public var activity: String { activity(includingSharedVMs: true) }
 

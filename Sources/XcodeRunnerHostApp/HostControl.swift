@@ -636,7 +636,7 @@ struct HostControl: AsyncParsableCommand {
                 case runnerLabels, runnerLabelsReadError, environmentLabels, runners, runnerScanError, nativeListenerErrors, poolStatus, hasLoadedPoolStatus
                 case poolError, defaultPoolError, simulatorPoolError, configurationCleanupError
                 case savedStorageDirectory, activeStorageDirectory, externalVolumes, storageError, storageReadError
-                case savedDeveloperDirectory, installedXcodes, savedXcodeIsMissing, xcodeError
+                case savedDeveloperDirectory, installedXcodes, savedXcodeIsMissing, xcodeStorageAccessDeniedOnVolume, xcodeStorageWarning, xcodeError
                 case savedBuildService, buildServiceIsMissing, buildServiceError
                 case jobOptions, jobOptionsReadError, canApplyPoolConfiguration, canEditStorage, canRestart
             }
@@ -695,6 +695,10 @@ struct HostControl: AsyncParsableCommand {
                 try container.encodeIfPresent(report.savedDeveloperDirectory, forKey: .savedDeveloperDirectory)
                 try container.encode(report.installedXcodes, forKey: .installedXcodes)
                 try container.encode(report.savedXcodeIsMissing, forKey: .savedXcodeIsMissing)
+                try container.encode(report.xcodeStorageAccessDeniedOnVolume, forKey: .xcodeStorageAccessDeniedOnVolume)
+                if let warning = report.xcodeStorageWarning {
+                    try container.encode("\(warning) \(XcodeStorageAccess.instructions)", forKey: .xcodeStorageWarning)
+                }
                 try container.encodeIfPresent(report.xcodeError, forKey: .xcodeError)
                 try container.encodeIfPresent(report.savedBuildService, forKey: .savedBuildService)
                 try container.encode(report.savedBuildServiceIsMissing, forKey: .buildServiceIsMissing)

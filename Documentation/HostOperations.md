@@ -60,6 +60,8 @@ The service stages obsolete compiler cache generations under `.obsolete-generati
 
 Check the job’s `runs-on` labels against the runner’s current environment and workload limit. A paused Mac or a limit of zero accepts no new jobs for that queue. Check **General → GitHub** for sign-in errors and select **Repositories → Private** or **Repositories → Public** for repository permissions. The manager uses **Actions: read** for run history and job durations.
 
+If the macOS limit is above zero and Xcode can’t read job storage, the Mac’s status shows the volume name and `host status` reports it in `xcodeStorageAccessDeniedOnVolume`. Until you [give Xcode access](NativeHost.md#install), the Mac skips macOS jobs from GitHub and direct macOS tests, but still accepts direct builds.
+
 Timeline paths are relative to `~/Library/Application Support/XcodeRunnerKit`. Entries use UTC. Read `github-job-timeline.previous.jsonl` first if the period crosses a rotation.
 
 ### Public VM jobs

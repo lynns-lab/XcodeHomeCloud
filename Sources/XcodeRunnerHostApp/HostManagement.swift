@@ -451,6 +451,10 @@ final class HostManagement {
                             try await reply(.refused("\(self.name) is paused and takes no new jobs."))
                             return
                         }
+                        if let reason = await settings.macOSTestUnavailableReason(for: build) {
+                            try await reply(.refused(reason))
+                            return
+                        }
                         let cacheRepositoryID = await settings.github.compilationCacheRepositoryID(for: operation.githubRepository)
                         let run = HostRun(operation: operation, dashboard: pairing)
                         let history = await settings.operations.history

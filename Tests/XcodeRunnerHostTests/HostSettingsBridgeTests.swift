@@ -560,6 +560,11 @@ struct HostSettingsBridgeTests {
         #expect(paused.id == mac.id && paused.settings?.isPaused == true)
         #expect(paused.hostID == nil)
         #expect(managed.installation.isPaused())
+        let storage = try managed.installation.initializeStorage()
+        try await managed.pool.configureHosted(.init(maximumConcurrentJobs: 1, macOSJobs: 1))
+        await managed.refreshPoolStatus()
+        await managed.refreshXcodeStorageAccess(in: storage) { _, _, disclaim in .exited(disclaim ? 1 : 0) }
+        let volume = try #require(managed.xcodeStorageAccess.deniedVolume)
         let encoder = JSONEncoder()
         let hostStatus = try await HostControl.Status.output(host: nil, mac: nil, over: bridge)
         let runnerStatus = try await HostControl.Status.output(host: nil, mac: mac.id.uuidString, over: bridge)
@@ -567,6 +572,16 @@ struct HostSettingsBridgeTests {
         let runnerFields = try #require(JSONSerialization.jsonObject(with: encoder.encode(runnerStatus)) as? [String: Any])
         #expect(hostFields["isPaused"] as? Bool == false)
         #expect(runnerFields["isPaused"] as? Bool == true)
+        #expect(hostFields["xcodeStorageAccessDeniedOnVolume"] is NSNull)
+        #expect(hostFields["xcodeStorageWarning"] == nil)
+        #expect(runnerFields["xcodeStorageAccessDeniedOnVolume"] as? String == volume)
+        #expect((runnerFields["xcodeStorageWarning"] as? String)?.contains("Removable Volumes") == true)
+        let (localServer, localBridge) = serve(managed)
+        defer { localServer.stop() }
+        let local = try await HostControl.Status.output(host: nil, mac: nil, over: localBridge)
+        let localFields = try #require(JSONSerialization.jsonObject(with: encoder.encode(local)) as? [String: Any])
+        #expect(localFields["xcodeStorageAccessDeniedOnVolume"] as? String == volume)
+        #expect(localFields["xcodeStorageWarning"] as? String == runnerFields["xcodeStorageWarning"] as? String)
         await #expect(throws: HostSettingsError.self) {
             _ = try await HostControl.Status.output(host: nil, mac: "Another Mac", over: bridge)
         }

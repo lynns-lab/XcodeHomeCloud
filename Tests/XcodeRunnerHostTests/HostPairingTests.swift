@@ -2579,6 +2579,10 @@ struct HostPairingTests {
         defer { try? FileManager.default.removeItem(at: root) }
         // The service that the installer starts on this Mac, which answers once it is installed.
         let thisMac = managedMac(at: root)
+        let storage = try thisMac.installation.initializeStorage()
+        try await thisMac.pool.configureHosted(.init(maximumConcurrentJobs: 1, macOSJobs: 1))
+        await thisMac.refreshPoolStatus()
+        await thisMac.refreshXcodeStorageAccess(in: storage) { _, _, disclaim in .exited(disclaim ? 1 : 0) }
         var isInstalled = false
         let setup = ThisMacSetup(install: { disk in
             #expect(disk == nil)
@@ -2593,8 +2597,10 @@ struct HostPairingTests {
         #expect(login.enabled)
 
         let sheet = AddMacModel(macs: host, thisMac: login.setup)
+        #expect(setup.xcodeStorageWarning == nil)
         sheet.thisMac?.start()
-        try await waitUntil { setup.phase == .waiting }
+        try await waitUntil { setup.phase == .waiting && setup.xcodeStorageWarning != nil }
+        #expect(setup.xcodeStorageWarning == HostSettingsReport(thisMac).xcodeStorageWarning)
         #expect(!login.enabled)
         #expect(thisMac.management.pairingWindow?.role == .manager)
         try await waitUntil { thisMac.management.pairingWindow?.port != nil }
@@ -4275,8 +4281,8 @@ struct HostPairingTests {
         let b = try nativeFolder(at: root, repository: 2)
         let mac = try nativeFolder(at: root, repository: 1, kind: .macOS)
         let limits = try await pool.configureHosted(.init(maximumConcurrentJobs: 1, macOSJobs: 0))
-        #expect(NativeRunnerFolder.enabled(a.registration, limits: limits))
-        #expect(!NativeRunnerFolder.enabled(mac.registration, limits: limits))
+        #expect(NativeRunnerFolder.enabled(a.registration, limits: limits, access: host.xcodeStorageAccess))
+        #expect(!NativeRunnerFolder.enabled(mac.registration, limits: limits, access: host.xcodeStorageAccess))
         func choices() async throws -> [[Int: NativeRunnerFolder]] {
             NativeRunnerSlot.choices([a, b], status: try await pool.status(), failures: [:])
         }
@@ -4289,6 +4295,55 @@ struct HostPairingTests {
         let next = try #require(try await pool.reserve(waiter))
         try await next.withDescriptor { _ in }
         #expect(try await choices().count == 1)
+    }
+
+    @Test func xcodeStorageAccessWithdrawsAndRestoresOnlyMacOSOffers() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let host = managedMac(at: root)
+        let storage = try host.installation.initializeStorage()
+        let limits = try await host.pool.configureHosted(.init(maximumConcurrentJobs: 1, macOSJobs: 1, checkJobs: 1))
+        let folders = try RunnerWorkload.allCases.map { try nativeFolder(at: root, repository: 1, kind: $0) }
+        let service = UUID()
+        func report(_ configuration: HostExecutionPool.Configuration) -> NativeReport {
+            NativeReport(service: service, folders: folders.filter {
+                NativeRunnerFolder.enabled($0.registration, limits: configuration, access: host.xcodeStorageAccess)
+            })
+        }
+        let id = host.management.hostID
+        let other = UUID()
+        let jobs = try #require(host.github.native[.macOS])
+        let initial = report(limits)
+        var disabled = limits
+        disabled.macOSJobs = 0
+        let withoutMacOS = report(disabled)
+        _ = try await host.github.nativePlan(initial, from: id)
+        try jobs.updateLabels([1: ["xcode-27"]], for: other)
+        #expect(jobs.commonLabels(for: 1, on: [id, other]) == [RunnerWorkload.macOS.rawValue])
+        let (intake, _) = try await publicIntake(1, at: root, runners: [])
+        jobs.open(intake)
+        let mac = try #require(folders.first { $0.workload == .macOS })
+        let slot = NativeRunnerSlot(service: service, workload: .macOS, number: 0, manager: nil, folders: [1: mac])
+        let waiting = Task { try await slot.receive(on: host) { _ in } }
+        defer { waiting.cancel() }
+        try await waitUntil { jobs.capacity(for: 1) == 1 }
+
+        await host.refreshXcodeStorageAccess(in: storage) { _, _, disclaim in .exited(disclaim ? 1 : 0) }
+        let denied = report(limits)
+        #expect(denied == withoutMacOS)
+        #expect(denied.labels[.macOS] == nil)
+        #expect(denied.labels[.simulator]?[1] == [RunnerWorkload.simulator.rawValue])
+        #expect(denied.labels[.checks]?[1] == [RunnerWorkload.checks.rawValue])
+        _ = try await host.github.nativePlan(denied, from: id)
+        #expect(jobs.commonLabels(for: 1, on: [id, other]) == ["xcode-27", RunnerWorkload.macOS.rawValue])
+        #expect(jobs.capacity(for: 1) == 0)
+        await #expect(throws: CancellationError.self) { _ = try await slot.claim(1, on: host) }
+
+        await host.refreshXcodeStorageAccess(in: storage) { _, _, _ in .exited(0) }
+        #expect(try host.pool.configuration() == limits)
+        #expect(report(limits) == initial)
+        _ = try await host.github.nativePlan(report(limits), from: id)
+        #expect(jobs.capacity(for: 1) == 1)
     }
 
     @Test func nativeRunnerFailureExcludesOnlyItsFolderForOneMinute() async throws {
@@ -8302,6 +8357,59 @@ struct HostPairingTests {
         try await operation("--developer-directory", "").checkDestination(savedXcode: nil, allowRuntimeDownload: false)
         await #expect(throws: RemoteOperationFailure.self) {
             try await operation("--environment=DEVELOPER_DIR=").checkDestination(savedXcode: nil, allowRuntimeDownload: false)
+        }
+    }
+
+    @Test func aRunnerWithoutXcodeAccessDeclinesMacOSTestsBeforeTransfer() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (host, storage, shown, endpoint, _) = try await hostAndCheckout(at: root)
+        defer { await host.management.shutDown() }
+        try await host.pool.configureHosted(.init(maximumConcurrentJobs: 1, macOSJobs: 1))
+        await host.refreshXcodeStorageAccess(in: storage) { _, _, disclaim in .exited(disclaim ? 1 : 0) }
+        let test = XcodeInvocation(.test, arguments: ["--destination=platform=macOS,arch=arm64"])
+        func request(_ build: XcodeInvocation) -> RemoteOperation {
+            RemoteOperation(repository: "Project", name: "Project", directory: "", command: .xcode(build))
+        }
+        let reason = try #require(host.macOSTestUnavailableReason(for: test))
+        guard case .unavailable(reason) = try await admission(request(test), on: shown, at: endpoint) else {
+            throw HostLinkError.unexpectedReply
+        }
+        guard case .refused(reason) = try await HostLink.send(.operation(.start(request(test))), to: endpoint,
+            key: shown.pairing.symmetricKey, identity: shown.id.uuidString) else { throw HostLinkError.unexpectedReply }
+        #expect(host.macOSTestUnavailableReason(for: .init(.test)) == reason)
+        #expect(host.macOSTestUnavailableReason(for: .init(.test, arguments: ["--simulator-runtime=iOS"])) == nil)
+        let simulator = "--destination=platform=iOS Simulator"
+        #expect(host.macOSTestUnavailableReason(for: .init(.test, arguments: [simulator])) == nil)
+        #expect(host.macOSTestUnavailableReason(for: .init(.test, arguments: [simulator, "--", "-destination", "platform=macOS"])) == reason)
+        #expect(host.macOSTestUnavailableReason(for: .init(.buildForTesting)) == nil)
+        guard case .accepted = try await admission(request(.init(.build)), on: shown, at: endpoint) else {
+            throw HostLinkError.unexpectedReply
+        }
+        await host.refreshXcodeStorageAccess(in: storage) { _, _, _ in .exited(0) }
+        #expect(host.macOSTestUnavailableReason(for: test) == nil)
+
+        let worker = managedMac(named: "Fast", at: root.appending(path: "Fast"))
+        defer {
+            await worker.management.shutDown()
+            await host.managedMacs.shutDown()
+        }
+        let workerStorage = try worker.installation.initializeStorage()
+        worker.storageDidBecomeAvailable(workerStorage)
+        worker.hostState = .running
+        try await worker.pool.configureHosted(.init(maximumConcurrentJobs: 1, macOSJobs: 1))
+        await worker.refreshXcodeStorageAccess(in: workerStorage) { _, _, disclaim in .exited(disclaim ? 1 : 0) }
+        let paired = try await pair(host.managedMacs, with: worker.management)
+        try await waitUntil { worker.management.managementPort != nil }
+        await host.managedMacs.checkStatus(of: paired.id, at: try local(worker.management.managementPort))
+        recordBuilds(request(test), on: host, fasterRunner: paired.id)
+        for expected in ["Managed", "Fast"] {
+            var operation = request(test)
+            operation.submission = .init(id: UUID(), requestedAt: .now)
+            guard case .accepted(_, _, expected) = try await admission(operation, on: shown, at: endpoint) else {
+                throw HostLinkError.unexpectedReply
+            }
+            await worker.refreshXcodeStorageAccess(in: workerStorage) { _, _, _ in .exited(0) }
         }
     }
 

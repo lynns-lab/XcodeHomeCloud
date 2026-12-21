@@ -8,6 +8,8 @@ Use a copy of XcodeHomeRunner.app signed with a certificate. You can [build it f
 
 The selected location holds job files, Xcode builds, the compilation cache and new public VM images. You can specify a different image folder during VM setup. Existing installations keep their saved locations. Keep an external disk connected while the runner is in use.
 
+If you choose an external disk, give Xcode access on the runner Mac. In **System Settings → Privacy & Security → Files and Folders**, turn on **Removable Volumes** for Xcode. If Xcode isn’t listed, add it to **Full Disk Access** under **Privacy & Security**. The runner checks again automatically. You don’t need to restart it.
+
 To install from Terminal, run the installer as the runner account in the folder containing the app.
 
 ```sh
