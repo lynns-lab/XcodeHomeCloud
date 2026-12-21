@@ -964,37 +964,65 @@ struct GitHubClientTests {
         #expect(try JSONDecoder().decode([String: String].self, from: data)["name"] == second.name)
     }
 
-    @MainActor @Test(.timeLimit(.minutes(1)))
-    func managerAcquiresAnOfferAndProvisionsFromTheAssignmentCount() async throws {
+    @MainActor @Test(.timeLimit(.minutes(1)), arguments: [false, true])
+    func managerAcquiresOffersAndProvisionsFromTheAssignmentCount(initiallyIdle: Bool) async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let dispatch = GitHubJobDispatch()
         let queue = GitHubTestTransport([
-            .init(path: "/queue", body: #"{"messageId":1,"statistics":{"totalAssignedJobs":0},"body":"[{\"messageType\":\"JobAvailable\",\"runnerRequestId\":77}]"}"#),
+            .init(path: "/queue", body: #"{"messageId":1,"statistics":{"totalAssignedJobs":0},"body":"[{\"messageType\":\"JobAvailable\",\"runnerRequestId\":77},{\"messageType\":\"JobAvailable\",\"runnerRequestId\":78}]"}"#),
             .init(path: "/queue/1", body: ""),
             .init(path: "/queue", body: #"{"messageId":2,"statistics":{"totalAssignedJobs":1},"body":"[]"}"#),
-            .init(path: "/queue/2", body: ""),
-            .init(path: "/queue", body: "", status: 202, beforeReply: { try? await Task.sleep(for: .seconds(60)) })
+            .init(path: "/queue/2", body: "")
         ])
         let sets = "/_apis/runtime/runnerscalesets/1"
         let (intake, transport) = try await publicIntake(1, at: root, runners: [], after: [
-            .init(path: sets + "/acquirejobs", body: #"{"value":[77]}"#),
+            .init(path: sets + "/acquirejobs", body: #"{"value":[77,78]}"#),
             .init(path: sets + "/generatejitconfig", body: #"{"encodedJITConfig":"one-job","runner":{"id":9}}"#)
-        ], poll: { try await queue.send($0) })
+        ], poll: { request in
+            if request.url?.query?.contains("lastMessageId=2") == true {
+                try await Task.sleep(for: .seconds(90))
+                throw URLError(.timedOut)
+            }
+            return try await queue.send(request)
+        })
         let slot = GitHubJobDispatch.Slot(mac: UUID(), number: 1)
-        let waiting = Task { try await dispatch.offer(slot, pinned: nil) { _ in } }
+        let waiting = Task {
+            if !initiallyIdle { try await waitUntil { await queue.requests.count >= 4 } }
+            return try await dispatch.offer(slot, pinned: nil) { _ in }
+        }
         defer { waiting.cancel() }
-        try await waitUntil { dispatch.capacity(for: 1) == 1 }
+        if initiallyIdle { try await waitUntil { dispatch.capacity(for: 1) == 1 } }
         let listener = Task { try await intake.set.listen(for: dispatch, trace: intake.trace, authorize: { nil }) }
         defer { listener.cancel() }
+        try await waitUntil { await queue.requests.count >= 4 }
+        let body = try #require(await transport.requests.first { $0.url?.lastPathComponent == "acquirejobs" }?.httpBody)
+        #expect(try JSONDecoder().decode([Int].self, from: body) == [77, 78])
+        #expect(await queue.requests.first?.value(forHTTPHeaderField: "X-ScaleSetMaxCapacity") == (initiallyIdle ? "1" : "0"))
         let job = try await waiting.value
         #expect(job.runnerID == 9)
         let requests = await transport.requests
         #expect(requests.suffix(2).map { $0.url?.lastPathComponent } == ["acquirejobs", "generatejitconfig"])
-        try await waitUntil { await queue.requests.count >= 4 }
         #expect(await queue.requests.prefix(4).map(\.httpMethod) == ["GET", "DELETE", "GET", "DELETE"])
         listener.cancel()
         _ = await listener.result
+    }
+
+    @MainActor @Test(.timeLimit(.minutes(1)))
+    func managerLeavesTheOfferUnacknowledgedWhenAcquisitionFails() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let queue = GitHubTestTransport([
+            .init(path: "/queue", body: #"{"messageId":1,"statistics":{"totalAssignedJobs":0},"body":"[{\"messageType\":\"JobAvailable\",\"runnerRequestId\":77}]"}"#)
+        ])
+        let (intake, _) = try await publicIntake(1, at: root, runners: [], after: [
+            .init(path: "/_apis/runtime/runnerscalesets/1/acquirejobs", body: "", status: 503)
+        ], poll: { try await queue.send($0) })
+        let dispatch = GitHubJobDispatch()
+        await #expect(throws: GitHubError.self) {
+            try await intake.set.listen(for: dispatch, trace: intake.trace, authorize: { nil })
+        }
+        #expect(await queue.requests.map(\.httpMethod) == ["GET"])
     }
 
     @MainActor @Test(.timeLimit(.minutes(1)))

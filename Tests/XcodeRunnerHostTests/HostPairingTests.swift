@@ -4316,6 +4316,61 @@ struct HostPairingTests {
     }
 
     @available(macOS 27, *)
+    @Test func disabledPublicVMSlotRetriesItsFinishAndFreesDemandForAnotherMac() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let host = managedMac(at: root)
+        let runner = managedMac(at: root.appending(path: "Runner"))
+        let mac = try await pair(host.managedMacs, with: runner.management)
+        defer {
+            await host.managedMacs.shutDown()
+            await runner.management.shutDown()
+        }
+        let key = try mac.pairing.managerKey
+        let (server, endpoint) = try await listener(key: key) { request, reply, next in
+            try await host.managedMacs.answerPackageRequest(request, from: mac.pairing, reply: reply, next: next)
+        }
+        defer { server.cancel() }
+        let dispatch = host.github.dispatch
+        let set = "/_apis/runtime/runnerscalesets/1"
+        let (intake, transport) = try await publicIntake(1, at: root, runners: [9], assigned: 1, after: [
+            .init(path: set, body: #"{"statistics":{"totalAssignedJobs":1}}"#),
+            .init(path: set + "/generatejitconfig", body: #"{"encodedJITConfig":"next","runner":{"id":10}}"#)
+        ])
+        dispatch.open(intake)
+        let controls = PublicRunnerControls(installation: runner.installation)
+        controls.hostedCount = 2
+        let slot = PublicVMSlot(2, controls: controls)
+        defer { await slot.finishRetirements() }
+        let first = GitHubJobDispatch.Slot(mac: mac.id, number: slot.number)
+        let job = try await dispatch.offer(first, pinned: nil) { _ in }
+        let failure = "The guest Actions listener ended with status 4."
+        var attempts = 0
+        await #expect(throws: HostLinkError.timedOut) {
+            try await slot.reportFinish(id: job.id, error: failure) { request in
+                attempts += 1
+                if attempts == 1 { throw HostLinkError.timedOut }
+                return try await HostLink.send(request, to: endpoint, key: key, identity: "listener")
+            }
+        }
+        controls.hostedCount = 1
+        #expect(slot.draining)
+        let body = #"[{"messageType":"JobAssigned","runnerRequestId":78}]"#
+        let events = try JSONDecoder().decode([GitHubRunnerScaleSet.Offer].self, from: Data(body.utf8))
+        try dispatch.receive(events, statistics: .init(totalAssignedJobs: 1, totalAvailableJobs: 0), pollID: UUID(), in: intake)
+        let second = GitHubJobDispatch.Slot(mac: UUID(), number: 1)
+        let waiting = Task { try await dispatch.offer(second, pinned: nil) { _ in } }
+        defer { waiting.cancel() }
+        try await waitUntil { dispatch.capacity(for: 1) == 2 }
+        try await waitUntil { attempts == 2 }
+        let next = try await waiting.value
+        #expect(next.repositoryID == 1 && next.runnerID == 10)
+        #expect(dispatch.plan([], for: mac.id).errors[1] == failure)
+        #expect(dispatch.capacity(for: 1) == 1)
+        #expect(await transport.requests.contains { $0.httpMethod == "DELETE" && $0.url?.path.hasSuffix("agents/9") == true })
+    }
+
+    @available(macOS 27, *)
     @Test func publicVMRetiresLegacyRegistrationsEvenForSelectedRepositories() async throws {
         let installation = HostInstallation(homeDirectory: .temporaryDirectory.appending(path: UUID().uuidString))
         let controls = PublicRunnerControls(installation: installation)

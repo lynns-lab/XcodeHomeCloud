@@ -1246,11 +1246,17 @@ extension GitHubHostSettings {
     private enum PublicScaleSetOperation { case listen, remove }
 
     private var publicScaleSetOperations: [Int: PublicScaleSetOperation] {
-        guard management?.manager == nil, account != nil, configurationReadError == nil else { return [:] }
+        guard let management, management.manager == nil, account != nil, configurationReadError == nil else { return [:] }
         var operations: [Int: PublicScaleSetOperation] = [:]
         for repository in selectedPublicRepositories { operations[repository.id] = .listen }
-        let unlinked = dispatch.idleScaleSets.subtracting(savedRepositoryIDs)
-        for repository in repositories where unlinked.contains(repository.id) { operations[repository.id] = .remove }
+        let registered = dispatch.idleScaleSets
+        let linked = savedRepositoryIDs
+        for repository in repositories where !linked.contains(repository.id) {
+            if let name = registered[repository.id],
+               name == PublicRunnerStatus.scaleSetName(manager: management.hostID, repositoryID: repository.id) {
+                operations[repository.id] = .remove
+            }
+        }
         return operations
     }
 
@@ -1282,15 +1288,19 @@ extension GitHubHostSettings {
     }
 
     private func managePublicScaleSet(in id: Int, operation: PublicScaleSetOperation, timeline: GitHubJobTimeline) async {
-        let name = "xhr-public-manager-\(id)"
-        let trace = GitHubJobTimeline.Context(timeline: timeline, repositoryID: id, workload: .macOS, listener: .init(name: name))
+        guard let management else { return }
         while !Task.isCancelled {
+            var trace: GitHubJobTimeline.Context?
             do {
+                try management.prepareLocalSubmission()
+                let name = PublicRunnerStatus.scaleSetName(manager: management.hostID, repositoryID: id)
                 if operation == .remove {
                     try await removePublicScaleSet(name, repositoryID: id)
-                    try dispatch.updateScaleSetRegistration(for: id, registered: false)
+                    try dispatch.updateScaleSetRegistration(for: id, name: nil)
                     return
                 }
+                let context = GitHubJobTimeline.Context(timeline: timeline, repositoryID: id, workload: .macOS, listener: .init(name: name))
+                trace = context
                 let grant = try await publicGrant(id)
                 let set = try await GitHubRunnerScaleSet.connect(
                     grant: grant, name: name, labels: ["self-hosted", "macOS", "ARM64", PublicRunnerStatus.label],
@@ -1298,8 +1308,8 @@ extension GitHubHostSettings {
                     renewGrant: { try await self.publicGrant(id) }, serviceOwned: true, transport: client.transport
                 )
                 do {
-                    try dispatch.updateScaleSetRegistration(for: id, registered: true)
-                    try await set.listen(for: dispatch, trace: trace) {
+                    try dispatch.updateScaleSetRegistration(for: id, name: name)
+                    try await set.listen(for: dispatch, trace: context) {
                         try await self.publicJobPolicy(id, ownerID: grant.ownerID)
                     }
                 } catch {
@@ -1311,7 +1321,7 @@ extension GitHubHostSettings {
             } catch {
                 if Task.isCancelled && (error is CancellationError || (error as? URLError)?.code == .cancelled) { return }
                 dispatch.errors[id] = error.localizedDescription
-                if operation == .listen { trace.record(.listenerUnavailable) }
+                trace?.record(.listenerUnavailable)
                 FileHandle.standardError.write(Data("Public repository \(id): \(error.localizedDescription)\n".utf8))
                 do { try await Task.sleep(for: .seconds(60)) } catch { return }
             }

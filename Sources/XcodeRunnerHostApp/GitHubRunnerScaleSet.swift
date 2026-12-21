@@ -373,19 +373,13 @@ package struct GitHubRunnerScaleSet: Sendable {
             let message = result.message
             let body = message.body ?? ""
             let events = body.isEmpty ? [] : try JSONDecoder().decode([Offer].self, from: Data(body.utf8))
+            // GitHub can offer work while all VMs are busy. Only the assignment count requests runners.
+            let available = events.filter { $0.messageType == "JobAvailable" }.compactMap(\.runnerRequestId)
+            if !available.isEmpty { _ = try await acquire(available) }
             var statistics = message.statistics
             if statistics == nil { statistics = try await currentStatistics() }
             guard let statistics else { throw GitHubError.invalidResponse }
             try dispatch.receive(events, statistics: statistics, pollID: result.pollID, in: intake)
-            // JobAvailable requires an explicit acquisition. Only subsequent statistics request a runner.
-            var acquired = 0
-            for event in events where event.messageType == "JobAvailable" {
-                guard let request = event.runnerRequestId else { continue }
-                let reserved = acquired
-                if try await acquire(request, stopped: { dispatch.available(for: trace.repositoryID) <= reserved }) {
-                    acquired += 1
-                }
-            }
             try await acknowledge(message.messageId)
             last = message.messageId
         }
@@ -980,14 +974,18 @@ package struct GitHubRunnerScaleSet: Sendable {
     }
 
     func acquire(_ job: Int64, stopped: @MainActor @Sendable () -> Bool) async throws -> Bool {
-        let jobs: Listing<Int64> = try await queue.perform { session in
+        try await acquire([job], stopped: stopped).contains(job)
+    }
+
+    private func acquire(_ jobs: [Int64], stopped: @MainActor @Sendable () -> Bool = { false }) async throws -> [Int64] {
+        let acquired: Listing<Int64> = try await queue.perform { session in
             // A 401 can suspend the attempt for credential renewal. A pause takes effect before the retry.
             guard await !stopped() else { return Listing(value: []) }
             return try await Self.json(Self.versioned(endpoint.appending(path: "acquirejobs")), method: "POST",
                 authorization: "Bearer " + session.messageQueueAccessToken,
-                body: JSONEncoder().encode([job]), transport: transport)
+                body: JSONEncoder().encode(jobs), transport: transport)
         }
-        return jobs.value.contains(job)
+        return acquired.value
     }
 
     func configuration(name: String, workFolder: String) async throws -> JIT {

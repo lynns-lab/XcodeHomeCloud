@@ -336,7 +336,13 @@ struct GitHubHostSettingsTests {
         ]
     }
 
-    @Test func managerListensOncePerPublicRepositoryAndClosesItsSession() async throws {
+    @Test func managersListenToTheSamePublicRepositoryWithDistinctNames() async throws {
+        let first = try await publicListenerName()
+        let second = try await publicListenerName()
+        #expect(first != second)
+    }
+
+    private func publicListenerName() async throws -> String {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let sets = "/_apis/runtime/runnerscalesets"
@@ -345,6 +351,9 @@ struct GitHubHostSettingsTests {
             .init(path: "/queue", body: "", status: 202, beforeReply: { try? await Task.sleep(for: .seconds(60)) }),
             .init(path: sets + "/73/sessions/" + session.uuidString, body: "")
         ])
+        let store = MemorySecretStore()
+        let management = HostManagement(store: store, name: "Manager", advertises: false)
+        model.management = management
         let listener = Task { await model.listenForPublicJobs(timeline: GitHubJobTimeline(logsDirectory: root)) }
         defer { listener.cancel() }
         try await waitUntil { await transport.requests.last?.url?.path == "/queue" }
@@ -353,7 +362,10 @@ struct GitHubHostSettingsTests {
         #expect(definitions.count == 1)
         let body = try #require(definitions.first?.httpBody)
         let definition = try #require(try JSONSerialization.jsonObject(with: body) as? [String: Any])
-        #expect(definition["name"] as? String == "xhr-public-manager-1")
+        let name = try #require(definition["name"] as? String)
+        #expect(name == "xhr-public-manager-\(management.hostID.uuidString.lowercased())-1")
+        let installation = HostInstallation(homeDirectory: root)
+        #expect(FileManager.default.fileExists(atPath: installation.hostRoot.appending(path: "\(name).json").path))
         let labels = try #require(definition["labels"] as? [[String: String]])
         #expect(Set(labels.compactMap { $0["name"] }) == ["self-hosted", "macOS", "ARM64", PublicRunnerStatus.label])
         #expect(requests.last?.value(forHTTPHeaderField: "X-ScaleSetMaxCapacity") == "0")
@@ -362,6 +374,9 @@ struct GitHubHostSettingsTests {
         await listener.value
         #expect(await transport.requests.last?.httpMethod == "DELETE")
         #expect(model.publicPlan(for: UUID()).listening.isEmpty)
+        let restarted = HostManagement(store: store, name: "Manager", advertises: false)
+        #expect(restarted.hostID == management.hostID)
+        return name
     }
 
     @Test func managerRemovesTheDeselectedScaleSetAfterTheLastGuestAndRetriesAfterRestart() async throws {
@@ -389,6 +404,8 @@ struct GitHubHostSettingsTests {
             try await Task.sleep(for: .seconds(90))
             throw URLError(.timedOut)
         })
+        let management = HostManagement(store: MemorySecretStore(), name: "Manager", advertises: false)
+        model.management = management
         let timeline = GitHubJobTimeline(logsDirectory: root)
         let listener = Task { await model.listenForPublicJobs(timeline: timeline) }
         defer { listener.cancel() }
@@ -408,14 +425,17 @@ struct GitHubHostSettingsTests {
         let installation = HostInstallation(homeDirectory: root)
         let pending = GitHubJobDispatch()
         try pending.restore(in: installation.hostRoot)
-        #expect(pending.idleScaleSets == [1])
+        let name = "xhr-public-manager-\(management.hostID.uuidString.lowercased())-1"
+        #expect(pending.idleScaleSets == [1: name])
         let restarted = Task { await model.listenForPublicJobs(timeline: timeline) }
         defer { restarted.cancel() }
         try await waitUntil { model.dispatch.idleScaleSets.isEmpty }
         let requests = await transport.requests
         let deletions = requests.filter { $0.httpMethod == "DELETE" }
         #expect(deletions.map { $0.url?.path } == [close, agents + "/9", agents + "/10", sets + "/73", sets + "/73"])
-        #expect(requests.dropLast().last?.url?.query?.contains("name=xhr-public-manager-1") == true)
+        let lookups = requests.filter { $0.httpMethod == "GET" && $0.url?.path == sets }
+        #expect(lookups.count == 3)
+        #expect(lookups.allSatisfy { $0.url?.query?.contains("name=\(name)") == true })
         restarted.cancel()
         await restarted.value
         let cleaned = GitHubJobDispatch()

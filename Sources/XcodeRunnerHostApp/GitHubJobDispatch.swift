@@ -130,16 +130,17 @@ final class GitHubJobDispatch {
     private struct Registry: Codable {
         let running: [Slot: Registration]
         let removals: [Int: Set<Int>]
-        let scaleSets: Set<Int>?
+        let scaleSets: [Int: String]
     }
 
     private var registrations: URL?
     private var removals: [Int: Set<Int>] = [:]
-    private var scaleSets: Set<Int> = []
+    private var scaleSets: [Int: String] = [:]
 
     // GitHub can finish the job before the guest exits and its runner is removed.
-    var idleScaleSets: Set<Int> {
-        scaleSets.subtracting(active.values.map(\.repository))
+    var idleScaleSets: [Int: String] {
+        let busy = Set(active.values.map(\.repository))
+        return scaleSets.filter { !busy.contains($0.key) }
     }
 
     func restore(in root: URL) throws {
@@ -148,19 +149,20 @@ final class GitHubJobDispatch {
             let saved = try JSONDecoder().decode(Registry.self, from: Data(contentsOf: file))
             active = saved.running.mapValues(Reservation.init)
             removals = saved.removals
-            scaleSets = saved.scaleSets ?? Set(saved.running.values.map(\.repository)).union(saved.removals.keys)
+            scaleSets = saved.scaleSets
         } catch CocoaError.fileReadNoSuchFile {}
         registrations = file
     }
 
-    func updateScaleSetRegistration(for id: Int, registered: Bool) throws {
-        guard scaleSets.contains(id) != registered else { return }
-        let updated = registered ? scaleSets.union([id]) : scaleSets.subtracting([id])
+    func updateScaleSetRegistration(for id: Int, name: String?) throws {
+        guard scaleSets[id] != name else { return }
+        var updated = scaleSets
+        updated[id] = name
         try saveRegistrations(scaleSets: updated)
         scaleSets = updated
     }
 
-    private func saveRegistrations(scaleSets: Set<Int>? = nil) throws {
+    private func saveRegistrations(scaleSets: [Int: String]? = nil) throws {
         guard let registrations else { return }
         let running = active.compactMapValues { run in
             run.runner.map { Registration(id: run.id, repository: run.repository, runner: $0, completed: run.completed) }
@@ -209,7 +211,7 @@ final class GitHubJobDispatch {
         active.values.count { $0.repository == id && !$0.completed }
     }
 
-    func available(for id: Int) -> Int {
+    private func available(for id: Int) -> Int {
         waiting.count { $0.accepts(id) }
     }
 

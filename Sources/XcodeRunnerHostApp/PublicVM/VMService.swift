@@ -161,6 +161,7 @@ final class PublicRunnerControls {
     }
 
     private(set) var retirements: [Int: Task<Void, Never>] = [:]
+    private var finishRetry: Task<Void, Never>?
 
     func reconcile(retire: @escaping @MainActor (Int) async throws -> Void) {
         // Even a still-selected repository now uses the manager's scale set.
@@ -178,7 +179,31 @@ final class PublicRunnerControls {
     }
 
     func finishRetirements() async {
+        finishRetry?.cancel()
+        await finishRetry?.value
         for task in retirements.values { await task.value }
+    }
+
+    func reportFinish(id: UUID, error: String?, send: @escaping @MainActor (HostLinkRequest) async throws -> HostLinkReply) async throws {
+        // A new job on this slot means the manager already released its previous reservation.
+        finishRetry?.cancel()
+        let request = HostLinkRequest.publicVMFinished(slot: number, id: id, error: error)
+        func notify() async throws {
+            let reply = try await send(request)
+            if case .refused(let reason) = reply { throw HostSettingsError(reason) }
+            guard case .completed = reply else { throw HostLinkError.unexpectedReply }
+        }
+        do { try await notify() }
+        catch {
+            // The slot can be paused or disabled before it ever offers another guest.
+            finishRetry = Task {
+                while !Task.isCancelled {
+                    do { try await Task.sleep(for: PairedMacs.settingsInterval) } catch { return }
+                    if (try? await notify()) != nil { return }
+                }
+            }
+            throw error
+        }
     }
 
     func waitForJob(on wire: VMWire, at location: GitHubJobDispatch.Slot, manager: HostPairing?) async throws -> PublicVMJob? {
@@ -621,12 +646,9 @@ extension VMImage {
                                 if let result { throw result }
                             } cleanup: {
                                 if let manager {
-                                    let reply = try await manager.sendToManager(
-                                        .publicVMFinished(slot: slot.number, id: job.id, error: result?.localizedDescription),
-                                        timeout: PairedMacs.changeTimeout
-                                    )
-                                    if case .refused(let reason) = reply { throw HostSettingsError(reason) }
-                                    guard case .completed = reply else { throw HostLinkError.unexpectedReply }
+                                    try await slot.reportFinish(id: job.id, error: result?.localizedDescription) {
+                                        try await manager.sendToManager($0, timeout: PairedMacs.changeTimeout)
+                                    }
                                 } else if let settings {
                                     try await settings.github.dispatch.finish(location, id: job.id, error: result?.localizedDescription)
                                 }
