@@ -764,6 +764,46 @@ struct GitHubHostSettingsTests {
         await #expect(throws: HostSettingsError.self) { _ = try await accepted() }
     }
 
+    @Test func workflowSummaryKeepsArtifactCountWhenAttemptLogsAreUnavailable() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let path = "/repositories/1/actions/runs/42"
+        let attempt = ActionAttempt(run: 42, number: 2)
+        var now = ContinuousClock.now
+        let (model, transport) = try await actionsHost(at: root, replies: [
+            .init(path: path + "/attempts/2", body: #"{"status":"completed","conclusion":"failure","run_attempt":2}"#),
+            .init(path: path + "/attempts/2/jobs", body: #"{"jobs":[]}"#),
+            .init(path: path + "/artifacts", body: #"{"total_count":12}"#),
+            .init(path: path + "/attempts/2/logs", body: "expired", status: 404),
+            .init(path: path + "/artifacts", body: #"{"total_count":11}"#),
+            .init(path: path + "/attempts/2/logs", body: "expired", status: 404),
+            .init(path: path + "/artifacts", body: "access denied", status: 403)
+        ], now: { now })
+        guard case .refused = await model.actionSummary(in: 2, attempt: attempt) else { throw HostLinkError.unexpectedReply }
+        let details = ActionDetails()
+        let run = action(42, attempt: 2, conclusion: "failure")
+        await details.watch(attempt: 2) { _ in await model.actions(in: 1, attempt: attempt) }
+        await details.loadSummary(for: run) { requested in
+            guard case .actionSummary(let summary) = await model.actionSummary(in: 1, attempt: requested) else {
+                throw HostLinkError.unexpectedReply
+            }
+            return summary
+        }
+        #expect(details.summary == ActionSummary(artifacts: 12, logsUnavailable: true))
+        #expect(details.failure == nil && details.jobs?.isEmpty == true)
+        #expect(await transport.requests.compactMap { $0.url?.path }.suffix(2) == [path + "/artifacts", path + "/attempts/2/logs"])
+        now += .seconds(31)
+        guard case .actionSummary(let refreshed) = await model.actionSummary(in: 1, attempt: attempt) else {
+            throw HostLinkError.unexpectedReply
+        }
+        #expect(refreshed.artifacts == 11)
+        now += .seconds(31)
+        guard case .refused = await model.actionSummary(in: 1, attempt: attempt) else { throw HostLinkError.unexpectedReply }
+        guard case .refused = await model.actionSummary(in: 1, attempt: attempt) else { throw HostLinkError.unexpectedReply }
+        _ = details.listChanged(from: run, to: action(42, attempt: 3))
+        #expect(details.summary == nil)
+    }
+
     @Test func actionsUsesTheSavedRepositoryAndSelectedAttempt() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -1060,6 +1100,16 @@ struct GitHubHostSettingsTests {
         let finished = action(7, attempt: nil, conclusion: "success")
         let rerun = action(7, attempt: nil)
         await details.watch { _ in .actionJobs([], status: "completed", conclusion: "success") }
+        await details.loadSummary(for: finished) { _ in ActionSummary(artifacts: 2) }
+        #expect(details.summary?.artifacts == 2)
+        var completedAgain = finished
+        completedAgain.runStartedAt = .now
+        #expect(details.listChanged(from: finished, to: completedAgain))
+        #expect(details.summary == nil)
+        await details.watch { _ in .actionJobs([], status: "completed", conclusion: "success") }
+        await details.loadSummary(for: completedAgain) { _ in ActionSummary(artifacts: 1) }
+        await details.watch { _ in .actionJobs([], status: "in_progress") }
+        #expect(details.summary == nil)
         #expect(!details.listChanged(from: finished, to: action(7, attempt: nil, conclusion: "success", title: "CI")))
         if details.listChanged(from: finished, to: rerun) {
             #expect(details.jobs == nil)
@@ -1070,6 +1120,19 @@ struct GitHubHostSettingsTests {
             }
         }
         #expect(details.status(fallback: .init(status: "completed", conclusion: "success")).state == .running)
+        completedAgain.runStartedAt = completedAgain.runStartedAt?.addingTimeInterval(10)
+        var reads = 0
+        await details.watch(sleepUntil: { _ in }) { _ in
+            reads += 1
+            if reads == 1 { return .actionJobs([], status: "in_progress", refreshAfter: 10) }
+            if reads == 2 {
+                #expect(!details.listChanged(from: rerun, to: completedAgain))
+                return .actionJobs([], status: "completed", conclusion: "failure")
+            }
+            return .actionJobs([], status: "completed", conclusion: "success")
+        }
+        #expect(reads == 3)
+        #expect(details.status(fallback: .init(status: "in_progress", conclusion: nil)).state == .succeeded)
     }
 
     @Test(arguments: [1, 2])
@@ -1243,16 +1306,19 @@ struct GitHubHostSettingsTests {
 
     @Test func actionRunDetailsNameTheActorExceptForScheduledRuns() {
         var push = action(7, branch: "main", event: "push")
-        #expect(push.origin == "Triggered via push · main")
+        #expect(push.origin == "Push · main")
         push.actor = .init(login: "author")
-        #expect(push.origin == "Triggered via push by author · main")
+        #expect(push.origin == "Push · author · main")
         var manual = action(8, branch: "release", event: "workflow_dispatch")
         #expect(manual.origin == "Manually run · release")
         manual.actor = push.actor
-        #expect(manual.origin == "Manually run by author · release")
+        #expect(manual.origin == "Manually run · author · release")
         var scheduled = action(9, branch: "main", event: "schedule")
         scheduled.actor = push.actor
         #expect(scheduled.origin == "Scheduled · main")
+        var rerun = action(10, attempt: 2, branch: "main")
+        rerun.actor = push.actor
+        #expect(rerun.origin == "Re-run · main")
     }
 
     @MainActor private final class ActionReads {

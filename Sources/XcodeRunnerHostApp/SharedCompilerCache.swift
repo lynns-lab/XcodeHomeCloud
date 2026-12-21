@@ -411,9 +411,9 @@ final class SharedCompilerCache {
     init(manager: HostPairing) { dedicatedManager = manager }
     func attach(_ storage: HostInstallation.Storage) { store = CompilerStore(storage: storage) }
 
-    func cleanIfNeeded() async {
+    func cleanIfNeeded(continuing: Bool) async {
         guard let settings, settings.management.manager == nil, let store else { return }
-        do { try await store.cleanIfNeeded() }
+        do { try await store.cleanIfNeeded(continuing: continuing) }
         catch is CancellationError { }
         catch { Self.log.notice("Could not check free space for the shared compiler cache.") }
     }

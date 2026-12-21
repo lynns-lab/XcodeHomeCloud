@@ -388,6 +388,25 @@ final class HostManagement {
                             return
                         }
                         try await reply(settings.github.actions(in: repository, attempt: attempt))
+                    case .actionSummary(let repository, let attempt):
+                        guard role == .dashboard, let settings = await self.settings else {
+                            try await reply(.refused("You need dashboard access to view GitHub Actions."))
+                            return
+                        }
+                        try await withThrowingTaskGroup(of: Void.self) { group in
+                            group.addTask {
+                                let summary = await settings.github.actionSummary(in: repository, attempt: attempt)
+                                try Task.checkCancellation()
+                                try await reply(summary)
+                            }
+                            group.addTask {
+                                _ = try await next()
+                                throw HostLinkError.unexpectedReply
+                            }
+                            // Send the reply before cancelling the read, which closes this connection.
+                            defer { group.cancelAll() }
+                            _ = try await group.next()
+                        }
                     case .archiveChunk:
                         try await reply(.refused("Start an archive first."))
                     case .buildArchive(let job):

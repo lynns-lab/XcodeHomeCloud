@@ -39,7 +39,12 @@ enum HostPreview {
 
     static func actionDetails() -> ActionDetails {
         let details = ActionDetails()
-        Task { await details.watch(attempt: actionRun.run.runAttempt) { _ in actionJobs } }
+        Task {
+            await details.watch(attempt: actionRun.run.runAttempt) { _ in actionJobs }
+            await details.loadSummary(for: actionRun.run) { _ in
+                ActionSummary(artifacts: 1, cache: .init(hits: 243, cacheableTasks: 268))
+            }
+        }
         return details
     }
 

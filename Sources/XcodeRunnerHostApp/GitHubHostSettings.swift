@@ -85,10 +85,14 @@ final class GitHubHostSettings {
         }
     }
 
-    private final class ActionRead {
+    @MainActor private final class ActionRead {
         var cached: CachedActions?
         var task: Task<HostLinkReply, Never>?
+        var summary: (attempt: Int?, task: Task<ActionSummary, Never>, viewers: Int)?
+        var measurement: (attempt: Int, cache: CompilationCacheUsage?)?
+        var artifacts: (count: Int, checked: ContinuousClock.Instant)?
     }
+    @ObservationIgnored private var logDownload: Task<CompilationCacheUsage?, Error>?
     @ObservationIgnored private var actionReads: [ActionKey: ActionRead] = [:]
 
     private struct WorkflowKey: Hashable {
@@ -925,6 +929,107 @@ final class GitHubHostSettings {
         return reply
     }
 
+    // Only the selected, completed attempt needs its logs. Keep the result with
+    // the jobs, so opening the same run on another dashboard shares the download.
+    func actionSummary(in repository: Int, attempt: ActionAttempt) async -> HostLinkReply {
+        let key = ActionKey(repository: repository, attempt: attempt)
+        guard management?.manager == nil, !isShuttingDown, let accountID = account?.id,
+              configuration.repositories.contains(where: { $0.id == repository }),
+              let read = actionReads[key], case .jobs(_, let state, _) = read.cached?.snapshot,
+              state.contents.status == "completed" else {
+            return .refused("Open a completed run in a selected repository.")
+        }
+        let number = attempt.number ?? state.contents.runAttempt
+        let task: Task<ActionSummary, Never>
+        if let pending = read.summary, pending.attempt == number {
+            task = pending.task
+            read.summary?.viewers += 1
+        } else {
+            read.summary?.task.cancel()
+            let quota = quota(for: accountID)
+            let measurement = read.measurement
+            let artifacts = read.artifacts
+            task = Task {
+                var result = ActionSummary()
+                if let artifacts, artifacts.checked.duration(to: queueNow()) < .seconds(30) {
+                    result.artifacts = artifacts.count
+                } else {
+                    do {
+                        result.artifacts = try await authenticated { token in
+                            try await client.artifactCount(in: repository, run: attempt.run, accessToken: token, quota: quota)
+                        }
+                        if let count = result.artifacts, !Task.isCancelled { read.artifacts = (count, queueNow()) }
+                    } catch {
+                        if await summaryAccessLost(error, key: key, read: read, readingLogs: false) { return result }
+                    }
+                }
+                guard let number else {
+                    result.logsUnavailable = true
+                    return result
+                }
+                if let measurement, measurement.attempt == number {
+                    result.cache = measurement.cache
+                    return result
+                }
+                // Serialize archive processing separately from status reads. Request
+                // the short-lived URL only after the previous archive has closed.
+                let download = Task { [previous = logDownload] in
+                    _ = await previous?.result
+                    try Task.checkCancellation()
+                    return try await authenticated { token in
+                        try await client.cacheUsage(in: repository, run: attempt.run, attempt: number, accessToken: token, quota: quota)
+                    }
+                }
+                logDownload = download
+                defer { if logDownload == download { logDownload = nil } }
+                do {
+                    result.cache = try await withTaskCancellationHandler {
+                        try await download.value
+                    } onCancel: { download.cancel() }
+                } catch {
+                    _ = await summaryAccessLost(error, key: key, read: read, readingLogs: true)
+                    result.logsUnavailable = true
+                }
+                return result
+            }
+            read.summary = (number, task, 1)
+        }
+        let summary = await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            Task { @MainActor in
+                guard read.summary?.task == task else { return }
+                read.summary?.viewers -= 1
+                if read.summary?.viewers == 0 {
+                    read.summary = nil
+                    task.cancel()
+                    self.trimActionJobs(keeping: key)
+                }
+            }
+        }
+        guard actionReads[key] === read, !task.isCancelled, management?.manager == nil else {
+            return .refused(GitHubError.authenticationChanged.localizedDescription)
+        }
+        if read.summary?.task == task {
+            read.summary = nil
+            if let number, !summary.logsUnavailable { read.measurement = (number, summary.cache) }
+            trimActionJobs(keeping: key)
+        }
+        return .actionSummary(summary)
+    }
+
+    private func summaryAccessLost(_ error: Error, key: ActionKey, read: ActionRead, readingLogs: Bool) async -> Bool {
+        guard actionReads[key] === read, !Task.isCancelled else { return true }
+        // A missing log archive can simply have expired. A missing artifact listing
+        // for the run, like a denied jobs request, invalidates the repository read.
+        if case GitHubError.response(let status, _) = error, status == 403 || (status == 404 && !readingLogs) {
+            clearActionReads { $0 == key.repository }
+            return true
+        }
+        await clearInvalidAccount(after: error)
+        return actionReads[key] !== read
+    }
+
     private func readActions(_ key: ActionKey, read: ActionRead, quota: GitHubClient.QueueQuota, generation: Int) async -> HostLinkReply {
         func current() -> Bool {
             management?.manager == nil && !isShuttingDown && accountGeneration == generation && actionReads[key] === read
@@ -1047,7 +1152,9 @@ final class GitHubHostSettings {
             completedRuns[repository] = nil
         }
         for key in Array(actionReads.keys) where matches(key.repository) {
-            actionReads.removeValue(forKey: key)?.task?.cancel()
+            let read = actionReads.removeValue(forKey: key)
+            read?.task?.cancel()
+            read?.summary?.task.cancel()
         }
         for key in Array(workflowReads.keys) where matches(key.repository) {
             workflowReads.removeValue(forKey: key)?.task.cancel()
@@ -1056,10 +1163,12 @@ final class GitHubHostSettings {
 
     private func trimActionJobs(keeping current: ActionKey) {
         // Keep one run list per selected repository and at most 30 recently checked attempts across all dashboards.
-        let jobs = actionReads.filter { $0.key.attempt != nil && $0.key != current && $0.value.task == nil }
+        let jobs = actionReads.filter { $0.key.attempt != nil && $0.value.cached != nil }
+        guard jobs.count > 30 else { return }
+        let idle = jobs.filter { $0.key != current && $0.value.task == nil && $0.value.summary == nil }
             .compactMapValues { $0.cached?.checked }
-        if jobs.count >= 30, let oldest = jobs.min(by: { $0.value < $1.value }) {
-            actionReads[oldest.key] = nil
+        for entry in idle.sorted(by: { $0.value < $1.value }).prefix(jobs.count - 30) {
+            actionReads[entry.key] = nil
         }
     }
 

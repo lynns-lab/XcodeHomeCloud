@@ -285,7 +285,7 @@ struct HostStorageMigrationTests {
         #expect((originalCacheAttributes[.posixPermissions] as? NSNumber)?.intValue == 0o555)
         let migratedDeletion = migrated.compilationCacheDirectory.appending(path: queued)
         #expect(FileManager.default.fileExists(atPath: migratedDeletion.appending(path: "data").path))
-        try CompilationCacheMaintenance(directory: migrated.compilationCacheDirectory) { _ in }.deleteStaged()
+        try CompilationCacheMaintenance(directory: migrated.compilationCacheDirectory) { _ in }.deleteStaged(now: Date().addingTimeInterval(86_401))
         #expect(!FileManager.default.fileExists(atPath: migratedDeletion.path))
         #expect(FileManager.default.fileExists(atPath: pendingDeletion.appending(path: "data").path))
         let updated = try Data(contentsOf: registration.appending(path: ".runner"))
@@ -314,7 +314,7 @@ struct HostStorageMigrationTests {
         #expect(!FileManager.default.fileExists(atPath: obsolete.path))
         let queue = physicalCache.appending(path: "101/.obsolete-generations")
         #expect(try FileManager.default.contentsOfDirectory(atPath: queue.path).count == 1)
-        try maintenance.deleteStaged()
+        try maintenance.deleteStaged(now: Date().addingTimeInterval(86_401))
         #expect(try FileManager.default.contentsOfDirectory(atPath: queue.path).isEmpty)
 
         let target = try await choose(root.appending(path: "Second"), installation: installation)

@@ -179,7 +179,7 @@ struct GitHubClientTests {
             throw HostLinkError.unexpectedReply
         }
         #expect(previous.map(\.id) == [12])
-        #expect(HostLink.version == 59)
+        #expect(HostLink.version == 60)
     }
 
     @Test func workflowFileUsesTheAttemptCommitAndTheSharedQuota() async throws {
@@ -234,6 +234,7 @@ struct GitHubClientTests {
                    "status":"completed","conclusion":"success","created_at":"2026-01-01T01:00:00Z",
                    "run_started_at":"2026-01-03T01:00:00Z","updated_at":"2026-01-03T01:21:38Z",
                    "actor":{"login":"author"},"triggering_actor":{"login":"maintainer"},
+                   "pull_requests":[{"number":14}], "head_branch":"feature/reader",
                    "html_url":"https://github.com/owner/Project/actions/runs/8"},
                   {"id":7,"run_number":3,"event":"push","head_sha":"def456","created_at":"2026-01-02T01:00:00Z",
                    "run_started_at":"invalid","updated_at":"2026-01-02T01:05:00Z","actor":{"login":"dev"},
@@ -261,6 +262,32 @@ struct GitHubClientTests {
             "2026-01-03T01:21:38Z", "2026-01-02T01:05:00Z", nil, "2026-01-01T00:02:00Z", nil
         ])
         #expect(runs.map { $0.actor?.login } == ["author", "dev", "bot", nil, nil])
+        #expect(runs.first?.origin == "Re-run · maintainer #14 · feature/reader")
+    }
+
+    @Test func workflowCacheCountsEachJobOnceAndWeightsHitsByTaskCount() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let steps = root.appending(path: "Build")
+        try FileManager.default.createDirectory(at: steps, withIntermediateDirectories: true)
+        let app = "2026-12-21T12:43:33.2959720Z note: 8 hits / 8 cacheable tasks (100%)\n"
+        try Data(app.utf8).write(to: root.appending(path: "0_Build.txt"))
+        try Data(app.utf8).write(to: steps.appending(path: "1_Build.txt"))
+        let other = """
+        2026-12-21T12:44:33.2959720Z note: 1 hit / 2 cacheable tasks (50%)
+        2026-12-21T12:44:34.2959720Z note: 0 hits / 0 cacheable tasks (0%)
+        2026-12-21T12:44:35.2959720Z echo 'note: 1 hit / 1 cacheable task (100%)'
+        """
+        try Data((other + "\n").utf8).write(to: root.appending(path: "1_Tests.txt"))
+        let zip = root.appending(path: "logs.zip")
+        let archive = Process()
+        archive.executableURL = URL(filePath: "/usr/bin/zip")
+        archive.currentDirectoryURL = root
+        archive.arguments = ["-q", zip.path, "0_Build.txt", "Build/1_Build.txt", "1_Tests.txt"]
+        try archive.run()
+        archive.waitUntilExit()
+        try #require(archive.terminationStatus == 0)
+        #expect(try await GitHubClient.cacheUsage(inLogs: zip) == CompilationCacheUsage(hits: 9, cacheableTasks: 10))
     }
 
     @Test func actionRunsRemainCompatibleWithPeersWithoutTimingsOrActors() throws {

@@ -58,7 +58,7 @@ struct HostInstallationTests {
         defer { try? FileManager.default.removeItem(at: root) }
         let installation = HostInstallation(homeDirectory: root.appending(path: "Home"))
         let storage = try installation.initializeStorage(at: root.appending(path: "Job data"))
-        let store = CompilerStore(storage: storage) { _ in RunnerStorageSample.lowSpaceBytes }
+        let store = CompilerStore(storage: storage) { _ in CacheVolume(available: 30_000_000_000, total: 100_000_000_000) }
         let scope = CompilerScope(repository: 3, owner: 2, isPublic: true)
         var object = CompilerObject()
         object.blob.data = Data("compiler result".utf8)
@@ -108,7 +108,8 @@ struct HostInstallationTests {
         #expect(!FileManager.default.fileExists(atPath: storage.directory.path))
     }
 
-    @Test func lowSpaceReclaimsOnlyOldSharedRepositoriesUntilSpaceRecovers() async throws {
+    @Test(arguments: [RunnerStorageSample.lowSpaceBytes - 1, Int64(29_999_999_999), Int64(40_000_000_000)])
+    func lowSpaceReclaimsOnlyOldSharedRepositoriesUntilSpaceRecovers(available: Int64) async throws {
         let files = FileManager.default
         let root = URL.temporaryDirectory.appending(component: UUID().uuidString)
         defer { try? files.removeItem(at: root) }
@@ -122,7 +123,10 @@ struct HostInstallationTests {
         let low = Mutex(false)
         let store = CompilerStore(storage: storage) { _ in
             let underPressure = low.withLock { $0 } && FileManager.default.fileExists(atPath: oldDatabase.path)
-            return RunnerStorageSample.lowSpaceBytes - (underPressure ? 1 : 0)
+            if available < RunnerStorageSample.lowSpaceBytes {
+                return CacheVolume(available: underPressure ? available : RunnerStorageSample.lowSpaceBytes, total: 40_000_000_000)
+            }
+            return CacheVolume(available: underPressure ? available : 50_000_000_000, total: 100_000_000_000)
         }
         var object = CompilerObject()
         object.blob.data = Data("compiler output".utf8)
@@ -138,13 +142,24 @@ struct HostInstallationTests {
         #expect(try await store.read(key, in: old) == data)
         #expect(try await store.read(key, in: recent) == data)
         low.withLock { $0 = true }
-        await #expect(throws: POSIXError.self) { try await store.missing([key], in: recent) }
-        await #expect(throws: POSIXError.self) {
-            try await store.commit([key: data], expecting: [key], in: recent)
+        if available < RunnerStorageSample.lowSpaceBytes {
+            await #expect(throws: POSIXError.self) { try await store.missing([key], in: recent) }
+            await #expect(throws: POSIXError.self) {
+                try await store.commit([key: data], expecting: [key], in: recent)
+            }
+        } else {
+            #expect(try await store.missing([key], in: recent).isEmpty)
         }
         try await store.cleanIfNeeded()
         #expect(files.fileExists(atPath: oldDatabase.path))
-        try await store.cleanIfNeeded(at: Date().addingTimeInterval(CompilerStore.batchInterval + 1))
+        try await store.cleanIfNeeded(at: Date().addingTimeInterval(86_390), continuing: true)
+        #expect(files.fileExists(atPath: oldDatabase.path))
+        let next = Date().addingTimeInterval(86_401)
+        try await store.cleanIfNeeded(at: next)
+        if available == 40_000_000_000 {
+            #expect(files.fileExists(atPath: oldDatabase.path))
+            try await store.cleanIfNeeded(at: next, continuing: true)
+        }
         #expect(try await store.read(key, in: old) == nil)
         #expect(try await store.read(key, in: recent) == data)
         #expect(files.fileExists(atPath: local.path))
@@ -165,7 +180,7 @@ struct HostInstallationTests {
             try files.removeItem(at: storage.compilationCacheDirectory)
         }
         try files.createSymbolicLink(at: storage.compilationCacheDirectory, withDestinationURL: cache)
-        let store = CompilerStore(storage: storage) { _ in RunnerStorageSample.lowSpaceBytes }
+        let store = CompilerStore(storage: storage) { _ in CacheVolume(available: 30_000_000_000, total: 100_000_000_000) }
         let scope = CompilerScope(repository: 1, owner: 2, isPublic: true)
         var object = CompilerObject()
         object.blob.data = Data("object".utf8)
@@ -322,6 +337,62 @@ struct HostInstallationTests {
         #expect(uploads.withLock { $0 } == [[key: value, action: complete, output: bytes], [other: value], [key: value], [action: complete]])
     }
 
+    @Test func storageAboveSeventyPercentReclaimsOnlyIdleBuildCachesInAgeOrder() throws {
+        let files = FileManager.default
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? files.removeItem(at: root) }
+        let now = Date()
+        let maintenance = CompilationCacheMaintenance(directory: root)
+        func generation(_ name: String, age: TimeInterval) throws -> URL {
+            let folder = root.appending(path: name)
+            let generation = folder.appending(path: "builtin/v1.1")
+            try files.createDirectory(at: generation, withIntermediateDirectories: true)
+            for marker in ["lock", "v1.validation"] {
+                try Data().write(to: folder.appending(path: "builtin/\(marker)"))
+            }
+            for url in [generation, folder] {
+                try files.setAttributes([.modificationDate: now.addingTimeInterval(-age)], ofItemAtPath: url.path)
+            }
+            return generation
+        }
+        let busy = try generation("remote", age: 95_000)
+        let lease = try #require(try maintenance.beginBuild(in: root.appending(path: "remote")))
+        let old = try generation("101", age: 94_000)
+        let newer = try generation("102", age: 93_000)
+        let recent = try generation("103", age: 86_399)
+        let unrelated = try generation("unknown", age: 95_000)
+        let unmarked = try generation("104", age: 95_000)
+        try files.removeItem(at: unmarked.deletingLastPathComponent().appending(path: "v1.validation"))
+        let full = CacheVolume(available: 299_999_999_999, total: 1_000_000_000_000)
+        let threshold = CacheVolume(available: 300_000_000_000, total: full.total)
+        let recovered = CacheVolume(available: 500_000_000_000, total: full.total)
+        try maintenance.deleteStaged(reclaimIfNeeded: true, volume: { _ in threshold }, now: now)
+        #expect(files.fileExists(atPath: old.path))
+        try maintenance.deleteStaged(reclaimIfNeeded: true, volume: { _ in
+            files.fileExists(atPath: old.path) ? full : recovered
+        }, now: now)
+        #expect(!files.fileExists(atPath: old.path))
+        #expect(files.fileExists(atPath: newer.path))
+        let staged = root.appending(path: "101/.obsolete-generations/\(UUID().uuidString)")
+        try files.createDirectory(at: staged, withIntermediateDirectories: true)
+        try files.setAttributes([.modificationDate: now.addingTimeInterval(-94_000)], ofItemAtPath: staged.path)
+        let moreNeeded = try maintenance.deleteStaged(reclaimIfNeeded: true, volume: { _ in
+            files.fileExists(atPath: staged.path) ? full : threshold
+        }, now: now)
+        #expect(moreNeeded)
+        #expect(!files.fileExists(atPath: newer.path))
+        #expect(files.fileExists(atPath: recent.path))
+        try maintenance.deleteStaged(reclaimIfNeeded: true, volume: { _ in full }, now: now.addingTimeInterval(86_401))
+        #expect(files.fileExists(atPath: busy.path))
+        try files.setAttributes([.modificationDate: now.addingTimeInterval(-100_000)], ofItemAtPath: root.appending(path: "remote").path)
+        lease.finish()
+        try lease.handle.close()
+        try maintenance.deleteStaged(reclaimIfNeeded: true, volume: { _ in full }, now: now)
+        #expect(files.fileExists(atPath: busy.path))
+        #expect(files.fileExists(atPath: unrelated.path))
+        #expect(files.fileExists(atPath: unmarked.path))
+    }
+
     @Test func compilationCacheMaintenancePreservesLiveAndUnrecognizedGenerations() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -371,7 +442,10 @@ struct HostInstallationTests {
         }
 
         // Deletion resumes from disk and doesn't need to open even a CAS with an active reader.
-        try CompilationCacheMaintenance(directory: root) { _ in }.deleteStaged()
+        let deletion = CompilationCacheMaintenance(directory: root) { _ in }
+        try deletion.deleteStaged()
+        #expect(try !files.contentsOfDirectory(atPath: root.appending(path: "101/.obsolete-generations").path).isEmpty)
+        try deletion.deleteStaged(now: Date().addingTimeInterval(86_401))
         for namespace in namespaces {
             let location = root.appending(path: namespace)
             #expect(try files.contentsOfDirectory(atPath: location.appending(path: ".obsolete-generations").path).isEmpty)
@@ -411,10 +485,12 @@ struct HostInstallationTests {
         try Data("retained".utf8).write(to: retained)
         let link = folder.appending(path: "link")
         try files.createSymbolicLink(at: link, withDestinationURL: unrelated)
-        try maintenance.deleteStaged()
+        try maintenance.deleteStaged(now: Date().addingTimeInterval(86_401))
         #expect(messages.withLock { $0.contains { $0.contains("Deletion in 101 failed (2 error") } })
-        #expect(Set(try files.contentsOfDirectory(atPath: folder.path)) == Set(blocked.map(\.lastPathComponent)))
-        for entry in blocked { try #require(chflags(entry.path, 0) == 0) }
+        let pending = try #require(try files.contentsOfDirectory(at: queue, includingPropertiesForKeys: nil).first)
+        let remaining = pending.appending(path: "nested")
+        #expect(Set(try files.contentsOfDirectory(atPath: remaining.path)) == Set(blocked.map(\.lastPathComponent)))
+        for entry in blocked { try #require(chflags(remaining.appending(path: entry.lastPathComponent).path, 0) == 0) }
         try maintenance.deleteStaged()
         #expect(try files.contentsOfDirectory(atPath: queue.path).isEmpty)
         #expect(try String(contentsOf: retained, encoding: .utf8) == "retained")

@@ -140,7 +140,10 @@ public enum RunnerHostApplication {
                         guard let storage, storage.compilationCacheDirectory.path == cache else {
                             throw ValidationError("The active compilation cache changed.")
                         }
-                        try CompilationCacheMaintenance(directory: storage.compilationCacheDirectory, storage: storage).deleteStaged()
+                        let maintenance = CompilationCacheMaintenance(directory: storage.compilationCacheDirectory, storage: storage)
+                        if try maintenance.deleteStaged(reclaimIfNeeded: true) {
+                            try FileHandle.standardOutput.write(contentsOf: Data("continue".utf8))
+                        }
                         Darwin.exit(EXIT_SUCCESS)
                     } catch {
                         CompilationCacheMaintenance.log("Cache deletion helper failed (1 error): \(error.localizedDescription).")
@@ -707,7 +710,6 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
                 }
                 remoteOperationMaintenance = Task {
                     while !Task.isCancelled {
-                        await settings.sharedCompilerCache.cleanIfNeeded()
                         await settings.operations.recoverLeftovers(macOSStorage: settings.mountedJobStorage)
                         await settings.distribution.maintain()
                         do { try await Task.sleep(for: .seconds(300)) } catch { break }
@@ -996,11 +998,12 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
                 let result = try await Subprocess.run(.path(.init(executable.path)),
                     arguments: ["--delete-obsolete-compilation-cache", cache.path, "--parent-process-id", String(getpid()),
                                 "--home-directory", installation.homeDirectory.path],
-                    platformOptions: options, output: .discarded, error: .currentStandardError
+                    platformOptions: options, output: .string(limit: 64), error: .currentStandardError
                 )
                 if !Task.isCancelled, !result.terminationStatus.isSuccess {
                     CompilationCacheMaintenance.log("Cache deletion helper exited with \(result.terminationStatus).")
                 }
+                await settings.sharedCompilerCache.cleanIfNeeded(continuing: result.standardOutput == "continue")
             } catch {
                 if !Task.isCancelled {
                     CompilationCacheMaintenance.log("Could not run cache deletion helper (1 error): \(error.localizedDescription).")

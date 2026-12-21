@@ -5,6 +5,30 @@ import Foundation
 import OSLog
 import Synchronization
 
+package struct CacheVolume: Sendable {
+    package static let minimumIdleTime: TimeInterval = 24 * 60 * 60
+    package let available: Int64
+    package let total: Int64
+
+    package init(available: Int64, total: Int64) {
+        self.available = available
+        self.total = total
+    }
+
+    package static func read(_ directory: URL) throws -> CacheVolume {
+        var folder = directory
+        folder.removeAllCachedResourceValues()
+        let values = try folder.resourceValues(forKeys: [.volumeAvailableCapacityKey, .volumeTotalCapacityKey])
+        guard let available = values.volumeAvailableCapacity, let total = values.volumeTotalCapacity, total > 0 else {
+            throw POSIXError(.EIO)
+        }
+        return CacheVolume(available: Int64(available), total: Int64(total))
+    }
+
+    package var needsCleanup: Bool { Double(available) < Double(total) * 0.30 }
+    package var aboveTarget: Bool { Double(available) < Double(total) * 0.50 }
+}
+
 /// Moves retired builtin LLVM CAS generations to a persistent queue on the same volume.
 package struct CompilationCacheMaintenance: Sendable {
     private static let queueName = ".obsolete-generations"
@@ -62,6 +86,24 @@ package struct CompilationCacheMaintenance: Sendable {
         }
         var iterator = completion.makeAsyncIterator()
         _ = await iterator.next()
+    }
+
+    /// Keep the namespace leased through xcodebuild, including builds that hit every cached task.
+    package func beginBuild(in cache: URL) throws -> (handle: FileHandle, finish: @Sendable () -> Void)? {
+        guard Self.isManagedNamespace(cache.lastPathComponent),
+              Self.physicalDirectory(cache.deletingLastPathComponent()).path == resolvedDirectory.path,
+              let location = try Directory.open(cache.path, allowNonDirectory: false) else { return nil }
+        while flock(location.fd, LOCK_SH) != 0 {
+            if errno != EINTR { throw fileError(cache.lastPathComponent) }
+        }
+        let handle = location.handle
+        let recordUse: @Sendable () -> Void = {
+            if futimens(handle.fileDescriptor, nil) != 0 {
+                report("Could not record compiler cache use: \(fileError(cache.lastPathComponent)).")
+            }
+        }
+        recordUse()
+        return (handle, recordUse)
     }
 
     private static func isManagedNamespace(_ name: String) -> Bool {
@@ -229,20 +271,7 @@ package struct CompilationCacheMaintenance: Sendable {
                     try builtin.withLock("lock", O_SHLOCK) {
                         let obsolete = Self.obsolete(try builtin.directories())
                         guard !obsolete.isEmpty else { return }
-                        let queueName = Self.queueName
-                        if mkdirat(location.fd, queueName, 0o700) != 0, errno != EEXIST {
-                            throw fileError(queueName)
-                        }
-                        guard let queue = try location.open(queueName) else {
-                            throw fileError(queueName, code: ENOTDIR)
-                        }
-                        for name in obsolete {
-                            if renameatx_np(builtin.fd, name, queue.fd, UUID().uuidString, UInt32(RENAME_EXCL)) == 0 {
-                                staged += 1
-                            } else if errno != ENOENT {
-                                failures.append(fileError(name).localizedDescription)
-                            }
-                        }
+                        try stage(obsolete, in: location, builtin: builtin, retiring: true, staged: &staged, failures: &failures)
                     }
                 }
                 return true
@@ -256,36 +285,137 @@ package struct CompilationCacheMaintenance: Sendable {
         }
     }
 
+    private func stage(_ names: [String], in location: Directory, builtin: Directory, retiring: Bool = false,
+                       staged: inout Int, failures: inout [String]) throws {
+        if mkdirat(location.fd, Self.queueName, 0o700) != 0, errno != EEXIST { throw fileError(Self.queueName) }
+        guard let queue = try location.open(Self.queueName, allowNonDirectory: false) else { throw fileError(Self.queueName, code: EINVAL) }
+        for name in names {
+            // Rotation can retire a generation just used by a build. Start its retention period here.
+            if retiring {
+                do {
+                    guard let generation = try builtin.open(name) else { continue }
+                    if futimens(generation.fd, nil) != 0 { throw fileError(name) }
+                } catch {
+                    failures.append(error.localizedDescription)
+                    continue
+                }
+            }
+            if renameatx_np(builtin.fd, name, queue.fd, UUID().uuidString, UInt32(RENAME_EXCL)) == 0 { staged += 1 }
+            else if errno != ENOENT { failures.append(fileError(name).localizedDescription) }
+        }
+    }
+
     /// The service calls this in its deletion helper, which can be interrupted between or during removals.
-    package func deleteStaged() throws {
+    /// Returns true if the manager should continue the same cleanup pass in the shared store.
+    @discardableResult
+    package func deleteStaged(reclaimIfNeeded: Bool = false,
+                              volume: (URL) throws -> CacheVolume = CacheVolume.read, now: Date = .now) throws -> Bool {
         try storage?.checkSelectedVolume()
-        guard let root = try Directory.open(resolvedDirectory.path) else { return }
+        guard let root = try Directory.open(resolvedDirectory.path) else { return false }
         do {
-            try root.withDirectoryLock(LOCK_SH | LOCK_NB) {
+            return try root.withDirectoryLock(LOCK_SH | LOCK_NB) {
                 try root.withLock(Self.deleteLock, O_EXLOCK) {
-                    for namespace in try root.directories().filter(Self.isManagedNamespace) {
+                    let underPressure = try reclaimIfNeeded && volume(resolvedDirectory).needsCleanup
+                    let namespaces = try root.directories().filter(Self.isManagedNamespace)
+                    for namespace in namespaces {
                         do {
                             guard let location = try root.open(namespace),
                                   let queue = try location.open(Self.queueName, allowNonDirectory: false) else { continue }
-                            try delete(in: queue, namespace: namespace)
+                            try delete(in: queue, namespace: namespace, now: now)
                         } catch {
                             report("Deletion in \(namespace) failed (1 error): \(error.localizedDescription).")
                         }
                     }
+                    guard underPressure, try volume(resolvedDirectory).aboveTarget else { return false }
+                    try reclaim(namespaces, in: root, volume: volume, now: now)
+                    return try volume(resolvedDirectory).aboveTarget
                 }
             }
         } catch LockBusy.busy {
             report("Deletion deferred (1 cache root with a busy delete lock).")
+            return false
         }
     }
 
-    private func delete(in queue: Directory, namespace: String) throws {
+    private func reclaim(_ namespaces: [String], in root: Directory,
+                         volume: (URL) throws -> CacheVolume, now: Date) throws {
+        // Do not discard a cache between two steps of a job. Existing generations
+        // may have been written more recently than the namespace was created.
+        let cutoff = now.addingTimeInterval(-CacheVolume.minimumIdleTime)
+        func lastUse(_ location: Directory, _ builtin: Directory) throws -> Date? {
+            for name in ["v1.validation", "lock"] {
+                var info = stat()
+                if fstatat(builtin.fd, name, &info, AT_SYMLINK_NOFOLLOW) != 0 {
+                    if errno == ENOENT { return nil }
+                    throw fileError(name)
+                }
+                guard info.st_mode & S_IFMT == S_IFREG else { return nil }
+            }
+            let generations = try builtin.directories().filter(Self.isGeneration)
+            guard !generations.isEmpty else { return nil }
+            var latest = try location.modified()
+            for name in generations {
+                if let generation = try builtin.open(name) {
+                    latest = max(latest, try generation.modified())
+                }
+            }
+            return latest
+        }
+        var candidates: [(name: String, last: Date)] = []
+        for name in namespaces {
+            do {
+                guard let location = try root.open(name), let builtin = try location.open("builtin"),
+                      let last = try lastUse(location, builtin), last <= cutoff else { continue }
+                candidates.append((name, last))
+            } catch { report("Could not inspect compiler cache \(name): \(error.localizedDescription)") }
+        }
+        for (name, _) in candidates.sorted(by: { $0.last < $1.last }) {
+            guard try volume(resolvedDirectory).aboveTarget else { break }
+            do {
+                guard let location = try root.open(name), let builtin = try location.open("builtin") else { continue }
+                try location.withDirectoryLock(LOCK_EX | LOCK_NB) {
+                    try builtin.withLock("v1.validation", O_EXLOCK) {
+                        try builtin.withLock("lock", O_EXLOCK) {
+                            guard let last = try lastUse(location, builtin), last <= cutoff else { return }
+                            var failures: [String] = []
+                            var staged = 0
+                            try stage(builtin.directories().filter(Self.isGeneration), in: location,
+                                      builtin: builtin, staged: &staged, failures: &failures)
+                            if !failures.isEmpty { report("Could not stage \(failures.count) generations in \(name): \(failures.joined(separator: ", "))") }
+                        }
+                    }
+                }
+                if let queue = try location.open(Self.queueName, allowNonDirectory: false) {
+                    try delete(in: queue, namespace: name, now: now)
+                }
+            } catch LockBusy.busy {
+                continue
+            } catch { report("Could not reclaim compiler cache \(name): \(error.localizedDescription)") }
+        }
+    }
+
+    private func delete(in queue: Directory, namespace: String, now: Date) throws {
         let device = try Directory.info(queue.fd).st_dev
         var deleted = 0
         var failures = DeletionFailures()
-        for name in try queue.directories() where UUID(uuidString: name)?.uuidString == name {
+        for entry in try queue.directories() {
             let previousFailures = failures.count
             do {
+                // Removing a child changes its parent's mtime. Record eligibility in the
+                // queued name before the first unlink so an interrupted deletion can resume.
+                let prefix = "deleting-"
+                let started = entry.hasPrefix(prefix)
+                let id = started ? String(entry.dropFirst(prefix.count)) : entry
+                guard UUID(uuidString: id)?.uuidString == id else { continue }
+                let name = prefix + id
+                if !started {
+                    guard let item = try queue.open(entry),
+                          try now.timeIntervalSince(item.modified()) >= CacheVolume.minimumIdleTime else { continue }
+                    if renameatx_np(queue.fd, entry, queue.fd, name, UInt32(RENAME_EXCL)) != 0 {
+                        if errno == ENOENT { continue }
+                        throw fileError(entry)
+                    }
+                }
                 try withWatchdog("Deletion in \(namespace) has taken over five minutes (1 generation, \(name)).") {
                     try name.withCString {
                         try Directory.removeTree($0, in: queue.fd, device: device, failures: &failures)
@@ -386,6 +516,11 @@ package struct CompilationCacheMaintenance: Sendable {
                 }
             }
             return names
+        }
+
+        func modified() throws -> Date {
+            let time = try Self.info(fd).st_mtimespec
+            return Date(timeIntervalSince1970: Double(time.tv_sec) + Double(time.tv_nsec) / 1e9)
         }
 
         static func info(_ descriptor: Int32) throws -> stat {

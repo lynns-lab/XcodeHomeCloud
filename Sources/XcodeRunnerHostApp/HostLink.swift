@@ -90,6 +90,7 @@ enum HostLinkRequest: Codable, Sendable {
     case packageData(Data)
     case packageEnd
     case actions(repository: Int, attempt: ActionAttempt?)
+    case actionSummary(repository: Int, attempt: ActionAttempt)
     case runs
     case repositoryEntries(RepositoryEnvironmentRequest)
     case releaseKeys(ReleaseKeyRequest)
@@ -353,6 +354,7 @@ enum HostLinkReply: Codable, Sendable {
     case compilerCache(CompilerReply)
     case nativePlan(NativePlan)
     case prepareNative(Int)
+    case actionSummary(ActionSummary)
     case actionRuns([ActionRun], refreshAfter: TimeInterval? = nil, readAt: Date? = nil)
     case actionJobs([ActionJob], status: String? = nil, conclusion: String? = nil,
                     refreshAfter: TimeInterval? = nil, readAt: Date? = nil, dependencies: ActionJobGraph? = nil)
@@ -535,7 +537,7 @@ enum HostLink {
     /// The TXT record key of both services holding `version`, so a Mac can tell before it connects.
     static let versionKeyName = "version"
     /// Increment whenever the protocol changes. Each connection requires an exact match.
-    static let version = 59
+    static let version = 60
 
     private struct Greeting: Codable, Sendable {
         let version: Int
