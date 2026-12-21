@@ -140,7 +140,7 @@ public struct HostExecutionPool: Sendable {
     public struct Configuration: Sendable, Equatable, Codable {
         public var maximumConcurrentJobs: Int
         public var simulatorRetention: SimulatorRetention
-        // Absent in older pool files and in standalone execution pools.
+        // Standalone execution pools have no separate workload limits.
         package var macOSJobs: Int?
         package var checkJobs: Int?
         package var vmCount: Int?
@@ -257,7 +257,7 @@ public struct HostExecutionPool: Sendable {
         name.hasPrefix("waiter-") && name.hasSuffix(".lock")
     }
 
-    /// Reads saved settings without creating the pool or migrating its files.
+    /// Reads saved settings without creating the pool.
     public func configuration() throws -> Configuration? {
         if workload != .simulator {
             guard var shared = try HostExecutionPool(directory: root).configuration(),
@@ -265,19 +265,6 @@ public struct HostExecutionPool: Sendable {
             shared.maximumConcurrentJobs = shared.limit(for: workload)
             return shared
         }
-        if let saved = try savedConfiguration() { return saved }
-        let legacy = try legacyCapacity().map { capacity in
-            try Configuration(
-                maximumConcurrentJobs: capacity,
-                simulatorRetention: legacySimulatorRetention() ?? .idleTimeout(minutes: 20)
-            )
-        }
-        // An update publishes JSON before removing the legacy files. A reader
-        // that overlapped that cleanup may have missed part of the legacy settings.
-        return try savedConfiguration() ?? legacy
-    }
-
-    private func savedConfiguration() throws -> Configuration? {
         let data: Data
         do {
             data = try Data(contentsOf: directory.appending(path: "configuration.json"))
@@ -293,8 +280,7 @@ public struct HostExecutionPool: Sendable {
     ///
     /// A new pool requires an explicit maximum. Existing operations finish normally;
     /// subsequent admissions and Simulator maintenance read the new settings.
-    /// Legacy settings are migrated on the first update. ConfigurationCleanupFailure
-    /// preserves the saved settings if removing legacy files or Simulators fails.
+    /// ConfigurationCleanupFailure preserves the saved settings if cleanup fails.
     @discardableResult
     public func configure(
         maximumConcurrentJobs: Int? = nil, simulatorRetention: SimulatorRetention? = nil
@@ -325,8 +311,7 @@ public struct HostExecutionPool: Sendable {
             }
             saved = Configuration(
                 maximumConcurrentJobs: capacity,
-                simulatorRetention: try update.simulatorRetention ?? current?.simulatorRetention
-                    ?? legacySimulatorRetention() ?? .idleTimeout(minutes: 20)
+                simulatorRetention: update.simulatorRetention ?? current?.simulatorRetention ?? .idleTimeout(minutes: 20)
             )
             saved.macOSJobs = update.macOSJobs ?? current?.macOSJobs ?? (hosted ? 0 : nil)
             saved.checkJobs = update.checkJobs ?? current?.checkJobs ?? (hosted ? 0 : nil)
@@ -340,11 +325,6 @@ public struct HostExecutionPool: Sendable {
             return try Self.withHandle(coordinator) { throw error }
         }
         var cleanupErrors: [any Error] = []
-        for name in ["capacity", "simulator-idle-retention-minutes"] {
-            do { try FileManager.default.removeItem(at: directory.appending(path: name)) }
-            catch let error as CocoaError where error.code == .fileNoSuchFile { }
-            catch { cleanupErrors.append(error) }
-        }
         do { try coordinator.close() } catch { cleanupErrors.append(error) }
         do { try await removeExcessSimulators(executableURL: executableURL) }
         catch { cleanupErrors.append(error) }
@@ -779,33 +759,6 @@ public struct HostExecutionPool: Sendable {
         catch let error as CocoaError where error.code == .fileNoSuchFile { }
     }
 
-    private func legacyCapacity() throws -> Int? {
-        let stored: Data
-        do {
-            stored = try Data(contentsOf: directory.appending(path: "capacity"))
-        } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
-            return nil
-        }
-        guard let value = String(data: stored, encoding: .utf8),
-              let capacity = Int(value), capacity > 0 else {
-            throw ConfigurationError.invalidStoredConfiguration(directory: directory)
-        }
-        return capacity
-    }
-
-    private func legacySimulatorRetention() throws -> SimulatorRetention? {
-        let stored: Data
-        do {
-            stored = try Data(contentsOf: directory.appending(path: "simulator-idle-retention-minutes"))
-        } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
-            return nil
-        }
-        guard let value = String(data: stored, encoding: .utf8), let minutes = Int(value), minutes > 0 else {
-            throw ConfigurationError.invalidStoredConfiguration(directory: directory)
-        }
-        return .idleTimeout(minutes: minutes)
-    }
-
     private func inspectSlots(in entries: [String]) throws -> (activeJobCount: Int, availableIndex: Int) {
         let indices = Set(entries.compactMap { name -> Int? in
             guard name.hasPrefix("slot-"), name.hasSuffix(".lock"),
@@ -834,7 +787,6 @@ public struct HostExecutionPool: Sendable {
         case invalidSimulatorRetention
         case disabled(URL)
         case notConfigured(directory: URL)
-        case invalidStoredConfiguration(directory: URL)
         case invalidStoredWaiter(URL)
 
         public var errorDescription: String? {
@@ -849,8 +801,6 @@ public struct HostExecutionPool: Sendable {
                 return "The Simulator idle retention period must be a positive whole number of minutes."
             case .notConfigured(let directory):
                 return "The pool at \(directory.path(percentEncoded: false)) has no maximum concurrent job count. Configure the pool before starting jobs."
-            case .invalidStoredConfiguration(let directory):
-                return "The pool at \(directory.path(percentEncoded: false)) has invalid saved settings."
             case .invalidStoredWaiter(let url):
                 return "The waiting record at \(url.path(percentEncoded: false)) has an invalid sequence or identifier."
             }

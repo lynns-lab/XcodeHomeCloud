@@ -1467,18 +1467,13 @@ struct NoMacsView: View {
 
     var body: some View {
         ContentUnavailableView {
-            Label(pairing.hasLegacyHosts ? "Choose Your Manager" : "No Paired Manager", systemImage: "desktopcomputer")
+            Label("No Paired Manager", systemImage: "desktopcomputer")
         } description: {
-            if let recovery = pairing.legacyHostMessage { Text(recovery) }
-            else {
-                Text("On the manager, open General → Dashboards in XcodeHomeRunner and choose Allow Dashboard…")
-                Text("Within five minutes, choose Pair Manager here. If the codes match, choose Pair here and Allow on the manager. To submit a run, select Runs and click + in the toolbar.")
-            }
+            Text("On the manager, open General → Dashboards in XcodeHomeRunner and choose Allow Dashboard…")
+            Text("Within five minutes, choose Pair Manager here. If the codes match, choose Pair here and Allow on the manager. To submit a run, select Runs and click + in the toolbar.")
             if let message = pairing.pairingMessage { ErrorText(message) }
         } actions: {
-            if pairing.hasLegacyHosts {
-                DisconnectHostMenu(pairing: pairing)
-            } else if pairing.macs.isEmpty {
+            if pairing.macs.isEmpty {
                 Button("Pair Manager…", action: addMac).buttonStyle(.borderedProminent)
             }
             if let login { DashboardLoginToggle(login: login) }
@@ -1492,24 +1487,16 @@ struct DisconnectHostMenu: View {
     @State private var removal = PairingRemoval()
 
     var body: some View {
-        Group {
-            if let host = pairing.dashboardHost {
-                Button("Disconnect Manager…", role: .destructive) { removal.check(host, in: pairing) }
-            } else {
-                Menu("Disconnect Manager…") {
-                    ForEach(pairing.macs) { mac in
-                        Button("\(mac.name) (\(mac.id.uuidString))") { removal.check(mac, in: pairing) }
-                    }
+        if let host = pairing.dashboardHost {
+            Button("Disconnect Manager…", role: .destructive) { removal.check(host, in: pairing) }
+                .disabled(removal.checking || pairing.disconnectingHost == host.id)
+                .confirmationDialog("Disconnect \(host.name)?", isPresented: Binding(
+                    get: { removal.confirmation != nil }, set: { if !$0 { removal.confirmation = nil } }
+                ), presenting: removal.confirmation) { confirmation in
+                    Button("Disconnect", role: .destructive) { Task { await pairing.remove(confirmation.mac.id) } }
+                } message: { confirmation in
+                    Text(confirmation.message)
                 }
-            }
-        }
-        .disabled(removal.checking || pairing.isDisconnectingLegacyHost)
-        .confirmationDialog("Disconnect \(removal.confirmation?.mac.name ?? "the manager")?", isPresented: Binding(
-            get: { removal.confirmation != nil }, set: { if !$0 { removal.confirmation = nil } }
-        ), presenting: removal.confirmation) { confirmation in
-            Button("Disconnect", role: .destructive) { Task { await pairing.remove(confirmation.mac.id) } }
-        } message: { confirmation in
-            Text(confirmation.message)
         }
     }
 }

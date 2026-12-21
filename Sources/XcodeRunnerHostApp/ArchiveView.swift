@@ -339,8 +339,6 @@ struct ArchiveDetails: View {
                         catch { issue = error.localizedDescription }
                     }
                 }.disabled(cancelling)
-            } else if let notice = run.cancellationNotice {
-                Text(notice).foregroundStyle(.secondary)
             }
             if let issue { ErrorText(issue) }
             if run.digest != nil {

@@ -576,7 +576,7 @@ struct HostSettingsBridgeTests {
         #expect(hostFields["xcodeStorageWarning"] == nil)
         #expect(runnerFields["xcodeStorageAccessDeniedOnVolume"] as? String == volume)
         let warning = try #require(runnerFields["xcodeStorageWarning"] as? String)
-        #expect(warning.contains("macOS tests. In System Settings") && warning.contains("Removable Volumes"))
+        #expect(warning.contains("macOS tests. This Mac will retry automatically."))
         let (localServer, localBridge) = serve(managed)
         defer { localServer.stop() }
         let pairingStatus = try await HostControl.pairing(.read, over: localBridge)

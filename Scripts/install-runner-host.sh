@@ -8,8 +8,6 @@ if [[ $# -gt 0 && "$1" == --verify-app ]]; then verify_only=1; shift; fi
 source_app=${1:?$usage}
 if [[ $# -gt 2 ]]; then echo "$usage" >&2; exit 2; fi
 identifier=lynnpd.xcodehomerunner
-# Versions installed before the XcodeHomeRunner rename used this label and app name.
-legacy_identifier=dev.lynnswap.XcodeRunnerHost
 script_directory="$(cd "$(dirname "$0")" && pwd)"
 codesign --verify --strict "$source_app"
 signature=$(codesign -dv "$source_app" 2>&1)
@@ -68,7 +66,6 @@ bootstrap_host() {
     launchctl bootstrap "$domain" "$plist"
 }
 reloaded=0
-reloaded_legacy=0
 app="$applications/XcodeHomeRunner.app"
 staging=$(mktemp -d "$applications/.runner-host.XXXXXX")
 trap 'rm -rf "$staging"' EXIT
@@ -77,10 +74,6 @@ codesign --verify --strict "$staging/XcodeHomeRunner.app"
 if launchctl print "$domain/$identifier" >/dev/null 2>&1; then
     python3 "$script_directory/stop-runner-service.py" "$domain/$identifier" "${ownership_locks[@]}"
     reloaded=1
-fi
-if launchctl print "$domain/$legacy_identifier" >/dev/null 2>&1; then
-    python3 "$script_directory/stop-runner-service.py" "$domain/$legacy_identifier" "${ownership_locks[@]}"
-    reloaded_legacy=1
 fi
 if [[ "$has_saved_storage" -eq 1 && $# -eq 2 ]]; then
     # A migration may have committed right before the old service stopped.
@@ -92,17 +85,8 @@ if [[ "$has_saved_storage" -eq 1 && $# -eq 2 ]]; then
             bootstrap_host "$HOME/Library/LaunchAgents/$identifier.plist" 1 ||
                 echo "Storage validation failed and the previous service could not be restarted." >&2
         fi
-        if [[ "$reloaded_legacy" -eq 1 ]]; then
-            bootstrap_host "$HOME/Library/LaunchAgents/$legacy_identifier.plist" 1 ||
-                echo "Storage validation failed and the legacy service could not be restarted." >&2
-        fi
         exit "$status"
     fi
-fi
-rm -f "$HOME/Library/LaunchAgents/$legacy_identifier.plist"
-if [[ -d "$applications/XcodeRunnerHost.app" ]]; then
-    rm -rf "$applications/XcodeRunnerHost.previous.app"
-    mv "$applications/XcodeRunnerHost.app" "$applications/XcodeRunnerHost.previous.app"
 fi
 if [[ -d "$app" ]]; then
     rm -rf "$applications/XcodeHomeRunner.previous.app"
@@ -111,11 +95,6 @@ fi
 mv "$staging/XcodeHomeRunner.app" "$app"
 # Jobs, runner setup, and SSH sessions run bin/xcode-runner, so it always resolves to the installed app's CLI.
 cli="$host_root/bin/xcode-runner"
-if [[ -f "$cli" && ! -L "$cli" ]]; then
-    # Earlier versions installed a separate CLI; keep it so the previous app can be restored with it.
-    cp -p "$cli" "$cli.previous"
-    if [[ -f "$cli.commit" ]]; then mv "$cli.commit" "$cli.commit.previous"; else rm -f "$cli.commit.previous"; fi
-fi
 rm -f "$cli.new"
 ln -s "$app/Contents/Helpers/xcode-runner" "$cli.new"
 mv -f "$cli.new" "$cli"

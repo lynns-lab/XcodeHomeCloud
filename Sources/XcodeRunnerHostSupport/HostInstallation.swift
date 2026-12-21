@@ -30,6 +30,27 @@ package struct HostInstallation: Sendable {
     package var hostRoot: URL { homeDirectory.appending(path: "Library/Application Support/XcodeRunnerKit") }
     /// Runner installations of storage folders whose path contains whitespace.
     package var legacyRunnersRoot: URL { homeDirectory.appending(path: "Library/XcodeRunnerKit/runners") }
+    // Disk Arbitration checks the owner of a custom mount point. On a disk
+    // that ignores ownership diskutil can ask for admin access on every attach.
+    package var macOSJobMount: URL { homeDirectory.appending(path: "Library/XcodeRunnerKit/JobVolume") }
+
+    package func prepareJobMount() throws {
+        let mount = macOSJobMount
+        let parent = mount.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        _ = try Storage.protectedVolume(containing: parent)
+        var info = stat()
+        if lstat(mount.path, &info) != 0 {
+            if errno == ENOENT { return }
+            throw POSIXError(.init(rawValue: errno) ?? .EIO)
+        }
+        guard info.st_mode & S_IFMT == S_IFDIR, info.st_uid == geteuid(),
+              try mount.resourceValues(forKeys: [.volumeURLKey]).volume?.path != mount.path,
+              try FileManager.default.contentsOfDirectory(atPath: mount.path).isEmpty else {
+            throw ConfigurationError.unsafeStorage("Another item occupies the macOS job mount point at \(mount.path).")
+        }
+    }
+
     package var toolsDirectory: URL { hostRoot.appending(path: "bin") }
     package var poolDirectory: URL { Self.poolDirectory(hostRoot: hostRoot) }
     package var logsDirectory: URL { hostRoot.appending(path: "logs/runners") }
@@ -197,8 +218,28 @@ package struct HostInstallation: Sendable {
         package var remotePackagesDirectory: URL { directory.appending(path: "RemotePackages") }
         package var compilationCacheDirectory: URL { directory.appending(path: "CompilationCache") }
         package var buildDirectory: URL { directory.appending(path: "Build") }
+        package var macOSJobImage: URL { buildDirectory.appending(path: "XcodeHomeRunner.asif") }
         /// Runner installations, unless the path contains whitespace. See `HostInstallation.runnersRoot(for:)`.
         package var runnersDirectory: URL { directory.appending(path: "Runners") }
+
+        package static let jobImageAttribute = "com.xcodehomerunner.job-image"
+
+        package func hasJobImage() throws -> Bool {
+            var info = stat()
+            if lstat(macOSJobImage.path, &info) != 0 {
+                if errno == ENOENT { return false }
+                throw POSIXError(.init(rawValue: errno) ?? .EIO)
+            }
+            guard info.st_mode & S_IFMT == S_IFREG else { return false }
+            if getxattr(macOSJobImage.path, Self.jobImageAttribute, nil, 0, 0, XATTR_NOFOLLOW) < 0 {
+                if errno == ENOATTR || errno == ENOTSUP { return false }
+                throw POSIXError(.init(rawValue: errno) ?? .EIO)
+            }
+            guard info.st_uid == geteuid(), info.st_mode & 0o022 == 0 else {
+                throw ConfigurationError.unsafeStorage("Expected a private disk image at \(macOSJobImage.path).")
+            }
+            return true
+        }
 
         package func requireMatchingDirectory(_ requested: URL) throws {
             let requested = requested.standardizedFileURL
@@ -208,7 +249,7 @@ package struct HostInstallation: Sendable {
             }
         }
 
-        fileprivate func prepare(creatingParent: Bool) throws {
+        package func prepare(creatingParent: Bool) throws {
             if creatingParent {
                 try FileManager.default.createDirectory(
                     at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700]
@@ -238,7 +279,12 @@ package struct HostInstallation: Sendable {
                   let uuid = identity else {
                 throw ConfigurationError.unsafeStorage("Choose a local APFS volume with ownership enabled.")
             }
-            // Another account must not be able to replace the selected folder between jobs.
+            try requireProtectedAncestors(of: existing)
+            return uuid
+        }
+
+        // Another account must not be able to replace the selected folder between jobs.
+        private static func requireProtectedAncestors(of existing: URL) throws {
             var parent = existing.resolvingSymlinksInPath()
             while parent.path != "/" {
                 var attributes = stat()
@@ -249,7 +295,23 @@ package struct HostInstallation: Sendable {
                 }
                 parent.deleteLastPathComponent()
             }
-            return uuid
+        }
+
+        package func checkVolumeIfUsed(by paths: [URL]) throws {
+            let root = directory.standardizedFileURL.pathComponents
+            for path in paths {
+                var ancestor = path.standardizedFileURL
+                if !ancestor.pathComponents.starts(with: root) {
+                    while ancestor.path != "/", !FileManager.default.fileExists(atPath: ancestor.path) {
+                        ancestor.deleteLastPathComponent()
+                    }
+                    let resolved = ancestor.resolvingSymlinksInPath()
+                    guard let physical = try resolved.resourceValues(forKeys: [.canonicalPathKey]).canonicalPath,
+                          URL(filePath: physical).pathComponents.starts(with: root) else { continue }
+                }
+                try checkSelectedVolume()
+                return
+            }
         }
 
         package func checkSelectedVolume() throws {
@@ -442,12 +504,16 @@ package struct HostInstallation: Sendable {
         }
     }
 
-    package func environment(for storage: Storage, hostExecutable: URL? = nil) -> [String: String] {
+    package func environment(for storage: Storage, hostExecutable: URL? = nil, cacheStorage: Storage? = nil) -> [String: String] {
         var values = [
             "XCODE_RUNNER_HOST_STORAGE_DIRECTORY": storage.directory.path(percentEncoded: false),
             "XCODE_RUNNER_HOST_ROOT": hostRoot.path(percentEncoded: false),
         ]
         values["XCODE_RUNNER_HOST_STORAGE_UUID"] = storage.volumeUUID
+        if let cacheStorage, cacheStorage.directory != storage.directory {
+            values["XCODE_RUNNER_HOST_CACHE_STORAGE_DIRECTORY"] = cacheStorage.directory.path(percentEncoded: false)
+            values["XCODE_RUNNER_HOST_CACHE_STORAGE_UUID"] = cacheStorage.volumeUUID
+        }
         values["XCODE_RUNNER_HOST_EXECUTABLE"] = hostExecutable?.path(percentEncoded: false)
         configureGitTransport(in: &values)
         return values

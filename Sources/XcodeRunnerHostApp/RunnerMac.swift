@@ -7,6 +7,10 @@ import XcodeRunnerHostProtocol
 import XcodeRunnerHostSupport
 import XcodeRunnerKit
 
+extension RunnerDirectory.JobRegistration {
+    var workload: RunnerWorkload { RunnerWorkload(labels: labels) }
+}
+
 enum XcodeStorageAccess: Equatable, Sendable {
     case unknown
     case readable(storage: URL, developer: URL)
@@ -21,15 +25,17 @@ enum XcodeStorageAccess: Equatable, Sendable {
     }
 
     static func instructions(on mac: MacReference = .thisMac) -> String {
-        let start = mac.name.map { "On \($0), in" } ?? "In"
-        return """
-            \(start) System Settings → Privacy & Security → Files and Folders, turn on Removable Volumes for Xcode. \
-            If Xcode isn’t listed, add it to Full Disk Access.
-            """
+        let name = mac.name ?? "This Mac"
+        return "\(name) will retry automatically."
     }
 
-    static func warning(volume: String) -> String {
-        "Xcode can’t read “\(volume)”. Until you allow access, this Mac won’t take macOS jobs from GitHub or run macOS tests."
+    static func warning(volume: String?, error: String?) -> String? {
+        guard let volume else {
+            return error.map { "Couldn’t prepare the macOS job disk. \($0)" }
+        }
+        let reason = error.map { "Couldn’t prepare macOS jobs on “\(volume)”. \($0)" }
+            ?? "Xcode can’t read job files on “\(volume)”."
+        return "\(reason) This Mac has paused macOS jobs from GitHub and direct macOS tests."
     }
 
     typealias Run = @Sendable (_ lipo: URL, _ file: URL, _ disclaim: Bool) async throws -> Subprocess.TerminationStatus
@@ -78,6 +84,147 @@ enum XcodeStorageAccess: Equatable, Sendable {
             arguments: ["-archs", file.path(percentEncoded: false)], platformOptions: options,
             output: .discarded, error: .discarded
         ).terminationStatus
+    }
+}
+
+/// A macOS test process can read an APFS disk image even when it cannot read the
+/// removable volume backing it. Keep one image across jobs and service restarts.
+struct XcodeJobImage: Sendable {
+    let storage: HostInstallation.Storage
+    private var image: URL { storage.macOSJobImage }
+    let installation: HostInstallation
+    private var mount: URL { installation.macOSJobMount }
+    var jobs: URL { mount.appending(path: "Jobs") }
+
+    static func isExternal(_ folder: URL) throws -> Bool {
+        try folder.resourceValues(forKeys: [.volumeIsInternalKey]).volumeIsInternal == false
+    }
+
+    @concurrent
+    func prepare(createIfNeeded: Bool, isExternal: @Sendable (URL) throws -> Bool = Self.isExternal) async throws -> HostInstallation.Storage? {
+        let exists = try storage.hasJobImage()
+        guard try exists || (createIfNeeded && isExternal(storage.buildDirectory)) else { return nil }
+        try await RemoteOperations.requireStorage(storage)
+        let previous = exists ? try await attachment() : nil
+        if let previous, !previous.mounted {
+            try await diskutil(["eject", previous.device])
+        }
+        let attached = previous?.mounted == true
+        if !attached {
+            try installation.prepareJobMount()
+            if !exists, FileManager.default.fileExists(atPath: image.path) {
+                throw HostSettingsError("Another file occupies \(image.path).")
+            }
+            let volume = try storage.buildDirectory.resourceValues(forKeys: [.volumeTotalCapacityKey])
+            guard let capacity = volume.volumeTotalCapacity else { throw POSIXError(.EIO) }
+            if exists {
+                // Storage migration copies the image intact, including its previous capacity.
+                struct Size: Decodable { let current: Int }
+                let sizes = try await diskutil(["image", "resize", "--plist", image.path])
+                if try PropertyListDecoder().decode(Size.self, from: sizes).current < capacity {
+                    try await diskutil(["image", "resize", "--size", String(capacity), image.path])
+                }
+            } else {
+                try await create(capacity: capacity)
+            }
+            try Task.checkCancellation()
+            try storage.checkSelectedVolume()
+        }
+        do {
+            if !attached {
+                try await diskutil(["image", "attach", "--nobrowse", "--mountOptions", "owners", "--mountPoint", mount.path, image.path])
+                guard try await attachment()?.mounted == true else { throw HostSettingsError("Could not mount \(image.path) at \(mount.path).") }
+            }
+            let uuid = try HostInstallation.Storage.protectedVolume(containing: jobs)
+            let result = HostInstallation.Storage(directory: jobs, volumeUUID: uuid)
+            try result.prepare(creatingParent: false)
+            return result
+        } catch {
+            let original = error
+            if !attached {
+                do { try await Task { try await eject() }.value }
+                catch { throw HostSettingsError("\(original.localizedDescription) Could not eject \(mount.path): \(error.localizedDescription)") }
+            }
+            throw original
+        }
+    }
+
+    private func create(capacity: Int) async throws {
+        // A blank image has a root-owned top level. Seed a private Jobs directory
+        // owned by this account so the volume can always mount with ownership on.
+        let files = FileManager.default
+        let staging = storage.buildDirectory.appending(component: ".xcode-jobs-\(UUID().uuidString)")
+        let source = staging.appending(path: "Root")
+        let staged = staging.appending(path: image.lastPathComponent)
+        try files.createDirectory(at: staging, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        do {
+            try files.createDirectory(at: source.appending(path: "Jobs"), withIntermediateDirectories: true,
+                                      attributes: [.posixPermissions: 0o700])
+            try await diskutil(["image", "create", "from", "--volumeName", "XcodeHomeRunner", "--format", "ASIF", source.path, staged.path])
+            try await diskutil(["image", "resize", "--size", String(capacity), staged.path])
+            guard setxattr(staged.path, HostInstallation.Storage.jobImageAttribute, nil, 0, 0, XATTR_NOFOLLOW) == 0 else {
+                throw POSIXError(.init(rawValue: errno) ?? .EIO)
+            }
+            try Task.checkCancellation()
+            try storage.checkSelectedVolume()
+            try files.moveItem(at: staged, to: image)
+        } catch {
+            let original = error
+            do { try files.removeItem(at: staging) }
+            catch { throw HostSettingsError("\(original.localizedDescription) Could not remove \(staging.path): \(error.localizedDescription)") }
+            throw original
+        }
+        try files.removeItem(at: staging)
+    }
+
+    // The device can survive an interrupted attach or an unmount without eject.
+    private func attachment() async throws -> (device: String, mounted: Bool)? {
+        struct Images: Decodable {
+            struct Image: Decodable {
+                let imagePath: String
+                struct Entity: Decodable {
+                    let device: String?
+                    let mountPoint: String?
+                    enum CodingKeys: String, CodingKey {
+                        case device = "dev-entry"
+                        case mountPoint = "mount-point"
+                    }
+                }
+                let entities: [Entity]
+                enum CodingKeys: String, CodingKey {
+                    case imagePath = "image-path"
+                    case entities = "system-entities"
+                }
+            }
+            let images: [Image]
+        }
+        let result = try await Subprocess.run(.path("/usr/bin/hdiutil"), arguments: ["info", "-plist"],
+                                              output: .bytes(limit: 4 * 1024 * 1024), error: .string(limit: 2048))
+        guard result.terminationStatus.isSuccess else { throw HostSettingsError(result.standardError) }
+        let attached = try PropertyListDecoder().decode(Images.self, from: Data(result.standardOutput))
+        guard let entry = attached.images.first(where: { $0.imagePath == image.path }) else { return nil }
+        let mounts = entry.entities.compactMap(\.mountPoint)
+        // DiskImages reports the physical path, including /private for a home under /var.
+        guard let device = entry.entities.first?.device,
+              mounts.allSatisfy({ URL(filePath: $0).resolvingSymlinksInPath().path == mount.path }) else {
+            throw HostSettingsError("Eject \(image.lastPathComponent) from its other location so the runner can mount it.")
+        }
+        return (device, !mounts.isEmpty)
+    }
+
+    @concurrent func eject() async throws {
+        try storage.checkSelectedVolume()
+        guard try storage.hasJobImage(), let attached = try await attachment() else { return }
+        try await diskutil(["eject", attached.device])
+    }
+
+    @discardableResult private func diskutil(_ arguments: [String]) async throws -> Data {
+        let result = try await Subprocess.run(.path("/usr/sbin/diskutil"), arguments: .init(arguments),
+                                              output: .bytes(limit: 8192), error: .string(limit: 4096))
+        guard result.terminationStatus.isSuccess else {
+            throw HostSettingsError("diskutil \(arguments[0]) failed (\(result.terminationStatus)): \(result.standardError)")
+        }
+        return Data(result.standardOutput)
     }
 }
 
@@ -216,7 +363,6 @@ protocol RunnerMac: Sendable {
     func install(_ request: RunnerProvisioner.InstallationRequest) async throws
     func markUnregistering(_ runner: String, from repositoryID: Int) async throws -> Bool
     func configureJobRunner(_ runner: String, repositoryID: Int, labels: [String], developerDirectory: String?) async throws
-    func didRetireScaleSet(_ name: String, in runner: String) async throws
     func retainRegistration(_ runner: String) async throws
     func markRemoved(_ runner: String) async throws
     /// Records the labels of the Mac's lists that its runners have, after the manager put them on the runners.
@@ -402,12 +548,7 @@ struct LocalRunnerMac: RunnerMac {
         guard !labels.contains(where: { $0.lowercased() == PublicRunnerStatus.label }) else {
             throw HostSettingsError("The public runner label is reserved for isolated VMs.")
         }
-        try directory(named: runner).configureJobRunner(repositoryID: repositoryID, labels: labels,
-            workloadLabel: RunnerWorkload(labels: labels).rawValue, developerDirectory: developerDirectory)
-    }
-
-    func didRetireScaleSet(_ name: String, in runner: String) throws {
-        try directory(named: runner).didRetireScaleSet(name)
+        try directory(named: runner).configureJobRunner(repositoryID: repositoryID, labels: labels, developerDirectory: developerDirectory)
     }
 
     func retainRegistration(_ runner: String) throws { try directory(named: runner).clearUnregistering() }

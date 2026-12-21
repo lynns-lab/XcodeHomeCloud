@@ -245,55 +245,22 @@ struct DistributionTests {
         #expect(!building.matches("Waiting for a runner"))
     }
 
-    @Test func archiveHistoryRemainsCompatibleWithoutWaitDetails() throws {
-        struct PreviousRun: Codable {
-            enum Stage: String, Codable {
-                case building = "Archiving", archived = "Archived", interrupted = "Archive interrupted", buildFailed = "Archive failed"
-            }
-            let plan: ArchivePlan
-            let operatorID: UUID
-            let created: Date
-            let stage: Stage
-            var runner: String?
-            var digest: String?
-            var attempts = 0
-            var removed = false
-        }
-        struct PreviousLedger: Codable {
-            let environments: [SigningEnvironment]
-            let runs: [PreviousRun]
-        }
+    @Test func restartingInterruptsWaitingArchivesAndKeepsFinishedArchivesAvailable() throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
-        var item = run()
-        let previous = PreviousRun(plan: item.plan, operatorID: item.operatorID, created: item.created, stage: .building)
-        let data = try JSONEncoder().encode(previous)
-        #expect(try JSONDecoder().decode(DistributionRun.self, from: data).status == "Archiving")
-        let archived = PreviousRun(plan: run().plan, operatorID: item.operatorID, created: item.created,
-                                   stage: .archived, runner: "Studio", digest: "digest")
-        let ledger = PreviousLedger(environments: [item.plan.environment], runs: [previous, archived])
+        var waiting = run()
+        waiting.waitingReasons = []
+        var archived = run()
+        archived.stage = .archived
+        archived.digest = "digest"
+        let ledger = DistributionLedger(environments: [waiting.plan.environment], runs: [waiting, archived])
         try JSONEncoder().encode(ledger).write(to: root.appending(path: "Distribution.json"))
         let restored = DistributionManager(root: root, service: Service())
         #expect(restored.issue == nil)
         #expect(restored.ledger.runs.map(\.status) == ["Archive interrupted", "Archived"])
+        #expect(restored.ledger.runs.first?.waitingReasons == nil)
         #expect(restored.ledger.runs.last?.canUpload == true)
-        let oldReport = try JSONDecoder().decode(DistributionReport.self, from: JSONEncoder().encode(ledger))
-        #expect(oldReport.runs.map(\.status) == ["Archiving", "Archived"])
-        item.waitingReasons = []
-        item.supportsCancellation = true
-        var cancelled = run()
-        cancelled.stage = .interrupted
-        cancelled.cancelled = true
-        var failed = run()
-        failed.stage = .buildFailed
-        failed.output = ArchiveOutput(step: "Archive", truncated: true)
-        let report = DistributionReport(environments: ledger.environments, runs: [item, cancelled, failed])
-        let old = try JSONDecoder().decode(PreviousLedger.self, from: JSONEncoder().encode(report))
-        #expect(old.runs.map(\.stage) == [.building, .interrupted, .buildFailed])
-        item.recover()
-        #expect(item.waitingReasons == nil)
-        #expect(item.status == "Archive interrupted")
     }
 
     @Test(arguments: [Service.Pause.waiting, .building, .preparing, .sending])
@@ -526,59 +493,6 @@ struct DistributionTests {
         await dashboard.shutDown()
     }
 
-    @Test func archiveMessagesRemainCompatibleWithEarlierPeers() async throws {
-        enum PreviousDistribution: Codable { case list, start(ArchivePlan) }
-        enum PreviousEvent: Codable { case busy, accepted, bytes(Data), finished(String) }
-        struct PreviousJob: Codable {
-            let project, scheme: String
-            let number: Int
-            let team, bundleID: String
-            let bundleIDs: Set<String>
-            let version: String
-        }
-        enum PreviousRequest: Codable { case buildArchive(PreviousJob) }
-        let plan = run().plan
-        let job = ArchiveJob(plan)
-        let encoder = JSONEncoder()
-        let decoder = JSONDecoder()
-        let start = try decoder.decode(PreviousDistribution.self, from: encoder.encode(DistributionRequest.start(plan)))
-        guard case .start(let received) = try decoder.decode(DistributionRequest.self, from: encoder.encode(start)) else {
-            Issue.record("Expected an archive plan")
-            return
-        }
-        #expect(received == plan)
-        let previous = try decoder.decode(PreviousRequest.self, from: encoder.encode(HostLinkRequest.buildArchive(job)))
-        let request = try decoder.decode(HostLinkRequest.self, from: encoder.encode(previous))
-        guard case .buildArchive(let old) = request else { Issue.record("Expected an archive request"); return }
-        #expect(old.runID == nil && old.project == job.project)
-        let accepted = try decoder.decode(ArchiveEvent.self, from: encoder.encode(PreviousEvent.accepted))
-        guard case .accepted(nil) = accepted else { Issue.record("Unexpected cancellation support"); return }
-        let reply = try decoder.decode(PreviousEvent.self, from: encoder.encode(ArchiveEvent.accepted(supportsCancellation: true)))
-        guard case .accepted = reply else { Issue.record("Expected acceptance"); return }
-        let finished = try decoder.decode(ArchiveEvent.self, from: encoder.encode(PreviousEvent.finished("digest")))
-        guard case .finished("digest", nil) = finished else { Issue.record("Missing digest"); return }
-        let result = try decoder.decode(PreviousEvent.self, from: encoder.encode(finished))
-        guard case .finished("digest") = result else { Issue.record("Missing legacy digest"); return }
-        var legacy = run()
-        #expect(!legacy.canCancel && legacy.cancellationNotice?.contains("manager") == true)
-        legacy.runner = "Studio"
-        legacy.supportsCancellation = false
-        #expect(!legacy.canCancel && legacy.cancellationNotice?.contains("Studio") == true)
-
-        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: root) }
-        let (_, source, mac, endpoint, listener) = try await archiveRunner(at: root, script: "echo diagnostic; exit 65")
-        defer { listener.cancel() }
-        try await HostLink.exchange(with: endpoint, key: mac.pairing.symmetricKey, identity: mac.id.uuidString) { link in
-            try await link.send(request)
-            guard case .archiveEvent(.accepted) = try await link.receive() else { throw HostLinkError.unexpectedReply }
-            try await link.send(.archiveChunk(Data(contentsOf: source)))
-            try await link.send(.archiveChunk(Data()))
-            guard case .refused(let message) = try await link.receive() else { throw HostLinkError.unexpectedReply }
-            #expect(message.contains("Archive failed") && !message.contains("diagnostic"))
-        }
-    }
-
     @Test func aRunnerCountsAnArchiveUntilItRepliesWithTheDigest() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -604,7 +518,7 @@ struct DistributionTests {
         var guest = try await runner.pool.reserveVM(1, forJob: false)
         try #require(guest != nil)
         _ = try await LocalDistributionService.remote(ArchiveJob(run().plan), source: source, to: root.appending(path: "result"),
-                                                      mac: mac, endpoint: endpoint) { _ in
+                                                      mac: mac, endpoint: endpoint) {
             // The runner must accept before waiting for the VM to finish closing its sessions.
             #expect(guest != nil)
             guest = nil
@@ -697,9 +611,7 @@ struct DistributionTests {
                 }
             } else {
                 _ = try await LocalDistributionService.remote(job, source: source, to: root.appending(path: "result"),
-                                                              mac: mac, endpoint: endpoint) { supported in
-                    #expect(supported)
-                }
+                                                              mac: mac, endpoint: endpoint) {}
             }
         }
         defer { build.cancel() }
@@ -739,7 +651,7 @@ struct DistributionTests {
         var ended: ContinuousClock.Instant?
         let (mac, endpoint, listener) = try await distributionListener { request, reply, next in
             guard case .buildArchive = request else { throw HostLinkError.unexpectedReply }
-            try await reply(.archiveEvent(.accepted(supportsCancellation: true)))
+            try await reply(.archiveEvent(.accepted))
             guard case .archiveChunk(let data) = try await next(), !data.isEmpty else { throw HostLinkError.unexpectedReply }
             receivedChunk = true
             // Keep the connection open without reading until the manager ends the transfer.
@@ -750,7 +662,7 @@ struct DistributionTests {
         let build = Task {
             defer { ended = .now }
             return try await LocalDistributionService.remote(ArchiveJob(run().plan), source: source, to: root.appending(path: "result"),
-                                                              mac: mac, endpoint: endpoint, cancellationTimeout: timeout) { _ in }
+                                                              mac: mac, endpoint: endpoint, cancellationTimeout: timeout) {}
         }
         defer { build.cancel() }
         try await waitUntil { receivedChunk || ended != nil }
@@ -840,7 +752,7 @@ struct DistributionTests {
         host.paired = [dashboard]
         let service = Service()
         service.archive = { plan, result in
-            try await LocalDistributionService.remote(ArchiveJob(plan), source: source, to: result, mac: mac, endpoint: endpoint) { _ in
+            try await LocalDistributionService.remote(ArchiveJob(plan), source: source, to: result, mac: mac, endpoint: endpoint) {
                 #expect(host.activities.active == 1 && runnerActivity.active == 1)
             }
         }
@@ -907,7 +819,7 @@ struct DistributionTests {
         defer { listener.cancel() }
         do {
             _ = try await LocalDistributionService.remote(ArchiveJob(run().plan), source: source, to: root.appending(path: "result"),
-                                                          mac: mac, endpoint: endpoint) { _ in }
+                                                          mac: mac, endpoint: endpoint) {}
             Issue.record("The failing archive succeeded")
         } catch let failure as ArchiveFailure {
             #expect(failure.message.contains("Archive failed"))

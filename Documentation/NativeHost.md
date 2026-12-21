@@ -8,7 +8,7 @@ Use a copy of XcodeHomeRunner.app signed with a certificate. You can [build it f
 
 The selected location holds job files, Xcode builds, the compilation cache and new public VM images. You can specify a different image folder during VM setup. Existing installations keep their saved locations. Keep an external disk connected while the runner is in use.
 
-If you choose an external disk, give Xcode access on the runner Mac. In **System Settings → Privacy & Security → Files and Folders**, turn on **Removable Volumes** for Xcode. If Xcode isn’t listed, add it to **Full Disk Access** under **Privacy & Security**. The runner checks again automatically. You don’t need to restart it.
+If Xcode can’t read the external disk, XcodeHomeRunner creates an APFS disk image on that disk and checks that Xcode can read it. You don’t need to change Xcode’s permissions in System Settings. macOS may still ask you to let XcodeHomeRunner use the disk.
 
 To install from Terminal, run the installer as the runner account in the folder containing the app.
 
@@ -332,16 +332,6 @@ The service prepares VMs in spare slots. If a Simulator job or iOS archive needs
 Sharing is off by default. While sharing is on, setting **Simulator jobs** to zero stops both queues from taking new jobs. Set **Concurrent VMs** to **Off** to stop only VM jobs.
 
 The service listens for jobs while the guest is paused. Once a repository claims the guest, the service resumes it and waits for the guest to synchronize its clock before sending job credentials. Images with older agents stay running while idle. Update the app in the trusted image to enable idle suspension.
-
-### Migrate a dedicated VM service
-
-Pause the old service, let active jobs finish and stop its launch agent. Keep its launch definition at ~/Library/LaunchAgents/lynnpd.xcodehomerunner.public-vm.plist so the command can verify its arguments. Back up the pool settings for rollback. Use the original image argument even if you moved the disks. For a pinned service, include the original `--repository-id ID`. The ID and original path identify the saved storage and count.
-
-```sh
-"$runner" host vm attach --adopt --image "$image"
-```
-
-The command verifies the active template, imports the VM limit, turns off slot sharing and sets all three native limits to zero. Start the normal XcodeHomeRunner login service. Before resuming, check the pairing, **VM Image → Active folder** and **Public VMs → Concurrent VMs**. Check the selected repositories in **Repositories → Public**. The Mac keeps its pause flag. To roll back, stop the service, restore the previous app and settings, and restart only the previous service.
 
 ### Network and caching
 

@@ -107,14 +107,11 @@ struct HostPairingTests {
         let workerStore = MemorySecretStore()
         let runnerID = UUID()
         let id = UUID()
-        let key = Data(repeating: 7, count: 32).base64EncodedString()
-        // Earlier records had neither a grant nor a dashboard ID. The runner also predates dashboards.
-        try workerStore.write(JSONSerialization.data(withJSONObject: [
-            "hostID": runnerID.uuidString, "manager": ["name": "Studio", "id": id.uuidString, "xWingKey": key]
-        ]))
-        try peers.write(JSONSerialization.data(withJSONObject: [[
-            "hostID": runnerID.uuidString, "pairing": ["name": "Mini", "id": id.uuidString, "xWingKey": key]
-        ]]))
+        let key = Data(repeating: 7, count: 32)
+        try workerStore.write(JSONEncoder().encode(HostManagement.Record(
+            hostID: runnerID, manager: HostPairing(id: id, name: "Studio", key: key)
+        )))
+        try peers.write(JSONEncoder().encode([PairedMac(pairing: HostPairing(id: id, name: "Mini", key: key), hostID: runnerID)]))
         func manager() -> HostSettingsModel {
             managedMac(named: "Studio", store: managerStore, at: root, managedStore: peers)
         }
@@ -130,7 +127,7 @@ struct HostPairingTests {
         workerStore.failWrites(with: CocoaError(.fileWriteNoPermission))
         await host.managedMacs.checkStatus(of: id, at: endpoint)
         let granted = try #require(host.managedMacs.mac(id)?.dashboardGrant)
-        #expect(granted.id != id && granted.key.base64EncodedString() != key)
+        #expect(granted.id != id && granted.key != key)
         #expect(workerStore.read() == original && worker.management.grantedHost == nil)
         #expect(!host.managedMacs.settingsSyncErrors().isEmpty)
         await worker.management.shutDown()
@@ -431,22 +428,18 @@ struct HostPairingTests {
         #expect(throws: DecodingError.self) { try HostManagement.dedicatedManager(in: store) }
         #expect(store.read() == invalid)
         let id = UUID()
-        let key = Data(repeating: 4, count: 32).base64EncodedString()
+        let manager = HostPairing(id: id, name: "Studio", key: Data(repeating: 4, count: 32))
         let grant = DashboardGrant(managementID: id, managerID: UUID(), generation: nil, id: UUID(), key: Data(count: 32))
-        let bytes = try JSONSerialization.data(withJSONObject: [
-            "hostID": UUID().uuidString, "manager": ["name": "Studio", "id": id.uuidString, "xWingKey": key],
-            "dashboardGrant": JSONSerialization.jsonObject(with: JSONEncoder().encode(grant)),
-            "dashboards": [["name": "Legacy", "id": UUID().uuidString, "key": key],
-                           ["name": "Laptop", "id": UUID().uuidString, "xWingKey": key]]
-        ])
+        let dashboard = HostPairing(id: UUID(), name: "Laptop", key: Data(repeating: 6, count: 32))
+        let bytes = try JSONEncoder().encode(HostManagement.Record(
+            hostID: UUID(), manager: manager, dashboards: [dashboard], dashboardGrant: grant
+        ))
         try store.write(bytes)
         _ = try HostManagement.dedicatedManager(in: store)
         let saved = try #require(store.read())
         let record = try JSONDecoder().decode(HostManagement.Record.self, from: saved)
         #expect(record.dashboardGrant == nil && record.manager?.id == id)
-        #expect(record.dashboards.map(\.needsPairing) == [true, false])
-        let fields = try #require(JSONSerialization.jsonObject(with: saved) as? [String: Any])
-        #expect((fields["dashboards"] as? [[String: String]])?.first?["key"] == key)
+        #expect(record.dashboards == [dashboard])
         try store.write(bytes)
         store.failWrites(with: CocoaError(.fileWriteNoPermission))
         let failure = try #require(throws: HostSettingsError.self) { try HostManagement.dedicatedManager(in: store) }
@@ -457,11 +450,9 @@ struct HostPairingTests {
     @Test func aMacWithoutACurrentKeyStaysManagedUntilDisconnected() async throws {
         let hostID = UUID()
         let id = UUID()
-        let previous: [String: Any] = [
-            "id": id.uuidString, "name": "Other Mac", "key": Data(repeating: 1, count: 32).base64EncodedString()
-        ]
+        let invalid = HostPairing(id: id, name: "Other Mac", key: Data(count: 1))
         let managedStore = MemorySecretStore()
-        try managedStore.write(JSONSerialization.data(withJSONObject: ["hostID": hostID.uuidString, "manager": previous]))
+        try managedStore.write(JSONEncoder().encode(HostManagement.Record(hostID: hostID, manager: invalid)))
         let management = HostManagement(store: managedStore, name: "Managed", advertises: false)
         management.start()
         let manager = try #require(management.manager)
@@ -471,7 +462,7 @@ struct HostPairingTests {
         #expect(throws: HostLinkError.rejected) { try manager.managerKey }
 
         let managerStore = MemorySecretStore()
-        try managerStore.write(JSONSerialization.data(withJSONObject: [["hostID": hostID.uuidString, "pairing": previous]]))
+        try managerStore.write(JSONEncoder().encode([PairedMac(pairing: invalid, hostID: hostID)]))
         let macs = PairedMacs(store: managerStore, name: "Manager", role: .manager, browses: false)
         #expect(macs.macs.map(\.id) == [id])
         #expect(macs.status(of: id) == .rejected)
@@ -1356,8 +1347,8 @@ struct HostPairingTests {
         let panes = try #require(model.panes)
         #expect(panes.runner(original.id) === pane)
         #expect(panes.runner(sibling.id) !== pane && !panes.runner(sibling.id).canChooseFiles)
-        #expect(XcodeStorageAccess.instructions(on: pane.mac).hasPrefix("In System Settings"))
-        #expect(XcodeStorageAccess.instructions(on: panes.runner(sibling.id).mac).hasPrefix("On Mini, in System Settings"))
+        #expect(XcodeStorageAccess.instructions(on: pane.mac).hasPrefix("This Mac will retry"))
+        #expect(XcodeStorageAccess.instructions(on: panes.runner(sibling.id).mac).hasPrefix("Mini will retry"))
         #expect(model.sidebarGroups.last?.rows.map(\.title) == ["All Runners", "Studio", "Mini", "Mini"])
         #expect(model.shownPane == .settings(.managedMac(original.id)))
         dashboard.browsingStateChanged(.waiting(.posix(.ENETDOWN)))
@@ -3504,36 +3495,6 @@ struct HostPairingTests {
         #expect(recovered.remaining.map(\.id) == [.mac(finished.id)])
     }
 
-    @Test func aDashboardKeepsItsExistingManagerAfterLegacyPairingsAreDisconnected() async throws {
-        func mac(named name: String) -> PairedMac {
-            PairedMac(pairing: HostPairing(id: UUID(), name: name, key: Data(repeating: 1, count: 32)), hostID: UUID())
-        }
-        let keep = mac(named: "Manager"), disconnect = mac(named: "Former Manager")
-        let store = MemorySecretStore()
-        try store.write(JSONEncoder().encode([keep]))
-        let dashboard = PairedMacs(store: store, name: "Dashboard", role: .dashboard, browses: false)
-        #expect(dashboard.dashboardHost == keep)
-        try store.write(JSONEncoder().encode([keep, disconnect]))
-        dashboard.reload()
-        #expect(dashboard.dashboardHost == nil)
-        let host = try await listener(key: keep.pairing.symmetricKey, identity: keep.id.uuidString) { request, reply, _ in
-            guard case .runs = request else { return try await reply(.refused("No settings.")) }
-            try await reply(.runs(RunReport(runs: [])))
-        }
-        defer { host.task.cancel() }
-        await dashboard.checkStatus(of: keep.id, at: host.endpoint)
-        #expect(await dashboard.removalImpact(of: keep.listed) == nil)
-        #expect(await dashboard.removalImpact(of: disconnect.listed) == "Couldn’t check for runs in progress on Former Manager.")
-        await dashboard.remove(disconnect.id)
-        #expect(dashboard.dashboardHost == keep)
-        let window = DashboardWindowModel(pairing: dashboard)
-        #expect(window.title == "Runs")
-        #expect(window.noticePairing.removalNotice?.contains("In General on Former Manager, remove Dashboard under Dashboards.") == true)
-        window.noticePairing.dismissRemovalNotice()
-        #expect(dashboard.removalNotice == nil)
-        #expect(try JSONDecoder().decode([PairedMac].self, from: #require(store.read())) == [keep])
-    }
-
     @Test(arguments: [true, false])
     func pairingWithAManagerAgainClearsOnlyItsRemovalNotice(sameHost: Bool) async throws {
         let store = MemorySecretStore()
@@ -4276,7 +4237,7 @@ struct HostPairingTests {
         try FileManager.default.createDirectory(at: directory.url, withIntermediateDirectories: true)
         try Data().write(to: directory.url.appending(path: ".xcode-runner-host"))
         try JSONEncoder().encode(["workFolder": "Work"]).write(to: directory.registrationFile)
-        let registration = try directory.configureJobRunner(repositoryID: repository, labels: [kind.rawValue], workloadLabel: kind.rawValue)
+        let registration = try directory.configureJobRunner(repositoryID: repository, labels: [kind.rawValue])
         return try NativeRunnerFolder(directory, registration: registration, xcode: nil)
     }
 
@@ -4303,6 +4264,154 @@ struct HostPairingTests {
         let next = try #require(try await pool.reserve(waiter))
         try await next.withDescriptor { _ in }
         #expect(try await choices().count == 1)
+    }
+
+    @Test func macOSJobsUseTheVerifiedDiskImageAcrossRestarts() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        let host = managedMac(at: root)
+        let storage = try host.installation.initializeStorage()
+        let image = XcodeJobImage(storage: storage, installation: host.installation)
+        defer {
+            do {
+                try await image.eject()
+                try FileManager.default.removeItem(at: root)
+            } catch { Issue.record(error) }
+        }
+        host.storageDidBecomeAvailable(storage)
+        let mac = try nativeFolder(at: root, repository: 1, kind: .macOS)
+        try await host.pool.configureHosted(.init(maximumConcurrentJobs: 1, macOSJobs: 1))
+        let original = storage.buildDirectory.appending(path: "previous")
+        try Data("original".utf8).write(to: original)
+        func check() async {
+            await host.refreshXcodeStorageAccess(in: storage, run: { tool, file, disclaim in
+                if file.deletingLastPathComponent().path == storage.buildDirectory.path {
+                    return .exited(disclaim ? 1 : 0)
+                }
+                return try await XcodeStorageAccess.runLipo(tool, file: file, disclaim: disclaim)
+            }, isExternal: { _ in true })
+        }
+        try Data("unrelated".utf8).write(to: storage.macOSJobImage)
+        await check()
+        #expect(host.macOSStorage == nil)
+        #expect(HostPairingReport(host.management).xcodeStoragePreparationError?.contains(storage.macOSJobImage.path) == true)
+        #expect(try Data(contentsOf: storage.macOSJobImage) == Data("unrelated".utf8))
+        try FileManager.default.removeItem(at: storage.macOSJobImage)
+        await check()
+        #expect(host.xcodeStoragePreparationError == nil)
+        let jobs = try #require(host.macOSStorage)
+        #expect(jobs.directory.path == image.jobs.path)
+        #expect(host.activeStorageDirectory == storage.directory)
+        #expect(host.xcodeStorageAccess.deniedVolume == nil)
+        let slot = NativeRunnerSlot(service: UUID(), workload: .macOS, number: 0, manager: nil, folders: [1: mac])
+        let target = try await slot.claim(1, on: host)
+        let selected = try #require(slot.jobStorage)
+        #expect(target.workFolder == jobs.workDirectory.appending(component: mac.directory.name).path)
+        slot.release(on: host)
+        let environment = host.installation.environment(for: selected, cacheStorage: storage)
+        let hosted = try #require(try HostInstallation.hostedConfiguration(environment: environment))
+        #expect(hosted.storage.buildDirectory.path == jobs.buildDirectory.path)
+        #expect(hosted.cacheStorage.directory.path == storage.directory.path)
+        let mixed = XcodeInvocation(.test, arguments: ["--destination=platform=iOS Simulator", "--", "-destination", "platform=macOS"])
+        #expect(try host.jobStorage(for: .simulator, command: .xcode(mixed))?.directory == jobs.directory)
+        let simulator = XcodeInvocation(.test, arguments: ["--destination=platform=iOS Simulator"])
+        #expect(try host.jobStorage(for: .simulator, command: .xcode(simulator))?.directory == storage.directory)
+        let previous = jobs.buildDirectory.appending(path: "retained")
+        try Data("retained".utf8).write(to: previous)
+        let again = try #require(try await image.prepare(createIfNeeded: false))
+        #expect(again.volumeUUID == jobs.volumeUUID)
+        let destination = root.appending(path: "Moved")
+        try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: false)
+        let conflict = jobs.directory.appending(path: "Nested")
+        try FileManager.default.createDirectory(at: conflict, withIntermediateDirectories: false)
+        await #expect(throws: (any Error).self) { try await host.installation.requestStorageDirectory(conflict) }
+        try FileManager.default.removeItem(at: conflict)
+        _ = try await host.installation.requestStorageDirectory(destination)
+        await #expect(throws: (any Error).self) { try await host.installation.prepareStorageForLaunch() }
+        #expect(try host.installation.storage()?.directory == storage.directory)
+        // Leave the backing device attached, as can happen on an interrupted mount.
+        let unmount = try Process.run(URL(filePath: "/usr/sbin/diskutil"), arguments: ["unmount", host.installation.macOSJobMount.path])
+        unmount.waitUntilExit()
+        try #require(unmount.terminationStatus == 0)
+        await #expect(throws: (any Error).self) { try await slot.claim(1, on: host) }
+        #expect(slot.selected == nil)
+        let installation = host.installation
+        await host.refreshXcodeStorageAccess(in: storage) { _, file, disclaim in
+            if disclaim, file.deletingLastPathComponent().path == jobs.buildDirectory.path, try installation.developerDirectory() == nil {
+                try installation.saveDeveloperDirectory(root)
+                await host.refreshPoolStatus()
+                return .exited(0)
+            }
+            return .exited(disclaim ? 1 : 0)
+        }
+        #expect(host.savedDeveloperDirectory != nil)
+        #expect(host.macOSStorage == nil)
+        #expect(throws: HostAvailability.self) { try host.jobStorage(for: .simulator, command: .xcode(mixed)) }
+        try installation.saveDeveloperDirectory(nil)
+        await host.refreshPoolStatus()
+        await check()
+        let remounted = try #require(host.macOSStorage)
+        #expect(remounted.volumeUUID == jobs.volumeUUID)
+        #expect(try Data(contentsOf: previous) == Data("retained".utf8))
+        #expect(try Data(contentsOf: original) == Data("original".utf8))
+        let wrongDisk = HostInstallation.Storage(directory: storage.directory, volumeUUID: UUID().uuidString)
+        await #expect(throws: HostInstallation.ConfigurationError.self) { try await XcodeJobImage(storage: wrongDisk, installation: host.installation).eject() }
+        try await RemoteOperations.requireStorage(jobs)
+        let moved = try await host.installation.waitForStorageForLaunch(beforeMigration: { active in
+            try await host.operations.prepareForMigration(active)
+        }, onUnavailable: { error in Issue.record(error) })
+        let copy = XcodeJobImage(storage: moved, installation: host.installation)
+        defer {
+            do { try await copy.eject() }
+            catch { Issue.record(error) }
+        }
+        let restarted = managedMac(at: root)
+        restarted.storageDidBecomeAvailable(moved)
+        let readable = managedMac(at: root)
+        readable.storageDidBecomeAvailable(moved)
+        try Data().write(to: installation.macOSJobMount)
+        await readable.refreshXcodeStorageAccess(in: moved) { _, _, _ in .exited(0) }
+        #expect(readable.xcodeStorageAccess.deniedVolume == nil)
+        #expect(HostSettingsReport(readable).xcodeStorageWarning?.contains(installation.macOSJobMount.path) == true)
+        try FileManager.default.removeItem(at: installation.macOSJobMount)
+        await restarted.refreshXcodeStorageAccess(in: moved) { _, _, disclaim in .exited(disclaim ? 1 : 0) }
+        #expect(restarted.mountedJobStorage?.directory.path == copy.jobs.path)
+        #expect(restarted.macOSStorage == nil)
+        #expect(restarted.xcodeStorageAccess.deniedVolume != nil)
+        await restarted.refreshXcodeStorageAccess(in: moved) { _, _, _ in .exited(0) }
+        let mounted = try #require(restarted.macOSStorage)
+        #expect(try Data(contentsOf: mounted.buildDirectory.appending(path: "retained")) == Data("retained".utf8))
+    }
+
+    @Test func aMoveCleansUpInterruptedOperationsInTheOriginalJobImage() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        let (host, storage, shown, endpoint, directory) = try await hostAndCheckout(at: root)
+        let image = XcodeJobImage(storage: storage, installation: host.installation)
+        let files = FileManager.default
+        defer {
+            await host.management.shutDown()
+            do {
+                try await image.eject()
+                try files.removeItem(at: root)
+            } catch { Issue.record(error) }
+        }
+        await host.refreshXcodeStorageAccess(in: storage, run: { _, file, disclaim in
+            .exited(disclaim && file.deletingLastPathComponent().path == storage.buildDirectory.path ? 1 : 0)
+        }, isExternal: { _ in true })
+        let jobs = try #require(host.macOSStorage)
+        try Data().write(to: directory.appending(path: "block-cleanup"))
+        let status = try await RemoteOperationClient.run(
+            .xcode(.init(.build)), in: Checkout.containing(directory), on: shown, at: endpoint,
+            outputDirectory: root.appending(path: "Output"), warning: { _ in }
+        ) { _ in }
+        #expect(status == 3)
+        let build = jobs.buildDirectory.appending(path: "Remote")
+        let leftover = build.appending(path: try #require(files.contentsOfDirectory(atPath: build.path).first))
+        try #require(chflags(leftover.appending(path: "Job/CleanupBlocked").path, 0) == 0)
+        try await image.eject()
+        try await host.operations.prepareForMigration(storage)
+        let reopened = try #require(try await image.prepare(createIfNeeded: false))
+        #expect(reopened.directory == jobs.directory)
+        #expect(!files.fileExists(atPath: leftover.path))
     }
 
     @Test func xcodeStorageAccessWithdrawsAndRestoresOnlyMacOSOffers() async throws {
@@ -4707,7 +4816,7 @@ struct HostPairingTests {
         let controls = PublicRunnerControls(installation: runner.installation)
         controls.hostedCount = 2
         let slot = PublicVMSlot(2, controls: controls)
-        defer { await slot.finishRetirements() }
+        defer { await slot.stopFinishRetry() }
         let first = GitHubJobDispatch.Slot(mac: mac.id, number: slot.number)
         let job = try await dispatch.offer(first, pinned: nil) { _ in }
         let failure = "The guest Actions listener ended with status 4."
@@ -4737,7 +4846,7 @@ struct HostPairingTests {
     }
 
     @available(macOS 27, *)
-    @Test func publicVMRetiresLegacyRegistrationsEvenForSelectedRepositories() async throws {
+    @Test func publicVMClaimsOnlySelectedRepositoriesAndDrainsWhenTheManagerChanges() async throws {
         let installation = HostInstallation(homeDirectory: .temporaryDirectory.appending(path: UUID().uuidString))
         let controls = PublicRunnerControls(installation: installation)
         let first = GitHubRepository(id: 1, fullName: "owner/A", isPrivate: false, visibility: "public")
@@ -4768,30 +4877,6 @@ struct HostPairingTests {
             #expect(slot.report?.repository == first.fullName)
         }
         #expect(activities.started == 2 && activities.active == 0)
-        let root = installation.homeDirectory
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: root) }
-        let pairing = UUID()
-        let prefix = PublicRunnerStatus.listenerName(pairing: pairing, slot: 1)
-        let session = root.appending(path: "\(prefix)-1.json")
-        let legacy = root.appending(path: "Session-1.json")
-        try Data("legacy session".utf8).write(to: legacy)
-        try Data().write(to: root.appending(path: "\(prefix)-2.json.registered"))
-        try Data().write(to: root.appending(path: "\(prefix)-2-2.json.registered"))
-        let restored = PublicVMSlot(1, controls: controls)
-        try restored.restoreRegistrations(in: root, pairing: pairing, image: root)
-        #expect(restored.registered == [1, 2])
-        #expect(try Data(contentsOf: session) == Data("legacy session".utf8))
-        restored.reconcile { id in
-            guard id == 1 else { throw HostSettingsError("Permission denied") }
-            try await restored.retire(repositoryID: id, file: session) {}
-        }
-        await restored.finishRetirements()
-        #expect(restored.registered == [2])
-        #expect(!FileManager.default.fileExists(atPath: session.path))
-        #expect(restored.report?.error?.contains("Permission denied") == true)
-        #expect(FileManager.default.fileExists(atPath: root.appending(path: "\(prefix)-2.json.registered").path))
-        #expect(FileManager.default.fileExists(atPath: root.appending(path: "\(prefix)-2-2.json.registered").path))
         let fixed = PublicRunnerControls(installation: installation, pinnedRepositoryID: second.id)
         fixed.updateRepositories([first])
         #expect(fixed.repositoryIDs.isEmpty)
@@ -4806,17 +4891,11 @@ struct HostPairingTests {
         fixed.updateRepositories([first, second])
         #expect(fixed.repositoryIDs == [second.id])
 
-        let args = ["/bin/xcode-runner", "host", "vm", "serve", "--image", "/Volumes/VM/Runner"]
-        let pin = VMDeployment.LegacyService(programArguments: args + ["--repository-id", "2"])
-        let selected = VMDeployment.LegacyService(programArguments: args + ["--selected-repositories"])
         let original = URL(filePath: "/Volumes/VM/Runner", directoryHint: .isDirectory)
+        let pairing = UUID()
         let previous = VMDeployment(initial: original, repositoryID: nil, manager: nil, pairing: UUID())
         #expect(VMDeployment.identity(for: nil, localID: nil, previous: previous) == previous.pairing)
         #expect(VMDeployment.identity(for: pairing, localID: nil, previous: previous) == pairing)
-        #expect(pin.matches(original, repositoryID: 2))
-        #expect(!pin.matches(original, repositoryID: nil))
-        #expect(selected.matches(original, repositoryID: nil))
-        #expect(!selected.matches(original.appending(path: "other"), repositoryID: nil))
     }
 
     @available(macOS 27, *)
@@ -4839,7 +4918,6 @@ struct HostPairingTests {
         let activities = RunActivityCounter()
         let second = PublicVMSlot(2, controls: controls, beginActivity: activities.begin)
         #expect(controls.vmCount == 1)
-        #expect(first.suffix.isEmpty && second.suffix != first.suffix)
         #expect(PublicVMSlot.directoryName(1) != PublicVMSlot.directoryName(2))
         #expect(second.report == nil)
         await controls.apply(.init(id: UUID(), operation: .setVMCount(2)))
@@ -4882,16 +4960,6 @@ struct HostPairingTests {
         }
         #expect(settings.status(volumes: nil).error?.contains("Guest cleanup failed.") == true)
         #expect(!first.draining && !second.draining)
-        let pairing = UUID()
-        let session = root.appending(path: "\(PublicRunnerStatus.listenerName(pairing: pairing, slot: 2))-7.json")
-        try await second.retire(repositoryID: 7, file: session) { Issue.record("An unused slot has no registration.") }
-        try Data().write(to: session.appendingPathExtension("registered"))
-        let restored = PublicVMSlot(2, controls: controls)
-        try restored.restoreRegistrations(in: root, pairing: pairing, image: root)
-        var removals = 0
-        try await restored.retire(repositoryID: 7, file: session) { removals += 1 }
-        try await restored.retire(repositoryID: 7, file: session) { removals += 1 }
-        #expect(removals == 1)
     }
     #endif
 
@@ -5187,7 +5255,7 @@ struct HostPairingTests {
                 return
             }
             if known {
-                try folder.configureJobRunner(repositoryID: 42, labels: [], workloadLabel: nil)
+                try folder.configureJobRunner(repositoryID: 42, labels: [])
                 try folder.markUnregistering(from: 43)
             }
             await controls.apply(change)
@@ -7369,6 +7437,9 @@ struct HostPairingTests {
 
     @Test func aDashboardKeepsResultsWhenRunnerCleanupFails() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        // A freely chosen storage path can end with the same components as a mounted job disk.
+        let installation = HostInstallation(homeDirectory: root.appending(path: "Home"))
+        _ = try installation.initializeStorage(at: root.appending(path: "Library/XcodeRunnerKit/JobVolume/Jobs"))
         let (host, storage, shown, endpoint, directory) = try await hostAndCheckout(at: root)
         let build = storage.buildDirectory.appending(path: "Remote")
         let files = FileManager.default

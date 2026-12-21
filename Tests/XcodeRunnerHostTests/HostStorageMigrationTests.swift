@@ -256,6 +256,8 @@ struct HostStorageMigrationTests {
         for directory in [source.workDirectory, source.compilationCacheDirectory, source.buildDirectory] {
             try Data("retained job data".utf8).write(to: directory.appending(path: "data"))
         }
+        // The storage predates job images and may already contain a file with this name.
+        try FileManager.default.createSymbolicLink(at: source.macOSJobImage, withDestinationURL: source.buildDirectory.appending(path: "data"))
         let queued = "101/.obsolete-generations/\(UUID().uuidString)"
         let pendingDeletion = source.compilationCacheDirectory.appending(path: queued)
         try FileManager.default.createDirectory(at: pendingDeletion, withIntermediateDirectories: true)
@@ -270,6 +272,7 @@ struct HostStorageMigrationTests {
         #expect(try HostInstallation.hostedConfiguration(environment: environment)?.storage.directory == source.directory)
         let migrated = try await installation.prepareStorageForLaunch()
         #expect(migrated.directory == target)
+        #expect(try migrated.macOSJobImage.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink == true)
         #expect(try installation.storage()?.directory == target)
         #expect(try installation.requestedStorageDirectory() == target)
         for name in ["Work", "CompilationCache", "Build"] {

@@ -35,6 +35,7 @@ def run(engine, checkout, output, file, event, repository, sha, ref, base, prese
                'HOME': str(home), 'LANG': 'en_US.UTF-8', 'TMPDIR': tempfile.gettempdir(),
                'ACT_DISABLE_VERSION_CHECK': '1'}
         for key in ('DEVELOPER_DIR', 'XCODE_RUNNER_HOST_ROOT', 'XCODE_RUNNER_HOST_STORAGE_DIRECTORY',
+                    'XCODE_RUNNER_HOST_CACHE_STORAGE_DIRECTORY', 'XCODE_RUNNER_HOST_CACHE_STORAGE_UUID',
                     'XCODE_RUNNER_HOST_STORAGE_UUID', 'XCODE_RUNNER_HOST_EXECUTABLE', 'XCODE_RUNNER_CACHE_SOCKET'):
             if key in os.environ:
                 env[key] = os.environ[key]

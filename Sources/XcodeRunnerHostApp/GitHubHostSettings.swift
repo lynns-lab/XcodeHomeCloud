@@ -26,16 +26,6 @@ struct GitHubHostConfiguration: Codable, Equatable {
     }
 }
 
-extension GitHubHostConfiguration {
-    init(from decoder: any Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        repositories = try container.decode([GitHubRepository].self, forKey: .repositories)
-        viewOnly = try container.decodeIfPresent(Set<Int>.self, forKey: .viewOnly) ?? []
-        // Settings saved before unlinking removed runners have no unlinked repositories.
-        unlinkedRepositories = try container.decodeIfPresent([GitHubRepository].self, forKey: .unlinkedRepositories) ?? []
-    }
-}
-
 @MainActor @Observable
 final class GitHubHostSettings {
     let app: GitHubApp
@@ -803,7 +793,7 @@ final class GitHubHostSettings {
     func answer(_ request: RunnerRequest) async -> HostLinkReply {
         switch request {
         case .hostName, .inventory, .markLabelsApplied: break
-        case .prepareArchive, .installPrivateRunner, .didRetireScaleSet, .configureJobRunner, .markUnregistering, .retainRegistration, .markRemoved:
+        case .prepareArchive, .installPrivateRunner, .configureJobRunner, .markUnregistering, .retainRegistration, .markRemoved:
             guard storageIsReady, !isShuttingDown else {
                 return .refused("Runner changes wait until storage is ready and XcodeHomeRunner is running.")
             }
@@ -817,7 +807,6 @@ final class GitHubHostSettings {
                 case .installPrivateRunner(let installation): try await mac.install(installation)
                 case let .markUnregistering(runner, repositoryID):
                     return .canRemoveRunner(try await mac.markUnregistering(runner, from: repositoryID))
-                case let .didRetireScaleSet(name, runner): try await mac.didRetireScaleSet(name, in: runner)
                 case let .configureJobRunner(runner, repositoryID, labels, developerDirectory):
                     try await mac.configureJobRunner(runner, repositoryID: repositoryID, labels: labels, developerDirectory: developerDirectory)
                 case .retainRegistration(let runner): try await mac.retainRegistration(runner)
@@ -1119,22 +1108,14 @@ final class GitHubHostSettings {
 }
 
 extension GitHubHostSettings {
-    /// A deselected repository cannot grant a new listener. The manager can still remove this pairing's set.
-    func retirePublicRunner(repositoryID: Int, pairing: UUID, slot: Int) async throws {
-        guard PublicRunnerStatus.supportedVMCounts.contains(slot) else {
-            throw HostSettingsError("The public repository is no longer available for runner cleanup.")
-        }
-        try await removeScaleSet(PublicRunnerStatus.listenerName(pairing: pairing, slot: slot), repositoryID: repositoryID)
-    }
-
-    private func removeScaleSet(_ name: String, repositoryID: Int, jobs: GitHubJobDispatch? = nil) async throws {
+    private func removeScaleSet(_ name: String, repositoryID: Int, jobs: GitHubJobDispatch) async throws {
         guard management?.manager == nil,
               let repository = repositories.first(where: { $0.id == repositoryID }) else {
             throw HostSettingsError("The repository is no longer available for runner cleanup.")
         }
         try await authenticated { token in
             // A restart can leave a pending runner deletion on a repository that no longer has a listener.
-            try await jobs?.retryRemovals(for: repositoryID) { runner in
+            try await jobs.retryRemovals(for: repositoryID) { runner in
                 do { try await client.removeRunner(runner, from: repository, accessToken: token) }
                 catch GitHubError.response(status: 404, message: _) {}
             }

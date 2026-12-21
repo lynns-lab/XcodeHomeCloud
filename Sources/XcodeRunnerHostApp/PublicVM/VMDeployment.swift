@@ -28,26 +28,13 @@ import XcodeRunnerVM
         return installation.hostRoot.appending(path: "vm-\(pairing)-\(mode)-\(key).json")
     }
 
-    struct LegacyService: Decodable {
-        let programArguments: [String]
-        enum CodingKeys: String, CodingKey { case programArguments = "ProgramArguments" }
-
-        func matches(_ initial: URL, repositoryID: Int?) -> Bool {
-            guard Array(programArguments.dropFirst().prefix(3)) == ["host", "vm", "serve"] else { return false }
-            // Parse the same argument syntax as the old service, including --option=value.
-            guard let command = try? VMCommand.Serve.parse(Array(programArguments.dropFirst(4))) else { return false }
-            return initial.path == URL(filePath: command.options.image, directoryHint: .isDirectory).path &&
-                command.repositoryID == repositoryID && command.selectedRepositories == (repositoryID == nil)
-        }
-    }
-
     static func identity(for manager: UUID?, localID: UUID?, previous: Self?) -> UUID {
         if let manager { return manager }
         if let previous, previous.manager == nil { return previous.pairing }
         return localID ?? UUID()
     }
 
-    static func attach(_ initial: URL, repositoryID: Int?, adopt: Bool) async throws {
+    static func attach(_ initial: URL, repositoryID: Int?) async throws {
         let installation = HostInstallation()
         let file = installation.hostRoot.appending(path: "public-vm.json")
         try FileManager.default.createDirectory(at: installation.hostRoot, withIntermediateDirectories: true)
@@ -62,14 +49,6 @@ import XcodeRunnerVM
         guard record?.manager?.needsPairing != true else { throw HostLinkError.rejected }
         let manager = record?.manager?.id
         let pool = HostExecutionPool(directory: installation.poolDirectory)
-        if adopt {
-            let plist = installation.homeDirectory.appending(path: "Library/LaunchAgents/lynnpd.xcodehomerunner.public-vm.plist")
-            let service = try PropertyListDecoder().decode(LegacyService.self, from: Data(contentsOf: plist))
-            guard manager != nil, service.matches(initial, repositoryID: repositoryID),
-                  try pool.configuration()?.vmCount ?? 0 == 0 else {
-                throw HostSettingsError("Use the original dedicated agent’s image and repository options on a paired runner with public VMs off.")
-            }
-        }
         let previous: Self?
         do { previous = try JSONDecoder().decode(Self.self, from: Data(contentsOf: file)) }
         catch CocoaError.fileReadNoSuchFile { previous = nil }
@@ -84,23 +63,13 @@ import XcodeRunnerVM
         let image = try VMImage(root: storage.directory)
         try await VMWorker.verify(image)
         try storage.pin()
-        let count = adopt ? storage.vmCount : 0
-        guard !adopt || PublicRunnerStatus.supportedVMCounts.contains(count) && count <= capacity(memory: image.memoryBytes) else {
-            throw HostSettingsError("The saved VM count is unavailable on this Mac.")
+        do {
+            try await pool.configureHosted(.init(vmCount: 0), defaultMaximum: HostInstallation.defaultMaximumConcurrentJobs)
+        } catch let failure as HostExecutionPool.ConfigurationCleanupFailure {
+            FileHandle.standardError.write(Data("Limits saved. Simulator cleanup needs attention: \(failure.localizedDescription)\n".utf8))
         }
-        func commit(_ update: HostExecutionPool.ConfigurationUpdate) async throws {
-            do { try await pool.configureHosted(update, defaultMaximum: HostInstallation.defaultMaximumConcurrentJobs) }
-            catch let failure as HostExecutionPool.ConfigurationCleanupFailure {
-                FileHandle.standardError.write(Data("Limits saved. Simulator cleanup needs attention: \(failure.localizedDescription)\n".utf8))
-            }
-        }
-        if !adopt { try await commit(.init(vmCount: 0)) }
-        // Publish the verified identity while VM admission is off. The pool write is the only enable step.
         try JSONEncoder().encode(deployment).write(to: file, options: .atomic)
-        if adopt {
-            try await commit(.init(maximumConcurrentJobs: 0, macOSJobs: 0, checkJobs: 0, vmCount: count, shareSimulatorSlots: false))
-        }
-        print("Attached \(storage.directory.path). Public VM limit: \(count).")
+        print("Attached \(storage.directory.path). Public VM limit: 0.")
     }
 
     static func monitor(_ settings: HostSettingsModel) async {

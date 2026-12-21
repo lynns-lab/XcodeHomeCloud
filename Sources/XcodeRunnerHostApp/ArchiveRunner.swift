@@ -9,7 +9,7 @@ import XcodeRunnerHostSupport
 import XcodeRunnerKit
 
 enum ArchiveEvent: Codable, Sendable {
-    case busy, accepted(supportsCancellation: Bool? = nil), bytes(Data)
+    case busy, accepted, bytes(Data)
     case finished(String?, failure: ArchiveFailure? = nil)
 }
 
@@ -57,10 +57,10 @@ struct LocalDistributionService: DistributionService {
                     catch { reasons.append("\(mac.name): \(error.localizedDescription)"); continue }
                     try requireDispatch()
                     do {
-                        return try await Self.remote(job, source: tar, to: file, mac: mac, endpoint: endpoint) { supportsCancellation in
+                        return try await Self.remote(job, source: tar, to: file, mac: mac, endpoint: endpoint) {
                             try requireDispatch()
                             guard peers.mac(mac.id) != nil else { throw HostSettingsError("The runner is no longer paired.") }
-                            try progress(.building(mac.name, supportsCancellation: supportsCancellation))
+                            try progress(.building(mac.name))
                         }
                     } catch HostAvailability.busy { busy = true }
                     catch HostAvailability.unavailable(let reason) { reasons.append("\(mac.name): \(reason)") }
@@ -85,9 +85,9 @@ struct LocalDistributionService: DistributionService {
 
     static func remote(_ job: ArchiveJob, source: URL, to result: URL, mac: PairedMac, endpoint: NWEndpoint,
                        cancellationTimeout: Duration = HostLink.requestTimeout + .seconds(60),
-                       beforeTransfer: @escaping @MainActor @Sendable (Bool) throws -> Void) async throws -> String {
+                       beforeTransfer: @escaping @MainActor @Sendable () throws -> Void) async throws -> String {
         enum Phase: Equatable {
-            case requesting, legacy, running, cancelling(Task<Void, any Error>)
+            case requesting, running, cancelling(Task<Void, any Error>)
 
             var cancellationTimer: Task<Void, any Error>? {
                 if case .cancelling(let timer) = self { return timer }
@@ -104,16 +104,14 @@ struct LocalDistributionService: DistributionService {
                     try await link.send(.buildArchive(job))
                     return try await link.receive()
                 }
-                let supportsCancellation: Bool
                 switch reply {
                 case .archiveEvent(.busy): throw HostAvailability.busy
-                case .archiveEvent(.accepted(let supported)):
-                    supportsCancellation = supported == true && job.runID != nil
+                case .archiveEvent(.accepted): break
                 case .refused(let reason): throw HostAvailability.unavailable(reason)
                 default: throw HostLinkError.unexpectedReply
                 }
-                phase.withLock { $0 = supportsCancellation ? .running : .legacy }
-                try await beforeTransfer(supportsCancellation)
+                phase.withLock { $0 = .running }
+                try await beforeTransfer()
                 do {
                     try await ArtifactStore.stream(source) { data in
                         if phase.withLock({ $0.cancellationTimer != nil }) { throw CancellationError() }
@@ -123,13 +121,12 @@ struct LocalDistributionService: DistributionService {
                 } catch is CancellationError where phase.withLock({ $0.cancellationTimer != nil }) {
                     // Send cancellation below, in order after the last chunk, and read the cleanup result.
                 }
-                guard supportsCancellation, let id = job.runID else { return try await receive(link, to: result) }
                 return try await withThrowingTaskGroup(of: String.self) { group in
                     defer { group.cancelAll() }
                     group.addTask { try await receive(link, to: result) }
                     group.addTask {
                         for await _ in cancel.stream {
-                            try await link.send(.distribution(.cancel(id)))
+                            try await link.send(.distribution(.cancel(job.runID)))
                         }
                         throw CancellationError()
                     }
@@ -261,7 +258,7 @@ extension HostSettingsModel {
                     let source = folder.appending(path: "Source.tar.gz")
                     let result = folder.appending(path: "Archive.zip")
                     let output = try ArtifactStore.output(source)
-                    try await reply(.archiveEvent(.accepted(supportsCancellation: true)))
+                    try await reply(.archiveEvent(.accepted))
                     accepted = true
                     archivesFromManager += 1
                     while true {
@@ -293,7 +290,7 @@ extension HostSettingsModel {
                 response = .archiveEvent(.busy)
             } catch {
                 let failure = ArchiveFailure(error)
-                if accepted, job.runID != nil {
+                if accepted {
                     response = .archiveEvent(.finished(nil, failure: failure))
                 } else {
                     response = .refused([failure.message, failure.cleanupWarning].compactMap { $0 }.joined(separator: " "))

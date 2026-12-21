@@ -378,9 +378,6 @@ struct PairedRunnerMac: RunnerMac {
         default: throw HostLinkError.unexpectedReply
         }
     }
-    func didRetireScaleSet(_ name: String, in runner: String) async throws {
-        try await change(.didRetireScaleSet(name: name, runner: runner))
-    }
 
     func configureJobRunner(_ runner: String, repositoryID: Int, labels: [String], developerDirectory: String?) async throws {
         try await change(.configureJobRunner(runner: runner, repositoryID: repositoryID, labels: labels, developerDirectory: developerDirectory))
@@ -560,7 +557,7 @@ final class PairedMacs: MacList {
     ///   - browses: Whether to find Macs with Bonjour. Tests pass endpoints instead.
     ///   - version: The version of this Mac's messages.
     ///   - dashboardID: Identifies this dashboard to the manager that it pairs with, across pairings. Without one, the
-    ///     manager keeps the dashboard's earlier pairings, as it does for a dashboard that has not updated.
+    ///     manager keeps the dashboard's earlier pairings.
     ///   - openURL: Opens GitHub's pages in this Mac's browser for a manager that a dashboard shows.
     init(
         store: any SecretStore, name: String, role: PairingRole, browses: Bool = true, version: Int = HostLink.version,
@@ -589,8 +586,7 @@ final class PairedMacs: MacList {
         )
     }
 
-    /// A dashboard with several legacy pairings has no destination until its user disconnects the extra managers.
-    var dashboardHost: PairedMac? { macs.count == 1 ? macs.first : nil }
+    var dashboardHost: PairedMac? { role == .dashboard ? macs.first : nil }
 
     // The service supplies this credential from managing-host. It is never a dashboard-hosts entry.
     private(set) var grantedHost: PairedMac?
@@ -621,18 +617,15 @@ final class PairedMacs: MacList {
         updateDiscovery()
     }
 
-    var hasLegacyHosts: Bool { role == .dashboard && macs.count > 1 }
     private(set) var disconnectingHost: HostPairing.ID?
-    var isDisconnectingLegacyHost: Bool { hasLegacyHosts && disconnectingHost != nil }
-
-    var legacyHostMessage: String? {
-        guard hasLegacyHosts else { return nil }
-        return "This dashboard is paired with multiple managers from an earlier version. Disconnect all but the manager you want to use."
-    }
 
     private func readPairings() throws -> [PairedMac] {
         guard let data = try store.read() else { return [] }
-        return try JSONDecoder().decode([PairedMac].self, from: data)
+        let saved = try JSONDecoder().decode([PairedMac].self, from: data)
+        guard role != .dashboard || saved.count <= 1 else {
+            throw HostSettingsError("A dashboard can pair with only one manager.")
+        }
+        return saved
     }
 
     func mac(_ id: HostPairing.ID) -> PairedMac? {
@@ -710,7 +703,7 @@ final class PairedMacs: MacList {
             packageServiceStarted = true
             updatePackageListeners()
         }
-        guard browses, browsing == nil, grantedHost != nil || (!macs.isEmpty && !hasLegacyHosts) else { return }
+        guard browses, browsing == nil, grantedHost != nil || !macs.isEmpty else { return }
         browsing = Task {
             await withTaskGroup { group in
                 group.addTask {
@@ -891,13 +884,6 @@ final class PairedMacs: MacList {
             do {
                 try await owner.github.dispatch.finish(.init(mac: pairing.id, number: number), id: id, error: error)
             } catch { return try await reply(.refused(error.localizedDescription)) }
-            return try await reply(.completed)
-        case .retirePublicRunner(let id, let slot):
-            do {
-                try await owner.github.retirePublicRunner(repositoryID: id, pairing: pairing.id, slot: slot)
-            } catch {
-                return try await reply(.refused(error.localizedDescription))
-            }
             return try await reply(.completed)
         case .publicRunnerReport(let id, let state, let details, let activity):
             // Only the requesting manager receives the result, never a dashboard or a guest.
@@ -1151,7 +1137,7 @@ final class PairedMacs: MacList {
 
     private func updateDiscovery() {
         if role == .dashboard { dashboardJobs.keepJobs(for: submitters) }
-        if grantedHost == nil && (macs.isEmpty || hasLegacyHosts) {
+        if grantedHost == nil && macs.isEmpty {
             stopBrowsing()
         } else if browsing == nil {
             start()
@@ -1212,7 +1198,7 @@ final class PairedMacs: MacList {
 
     private func removalEndpoint(for mac: PairedMac) async throws -> NWEndpoint {
         if let endpoint = endpoints[mac.id] { return endpoint }
-        if browses, hasLegacyHosts || mac.id == grantedHost?.id { return try await RemoteOperationClient.find(mac) }
+        if browses, mac.id == grantedHost?.id { return try await RemoteOperationClient.find(mac) }
         throw notFound(mac)
     }
 
@@ -1220,18 +1206,9 @@ final class PairedMacs: MacList {
     func checkRuns(on id: HostPairing.ID, beforeRemoving mac: ListedMac) async -> String? {
         do {
             guard let host = self.mac(id) else { throw CancellationError() }
-            let reply: HostLinkReply
-            if hasLegacyHosts {
-                // There is no selected manager. Include finding this pairing in the same deadline as the read.
-                reply = try await HostLink.within(HostLink.requestTimeout) {
-                    let endpoint = try await self.removalEndpoint(for: host)
-                    return try await self.dashboardReply(.runs, from: host, at: endpoint)
-                }
-            } else {
-                // A background read may have started before the work this dialog must count.
-                let endpoint = try await removalEndpoint(for: host)
-                reply = try await dashboardReply(.runs, from: host, at: endpoint)
-            }
+            // A background read may have started before the work this dialog must count.
+            let endpoint = try await removalEndpoint(for: host)
+            let reply = try await dashboardReply(.runs, from: host, at: endpoint)
             guard case .runs = reply else { throw HostLinkError.unexpectedReply }
             return nil
         } catch {
@@ -1275,7 +1252,7 @@ final class PairedMacs: MacList {
     /// Ends the pairing on both Macs. A Mac that cannot be told keeps accepting this Mac until the person ends the
     /// pairing there.
     func remove(_ id: HostPairing.ID) async {
-        guard let mac = macs.first(where: { $0.id == id }), !isDisconnectingLegacyHost else { return }
+        guard let mac = macs.first(where: { $0.id == id }) else { return }
         if role == .dashboard { disconnectingHost = id }
         defer { disconnectingHost = nil }
         var notice: String?
@@ -1624,28 +1601,18 @@ final class PairedMacs: MacList {
 
     func distribution(_ request: DistributionRequest, on host: PairedMac,
                       beginActivity: RunActivity.Begin = RunActivity.begin) async throws -> DistributionReport {
-        do {
-            let endActivity: (() -> Void)? = switch request {
-            case .start, .upload, .cancel: beginActivity()
-            default: nil
-            }
-            defer { endActivity?() }
-            guard case .distribution(let report) = try await dashboardReply(.distribution(request), from: host) else {
-                throw HostLinkError.unexpectedReply
-            }
-            // A log reply carries no history.
-            if case .output = request { return report }
-            settings[host.id]?.lastRuns.distributions = report.runs.filter { $0.stage.inProgress }
-            return report
-        } catch let error as HostLinkError {
-            // A manager that predates cancellation closes the connection when decoding the request.
-            if case .cancel(let id) = request, error.isConnectionFailure,
-               let report = try? await distribution(.list, on: host),
-               let notice = report.runs.first(where: { $0.id == id })?.cancellationNotice {
-                throw HostSettingsError(notice)
-            }
-            throw error
+        let endActivity: (() -> Void)? = switch request {
+        case .start, .upload, .cancel: beginActivity()
+        default: nil
         }
+        defer { endActivity?() }
+        guard case .distribution(let report) = try await dashboardReply(.distribution(request), from: host) else {
+            throw HostLinkError.unexpectedReply
+        }
+        // A log reply carries no history.
+        if case .output = request { return report }
+        settings[host.id]?.lastRuns.distributions = report.runs.filter { $0.stage.inProgress }
+        return report
     }
 
     func dashboardReply(_ request: HostLinkRequest, from host: PairedMac) async throws -> HostLinkReply {
@@ -1976,7 +1943,7 @@ extension HostLinkRequest {
         switch self {
         case .runs, .settings(.read), .installDashboardGrant, .github(.read):
             HostLink.requestTimeout
-        case .releaseKeys, .repositoryEntries, .distribution, .buildArchive, .archiveChunk, .actions, .settings, .syncJobOptions, .github, .nativeReport, .nativeReady, .nativePrepared, .nativeFinished, .retirePublicRunner, .publicRepositories, .publicVMReady, .runnerReceived, .publicVMFinished, .publicRunnerReport, .fetchPackage, .packageData, .packageEnd, .compilerCache:
+        case .releaseKeys, .repositoryEntries, .distribution, .buildArchive, .archiveChunk, .actions, .settings, .syncJobOptions, .github, .nativeReport, .nativeReady, .nativePrepared, .nativeFinished, .publicRepositories, .publicVMReady, .runnerReceived, .publicVMFinished, .publicRunnerReport, .fetchPackage, .packageData, .packageEnd, .compilerCache:
             PairedMacs.changeTimeout
         case .macs(let request):
             // The manager reads or changes one of its Macs before it answers, within its own time limits.

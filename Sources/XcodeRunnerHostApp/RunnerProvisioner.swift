@@ -89,7 +89,6 @@ protocol RunnerProvisioningClient: Sendable {
     func listRunners(repository: GitHubRepository, accessToken: String) async throws -> [GitHubRunner]
     func registrationToken(repository: GitHubRepository, accessToken: String) async throws -> String
     func runnerDownload(accessToken: String) async throws -> GitHubRunnerDownload
-    func removeJobScaleSet(_ name: String, in repository: GitHubRepository, accessToken: String) async throws
     func removeRunner(_ id: Int, from repository: GitHubRepository, accessToken: String) async throws
     func setCustomLabels(_ labels: [String], ofRunner id: Int, in repository: GitHubRepository, accessToken: String) async throws
 }
@@ -228,7 +227,7 @@ actor RunnerProvisioner {
                 return .success(nil)
             } catch { return .failure(error) }
         }
-        // Resolve legacy registrations before asking for admin-only runner listings.
+        // Resolve registrations without a job record before asking for admin-only runner listings.
         if unlinked.contains(where: \.requiresNativeRemoval) {
             for local in initialLocal where local.job == nil {
                 if let name = local.registration.repositoryFullName, resolvedRepositories[name.lowercased()] == nil,
@@ -336,10 +335,6 @@ actor RunnerProvisioner {
                 try Task.checkCancellation()
                 guard let snapshot = snapshots[repository.id] else { throw CancellationError() }
                 var remote = try snapshot.get()
-                for folder in inventory.folders {
-                    do { try await retireLegacyScaleSet(in: folder, repository: repository, token: token) }
-                    catch { problems.append(.failed("Could not retire \(folder.name): \(error.localizedDescription)")) }
-                }
                 guard let ownership = localOwnership[repository.id] else { throw CancellationError() }
                 var local = try ownership.get()
                 knownRunners = Self.managedRunners(local: local, remote: remote)
@@ -353,7 +348,7 @@ actor RunnerProvisioner {
                 // Existing runners get the Mac's labels and lose those that left its list. Their other labels stay.
                 let roles = local.reduce(into: [String: RunnerWorkload]()) { roles, runner in
                     if let job = runner.job {
-                        roles[runner.name] = job.workloadLabel.flatMap(RunnerWorkload.init(rawValue:)) ?? .simulator
+                        roles[runner.name] = job.workload
                     } else if let registered = knownRunners.first(where: runner.matches) {
                         // A new bootstrap can register before the next inventory refresh writes its job record.
                         let labels = Self.customLabels(of: registered)
@@ -583,7 +578,6 @@ actor RunnerProvisioner {
                             continue
                         }
                         do {
-                            try await retireLegacyScaleSet(in: candidate.folder, repository: repository, token: token)
                             if let registered = candidate.registered {
                                 try await client.removeRunner(registered.id, from: repository, accessToken: token)
                             }
@@ -624,16 +618,9 @@ actor RunnerProvisioner {
         return statuses
     }
 
-    private func retireLegacyScaleSet(in folder: RunnerFolder, repository: GitHubRepository, token: String) async throws {
-        guard let job = try folder.jobRegistration(), job.repositoryID == repository.id, job.managerIntake != true else { return }
-        try await client.removeJobScaleSet(job.name, in: repository, accessToken: token)
-        try await mac.didRetireScaleSet(job.name, in: folder.name)
-    }
-
     private func configureJobRunner(_ runner: LocalRunner, repository: GitHubRepository, labels: [String], developerDirectory: String?) async throws {
         let directory = labels.contains(where: RunnerEnvironment.requiresSelectedXcode) ? developerDirectory : nil
-        let needsWorkload = runner.job?.workloadLabel == nil && labels.contains { RunnerWorkload(rawValue: $0) != nil }
-        if runner.job?.labels != labels || runner.job?.developerDirectory != directory || needsWorkload {
+        if runner.job?.labels != labels || runner.job?.developerDirectory != directory {
             try await mac.configureJobRunner(runner.folder.name, repositoryID: repository.id, labels: labels, developerDirectory: directory)
         }
     }

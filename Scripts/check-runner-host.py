@@ -188,7 +188,7 @@ def fixture(root, name):
     (directory / '.runner').write_text(json.dumps({'agentId': zlib.crc32(name.encode()), 'agentName': name,
                                                         'gitHubUrl': 'https://github.com/fixture/Project', 'workFolder': str(work.resolve())}))
     (directory / '.xcode-home-runner-job.json').write_text(json.dumps({
-        'name': name + '-ci-fixture', 'repositoryID': zlib.crc32(name.encode()), 'labels': ['fixture'], 'managerIntake': True}))
+        'name': name + '-ci-fixture', 'repositoryID': zlib.crc32(name.encode()), 'labels': ['fixture']}))
     (directory / '.xcode-runner-host').touch()
     (directory / 'worker.py').write_text('''import json, os, signal, time
 from pathlib import Path
@@ -290,31 +290,6 @@ with tempfile.TemporaryDirectory(prefix='RunnerHost test 日本語 ') as tempora
             first_group = json.loads((first/'pid.json').read_text())['group']
             second_group = json.loads((second/'pid.json').read_text())['group']
             assert first_group != second_group
-            legacy = fixture(runners, 'legacy-migration')
-            (legacy/'.xcode-runner-host').unlink()
-            (legacy/'stop-delay').write_text('8')
-            (legacy/'bin/runsvc.sh').write_text((legacy/'runsvc.sh').read_text())
-            legacy_label = f'lynnpd.xcodehomerunner.legacy.{os.getpid()}'
-            legacy_target = f'gui/{os.getuid()}/{legacy_label}'
-            legacy_plist = root/'legacy.plist'
-            legacy_plist.write_bytes(plistlib.dumps({
-                'Label':legacy_label, 'ProgramArguments':['/bin/bash',str(legacy/'runsvc.sh')],
-                'WorkingDirectory':str(legacy), 'RunAtLoad':True,
-            }))
-            (legacy/'.service').write_text(str(legacy_plist)+'\n')
-            subprocess.run(['launchctl','bootstrap',f'gui/{os.getuid()}',str(legacy_plist)],check=True)
-            try:
-                wait_for(lambda:(legacy/'pid.json').exists(), 'Individual service did not start')
-                legacy_pid = json.loads((legacy/'pid.json').read_text())['pid']
-                migration = subprocess.Popen(['bash',str(scripts/'enable-hosted-runner.sh'),str(legacy)],
-                                             env=environment, stdout=log,stderr=log)
-                wait_for(lambda:(legacy/'stopping').exists(), 'Individual service did not start shutdown')
-                assert alive(legacy_pid) and not (legacy/'.xcode-runner-host').exists()
-                assert migration.wait(timeout=HANG_LIMIT) == 0
-                assert not alive(legacy_pid)
-                wait_for(lambda:json.loads((legacy/'pid.json').read_text())['pid']!=legacy_pid, 'Migrated service did not start')
-            finally:
-                subprocess.run(['launchctl','bootout',legacy_target],capture_output=True)
             crashed = fixture(runners, 'crashed-helper')
             wait_for(lambda:(crashed/'pid.json').exists(), 'Helper-crash fixture did not start')
             crash_process = json.loads((crashed/'pid.json').read_text())

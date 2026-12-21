@@ -77,14 +77,6 @@ struct RunnerProvisionerTests {
             return remote[repository.id, default: []]
         }
 
-        private(set) var removedJobSets: [String] = []
-        private var failScaleSet = false
-        func failScaleSetRemoval() { failScaleSet = true }
-        func removeJobScaleSet(_ name: String, in repository: GitHubRepository, accessToken: String) throws {
-            removedJobSets.append(name)
-            if failScaleSet { failScaleSet = false; throw TestFailure("Removal failed.") }
-        }
-
         func removeRunner(_ id: Int, from repository: GitHubRepository, accessToken: String) throws {
             if failingRemoval == id { throw TestFailure("Runner removal failed.") }
             if jobStartedBeforeRemoval == id {
@@ -562,31 +554,6 @@ struct RunnerProvisionerTests {
         }
     }
 
-    @Test(arguments: [false, true])
-    func oldJobRegistrationRetiresOnceEvenWithoutASession(savedSession: Bool) async throws {
-        let (root, client, provisioner) = try fixture()
-        defer { try? FileManager.default.removeItem(at: root) }
-        try await client.addRunner(repository: firstRepository, identifier: 11, name: "existing")
-        let directory = RunnerDirectory(url: try HostInstallation(homeDirectory: root).runnersRoot().appending(path: "existing"))
-        let name = "existing-ci-0123456789abcdef"
-        let old = #"{"name":"\#(name)","repositoryID":1,"labels":["self-hosted"],"workloadLabel":"xcode-runnerkit-simulator"}"#
-        try Data(old.utf8).write(to: directory.url.appending(path: ".xcode-home-runner-job.json"))
-        let session = directory.url.appending(path: ".xcode-home-runner-session.json")
-        if savedSession { try Data(#"{"set":42,"session":"B94D55C5-7836-428C-A0C0-5512A2AD0363"}"#.utf8).write(to: session) }
-        await client.failScaleSetRemoval()
-        let failed = try await provisioner.reconcile(repositories: [firstRepository], capacity: 1, token: "token")
-        #expect(failed.first?.errorMessage?.contains("Could not retire") == true)
-        #expect(try directory.jobRegistration()?.managerIntake == nil)
-        #expect(FileManager.default.fileExists(atPath: session.path) == savedSession)
-        for _ in 0..<2 {
-            _ = try await provisioner.reconcile(repositories: [firstRepository], capacity: 1, token: "token")
-        }
-        #expect(await client.removedJobSets == [name, name])
-        #expect(try directory.jobRegistration()?.name == name)
-        #expect(try directory.jobRegistration()?.managerIntake == true)
-        #expect(!FileManager.default.fileExists(atPath: session.path))
-    }
-
     @Test func expiringTheOfflineRegistrationKeepsTheJobNameAndWorkFolder() async throws {
         let (root, client, provisioner) = try fixture()
         defer { try? FileManager.default.removeItem(at: root) }
@@ -601,7 +568,6 @@ struct RunnerProvisionerTests {
         #expect(await client.installations.isEmpty)
         #expect(try directory.jobRegistration() == job)
         _ = try await provisioner.reconcile(repositories: [], unlinked: [firstRepository], capacity: 1, token: "token")
-        #expect(await client.removedJobSets.isEmpty)
         #expect(try directory.isRemoved())
     }
 
@@ -612,14 +578,12 @@ struct RunnerProvisionerTests {
         try await client.addRunner(repository: secondRepository, identifier: 11, name: "starting")
         let installation = HostInstallation(homeDirectory: root)
         let directory = RunnerDirectory(url: try installation.runnersRoot().appending(path: "starting"))
-        try directory.configureJobRunner(repositoryID: secondRepository.id, labels: [], workloadLabel: nil)
+        try directory.configureJobRunner(repositoryID: secondRepository.id, labels: [])
         try reservations.begin(directory, installation: installation)
         let statuses = try await provisioner.reconcile(repositories: [], unlinked: [secondRepository], capacity: 1, token: "access-token")
         #expect(statuses.first?.busyCount == 1)
-        #expect(await client.removedJobSets.isEmpty)
         reservations.finish(directory.url)
         _ = try await provisioner.reconcile(repositories: [], unlinked: [secondRepository], capacity: 1, token: "access-token")
-        #expect(await client.removedJobSets.isEmpty)
     }
 
     @Test func unlinkedRepositoriesLoseIdleRunnersAndKeepBusyOnesUntilTheirJobsFinish() async throws {
@@ -632,14 +596,13 @@ struct RunnerProvisionerTests {
         try await client.addRunner(repository: GitHubRepository(id: 3, fullName: "example/Manual"), identifier: 21, name: "manual")
         let runners = try HostInstallation(homeDirectory: root).runnersRoot()
 
-        try RunnerDirectory(url: runners.appending(path: "idle")).configureJobRunner(repositoryID: secondRepository.id, labels: [], workloadLabel: nil)
+        try RunnerDirectory(url: runners.appending(path: "idle")).configureJobRunner(repositoryID: secondRepository.id, labels: [])
         let statuses = try await provisioner.reconcile(
             repositories: [firstRepository], unlinked: [secondRepository], capacity: 1, token: "access-token"
         )
         #expect(await client.removals == [11])
         #expect(try RunnerDirectory(url: runners.appending(path: "idle")).isRemoved())
         #expect(try !RunnerDirectory(url: runners.appending(path: "busy")).isRemoved())
-        #expect(await client.removedJobSets.isEmpty)
         let unlinked = try #require(statuses.first { $0.repository.id == secondRepository.id })
         #expect(unlinked.isUnlinked)
         #expect(unlinked.registeredCount == 1)

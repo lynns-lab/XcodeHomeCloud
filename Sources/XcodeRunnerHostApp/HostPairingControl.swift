@@ -57,6 +57,7 @@ struct HostPairingReport: Codable, Equatable, Sendable {
     let message: String?
     let errorMessage: String?
     let xcodeStorageAccessDeniedOnVolume: String?
+    let xcodeStoragePreparationError: String?
 
     @MainActor init(_ management: HostManagement) {
         manager = management.manager.map(Mac.init)
@@ -71,10 +72,11 @@ struct HostPairingReport: Codable, Equatable, Sendable {
         message = management.pairingMessage
         errorMessage = management.errorMessage
         xcodeStorageAccessDeniedOnVolume = management.settings?.xcodeStorageAccess.deniedVolume
+        xcodeStoragePreparationError = management.settings?.xcodeStoragePreparationError
     }
 }
 
-/// The dashboard's pairing without its key. The existing report format also lists pairings to remove during migration.
+/// The dashboard's pairing without its key.
 struct DashboardPairingReport: Codable, Equatable, Sendable {
     let hosts: [HostPairingReport.Mac]
     /// What the last change left to do on a service, or why it failed.
@@ -82,8 +84,7 @@ struct DashboardPairingReport: Codable, Equatable, Sendable {
 
     @MainActor init(_ hosts: PairedMacs) {
         self.hosts = hosts.macs.map { HostPairingReport.Mac($0.pairing) }
-        let notices = [hosts.message, hosts.legacyHostMessage].compactMap { $0 }
-        message = notices.isEmpty ? nil : notices.joined(separator: " ")
+        message = hosts.message
     }
 }
 
