@@ -406,6 +406,7 @@ final class ActionDetails {
                 if selection != selectedJobID || selectedMatrixID != previousMatrixID {
                     selectedJobID = selection
                 }
+                if status != "completed" { summary = nil }
                 attemptStatus = status.map { ActionStatus(status: $0, conclusion: conclusion) }
                 hostCheck = refreshAfter.map { now().addingTimeInterval($0) }
                 failure = nil
@@ -499,7 +500,8 @@ private struct ActionRunDetails: View {
                     title: "\(run.title) #\(run.runNumber)",
                     subtitle: [repository, workflow, attempt].compactMap { $0 }.joined(separator: " · "),
                     origin: run.origin, date: run.runStartedAt ?? run.createdAt,
-                    duration: run.duration, live: status.state == .running, status: status,
+                    duration: complete ? run.duration : nil,
+                    live: status.state == .running && run.status == "in_progress" && run.runStartedAt != nil, status: status,
                     artifacts: summary.map { $0.artifacts.map(String.init) ?? "Unavailable" } ?? pending,
                     cache: summary.map { $0.logsUnavailable ? "Unavailable" : $0.cache?.summary ?? "Not measured" } ?? pending
                 )

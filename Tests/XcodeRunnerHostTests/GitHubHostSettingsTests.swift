@@ -1096,6 +1096,10 @@ struct GitHubHostSettingsTests {
         let finished = action(7, attempt: nil, conclusion: "success")
         let rerun = action(7, attempt: nil)
         await details.watch { _ in .actionJobs([], status: "completed", conclusion: "success") }
+        await details.loadSummary(for: finished) { _ in ActionSummary(artifacts: 2) }
+        #expect(details.summary?.artifacts == 2)
+        await details.watch { _ in .actionJobs([], status: "in_progress") }
+        #expect(details.summary == nil)
         #expect(!details.listChanged(from: finished, to: action(7, attempt: nil, conclusion: "success", title: "CI")))
         if details.listChanged(from: finished, to: rerun) {
             #expect(details.jobs == nil)

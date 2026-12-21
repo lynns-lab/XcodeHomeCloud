@@ -88,7 +88,7 @@ final class GitHubHostSettings {
     private final class ActionRead {
         var cached: CachedActions?
         var task: Task<HostLinkReply, Never>?
-        var summary: (attempt: Int, task: Task<ActionSummary, Never>)?
+        var summary: (attempt: Int?, task: Task<ActionSummary, Never>)?
         var measurement: (attempt: Int, cache: CompilationCacheUsage?)?
         var artifacts: (count: Int, checked: ContinuousClock.Instant)?
     }
@@ -935,9 +935,10 @@ final class GitHubHostSettings {
         guard management?.manager == nil, !isShuttingDown, let accountID = account?.id,
               configuration.repositories.contains(where: { $0.id == repository }),
               let read = actionReads[key], case .jobs(_, let state, _) = read.cached?.snapshot,
-              state.contents.status == "completed", let number = attempt.number ?? state.contents.runAttempt else {
+              state.contents.status == "completed" else {
             return .refused("Open a completed run in a selected repository.")
         }
+        let number = attempt.number ?? state.contents.runAttempt
         let task: Task<ActionSummary, Never>
         if let pending = read.summary, pending.attempt == number {
             task = pending.task
@@ -957,6 +958,10 @@ final class GitHubHostSettings {
                         }
                         if let count = result.artifacts, !Task.isCancelled { read.artifacts = (count, queueNow()) }
                     } catch { result.artifacts = nil }
+                }
+                guard let number else {
+                    result.logsUnavailable = true
+                    return result
                 }
                 if let measurement, measurement.attempt == number {
                     result.cache = measurement.cache
@@ -978,7 +983,7 @@ final class GitHubHostSettings {
         }
         if read.summary?.task == task {
             read.summary = nil
-            if !summary.logsUnavailable { read.measurement = (number, summary.cache) }
+            if let number, !summary.logsUnavailable { read.measurement = (number, summary.cache) }
         }
         return .actionSummary(summary)
     }
