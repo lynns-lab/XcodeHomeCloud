@@ -1003,6 +1003,7 @@ final class GitHubHostSettings {
                 if read.summary?.viewers == 0 {
                     read.summary = nil
                     task.cancel()
+                    self.trimActionJobs(keeping: key)
                 }
             }
         }
@@ -1012,6 +1013,7 @@ final class GitHubHostSettings {
         if read.summary?.task == task {
             read.summary = nil
             if let number, !summary.logsUnavailable { read.measurement = (number, summary.cache) }
+            trimActionJobs(keeping: key)
         }
         return .actionSummary(summary)
     }
@@ -1161,10 +1163,12 @@ final class GitHubHostSettings {
 
     private func trimActionJobs(keeping current: ActionKey) {
         // Keep one run list per selected repository and at most 30 recently checked attempts across all dashboards.
-        let jobs = actionReads.filter { $0.key.attempt != nil && $0.key != current && $0.value.task == nil }
+        let jobs = actionReads.filter { $0.key.attempt != nil && $0.value.cached != nil }
+        guard jobs.count > 30 else { return }
+        let idle = jobs.filter { $0.key != current && $0.value.task == nil && $0.value.summary == nil }
             .compactMapValues { $0.cached?.checked }
-        if jobs.count >= 30, let oldest = jobs.min(by: { $0.value < $1.value }) {
-            actionReads.removeValue(forKey: oldest.key)?.summary?.task.cancel()
+        for entry in idle.sorted(by: { $0.value < $1.value }).prefix(jobs.count - 30) {
+            actionReads[entry.key] = nil
         }
     }
 

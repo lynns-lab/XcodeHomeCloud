@@ -271,13 +271,7 @@ package struct CompilationCacheMaintenance: Sendable {
                     try builtin.withLock("lock", O_SHLOCK) {
                         let obsolete = Self.obsolete(try builtin.directories())
                         guard !obsolete.isEmpty else { return }
-                        // Rotation can retire a generation just used by a build. Start its retention period here.
-                        for name in obsolete {
-                            if let generation = try builtin.open(name), futimens(generation.fd, nil) != 0 {
-                                throw fileError(name)
-                            }
-                        }
-                        try stage(obsolete, in: location, builtin: builtin, staged: &staged, failures: &failures)
+                        try stage(obsolete, in: location, builtin: builtin, retiring: true, staged: &staged, failures: &failures)
                     }
                 }
                 return true
@@ -291,11 +285,21 @@ package struct CompilationCacheMaintenance: Sendable {
         }
     }
 
-    private func stage(_ names: [String], in location: Directory, builtin: Directory,
+    private func stage(_ names: [String], in location: Directory, builtin: Directory, retiring: Bool = false,
                        staged: inout Int, failures: inout [String]) throws {
         if mkdirat(location.fd, Self.queueName, 0o700) != 0, errno != EEXIST { throw fileError(Self.queueName) }
         guard let queue = try location.open(Self.queueName, allowNonDirectory: false) else { throw fileError(Self.queueName, code: EINVAL) }
         for name in names {
+            // Rotation can retire a generation just used by a build. Start its retention period here.
+            if retiring {
+                do {
+                    guard let generation = try builtin.open(name) else { continue }
+                    if futimens(generation.fd, nil) != 0 { throw fileError(name) }
+                } catch {
+                    failures.append(error.localizedDescription)
+                    continue
+                }
+            }
             if renameatx_np(builtin.fd, name, queue.fd, UUID().uuidString, UInt32(RENAME_EXCL)) == 0 { staged += 1 }
             else if errno != ENOENT { failures.append(fileError(name).localizedDescription) }
         }

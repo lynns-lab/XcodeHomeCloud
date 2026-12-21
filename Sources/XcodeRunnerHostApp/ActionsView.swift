@@ -330,15 +330,15 @@ final class ActionDetails {
     func loadSummary(for run: ActionRun, fetch: (ActionAttempt) async throws -> ActionSummary) async {
         guard failure == nil, (attemptStatus?.status ?? run.status) == "completed" else { return }
         let requested = ActionAttempt(run: run.id, number: attempt, startedAt: run.runStartedAt)
-        let start = unnumberedStart
+        let revision = attemptRevision
         let reply: ActionSummary
         do { reply = try await fetch(requested) }
         catch { reply = ActionSummary(logsUnavailable: true) }
-        guard !Task.isCancelled, requested.number == attempt, start == unnumberedStart else { return }
+        guard !Task.isCancelled, requested.number == attempt, revision == attemptRevision else { return }
         summary = reply
     }
 
-    private var unnumberedStart: Date?
+    private var attemptRevision = UUID()
     private var attemptStatus: ActionStatus?
     private var hostCheck: Date?
     private var attempt: Int? {
@@ -346,6 +346,7 @@ final class ActionDetails {
     }
 
     private func clearAttempt() {
+        attemptRevision = UUID()
         summary = nil
         jobs = nil
         dependencies = nil
@@ -367,7 +368,6 @@ final class ActionDetails {
         if previous.runAttempt != run.runAttempt {
             attempt = run.runAttempt
         } else if run.runAttempt == nil, run.runStartedAt != previous.runStartedAt {
-            unnumberedStart = run.runStartedAt
             clearAttempt()
         } else if previous.status == run.status, previous.conclusion == run.conclusion {
             return false
@@ -401,7 +401,7 @@ final class ActionDetails {
         self.attempt = attempt
         while !Task.isCancelled {
             let requested = self.attempt
-            let start = unnumberedStart
+            let revision = attemptRevision
             var retryAt: Date?
             do {
                 guard case .actionJobs(let list, let status, let conclusion, let refreshAfter, _, let graph)
@@ -409,7 +409,7 @@ final class ActionDetails {
                     throw HostLinkError.unexpectedReply
                 }
                 try Task.checkCancellation()
-                guard requested == self.attempt, start == unnumberedStart else { continue }
+                guard requested == self.attempt, revision == attemptRevision else { continue }
                 let collapsed = selectedJobID == nil && jobs?.isEmpty == false
                 jobs = list
                 let previousMatrixID = selectedMatrixID
@@ -425,7 +425,7 @@ final class ActionDetails {
                 failure = nil
             } catch {
                 guard !Task.isCancelled else { return }
-                guard requested == self.attempt, start == unnumberedStart else { continue }
+                guard requested == self.attempt, revision == attemptRevision else { continue }
                 failure = error.localizedDescription
                 // A failed manual refresh must not discard a pending check or shorten a pause.
                 let date = now()
