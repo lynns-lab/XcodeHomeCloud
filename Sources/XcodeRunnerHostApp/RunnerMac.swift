@@ -7,6 +7,10 @@ import XcodeRunnerHostProtocol
 import XcodeRunnerHostSupport
 import XcodeRunnerKit
 
+extension RunnerDirectory.JobRegistration {
+    var workload: RunnerWorkload { RunnerWorkload(labels: labels) }
+}
+
 enum XcodeStorageAccess: Equatable, Sendable {
     case unknown
     case readable(storage: URL, developer: URL)
@@ -359,7 +363,6 @@ protocol RunnerMac: Sendable {
     func install(_ request: RunnerProvisioner.InstallationRequest) async throws
     func markUnregistering(_ runner: String, from repositoryID: Int) async throws -> Bool
     func configureJobRunner(_ runner: String, repositoryID: Int, labels: [String], developerDirectory: String?) async throws
-    func didRetireScaleSet(_ name: String, in runner: String) async throws
     func retainRegistration(_ runner: String) async throws
     func markRemoved(_ runner: String) async throws
     /// Records the labels of the Mac's lists that its runners have, after the manager put them on the runners.
@@ -545,12 +548,7 @@ struct LocalRunnerMac: RunnerMac {
         guard !labels.contains(where: { $0.lowercased() == PublicRunnerStatus.label }) else {
             throw HostSettingsError("The public runner label is reserved for isolated VMs.")
         }
-        try directory(named: runner).configureJobRunner(repositoryID: repositoryID, labels: labels,
-            workloadLabel: RunnerWorkload(labels: labels).rawValue, developerDirectory: developerDirectory)
-    }
-
-    func didRetireScaleSet(_ name: String, in runner: String) throws {
-        try directory(named: runner).didRetireScaleSet(name)
+        try directory(named: runner).configureJobRunner(repositoryID: repositoryID, labels: labels, developerDirectory: developerDirectory)
     }
 
     func retainRegistration(_ runner: String) throws { try directory(named: runner).clearUnregistering() }

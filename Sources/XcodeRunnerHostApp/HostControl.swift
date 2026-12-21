@@ -393,7 +393,7 @@ struct HostControl: AsyncParsableCommand {
                 // The manager forgets this Mac when it is told, so it is looked for first.
                 hosts.start()
                 let deadline = ContinuousClock.now + .seconds(5)
-                while !hosts.hasLegacyHosts, hosts.status(of: match.id) != .online, ContinuousClock.now < deadline {
+                while hosts.status(of: match.id) != .online, ContinuousClock.now < deadline {
                     try await Task.sleep(for: .milliseconds(250))
                 }
                 await hosts.remove(match.id)

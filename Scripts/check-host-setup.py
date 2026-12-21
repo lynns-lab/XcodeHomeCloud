@@ -986,16 +986,13 @@ exec /bin/bash "$XRK_FIXTURE_ENABLE_SCRIPT" "$@"
     assert retained.read_text() == "existing user data"
     assert not (unowned_directory / "config.sh").exists()
 
-    service_plist = root / "individual.plist"
-    import plistlib
-    service_plist.write_bytes(plistlib.dumps({"Label": "fixture-individual"}))
-    (installation / ".service").write_text(str(service_plist) + "\n")
-    subprocess.run(["bash", str(scripts / "enable-hosted-runner.sh"), str(installation)], env=environment, check=True, capture_output=True)
-    assert (installation / ".xcode-runner-host").exists()
-    assert not (installation / ".service").exists()
-    assert (installation / ".service.before-host").read_text().strip() == str(service_plist)
-    assert service_plist.with_suffix(".plist.before-host").exists()
-    assert json.loads((installation / ".runner").read_text(encoding="utf-8-sig")) == received
+    individual = installation / ".service"
+    individual.write_text("individual.plist")
+    failure = subprocess.run(["bash", str(scripts / "enable-hosted-runner.sh"), str(installation)],
+                             env=environment, capture_output=True)
+    assert failure.returncode != 0 and b"individual service" in failure.stderr
+    assert individual.read_text() == "individual.plist"
+    individual.unlink()
 
     storage_probe_source = root / "StorageProbe.swift"
     storage_probe_source.write_text('''import Foundation
@@ -1176,10 +1173,9 @@ with tempfile.TemporaryDirectory(prefix="RunnerHost installer ") as temporary:
     tools = root / "tools"
     tools.mkdir()
     launchctl_log = root / "launchctl.log"
-    # Only the pre-rename service reports as loaded, so the installer must stop it.
     fake_launchctl = ('echo "$*" >> "$LAUNCHCTL_LOG"\n'
                       'if [[ "$1" == bootout && -n "$NEXT_STORAGE" ]]; then printf "%s" "$NEXT_STORAGE" > "$STORAGE_RECORD"; fi\n'
-                      'if [[ "$1" == print ]]; then [[ "$2" == */"${ACTIVE_SERVICE:-dev.lynnswap.XcodeRunnerHost}" ]]; fi')
+                      'if [[ "$1" == print ]]; then [[ "$2" == */"${ACTIVE_SERVICE:-}" ]]; fi')
     for name, body in {"codesign": "exit 0", "launchctl": fake_launchctl}.items():
         tool = tools / name
         tool.write_text("#!/bin/bash\n" + body + "\n")
@@ -1192,21 +1188,9 @@ with tempfile.TemporaryDirectory(prefix="RunnerHost installer ") as temporary:
            "LAUNCHCTL_LOG": str(launchctl_log)}
     runners = home / "Library/XcodeRunnerKit/runners"
     host = home / "Library/Application Support/XcodeRunnerKit"
-    # An older installation has a separately installed CLI.
-    (host / "bin").mkdir(parents=True)
-    (host / "bin/xcode-runner").write_text("separate CLI")
-    (host / "bin/xcode-runner.commit").write_text("earlier source\n")
     applications = home / "Applications"
-    legacy_plist = home / "Library/LaunchAgents/dev.lynnswap.XcodeRunnerHost.plist"
-    legacy_plist.parent.mkdir(parents=True)
-    legacy_plist.write_bytes(plistlib.dumps({"Label": "dev.lynnswap.XcodeRunnerHost"}))
-    (applications / "XcodeRunnerHost.app/Contents/MacOS").mkdir(parents=True)
-    (applications / "XcodeRunnerHost.app/Contents/MacOS/xcode-runner-host").write_text("legacy executable")
     command = ["bash", str(scripts / "install-runner-host.sh"), str(app)]
     subprocess.run(command, env=env, check=True, capture_output=True)
-    assert f"bootout gui/{os.getuid()}/dev.lynnswap.XcodeRunnerHost" in launchctl_log.read_text().splitlines()
-    assert not legacy_plist.exists() and not (applications / "XcodeRunnerHost.app").exists()
-    assert (applications / "XcodeRunnerHost.previous.app/Contents/MacOS/xcode-runner-host").read_text() == "legacy executable"
     plist = plistlib.loads((home / "Library/LaunchAgents/lynnpd.xcodehomerunner.plist").read_bytes())
     assert plist["AssociatedBundleIdentifiers"] == ["lynnpd.xcodehomerunner"]
     assert plist["ProgramArguments"] == [str(applications.resolve() / "XcodeHomeRunner.app/Contents/MacOS/XcodeHomeRunner"), "--host", "--settings-service"]
@@ -1216,9 +1200,6 @@ with tempfile.TemporaryDirectory(prefix="RunnerHost installer ") as temporary:
     assert (applications / "XcodeHomeRunner.app/Contents/Resources/HostSetup/install-github-runner.sh").read_text() == "first setup script"
     installed_cli = applications.resolve() / "XcodeHomeRunner.app/Contents/Helpers/xcode-runner"
     assert (host / "bin/xcode-runner").resolve() == installed_cli
-    assert (host / "bin/xcode-runner.previous").read_text() == "separate CLI"
-    assert (host / "bin/xcode-runner.commit.previous").read_text() == "earlier source\n"
-    assert not (host / "bin/xcode-runner.commit").exists()
     awake = plistlib.loads((home / "Library/LaunchAgents/dev.lynnswap.XcodeRunnerKit.awake.plist").read_bytes())
     assert awake["ProgramArguments"] == ["/usr/bin/caffeinate", "-i", "-s"]
     (app / "Contents/MacOS/XcodeHomeRunner").write_text("updated executable")
@@ -1231,7 +1212,6 @@ with tempfile.TemporaryDirectory(prefix="RunnerHost installer ") as temporary:
     assert (applications / "XcodeHomeRunner.previous.app/Contents/Resources/HostSetup/install-github-runner.sh").read_text() == "first setup script"
     assert (applications / "XcodeHomeRunner.app/Contents/Resources/HostSetup/install-github-runner.sh").read_text() == "updated setup script"
     assert (host / "bin/xcode-runner").resolve() == installed_cli
-    assert (host / "bin/xcode-runner.previous").read_text() == "separate CLI"
     launchctl_log.write_text("")
     record = host / "storage-directory"
     old_storage = record.read_text()
@@ -1259,4 +1239,4 @@ with tempfile.TemporaryDirectory(prefix="RunnerHost installer ") as temporary:
     assert failure.returncode != 0 and b"certificate signing identity" in failure.stderr
     assert (applications / "XcodeHomeRunner.app/Contents/MacOS/XcodeHomeRunner").read_text() == "updated executable"
 
-print("PASS: unified storage, serialized initial selection and runner registration/startup migration, unavailable parent rejection at setup and admitted execution, saved and per-operation build service selection, a saved Xcode behind DEVELOPER_DIR and --developer-directory, explicit overrides, managed directory recovery and permissions, existing data preservation, cleanup, physical runner work paths, runner service opt-in, app and bundled CLI installation, migration from the previous app name and a separate CLI, and signature requirements")
+print("PASS: unified storage, serialized initial selection and runner registration/startup migration, unavailable parent rejection at setup and admitted execution, saved and per-operation build service selection, a saved Xcode behind DEVELOPER_DIR and --developer-directory, explicit overrides, managed directory recovery and permissions, existing data preservation, cleanup, physical runner work paths, runner service opt-in, app and bundled CLI installation, and signature requirements")

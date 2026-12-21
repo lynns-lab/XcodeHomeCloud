@@ -119,9 +119,6 @@ struct OverviewView: View {
                     }
                     DisconnectHostMenu(pairing: pairing)
                 }
-            } else if let recovery = pairing.legacyHostMessage {
-                Text(recovery)
-                DisconnectHostMenu(pairing: pairing)
             }
         } header: {
             GeneralSectionHeader(title: "This Mac", messages: [

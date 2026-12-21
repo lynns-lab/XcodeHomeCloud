@@ -107,14 +107,11 @@ struct HostPairingTests {
         let workerStore = MemorySecretStore()
         let runnerID = UUID()
         let id = UUID()
-        let key = Data(repeating: 7, count: 32).base64EncodedString()
-        // Earlier records had neither a grant nor a dashboard ID. The runner also predates dashboards.
-        try workerStore.write(JSONSerialization.data(withJSONObject: [
-            "hostID": runnerID.uuidString, "manager": ["name": "Studio", "id": id.uuidString, "xWingKey": key]
-        ]))
-        try peers.write(JSONSerialization.data(withJSONObject: [[
-            "hostID": runnerID.uuidString, "pairing": ["name": "Mini", "id": id.uuidString, "xWingKey": key]
-        ]]))
+        let key = Data(repeating: 7, count: 32)
+        try workerStore.write(JSONEncoder().encode(HostManagement.Record(
+            hostID: runnerID, manager: HostPairing(id: id, name: "Studio", key: key)
+        )))
+        try peers.write(JSONEncoder().encode([PairedMac(pairing: HostPairing(id: id, name: "Mini", key: key), hostID: runnerID)]))
         func manager() -> HostSettingsModel {
             managedMac(named: "Studio", store: managerStore, at: root, managedStore: peers)
         }
@@ -130,7 +127,7 @@ struct HostPairingTests {
         workerStore.failWrites(with: CocoaError(.fileWriteNoPermission))
         await host.managedMacs.checkStatus(of: id, at: endpoint)
         let granted = try #require(host.managedMacs.mac(id)?.dashboardGrant)
-        #expect(granted.id != id && granted.key.base64EncodedString() != key)
+        #expect(granted.id != id && granted.key != key)
         #expect(workerStore.read() == original && worker.management.grantedHost == nil)
         #expect(!host.managedMacs.settingsSyncErrors().isEmpty)
         await worker.management.shutDown()
@@ -431,22 +428,18 @@ struct HostPairingTests {
         #expect(throws: DecodingError.self) { try HostManagement.dedicatedManager(in: store) }
         #expect(store.read() == invalid)
         let id = UUID()
-        let key = Data(repeating: 4, count: 32).base64EncodedString()
+        let manager = HostPairing(id: id, name: "Studio", key: Data(repeating: 4, count: 32))
         let grant = DashboardGrant(managementID: id, managerID: UUID(), generation: nil, id: UUID(), key: Data(count: 32))
-        let bytes = try JSONSerialization.data(withJSONObject: [
-            "hostID": UUID().uuidString, "manager": ["name": "Studio", "id": id.uuidString, "xWingKey": key],
-            "dashboardGrant": JSONSerialization.jsonObject(with: JSONEncoder().encode(grant)),
-            "dashboards": [["name": "Legacy", "id": UUID().uuidString, "key": key],
-                           ["name": "Laptop", "id": UUID().uuidString, "xWingKey": key]]
-        ])
+        let dashboard = HostPairing(id: UUID(), name: "Laptop", key: Data(repeating: 6, count: 32))
+        let bytes = try JSONEncoder().encode(HostManagement.Record(
+            hostID: UUID(), manager: manager, dashboards: [dashboard], dashboardGrant: grant
+        ))
         try store.write(bytes)
         _ = try HostManagement.dedicatedManager(in: store)
         let saved = try #require(store.read())
         let record = try JSONDecoder().decode(HostManagement.Record.self, from: saved)
         #expect(record.dashboardGrant == nil && record.manager?.id == id)
-        #expect(record.dashboards.map(\.needsPairing) == [true, false])
-        let fields = try #require(JSONSerialization.jsonObject(with: saved) as? [String: Any])
-        #expect((fields["dashboards"] as? [[String: String]])?.first?["key"] == key)
+        #expect(record.dashboards == [dashboard])
         try store.write(bytes)
         store.failWrites(with: CocoaError(.fileWriteNoPermission))
         let failure = try #require(throws: HostSettingsError.self) { try HostManagement.dedicatedManager(in: store) }
@@ -457,11 +450,9 @@ struct HostPairingTests {
     @Test func aMacWithoutACurrentKeyStaysManagedUntilDisconnected() async throws {
         let hostID = UUID()
         let id = UUID()
-        let previous: [String: Any] = [
-            "id": id.uuidString, "name": "Other Mac", "key": Data(repeating: 1, count: 32).base64EncodedString()
-        ]
+        let invalid = HostPairing(id: id, name: "Other Mac", key: Data(count: 1))
         let managedStore = MemorySecretStore()
-        try managedStore.write(JSONSerialization.data(withJSONObject: ["hostID": hostID.uuidString, "manager": previous]))
+        try managedStore.write(JSONEncoder().encode(HostManagement.Record(hostID: hostID, manager: invalid)))
         let management = HostManagement(store: managedStore, name: "Managed", advertises: false)
         management.start()
         let manager = try #require(management.manager)
@@ -471,7 +462,7 @@ struct HostPairingTests {
         #expect(throws: HostLinkError.rejected) { try manager.managerKey }
 
         let managerStore = MemorySecretStore()
-        try managerStore.write(JSONSerialization.data(withJSONObject: [["hostID": hostID.uuidString, "pairing": previous]]))
+        try managerStore.write(JSONEncoder().encode([PairedMac(pairing: invalid, hostID: hostID)]))
         let macs = PairedMacs(store: managerStore, name: "Manager", role: .manager, browses: false)
         #expect(macs.macs.map(\.id) == [id])
         #expect(macs.status(of: id) == .rejected)
@@ -3504,36 +3495,6 @@ struct HostPairingTests {
         #expect(recovered.remaining.map(\.id) == [.mac(finished.id)])
     }
 
-    @Test func aDashboardKeepsItsExistingManagerAfterLegacyPairingsAreDisconnected() async throws {
-        func mac(named name: String) -> PairedMac {
-            PairedMac(pairing: HostPairing(id: UUID(), name: name, key: Data(repeating: 1, count: 32)), hostID: UUID())
-        }
-        let keep = mac(named: "Manager"), disconnect = mac(named: "Former Manager")
-        let store = MemorySecretStore()
-        try store.write(JSONEncoder().encode([keep]))
-        let dashboard = PairedMacs(store: store, name: "Dashboard", role: .dashboard, browses: false)
-        #expect(dashboard.dashboardHost == keep)
-        try store.write(JSONEncoder().encode([keep, disconnect]))
-        dashboard.reload()
-        #expect(dashboard.dashboardHost == nil)
-        let host = try await listener(key: keep.pairing.symmetricKey, identity: keep.id.uuidString) { request, reply, _ in
-            guard case .runs = request else { return try await reply(.refused("No settings.")) }
-            try await reply(.runs(RunReport(runs: [])))
-        }
-        defer { host.task.cancel() }
-        await dashboard.checkStatus(of: keep.id, at: host.endpoint)
-        #expect(await dashboard.removalImpact(of: keep.listed) == nil)
-        #expect(await dashboard.removalImpact(of: disconnect.listed) == "Couldn’t check for runs in progress on Former Manager.")
-        await dashboard.remove(disconnect.id)
-        #expect(dashboard.dashboardHost == keep)
-        let window = DashboardWindowModel(pairing: dashboard)
-        #expect(window.title == "Runs")
-        #expect(window.noticePairing.removalNotice?.contains("In General on Former Manager, remove Dashboard under Dashboards.") == true)
-        window.noticePairing.dismissRemovalNotice()
-        #expect(dashboard.removalNotice == nil)
-        #expect(try JSONDecoder().decode([PairedMac].self, from: #require(store.read())) == [keep])
-    }
-
     @Test(arguments: [true, false])
     func pairingWithAManagerAgainClearsOnlyItsRemovalNotice(sameHost: Bool) async throws {
         let store = MemorySecretStore()
@@ -4276,7 +4237,7 @@ struct HostPairingTests {
         try FileManager.default.createDirectory(at: directory.url, withIntermediateDirectories: true)
         try Data().write(to: directory.url.appending(path: ".xcode-runner-host"))
         try JSONEncoder().encode(["workFolder": "Work"]).write(to: directory.registrationFile)
-        let registration = try directory.configureJobRunner(repositoryID: repository, labels: [kind.rawValue], workloadLabel: kind.rawValue)
+        let registration = try directory.configureJobRunner(repositoryID: repository, labels: [kind.rawValue])
         return try NativeRunnerFolder(directory, registration: registration, xcode: nil)
     }
 
@@ -4855,7 +4816,7 @@ struct HostPairingTests {
         let controls = PublicRunnerControls(installation: runner.installation)
         controls.hostedCount = 2
         let slot = PublicVMSlot(2, controls: controls)
-        defer { await slot.finishRetirements() }
+        defer { await slot.stopFinishRetry() }
         let first = GitHubJobDispatch.Slot(mac: mac.id, number: slot.number)
         let job = try await dispatch.offer(first, pinned: nil) { _ in }
         let failure = "The guest Actions listener ended with status 4."
@@ -4885,7 +4846,7 @@ struct HostPairingTests {
     }
 
     @available(macOS 27, *)
-    @Test func publicVMRetiresLegacyRegistrationsEvenForSelectedRepositories() async throws {
+    @Test func publicVMClaimsOnlySelectedRepositoriesAndDrainsWhenTheManagerChanges() async throws {
         let installation = HostInstallation(homeDirectory: .temporaryDirectory.appending(path: UUID().uuidString))
         let controls = PublicRunnerControls(installation: installation)
         let first = GitHubRepository(id: 1, fullName: "owner/A", isPrivate: false, visibility: "public")
@@ -4916,30 +4877,6 @@ struct HostPairingTests {
             #expect(slot.report?.repository == first.fullName)
         }
         #expect(activities.started == 2 && activities.active == 0)
-        let root = installation.homeDirectory
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: root) }
-        let pairing = UUID()
-        let prefix = PublicRunnerStatus.listenerName(pairing: pairing, slot: 1)
-        let session = root.appending(path: "\(prefix)-1.json")
-        let legacy = root.appending(path: "Session-1.json")
-        try Data("legacy session".utf8).write(to: legacy)
-        try Data().write(to: root.appending(path: "\(prefix)-2.json.registered"))
-        try Data().write(to: root.appending(path: "\(prefix)-2-2.json.registered"))
-        let restored = PublicVMSlot(1, controls: controls)
-        try restored.restoreRegistrations(in: root, pairing: pairing, image: root)
-        #expect(restored.registered == [1, 2])
-        #expect(try Data(contentsOf: session) == Data("legacy session".utf8))
-        restored.reconcile { id in
-            guard id == 1 else { throw HostSettingsError("Permission denied") }
-            try await restored.retire(repositoryID: id, file: session) {}
-        }
-        await restored.finishRetirements()
-        #expect(restored.registered == [2])
-        #expect(!FileManager.default.fileExists(atPath: session.path))
-        #expect(restored.report?.error?.contains("Permission denied") == true)
-        #expect(FileManager.default.fileExists(atPath: root.appending(path: "\(prefix)-2.json.registered").path))
-        #expect(FileManager.default.fileExists(atPath: root.appending(path: "\(prefix)-2-2.json.registered").path))
         let fixed = PublicRunnerControls(installation: installation, pinnedRepositoryID: second.id)
         fixed.updateRepositories([first])
         #expect(fixed.repositoryIDs.isEmpty)
@@ -4954,17 +4891,11 @@ struct HostPairingTests {
         fixed.updateRepositories([first, second])
         #expect(fixed.repositoryIDs == [second.id])
 
-        let args = ["/bin/xcode-runner", "host", "vm", "serve", "--image", "/Volumes/VM/Runner"]
-        let pin = VMDeployment.LegacyService(programArguments: args + ["--repository-id", "2"])
-        let selected = VMDeployment.LegacyService(programArguments: args + ["--selected-repositories"])
         let original = URL(filePath: "/Volumes/VM/Runner", directoryHint: .isDirectory)
+        let pairing = UUID()
         let previous = VMDeployment(initial: original, repositoryID: nil, manager: nil, pairing: UUID())
         #expect(VMDeployment.identity(for: nil, localID: nil, previous: previous) == previous.pairing)
         #expect(VMDeployment.identity(for: pairing, localID: nil, previous: previous) == pairing)
-        #expect(pin.matches(original, repositoryID: 2))
-        #expect(!pin.matches(original, repositoryID: nil))
-        #expect(selected.matches(original, repositoryID: nil))
-        #expect(!selected.matches(original.appending(path: "other"), repositoryID: nil))
     }
 
     @available(macOS 27, *)
@@ -4987,7 +4918,6 @@ struct HostPairingTests {
         let activities = RunActivityCounter()
         let second = PublicVMSlot(2, controls: controls, beginActivity: activities.begin)
         #expect(controls.vmCount == 1)
-        #expect(first.suffix.isEmpty && second.suffix != first.suffix)
         #expect(PublicVMSlot.directoryName(1) != PublicVMSlot.directoryName(2))
         #expect(second.report == nil)
         await controls.apply(.init(id: UUID(), operation: .setVMCount(2)))
@@ -5030,16 +4960,6 @@ struct HostPairingTests {
         }
         #expect(settings.status(volumes: nil).error?.contains("Guest cleanup failed.") == true)
         #expect(!first.draining && !second.draining)
-        let pairing = UUID()
-        let session = root.appending(path: "\(PublicRunnerStatus.listenerName(pairing: pairing, slot: 2))-7.json")
-        try await second.retire(repositoryID: 7, file: session) { Issue.record("An unused slot has no registration.") }
-        try Data().write(to: session.appendingPathExtension("registered"))
-        let restored = PublicVMSlot(2, controls: controls)
-        try restored.restoreRegistrations(in: root, pairing: pairing, image: root)
-        var removals = 0
-        try await restored.retire(repositoryID: 7, file: session) { removals += 1 }
-        try await restored.retire(repositoryID: 7, file: session) { removals += 1 }
-        #expect(removals == 1)
     }
     #endif
 
@@ -5335,7 +5255,7 @@ struct HostPairingTests {
                 return
             }
             if known {
-                try folder.configureJobRunner(repositoryID: 42, labels: [], workloadLabel: nil)
+                try folder.configureJobRunner(repositoryID: 42, labels: [])
                 try folder.markUnregistering(from: 43)
             }
             await controls.apply(change)

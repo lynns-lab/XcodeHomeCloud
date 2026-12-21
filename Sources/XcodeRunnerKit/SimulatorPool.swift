@@ -18,9 +18,6 @@ public struct SimulatorPool: Sendable {
     var now: @Sendable () -> Date = { Date() }
 
     /// The registry XcodeRunner uses when no execution pool is configured.
-    ///
-    /// It is the registry of the installed service's pool, so devices created by
-    /// earlier versions remain in use.
     public static var defaultDirectory: URL {
         let home = ProcessInfo.processInfo.environment["HOME"].map { URL(filePath: $0) } ?? .homeDirectory
         let pool = home.appending(path: "Library/Application Support/XcodeRunnerKit/Pool")
@@ -191,7 +188,7 @@ public struct SimulatorPool: Sendable {
     private struct Record: Codable, Sendable {
         var identifier: String?
         var isReady: Bool
-        var returnedAt: Date?
+        var returnedAt: Date = .distantPast
     }
 
     private struct Lease: Sendable {
@@ -233,8 +230,7 @@ public struct SimulatorPool: Sendable {
                     for recordURL in try Self.reuseOrder(in: keyDirectory) {
                         guard let handles = try await Self.tryAcquireHandles(for: recordURL) else { continue }
                         do {
-                            if var record = try Self.readRecordIfPresent(recordURL) {
-                                record.returnedAt = try Self.returnDate(of: record, at: recordURL)
+                            if let record = try Self.readRecordIfPresent(recordURL) {
                                 try Self.saveRecord(Record(identifier: record.identifier, isReady: false, returnedAt: record.returnedAt), at: recordURL)
                                 return Lease(recordURL: recordURL, record: record, handle: handles.handle, processHandle: handles.processHandle)
                             }
@@ -298,7 +294,7 @@ public struct SimulatorPool: Sendable {
                     catch let error as CocoaError where error.code == .fileReadNoSuchFile { return [] }
                     return try Self.recordURLs(in: keyDirectory).compactMap { recordURL in
                         guard let record = try Self.readRecordIfPresent(recordURL) else { return nil }
-                        return try Entry(key: key, recordURL: recordURL, returnedAt: Self.returnDate(of: record, at: recordURL))
+                        return Entry(key: key, recordURL: recordURL, returnedAt: record.returnedAt)
                     }
                 }
                 result += found
@@ -346,7 +342,7 @@ public struct SimulatorPool: Sendable {
             guard let handles = try await Self.tryAcquireHandles(for: entry.recordURL) else { return false }
             return try await Self.withHandles(handles) {
                 guard let record = try Self.readRecordIfPresent(entry.recordURL) else { return true }
-                let returnedAt = try Self.returnDate(of: record, at: entry.recordURL)
+                let returnedAt = record.returnedAt
                 guard returnedAt <= entry.returnedAt, shouldRemove(record, returnedAt) else { return false }
                 do {
                     var deletionTool = tool
@@ -487,20 +483,14 @@ public struct SimulatorPool: Sendable {
             .sorted { $0.lastPathComponent < $1.lastPathComponent }
     }
 
-    private static func returnDate(of record: Record, at url: URL) throws -> Date {
-        if let returnedAt = record.returnedAt { return returnedAt }
-        // Older registries recorded a successful return by rewriting this file.
-        return try url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate ?? .distantPast
-    }
-
     private static func reuseOrder(in directory: URL) throws -> [URL] {
-        let records = try recordURLs(in: directory).compactMap { url -> (URL, Record, Date)? in
+        let records = try recordURLs(in: directory).compactMap { url -> (URL, Record)? in
             guard let record = try readRecordIfPresent(url) else { return nil }
-            return try (url, record, returnDate(of: record, at: url))
+            return (url, record)
         }
         return records.sorted {
             if $0.1.isReady != $1.1.isReady { return $0.1.isReady }
-            if $0.2 != $1.2 { return $0.2 > $1.2 }
+            if $0.1.returnedAt != $1.1.returnedAt { return $0.1.returnedAt > $1.1.returnedAt }
             return $0.0.lastPathComponent < $1.0.lastPathComponent
         }.map(\.0)
     }

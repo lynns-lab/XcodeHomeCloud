@@ -102,16 +102,7 @@ If the result is `savedWithErrors`, inspect `errors` before retrying. The runnin
 ssh -T ci-host 'exec "$HOME/Library/Application Support/XcodeRunnerKit/bin/xcode-runner" mcp'
 ```
 
-## Migrate an existing runner
-
-When upgrading from XcodeRunnerHost or a separate GitHub App for each manager, sign in again and grant the shared GitHub App access to the same repositories. Existing registrations and job data are preserved.
-
-To have XcodeHomeRunner manage an individually registered runner, drain its jobs. Its installation must already be under `runnersRoot` and its physical work path must be `<job-data>/Work/<runner-name>`. Run the migration script from the installed app.
-
-```sh
-bash "$HOME/Applications/XcodeHomeRunner.app/Contents/Resources/HostSetup/enable-hosted-runner.sh" \
-  "<runnersRoot>/runner-name"
-```
+## Register a runner manually
 
 Select the repository on the manager to accept jobs. For a manual registration, download the [macOS ARM64 runner archive](https://github.com/actions/runner/releases/tag/v2.338.0) and run the following from an authenticated `gh` session on the runner.
 

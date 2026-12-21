@@ -146,9 +146,6 @@ final class PublicRunnerControls {
     var state: RunnerServiceState = .preparingVM
     weak var worker: VMWorker?
     var failure: String?
-    private(set) var registered: Set<Int> = []
-    var retryCleanupAfter: [Int: ContinuousClock.Instant] = [:]
-    var problems: [Int: String] = [:]
     private(set) var serving: String?
     private(set) var claimed: Int?
     private let beginActivity: RunActivity.Begin
@@ -160,28 +157,11 @@ final class PublicRunnerControls {
             controls.plan?.readySlots.contains(number) == true && controls.plan?.listening.contains(id) == true
     }
 
-    private(set) var retirements: [Int: Task<Void, Never>] = [:]
     private var finishRetry: Task<Void, Never>?
 
-    func reconcile(retire: @escaping @MainActor (Int) async throws -> Void) {
-        // Even a still-selected repository now uses the manager's scale set.
-        for id in registered where retirements[id] == nil {
-            if let retry = retryCleanupAfter[id], retry > .now { continue }
-            retirements[id] = Task {
-                defer { retirements[id] = nil }
-                do { try await retire(id) }
-                catch {
-                    retryCleanupAfter[id] = .now.advanced(by: .seconds(60))
-                    problems[id] = error.localizedDescription
-                }
-            }
-        }
-    }
-
-    func finishRetirements() async {
+    func stopFinishRetry() async {
         finishRetry?.cancel()
         await finishRetry?.value
-        for task in retirements.values { await task.value }
     }
 
     func reportFinish(id: UUID, error: String?, send: @escaping @MainActor (HostLinkRequest) async throws -> HostLinkReply) async throws {
@@ -354,56 +334,18 @@ final class PublicRunnerControls {
         self.beginActivity = beginActivity
     }
 
-    var suffix: String { number == 1 ? "" : "-\(number)" }
     static func directoryName(_ slot: Int) -> String { VMGuestInfo.directoryName(slot) }
     var draining: Bool { controls.shouldDrain || number > controls.vmCount }
-
-    // Released services left either a session file or a .registered marker beside it.
-    func restoreRegistrations(in root: URL, pairing: UUID, image: URL) throws {
-        let prefix = PublicRunnerStatus.listenerName(pairing: pairing, slot: number) + "-"
-        if number == 1 {
-            // Before movable storage the pinned listener kept its session beside the image.
-            for file in try FileManager.default.contentsOfDirectory(atPath: image.path) where file.hasPrefix("Session-") {
-                guard let id = Int(file.dropFirst("Session-".count).dropLast(".json".count)), id > 0,
-                      file == "Session-\(id).json" else { continue }
-                let session = root.appending(path: "\(prefix)\(id).json")
-                if !FileManager.default.fileExists(atPath: session.path) {
-                    try FileManager.default.moveItem(at: image.appending(path: file), to: session)
-                }
-            }
-        }
-        for file in try FileManager.default.contentsOfDirectory(atPath: root.path) where file.hasPrefix(prefix) {
-            // The first slot on an older pinned runner persisted only the session file.
-            let suffix = file.hasSuffix(".json.registered") ? ".json.registered" : ".json"
-            guard let id = Int(file.dropFirst(prefix.count).dropLast(suffix.count)), id > 0,
-                  file == "\(prefix)\(id)\(suffix)" else { continue }
-            registered.insert(id)
-        }
-    }
-
-    func retire(repositoryID: Int, file: URL, removeByName: () async throws -> Void) async throws {
-        guard registered.contains(repositoryID) else { return }
-        try await removeByName()
-        for record in [file, file.appendingPathExtension("registered")] {
-            do { try FileManager.default.removeItem(at: record) }
-            catch CocoaError.fileNoSuchFile {}
-        }
-        registered.remove(repositoryID)
-        problems[repositoryID] = nil
-        retryCleanupAfter[repositoryID] = nil
-    }
 
     var report: PublicRunnerStatus.Slot? {
         let current = state == .startingJob && worker?.workerStarted == true ? .running : state
         let busy = current == .running || current == .startingJob
-        let cleanup = problems
-            .map { "Repository \($0.key) cleanup: \($0.value)" }.sorted()
-        if (number > controls.vmCount || controls.repositoryIDs.isEmpty) && !busy && failure == nil && cleanup.isEmpty { return nil }
+        if (number > controls.vmCount || controls.repositoryIDs.isEmpty) && !busy && failure == nil { return nil }
         let unavailable = !busy && !controls.repositoryIDs.isEmpty && controls.repositoryIDs.allSatisfy { controls.plan?.errors[$0] != nil }
-        let status: RunnerServiceState = if failure != nil || (!cleanup.isEmpty && !busy) || (unavailable && !draining) { .init(rawValue: "Needs attention") }
+        let status: RunnerServiceState = if failure != nil || (unavailable && !draining) { .init(rawValue: "Needs attention") }
         else if draining { busy ? .finishing : .paused }
         else { current }
-        let issues = [failure, controls.pinnedRepositoryID.flatMap { controls.plan?.errors[$0] }].compactMap { $0 } + cleanup
+        let issues = [failure, controls.pinnedRepositoryID.flatMap { controls.plan?.errors[$0] }].compactMap { $0 }
         let error = issues.isEmpty ? nil : issues.joined(separator: "\n")
         return .init(number: number, state: status, guest: worker?.guest, error: error, repository: serving)
     }
@@ -436,10 +378,8 @@ extension VMImage {
         var image = try VMImage(root: storage.directory)
         for number in PublicRunnerStatus.supportedVMCounts { try image.discardInterruptedGuest(slot: number) }
         let timeline = GitHubJobTimeline(logsDirectory: installation.logsDirectory)
-        let baseName = PublicRunnerStatus.listenerName(pairing: pairing, slot: 1)
         // Status is independent of admission. Losing a dashboard update must not abort a running job.
         let slots = PublicRunnerStatus.supportedVMCounts.map { PublicVMSlot($0, controls: controls) }
-        for slot in slots { try slot.restoreRegistrations(in: installation.hostRoot, pairing: pairing, image: image.root) }
         if let settings {
             let count = try settings.pool.configuration()?.vmCount ?? 0
             settings.maximumVMCount = VMDeployment.capacity(memory: image.memoryBytes)
@@ -559,33 +499,6 @@ extension VMImage {
             sampling.cancel()
         }
 
-        @MainActor func sessionFile(_ slot: PublicVMSlot, id: Int) -> URL {
-            installation.hostRoot.appending(path: "\(baseName)\(slot.suffix)-\(id).json")
-        }
-
-        @MainActor @Sendable func retire(_ slot: PublicVMSlot, id: Int) async throws {
-            try await slot.retire(repositoryID: id, file: sessionFile(slot, id: id)) {
-                if let settings, manager == nil {
-                    try await settings.github.retirePublicRunner(repositoryID: id, pairing: pairing, slot: slot.number)
-                    return
-                }
-                guard let manager else { throw HostLinkError.unexpectedReply }
-                let reply = try await manager.sendToManager(
-                    .retirePublicRunner(repositoryID: id, slot: slot.number), timeout: PairedMacs.changeTimeout
-                )
-                if case .refused(let message) = reply { throw HostSettingsError(message) }
-                guard case .completed = reply else { throw HostLinkError.unexpectedReply }
-            }
-        }
-
-        // Reconcile between heartbeats even when a different repository owns a long-running job.
-        let cleanup = Task {
-            while !Task.isCancelled {
-                for slot in slots { slot.reconcile { try await retire(slot, id: $0) } }
-                do { try await Task.sleep(for: PairedMacs.settingsInterval) } catch { return }
-            }
-        }
-
         @MainActor @Sendable func run(_ slot: PublicVMSlot, on image: VMImage) async {
             while !Task.isCancelled && !controls.incompatibleManager && storage.pending == nil {
                 do {
@@ -693,16 +606,10 @@ extension VMImage {
                 }
             }
         } cleanup: {
-            cleanup.cancel()
-            await cleanup.value
             var failures = [String]()
             for slot in slots {
                 if let failure = slot.failure { failures.append("VM \(slot.number): \(failure)") }
-                await slot.finishRetirements()
-                for id in slot.registered {
-                    do { try await retire(slot, id: id) }
-                    catch { failures.append("VM \(slot.number), repository \(id): \(error.localizedDescription)") }
-                }
+                await slot.stopFinishRetry()
             }
             if !failures.isEmpty { throw HostSettingsError(failures.joined(separator: "\n")) }
         }

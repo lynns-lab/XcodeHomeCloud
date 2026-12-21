@@ -3,8 +3,7 @@ set -euo pipefail
 umask 077
 
 enable_hosted_runner() {
-    directory=${1:?Usage: enable-hosted-runner.sh RUNNER_DIRECTORY; drain its jobs before migrating}
-    script_directory="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+    directory=${1:?Usage: enable-hosted-runner.sh RUNNER_DIRECTORY}
     cd "$directory"
     test -f .runner
     layout=$("$HOME/Library/Application Support/XcodeRunnerKit/bin/xcode-runner" host storage configure --json)
@@ -22,22 +21,12 @@ PY
         echo "XcodeHomeRunner only starts runners in $runners_root. Install this runner there before enabling it." >&2
         exit 1
     fi
+    if [[ -f .service ]]; then
+        echo "This runner already has an individual service." >&2
+        exit 1
+    fi
     install -m 755 bin/runsvc.sh runsvc.sh.new
     trap 'rm -f runsvc.sh.new' EXIT
-    if [[ -f .service ]]; then
-        plist=$(cat .service)
-        label=$(python3 - "$plist" <<'PY'
-import plistlib, sys
-with open(sys.argv[1], "rb") as f:
-    print(plistlib.load(f)["Label"])
-PY
-    )
-        cp -p .service .service.before-host
-        cp -p "$plist" "$plist.before-host"
-        service="gui/$(id -u)/$label"
-        python3 "$script_directory/stop-runner-service.py" "$service" --runner-directory "$PWD"
-        rm "$plist" .service
-    fi
     mv runsvc.sh.new runsvc.sh
     touch .xcode-runner-host
     printf 'Opted in %s. XcodeHomeRunner discovers it within two seconds.\n' "$PWD"

@@ -93,25 +93,6 @@ struct HostExecutionPoolTests {
         ))
     }
 
-    @Test func firstUpdateMigratesLegacySettingsWithoutChangingTheirValues() async throws {
-        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: root) }
-        try Data("3".utf8).write(to: root.appending(path: "capacity"))
-        try Data("35".utf8).write(to: root.appending(path: "simulator-idle-retention-minutes"))
-        let pool = HostExecutionPool(directory: root)
-        let legacy = HostExecutionPool.Configuration(maximumConcurrentJobs: 3, simulatorRetention: .idleTimeout(minutes: 35))
-        #expect(try pool.configuration() == legacy)
-        #expect(!FileManager.default.fileExists(atPath: root.appending(path: "configuration.json").path))
-
-        let saved = try await pool.configure()
-
-        #expect(saved == legacy)
-        #expect(try HostExecutionPool(directory: root).configuration() == legacy)
-        #expect(!FileManager.default.fileExists(atPath: root.appending(path: "capacity").path))
-        #expect(!FileManager.default.fileExists(atPath: root.appending(path: "simulator-idle-retention-minutes").path))
-    }
-
     @Test func onlyTheCurrentGitHubJobCanReuseItsSlot() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

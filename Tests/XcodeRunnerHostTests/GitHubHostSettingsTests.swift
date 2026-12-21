@@ -741,40 +741,6 @@ struct GitHubHostSettingsTests {
         #expect(cleaned.idleScaleSets.isEmpty)
     }
 
-    #if arch(arm64)
-    @available(macOS 27, *)
-    @Test func legacyPublicMarkerRemovesTheSlotScaleSetByName() async throws {
-        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: root) }
-        let sets = "/_apis/runtime/runnerscalesets"
-        let (model, transport) = try await actionsHost(at: root, isPrivate: false, replies: [
-            .init(path: "/repositories/1/actions/runners/registration-token", body: #"{"token":"cleanup"}"#),
-            .init(path: "/actions/runner-registration", body: #"{"url":"https://example.com","token":"admin"}"#),
-            .init(path: sets, body: #"{"value":[{"id":73,"labels":[]}]}"#),
-            .init(path: sets + "/73", body: "")
-        ])
-        let mac = UUID()
-        let name = "xhr-public-\(mac.uuidString.lowercased())-2"
-        let file = root.appending(path: "\(name)-1.json")
-        let marker = file.appendingPathExtension("registered")
-        try Data().write(to: marker)
-        let controls = PublicRunnerControls(installation: HostInstallation(homeDirectory: root))
-        controls.updateRepositories(model.selectedPublicRepositories)
-        let slot = PublicVMSlot(2, controls: controls)
-        try slot.restoreRegistrations(in: root, pairing: mac, image: root)
-        slot.reconcile { id in
-            try await slot.retire(repositoryID: id, file: file) {
-                try await model.retirePublicRunner(repositoryID: id, pairing: mac, slot: 2)
-            }
-        }
-        await slot.finishRetirements()
-        let requests = await transport.requests
-        #expect(requests.dropLast().last?.url?.query?.contains("name=\(name)") == true)
-        #expect(requests.last?.httpMethod == "DELETE")
-        #expect(!FileManager.default.fileExists(atPath: marker.path))
-    }
-    #endif
-
     @Test func networkPolicyFollowsPublicJobAdmission() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -929,7 +895,7 @@ struct GitHubHostSettingsTests {
             let directory = RunnerDirectory(url: root.appending(path: folder))
             try FileManager.default.createDirectory(at: directory.url, withIntermediateDirectories: true)
             try JSONEncoder().encode(["agentName": folder]).write(to: directory.registrationFile)
-            let job = try directory.configureJobRunner(repositoryID: repository.id, labels: [], workloadLabel: nil)
+            let job = try directory.configureJobRunner(repositoryID: repository.id, labels: [])
             let row = RunnerSettingsRow.read(directory, state: .listening)
             return (ActionRunner(name: mac, pairing: UUID(), runners: [row]), job.name)
         }
@@ -2922,9 +2888,7 @@ struct GitHubHostSettingsTests {
         let installation = HostInstallation(homeDirectory: root)
         let record = installation.hostRoot.appending(path: "github-host.json")
         let repository = GitHubRepository(id: 1, fullName: "owner/Project")
-        try FileManager.default.createDirectory(at: installation.hostRoot, withIntermediateDirectories: true)
-        try Data(#"{"clientID":"previous-app","appSlug":"previous-host","repositories":[{"id":1,"full_name":"owner/Project"}]}"#.utf8)
-            .write(to: record)
+        try GitHubHostConfiguration(repositories: [repository]).save(to: record)
         let store = MemorySecretStore()
         try store.write(JSONEncoder().encode(GitHubCredentials(
             clientID: "app", account: GitHubAccount(id: 1, login: "owner"), accessToken: "token",

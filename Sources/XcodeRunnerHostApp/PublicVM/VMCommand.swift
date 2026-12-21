@@ -126,10 +126,9 @@ extension VMCommand {
         static let configuration = CommandConfiguration(abstract: "Verify and attach a VM template to this Mac. New runners start with public jobs off.")
         @OptionGroup var options: Options
         @Option(help: "Keep a dedicated installation restricted to this repository ID.") var repositoryID: Int?
-        @Flag(help: "Import a stopped VM-only service, keeping its VM count and disabling all native slots.") var adopt = false
 
         @MainActor func run() async throws {
-            try await VMDeployment.attach(URL(filePath: options.image, directoryHint: .isDirectory), repositoryID: repositoryID, adopt: adopt)
+            try await VMDeployment.attach(URL(filePath: options.image, directoryHint: .isDirectory), repositoryID: repositoryID)
         }
     }
 

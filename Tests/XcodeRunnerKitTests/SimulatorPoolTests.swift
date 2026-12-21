@@ -663,32 +663,6 @@ struct SimulatorPoolTests {
         #expect(try fixture.calls().contains { $0.hasPrefix("delete " + (older.simulatorIdentifier ?? "")) })
     }
 
-    @Test func legacyRecordsExpireUsingTheirModificationDate() async throws {
-        let fixture = try Fixture()
-        defer { fixture.remove() }
-        let clock = Clock()
-        let pool = HostExecutionPool(directory: fixture.root.appending(path: "execution"))
-        var runner = fixture.runner(clock: clock)
-        runner.simulatorPool?.executionPool = pool
-        _ = try await runner.run(.test, request: fixture.request("legacy"))
-        let files = try FileManager.default.subpathsOfDirectory(atPath: fixture.poolDirectory.path)
-        let record = try #require(files.first {
-            URL(filePath: $0).lastPathComponent.hasPrefix("device-") && $0.hasSuffix(".json")
-        })
-        let recordURL = fixture.poolDirectory.appending(path: record)
-        var contents = try #require(try JSONSerialization.jsonObject(with: Data(contentsOf: recordURL)) as? [String: Any])
-        contents.removeValue(forKey: "returnedAt")
-        try JSONSerialization.data(withJSONObject: contents).write(to: recordURL, options: .atomic)
-        try FileManager.default.setAttributes([.modificationDate: clock.now], ofItemAtPath: recordURL.path)
-
-        clock.advance(by: 19 * 60)
-        try await pool.removeExcessSimulators(executableURL: fixture.root.appending(path: "simctl"), now: clock.now)
-        #expect(try fixture.devices().count == 1)
-        clock.advance(by: 60)
-        try await pool.removeExcessSimulators(executableURL: fixture.root.appending(path: "simctl"), now: clock.now)
-        #expect(try fixture.devices().isEmpty)
-    }
-
     private func completedResult(_ runner: XcodeRunner, request: XcodeBuildRequest) async throws -> XcodeBuildResult {
         do { return try await runner.run(.test, request: request) }
         catch let failure as XcodeBuildFailure { return try #require(failure.result) }

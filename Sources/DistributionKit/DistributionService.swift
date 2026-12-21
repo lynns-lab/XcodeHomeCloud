@@ -2,7 +2,7 @@ import Foundation
 
 /// The only input that may cross the manager-to-runner link in addition to source bytes.
 package struct ArchiveJob: Codable, Sendable {
-    package let runID: UUID?
+    package let runID: UUID
     let project: String
     let scheme: String
     let number: Int
@@ -25,7 +25,7 @@ package struct ArchiveJob: Codable, Sendable {
 
 package enum ArchiveProgress: Sendable {
     case waiting([String])
-    case building(String, supportsCancellation: Bool = true)
+    case building(String)
 }
 
 package struct ArchiveOutput: Codable, Sendable {

@@ -27,18 +27,13 @@ struct HostPairing: Codable, Equatable, Identifiable, Sendable {
     let id: UUID
     /// The other Mac's computer name when they paired.
     let name: String
-    // Management and pending runner removals depend on the stored Mac identities. Keep them even
-    // without a current credential, but never accept the former TLS PSK as an X-Wing pairing key.
+    /// Local submissions have no network credential.
     let key: Data?
-    /// On a manager, the dashboard that asked for this pairing, as `HostInstallation.dashboardID` identifies it. `nil`
-    /// for a dashboard that sent none, as one that has not updated, and for every other pairing.
+    /// The dashboard identity, when available, lets a manager recognize a new pairing from the same Mac.
     var dashboardID: UUID?
-    // A rewrite of a different pairing must preserve the old PSK without accepting it.
-    private(set) var legacyKey: Data? = nil
     private enum CodingKeys: String, CodingKey {
         case id, name, dashboardID
         case key = "xWingKey"
-        case legacyKey = "key"
     }
 
     var needsPairing: Bool { key?.count != 32 }
@@ -87,7 +82,6 @@ enum HostLinkRequest: Codable, Sendable {
     case nativeReady(NativeOffer)
     case nativePrepared(RunnerTarget)
     case nativeFinished(workload: RunnerWorkload, slot: Int, id: UUID, error: String?)
-    case retirePublicRunner(repositoryID: Int, slot: Int)
     case publicVMReady(slot: Int, repositoryID: Int?)
     case runnerReceived(UUID)
     case publicVMFinished(slot: Int, id: UUID, error: String?)
@@ -182,7 +176,6 @@ enum RunnerRequest: Codable, Sendable {
     case inventory
     case prepareArchive(GitHubRunnerDownload)
     case installPrivateRunner(RunnerProvisioner.InstallationRequest)
-    case didRetireScaleSet(name: String, runner: String)
     case configureJobRunner(runner: String, repositoryID: Int, labels: [String], developerDirectory: String?)
     case retainRegistration(runner: String)
     case markUnregistering(runner: String, repositoryID: Int)

@@ -332,15 +332,11 @@ struct NativeRunnerFolder: Equatable, Sendable {
     let labels: Set<String>
     let pinnedDeveloperDirectory: String?
     let target: RunnerTarget
-    var workload: RunnerWorkload { Self.kind(of: registration) }
-
-    static func kind(of registration: RunnerDirectory.JobRegistration) -> RunnerWorkload {
-        registration.workloadLabel.flatMap(RunnerWorkload.init(rawValue:)) ?? .simulator
-    }
+    var workload: RunnerWorkload { registration.workload }
 
     static func enabled(_ registration: RunnerDirectory.JobRegistration, limits: HostExecutionPool.Configuration?,
                         access: XcodeStorageAccess) -> Bool {
-        let workload = kind(of: registration)
+        let workload = registration.workload
         return (limits?.limit(for: workload) ?? 0) > 0 && access.allowsGitHubJobs(workload)
     }
 
@@ -1318,15 +1314,12 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
     }
 
     private func githubXcode(for registration: RunnerDirectory.JobRegistration) async throws -> RunnerEnvironment.Xcode? {
-        guard registration.labels.contains(where: RunnerEnvironment.requiresSelectedXcode) else { return nil }
-        let includeRuntimes = registration.labels.contains(where: RunnerEnvironment.isSimulatorLabel)
+        guard let directory = registration.developerDirectory,
+              registration.labels.contains(where: RunnerEnvironment.requiresSelectedXcode) else { return nil }
         do {
-            if let directory = registration.developerDirectory {
-                return try await RunnerEnvironment.probeXcode(in: directory, includeRuntimes: includeRuntimes)
-            }
-            // Registrations made before Xcode was saved with the labels can use only labels verified on this Mac.
-            let jobXcode = try settings.optionsForJobs().values(for: .environment)["DEVELOPER_DIR"]
-            return try await RunnerEnvironment.selectedXcode(for: installation, jobXcode: jobXcode, includeRuntimes: includeRuntimes)
+            return try await RunnerEnvironment.probeXcode(
+                in: directory, includeRuntimes: registration.labels.contains(where: RunnerEnvironment.isSimulatorLabel)
+            )
         } catch {
             try Task.checkCancellation()
             return nil

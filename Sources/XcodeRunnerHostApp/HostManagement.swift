@@ -315,7 +315,7 @@ final class HostManagement {
                         } else {
                             try await reply(.activity(await settings.resourceHistory.samples(after: clock)))
                         }
-                    case .nativeReport, .nativeReady, .nativePrepared, .nativeFinished, .retirePublicRunner, .publicRepositories, .publicVMReady, .runnerReceived, .publicVMFinished, .publicRunnerReport, .fetchPackage, .packageData, .packageEnd, .compilerCache:
+                    case .nativeReport, .nativeReady, .nativePrepared, .nativeFinished, .publicRepositories, .publicVMReady, .runnerReceived, .publicVMFinished, .publicRunnerReport, .fetchPackage, .packageData, .packageEnd, .compilerCache:
                         try await reply(.refused("Use the manager’s package service."))
                     case .runnerSlots:
                         guard let settings = await self.settings else {
@@ -819,17 +819,5 @@ final class HostManagement {
         guard listeners[pairing.id] != nil else { return }
         ports[pairing.id] = nil
         listeningErrors[pairing.id] = "Could not accept connections from \(pairing.name): \(error.localizedDescription)"
-    }
-}
-
-extension HostManagement.Record {
-    init(from decoder: any Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        hostID = try container.decode(UUID.self, forKey: .hostID)
-        manager = try container.decodeIfPresent(HostPairing.self, forKey: .manager)
-        dashboardGrant = try container.decodeIfPresent(DashboardGrant.self, forKey: .dashboardGrant)
-        nativeGeneration = try container.decodeIfPresent(UUID.self, forKey: .nativeGeneration)
-        // Records saved before dashboards have none.
-        dashboards = try container.decodeIfPresent([HostPairing].self, forKey: .dashboards) ?? []
     }
 }

@@ -2,7 +2,6 @@
 """Unload a user service and wait for its processes and ownership lock."""
 import argparse
 import fcntl
-import os
 from pathlib import Path
 import re
 import subprocess
@@ -10,7 +9,6 @@ import time
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('service')
-parser.add_argument('--runner-directory', type=Path)
 parser.add_argument('--ownership-lock', type=Path, action='append', default=[])
 arguments = parser.parse_args()
 
@@ -30,9 +28,6 @@ roots = set()
 pid = re.search(r'^\s*pid = (\d+)', status.stdout, re.MULTILINE)
 if pid and int(pid[1]) > 0:
     roots.add(int(pid[1]))
-if arguments.runner_directory:
-    prefix = str(arguments.runner_directory.resolve()) + os.sep
-    roots.update(identifier for identifier, info in table.items() if info[3].startswith(prefix))
 descendants = set(roots)
 while True:
     children = {identifier for identifier, info in table.items() if info[0] in descendants}

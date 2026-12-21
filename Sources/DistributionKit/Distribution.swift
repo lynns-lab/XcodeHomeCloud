@@ -102,7 +102,6 @@ package struct DistributionRun: Codable, Identifiable, Sendable {
     package var created = Date()
     package var stage: Stage = .building
     package var waitingReasons: [String]?
-    package var supportsCancellation: Bool?
     package var cancelled: Bool?
     package var runner: String?
     package var digest: String?
@@ -118,14 +117,7 @@ package struct DistributionRun: Codable, Identifiable, Sendable {
         if cancelled == true { return stage == .interrupted ? "Archive cancelled" : "Upload cancelled" }
         return isWaiting ? "Waiting for a runner" : stage.rawValue
     }
-    package var canCancel: Bool { (stage == .building || stage == .preparing) && supportsCancellation == true }
-    package var cancellationNotice: String? {
-        guard stage == .building || stage == .preparing, !canCancel else { return nil }
-        if supportsCancellation == false, let runner {
-            return "Update XcodeHomeRunner on \(runner) to cancel this archive."
-        }
-        return "Update XcodeHomeRunner on the manager to cancel this archive."
-    }
+    package var canCancel: Bool { stage == .building || stage == .preparing }
     package var expires: Date { created.addingTimeInterval(Double(plan.environment.retentionDays) * 86_400) }
     package var canUpload: Bool { !removed && (stage == .archived || stage == .failed) && digest != nil }
     package var needsUploadAuthorization: Bool {
@@ -395,7 +387,7 @@ package final class DistributionManager {
                 guard try ledger.nextNumber(for: plan.environment, latest: latest) == plan.number else {
                     throw HostSettingsError("The build number changed. Refresh the archive plan.")
                 }
-                return DistributionRun(plan: plan, operatorID: id, waitingReasons: [], supportsCancellation: true)
+                return DistributionRun(plan: plan, operatorID: id, waitingReasons: [])
             }
             offers[id] = nil
         case .cancel(let runID):
@@ -414,7 +406,6 @@ package final class DistributionManager {
             run.stage = .preparing
             run.cancelled = nil
             run.message = nil
-            run.supportsCancellation = true
             try await begin(settings: settings, dashboard: id) { run }
         case .check(let runID):
             guard let run = ledger.runs.first(where: { $0.id == runID }), run.stage.checksApple else {
@@ -503,10 +494,9 @@ package final class DistributionManager {
                     case .waiting(let reasons):
                         guard reasons != run.waitingReasons else { return }
                         run.waitingReasons = reasons
-                    case .building(let runner, let supportsCancellation):
+                    case .building(let runner):
                         run.waitingReasons = nil
                         run.runner = runner
-                        run.supportsCancellation = supportsCancellation
                     }
                     try self.store(run)
                 }
@@ -532,7 +522,6 @@ package final class DistributionManager {
                 return
             }
             run.stage = run.plan.delivery == .archive ? .archived : .preparing
-            run.supportsCancellation = true
             try store(run)
         }
         guard run.stage == .preparing else { return }
