@@ -66,6 +66,7 @@ final class GitHubJobDispatch {
         let id: UUID
         let repository: Int
         let runner: Int
+        let completed: Bool?
     }
 
     @MainActor private final class Reservation {
@@ -90,6 +91,7 @@ final class GitHubJobDispatch {
             id = saved.id
             repository = saved.repository
             runner = saved.runner
+            completed = saved.completed ?? false
             intake = nil
             demand = Demand(event: nil, time: .now, pollID: nil)
             delivered = true
@@ -128,10 +130,17 @@ final class GitHubJobDispatch {
     private struct Registry: Codable {
         let running: [Slot: Registration]
         let removals: [Int: Set<Int>]
+        let scaleSets: Set<Int>?
     }
 
     private var registrations: URL?
     private var removals: [Int: Set<Int>] = [:]
+    private var scaleSets: Set<Int> = []
+
+    // GitHub can finish the job before the guest exits and its runner is removed.
+    var idleScaleSets: Set<Int> {
+        scaleSets.subtracting(active.values.map(\.repository))
+    }
 
     func restore(in root: URL) throws {
         let file = root.appending(path: "PublicVMRunners.json")
@@ -139,16 +148,25 @@ final class GitHubJobDispatch {
             let saved = try JSONDecoder().decode(Registry.self, from: Data(contentsOf: file))
             active = saved.running.mapValues(Reservation.init)
             removals = saved.removals
+            scaleSets = saved.scaleSets ?? Set(saved.running.values.map(\.repository)).union(saved.removals.keys)
         } catch CocoaError.fileReadNoSuchFile {}
         registrations = file
     }
 
-    private func saveRegistrations() throws {
+    func updateScaleSetRegistration(for id: Int, registered: Bool) throws {
+        guard scaleSets.contains(id) != registered else { return }
+        let updated = registered ? scaleSets.union([id]) : scaleSets.subtracting([id])
+        try saveRegistrations(scaleSets: updated)
+        scaleSets = updated
+    }
+
+    private func saveRegistrations(scaleSets: Set<Int>? = nil) throws {
         guard let registrations else { return }
         let running = active.compactMapValues { run in
-            run.runner.map { Registration(id: run.id, repository: run.repository, runner: $0) }
+            run.runner.map { Registration(id: run.id, repository: run.repository, runner: $0, completed: run.completed) }
         }
-        try JSONEncoder().encode(Registry(running: running, removals: removals)).write(to: registrations, options: .atomic)
+        let registry = Registry(running: running, removals: removals, scaleSets: scaleSets ?? self.scaleSets)
+        try JSONEncoder().encode(registry).write(to: registrations, options: .atomic)
     }
 
     func plan(_ repositories: [GitHubRepository], for mac: UUID) -> PublicRunnerPlan {
@@ -179,15 +197,16 @@ final class GitHubJobDispatch {
     func open(_ intake: Intake) {
         intakes[intake.repository] = intake
         errors[intake.repository] = nil
-        receive([], statistics: intake.set.session.statistics, pollID: nil, in: intake)
+        intake.assigned = intake.set.session.statistics?.totalAssignedJobs
+        reconcileDemand(in: intake)
     }
 
     func close(_ intake: Intake) {
         intakes[intake.repository] = nil
     }
 
-    func count(_ id: Int) -> Int {
-        active.values.count { $0.repository == id }
+    private func runningCount(for id: Int) -> Int {
+        active.values.count { $0.repository == id && !$0.completed }
     }
 
     func available(for id: Int) -> Int {
@@ -195,7 +214,7 @@ final class GitHubJobDispatch {
     }
 
     func capacity(for id: Int) -> Int {
-        count(id) + available(for: id)
+        runningCount(for: id) + available(for: id)
     }
 
     // A withdrawal can leave other jobs running in the same set. Retain the oldest unused runners.
@@ -208,8 +227,8 @@ final class GitHubJobDispatch {
         return unused.prefix(max(0, live.count - assigned)).contains { $0 === run }
     }
 
-    func receive(_ events: [GitHubRunnerScaleSet.Offer], statistics: GitHubRunnerScaleSet.Statistics?,
-                 pollID: UUID?, in intake: Intake) {
+    func receive(_ events: [GitHubRunnerScaleSet.Offer], statistics: GitHubRunnerScaleSet.Statistics,
+                 pollID: UUID?, in intake: Intake) throws {
         let runs = active.values.filter { $0.repository == intake.repository }
         let now = Date()
         // Message bodies can be truncated or repeated. Use their identities only for priority and tracking.
@@ -219,6 +238,7 @@ final class GitHubJobDispatch {
             let time = GitHubRunnerScaleSet.serverTime(event.details?.queueTime) ?? now
             intake.pending.append(Demand(event: event, time: time, pollID: pollID))
         }
+        var hasCompletion = false
         for event in events where event.messageType == "JobStarted" || event.messageType == "JobCompleted" {
             intake.pending.removeAll { $0.matches(event) }
             let run = runs.first {
@@ -227,15 +247,20 @@ final class GitHubJobDispatch {
             }
             if event.messageType == "JobStarted" {
                 run?.pickedUp = Demand(event: event, time: now, pollID: pollID)
-            } else {
-                run?.completed = true
+            } else if let run {
+                run.completed = true
+                hasCompletion = true
             }
         }
-        if let statistics {
-            intake.assigned = statistics.totalAssignedJobs
-            intake.lastPoll = pollID
-        }
-        let missing = max(0, (intake.assigned ?? 0) - runs.count { !$0.completed })
+        if hasCompletion { try saveRegistrations() }
+        intake.assigned = statistics.totalAssignedJobs
+        intake.lastPoll = pollID
+        reconcileDemand(in: intake, pollID: pollID)
+    }
+
+    private func reconcileDemand(in intake: Intake, pollID: UUID? = nil) {
+        let now = Date()
+        let missing = max(0, (intake.assigned ?? 0) - runningCount(for: intake.repository))
         intake.pending.sort { $0.time < $1.time }
         intake.pending = Array(intake.pending.prefix(missing))
         while intake.pending.count < missing {
@@ -250,8 +275,7 @@ final class GitHubJobDispatch {
     private func schedule() {
         while !waiting.isEmpty {
             let candidates = intakes.values.filter { intake in
-                intake.failure == nil && !intake.pending.isEmpty && count(intake.repository) < (intake.assigned ?? 0)
-                    && available(for: intake.repository) > 0
+                intake.failure == nil && !intake.pending.isEmpty && available(for: intake.repository) > 0
             }
             guard let intake = candidates.min(by: { $0.pending[0].time < $1.pending[0].time }) else { return }
             let eligible = waiting.indices.filter { waiting[$0].accepts(intake.repository) }
@@ -361,7 +385,7 @@ final class GitHubJobDispatch {
             active[slot] = nil
             if let intake = intakes[repository] {
                 if !run.delivered { intake.pending.insert(run.demand, at: 0) }
-                receive([], statistics: nil, pollID: nil, in: intake)
+                reconcileDemand(in: intake)
             }
             if run.runner != nil { try saveRegistrations() }
         }

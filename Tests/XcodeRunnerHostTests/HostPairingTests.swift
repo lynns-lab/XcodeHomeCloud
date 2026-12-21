@@ -4252,14 +4252,14 @@ struct HostPairingTests {
         #expect(try await idle.value == nil)
         #expect(dispatch.capacity(for: 1) == 0)
         await controls.apply(.init(id: UUID(), operation: .setPaused(false)))
-        dispatch.receive([], statistics: .init(totalAssignedJobs: 1, totalAvailableJobs: 0), pollID: nil, in: intake)
+        try dispatch.receive([], statistics: .init(totalAssignedJobs: 1, totalAvailableJobs: 0), pollID: nil, in: intake)
         try await slot.runIfAvailable {
             let job = try #require(try await slot.waitForJob(on: wire, at: location, manager: nil))
             #expect(job.jit == "one-job" && job.runnerID == 9)
             #expect(slot.report?.repository == "owner/Project1")
             try slot.consume(1)
             slot.release()
-            dispatch.receive([], statistics: .init(totalAssignedJobs: 0, totalAvailableJobs: 0), pollID: nil, in: intake)
+            try dispatch.receive([], statistics: .init(totalAssignedJobs: 0, totalAvailableJobs: 0), pollID: nil, in: intake)
             try await dispatch.finish(location, id: job.id, error: nil)
         }
         #expect(await transport.requests.last?.httpMethod == "DELETE")
@@ -4289,7 +4289,7 @@ struct HostPairingTests {
             try await waitUntil { await dispatch.capacity(for: 1) == 1 }
         }
         try await waitUntil { dispatch.capacity(for: 1) == 0 }
-        dispatch.receive([], statistics: .init(totalAssignedJobs: 1, totalAvailableJobs: 0), pollID: nil, in: intake)
+        try dispatch.receive([], statistics: .init(totalAssignedJobs: 1, totalAvailableJobs: 0), pollID: nil, in: intake)
         try await HostLink.exchange(with: endpoint, key: key, identity: "listener") { link in
             try await link.send(request)
             guard case .publicVMJob(let job) = try await link.receive() else { throw HostLinkError.unexpectedReply }
@@ -4305,7 +4305,7 @@ struct HostPairingTests {
         }
         #expect(job.runnerID == 10)
         #expect(dispatch.capacity(for: 1) == 1)
-        dispatch.receive([], statistics: .init(totalAssignedJobs: 0, totalAvailableJobs: 0), pollID: UUID(), in: intake)
+        try dispatch.receive([], statistics: .init(totalAssignedJobs: 0, totalAvailableJobs: 0), pollID: UUID(), in: intake)
         let error = "The guest Actions listener ended with status 4."
         let result = HostLinkRequest.publicVMFinished(slot: 1, id: job.id, error: error)
         guard case .completed = try await HostLink.send(result, to: endpoint, key: key, identity: "listener")

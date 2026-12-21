@@ -373,7 +373,10 @@ package struct GitHubRunnerScaleSet: Sendable {
             let message = result.message
             let body = message.body ?? ""
             let events = body.isEmpty ? [] : try JSONDecoder().decode([Offer].self, from: Data(body.utf8))
-            dispatch.receive(events, statistics: message.statistics, pollID: result.pollID, in: intake)
+            var statistics = message.statistics
+            if statistics == nil { statistics = try await currentStatistics() }
+            guard let statistics else { throw GitHubError.invalidResponse }
+            try dispatch.receive(events, statistics: statistics, pollID: result.pollID, in: intake)
             // JobAvailable requires an explicit acquisition. Only subsequent statistics request a runner.
             var acquired = 0
             for event in events where event.messageType == "JobAvailable" {
@@ -1036,14 +1039,6 @@ package struct GitHubRunnerScaleSet: Sendable {
         } catch GitHubError.response(status: 404, message: _) { }
         try sessionStorage?.checkSelectedVolume()
         do { try FileManager.default.removeItem(at: sessionFile) } catch CocoaError.fileNoSuchFile { }
-    }
-
-    func removeScaleSet() async throws {
-        do {
-            try await admin.perform { credentials in
-                try await Self.delete(Self.versioned(endpoint), token: credentials.token, transport: transport)
-            }
-        } catch GitHubError.response(status: 404, message: _) {}
     }
 
     private static func delete(_ url: URL, token: String, transport: GitHubClient.Transport) async throws {

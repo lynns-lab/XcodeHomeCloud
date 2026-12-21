@@ -678,7 +678,7 @@ struct GitHubClientTests {
         for (intake, time) in [(a, "09:00"), (b, "08:00")] {
             let body = #"[{"messageType":"JobAssigned","runnerRequestId":0,"jobId":"\#(UUID())","queueTime":"2026-12-20T\#(time):00Z"}]"#
             let events = try JSONDecoder().decode([GitHubRunnerScaleSet.Offer].self, from: Data(body.utf8))
-            dispatch.receive(events, statistics: .init(totalAssignedJobs: 1, totalAvailableJobs: 0), pollID: UUID(), in: intake)
+            try dispatch.receive(events, statistics: .init(totalAssignedJobs: 1, totalAvailableJobs: 0), pollID: UUID(), in: intake)
         }
         let older = try await idle.value
         #expect(older.repositoryID == 2)
@@ -690,10 +690,10 @@ struct GitHubClientTests {
         let jit = try JSONDecoder().decode([String: String].self, from: data)
         #expect(jit["name"] == PublicRunnerStatus.listenerName(pairing: second.mac, slot: 2))
         let started = #"[{"messageType":"JobStarted","runnerId":9,"runnerRequestId":77}]"#
-        dispatch.receive(try JSONDecoder().decode([GitHubRunnerScaleSet.Offer].self, from: Data(started.utf8)),
+        try dispatch.receive(JSONDecoder().decode([GitHubRunnerScaleSet.Offer].self, from: Data(started.utf8)),
                          statistics: .init(totalAssignedJobs: 1, totalAvailableJobs: 0), pollID: UUID(), in: a)
         let done = #"[{"messageType":"JobCompleted","runnerRequestId":77}]"#
-        dispatch.receive(try JSONDecoder().decode([GitHubRunnerScaleSet.Offer].self, from: Data(done.utf8)),
+        try dispatch.receive(JSONDecoder().decode([GitHubRunnerScaleSet.Offer].self, from: Data(done.utf8)),
                          statistics: .init(totalAssignedJobs: 0, totalAvailableJobs: 0), pollID: UUID(), in: a)
         #expect(dispatch.plan([], for: second.mac).completed == [newer.id])
         #expect(dispatch.plan([], for: first.mac).completed.isEmpty)
@@ -741,7 +741,7 @@ struct GitHubClientTests {
         let two = wait(second)
         defer { two.cancel() }
         try await waitUntil { dispatch.capacity(for: 2) == 2 }
-        dispatch.receive([], statistics: .init(totalAssignedJobs: 1, totalAvailableJobs: 0), pollID: UUID(), in: a)
+        try dispatch.receive([], statistics: .init(totalAssignedJobs: 1, totalAvailableJobs: 0), pollID: UUID(), in: a)
         let rejected = measured ? two : one
         await #expect(throws: HostLinkError.self) { _ = try await rejected.value }
         let job = try await (measured ? one : two).value
@@ -750,7 +750,7 @@ struct GitHubClientTests {
         #expect(requests.suffix(3).map(\.httpMethod) == ["POST", "DELETE", "POST"])
         let data = try #require(requests[3].httpBody)
         #expect(try JSONDecoder().decode([String: String].self, from: data)["name"] == disconnected.name)
-        dispatch.receive([], statistics: .init(totalAssignedJobs: 0, totalAvailableJobs: 0), pollID: UUID(), in: a)
+        try dispatch.receive([], statistics: .init(totalAssignedJobs: 0, totalAvailableJobs: 0), pollID: UUID(), in: a)
         let winner = measured ? first : second
         let again = wait(winner)
         defer { again.cancel() }
@@ -782,10 +782,10 @@ struct GitHubClientTests {
         let idle = Task { try await dispatch.offer(slot, pinned: nil) { _ in } }
         defer { idle.cancel() }
         #expect(await polls.next() == "1")
-        dispatch.receive([], statistics: .init(totalAssignedJobs: 1, totalAvailableJobs: 0), pollID: UUID(), in: a)
+        try dispatch.receive([], statistics: .init(totalAssignedJobs: 1, totalAvailableJobs: 0), pollID: UUID(), in: a)
         let job = try await idle.value
         #expect(await polls.next() == "0")
-        dispatch.receive([], statistics: .init(totalAssignedJobs: 0, totalAvailableJobs: 0), pollID: UUID(), in: a)
+        try dispatch.receive([], statistics: .init(totalAssignedJobs: 0, totalAvailableJobs: 0), pollID: UUID(), in: a)
         try await dispatch.finish(slot, id: job.id, error: nil)
         let free = Task { try await dispatch.offer(slot, pinned: nil) { _ in } }
         defer { free.cancel() }
@@ -837,7 +837,7 @@ struct GitHubClientTests {
         dispatch.open(intake)
         let slot = GitHubJobDispatch.Slot(mac: UUID(), number: 1)
         _ = try await dispatch.offer(slot, pinned: nil) { _ in }
-        dispatch.receive([], statistics: .init(totalAssignedJobs: 0, totalAvailableJobs: 0), pollID: UUID(), in: intake)
+        try dispatch.receive([], statistics: .init(totalAssignedJobs: 0, totalAvailableJobs: 0), pollID: UUID(), in: intake)
         dispatch.unpair(slot.mac)
         try await waitUntil { dispatch.capacity(for: 1) == 0 }
         #expect(await transport.requests.last?.httpMethod == "DELETE")
@@ -874,14 +874,94 @@ struct GitHubClientTests {
         let first = GitHubJobDispatch.Slot(mac: UUID(), number: 1)
         let second = GitHubJobDispatch.Slot(mac: UUID(), number: 1)
         let unused = try await dispatch.offer(first, pinned: nil) { _ in }
-        dispatch.receive([], statistics: .init(totalAssignedJobs: 2, totalAvailableJobs: 0), pollID: UUID(), in: intake)
+        try dispatch.receive([], statistics: .init(totalAssignedJobs: 2, totalAvailableJobs: 0), pollID: UUID(), in: intake)
         let busy = try await dispatch.offer(second, pinned: nil) { _ in }
         let started = #"[{"messageType":"JobStarted","runnerId":10,"runnerRequestId":77}]"#
-        dispatch.receive(try JSONDecoder().decode([GitHubRunnerScaleSet.Offer].self, from: Data(started.utf8)),
+        try dispatch.receive(JSONDecoder().decode([GitHubRunnerScaleSet.Offer].self, from: Data(started.utf8)),
                          statistics: .init(totalAssignedJobs: 1, totalAvailableJobs: 0), pollID: UUID(), in: intake)
         #expect(dispatch.plan([], for: first.mac).withdrawn == [unused.id])
         #expect(!dispatch.plan([], for: second.mac).withdrawn.contains(busy.id))
         #expect(await transport.requests.filter { $0.url?.lastPathComponent == "generatejitconfig" }.count == 2)
+    }
+
+    @MainActor @Test(.timeLimit(.minutes(1)))
+    func managerReadsCurrentDemandBeforeAcknowledgingAnAssignmentWithoutStatistics() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let dispatch = GitHubJobDispatch()
+        let queue = GitHubTestTransport([
+            .init(path: "/queue", body: #"{"messageId":1,"body":"[{\"messageType\":\"JobAssigned\",\"runnerRequestId\":77}]"}"#),
+            .init(path: "/queue/1", body: ""),
+            .init(path: "/queue", body: "", status: 202, beforeReply: { try? await Task.sleep(for: .seconds(60)) })
+        ])
+        let set = "/_apis/runtime/runnerscalesets/1"
+        let (intake, transport) = try await publicIntake(1, at: root, runners: [], after: [
+            .init(path: set, body: #"{"statistics":{"totalAssignedJobs":1}}"#),
+            .init(path: set + "/generatejitconfig", body: #"{"encodedJITConfig":"one-job","runner":{"id":9}}"#)
+        ], poll: { try await queue.send($0) })
+        let slot = GitHubJobDispatch.Slot(mac: UUID(), number: 1)
+        let waiting = Task { try await dispatch.offer(slot, pinned: nil) { _ in } }
+        defer { waiting.cancel() }
+        try await waitUntil { dispatch.capacity(for: 1) == 1 }
+        let listener = Task { try await intake.set.listen(for: dispatch, trace: intake.trace, authorize: { nil }) }
+        defer { listener.cancel() }
+        try await waitUntil { await queue.requests.count >= 2 }
+        #expect(await queue.requests[1].httpMethod == "DELETE")
+        try #require(await transport.requests.contains { $0.url?.query?.contains("includeStatistics=true") == true })
+        let job = try await waiting.value
+        #expect(job.repositoryID == 1 && job.runnerID == 9)
+        listener.cancel()
+        _ = await listener.result
+    }
+
+    @MainActor @Test(.timeLimit(.minutes(1)), arguments: [200, 503])
+    func managerLeavesTheMessageUnacknowledgedWhenStatisticsAreUnavailable(status: Int) async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let queue = GitHubTestTransport([
+            .init(path: "/queue", body: #"{"messageId":1,"body":"[{\"messageType\":\"JobAssigned\",\"runnerRequestId\":77}]"}"#)
+        ])
+        let (intake, _) = try await publicIntake(1, at: root, runners: [], after: [
+            .init(path: "/_apis/runtime/runnerscalesets/1", body: "{}", status: status)
+        ], poll: { try await queue.send($0) })
+        let dispatch = GitHubJobDispatch()
+        await #expect(throws: GitHubError.self) {
+            try await intake.set.listen(for: dispatch, trace: intake.trace, authorize: { nil })
+        }
+        #expect(await queue.requests.map(\.httpMethod) == ["GET"])
+    }
+
+    @MainActor @Test(.timeLimit(.minutes(1)))
+    func managerDispatchesTheNextJobBeforeTheCompletedGuestExits() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (intake, transport) = try await publicIntake(1, at: root, runners: [], assigned: 1, after: [9, 10].map { id in
+            .init(path: "/_apis/runtime/runnerscalesets/1/generatejitconfig", body: #"{"encodedJITConfig":"one-job","runner":{"id":\#(id)}}"#)
+        })
+        let dispatch = GitHubJobDispatch()
+        try dispatch.restore(in: root)
+        dispatch.open(intake)
+        let first = GitHubJobDispatch.Slot(mac: UUID(), number: 1)
+        let second = GitHubJobDispatch.Slot(mac: UUID(), number: 1)
+        let previous = try await dispatch.offer(first, pinned: nil) { _ in }
+        let waiting = Task { try await dispatch.offer(second, pinned: nil) { _ in } }
+        defer { waiting.cancel() }
+        try await waitUntil { dispatch.capacity(for: 1) == 2 }
+        let body = #"[{"messageType":"JobCompleted","runnerId":9},{"messageType":"JobAssigned","runnerRequestId":78}]"#
+        let events = try JSONDecoder().decode([GitHubRunnerScaleSet.Offer].self, from: Data(body.utf8))
+        try dispatch.receive(events, statistics: .init(totalAssignedJobs: 1, totalAvailableJobs: 0), pollID: UUID(), in: intake)
+        try #require(dispatch.capacity(for: 1) == 1)
+        let restarted = GitHubJobDispatch()
+        try restarted.restore(in: root)
+        #expect(restarted.capacity(for: 1) == 0)
+        #expect(restarted.plan([], for: first.mac).completed == [previous.id])
+        let job = try await waiting.value
+        #expect(job.repositoryID == 1 && job.runnerID == 10)
+        let plan = dispatch.plan([], for: first.mac)
+        #expect(plan.completed == [previous.id] && plan.readySlots.isEmpty)
+        #expect(dispatch.capacity(for: 2) == 0)
+        let data = try #require(await transport.requests.last?.httpBody)
+        #expect(try JSONDecoder().decode([String: String].self, from: data)["name"] == second.name)
     }
 
     @MainActor @Test(.timeLimit(.minutes(1)))

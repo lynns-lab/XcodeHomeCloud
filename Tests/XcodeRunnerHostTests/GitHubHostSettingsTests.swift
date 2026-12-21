@@ -88,7 +88,7 @@ struct GitHubHostSettingsTests {
 
     private func actionsHost(
         at root: URL, repositories: Int = 1, isPrivate: Bool = true, store: MemorySecretStore = MemorySecretStore(), refreshToken: String? = nil,
-        replies: [GitHubTestTransport.Reply],
+        replies: [GitHubTestTransport.Reply], poll: GitHubClient.Transport? = nil,
         now: @escaping @MainActor () -> ContinuousClock.Instant = { .now }
     ) async throws -> (GitHubHostSettings, GitHubTestTransport) {
         let installation = HostInstallation(homeDirectory: root)
@@ -105,7 +105,10 @@ struct GitHubHostSettingsTests {
             .init(path: "/user/installations", body: #"{"installations":[{"id":10}]}"#),
             .init(path: "/user/installations/10/repositories", body: listing)
         ] + replies)
-        let client = await transport.client
+        let client = GitHubClient { request in
+            if request.url?.path == "/queue", let poll { return try await poll(request) }
+            return try await transport.send(request)
+        }
         let model = GitHubHostSettings(installation: installation, pool: HostExecutionPool(directory: installation.poolDirectory),
             client: client, authentication: GitHubAuthentication(clientID: "app", client: client, store: store, sleep: { _ in }),
             queueNow: now)
@@ -321,18 +324,24 @@ struct GitHubHostSettingsTests {
         await host.operations.history.flush()
     }
 
-    @Test func managerListensOncePerPublicRepositoryAndClosesItsSession() async throws {
-        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: root) }
+    private func publicSession(_ session: UUID, assigned: Int) -> [GitHubTestTransport.Reply] {
         let sets = "/_apis/runtime/runnerscalesets"
-        let session = UUID()
-        let (model, transport) = try await actionsHost(at: root, isPrivate: false, replies: admissionReplies(publicVM: true) + [
+        return admissionReplies(publicVM: true) + [
             .init(path: "/repositories/1/actions/runners/registration-token", body: #"{"token":"host-only"}"#),
             .init(path: "/actions/runner-registration", body: #"{"url":"https://example.com","token":"admin"}"#),
             .init(path: sets, body: #"{"value":[]}"#),
             .init(path: sets, body: #"{"id":73,"labels":[]}"#),
             .init(path: sets + "/73/sessions",
-                  body: #"{"sessionId":"\#(session)","messageQueueUrl":"https://example.com/queue","messageQueueAccessToken":"queue","statistics":{"totalAssignedJobs":0}}"#),
+                  body: #"{"sessionId":"\#(session)","messageQueueUrl":"https://example.com/queue","messageQueueAccessToken":"queue","statistics":{"totalAssignedJobs":\#(assigned)}}"#)
+        ]
+    }
+
+    @Test func managerListensOncePerPublicRepositoryAndClosesItsSession() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let sets = "/_apis/runtime/runnerscalesets"
+        let session = UUID()
+        let (model, transport) = try await actionsHost(at: root, isPrivate: false, replies: publicSession(session, assigned: 0) + [
             .init(path: "/queue", body: "", status: 202, beforeReply: { try? await Task.sleep(for: .seconds(60)) }),
             .init(path: sets + "/73/sessions/" + session.uuidString, body: "")
         ])
@@ -353,6 +362,65 @@ struct GitHubHostSettingsTests {
         await listener.value
         #expect(await transport.requests.last?.httpMethod == "DELETE")
         #expect(model.publicPlan(for: UUID()).listening.isEmpty)
+    }
+
+    @Test func managerRemovesTheDeselectedScaleSetAfterTheLastGuestAndRetriesAfterRestart() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let session = UUID()
+        let sets = "/_apis/runtime/runnerscalesets"
+        let agents = "/_apis/distributedtask/pools/0/agents"
+        let close = sets + "/73/sessions/" + session.uuidString
+        var replies = publicSession(session, assigned: 2)
+        for id in [9, 10] {
+            replies.append(.init(path: sets + "/73/generatejitconfig", body: #"{"encodedJITConfig":"one-job","runner":{"id":\#(id)}}"#))
+            replies += admissionReplies(publicVM: true)
+        }
+        replies += [.init(path: close, body: ""), .init(path: agents + "/9", body: ""), .init(path: agents + "/10", body: "")]
+        for status in [503, 204] {
+            replies += [
+                .init(path: "/repositories/1/actions/runners/registration-token", body: #"{"token":"cleanup"}"#),
+                .init(path: "/actions/runner-registration", body: #"{"url":"https://example.com","token":"admin"}"#),
+                .init(path: sets, body: #"{"value":[{"id":73,"labels":[]}]}"#),
+                .init(path: sets + "/73", body: "", status: status)
+            ]
+        }
+        let (model, transport) = try await actionsHost(at: root, isPrivate: false, replies: replies, poll: { _ in
+            try await Task.sleep(for: .seconds(90))
+            throw URLError(.timedOut)
+        })
+        let timeline = GitHubJobTimeline(logsDirectory: root)
+        let listener = Task { await model.listenForPublicJobs(timeline: timeline) }
+        defer { listener.cancel() }
+        let first = GitHubJobDispatch.Slot(mac: UUID(), number: 1)
+        let second = GitHubJobDispatch.Slot(mac: UUID(), number: 1)
+        let a = try await model.dispatch.offer(first, pinned: nil) { _ in }
+        let b = try await model.dispatch.offer(second, pinned: nil) { _ in }
+        try model.saveSelection([])
+        try await waitUntil { await transport.requests.last?.url?.path == close }
+        try await model.dispatch.finish(first, id: a.id, error: nil)
+        #expect(await transport.requests.last?.url?.path == agents + "/9")
+        try await model.dispatch.finish(second, id: b.id, error: nil)
+        try await waitUntil { model.publicPlan(for: second.mac).errors[1] != nil }
+        listener.cancel()
+        await listener.value
+
+        let installation = HostInstallation(homeDirectory: root)
+        let pending = GitHubJobDispatch()
+        try pending.restore(in: installation.hostRoot)
+        #expect(pending.idleScaleSets == [1])
+        let restarted = Task { await model.listenForPublicJobs(timeline: timeline) }
+        defer { restarted.cancel() }
+        try await waitUntil { model.dispatch.idleScaleSets.isEmpty }
+        let requests = await transport.requests
+        let deletions = requests.filter { $0.httpMethod == "DELETE" }
+        #expect(deletions.map { $0.url?.path } == [close, agents + "/9", agents + "/10", sets + "/73", sets + "/73"])
+        #expect(requests.dropLast().last?.url?.query?.contains("name=xhr-public-manager-1") == true)
+        restarted.cancel()
+        await restarted.value
+        let cleaned = GitHubJobDispatch()
+        try cleaned.restore(in: installation.hostRoot)
+        #expect(cleaned.idleScaleSets.isEmpty)
     }
 
     #if arch(arm64)

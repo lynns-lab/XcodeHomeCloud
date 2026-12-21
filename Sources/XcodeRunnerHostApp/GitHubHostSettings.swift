@@ -1164,11 +1164,17 @@ extension GitHubHostSettings {
 
     /// A deselected repository cannot grant a new listener. The manager can still remove this pairing's set.
     func retirePublicRunner(repositoryID: Int, pairing: UUID, slot: Int) async throws {
-        guard PublicRunnerStatus.supportedVMCounts.contains(slot), management?.manager == nil,
+        guard PublicRunnerStatus.supportedVMCounts.contains(slot) else {
+            throw HostSettingsError("The public repository is no longer available for runner cleanup.")
+        }
+        try await removePublicScaleSet(PublicRunnerStatus.listenerName(pairing: pairing, slot: slot), repositoryID: repositoryID)
+    }
+
+    private func removePublicScaleSet(_ name: String, repositoryID: Int) async throws {
+        guard management?.manager == nil,
               let repository = repositories.first(where: { $0.id == repositoryID }) else {
             throw HostSettingsError("The public repository is no longer available for runner cleanup.")
         }
-        let name = PublicRunnerStatus.listenerName(pairing: pairing, slot: slot)
         try await authenticated { token in
             try await client.removeJobScaleSet(name, in: repository, accessToken: token)
         }
@@ -1237,11 +1243,19 @@ extension GitHubHostSettings {
         dispatch.plan(selectedPublicRepositories, for: mac)
     }
 
+    private enum PublicScaleSetOperation { case listen, remove }
+
+    private var publicScaleSetOperations: [Int: PublicScaleSetOperation] {
+        guard management?.manager == nil, account != nil, configurationReadError == nil else { return [:] }
+        var operations: [Int: PublicScaleSetOperation] = [:]
+        for repository in selectedPublicRepositories { operations[repository.id] = .listen }
+        let unlinked = dispatch.idleScaleSets.subtracting(savedRepositoryIDs)
+        for repository in repositories where unlinked.contains(repository.id) { operations[repository.id] = .remove }
+        return operations
+    }
+
     func listenForPublicJobs(timeline: GitHubJobTimeline) async {
-        var tasks: [Int: Task<Void, Never>] = [:]
-        let selection = Observations {
-            self.management?.manager == nil ? Set(self.selectedPublicRepositories.map(\.id)) : []
-        }
+        var tasks: [Int: (operation: PublicScaleSetOperation, task: Task<Void, Never>)] = [:]
         while !Task.isCancelled {
             do {
                 try dispatch.restore(in: installation.hostRoot)
@@ -1251,26 +1265,32 @@ extension GitHubHostSettings {
                 do { try await Task.sleep(for: .seconds(60)) } catch { return }
             }
         }
-        for await selected in selection {
-            for (id, task) in tasks where !selected.contains(id) {
+        for await operations in Observations({ self.publicScaleSetOperations }) {
+            for (id, (operation, task)) in tasks where operations[id] != operation {
                 task.cancel()
                 await task.value
                 tasks[id] = nil
                 dispatch.errors[id] = nil
             }
-            for id in selected where tasks[id] == nil {
-                tasks[id] = Task { await listenForPublicJobs(in: id, timeline: timeline) }
+            // The repository can be selected again while its previous session is closing.
+            for (id, operation) in publicScaleSetOperations where tasks[id] == nil {
+                tasks[id] = (operation, Task { await managePublicScaleSet(in: id, operation: operation, timeline: timeline) })
             }
         }
-        for task in tasks.values { task.cancel() }
-        for task in tasks.values { await task.value }
+        for (_, task) in tasks.values { task.cancel() }
+        for (_, task) in tasks.values { await task.value }
     }
 
-    private func listenForPublicJobs(in id: Int, timeline: GitHubJobTimeline) async {
+    private func managePublicScaleSet(in id: Int, operation: PublicScaleSetOperation, timeline: GitHubJobTimeline) async {
         let name = "xhr-public-manager-\(id)"
         let trace = GitHubJobTimeline.Context(timeline: timeline, repositoryID: id, workload: .macOS, listener: .init(name: name))
         while !Task.isCancelled {
             do {
+                if operation == .remove {
+                    try await removePublicScaleSet(name, repositoryID: id)
+                    try dispatch.updateScaleSetRegistration(for: id, registered: false)
+                    return
+                }
                 let grant = try await publicGrant(id)
                 let set = try await GitHubRunnerScaleSet.connect(
                     grant: grant, name: name, labels: ["self-hosted", "macOS", "ARM64", PublicRunnerStatus.label],
@@ -1278,26 +1298,20 @@ extension GitHubHostSettings {
                     renewGrant: { try await self.publicGrant(id) }, serviceOwned: true, transport: client.transport
                 )
                 do {
+                    try dispatch.updateScaleSetRegistration(for: id, registered: true)
                     try await set.listen(for: dispatch, trace: trace) {
                         try await self.publicJobPolicy(id, ownerID: grant.ownerID)
                     }
                 } catch {
                     let failure = error
-                    do {
-                        try await Task {
-                            try await set.close()
-                            if !savedRepositoryIDs.contains(id), dispatch.count(id) == 0 {
-                                try await set.removeScaleSet()
-                            }
-                        }.value
-                    }
+                    do { try await Task { try await set.close() }.value }
                     catch { throw HostSettingsError("\(failure.localizedDescription) Cleanup failed: \(error.localizedDescription)") }
                     throw failure
                 }
             } catch {
                 if Task.isCancelled && (error is CancellationError || (error as? URLError)?.code == .cancelled) { return }
                 dispatch.errors[id] = error.localizedDescription
-                trace.record(.listenerUnavailable)
+                if operation == .listen { trace.record(.listenerUnavailable) }
                 FileHandle.standardError.write(Data("Public repository \(id): \(error.localizedDescription)\n".utf8))
                 do { try await Task.sleep(for: .seconds(60)) } catch { return }
             }
