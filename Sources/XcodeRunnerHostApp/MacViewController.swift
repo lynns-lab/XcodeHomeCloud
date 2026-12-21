@@ -472,7 +472,7 @@ private struct StorageSection: View {
         } header: {
             Text("Storage")
         } footer: {
-            Text("Above 70% disk usage, the runner removes idle compilation caches, oldest first, until usage drops to 50% or less.")
+            Text("Above 70% disk usage, the runner removes compilation caches unused for at least 24 hours, oldest first, aiming for 50% usage.")
             Text(report.storageMessage)
         }
         .confirmationDialog("Restart XcodeHomeRunner on \(model.mac.object)?", isPresented: $isConfirmingRestart) {

@@ -6,6 +6,7 @@ import OSLog
 import Synchronization
 
 package struct CacheVolume: Sendable {
+    package static let minimumIdleTime: TimeInterval = 24 * 60 * 60
     package let available: Int64
     package let total: Int64
 
@@ -88,15 +89,21 @@ package struct CompilationCacheMaintenance: Sendable {
     }
 
     /// Keep the namespace leased through xcodebuild, including builds that hit every cached task.
-    package func beginBuild(in cache: URL) throws -> FileHandle? {
+    package func beginBuild(in cache: URL) throws -> (handle: FileHandle, finish: @Sendable () -> Void)? {
         guard Self.isManagedNamespace(cache.lastPathComponent),
               Self.physicalDirectory(cache.deletingLastPathComponent()).path == resolvedDirectory.path,
               let location = try Directory.open(cache.path, allowNonDirectory: false) else { return nil }
         while flock(location.fd, LOCK_SH) != 0 {
             if errno != EINTR { throw fileError(cache.lastPathComponent) }
         }
-        if futimens(location.fd, nil) != 0 { report("Could not record compiler cache use: \(fileError(cache.lastPathComponent)).") }
-        return location.handle
+        let handle = location.handle
+        let recordUse: @Sendable () -> Void = {
+            if futimens(handle.fileDescriptor, nil) != 0 {
+                report("Could not record compiler cache use: \(fileError(cache.lastPathComponent)).")
+            }
+        }
+        recordUse()
+        return (handle, recordUse)
     }
 
     private static func isManagedNamespace(_ name: String) -> Bool {
@@ -264,6 +271,12 @@ package struct CompilationCacheMaintenance: Sendable {
                     try builtin.withLock("lock", O_SHLOCK) {
                         let obsolete = Self.obsolete(try builtin.directories())
                         guard !obsolete.isEmpty else { return }
+                        // Rotation can retire a generation just used by a build. Start its retention period here.
+                        for name in obsolete {
+                            if let generation = try builtin.open(name), futimens(generation.fd, nil) != 0 {
+                                throw fileError(name)
+                            }
+                        }
                         try stage(obsolete, in: location, builtin: builtin, staged: &staged, failures: &failures)
                     }
                 }
@@ -303,7 +316,7 @@ package struct CompilationCacheMaintenance: Sendable {
                         do {
                             guard let location = try root.open(namespace),
                                   let queue = try location.open(Self.queueName, allowNonDirectory: false) else { continue }
-                            try delete(in: queue, namespace: namespace)
+                            try delete(in: queue, namespace: namespace, now: now)
                         } catch {
                             report("Deletion in \(namespace) failed (1 error): \(error.localizedDescription).")
                         }
@@ -323,8 +336,8 @@ package struct CompilationCacheMaintenance: Sendable {
                          volume: (URL) throws -> CacheVolume, now: Date) throws {
         // Do not discard a cache between two steps of a job. Existing generations
         // may have been written more recently than the namespace was created.
-        let cutoff = now.addingTimeInterval(-600).timeIntervalSince1970
-        func lastUse(_ location: Directory, _ builtin: Directory) throws -> TimeInterval? {
+        let cutoff = now.addingTimeInterval(-CacheVolume.minimumIdleTime)
+        func lastUse(_ location: Directory, _ builtin: Directory) throws -> Date? {
             for name in ["v1.validation", "lock"] {
                 var info = stat()
                 if fstatat(builtin.fd, name, &info, AT_SYMLINK_NOFOLLOW) != 0 {
@@ -335,15 +348,15 @@ package struct CompilationCacheMaintenance: Sendable {
             }
             let generations = try builtin.directories().filter(Self.isGeneration)
             guard !generations.isEmpty else { return nil }
-            var latest = try Directory.info(location.fd).st_mtimespec.tv_sec
+            var latest = try location.modified()
             for name in generations {
                 if let generation = try builtin.open(name) {
-                    latest = max(latest, try Directory.info(generation.fd).st_mtimespec.tv_sec)
+                    latest = max(latest, try generation.modified())
                 }
             }
-            return TimeInterval(latest)
+            return latest
         }
-        var candidates: [(name: String, last: TimeInterval)] = []
+        var candidates: [(name: String, last: Date)] = []
         for name in namespaces {
             do {
                 guard let location = try root.open(name), let builtin = try location.open("builtin"),
@@ -368,7 +381,7 @@ package struct CompilationCacheMaintenance: Sendable {
                     }
                 }
                 if let queue = try location.open(Self.queueName, allowNonDirectory: false) {
-                    try delete(in: queue, namespace: name)
+                    try delete(in: queue, namespace: name, now: now)
                 }
             } catch LockBusy.busy {
                 continue
@@ -376,13 +389,14 @@ package struct CompilationCacheMaintenance: Sendable {
         }
     }
 
-    private func delete(in queue: Directory, namespace: String) throws {
+    private func delete(in queue: Directory, namespace: String, now: Date) throws {
         let device = try Directory.info(queue.fd).st_dev
         var deleted = 0
         var failures = DeletionFailures()
         for name in try queue.directories() where UUID(uuidString: name)?.uuidString == name {
             let previousFailures = failures.count
             do {
+                guard let item = try queue.open(name), try now.timeIntervalSince(item.modified()) >= CacheVolume.minimumIdleTime else { continue }
                 try withWatchdog("Deletion in \(namespace) has taken over five minutes (1 generation, \(name)).") {
                     try name.withCString {
                         try Directory.removeTree($0, in: queue.fd, device: device, failures: &failures)
@@ -483,6 +497,11 @@ package struct CompilationCacheMaintenance: Sendable {
                 }
             }
             return names
+        }
+
+        func modified() throws -> Date {
+            let time = try Self.info(fd).st_mtimespec
+            return Date(timeIntervalSince1970: Double(time.tv_sec) + Double(time.tv_nsec) / 1e9)
         }
 
         static func info(_ descriptor: Int32) throws -> stat {

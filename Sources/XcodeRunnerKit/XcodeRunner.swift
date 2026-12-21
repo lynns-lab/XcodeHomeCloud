@@ -15,7 +15,7 @@ public struct XcodeRunner: Sendable {
     package var packageWorkspacesMoveWithStorage = false
     package var remoteOperationLease: Int32?
     package var validateHostedStorage: (@Sendable () throws -> Void)?
-    package var prepareHostedCompilationCache: (@Sendable () async throws -> FileHandle?)?
+    package var prepareHostedCompilationCache: (@Sendable () async throws -> (handle: FileHandle, finish: @Sendable () -> Void)?)?
     package var removesImplicitDerivedData = false
     public var executionPool: HostExecutionPool?
     /// A shared Simulator pool. When nil, runs use executionPool.simulatorPool,
@@ -263,8 +263,8 @@ public struct XcodeRunner: Sendable {
                 .send(signal: .kill, toProcessGroup: true, allowedDurationToNextStep: .zero),
             ]
             let cacheLease = try await prepareHostedCompilationCache?()
-            defer { withExtendedLifetime(cacheLease) {} }
-            let leases = [remoteOperationLease, inheritedLeaseDescriptor, cacheLease?.fileDescriptor,
+            defer { cacheLease?.finish() }
+            let leases = [remoteOperationLease, inheritedLeaseDescriptor, cacheLease?.handle.fileDescriptor,
                           packageWorkspace?.lock.fileDescriptor, packageWorkspace?.generation.fileDescriptor].compactMap { $0 }
             if !leases.isEmpty {
                 // An xcodebuild that outlives its parent still owns its job, Simulator, and package folder leases.

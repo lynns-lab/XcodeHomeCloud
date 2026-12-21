@@ -23,7 +23,6 @@ actor CompilerStore {
     static let batchInterval: TimeInterval = 600
     private let storage: HostInstallation.Storage
     private let volume: @Sendable (URL) throws -> CacheVolume
-    private let started = Date()
     private var lastUse: [String: Date] = [:]
     private static let applicationID: Int32 = 0x58484343 // XHCC
     private let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
@@ -31,11 +30,6 @@ actor CompilerStore {
     init(storage: HostInstallation.Storage, volume: @escaping @Sendable (URL) throws -> CacheVolume = CacheVolume.read) {
         self.storage = storage
         self.volume = volume
-    }
-
-    private func needsCleanup(_ directory: URL, continuing: Bool) throws -> Bool {
-        let space = try volume(directory)
-        return (continuing ? space.aboveTarget : space.needsCleanup) || space.available < RunnerStorageSample.lowSpaceBytes
     }
 
     private func folder(_ visibility: String, write: Bool) throws -> URL? {
@@ -85,7 +79,11 @@ actor CompilerStore {
                 guard try isCache(db) else { throw HostSettingsError("Unexpected file in the shared compiler cache.") }
                 return try body(db)
             }
-            lastUse[file.path] = Date()
+            // A read-only hit must also survive a restart in the eviction order.
+            if utimensat(AT_FDCWD, file.path, nil, AT_SYMLINK_NOFOLLOW) != 0 {
+                lastUse[file.path] = Date()
+                Self.log.notice("Could not persist the last use of a shared compiler cache.")
+            }
             return result
         } catch is CorruptDatabase {
             // Only SQLite's explicit corruption result warrants retiring a marked cache.
@@ -157,19 +155,20 @@ actor CompilerStore {
     }
 
     func cleanIfNeeded(at now: Date = Date(), continuing: Bool = false) throws {
-        // A restart loses the in-memory read times. Preserve the same grace period across startup.
-        guard now.timeIntervalSince(started) >= Self.batchInterval else { return }
         let folders = try ["Public", "Private"].compactMap { try folder($0, write: false) }
         var candidates: [(URL, Date)] = []
-        for directory in folders where try needsCleanup(directory, continuing: continuing) {
+        var reclaiming = continuing
+        for directory in folders {
+            let space = try volume(directory)
+            if space.needsCleanup { reclaiming = true }
+            guard (reclaiming && space.aboveTarget) || space.available < RunnerStorageSample.lowSpaceBytes else { continue }
             let urls = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
             for file in urls where file.lastPathComponent.wholeMatch(of: /[0-9]+-[0-9]+\.sqlite/) != nil {
                 var info = stat()
                 guard lstat(file.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_uid == geteuid(), info.st_nlink == 1 else { continue }
                 let date = Date(timeIntervalSince1970: TimeInterval(info.st_mtimespec.tv_sec) + TimeInterval(info.st_mtimespec.tv_nsec) / 1e9)
-                // Leave the most recent upload window intact while its contributions are in flight.
                 let last = max(lastUse[file.path] ?? date, date)
-                if now.timeIntervalSince(last) >= Self.batchInterval {
+                if now.timeIntervalSince(last) >= CacheVolume.minimumIdleTime {
                     candidates.append((file, last))
                 }
             }
@@ -177,7 +176,8 @@ actor CompilerStore {
         for (file, _) in candidates.sorted(by: { $0.1 < $1.1 }) {
             try Task.checkCancellation()
             let directory = file.deletingLastPathComponent()
-            guard try needsCleanup(directory, continuing: true) else { continue }
+            let space = try volume(directory)
+            guard (reclaiming && space.aboveTarget) || space.available < RunnerStorageSample.lowSpaceBytes else { continue }
             do { try discard(file) }
             catch { Self.log.notice("Could not reclaim a shared compiler cache. Will retry on the next storage check.") }
         }
