@@ -4327,7 +4327,10 @@ struct HostPairingTests {
         #expect(!host.github.reservations.contains(folder.directory.url))
     }
 
-    @Test func nativeReverseConnectionRetriesFinishAfterTheManagerRestarts() async throws {
+    enum FinishPairing: CaseIterable { case unchanged, removedDuringSend, replacedBeforeFinish }
+
+    @Test(arguments: FinishPairing.allCases)
+    func nativeReverseConnectionRetriesFinishAfterTheManagerRestarts(_ pairing: FinishPairing) async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let host = managedMac(at: root)
@@ -4345,7 +4348,8 @@ struct HostPairingTests {
         try await runner.pool.configureHosted(.init(maximumConcurrentJobs: 1))
         let service = UUID()
         let folder = try nativeFolder(at: root, repository: 1)
-        let slot = NativeRunnerSlot(service: service, workload: .simulator, number: 0, manager: mac.pairing, folders: [1: folder])
+        let manager = try #require(runner.management.manager)
+        let slot = NativeRunnerSlot(service: service, workload: .simulator, number: 0, manager: manager, folders: [1: folder])
         let dispatch = try #require(host.github.native[.simulator])
         let (intake, transport) = try await publicIntake(1, at: root, runners: [9])
         try dispatch.restore(in: root)
@@ -4366,13 +4370,28 @@ struct HostPairingTests {
         #expect(dispatch.capacity(for: 1) == 1)
         try dispatch.receive([], statistics: .init(totalAssignedJobs: 0, totalAvailableJobs: 0), pollID: UUID(), in: intake)
         slot.release(on: runner)
+        if pairing == .replacedBeforeFinish {
+            await runner.management.stopManagement()
+            let other = PairedMacs(store: MemorySecretStore(), name: "Other", role: .manager, browses: false)
+            defer { await other.shutDown() }
+            _ = try await pair(other, with: runner.management)
+        }
         var attempts = 0
         try await slot.finish(job, error: nil, on: runner) { request in
             attempts += 1
+            if pairing == .removedDuringSend && attempts == 1 { await runner.management.stopManagement() }
             if attempts == 1 { throw HostLinkError.timedOut }
             return try await HostLink.send(request, to: endpoint, key: key, identity: "listener")
         }
-        #expect(attempts == 2)
+        switch pairing {
+        case .unchanged: #expect(attempts == 2)
+        case .removedDuringSend: #expect(attempts == 1)
+        case .replacedBeforeFinish: #expect(attempts == 0)
+        }
+        if pairing != .unchanged {
+            dispatch.unpair(mac.id)
+            try await waitUntil { dispatch.capacity(for: 1) == 0 }
+        }
         #expect(await transport.requests.last?.url?.path.hasSuffix("/agents/9") == true)
         #expect(dispatch.capacity(for: 1) == 0)
         let restarted = GitHubJobDispatch(workload: .simulator)

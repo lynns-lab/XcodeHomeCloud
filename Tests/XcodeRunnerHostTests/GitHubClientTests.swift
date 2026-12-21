@@ -429,9 +429,10 @@ struct GitHubClientTests {
         let limited = GitHubTestTransport.Reply(path: "/repositories/1/actions/runs", body: #"{"message":"Secondary rate limit"}"#,
                                                status: status, headers: headers)
         let runs = GitHubTestTransport.Reply(path: limited.path, body: empty)
-        let other = GitHubTestTransport.Reply(path: "/repositories/2/actions/runs", body: empty)
+        let other = GitHubTestTransport.Reply(path: "/repositories/2/actions/runs", body: empty, headers: ["ETag": #""other""#])
         let nextRepository = GitHubTestTransport.Reply(path: other.path, body: limited.body, status: status, headers: headers)
-        let replies = [limited, other, runs, limited, runs, nextRepository]
+        let recovered = retryAfter ? GitHubTestTransport.Reply(path: other.path, body: "", status: 304) : other
+        let replies = [limited, other, runs, limited, runs, nextRepository, other, recovered, limited]
         let client = await GitHubTestTransport(replies).client
         let first = retryAfter ? 10.0 : 60.0
         for (repository, delay) in [(1, first), (1, first * 2), (2, first * 4)] {
@@ -450,6 +451,16 @@ struct GitHubClientTests {
             if repository == 1 {
                 _ = try await client.actions(in: repository, attempt: nil, accessToken: "fixture", quota: quota, previous: nil)
             }
+        }
+        let previous = try await client.actions(in: 2, attempt: nil, accessToken: "fixture", quota: quota, previous: nil)
+        time.withLock { $0.addTimeInterval(first * 4) }
+        _ = try await client.actions(in: 2, attempt: nil, accessToken: "fixture", quota: quota, previous: previous)
+        let recoveredAt = time.withLock { $0 }
+        do {
+            _ = try await client.actions(in: 1, attempt: nil, accessToken: "fixture", quota: quota, previous: nil)
+            Issue.record("Expected secondary throttling after recovery")
+        } catch let pause as GitHubClient.QueueQuota.Pause {
+            #expect(pause.until == recoveredAt.addingTimeInterval(first))
         }
     }
 
@@ -873,6 +884,7 @@ struct GitHubClientTests {
 
     enum LabelChange: CaseIterable {
         case idle, busy, stalePublicOffer, staleReleaseOffer, staleXcodeOffer, staleXcodeAssignment
+        case removedCustomLabel, removedCustomLabelWithAssignment
     }
 
     @MainActor @Test(arguments: LabelChange.allCases)
@@ -880,20 +892,24 @@ struct GitHubClientTests {
         let sets = "/_apis/runtime/runnerscalesets"
         let requiresNewQueue = change != .idle && change != .busy
         let hasActiveRunner = change == .busy || change == .staleXcodeAssignment
+        let hasAssignment = change == .staleXcodeAssignment || change == .removedCustomLabelWithAssignment
+        let keepSet = hasActiveRunner || hasAssignment
         let oldLabels: [String] = switch change {
         case .stalePublicOffer: [PublicRunnerStatus.label]
         case .staleReleaseOffer: [PublicRunnerStatus.label, "xcode-runnerkit-pypi", "xcode-runnerkit-release"]
         case .idle, .busy: ["old"]
+        case .removedCustomLabel, .removedCustomLabelWithAssignment: ["new", "gpu"]
         default: ["ios-simulator-27.2"]
         }
         let newLabel = change == .staleReleaseOffer ? PublicRunnerStatus.label : "new"
+        let labels = requiresNewQueue ? [newLabel] : oldLabels + [newLabel]
         func scaleSet(_ id: Int, _ labels: [String]) -> String {
             let values = labels.map { #"{"type":"System","name":"\#($0)"}"# }.joined(separator: ",")
             return #"{"id":\#(id),"labels":[\#(values)]}"#
         }
         let old = scaleSet(1, oldLabels)
-        let fresh = scaleSet(2, [newLabel])
-        let assigned = change == .staleXcodeAssignment ? 1 : 0
+        let fresh = scaleSet(2, labels)
+        let assigned = hasAssignment ? 1 : 0
         let available = [.staleXcodeOffer, .stalePublicOffer, .staleReleaseOffer].contains(change) ? 1 : 0
         let registered = hasActiveRunner ? 1 : 0
         var replies: [GitHubTestTransport.Reply] = [
@@ -902,10 +918,10 @@ struct GitHubClientTests {
         ]
         if !requiresNewQueue { replies.append(.init(path: sets + "/1", body: old)) }
         replies.append(.init(path: sets + "/1", body: #"{"statistics":{"totalAvailableJobs":\#(available),"totalAcquiredJobs":0,"totalAssignedJobs":\#(assigned),"totalRunningJobs":0,"totalRegisteredRunners":\#(registered)}}"#))
-        if !hasActiveRunner {
+        if !keepSet {
             replies += [.init(path: sets + "/1", body: "", status: 204), .init(path: sets, body: fresh)]
         }
-        let selected = hasActiveRunner ? 1 : 2
+        let selected = keepSet ? 1 : 2
         replies.append(.init(path: sets + "/\(selected)/sessions", body: #"{"sessionId":"00000000-0000-0000-0000-000000000001","messageQueueUrl":"https://example.com/queue","messageQueueAccessToken":"queue","statistics":{"totalAssignedJobs":\#(assigned),"totalAvailableJobs":0}}"#))
         let transport = GitHubTestTransport(replies)
         let grant = GitHubRunnerScaleSet.Grant(repository: "example/project", registrationToken: "test")
@@ -913,9 +929,9 @@ struct GitHubClientTests {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
         defer { try? FileManager.default.removeItem(at: directory) }
         let session = directory.appending(path: "session.json")
-        let set = try await GitHubRunnerScaleSet.connect(grant: grant, name: "runner", labels: [newLabel], owner: "runner",
+        let set = try await GitHubRunnerScaleSet.connect(grant: grant, name: "runner", labels: labels, owner: "runner",
             sessionFile: session, renewGrant: { grant }, transport: { try await transport.send($0) })
-        if hasActiveRunner {
+        if keepSet {
             let timeline = GitHubJobTimeline(logsDirectory: directory)
             let jobs = GitHubJobDispatch(workload: .simulator)
             let trace = GitHubJobTimeline.Context(timeline: timeline, repositoryID: 1, workload: .simulator, listener: .init(name: "runner"))
@@ -925,7 +941,8 @@ struct GitHubClientTests {
             #expect(await transport.requests.last?.url?.lastPathComponent == "sessions")
         }
         let requests = await transport.requests
-        #expect(requests.contains { $0.httpMethod == "DELETE" && $0.url?.path == sets + "/1" } == !hasActiveRunner)
+        #expect(requests.contains { $0.httpMethod == "DELETE" && $0.url?.path == sets + "/1" } == !keepSet)
+        #expect(requests.contains { $0.httpMethod == "POST" && $0.url?.path == sets } == !keepSet)
         #expect(requests.contains { $0.httpMethod == "PATCH" } == !requiresNewQueue)
     }
 

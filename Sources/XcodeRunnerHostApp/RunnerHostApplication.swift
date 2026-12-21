@@ -462,7 +462,7 @@ struct NativeRunnerFolder: Equatable, Sendable {
             return
         }
         let message = HostLinkRequest.nativeFinished(workload: offer.workload, slot: offer.number, id: job.id, error: error)
-        while true {
+        while host.management.manager == manager {
             let reply: HostLinkReply
             do { reply = try await send(message) }
             catch {

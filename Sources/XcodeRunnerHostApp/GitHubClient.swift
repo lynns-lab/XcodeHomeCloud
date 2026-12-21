@@ -125,6 +125,11 @@ struct GitHubClient: Sendable {
         }
 
         private func observe(_ response: HTTPURLResponse, data: Data, repository: Int) throws {
+            if accountDelay > 0, now().timeIntervalSince(resumeAfter) >= accountDelay / 2,
+               (200..<300).contains(response.statusCode) || response.statusCode == 304 {
+                accountDelay = 0
+                secondaryDelays.removeAll()
+            }
             let remaining = response.value(forHTTPHeaderField: "X-RateLimit-Remaining").flatMap(Int.init)
             let reset = response.value(forHTTPHeaderField: "X-RateLimit-Reset").flatMap(TimeInterval.init)
             let limit = response.value(forHTTPHeaderField: "X-RateLimit-Limit").flatMap(Int.init)
