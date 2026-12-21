@@ -1251,11 +1251,9 @@ extension GitHubHostSettings {
         for repository in selectedPublicRepositories { operations[repository.id] = .listen }
         let registered = dispatch.idleScaleSets
         let linked = savedRepositoryIDs
-        for repository in repositories where !linked.contains(repository.id) {
-            if let name = registered[repository.id],
-               name == PublicRunnerStatus.scaleSetName(manager: management.hostID, repositoryID: repository.id) {
-                operations[repository.id] = .remove
-            }
+        let name = PublicRunnerStatus.scaleSetName(manager: management.hostID)
+        for repository in repositories where !linked.contains(repository.id) && registered[repository.id] == name {
+            operations[repository.id] = .remove
         }
         return operations
     }
@@ -1293,7 +1291,7 @@ extension GitHubHostSettings {
             var trace: GitHubJobTimeline.Context?
             do {
                 try management.prepareLocalSubmission()
-                let name = PublicRunnerStatus.scaleSetName(manager: management.hostID, repositoryID: id)
+                let name = PublicRunnerStatus.scaleSetName(manager: management.hostID)
                 if operation == .remove {
                     try await removePublicScaleSet(name, repositoryID: id)
                     try dispatch.updateScaleSetRegistration(for: id, name: nil)
@@ -1304,7 +1302,7 @@ extension GitHubHostSettings {
                 let grant = try await publicGrant(id)
                 let set = try await GitHubRunnerScaleSet.connect(
                     grant: grant, name: name, labels: ["self-hosted", "macOS", "ARM64", PublicRunnerStatus.label],
-                    owner: name, sessionFile: installation.hostRoot.appending(path: "\(name).json"),
+                    owner: name, sessionFile: installation.hostRoot.appending(path: "\(name)-\(id).json"),
                     renewGrant: { try await self.publicGrant(id) }, serviceOwned: true, transport: client.transport
                 )
                 do {

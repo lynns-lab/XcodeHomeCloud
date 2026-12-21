@@ -634,7 +634,7 @@ struct GitHubClient: Sendable {
             // A 304 can update the pagination metadata or omit it entirely.
             return Page(contents: previous.contents, next: next ?? previous.next, etag: etag ?? previous.etag)
         }
-        try checkStatus(response, data: data)
+        try Self.checkStatus(response, data: data)
         return Page(contents: try decode(data), next: next ?? false, etag: etag)
     }
 
@@ -898,11 +898,11 @@ struct GitHubClient: Sendable {
     private func request(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
         let (data, response) = try await transport(request)
         guard let response = response as? HTTPURLResponse else { throw GitHubError.invalidResponse }
-        try checkStatus(response, data: data)
+        try Self.checkStatus(response, data: data)
         return (data, response)
     }
 
-    private func checkStatus(_ response: HTTPURLResponse, data: Data) throws {
+    static func checkStatus(_ response: HTTPURLResponse, data: Data) throws {
         guard (200..<300).contains(response.statusCode) else {
             let message = (try? JSONDecoder().decode(Failure.self, from: data).message) ?? HTTPURLResponse.localizedString(forStatusCode: response.statusCode)
             throw GitHubError.response(status: response.statusCode, message: message)

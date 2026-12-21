@@ -154,8 +154,8 @@ struct PublicRunnerStatus: Codable, Equatable, Sendable {
         "xhr-public-\(pairing.uuidString.lowercased())" + (slot == 1 ? "" : "-\(slot)")
     }
 
-    static func scaleSetName(manager: UUID, repositoryID: Int) -> String {
-        "xhr-public-manager-\(manager.uuidString.lowercased())-\(repositoryID)"
+    static func scaleSetName(manager: UUID) -> String {
+        "xhr-public-manager-\(manager.uuidString.lowercased())"
     }
 }
 

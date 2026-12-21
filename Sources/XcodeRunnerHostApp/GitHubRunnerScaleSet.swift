@@ -1066,9 +1066,7 @@ package struct GitHubRunnerScaleSet: Sendable {
     private static func send(_ request: URLRequest, transport: GitHubClient.Transport) async throws -> (Data, HTTPURLResponse) {
         let (data, response) = try await transport(request)
         guard let response = response as? HTTPURLResponse else { throw GitHubError.invalidResponse }
-        guard (200..<300).contains(response.statusCode) else {
-            throw GitHubError.response(status: response.statusCode, message: HTTPURLResponse.localizedString(forStatusCode: response.statusCode))
-        }
+        try GitHubClient.checkStatus(response, data: data)
         return (data, response)
     }
 }
