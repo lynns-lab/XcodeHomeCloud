@@ -704,6 +704,12 @@ final class HostSettingsModel {
     private(set) var installedXcodes: [InstalledXcode] = []
     private(set) var savedXcodeIsMissing = false
     private(set) var xcodeStorageAccess = XcodeStorageAccess.unknown
+    private(set) var mountedJobStorage: HostInstallation.Storage?
+
+    var macOSStorage: HostInstallation.Storage? {
+        guard case .readable(let directory, _) = xcodeStorageAccess, directory == mountedJobStorage?.directory else { return nil }
+        return mountedJobStorage
+    }
     private(set) var xcodeError: String?
     private(set) var savedBuildService: URL? {
         didSet { runnerDraft.updateBuildService(from: oldValue, to: savedBuildService, wasUnreadable: buildServiceError != nil) }
@@ -1018,12 +1024,42 @@ final class HostSettingsModel {
 
     // A pending move takes effect at restart. Check the storage the jobs actually use.
     func refreshXcodeStorageAccess(
-        in storage: HostInstallation.Storage, run: XcodeStorageAccess.Run = XcodeStorageAccess.runLipo
+        in storage: HostInstallation.Storage,
+        run: XcodeStorageAccess.Run = XcodeStorageAccess.runLipo,
+        isExternal: @Sendable (URL) throws -> Bool = XcodeJobImage.isExternal
     ) async {
-        guard xcodeError == nil, !savedXcodeIsMissing else { return }
         let selection = savedDeveloperDirectory
-        let access = await xcodeStorageAccess.checking(storage, selection: selection, run: run)
-        guard selection == savedDeveloperDirectory, xcodeError == nil, !savedXcodeIsMissing else { return }
+        let image = XcodeJobImage(storage: storage)
+        let canCheck = xcodeError == nil && !savedXcodeIsMissing
+        var mounted = mountedJobStorage
+        if let current = mounted {
+            do {
+                try await RemoteOperations.requireStorage(current)
+                if current.directory.path != image.jobs.path { mounted = nil }
+            } catch { mounted = nil }
+        }
+        var access = XcodeStorageAccess.unknown
+        if mounted == nil {
+            if canCheck { access = await xcodeStorageAccess.checking(storage, selection: selection, run: run) }
+            do {
+                // Recovery needs the image even when Xcode is missing or cannot read it.
+                mounted = try await image.prepare(createIfNeeded: access.deniedVolume != nil, isExternal: isExternal)
+            } catch {
+                if !Task.isCancelled { print("Could not prepare macOS job storage: \(error.localizedDescription)") }
+            }
+        }
+        if let mounted, canCheck {
+            let check = await xcodeStorageAccess.checking(mounted, selection: selection, run: run)
+            if case .readable = check {
+                access = check
+            } else if access == .unknown {
+                // The image may be usable for cleanup even if new jobs need the original disk.
+                access = await xcodeStorageAccess.checking(storage, selection: selection, run: run)
+            }
+        }
+        guard !Task.isCancelled else { return }
+        mountedJobStorage = mounted
+        guard selection == savedDeveloperDirectory, canCheck == (xcodeError == nil && !savedXcodeIsMissing) else { return }
         if access != xcodeStorageAccess { xcodeStorageAccess = access }
     }
 

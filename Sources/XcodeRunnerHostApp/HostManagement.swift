@@ -461,6 +461,7 @@ final class HostManagement {
                         let send = await history.tracking(run, reply: reply)
                         do {
                             try await settings.operations.run(operation, for: pairing.id, workload: build.workload,
+                                                              jobStorage: settings.jobStorage(for: build.workload, command: operation.command),
                                                               cacheRepositoryID: cacheRepositoryID, next: next, reply: send)
                             await history.interrupt(run.id)
                         } catch HostAvailability.unavailable(let reason) {

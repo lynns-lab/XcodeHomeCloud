@@ -1356,8 +1356,8 @@ struct HostPairingTests {
         let panes = try #require(model.panes)
         #expect(panes.runner(original.id) === pane)
         #expect(panes.runner(sibling.id) !== pane && !panes.runner(sibling.id).canChooseFiles)
-        #expect(XcodeStorageAccess.instructions(on: pane.mac).hasPrefix("In System Settings"))
-        #expect(XcodeStorageAccess.instructions(on: panes.runner(sibling.id).mac).hasPrefix("On Mini, in System Settings"))
+        #expect(XcodeStorageAccess.instructions(on: pane.mac).hasPrefix("This Mac will retry"))
+        #expect(XcodeStorageAccess.instructions(on: panes.runner(sibling.id).mac).hasPrefix("Mini will retry"))
         #expect(model.sidebarGroups.last?.rows.map(\.title) == ["All Runners", "Studio", "Mini", "Mini"])
         #expect(model.shownPane == .settings(.managedMac(original.id)))
         dashboard.browsingStateChanged(.waiting(.posix(.ENETDOWN)))
@@ -4303,6 +4303,86 @@ struct HostPairingTests {
         let next = try #require(try await pool.reserve(waiter))
         try await next.withDescriptor { _ in }
         #expect(try await choices().count == 1)
+    }
+
+    @Test func macOSJobsUseTheVerifiedDiskImageAcrossRestarts() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        let host = managedMac(at: root)
+        let storage = try host.installation.initializeStorage()
+        let image = XcodeJobImage(storage: storage)
+        defer {
+            do {
+                try await image.eject()
+                try FileManager.default.removeItem(at: root)
+            } catch { Issue.record(error) }
+        }
+        host.storageDidBecomeAvailable(storage)
+        let mac = try nativeFolder(at: root, repository: 1, kind: .macOS)
+        try await host.pool.configureHosted(.init(maximumConcurrentJobs: 1, macOSJobs: 1))
+        let original = storage.buildDirectory.appending(path: "previous")
+        try Data("original".utf8).write(to: original)
+        func check() async {
+            await host.refreshXcodeStorageAccess(in: storage, run: { tool, file, disclaim in
+                if file.deletingLastPathComponent().path == storage.buildDirectory.path {
+                    return .exited(disclaim ? 1 : 0)
+                }
+                return try await XcodeStorageAccess.runLipo(tool, file: file, disclaim: disclaim)
+            }, isExternal: { _ in true })
+        }
+        await check()
+        let jobs = try #require(host.macOSStorage)
+        #expect(jobs.directory.path == image.jobs.path)
+        #expect(host.activeStorageDirectory == storage.directory)
+        #expect(host.xcodeStorageAccess.deniedVolume == nil)
+        let slot = NativeRunnerSlot(service: UUID(), workload: .macOS, number: 0, manager: nil, folders: [1: mac])
+        let target = try await slot.claim(1, on: host)
+        let selected = try #require(slot.jobStorage)
+        #expect(target.workFolder == jobs.workDirectory.appending(component: mac.directory.name).path)
+        slot.release(on: host)
+        let environment = host.installation.environment(for: selected, cacheStorage: storage)
+        let hosted = try #require(try HostInstallation.hostedConfiguration(environment: environment))
+        #expect(hosted.storage.buildDirectory.path == jobs.buildDirectory.path)
+        #expect(hosted.cacheStorage.directory.path == storage.directory.path)
+        let mixed = XcodeInvocation(.test, arguments: ["--destination=platform=iOS Simulator", "--", "-destination", "platform=macOS"])
+        #expect(host.jobStorage(for: .simulator, command: .xcode(mixed))?.directory == jobs.directory)
+        let simulator = XcodeInvocation(.test, arguments: ["--destination=platform=iOS Simulator"])
+        #expect(host.jobStorage(for: .simulator, command: .xcode(simulator))?.directory == storage.directory)
+        let previous = jobs.buildDirectory.appending(path: "retained")
+        try Data("retained".utf8).write(to: previous)
+        let again = try #require(try await image.prepare(createIfNeeded: false))
+        #expect(again.volumeUUID == jobs.volumeUUID)
+        let destination = root.appending(path: "Moved")
+        try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: false)
+        let conflict = destination.appending(path: ".XcodeJobs")
+        try Data("another file".utf8).write(to: conflict)
+        await #expect(throws: (any Error).self) { try await host.installation.requestStorageDirectory(destination) }
+        try FileManager.default.removeItem(at: conflict)
+        _ = try await host.installation.requestStorageDirectory(destination)
+        await #expect(throws: (any Error).self) { try await host.installation.prepareStorageForLaunch() }
+        #expect(try host.installation.storage()?.directory == storage.directory)
+        try await image.eject()
+        await #expect(throws: (any Error).self) { try await slot.claim(1, on: host) }
+        #expect(slot.selected == nil)
+        await check()
+        #expect(host.macOSStorage?.volumeUUID == jobs.volumeUUID)
+        #expect(try Data(contentsOf: previous) == Data("retained".utf8))
+        #expect(try Data(contentsOf: original) == Data("original".utf8))
+        try await image.eject()
+        let moved = try await host.installation.prepareStorageForLaunch()
+        let copy = XcodeJobImage(storage: moved)
+        defer {
+            do { try await copy.eject() }
+            catch { Issue.record(error) }
+        }
+        let restarted = managedMac(at: root)
+        restarted.storageDidBecomeAvailable(moved)
+        await restarted.refreshXcodeStorageAccess(in: moved) { _, _, disclaim in .exited(disclaim ? 1 : 0) }
+        #expect(restarted.mountedJobStorage?.directory.path == copy.jobs.path)
+        #expect(restarted.macOSStorage == nil)
+        #expect(restarted.xcodeStorageAccess.deniedVolume != nil)
+        await restarted.refreshXcodeStorageAccess(in: moved) { _, _, _ in .exited(0) }
+        let mounted = try #require(restarted.macOSStorage)
+        #expect(try Data(contentsOf: mounted.buildDirectory.appending(path: "retained")) == Data("retained".utf8))
     }
 
     @Test func xcodeStorageAccessWithdrawsAndRestoresOnlyMacOSOffers() async throws {

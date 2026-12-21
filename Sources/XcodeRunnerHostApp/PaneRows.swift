@@ -19,13 +19,6 @@ struct XcodeStorageWarning: View {
     var body: some View {
         ErrorText(message)
         Text(XcodeStorageAccess.instructions(on: mac)).font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
-        if mac.name == nil {
-            Button("Open Privacy & Security…") {
-                if let url = URL(string: "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension") {
-                    NSWorkspace.shared.open(url)
-                }
-            }
-        }
     }
 }
 

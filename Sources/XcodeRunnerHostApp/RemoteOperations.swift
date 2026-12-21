@@ -334,13 +334,13 @@ final class RemoteOperations {
     ///   - reply: Sends an event or a refusal to the dashboard.
     func run(
         _ operation: RemoteOperation, for dashboard: HostPairing.ID, workload: RunnerWorkload,
-        slot: (descriptor: Int32, reservation: HostExecutionPool.Reservation)? = nil,
+        jobStorage: HostInstallation.Storage?, slot: (descriptor: Int32, reservation: HostExecutionPool.Reservation)? = nil,
         labels: [String] = [], workflowXcode: String? = nil, cacheRepositoryID: Int? = nil,
         localValues: RepositoryValues? = nil, activity: RunActivity? = nil,
         next: @escaping @Sendable () async throws -> HostLinkRequest,
         reply: @escaping @Sendable (HostLinkReply) async throws -> Void
     ) async throws {
-        guard let storage else {
+        guard let cacheStorage = storage, let storage = jobStorage else {
             throw HostAvailability.unavailable("\(HostPane.macName) has not prepared its storage.")
         }
         let activity = activity ?? RunActivity(beginActivity)
@@ -348,7 +348,7 @@ final class RemoteOperations {
         // Dashboards choose what they call a repository, so each dashboard's repositories get folders of their own.
         let key = SHA256.hash(data: Data("\(dashboard.uuidString)/\(operation.repository)".utf8)).prefix(8)
             .map { String(format: "%02x", $0) }.joined()
-        var hostEnvironment = installation.environment(for: storage, hostExecutable: Bundle.main.executableURL)
+        var hostEnvironment = installation.environment(for: storage, hostExecutable: Bundle.main.executableURL, cacheStorage: cacheStorage)
         let folders: RemoteOperationStorage.Allocation
         let checkout: URL
         let executable: URL
@@ -382,7 +382,10 @@ final class RemoteOperations {
                 executable = tool
                 hostEnvironment["XCODE_RUNNER_DASHBOARD_CHECKOUT"] = checkout.path(percentEncoded: false)
                 // Git working copies may borrow objects by absolute path. A storage move needs a new workspace.
-                let identity = [key, operation.directory, build.projectArgument].joined(separator: "\0")
+                var parts = [key, operation.directory, build.projectArgument]
+                // The disk image moves with Build, including its package working copies.
+                if storage.directory != cacheStorage.directory { parts.append(storage.directory.path) }
+                let identity = parts.joined(separator: "\0")
                 let packageKey = SHA256.hash(data: Data(identity.utf8)).map { String(format: "%02x", $0) }.joined()
                 hostEnvironment["XCODE_RUNNER_PACKAGE_WORKSPACES"] = storage.remotePackagesDirectory
                     .appending(path: packageKey).path(percentEncoded: false)
@@ -460,7 +463,7 @@ final class RemoteOperations {
                     let service: CompilerService?
                     if let id = cacheRepositoryID,
                        let session = await self.sharedCompilerCache?.open(repository: id, isPublic: nil, job: nil) {
-                        service = await CompilerJobSession(dashboard: session).serve(repository: id, storage: storage)
+                        service = await CompilerJobSession(dashboard: session).serve(repository: id, storage: cacheStorage)
                     } else {
                         service = nil
                     }
@@ -575,11 +578,11 @@ final class RemoteOperations {
         return value
     }
 
-    func recoverLeftovers() async {
+    func recoverLeftovers(macOSStorage: HostInstallation.Storage? = nil) async {
         guard let storage else { return }
         do { try await Self.requireStorage(storage) }
         catch { return }
-        await operationStorage.recover(in: storage)
+        await operationStorage.recover(in: storage, macOSStorage: macOSStorage)
     }
 
     @concurrent nonisolated static func requireStorage(_ storage: HostInstallation.Storage) async throws {
@@ -961,7 +964,7 @@ private actor RemoteOperationStorage {
     }
 
     struct Folder: Codable, Sendable {
-        let storage: URL
+        var storage: URL
         let components: [String]
         let baseIdentity: Identity
         let identity: Identity?
@@ -1115,7 +1118,7 @@ private actor RemoteOperationStorage {
         return failures
     }
 
-    func recover(in storage: HostInstallation.Storage) async {
+    func recover(in storage: HostInstallation.Storage, macOSStorage: HostInstallation.Storage?) async {
         do {
             let entries = try files.contentsOfDirectory(at: records, includingPropertiesForKeys: nil)
             for record in entries where UUID(uuidString: record.lastPathComponent) != nil {
@@ -1124,7 +1127,18 @@ private actor RemoteOperationStorage {
                     let data = try Data(contentsOf: record.appending(path: "folders.json"))
                     var receipt = try JSONDecoder().decode(Receipt.self, from: data)
                     var locations = receipt.migratedLocations ?? []
-                    if receipt.folders.contains(where: { $0.migrationToken != nil && $0.storage.path != storage.directory.path }),
+                    // A storage move copies the disk image with Build. Its job folders
+                    // can only be recovered inside the new mount, never in the outer Work directory.
+                    let imageRoot = XcodeJobImage(storage: storage).jobs.pathComponents.suffix(2)
+                    let onImage = receipt.folders.first?.storage.pathComponents.suffix(2) == imageRoot
+                    if onImage {
+                        guard let macOSStorage else { continue }
+                        // Copying the whole filesystem preserves inode and creation time.
+                        // The previous, detached image stays intact with the original storage.
+                        for index in receipt.folders.indices {
+                            receipt.folders[index].storage = macOSStorage.directory
+                        }
+                    } else if receipt.folders.contains(where: { $0.migrationToken != nil && $0.storage.path != storage.directory.path }),
                        !locations.contains(where: { $0.path == storage.directory.path }) {
                         locations.append(storage.directory)
                         receipt.migratedLocations = locations
@@ -1359,6 +1373,14 @@ enum HostAvailability: Error {
 }
 
 extension HostSettingsModel {
+    func jobStorage(for workload: RunnerWorkload, command: RemoteOperation.Command) -> HostInstallation.Storage? {
+        // A workflow can run macOS tests even when a Simulator job determined the slot.
+        switch command {
+        case .workflow: return macOSStorage ?? operations.storage
+        case .xcode(let build): return workload == .macOS || build.testsOnMacOS ? macOSStorage ?? operations.storage : operations.storage
+        }
+    }
+
     func macOSTestUnavailableReason(for build: XcodeInvocation) -> String? {
         guard let volume = xcodeStorageAccess.deniedVolume, build.testsOnMacOS else { return nil }
         return "Xcode can’t read “\(volume)” on \(HostPane.macName)."
@@ -1590,6 +1612,7 @@ extension HostSettingsModel {
                         try await request?.checkWaiting()
                         guard await !self.isPaused else { throw HostAvailability.unavailable("Paused.") }
                         try await self.operations.run(operation, for: dashboard, workload: selected.workload,
+                                                       jobStorage: self.jobStorage(for: selected.workload, command: operation.command),
                                                        slot: (descriptor, reservation),
                                                        labels: selected.labels, workflowXcode: selected.xcode,
                                                        cacheRepositoryID: cacheRepositoryID, localValues: values, activity: activity,

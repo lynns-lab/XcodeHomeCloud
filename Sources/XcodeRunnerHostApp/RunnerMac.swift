@@ -21,15 +21,12 @@ enum XcodeStorageAccess: Equatable, Sendable {
     }
 
     static func instructions(on mac: MacReference = .thisMac) -> String {
-        let start = mac.name.map { "On \($0), in" } ?? "In"
-        return """
-            \(start) System Settings → Privacy & Security → Files and Folders, turn on Removable Volumes for Xcode. \
-            If Xcode isn’t listed, add it to Full Disk Access.
-            """
+        let name = mac.name ?? "This Mac"
+        return "\(name) will retry automatically. Check that the disk is connected and has enough free space."
     }
 
     static func warning(volume: String) -> String {
-        "Xcode can’t read “\(volume)”. Until you allow access, this Mac won’t take macOS jobs from GitHub or run macOS tests."
+        "Xcode can’t read job files on “\(volume)”. This Mac has paused macOS jobs from GitHub and direct macOS tests."
     }
 
     typealias Run = @Sendable (_ lipo: URL, _ file: URL, _ disclaim: Bool) async throws -> Subprocess.TerminationStatus
@@ -78,6 +75,139 @@ enum XcodeStorageAccess: Equatable, Sendable {
             arguments: ["-archs", file.path(percentEncoded: false)], platformOptions: options,
             output: .discarded, error: .discarded
         ).terminationStatus
+    }
+}
+
+/// A macOS test process can read an APFS disk image even when it cannot read the
+/// removable volume backing it. Keep one image across jobs and service restarts.
+struct XcodeJobImage: Sendable {
+    let storage: HostInstallation.Storage
+    private var image: URL { storage.macOSJobImage }
+    private var mount: URL { storage.macOSJobMount }
+    var jobs: URL { mount.appending(path: "Jobs") }
+
+    // Only resize and mount images created by this service, even if Build already contained a file with this name.
+    private static let attribute = "com.xcodehomerunner.job-image"
+
+    private func existing() throws -> Bool {
+        var info = stat()
+        if lstat(image.path, &info) != 0 {
+            if errno == ENOENT { return false }
+            throw POSIXError(.init(rawValue: errno) ?? .EIO)
+        }
+        guard info.st_mode & S_IFMT == S_IFREG, info.st_uid == geteuid(), info.st_mode & 0o022 == 0,
+              getxattr(image.path, Self.attribute, nil, 0, 0, XATTR_NOFOLLOW) >= 0 else {
+            throw HostSettingsError("Expected a private disk image at \(image.path).")
+        }
+        return true
+    }
+
+    static func isExternal(_ folder: URL) throws -> Bool {
+        try folder.resourceValues(forKeys: [.volumeIsInternalKey]).volumeIsInternal == false
+    }
+
+    @concurrent
+    func prepare(createIfNeeded: Bool, isExternal: @Sendable (URL) throws -> Bool = Self.isExternal) async throws -> HostInstallation.Storage? {
+        let exists = try existing()
+        guard try exists || (createIfNeeded && isExternal(storage.buildDirectory)) else { return nil }
+        try await RemoteOperations.requireStorage(storage)
+        if try await !isMounted() {
+            try storage.requireFreeJobMount()
+            let volume = try storage.buildDirectory.resourceValues(forKeys: [.volumeTotalCapacityKey])
+            guard let capacity = volume.volumeTotalCapacity else { throw POSIXError(.EIO) }
+            if exists {
+                // Storage migration copies the image intact, including its previous capacity.
+                struct Size: Decodable { let current: Int }
+                let sizes = try await diskutil(["image", "resize", "--plist", image.path])
+                if try PropertyListDecoder().decode(Size.self, from: sizes).current < capacity {
+                    try await diskutil(["image", "resize", "--size", String(capacity), image.path])
+                }
+            } else {
+                try await create(capacity: capacity)
+            }
+            try Task.checkCancellation()
+            try await diskutil(["image", "attach", "--nobrowse", "--mountOptions", "owners", "--mountPoint", mount.path, image.path])
+            guard try await isMounted() else { throw HostSettingsError("Could not mount \(image.path) at \(mount.path).") }
+        }
+        let uuid = try HostInstallation.Storage.protectedVolume(containing: jobs)
+        let result = HostInstallation.Storage(directory: jobs, volumeUUID: uuid)
+        try result.prepare(creatingParent: false)
+        return result
+    }
+
+    private func create(capacity: Int) async throws {
+        // A blank image has a root-owned top level. Seed a private Jobs directory
+        // owned by this account so the volume can always mount with ownership on.
+        let files = FileManager.default
+        let staging = storage.buildDirectory.appending(component: ".xcode-jobs-\(UUID().uuidString)")
+        let source = staging.appending(path: "Root")
+        let staged = staging.appending(path: image.lastPathComponent)
+        try files.createDirectory(at: staging, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        do {
+            try files.createDirectory(at: source.appending(path: "Jobs"), withIntermediateDirectories: true,
+                                      attributes: [.posixPermissions: 0o700])
+            try await diskutil(["image", "create", "from", "--volumeName", "XcodeHomeRunner", "--format", "ASIF", source.path, staged.path])
+            try await diskutil(["image", "resize", "--size", String(capacity), staged.path])
+            guard setxattr(staged.path, Self.attribute, nil, 0, 0, XATTR_NOFOLLOW) == 0 else {
+                throw POSIXError(.init(rawValue: errno) ?? .EIO)
+            }
+            try Task.checkCancellation()
+            try storage.checkSelectedVolume()
+            try files.moveItem(at: staged, to: image)
+        } catch {
+            let original = error
+            do { try files.removeItem(at: staging) }
+            catch { throw HostSettingsError("\(original.localizedDescription) Could not remove \(staging.path): \(error.localizedDescription)") }
+            throw original
+        }
+        try files.removeItem(at: staging)
+    }
+
+    private func mountPointExists() throws -> Bool {
+        var info = stat()
+        if lstat(mount.path, &info) == 0 { return true }
+        guard errno == ENOENT else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
+        return false
+    }
+
+    private func isMounted() async throws -> Bool {
+        guard try mountPointExists() else { return false }
+        struct Images: Decodable {
+            struct Image: Decodable {
+                let imagePath: String
+                struct Entity: Decodable {
+                    let mountPoint: String?
+                    enum CodingKeys: String, CodingKey { case mountPoint = "mount-point" }
+                }
+                let entities: [Entity]
+                enum CodingKeys: String, CodingKey {
+                    case imagePath = "image-path"
+                    case entities = "system-entities"
+                }
+            }
+            let images: [Image]
+        }
+        let result = try await Subprocess.run(.path("/usr/bin/hdiutil"), arguments: ["info", "-plist"],
+                                              output: .bytes(limit: 4 * 1024 * 1024), error: .string(limit: 2048))
+        guard result.terminationStatus.isSuccess else { throw HostSettingsError(result.standardError) }
+        let attached = try PropertyListDecoder().decode(Images.self, from: Data(result.standardOutput))
+        return attached.images.contains { entry in
+            entry.imagePath == image.path && entry.entities.contains { $0.mountPoint == mount.path }
+        }
+    }
+
+    @concurrent func eject() async throws {
+        guard try await isMounted(), try existing() else { return }
+        try await diskutil(["eject", mount.path])
+    }
+
+    @discardableResult private func diskutil(_ arguments: [String]) async throws -> Data {
+        let result = try await Subprocess.run(.path("/usr/sbin/diskutil"), arguments: .init(arguments),
+                                              output: .bytes(limit: 8192), error: .string(limit: 4096))
+        guard result.terminationStatus.isSuccess else {
+            throw HostSettingsError("diskutil \(arguments[0]) failed (\(result.terminationStatus)): \(result.standardError)")
+        }
+        return Data(result.standardOutput)
     }
 }
 

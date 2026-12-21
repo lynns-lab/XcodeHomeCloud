@@ -197,8 +197,24 @@ package struct HostInstallation: Sendable {
         package var remotePackagesDirectory: URL { directory.appending(path: "RemotePackages") }
         package var compilationCacheDirectory: URL { directory.appending(path: "CompilationCache") }
         package var buildDirectory: URL { directory.appending(path: "Build") }
+        // Migrations copy Build. The mounted contents must stay outside that tree.
+        package var macOSJobImage: URL { buildDirectory.appending(path: "XcodeHomeRunner.asif") }
+        package var macOSJobMount: URL { directory.appending(path: ".XcodeJobs") }
         /// Runner installations, unless the path contains whitespace. See `HostInstallation.runnersRoot(for:)`.
         package var runnersDirectory: URL { directory.appending(path: "Runners") }
+
+        package func requireFreeJobMount() throws {
+            var info = stat()
+            if lstat(macOSJobMount.path, &info) != 0 {
+                if errno == ENOENT { return }
+                throw POSIXError(.init(rawValue: errno) ?? .EIO)
+            }
+            guard info.st_mode & S_IFMT == S_IFDIR,
+                  try macOSJobMount.resourceValues(forKeys: [.volumeURLKey]).volume?.path != macOSJobMount.path,
+                  try FileManager.default.contentsOfDirectory(atPath: macOSJobMount.path).isEmpty else {
+                throw ConfigurationError.unsafeStorage("Another item occupies the macOS job mount point at \(macOSJobMount.path).")
+            }
+        }
 
         package func requireMatchingDirectory(_ requested: URL) throws {
             let requested = requested.standardizedFileURL
@@ -208,7 +224,7 @@ package struct HostInstallation: Sendable {
             }
         }
 
-        fileprivate func prepare(creatingParent: Bool) throws {
+        package func prepare(creatingParent: Bool) throws {
             if creatingParent {
                 try FileManager.default.createDirectory(
                     at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700]
@@ -250,6 +266,23 @@ package struct HostInstallation: Sendable {
                 parent.deleteLastPathComponent()
             }
             return uuid
+        }
+
+        package func checkVolumeIfUsed(by paths: [URL]) throws {
+            let root = directory.standardizedFileURL.pathComponents
+            for path in paths {
+                var ancestor = path.standardizedFileURL
+                if !ancestor.pathComponents.starts(with: root) {
+                    while ancestor.path != "/", !FileManager.default.fileExists(atPath: ancestor.path) {
+                        ancestor.deleteLastPathComponent()
+                    }
+                    let resolved = ancestor.resolvingSymlinksInPath()
+                    guard let physical = try resolved.resourceValues(forKeys: [.canonicalPathKey]).canonicalPath,
+                          URL(filePath: physical).pathComponents.starts(with: root) else { continue }
+                }
+                try checkSelectedVolume()
+                return
+            }
         }
 
         package func checkSelectedVolume() throws {
@@ -442,12 +475,16 @@ package struct HostInstallation: Sendable {
         }
     }
 
-    package func environment(for storage: Storage, hostExecutable: URL? = nil) -> [String: String] {
+    package func environment(for storage: Storage, hostExecutable: URL? = nil, cacheStorage: Storage? = nil) -> [String: String] {
         var values = [
             "XCODE_RUNNER_HOST_STORAGE_DIRECTORY": storage.directory.path(percentEncoded: false),
             "XCODE_RUNNER_HOST_ROOT": hostRoot.path(percentEncoded: false),
         ]
         values["XCODE_RUNNER_HOST_STORAGE_UUID"] = storage.volumeUUID
+        if let cacheStorage, cacheStorage.directory != storage.directory {
+            values["XCODE_RUNNER_HOST_CACHE_STORAGE_DIRECTORY"] = cacheStorage.directory.path(percentEncoded: false)
+            values["XCODE_RUNNER_HOST_CACHE_STORAGE_UUID"] = cacheStorage.volumeUUID
+        }
         values["XCODE_RUNNER_HOST_EXECUTABLE"] = hostExecutable?.path(percentEncoded: false)
         configureGitTransport(in: &values)
         return values

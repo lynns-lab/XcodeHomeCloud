@@ -601,6 +601,10 @@ struct HostInstallationTests {
         let original = try String(contentsOf: record, encoding: .utf8)
         try Data(original.replacingOccurrences(of: uuid, with: other).utf8).write(to: record)
         let replaced = try #require(try installation.storage())
+        try replaced.checkVolumeIfUsed(by: [root.appending(path: "Override Build"), root.appending(path: "Override Cache")])
+        #expect(throws: HostInstallation.ConfigurationError.self) {
+            try replaced.checkVolumeIfUsed(by: [root, replaced.compilationCacheDirectory])
+        }
         let maintenance = CompilationCacheMaintenance(directory: replaced.compilationCacheDirectory, storage: replaced)
         #expect(throws: HostInstallation.ConfigurationError.self) { try maintenance.deleteStaged() }
         #expect(throws: HostInstallation.ConfigurationError.self) { try installation.runnerDirectories() }

@@ -52,6 +52,10 @@ Drain jobs and stop other tools using the files, then choose **Restart to Apply�
 | `RemotePackages` | Swift package seeds and writable working copies |
 | `Runners` | GitHub runner installations and credentials |
 
+When Xcode can’t read external storage, the runner keeps macOS workspaces and build products in `Build/XcodeHomeRunner.asif` on the selected disk. The image grows as jobs write data. The runner mounts it at `.XcodeJobs` and passes its `Jobs` folder to macOS jobs and dashboard workflows as `XCODE_RUNNER_HOST_STORAGE_DIRECTORY`. Existing files outside the image stay in place. The shared compiler cache and runner installations keep their original locations.
+
+The runner reuses the image on subsequent launches, even if Xcode later gains access to the disk. When you move storage to a larger disk, the runner increases the image’s capacity at the next mount. The runner ejects the image at shutdown. If another process keeps it open, the runner can reuse it at startup. Close tools using the image before moving storage.
+
 When the storage path contains whitespace, installations use `~/Library/XcodeRunnerKit/runners`. Read `runnersRoot` from local `host storage status --json` before working on a runner installation.
 
 The service stages obsolete compiler cache generations under `.obsolete-generations` for background deletion. For cleanup failures, check the `Compilation cache` category of the `lynnpd.xcodehomerunner` subsystem in Console.
@@ -60,7 +64,7 @@ The service stages obsolete compiler cache generations under `.obsolete-generati
 
 Check the job’s `runs-on` labels against the runner’s current environment and workload limit. A paused Mac or a limit of zero accepts no new jobs for that queue. Check **General → GitHub** for sign-in errors and select **Repositories → Private** or **Repositories → Public** for repository permissions. The manager uses **Actions: read** for run history and job durations.
 
-If the macOS limit is above zero and Xcode can’t read job storage, the Mac’s status shows the volume name and `host status` reports it in `xcodeStorageAccessDeniedOnVolume`. Until you [give Xcode access](NativeHost.md#install), the Mac skips macOS jobs from GitHub and direct macOS tests, but still accepts direct builds.
+If the macOS limit is above zero and Xcode can’t read job storage, the Mac’s status shows the volume name and `host status` reports it in `xcodeStorageAccessDeniedOnVolume`. The runner retries automatically. While it cannot prepare a readable job folder, it skips macOS jobs from GitHub and direct macOS tests but still accepts direct builds. Check that the disk is connected and has free space.
 
 Timeline paths are relative to `~/Library/Application Support/XcodeRunnerKit`. Entries use UTC. Read `github-job-timeline.previous.jsonl` first if the period crosses a rotation.
 

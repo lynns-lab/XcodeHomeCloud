@@ -377,6 +377,7 @@ extension NativeReport {
     let manager: HostPairing?
     let folders: [Int: NativeRunnerFolder]
     private(set) var selected: NativeRunnerFolder?
+    private(set) var jobStorage: HostInstallation.Storage?
     private var reservation: HostExecutionPool.Reservation?
     var task: Task<Void, Never>?
     var finishing = false
@@ -407,18 +408,29 @@ extension NativeReport {
               let slot = try await offer.workload.pool(in: host.pool).reserveAvailableSlot() else { throw CancellationError() }
         try Task.checkCancellation()
         let directory = folder.directory
+        let mounted = offer.workload == .macOS ? host.macOSStorage : nil
+        if let mounted {
+            try await RemoteOperations.requireStorage(mounted)
+            try Task.checkCancellation()
+            guard mounted.volumeUUID == host.macOSStorage?.volumeUUID else { throw CancellationError() }
+        }
         guard !host.isPaused, host.xcodeStorageAccess.allowsGitHubJobs(offer.workload),
               try directory.jobRegistration() == folder.registration,
               !host.github.reservations.contains(directory.url) else { throw CancellationError() }
         try host.github.reservations.begin(directory, installation: host.installation)
         selected = folder
         reservation = slot
+        if let mounted {
+            jobStorage = mounted
+            return RunnerTarget(name: folder.target.name, workFolder: mounted.workDirectory.appending(component: directory.name).path)
+        }
         return folder.target
     }
 
     func release(on host: HostSettingsModel) {
         if let selected { host.github.reservations.finish(selected.directory.url) }
         selected = nil
+        jobStorage = nil
         reservation = nil
     }
 
@@ -548,6 +560,7 @@ func hostQuitCommand() -> NSMenuItem {
 private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// The runner installations of the prepared storage. Runner monitoring starts after it is set.
     private var root: URL?
+    private var jobImage: XcodeJobImage?
     private let logs: URL
     private let githubTimeline: GitHubJobTimeline
     private let lockDescriptor: Int32
@@ -580,13 +593,12 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
     private var poolMonitoring: Task<Void, Never>?
     private var simulatorMaintenance: Task<Void, Never>?
     private var resourceMonitoring: Task<Void, Never>?
-    private var jobStorageMonitoring: Task<Void, Never>?
     private var volumeMonitoring: Task<Void, Never>?
     private var jobListeners: Task<Void, Never>?
     private var githubMonitoring: Task<Void, Never>?
     private var remoteOperationMaintenance: Task<Void, Never>?
     private var compilationCacheMaintenance: Task<Void, Never>?
-    private var storagePreparation: (task: Task<Void, Never>, completion: AsyncStream<Void>)?
+    private var storageTask: (task: Task<Void, Never>, completion: AsyncStream<Void>)?
     private var storageWarning: Task<Void, Never>?
     private var signals: [any DispatchSourceSignal] = []
     private var stopping = false
@@ -682,6 +694,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
                 await settings.github.preparePackageAccess()
                 try Task.checkCancellation()
                 let storage = try await waitForStorageForLaunch()
+                jobImage = XcodeJobImage(storage: storage)
                 await settings.refreshXcodeStorageAccess(in: storage)
                 try Task.checkCancellation()
                 environment = installation.environment(for: storage, hostExecutable: executable)
@@ -689,13 +702,6 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
                 settings.storageDidBecomeAvailable(storage)
                 settings.hostState = .running
                 startRunnerMonitoring()
-                jobStorageMonitoring = Task {
-                    while !Task.isCancelled {
-                        settings.jobStorage = await RunnerStorageSample.read(in: storage.directory)
-                        do { try await Task.sleep(for: RunnerStorageSample.interval) } catch { return }
-                        await settings.refreshXcodeStorageAccess(in: storage)
-                    }
-                }
                 let cache = storage.compilationCacheDirectory
                 let maintenance = CompilationCacheMaintenance(directory: cache, storage: storage)
                 compilationCacheMaintenance = Task {
@@ -706,7 +712,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
                 remoteOperationMaintenance = Task {
                     while !Task.isCancelled {
                         await settings.sharedCompilerCache.cleanIfNeeded()
-                        await settings.operations.recoverLeftovers()
+                        await settings.operations.recoverLeftovers(macOSStorage: settings.mountedJobStorage)
                         await settings.distribution.maintain()
                         do { try await Task.sleep(for: .seconds(300)) } catch { break }
                     }
@@ -721,6 +727,11 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
                         catch { break }
                     }
                 }
+                while !Task.isCancelled {
+                    settings.jobStorage = await RunnerStorageSample.read(in: storage.directory)
+                    try await Task.sleep(for: RunnerStorageSample.interval)
+                    await settings.refreshXcodeStorageAccess(in: storage)
+                }
             } catch {
                 guard !Task.isCancelled else { return }
                 settings.storagePreparationFailed(error)
@@ -728,7 +739,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
                 showWindow { $0.model.showThisMac() }
             }
         }
-        storagePreparation = (prepareStorage, storageCompletion)
+        storageTask = (prepareStorage, storageCompletion)
         resourceMonitoring = Task {
             while !Task.isCancelled {
                 settings.sampleResources()
@@ -763,6 +774,11 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
     private func waitForStorageForLaunch() async throws -> HostInstallation.Storage {
         startStorageWarning()
         defer { storageWarning?.cancel() }
+        // A previous process may have exited before the disk was ejected.
+        if let requested = try installation.requestedStorageDirectory(), let active = try installation.storage(),
+           requested.path != active.directory.path {
+            try await XcodeJobImage(storage: active).eject()
+        }
         return try await installation.waitForStorageForLaunch(onRetry: { @MainActor in
             self.startStorageWarning()
         }) { @MainActor error in
@@ -898,13 +914,12 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
         reporting?.cancel()
         simulatorMaintenance?.cancel()
         resourceMonitoring?.cancel()
-        jobStorageMonitoring?.cancel()
         volumeMonitoring?.cancel()
         jobListeners?.cancel()
         githubMonitoring?.cancel()
         remoteOperationMaintenance?.cancel()
         compilationCacheMaintenance?.cancel()
-        storagePreparation?.task.cancel()
+        storageTask?.task.cancel()
         storageWarning?.cancel()
         Task {
             for slot in slots.values.flatMap(\.values) { slot.task?.cancel() }
@@ -927,15 +942,16 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
             await settings.managedMacsRelay.shutDown()
             await stopManagedMacs
             await dashboardPairing.shutDown()
-            if let completion = storagePreparation?.completion {
+            if let completion = storageTask?.completion {
                 do {
                     try await HostLink.within(.seconds(5)) {
-                        for await _ in completion {} // The startup task closes the stream when it finishes.
+                        for await _ in completion {} // Includes any image attachment in the periodic check.
                     }
                 } catch {
                     // A synchronous filesystem call can survive cancellation. The service keeps its locks until
                     // exit, and the next launch can recover an interrupted migration from its journal.
-                    print("Runner storage preparation did not finish during shutdown.")
+                    jobImage = nil
+                    print("Runner storage checks did not finish during shutdown. Deferring disk cleanup to the next launch.")
                 }
             }
             await monitoring?.value
@@ -946,6 +962,10 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
             await remoteOperationMaintenance?.value
             await compilationCacheMaintenance?.value
             for slot in slots.values.flatMap(\.values) { await slot.task?.value }
+            if let jobImage {
+                do { try await jobImage.eject() }
+                catch { print("Could not eject the macOS job disk. The next launch can reuse it: \(error.localizedDescription)") }
+            }
             await githubTimeline.flush()
             await settings.operations.history.flush()
             stopped = true
@@ -1191,7 +1211,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
                     withExtendedLifetime(service) {}
                     Task { await session.finish() }
                 }
-                try await self.launchJob(runtime, name: directory.name, configuration: job.jit,
+                try await self.launchJob(runtime, name: directory.name, configuration: job.jit, jobStorage: slot.jobStorage,
                                          slot: descriptor, cache: service, pinnedDeveloperDirectory: pinned,
                                          launched: { record(.runnerLaunched) })
             }
@@ -1387,7 +1407,8 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
         return result
     }
 
-    private func launchJob(_ directory: URL, name: String, configuration: String, slot: Int32, cache: CompilerService?, pinnedDeveloperDirectory: String?,
+    private func launchJob(_ directory: URL, name: String, configuration: String, jobStorage: HostInstallation.Storage?,
+                           slot: Int32, cache: CompilerService?, pinnedDeveloperDirectory: String?,
                            launched: @MainActor @Sendable () -> Void) async throws {
         try await requireJobStorage()
         let log = logs.appending(path: name + ".log")
@@ -1404,6 +1425,10 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
         options.inheritOwnership(lockDescriptor, slot)
         options.teardownSequence = [.gracefulShutDown(allowedDurationToNextStep: .seconds(50))]
         var jobEnvironment = environment
+        if let jobStorage {
+            try await RemoteOperations.requireStorage(jobStorage)
+            jobEnvironment = installation.environment(for: jobStorage, hostExecutable: executable, cacheStorage: settings.operations.storage)
+        }
         if let cache, jobEnvironment["ACTIONS_RUNNER_HOOK_JOB_STARTED"] == nil,
            ProcessInfo.processInfo.environment["ACTIONS_RUNNER_HOOK_JOB_STARTED"] == nil {
             jobEnvironment[CompilerService.variable] = cache.socket.path

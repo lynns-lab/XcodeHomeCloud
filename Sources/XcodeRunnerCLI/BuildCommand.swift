@@ -232,15 +232,15 @@ struct BuildOptions: ParsableArguments {
         if let compilationCache {
             cache = CompilationCache(directory: Self.url(compilationCache))
         } else if let host, let dashboardNamespace {
-            cache = CompilationCache(directory: host.storage.compilationCacheDirectory, namespace: dashboardNamespace)
+            cache = CompilationCache(directory: host.cacheStorage.compilationCacheDirectory, namespace: dashboardNamespace)
         } else if let host, host.isWorkflow {
-            cache = CompilationCache(directory: host.storage.compilationCacheDirectory.appending(path: "remote"))
+            cache = CompilationCache(directory: host.cacheStorage.compilationCacheDirectory.appending(path: "remote"))
         } else if let host {
             guard let value = processEnvironment["GITHUB_REPOSITORY_ID"],
                   let identifier = Int(value), identifier > 0 else {
                 throw ValidationError("GITHUB_REPOSITORY_ID must be a positive integer to select the runner's repository compilation cache.")
             }
-            cache = CompilationCache(directory: host.storage.compilationCacheDirectory, namespace: String(identifier))
+            cache = CompilationCache(directory: host.cacheStorage.compilationCacheDirectory, namespace: String(identifier))
         } else if let publicCache {
             cache = CompilationCache(directory: Self.url(publicCache))
         } else {
@@ -322,7 +322,7 @@ struct BuildOptions: ParsableArguments {
             developerDirectory: developerDirectory.map(Self.url) ?? (inheritsXcode ? nil : host?.developerDirectory)
         )
         if let host, let cache {
-            let maintenance = CompilationCacheMaintenance(directory: host.storage.compilationCacheDirectory, storage: host.storage)
+            let maintenance = CompilationCacheMaintenance(directory: host.cacheStorage.compilationCacheDirectory, storage: host.cacheStorage)
             runner.prepareHostedCompilationCache = { await maintenance.stageBeforeBuild(cache.directory) }
         }
         runner.removesImplicitDerivedData = action == .test || action == .testWithoutBuilding
@@ -339,23 +339,13 @@ struct BuildOptions: ParsableArguments {
         if host != nil, let path = ProcessInfo.processInfo.environment["XCODE_RUNNER_PACKAGE_WORKSPACES"] {
             runner.packageWorkspacesDirectory = URL(filePath: path)
         }
-        if let storage = host?.storage, storage.volumeUUID != nil {
-            let root = storage.directory.standardizedFileURL.pathComponents
+        if let host {
+            let roots = host.cacheStorage.directory == host.storage.directory ? [host.storage] : [host.storage, host.cacheStorage]
             let paths = [request.source.workingDirectory, request.outputDirectory, request.derivedDataDirectory, request.compilationCache?.directory,
                          runner.packageWorkspacesDirectory].compactMap { $0 }
             runner.validateHostedStorage = {
-                for path in paths {
-                    var ancestor = path.standardizedFileURL
-                    if !ancestor.pathComponents.starts(with: root) {
-                        while ancestor.path != "/", !FileManager.default.fileExists(atPath: ancestor.path) {
-                            ancestor.deleteLastPathComponent()
-                        }
-                        let resolved = ancestor.resolvingSymlinksInPath()
-                        guard let physical = try resolved.resourceValues(forKeys: [.canonicalPathKey]).canonicalPath,
-                              URL(filePath: physical).pathComponents.starts(with: root) else { continue }
-                    }
-                    try storage.checkSelectedVolume()
-                    return
+                for storage in roots where storage.volumeUUID != nil {
+                    try storage.checkVolumeIfUsed(by: paths)
                 }
             }
         }
