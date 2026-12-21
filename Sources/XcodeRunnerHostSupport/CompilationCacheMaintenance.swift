@@ -311,6 +311,7 @@ package struct CompilationCacheMaintenance: Sendable {
         do {
             return try root.withDirectoryLock(LOCK_SH | LOCK_NB) {
                 try root.withLock(Self.deleteLock, O_EXLOCK) {
+                    let underPressure = try reclaimIfNeeded && volume(resolvedDirectory).needsCleanup
                     let namespaces = try root.directories().filter(Self.isManagedNamespace)
                     for namespace in namespaces {
                         do {
@@ -321,7 +322,7 @@ package struct CompilationCacheMaintenance: Sendable {
                             report("Deletion in \(namespace) failed (1 error): \(error.localizedDescription).")
                         }
                     }
-                    guard reclaimIfNeeded, try volume(resolvedDirectory).needsCleanup else { return false }
+                    guard underPressure, try volume(resolvedDirectory).aboveTarget else { return false }
                     try reclaim(namespaces, in: root, volume: volume, now: now)
                     return try volume(resolvedDirectory).aboveTarget
                 }
@@ -393,10 +394,24 @@ package struct CompilationCacheMaintenance: Sendable {
         let device = try Directory.info(queue.fd).st_dev
         var deleted = 0
         var failures = DeletionFailures()
-        for name in try queue.directories() where UUID(uuidString: name)?.uuidString == name {
+        for entry in try queue.directories() {
             let previousFailures = failures.count
             do {
-                guard let item = try queue.open(name), try now.timeIntervalSince(item.modified()) >= CacheVolume.minimumIdleTime else { continue }
+                // Removing a child changes its parent's mtime. Record eligibility in the
+                // queued name before the first unlink so an interrupted deletion can resume.
+                let prefix = "deleting-"
+                let started = entry.hasPrefix(prefix)
+                let id = started ? String(entry.dropFirst(prefix.count)) : entry
+                guard UUID(uuidString: id)?.uuidString == id else { continue }
+                let name = prefix + id
+                if !started {
+                    guard let item = try queue.open(entry),
+                          try now.timeIntervalSince(item.modified()) >= CacheVolume.minimumIdleTime else { continue }
+                    if renameatx_np(queue.fd, entry, queue.fd, name, UInt32(RENAME_EXCL)) != 0 {
+                        if errno == ENOENT { continue }
+                        throw fileError(entry)
+                    }
+                }
                 try withWatchdog("Deletion in \(namespace) has taken over five minutes (1 generation, \(name)).") {
                     try name.withCString {
                         try Directory.removeTree($0, in: queue.fd, device: device, failures: &failures)

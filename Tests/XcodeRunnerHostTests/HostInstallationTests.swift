@@ -373,9 +373,11 @@ struct HostInstallationTests {
         }, now: now)
         #expect(!files.fileExists(atPath: old.path))
         #expect(files.fileExists(atPath: newer.path))
-        let oldest = try generation("105", age: 94_000)
+        let staged = root.appending(path: "101/.obsolete-generations/\(UUID().uuidString)")
+        try files.createDirectory(at: staged, withIntermediateDirectories: true)
+        try files.setAttributes([.modificationDate: now.addingTimeInterval(-94_000)], ofItemAtPath: staged.path)
         let moreNeeded = try maintenance.deleteStaged(reclaimIfNeeded: true, volume: { _ in
-            files.fileExists(atPath: oldest.path) ? full : threshold
+            files.fileExists(atPath: staged.path) ? full : threshold
         }, now: now)
         #expect(moreNeeded)
         #expect(!files.fileExists(atPath: newer.path))
@@ -485,9 +487,11 @@ struct HostInstallationTests {
         try files.createSymbolicLink(at: link, withDestinationURL: unrelated)
         try maintenance.deleteStaged(now: Date().addingTimeInterval(86_401))
         #expect(messages.withLock { $0.contains { $0.contains("Deletion in 101 failed (2 error") } })
-        #expect(Set(try files.contentsOfDirectory(atPath: folder.path)) == Set(blocked.map(\.lastPathComponent)))
-        for entry in blocked { try #require(chflags(entry.path, 0) == 0) }
-        try maintenance.deleteStaged(now: Date().addingTimeInterval(86_401))
+        let pending = try #require(try files.contentsOfDirectory(at: queue, includingPropertiesForKeys: nil).first)
+        let remaining = pending.appending(path: "nested")
+        #expect(Set(try files.contentsOfDirectory(atPath: remaining.path)) == Set(blocked.map(\.lastPathComponent)))
+        for entry in blocked { try #require(chflags(remaining.appending(path: entry.lastPathComponent).path, 0) == 0) }
+        try maintenance.deleteStaged()
         #expect(try files.contentsOfDirectory(atPath: queue.path).isEmpty)
         #expect(try String(contentsOf: retained, encoding: .utf8) == "retained")
     }
