@@ -108,7 +108,9 @@ Each managed native runner holds a credential that lets it change repository sec
 
 ## Manage release keys
 
-In **Environments → Manager Keychain**, click **Add Key…** on the manager or a paired dashboard. Give the key a name and choose a source.
+Open **Environments → Manager Keychain** on the manager. Under **Key Administrators**, select each dashboard that may view, add, replace and remove release keys and edit signing permissions. Only someone at the manager can grant access. Approve a new pairing again if you want to keep its access.
+
+On the manager or an approved dashboard, click **Add Key…**. Give the key a name and choose a source.
 
 - **Manager Keychain** lists Developer ID Application identities already on the manager. Use the fingerprint to distinguish certificates with the same name.
 - **Developer ID Application (.p12)** installs a signing identity on the manager. Select the file and enter its password.
@@ -118,9 +120,27 @@ New keys have no repository permissions. Select a key and check the saved privat
 
 Use **Edit Key…** to replace a key for all its repositories. **Remove Key…** clears its permissions and deletes a saved notarization key. Keep a backup of your .p8 file. Signing identities stay installed because other apps may use them.
 
-Paired dashboards and managed native runners with dashboard access can add, replace and remove keys and change permissions. The manager returns only key details and permissions. Registration leaves GitHub secrets, release workflows and TestFlight settings unchanged.
+The manager returns only key details and permissions. Registration leaves GitHub secrets, release workflows and TestFlight settings unchanged.
 
-Repository permissions apply within the registry. Native jobs that run under the manager’s macOS account may use installed signing identities independently of those permissions. Run only trusted native jobs on that Mac.
+### Automatically sign and notarize macOS releases
+
+1. Install a Developer ID Application identity with its private key in the manager’s login Keychain once per team. You can use an existing identity without registering it separately. The first signing operation may prompt for Keychain access on the manager.
+2. Select the team's **App Store Connect** notarization key. Under **Automatic Signing**, enable the matching team. The manager checks the trust chain at signing time and selects the valid Developer ID Application identity for that team with the latest expiration date. Install a renewed certificate before the old one expires.
+3. Under **Allowed GitHub Accounts**, enter each person's username. The manager looks up their GitHub ID. Under **Allowed Repositories**, check each repository that those people can release. All selected accounts can sign for all selected repositories. An empty list denies access. Disabling automatic signing clears the accounts.
+4. Give the manager’s GitHub App [Actions read access](https://docs.github.com/en/rest/actions/workflow-jobs#list-jobs-for-a-workflow-run-attempt) on selected repositories and [Contents read access](https://docs.github.com/en/rest/commits/commits#compare-two-commits) for tag releases. Protect the default branch and the **release-signing** environment. Review who can change the workflow, inputs, dependencies and artifacts. Restrict deployment branches and tags, and require approval for releases. Grant `id-token: write` only to the signing job in `.github/workflows/release.yml`. Run it on a private native runner or a public XcodeHomeCloud VM. Use a manual dispatch on the default branch or push a tag at a commit in that branch’s history.
+5. Make [sign-release.swift](../Scripts/sign-release.swift) from a reviewed XcodeHomeCloud revision available to the job. Run it after building the product. Pass the team ID, product path, a new output path and any nested signing targets relative to the product.
+
+```sh
+swift Scripts/sign-release.swift "$TEAM_ID" Build/Example.app Example.zip Contents/Frameworks/Helper.framework
+swift Scripts/sign-release.swift "$TEAM_ID" Build/Tools Tools.zip libexec/tool libexec/libSupport.dylib
+swift Scripts/sign-release.swift "$TEAM_ID" Build/Example.dmg Signed.dmg
+```
+
+The script sends files and relative links within the product. The manager uses its build storage and removes the upload after extracting it to make room for the signed product. Use the actual file path for each nested target. The manager signs nested targets first and preserves entitlements from existing signatures. An app, standalone executable or disk image is itself a target. A plain directory needs explicit targets. The manager submits the result to Apple and returns a ZIP, or a disk image for DMG input. Apps and disk images get stapled tickets. To distribute a disk image, use the signed app from the ZIP to build the image before signing the image. The manager never mounts it.
+
+The manager checks a single-use GitHub OIDC audience bound to the team and package digest. It compares the repository, visibility, workflow, commit, current attempt and running job with GitHub and its own runner assignment. Both the original actor and the person starting a rerun must be allowed. Revoking access during transfer or notarization prevents delivery. The manager passes the API key to notarytool through a private file descriptor. Jobs receive only the product. The existing VM network authorization command remains independent.
+
+These checks govern the signing service. Native jobs under the manager’s macOS account can use installed signing identities independently of the service. Run only trusted native jobs on that Mac and keep its public VM limit at zero.
 
 ## Archive a private iOS app for TestFlight
 

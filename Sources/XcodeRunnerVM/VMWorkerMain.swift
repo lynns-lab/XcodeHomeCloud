@@ -29,7 +29,12 @@ import XcodeRunnerHostProtocol
                 let image = try VMImage(root: root)
                 try await image.withGuest { wire, listener in
                     guard let guest = listener.guest else { throw HostSettingsError("Missing VM preflight.") }
-                    listener.onStart = { FileHandle.standardOutput.write(Data([1])) }
+                    let signing = try VMWire(STDOUT_FILENO)
+                    listener.onStart = {
+                        if (try? FileHandle.standardOutput.write(contentsOf: Data([1]))) != nil {
+                            listener.enableSigning(signing)
+                        }
+                    }
                     try await listener.pauseWhileWaiting()
                     try await control.send(VMReport(usage: guest.preflight, macOS: guest.macOS, xcode: guest.xcode, iOSRuntimes: guest.iOSRuntimes))
                     while control.isWaiting {

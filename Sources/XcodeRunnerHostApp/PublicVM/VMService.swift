@@ -543,6 +543,14 @@ extension VMImage {
                             let result: (any Error)?
                             do {
                                 try await listener.resumeForJob()
+                                async let _: Void = { @MainActor in
+                                    while !listener.workerStarted {
+                                        if Task.isCancelled { return }
+                                        try? await Task.sleep(for: .milliseconds(250))
+                                    }
+                                    let signing = ReleaseSigning(repository: job.repositoryID, runner: job.runnerID, publicVM: true)
+                                    await signing.serve(listener.signingWire, manager: manager, settings: settings, localVM: pairing)
+                                }()
                                 try await Self.dispatchJob(on: wire, job: job, cacheWire: listener.cacheWire, openCache: { runner in
                                     guard let cache, await cache.hasPublicCache(for: job.repositoryID) else { return nil }
                                     return CompilerJobSession { run in

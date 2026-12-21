@@ -103,41 +103,12 @@ package struct VMNetworkPolicy: Codable, Sendable {
 
     #if arch(arm64)
     package func authorize(_ token: String, signing: Bool, repositoryID: Int, audience: String, keys: Data, now: Date) throws -> VMEgress.Access {
-        struct Header: Decodable { let alg, kid: String }
-        struct Keys: Decodable {
-            struct Key: Decodable { let kty, kid, alg, n, e: String }
-            let keys: [Key]
-        }
-        struct Claims: Decodable {
-            let iss, aud, repository, repository_id, repository_owner_id, repository_visibility: String
-            let event_name, ref, workflow_ref, workflow_sha, sha, runner_environment: String
-            let job_workflow_ref, environment: String?
-            let exp, nbf: Double
-        }
         let denied = HostSettingsError("GitHub did not attest the configured release workflow for this VM.")
-        func decode(_ value: some StringProtocol) throws -> Data {
-            var base64 = value.replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
-            base64 += String(repeating: "=", count: (4 - base64.utf8.count % 4) % 4)
-            guard let bytes = Data(base64Encoded: base64) else { throw denied }
-            return bytes
-        }
-        let parts = token.split(separator: ".", omittingEmptySubsequences: false)
-        guard let release, parts.count == 3 else { throw denied }
-        let decoder = JSONDecoder()
-        let header = try decoder.decode(Header.self, from: decode(parts[0]))
-        guard header.alg == "RS256", let key = try decoder.decode(Keys.self, from: keys).keys.first(where: {
-            $0.kty == "RSA" && $0.alg == "RS256" && $0.kid == header.kid
-        }) else { throw denied }
-        let verifier = try _RSA.Signing.PublicKey(n: decode(key.n), e: decode(key.e))
-        let signature = try _RSA.Signing.RSASignature(rawRepresentation: decode(parts[2]))
-        guard verifier.isValidSignature(signature, for: Data(parts.prefix(2).joined(separator: ".").utf8),
-                                        padding: .insecurePKCS1v1_5) else { throw denied }
-        let claims = try decoder.decode(Claims.self, from: decode(parts[1]))
+        guard let release else { throw denied }
+        let claims = try ReleaseClaims.verify(token, audience: audience, keys: keys, now: now)
         let ref = "refs/heads/" + release.branch
         let workflow = "\(claims.repository)/.github/workflows/\(release.workflow)@\(ref)"
-        guard claims.iss == "https://token.actions.githubusercontent.com", claims.aud == audience,
-              claims.nbf <= now.timeIntervalSince1970, now.timeIntervalSince1970 < claims.exp,
-              claims.repository_id == String(repositoryID), claims.repository_owner_id == String(ownerID),
+        guard claims.repository_id == String(repositoryID), claims.repository_owner_id == String(ownerID),
               claims.repository_visibility == "public", claims.runner_environment == "self-hosted",
               claims.event_name == "workflow_dispatch", claims.ref.utf8.elementsEqual(ref.utf8),
               claims.workflow_ref.utf8.elementsEqual(workflow.utf8),
@@ -147,6 +118,44 @@ package struct VMNetworkPolicy: Codable, Sendable {
         return signing ? .sign : .publish
     }
     #endif
+}
+
+package struct ReleaseClaims: Decodable, Sendable {
+    package let iss, aud, repository, repository_id, repository_owner_id, repository_visibility: String
+    package let event_name, ref, workflow_ref, workflow_sha, sha, runner_environment: String
+    package let job_workflow_ref, environment: String?
+    package let exp, nbf: Double
+    package let run_id, run_attempt, actor_id: String?
+
+    package static func verify(_ token: String, audience: String, keys: Data, now: Date) throws -> Self {
+        struct Header: Decodable { let alg, kid: String }
+        struct Keys: Decodable {
+            struct Key: Decodable { let kty, kid, alg, n, e: String }
+            let keys: [Key]
+        }
+        let denied = HostSettingsError("GitHub did not attest the configured release workflow for this VM.")
+        func decode(_ value: some StringProtocol) throws -> Data {
+            var base64 = value.replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
+            base64 += String(repeating: "=", count: (4 - base64.utf8.count % 4) % 4)
+            guard let bytes = Data(base64Encoded: base64) else { throw denied }
+            return bytes
+        }
+        let parts = token.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 3 else { throw denied }
+        let decoder = JSONDecoder()
+        let header = try decoder.decode(Header.self, from: decode(parts[0]))
+        guard header.alg == "RS256", let key = try decoder.decode(Keys.self, from: keys).keys.first(where: {
+            $0.kty == "RSA" && $0.alg == "RS256" && $0.kid == header.kid
+        }) else { throw denied }
+        let verifier = try _RSA.Signing.PublicKey(n: decode(key.n), e: decode(key.e))
+        let signature = try _RSA.Signing.RSASignature(rawRepresentation: decode(parts[2]))
+        guard verifier.isValidSignature(signature, for: Data(parts.prefix(2).joined(separator: ".").utf8),
+                                        padding: .insecurePKCS1v1_5) else { throw denied }
+        let claims = try decoder.decode(Self.self, from: decode(parts[1]))
+        guard claims.iss == "https://token.actions.githubusercontent.com", claims.aud == audience,
+              claims.nbf <= now.timeIntervalSince1970, now.timeIntervalSince1970 < claims.exp else { throw denied }
+        return claims
+    }
 }
 
 /// No network adapter is present in a job VM. Parse CONNECT on the physical Mac, even if a guest bypasses its proxy.

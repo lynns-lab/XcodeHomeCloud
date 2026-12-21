@@ -6040,6 +6040,11 @@ struct HostPairingTests {
         draft.keyID = "TESTKEY"
         draft.issuer = UUID().uuidString
         draft.apiKey = Data(key.pemRepresentation.utf8)
+        await #expect(throws: (any Error).self) { try await model.keychain.save(draft.request(), using: model) }
+        #expect(store.writeCount == 0)
+        try host.management.allowKeyAdministration(true, for: shown.id)
+        let different = HostPairing(id: shown.id, name: shown.name, key: Data(repeating: 9, count: 32))
+        #expect(!host.management.mayManageKeys(different))
         try await model.keychain.save(draft.request(), using: model)
         let reply = try await model.manager.releaseKeys(.list)
         let entry = try #require(reply.keys.first)
@@ -6063,6 +6068,9 @@ struct HostPairingTests {
         _ = try await manager.releaseKeys(.edit(id: entry.id, revision: entry.revision, name: "Updated", replacement: nil))
         model.keychain.update(model.manager, visible: true, refresh: true)
         try await waitUntil { model.environmentTitle == "Updated" }
+        try host.management.allowKeyAdministration(false, for: shown.id)
+        await #expect(throws: (any Error).self) { try await model.manager.releaseKeys(.list) }
+        await #expect(throws: (any Error).self) { try await model.manager.releaseKeys(.identities) }
         #expect(model.keychain.changeError != nil)
     }
 

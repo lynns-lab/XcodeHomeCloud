@@ -290,6 +290,12 @@ final class GitHubJobDispatch {
         intakes[intake.repository] = nil
     }
 
+    func owns(repository: Int, runner: Int, mac: UUID) -> Bool {
+        active.contains { slot, job in
+            slot.mac == mac && job.repository == repository && job.runner == runner && job.delivered && !job.completed
+        }
+    }
+
     private func runningCount(for id: Int) -> Int {
         active.values.count { $0.repository == id && !$0.completed }
     }

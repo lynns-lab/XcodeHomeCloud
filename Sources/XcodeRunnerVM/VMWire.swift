@@ -1,10 +1,26 @@
-#if arch(arm64)
 import CompilerCacheKit
 import Darwin
 import Foundation
 import Virtualization
 import XcodeRunnerHostProtocol
 
+package struct SigningFrame: Codable, Sendable {
+    package var team: String?
+    package var digest: String?
+    package var challenge: String?
+    package var token: String?
+    package var bytes: Data?
+    package var error: String?
+    package var done: Bool?
+    package init(challenge: String? = nil, bytes: Data? = nil, error: String? = nil, done: Bool? = nil) {
+        self.challenge = challenge
+        self.bytes = bytes
+        self.error = error
+        self.done = done
+    }
+}
+
+#if arch(arm64)
 package enum VMTask: Codable, Sendable {
     case sealCache, writeMarkers, checkIsolation
     case run(jit: String, cache: Bool? = nil)
@@ -54,6 +70,8 @@ package struct VMReport: Codable, Sendable {
     package var supportsReleaseRoutes: Bool?
 }
 
+#endif
+
 /// The guest gets one job after preflight. No path, executable or physical Mac operation is selected by the guest.
 package struct VMWire: Sendable {
     package static let clock: UInt32 = 7402
@@ -61,6 +79,7 @@ package struct VMWire: Sendable {
     package static let worker: UInt32 = 7405
     static let authorization: UInt32 = 7406
     static let compiler: UInt32 = 7407
+    static let signing: UInt32 = 7408
     static let appleBase: UInt32 = 7410
     package let fd: Int32
 
@@ -151,12 +170,64 @@ package struct VMWire: Sendable {
     }
 }
 
+#if arch(arm64)
 @MainActor package final class VMListener: NSObject, @MainActor VZVirtioSocketListenerDelegate {
     private let listener = VZVirtioSocketListener()
     package private(set) var guest: VMGuestInfo?
     private var clock: VZVirtioSocketConnection?
     private var control: VZVirtioSocketConnection?
     private var compiler: VZVirtioSocketConnection?
+    private var signing: VZVirtioSocketConnection?
+    private var supervisor: VMWire?
+
+    // The supervisor has already received the one-byte start marker on this socket.
+    func enableSigning(_ host: VMWire) { supervisor = host }
+
+    private func relaySigning(_ connection: VZVirtioSocketConnection, to host: VMWire) async {
+        defer {
+            if signing === connection { signing = nil }
+            connection.close()
+        }
+        guard let guest = try? VMWire(connection.fileDescriptor) else { return }
+        do {
+            try await Self.relaySigning(from: guest, to: host) { self.signing = nil }
+        } catch {
+            supervisor = nil
+            shutdown(host.fd, SHUT_RDWR)
+        }
+    }
+
+    package static func relaySigning(from guest: VMWire, to host: VMWire, finished: () -> Void) async throws {
+        // One guest connection per product, one supervisor socket per job. End an
+        // interrupted request before accepting the next product on this job.
+        func cancelRequest() async throws {
+            try await host.send(SigningFrame(done: true))
+            let reply = try await host.receive(SigningFrame.self, timeout: .seconds(120), limit: VMWire.cacheLimit)
+            guard reply.done == true else { throw HostSettingsError("The signing request did not end.") }
+        }
+        var started = false
+        while !Task.isCancelled {
+            let request: SigningFrame
+            do { request = try await guest.receive(SigningFrame.self, timeout: .seconds(120), limit: VMWire.cacheLimit) }
+            catch {
+                if started { try await cancelRequest() }
+                return
+            }
+            try await host.send(request, limit: VMWire.cacheLimit)
+            started = true
+            let reply = try await host.receive(SigningFrame.self, timeout: nil, limit: VMWire.cacheLimit)
+            if reply.done == true {
+                finished()
+                try? await guest.send(reply, limit: VMWire.cacheLimit)
+                return
+            }
+            do { try await guest.send(reply, limit: VMWire.cacheLimit) }
+            catch {
+                try await cancelRequest()
+                return
+            }
+        }
+    }
 
     /// A partial cache frame must never consume a byte of the job's status or JIT configuration.
     func relayCompiler(to host: VMWire) async {
@@ -241,6 +312,7 @@ package struct VMWire: Sendable {
             device.setSocketListener(listener, forPort: VMWire.worker)
             device.setSocketListener(listener, forPort: VMWire.authorization)
             device.setSocketListener(listener, forPort: VMWire.compiler)
+            device.setSocketListener(listener, forPort: VMWire.signing)
         }
         listener.delegate = self
         device.setSocketListener(listener, forPort: VMWire.clock)
@@ -269,6 +341,10 @@ package struct VMWire: Sendable {
             workerStarted = true
             onStart?()
             Task { @MainActor in connection.close() }
+        case VMWire.signing:
+            guard workerStarted, signing == nil, let supervisor else { return false }
+            signing = connection
+            Task { await relaySigning(connection, to: supervisor) }
         case VMWire.authorization:
             guard let release else { return false }
             self.release = nil

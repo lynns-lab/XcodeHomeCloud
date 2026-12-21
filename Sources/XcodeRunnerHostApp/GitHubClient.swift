@@ -4,6 +4,7 @@ import Subprocess
 import XcodeRunnerGitHub
 import XcodeRunnerHostProtocol
 import XcodeRunnerHostSupport
+import XcodeRunnerVM
 
 /// An installation of the GitHub App that the signed-in person can reach.
 ///
@@ -385,6 +386,72 @@ struct GitHubClient: Sendable {
             throw GitHubError.missingRunnerDownload
         }
         return GitHubRunnerDownload(filename: asset.name, downloadURL: asset.browserDownloadURL, sha256Checksum: checksum)
+    }
+
+    func checkSigningRun(_ claims: ReleaseClaims, repository: GitHubRepository, owner: Int, runner: Int,
+                         policy: AutomaticSigning, accessToken: String) async throws {
+        struct Repository: Decodable {
+            struct Owner: Decodable { let id: Int }
+            let id: Int
+            let full_name, visibility, default_branch: String
+            let owner: Owner
+        }
+        struct Run: Decodable {
+            struct Source: Decodable { let id: Int }
+            let id: Int64
+            let run_attempt: Int
+            let head_sha, status, path, event: String
+            let head_repository: Source?
+            let actor, triggering_actor: SigningUser
+        }
+        struct Job: Decodable { let runner_id: Int?; let status: String }
+        struct Jobs: Decodable { let jobs: [Job] }
+        struct Comparison: Decodable { let status: String }
+        let denied = HostSettingsError("GitHub did not confirm an allowed release, actor and rerun actor for this job.")
+        let workflow = ".github/workflows/release.yml"
+        let reference = "\(repository.fullName)/\(workflow)@\(claims.ref)"
+        guard claims.repository_id == String(repository.id), claims.repository == repository.fullName,
+              claims.repository_owner_id == String(owner), claims.repository_visibility == repository.visibility,
+              claims.runner_environment == "self-hosted", claims.environment == "release-signing",
+              claims.workflow_ref.utf8.elementsEqual(reference.utf8),
+              claims.job_workflow_ref?.utf8.elementsEqual(reference.utf8) != false,
+              claims.sha == claims.workflow_sha,
+              let runID = claims.run_id.flatMap(Int64.init), let attempt = claims.run_attempt.flatMap(Int.init) else { throw denied }
+        let root = "repositories/\(repository.id)"
+        let path = "\(root)/actions/runs/\(runID)"
+        let fresh = URLRequest.CachePolicy.reloadIgnoringLocalAndRemoteCacheData
+        let current: Repository = try await api(path: root, accessToken: accessToken, cachePolicy: fresh)
+        guard current.id == repository.id, current.owner.id == owner, current.full_name == repository.fullName,
+              current.visibility == repository.visibility else { throw denied }
+        let run: Run = try await api(path: path, accessToken: accessToken, cachePolicy: fresh)
+        guard run.id == runID, run.run_attempt == attempt, run.status == "in_progress", run.path == workflow,
+              run.head_repository?.id == repository.id, run.head_sha == claims.sha, run.event == claims.event_name,
+              claims.actor_id == String(run.actor.id), policy.permits(actor: run.actor, triggeringActor: run.triggering_actor)
+        else { throw denied }
+        let branch = "refs/heads/" + current.default_branch
+        switch run.event {
+        case "workflow_dispatch" where claims.ref.utf8.elementsEqual(branch.utf8): break
+        case "push" where claims.ref.hasPrefix("refs/tags/"):
+            let comparison: Comparison = try await api(path: "\(root)/compare/\(run.head_sha)...\(branch)",
+                                                       accessToken: accessToken, cachePolicy: fresh)
+            guard ["ahead", "identical"].contains(comparison.status) else { throw denied }
+        default: throw denied
+        }
+        let jobs: [Job] = try await pages(path: "\(path)/attempts/\(attempt)/jobs", accessToken: accessToken, cachePolicy: fresh) {
+            try JSONDecoder().decode(Jobs.self, from: $0).jobs
+        }
+        guard jobs.contains(where: { $0.runner_id == runner && $0.status == "in_progress" }) else { throw denied }
+    }
+
+    func signingUser(_ login: String, accessToken: String) async throws -> SigningUser {
+        let name = login.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty, name.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-" || $0 == "_") }) else {
+            throw HostSettingsError("Enter a GitHub username.")
+        }
+        let user: SigningUser = try await api(path: "users/\(name)", accessToken: accessToken,
+                                              cachePolicy: .reloadIgnoringLocalAndRemoteCacheData)
+        guard user.login.caseInsensitiveCompare(name) == .orderedSame else { throw GitHubError.invalidResponse }
+        return user
     }
 
     func currentAccount(accessToken: String) async throws -> GitHubAccount {
