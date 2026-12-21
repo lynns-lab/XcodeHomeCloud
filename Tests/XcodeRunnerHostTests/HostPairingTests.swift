@@ -4347,6 +4347,114 @@ struct HostPairingTests {
         #expect(!host.github.reservations.contains(folder.directory.url))
     }
 
+    @Test(arguments: [false, true])
+    func nativeHandoffTimeoutReleasesTheClaim(waitingForCompletion: Bool) async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let runner = managedMac(at: root)
+        try await runner.pool.configureHosted(.init(maximumConcurrentJobs: 1))
+        let folder = try nativeFolder(at: root, repository: 1)
+        let manager = HostPairing(id: UUID(), name: "Manager", key: Data(repeating: 7, count: 32))
+        let slot = NativeRunnerSlot(service: UUID(), workload: .simulator, number: 0, manager: manager, folders: [1: folder])
+        let key = try manager.managerKey
+        let waiting = Mutex(false)
+        let (server, endpoint) = try await listener(key: key) { request, reply, next in
+            guard case .nativeReady = request else { throw HostLinkError.unexpectedReply }
+            try await reply(.prepareNative(1))
+            guard case .nativePrepared(let target) = try await next() else { throw HostLinkError.unexpectedReply }
+            #expect(target == folder.target)
+            if waitingForCompletion {
+                let job = GitHubRunnerJob(id: UUID(), repositoryID: 1, repository: "owner/Project", runnerID: 9, jit: "one-job", policy: nil)
+                try await reply(.runnerJob(job))
+                guard case .runnerReceived(job.id) = try await next() else { throw HostLinkError.unexpectedReply }
+            }
+            waiting.withLock { $0 = true }
+            try await Task.sleep(for: .seconds(3))
+            waiting.withLock { $0 = false }
+            try await reply(.refused("The runner was still waiting"))
+        }
+        defer { server.cancel() }
+        var failures: [URL: NativeRunnerFolder.Failure] = [:]
+        do {
+            _ = try await HostLink.exchange(with: endpoint, key: key, identity: "listener") { link in
+                try await slot.receive(over: link, timeout: .milliseconds(300)) { id in
+                    let target = try await slot.claim(id, on: runner)
+                    #expect(try await runner.pool.status()?.freeSlots == 0)
+                    #expect(runner.github.reservations.contains(folder.directory.url))
+                    return target
+                }
+            }
+            Issue.record("An incomplete handoff started a runner")
+        } catch {
+            #expect(error as? HostLinkError == .timedOut)
+            slot.release(on: runner, after: error, failures: &failures)
+        }
+        #expect(waiting.withLock { $0 })
+        #expect(!runner.github.reservations.contains(folder.directory.url))
+        let status = try await runner.pool.status()
+        #expect(status?.freeSlots == 1)
+        #expect(NativeRunnerSlot.choices([folder], status: status, failures: failures).isEmpty)
+        let direct = try #require(try await runner.pool.reserveAvailableSlot())
+        try await direct.withDescriptor { _ in }
+    }
+
+    enum NativeRunnerExit: CaseIterable { case unused, ranJob, withdrawn, cancelled }
+
+    @Test(arguments: NativeRunnerExit.allCases)
+    func nativeRunnerExitRequiresAnObservedWorker(_ exit: NativeRunnerExit) async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let host = managedMac(at: root)
+        try await host.pool.configureHosted(.init(maximumConcurrentJobs: 1))
+        let folder = try nativeFolder(at: root, repository: 1)
+        let slot = NativeRunnerSlot(service: UUID(), workload: .simulator, number: 0, manager: nil, folders: [1: folder])
+        let dispatch = try #require(host.github.native[.simulator])
+        let (intake, transport) = try await publicIntake(1, at: root, runners: [9], assigned: 1)
+        try dispatch.updateLabels([1: folder.labels], for: host.management.hostID)
+        dispatch.open(intake)
+        let job = try await slot.receive(on: host) { _ in }
+        let (launched, start) = AsyncStream<Void>.makeStream()
+        let (running, done) = AsyncStream<Void>.makeStream()
+        var observed = false
+        let run = Task {
+            try await slot.run(withdrawn: { exit == .withdrawn }, worker: { exit == .ranJob }, observed: {
+                observed = true
+                done.finish()
+            }) { _ in
+                start.finish()
+                if exit != .unused { for await _ in running {} }
+            }
+        }
+        defer { run.cancel() }
+        for await _ in launched {}
+        if exit == .cancelled { run.cancel() }
+        var failures: [URL: NativeRunnerFolder.Failure] = [:]
+        do { try await run.value }
+        catch {
+            #expect(exit == .unused || error is CancellationError && exit != .ranJob)
+            _ = slot.recordFailure(error, in: &failures)
+        }
+        #expect(observed == (exit == .ranJob))
+        slot.release(on: host)
+        let failure = failures[folder.directory.url]
+        if exit == .unused {
+            #expect(failure?.message == "The GitHub runner exited while a job was still awaiting pickup. See the runner log.")
+        } else {
+            #expect(failure == nil)
+        }
+        let status = try await host.pool.status()
+        let failedAt = failure?.failedAt ?? .now
+        #expect(NativeRunnerSlot.choices([folder], status: status, failures: failures, now: failedAt.advanced(by: .seconds(59))).isEmpty == (exit == .unused))
+        #expect(NativeRunnerSlot.choices([folder], status: status, failures: failures, now: failedAt.advanced(by: .seconds(60))) == [[1: folder]])
+        try dispatch.receive([], statistics: .init(totalAssignedJobs: 0, totalAvailableJobs: 0), pollID: UUID(), in: intake)
+        try await slot.finish(job, error: failure?.message, on: host) { _ in throw HostLinkError.unexpectedReply }
+        #expect(await transport.requests.last?.httpMethod == "DELETE")
+        await intake.trace.timeline.flush()
+        let log = try String(contentsOf: root.appending(path: "github-job-timeline.jsonl"), encoding: .utf8)
+        let ended = try #require(log.split(separator: "\n").first { $0.contains(job.id.uuidString) && $0.contains("admissionEnded") })
+        #expect(ended.contains(exit == .unused ? #""outcome":"failed""# : #""outcome":"finished""#))
+    }
+
     enum FinishPairing: CaseIterable { case unchanged, removedDuringSend, replacedBeforeFinish }
 
     @Test(arguments: FinishPairing.allCases)

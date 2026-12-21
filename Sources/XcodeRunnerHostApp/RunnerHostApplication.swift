@@ -407,6 +407,18 @@ struct NativeRunnerFolder: Equatable, Sendable {
         reservation = nil
     }
 
+    func release(on host: HostSettingsModel, after error: any Error, failures: inout [URL: NativeRunnerFolder.Failure]) {
+        _ = recordFailure(error, in: &failures)
+        release(on: host)
+    }
+
+    func recordFailure(_ error: any Error, in failures: inout [URL: NativeRunnerFolder.Failure]) -> NativeRunnerFolder.Failure? {
+        guard let selected, !(error is CancellationError) else { return nil }
+        let failure = NativeRunnerFolder.Failure(message: error.localizedDescription, failedAt: .now)
+        failures[selected.directory.url] = failure
+        return failure
+    }
+
     func receive(on host: HostSettingsModel, validate: @escaping @MainActor @Sendable (NativeRunnerFolder) async throws -> Void) async throws -> GitHubRunnerJob {
         let prepare: @MainActor @Sendable (Int) async throws -> RunnerTarget = { id in
             let target = try await self.claim(id, on: host)
@@ -422,14 +434,18 @@ struct NativeRunnerFolder: Equatable, Sendable {
         return try await host.github.native[offer.workload]!.offer(location, pinned: nil, native: offer, prepare: prepare) { _ in }
     }
 
-    func receive(over link: HostLink.Exchange, prepare: @MainActor (Int) async throws -> RunnerTarget) async throws -> GitHubRunnerJob {
+    func receive(over link: HostLink.Exchange, timeout: Duration = PairedMacs.changeTimeout,
+                 prepare: @MainActor (Int) async throws -> RunnerTarget) async throws -> GitHubRunnerJob {
         try await link.send(.nativeReady(offer))
         guard case .prepareNative(let repository) = try await link.receive() else { throw HostLinkError.unexpectedReply }
-        try await link.send(.nativePrepared(try await prepare(repository)))
-        guard case .runnerJob(let job) = try await link.receive() else { throw HostLinkError.unexpectedReply }
-        try await link.send(.runnerReceived(job.id))
-        guard case .completed = try await link.receive() else { throw HostLinkError.unexpectedReply }
-        return job
+        let target = try await prepare(repository)
+        return try await HostLink.within(timeout) {
+            try await link.send(.nativePrepared(target))
+            guard case .runnerJob(let job) = try await link.receive() else { throw HostLinkError.unexpectedReply }
+            try await link.send(.runnerReceived(job.id))
+            guard case .completed = try await link.receive() else { throw HostLinkError.unexpectedReply }
+            return job
+        }
     }
 
     func run(withdrawn: @escaping @MainActor () -> Bool,
@@ -448,10 +464,15 @@ struct NativeRunnerFolder: Equatable, Sendable {
                                 observed: @escaping @MainActor () -> Void,
                                 launch: @escaping @MainActor () async throws -> Void) async throws {
         let process = Task { try await launch() }
+        var started = false
         let monitor = Task {
             while !Task.isCancelled {
                 do {
-                    if try worker() { observed(); return }
+                    if try worker() {
+                        started = true
+                        observed()
+                        return
+                    }
                     if withdrawn() { process.cancel(); return }
                 } catch {
                     // A process inspection failure cannot establish that the runner is idle.
@@ -462,6 +483,9 @@ struct NativeRunnerFolder: Equatable, Sendable {
         }
         defer { monitor.cancel() }
         try await withTaskCancellationHandler { try await process.value } onCancel: { process.cancel() }
+        if !started && !Task.isCancelled && !withdrawn() {
+            throw HostSettingsError("The GitHub runner exited while a job was still awaiting pickup. See the runner log.")
+        }
     }
 
     func finish(_ job: GitHubRunnerJob, error: String?, on host: HostSettingsModel,
@@ -1116,10 +1140,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
         do {
             job = try await slot.receive(on: settings, validate: validate)
         } catch {
-            if let selected = slot.selected, !(error is CancellationError) {
-                failures[selected.directory.url] = .init(message: error.localizedDescription, failedAt: .now)
-            }
-            slot.release(on: settings)
+            slot.release(on: settings, after: error, failures: &failures)
             return
         }
         guard let folder = slot.selected else { return }
@@ -1164,10 +1185,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
             }
             record(.admissionEnded, .finished)
         } catch {
-            if !(error is CancellationError) && !plan.withdrawn.contains(job.id) {
-                failure = .init(message: error.localizedDescription, failedAt: .now)
-                failures[directory.url] = failure
-            }
+            if !plan.withdrawn.contains(job.id) { failure = slot.recordFailure(error, in: &failures) }
             record(.admissionEnded, failure == nil ? .cancelled : .failed)
         }
         slot.finishing = true
