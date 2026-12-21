@@ -4377,8 +4377,12 @@ struct HostPairingTests {
         #expect(host.macOSStorage?.volumeUUID == jobs.volumeUUID)
         #expect(try Data(contentsOf: previous) == Data("retained".utf8))
         #expect(try Data(contentsOf: original) == Data("original".utf8))
-        try await image.eject()
-        let moved = try await host.installation.prepareStorageForLaunch()
+        let wrongDisk = HostInstallation.Storage(directory: storage.directory, volumeUUID: UUID().uuidString)
+        await #expect(throws: HostInstallation.ConfigurationError.self) { try await XcodeJobImage(storage: wrongDisk).eject() }
+        try await RemoteOperations.requireStorage(jobs)
+        let moved = try await host.installation.waitForStorageForLaunch(beforeMigration: { active in
+            try await XcodeJobImage(storage: active).eject()
+        }, onUnavailable: { error in Issue.record(error) })
         let copy = XcodeJobImage(storage: moved)
         defer {
             do { try await copy.eject() }

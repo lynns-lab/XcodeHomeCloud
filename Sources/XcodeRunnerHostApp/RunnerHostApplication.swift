@@ -774,12 +774,10 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
     private func waitForStorageForLaunch() async throws -> HostInstallation.Storage {
         startStorageWarning()
         defer { storageWarning?.cancel() }
-        // A previous process may have exited before the disk was ejected.
-        if let requested = try installation.requestedStorageDirectory(), let active = try installation.storage(),
-           requested.path != active.directory.path {
+        return try await installation.waitForStorageForLaunch(beforeMigration: { active in
+            // A previous process may have exited before the disk was ejected.
             try await XcodeJobImage(storage: active).eject()
-        }
-        return try await installation.waitForStorageForLaunch(onRetry: { @MainActor in
+        }, onRetry: { @MainActor in
             self.startStorageWarning()
         }) { @MainActor error in
             self.storageWarning?.cancel()

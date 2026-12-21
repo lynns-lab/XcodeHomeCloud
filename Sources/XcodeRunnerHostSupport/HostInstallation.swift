@@ -203,7 +203,27 @@ package struct HostInstallation: Sendable {
         /// Runner installations, unless the path contains whitespace. See `HostInstallation.runnersRoot(for:)`.
         package var runnersDirectory: URL { directory.appending(path: "Runners") }
 
+        package static let jobImageAttribute = "com.xcodehomerunner.job-image"
+
+        package func hasJobImage() throws -> Bool {
+            var info = stat()
+            if lstat(macOSJobImage.path, &info) != 0 {
+                if errno == ENOENT { return false }
+                throw POSIXError(.init(rawValue: errno) ?? .EIO)
+            }
+            guard info.st_mode & S_IFMT == S_IFREG else { return false }
+            if getxattr(macOSJobImage.path, Self.jobImageAttribute, nil, 0, 0, XATTR_NOFOLLOW) < 0 {
+                if errno == ENOATTR || errno == ENOTSUP { return false }
+                throw POSIXError(.init(rawValue: errno) ?? .EIO)
+            }
+            guard info.st_uid == geteuid(), info.st_mode & 0o022 == 0 else {
+                throw ConfigurationError.unsafeStorage("Expected a private disk image at \(macOSJobImage.path).")
+            }
+            return true
+        }
+
         package func requireFreeJobMount() throws {
+            try Self.requireProtectedAncestors(of: directory)
             var info = stat()
             if lstat(macOSJobMount.path, &info) != 0 {
                 if errno == ENOENT { return }
@@ -254,7 +274,12 @@ package struct HostInstallation: Sendable {
                   let uuid = identity else {
                 throw ConfigurationError.unsafeStorage("Choose a local APFS volume with ownership enabled.")
             }
-            // Another account must not be able to replace the selected folder between jobs.
+            try requireProtectedAncestors(of: existing)
+            return uuid
+        }
+
+        // Another account must not be able to replace the selected folder between jobs.
+        private static func requireProtectedAncestors(of existing: URL) throws {
             var parent = existing.resolvingSymlinksInPath()
             while parent.path != "/" {
                 var attributes = stat()
@@ -265,7 +290,6 @@ package struct HostInstallation: Sendable {
                 }
                 parent.deleteLastPathComponent()
             }
-            return uuid
         }
 
         package func checkVolumeIfUsed(by paths: [URL]) throws {

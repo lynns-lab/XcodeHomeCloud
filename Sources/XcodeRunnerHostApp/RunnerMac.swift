@@ -88,33 +88,21 @@ struct XcodeJobImage: Sendable {
     private var mount: URL { storage.macOSJobMount }
     var jobs: URL { mount.appending(path: "Jobs") }
 
-    // Only resize and mount images created by this service, even if Build already contained a file with this name.
-    private static let attribute = "com.xcodehomerunner.job-image"
-
-    private func existing() throws -> Bool {
-        var info = stat()
-        if lstat(image.path, &info) != 0 {
-            if errno == ENOENT { return false }
-            throw POSIXError(.init(rawValue: errno) ?? .EIO)
-        }
-        guard info.st_mode & S_IFMT == S_IFREG, info.st_uid == geteuid(), info.st_mode & 0o022 == 0,
-              getxattr(image.path, Self.attribute, nil, 0, 0, XATTR_NOFOLLOW) >= 0 else {
-            throw HostSettingsError("Expected a private disk image at \(image.path).")
-        }
-        return true
-    }
-
     static func isExternal(_ folder: URL) throws -> Bool {
         try folder.resourceValues(forKeys: [.volumeIsInternalKey]).volumeIsInternal == false
     }
 
     @concurrent
     func prepare(createIfNeeded: Bool, isExternal: @Sendable (URL) throws -> Bool = Self.isExternal) async throws -> HostInstallation.Storage? {
-        let exists = try existing()
+        let exists = try storage.hasJobImage()
         guard try exists || (createIfNeeded && isExternal(storage.buildDirectory)) else { return nil }
         try await RemoteOperations.requireStorage(storage)
-        if try await !isMounted() {
+        let attached = exists ? try await isMounted() : false
+        if !attached {
             try storage.requireFreeJobMount()
+            if !exists, FileManager.default.fileExists(atPath: image.path) {
+                throw HostSettingsError("Another file occupies \(image.path).")
+            }
             let volume = try storage.buildDirectory.resourceValues(forKeys: [.volumeTotalCapacityKey])
             guard let capacity = volume.volumeTotalCapacity else { throw POSIXError(.EIO) }
             if exists {
@@ -128,13 +116,25 @@ struct XcodeJobImage: Sendable {
                 try await create(capacity: capacity)
             }
             try Task.checkCancellation()
-            try await diskutil(["image", "attach", "--nobrowse", "--mountOptions", "owners", "--mountPoint", mount.path, image.path])
-            guard try await isMounted() else { throw HostSettingsError("Could not mount \(image.path) at \(mount.path).") }
+            try storage.checkSelectedVolume()
         }
-        let uuid = try HostInstallation.Storage.protectedVolume(containing: jobs)
-        let result = HostInstallation.Storage(directory: jobs, volumeUUID: uuid)
-        try result.prepare(creatingParent: false)
-        return result
+        do {
+            if !attached {
+                try await diskutil(["image", "attach", "--nobrowse", "--mountOptions", "owners", "--mountPoint", mount.path, image.path])
+                guard try await isMounted() else { throw HostSettingsError("Could not mount \(image.path) at \(mount.path).") }
+            }
+            let uuid = try HostInstallation.Storage.protectedVolume(containing: jobs)
+            let result = HostInstallation.Storage(directory: jobs, volumeUUID: uuid)
+            try result.prepare(creatingParent: false)
+            return result
+        } catch {
+            let original = error
+            if !attached {
+                do { try await Task { try await eject() }.value }
+                catch { throw HostSettingsError("\(original.localizedDescription) Could not eject \(mount.path): \(error.localizedDescription)") }
+            }
+            throw original
+        }
     }
 
     private func create(capacity: Int) async throws {
@@ -150,7 +150,7 @@ struct XcodeJobImage: Sendable {
                                       attributes: [.posixPermissions: 0o700])
             try await diskutil(["image", "create", "from", "--volumeName", "XcodeHomeRunner", "--format", "ASIF", source.path, staged.path])
             try await diskutil(["image", "resize", "--size", String(capacity), staged.path])
-            guard setxattr(staged.path, Self.attribute, nil, 0, 0, XATTR_NOFOLLOW) == 0 else {
+            guard setxattr(staged.path, HostInstallation.Storage.jobImageAttribute, nil, 0, 0, XATTR_NOFOLLOW) == 0 else {
                 throw POSIXError(.init(rawValue: errno) ?? .EIO)
             }
             try Task.checkCancellation()
@@ -199,7 +199,8 @@ struct XcodeJobImage: Sendable {
     }
 
     @concurrent func eject() async throws {
-        guard try await isMounted(), try existing() else { return }
+        try storage.checkSelectedVolume()
+        guard try storage.hasJobImage(), try await isMounted() else { return }
         try await diskutil(["eject", mount.path])
     }
 
