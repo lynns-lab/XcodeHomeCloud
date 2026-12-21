@@ -587,7 +587,7 @@ final class HostSettingsModel {
     var runsFromManager: [UUID: HostRun] = [:]
     var archivesFromManager = 0
     let repositoryStore: (Int) -> any SecretStore
-    @ObservationIgnored var signingStorage = SigningStorage()
+    @ObservationIgnored var signingRequests = 0
     @ObservationIgnored lazy var releaseKeys = ReleaseKeychain(store: KeychainSecretStore.releaseKeys(hostRoot: installation.hostRoot))
     @ObservationIgnored lazy var distribution = DistributionManager(root: installation.hostRoot.appending(path: "Distribution"), service: LocalDistributionService(settings: self))
 
@@ -608,7 +608,7 @@ final class HostSettingsModel {
         for run in report.runs where !submitted.contains(run.id) { work.include(run) }
         for run in report.distributions ?? [] { work.include(run) }
         work.archives += distribution.preparingArchiveCount()
-        work.signingRequests = signingStorage.activeCount
+        work.signingRequests = signingRequests
         work.githubJobs = githubJobs
         work.vmJobs = vmControls?.activeSlots.count ?? 0
         let relay = report.runs.contains { $0.runnerID != nil } ? " This includes work on managed runners." : ""

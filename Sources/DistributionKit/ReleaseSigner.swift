@@ -5,7 +5,7 @@ import XcodeRunnerHostProtocol
 import XcodeRunnerHostSupport
 
 package enum ReleaseSigningStep: Equatable, Sendable {
-    case sign(diskImage: Bool), notarize, repackage
+    case sign, notarize, repackage
 }
 
 /// Only file contents and relative names cross the job boundary. The manager never
@@ -146,7 +146,7 @@ struct ReleaseSigner {
         try FileManager.default.removeItem(at: input)
         let image = product.url.pathExtension.lowercased() == "dmg"
         let app = product.url.pathExtension.lowercased() == "app"
-        try await before(.sign(diskImage: image))
+        try await before(.sign)
         for target in product.targets {
             if try target.resourceValues(forKeys: [.isDirectoryKey]).isDirectory == true {
                 let bundle = Bundle(url: target)

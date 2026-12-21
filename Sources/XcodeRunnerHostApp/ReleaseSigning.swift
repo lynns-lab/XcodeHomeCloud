@@ -5,28 +5,6 @@ import XcodeRunnerHostProtocol
 import XcodeRunnerHostSupport
 import XcodeRunnerVM
 
-/// The upload is removed before packaging, so only the next copy needs space.
-struct SigningStorage {
-    private var pending: [UUID: Int64] = [:]
-    var activeCount: Int { pending.count }
-
-    mutating func begin() -> UUID {
-        let id = UUID()
-        pending[id] = 0
-        return id
-    }
-
-    mutating func reserve(_ id: UUID, bytes: Int, free: Int64) throws {
-        let others = pending.reduce(0) { $0 + ($1.key == id ? 0 : $1.value) }
-        guard bytes == 0 || bytes <= free - others else {
-            throw HostSettingsError("Not enough room for the release package on the manager’s build volume.")
-        }
-        pending[id] = Int64(bytes)
-    }
-
-    mutating func release(_ id: UUID) { pending[id] = nil }
-}
-
 /// One request per connection. Only the enrolled job's runner opens the connection to the manager.
 struct ReleaseSigning: Sendable {
     let repository: Int
@@ -77,18 +55,14 @@ struct ReleaseSigning: Sendable {
             }
             try await authorize()
             let endActivity = host.beginActivity()
-            let reservation = host.signingStorage.begin()
+            host.signingRequests += 1
             defer {
-                host.signingStorage.release(reservation)
+                host.signingRequests -= 1
                 endActivity()
             }
             try await host.operations.withArchiveWorkspace { root, lease in
                 let input = root.appending(path: "request")
-                let size = try await Self.upload(input, expected: digest, send: send, receive: receive) { size, incoming in
-                    try await checkAccess()
-                    try host.signingStorage.reserve(reservation, bytes: size + incoming,
-                                                    free: CacheVolume.read(root).available - Int64(incoming))
-                }
+                try await Self.upload(input, expected: digest, send: send, receive: receive, checkAccess: checkAccess)
                 try await authorize()
                 // Both the periodic liveness check and stage changes can request an
                 // acknowledgement. Share the in-flight round trip on this ordered stream.
@@ -106,14 +80,11 @@ struct ReleaseSigning: Sendable {
                 }
                 let output = try await Self.whileAssigned(confirm) {
                     try await registry.sign(input, with: key, in: root, lease: lease) { step in
-                        let needsZip = step == .sign(diskImage: false) || step == .repackage
-                        try host.signingStorage.reserve(reservation, bytes: needsZip ? size : 0, free: CacheVolume.read(root).available)
                         try await confirm()
                         if step == .notarize { try await authorize() }
                         else { try await checkAccess() }
                     }
                 }
-                try host.signingStorage.reserve(reservation, bytes: 0, free: 0)
                 try await authorize()
                 try await Self.download(output, send: send, receive: receive, checkAccess: checkAccess)
             }
@@ -142,18 +113,23 @@ struct ReleaseSigning: Sendable {
     }
 
     private static func upload(_ file: URL, expected: String, send: Send, receive: Receive,
-                               reserve: @MainActor @Sendable (Int, Int) async throws -> Void) async throws -> Int {
+                               checkAccess: @MainActor @Sendable () async throws -> Void) async throws {
         guard FileManager.default.createFile(atPath: file.path, contents: nil) else { throw HostLinkError.rejected }
         let handle = try FileHandle(forWritingTo: file)
         defer { try? handle.close() }
         var digest = SHA256()
-        var total = 0
+        var total: Int64 = 0
         while true {
             try await send(SigningFrame())
             let frame = try await receive()
             guard let bytes = frame.bytes else { throw HostLinkError.unexpectedReply }
-            try await reserve(total, bytes.count)
-            total += bytes.count
+            try await checkAccess()
+            // Leave room to unpack the uncompressed stream. Concurrent jobs and
+            // filesystem allocation are reflected in the actual available space.
+            total += Int64(bytes.count)
+            guard try CacheVolume.read(file).available - Int64(bytes.count) >= total else {
+                throw HostSettingsError("Not enough room for the release package on the manager’s build volume.")
+            }
             if bytes.isEmpty { break }
             digest.update(data: bytes)
             try handle.write(contentsOf: bytes)
@@ -161,7 +137,6 @@ struct ReleaseSigning: Sendable {
         guard digest.finalize().map({ String(format: "%02x", $0) }).joined() == expected else {
             throw HostSettingsError("The release package changed in transit.")
         }
-        return total
     }
 
     static func download(_ file: URL, send: Send, receive: Receive,

@@ -146,8 +146,9 @@ func release() async throws {
     guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw Failure("GitHub declined the OIDC request.") }
     _ = try exchange(Frame(token: JSONDecoder().decode(Token.self, from: data).value))
     let source = try FileHandle(forReadingFrom: input)
-    defer { try? source.close() }
+    try files.removeItem(at: input)
     while let bytes = try source.read(upToCount: 1024 * 1024), !bytes.isEmpty { _ = try exchange(Frame(bytes: bytes)) }
+    try source.close()
     var frame = try exchange(Frame(bytes: Data()))
     let output = URL(filePath: args[3])
     let pending = output.deletingLastPathComponent().appending(path: UUID().uuidString)

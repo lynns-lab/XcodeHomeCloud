@@ -1137,17 +1137,6 @@ struct DistributionTests {
         await #expect(throws: HostSettingsError.self) { try await registry.signingKey(for: repository, team: "TEAM") }
     }
 
-    @Test func concurrentReleasesReserveSpaceUntilCleanup() throws {
-        var storage = SigningStorage()
-        let first = storage.begin()
-        let second = storage.begin()
-        try storage.reserve(first, bytes: 10, free: 20)
-        try storage.reserve(second, bytes: 10, free: 20)
-        #expect(throws: HostSettingsError.self) { try storage.reserve(second, bytes: 11, free: 20) }
-        storage.release(first)
-        try storage.reserve(second, bytes: 11, free: 20)
-    }
-
     @Test func losingTheRunnerAssignmentCancelsSigning() async throws {
         await #expect(throws: HostLinkError.self) {
             try await ReleaseSigning.whileAssigned({ throw HostLinkError.rejected }) {

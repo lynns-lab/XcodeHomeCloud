@@ -505,9 +505,9 @@ struct HostSettingsTests {
         let services = " Quitting stops runner services and public VMs on this Mac."
         let relay = " This includes work on managed runners."
         #expect(settings.quitConsequence(githubJobs: 0, dashboardJobs: jobs) == nil)
-        let signing = settings.signingStorage.begin()
+        settings.signingRequests = 1
         #expect(settings.quitConsequence(githubJobs: 0, dashboardJobs: jobs) == "1 signing request will stop." + services)
-        settings.signingStorage.release(signing)
+        settings.signingRequests = 0
         let queued = history.begin(HostRun(operation: operation, dashboard: dashboard))
         #expect(settings.quitConsequence(githubJobs: 0, dashboardJobs: jobs) == "1 queued run will be cancelled." + services)
         var forwarded = HostRun(operation: operation, dashboard: dashboard)
