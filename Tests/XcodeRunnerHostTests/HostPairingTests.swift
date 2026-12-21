@@ -369,8 +369,10 @@ struct HostPairingTests {
             await worker.management.shutDown()
         }
         func reportDedicated() async throws {
-            try await host.managedMacs.answerPackageRequest(.publicRunner(repositoryID: 7, state: .waitingForJob),
-                from: mac.pairing, reply: { guard case .completed = $0 else { throw HostLinkError.unexpectedReply } },
+            var sampler = RunnerMetricSampler()
+            let details = PublicRunnerStatus.Details(cpuCount: 1, memoryBytes: 1024, volumeFreeBytes: nil, guest: nil, hostSample: sampler.sample())
+            try await host.managedMacs.answerPackageRequest(.publicRunnerReport(repositoryID: 7, state: .waitingForJob, details: details, activity: []),
+                from: mac.pairing, reply: { guard case .publicRunnerPlan = $0 else { throw HostLinkError.unexpectedReply } },
                 next: { throw CancellationError() })
         }
         let privateRead = CompilerRequest.read(.init(repository: 7, owner: 1, isPublic: false),
@@ -4224,7 +4226,97 @@ struct HostPairingTests {
 
     #if arch(arm64)
     @available(macOS 27, *)
-    @Test func publicRepositoriesCompeteForOneGuestAndKeepSeparateSessions() async throws {
+    @Test func publicVMOnManagerWithdrawsOnPauseAndReceivesLocalJob() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let host = managedMac(at: root)
+        host.maximumVMCount = 1
+        try await host.pool.configureHosted(.init(maximumConcurrentJobs: 1, vmCount: 1))
+        let dispatch = host.github.dispatch
+        let (intake, transport) = try await publicIntake(1, at: root, runners: [9])
+        dispatch.open(intake)
+        let controls = PublicRunnerControls(installation: host.installation)
+        controls.attach(to: host, count: 1)
+        controls.update(dispatch.plan([.init(id: 1, fullName: "owner/Project1", isPrivate: false, visibility: "public")],
+                                      for: host.management.hostID))
+        let slot = PublicVMSlot(1, controls: controls)
+        let location = GitHubJobDispatch.Slot(mac: host.management.hostID, number: 1)
+        var sockets: [Int32] = [-1, -1]
+        try #require(socketpair(AF_UNIX, SOCK_STREAM, 0, &sockets) == 0)
+        defer { for fd in sockets { close(fd) } }
+        let wire = try VMWire(sockets[0])
+        let idle = Task { try await slot.waitForJob(on: wire, at: location, manager: nil) }
+        defer { idle.cancel() }
+        try await waitUntil { dispatch.capacity(for: 1) == 1 }
+        await controls.apply(.init(id: UUID(), operation: .setPaused(true)))
+        #expect(try await idle.value == nil)
+        #expect(dispatch.capacity(for: 1) == 0)
+        await controls.apply(.init(id: UUID(), operation: .setPaused(false)))
+        dispatch.receive([], statistics: .init(totalAssignedJobs: 1, totalAvailableJobs: 0), pollID: nil, in: intake)
+        try await slot.runIfAvailable {
+            let job = try #require(try await slot.waitForJob(on: wire, at: location, manager: nil))
+            #expect(job.jit == "one-job" && job.runnerID == 9)
+            #expect(slot.report?.repository == "owner/Project1")
+            try slot.consume(1)
+            slot.release()
+            dispatch.receive([], statistics: .init(totalAssignedJobs: 0, totalAvailableJobs: 0), pollID: nil, in: intake)
+            try await dispatch.finish(location, id: job.id, error: nil)
+        }
+        #expect(await transport.requests.last?.httpMethod == "DELETE")
+    }
+
+    @Test func publicVMReverseConnectionWithdrawsAndAcknowledgesDelivery() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let host = managedMac(at: root)
+        let runner = managedMac(at: root.appending(path: "Runner"))
+        let mac = try await pair(host.managedMacs, with: runner.management)
+        defer {
+            await host.managedMacs.shutDown()
+            await runner.management.shutDown()
+        }
+        let key = try mac.pairing.managerKey
+        let (server, endpoint) = try await listener(key: key) { request, reply, next in
+            try await host.managedMacs.answerPackageRequest(request, from: mac.pairing, reply: reply, next: next)
+        }
+        defer { server.cancel() }
+        let dispatch = host.github.dispatch
+        let (intake, transport) = try await publicIntake(1, at: root, runners: [9, 10])
+        dispatch.open(intake)
+        let request = HostLinkRequest.publicVMReady(slot: 1, repositoryID: nil)
+        try await HostLink.exchange(with: endpoint, key: key, identity: "listener") { link in
+            try await link.send(request)
+            try await waitUntil { await dispatch.capacity(for: 1) == 1 }
+        }
+        try await waitUntil { dispatch.capacity(for: 1) == 0 }
+        dispatch.receive([], statistics: .init(totalAssignedJobs: 1, totalAvailableJobs: 0), pollID: nil, in: intake)
+        try await HostLink.exchange(with: endpoint, key: key, identity: "listener") { link in
+            try await link.send(request)
+            guard case .publicVMJob(let job) = try await link.receive() else { throw HostLinkError.unexpectedReply }
+            #expect(job.runnerID == 9)
+        }
+        try await waitUntil { await transport.requests.last?.httpMethod == "DELETE" }
+        let job = try await HostLink.exchange(with: endpoint, key: key, identity: "listener") { link in
+            try await link.send(request)
+            guard case .publicVMJob(let job) = try await link.receive() else { throw HostLinkError.unexpectedReply }
+            try await link.send(.publicVMReceived(job.id))
+            guard case .completed = try await link.receive() else { throw HostLinkError.unexpectedReply }
+            return job
+        }
+        #expect(job.runnerID == 10)
+        #expect(dispatch.capacity(for: 1) == 1)
+        dispatch.receive([], statistics: .init(totalAssignedJobs: 0, totalAvailableJobs: 0), pollID: UUID(), in: intake)
+        let error = "The guest Actions listener ended with status 4."
+        let result = HostLinkRequest.publicVMFinished(slot: 1, id: job.id, error: error)
+        guard case .completed = try await HostLink.send(result, to: endpoint, key: key, identity: "listener")
+        else { throw HostLinkError.unexpectedReply }
+        #expect(dispatch.plan([], for: mac.id).errors[1] == error)
+        #expect(dispatch.plan([], for: UUID()).errors[1] == nil)
+        #expect(await transport.requests.last?.url?.path.hasSuffix("agents/10") == true)
+    }
+
+    @available(macOS 27, *)
+    @Test func publicVMRetiresLegacyRegistrationsEvenForSelectedRepositories() async throws {
         let installation = HostInstallation(homeDirectory: .temporaryDirectory.appending(path: UUID().uuidString))
         let controls = PublicRunnerControls(installation: installation)
         let first = GitHubRepository(id: 1, fullName: "owner/A", isPrivate: false, visibility: "public")
@@ -4263,39 +4355,29 @@ struct HostPairingTests {
         let session = root.appending(path: "\(prefix)-1.json")
         let legacy = root.appending(path: "Session-1.json")
         try Data("legacy session".utf8).write(to: legacy)
-        try slot.markRegistration(2, at: root.appending(path: "\(prefix)-2.json"))
-        let otherSlot = PublicVMSlot(2, controls: controls)
-        try otherSlot.markRegistration(2, at: root.appending(path: "\(prefix)-2-2.json"))
+        try Data().write(to: root.appending(path: "\(prefix)-2.json.registered"))
+        try Data().write(to: root.appending(path: "\(prefix)-2-2.json.registered"))
         let restored = PublicVMSlot(1, controls: controls)
         try restored.restoreRegistrations(in: root, pairing: pairing, image: root)
         #expect(restored.registered == [1, 2])
         #expect(try Data(contentsOf: session) == Data("legacy session".utf8))
-        controls.updateRepositories([])
-        restored.problems[3] = "Approval missing"
-        #expect(restored.report == nil)
-        restored.listening.insert(2)
         restored.reconcile { id in
+            guard id == 1 else { throw HostSettingsError("Permission denied") }
             try await restored.retire(repositoryID: id, file: session) {}
         }
         await restored.finishRetirements()
         #expect(restored.registered == [2])
-        restored.listening.remove(2)
-        restored.reconcile { _ in throw HostSettingsError("Permission denied") }
-        await restored.finishRetirements()
-        #expect(restored.problems[3] == nil && restored.registered == [2])
+        #expect(!FileManager.default.fileExists(atPath: session.path))
         #expect(restored.report?.error?.contains("Permission denied") == true)
-        controls.updateRepositories([first])
-        restored.listenerEnded = true
-        await #expect(throws: PublicRunnerControls.Paused.self) { try await restored.claim(1, name: first.fullName) }
-        try await restored.withFreshGuest { try await restored.claim(1, name: first.fullName) }
+        #expect(FileManager.default.fileExists(atPath: root.appending(path: "\(prefix)-2.json.registered").path))
+        #expect(FileManager.default.fileExists(atPath: root.appending(path: "\(prefix)-2-2.json.registered").path))
         let fixed = PublicRunnerControls(installation: installation, pinnedRepositoryID: second.id)
         fixed.updateRepositories([first])
-        #expect(fixed.repositoryIDs == [second.id])
+        #expect(fixed.repositoryIDs.isEmpty)
         fixed.updateRepositories([first, second])
         #expect(fixed.repositories == [second])
         fixed.managerChanged = true
         #expect(fixed.shouldDrain)
-        #expect(PublicVMSlot(1, controls: fixed).desired.isEmpty)
         #expect(throws: PublicRunnerControls.Paused.self) { try fixed.checkAdmission() }
         fixed.hostedCount = 1
         fixed.updateRepositories([first])
@@ -4340,13 +4422,10 @@ struct HostPairingTests {
         #expect(PublicVMSlot.directoryName(1) != PublicVMSlot.directoryName(2))
         #expect(second.report == nil)
         await controls.apply(.init(id: UUID(), operation: .setVMCount(2)))
-        for slot in [first, second] {
-            slot.state = .waitingForJob
-            slot.readyRepositories.insert(7)
-        }
-        first.problems[7] = "Unavailable"
+        let repository = GitHubRepository(id: 7, fullName: "owner/Project", isPrivate: false, visibility: "public")
+        controls.update(.init(repositories: [repository], listening: [7], readySlots: [2], errors: [:], completed: [], withdrawn: []))
+        second.state = .waitingForJob
         #expect([first, second].filter { $0.isReady(for: 7) }.map(\.number) == [2])
-        first.problems.removeAll()
         #expect(try VMStorage(initial: root, record: file).vmCount == 2)
         try controls.checkAdmission(slot: 1)
         try controls.checkAdmission(slot: 2)
@@ -4385,7 +4464,7 @@ struct HostPairingTests {
         let pairing = UUID()
         let session = root.appending(path: "\(PublicRunnerStatus.listenerName(pairing: pairing, slot: 2))-7.json")
         try await second.retire(repositoryID: 7, file: session) { Issue.record("An unused slot has no registration.") }
-        try second.markRegistration(7, at: session)
+        try Data().write(to: session.appendingPathExtension("registered"))
         let restored = PublicVMSlot(2, controls: controls)
         try restored.restoreRegistrations(in: root, pairing: pairing, image: root)
         var removals = 0
@@ -4617,7 +4696,8 @@ struct HostPairingTests {
         }
         defer { server.cancel() }
         for state in [RunnerServiceState.preparingVM, .waitingForJob, .startingJob, .running] {
-            guard case .completed = try await HostLink.send(.publicRunner(repositoryID: repository.id, state: state),
+            let details = PublicRunnerStatus.Details(cpuCount: 6, memoryBytes: 1024, volumeFreeBytes: nil, guest: nil, hostSample: sampler.sample())
+            guard case .publicRunnerPlan = try await HostLink.send(.publicRunnerReport(repositoryID: repository.id, state: state, details: details, activity: []),
                 to: endpoint, key: mac.pairing.managerKey, identity: mac.id.uuidString) else {
                 Issue.record("The manager did not accept the VM report.")
                 return
@@ -4633,7 +4713,8 @@ struct HostPairingTests {
             #expect(pane.report == nil && !pane.showsSave && !pane.canRemove)
             #expect(pane.removalCandidate == nil)
         }
-        #expect(pane.publicVM?.details == nil)
+        #expect(pane.publicVM?.details?.cpuCount == 6)
+        sampler = RunnerMetricSampler()
         let first = sampler.sample()
         let latest = sampler.sample()
         let usage = try #require(CompilationCacheUsage(hits: 19, cacheableTasks: 21))
@@ -4643,18 +4724,18 @@ struct HostPairingTests {
         )
         let poolReport = HostLinkRequest.publicRunnerReport(repositoryID: nil, state: .waitingForJob, details: details, activity: [first, latest])
         let plan = try await HostLink.send(poolReport, to: endpoint, key: mac.pairing.managerKey, identity: mac.id.uuidString)
-        guard case .publicRunnerPlan(let repositories, change: nil) = plan else {
+        guard case .publicRunnerPlan(let selection, change: nil) = plan else {
             Issue.record("The manager did not answer the public pool.")
             return
         }
-        #expect(repositories.isEmpty)
+        #expect(selection.repositories.isEmpty)
         let storage = try VMStorage(initial: runner.installation.hostRoot, record: root.appending(path: "vm.json"))
         details.storage = storage.status(volumes: [])
         details.vmCount = 1
         let update = HostLinkRequest.publicRunnerReport(
             repositoryID: repository.id, state: .running, details: details, activity: [first, latest]
         )
-        guard case .completed = try await HostLink.send(update, to: endpoint, key: mac.pairing.managerKey, identity: mac.id.uuidString) else {
+        guard case .publicRunnerPlan = try await HostLink.send(update, to: endpoint, key: mac.pairing.managerKey, identity: mac.id.uuidString) else {
             Issue.record("The manager did not accept public runner metrics.")
             return
         }
@@ -4678,7 +4759,7 @@ struct HostPairingTests {
             let check = Task { try await paired.requestPublicChange(.checkNativeRunners([repository.id, 42, 43]), target: target) }
             defer { check.cancel() }
             try await waitUntil { paired.awaitingPublicChange }
-            guard case .publicRunnerChange(let change) = try await HostLink.send(
+            guard case .publicRunnerPlan(_, change: let change?) = try await HostLink.send(
                 update, to: endpoint, key: mac.pairing.managerKey, identity: mac.id.uuidString
             ) else {
                 Issue.record("The manager did not request the native registration check.")
@@ -4706,7 +4787,7 @@ struct HostPairingTests {
             try await waitUntil { host.managedMacs.settings(of: mac.id)?.awaitingPublicChange == true }
             let poll = HostLinkRequest.publicRunnerReport(repositoryID: repository.id, state: .running, details: details, activity: [])
             let reply = try await HostLink.send(poll, to: endpoint, key: mac.pairing.managerKey, identity: mac.id.uuidString)
-            guard case .publicRunnerChange(let change) = reply else {
+            guard case .publicRunnerPlan(_, change: let change?) = reply else {
                 Issue.record("The public runner did not receive its change.")
                 return
             }
@@ -4731,7 +4812,7 @@ struct HostPairingTests {
         pane.setVMCount(2, target: target)
         try await waitUntil { host.managedMacs.settings(of: mac.id)?.awaitingPublicChange == true }
         let beforeCount = HostLinkRequest.publicRunnerReport(repositoryID: repository.id, state: .running, details: details, activity: [])
-        guard case .publicRunnerChange(let countChange) = try await HostLink.send(
+        guard case .publicRunnerPlan(_, change: let countChange?) = try await HostLink.send(
             beforeCount, to: endpoint, key: mac.pairing.managerKey, identity: mac.id.uuidString
         ) else {
             Issue.record("Missing VM count request.")
@@ -4761,7 +4842,7 @@ struct HostPairingTests {
         pane.save()
         try await waitUntil { host.managedMacs.settings(of: mac.id)?.awaitingPublicChange == true }
         let poll = HostLinkRequest.publicRunnerReport(repositoryID: repository.id, state: .running, details: details, activity: [])
-        guard case .publicRunnerChange(let edit) = try await HostLink.send(
+        guard case .publicRunnerPlan(_, change: let edit?) = try await HostLink.send(
             poll, to: endpoint, key: mac.pairing.managerKey, identity: mac.id.uuidString
         ) else {
             Issue.record("Missing VM storage request.")

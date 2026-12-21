@@ -237,11 +237,11 @@ struct GitHubHostSettingsTests {
         host.runners = [.init(directory: root, name: "bootstrap", state: .listening, configurationError: nil,
                               jobName: "listener", jobRepositoryID: 1)]
         func accept() async throws {
-            let reply = try await model.runnerAdmission(repositoryID: 1, access: publicVM ? .acceptPublicVMJob : .acceptJob)
             if publicVM {
-                guard case .publicVMNetwork = reply else { throw HostLinkError.unexpectedReply }
+                _ = try await model.publicJobPolicy(1, ownerID: nil)
             } else {
-                guard case .completed = reply else { throw HostLinkError.unexpectedReply }
+                guard case .completed = try await model.runnerAdmission(repositoryID: 1, access: .acceptJob)
+                else { throw HostLinkError.unexpectedReply }
             }
         }
         try await accept()
@@ -321,6 +321,74 @@ struct GitHubHostSettingsTests {
         await host.operations.history.flush()
     }
 
+    @Test func managerListensOncePerPublicRepositoryAndClosesItsSession() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let sets = "/_apis/runtime/runnerscalesets"
+        let session = UUID()
+        let (model, transport) = try await actionsHost(at: root, isPrivate: false, replies: admissionReplies(publicVM: true) + [
+            .init(path: "/repositories/1/actions/runners/registration-token", body: #"{"token":"host-only"}"#),
+            .init(path: "/actions/runner-registration", body: #"{"url":"https://example.com","token":"admin"}"#),
+            .init(path: sets, body: #"{"value":[]}"#),
+            .init(path: sets, body: #"{"id":73,"labels":[]}"#),
+            .init(path: sets + "/73/sessions",
+                  body: #"{"sessionId":"\#(session)","messageQueueUrl":"https://example.com/queue","messageQueueAccessToken":"queue","statistics":{"totalAssignedJobs":0}}"#),
+            .init(path: "/queue", body: "", status: 202, beforeReply: { try? await Task.sleep(for: .seconds(60)) }),
+            .init(path: sets + "/73/sessions/" + session.uuidString, body: "")
+        ])
+        let listener = Task { await model.listenForPublicJobs(timeline: GitHubJobTimeline(logsDirectory: root)) }
+        defer { listener.cancel() }
+        try await waitUntil { await transport.requests.last?.url?.path == "/queue" }
+        let requests = await transport.requests
+        let definitions = requests.filter { $0.url?.path == sets && $0.httpMethod == "POST" }
+        #expect(definitions.count == 1)
+        let body = try #require(definitions.first?.httpBody)
+        let definition = try #require(try JSONSerialization.jsonObject(with: body) as? [String: Any])
+        #expect(definition["name"] as? String == "xhr-public-manager-1")
+        let labels = try #require(definition["labels"] as? [[String: String]])
+        #expect(Set(labels.compactMap { $0["name"] }) == ["self-hosted", "macOS", "ARM64", PublicRunnerStatus.label])
+        #expect(requests.last?.value(forHTTPHeaderField: "X-ScaleSetMaxCapacity") == "0")
+        #expect(model.publicPlan(for: UUID()).listening == [1])
+        listener.cancel()
+        await listener.value
+        #expect(await transport.requests.last?.httpMethod == "DELETE")
+        #expect(model.publicPlan(for: UUID()).listening.isEmpty)
+    }
+
+    #if arch(arm64)
+    @available(macOS 27, *)
+    @Test func legacyPublicMarkerRemovesTheSlotScaleSetByName() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let sets = "/_apis/runtime/runnerscalesets"
+        let (model, transport) = try await actionsHost(at: root, isPrivate: false, replies: [
+            .init(path: "/repositories/1/actions/runners/registration-token", body: #"{"token":"cleanup"}"#),
+            .init(path: "/actions/runner-registration", body: #"{"url":"https://example.com","token":"admin"}"#),
+            .init(path: sets, body: #"{"value":[{"id":73,"labels":[]}]}"#),
+            .init(path: sets + "/73", body: "")
+        ])
+        let mac = UUID()
+        let name = "xhr-public-\(mac.uuidString.lowercased())-2"
+        let file = root.appending(path: "\(name)-1.json")
+        let marker = file.appendingPathExtension("registered")
+        try Data().write(to: marker)
+        let controls = PublicRunnerControls(installation: HostInstallation(homeDirectory: root))
+        controls.updateRepositories(model.selectedPublicRepositories)
+        let slot = PublicVMSlot(2, controls: controls)
+        try slot.restoreRegistrations(in: root, pairing: mac, image: root)
+        slot.reconcile { id in
+            try await slot.retire(repositoryID: id, file: file) {
+                try await model.retirePublicRunner(repositoryID: id, pairing: mac, slot: 2)
+            }
+        }
+        await slot.finishRetirements()
+        let requests = await transport.requests
+        #expect(requests.dropLast().last?.url?.query?.contains("name=\(name)") == true)
+        #expect(requests.last?.httpMethod == "DELETE")
+        #expect(!FileManager.default.fileExists(atPath: marker.path))
+    }
+    #endif
+
     @Test func networkPolicyFollowsPublicJobAdmission() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -331,10 +399,7 @@ struct GitHubHostSettingsTests {
         ]
         let (model, _) = try await actionsHost(at: root, isPrivate: false, replies: Array(repeating: admission, count: 4).flatMap { $0 })
         func accepted() async throws -> VMNetworkPolicy? {
-            guard case .publicVMNetwork(let policy) = try await model.authorizeRunner(repositoryID: 1, access: .acceptPublicVMJob) else {
-                throw HostLinkError.unexpectedReply
-            }
-            return policy
+            try await model.publicJobPolicy(1, ownerID: 42)
         }
         #expect(try await accepted() == nil)
         try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)

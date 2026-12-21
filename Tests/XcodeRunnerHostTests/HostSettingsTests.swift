@@ -269,31 +269,6 @@ struct HostSettingsTests {
     }
 
     #if arch(arm64)
-    enum OtherListener: CaseIterable { case idle, ended, stalled }
-
-    @available(macOS 27, *)
-    @Test(arguments: OtherListener.allCases)
-    func publicVMAdmitsNewWorkAfterInitialReads(_ other: OtherListener) async throws {
-        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: root) }
-        let pool = HostExecutionPool(directory: root)
-        try await pool.configure(maximumConcurrentJobs: 1)
-        let started = AsyncStream<Void>.makeStream()
-        try await HostLink.within(other == .stalled ? .seconds(5) : .seconds(2)) {
-            try await PublicVMSlot.listen(to: [1, 2], pool: pool) { id, initialRead in
-                if id == 2 {
-                    if other == .ended { return }
-                    if other == .idle { initialRead() }
-                    for await _ in started.stream { break }
-                    try Task.checkCancellation()
-                    return
-                }
-                initialRead()
-                try await pool.withSlot { _ = started.continuation.yield() }
-            }
-        }
-    }
-
     @available(macOS 27, *)
     @Test(arguments: [RunnerServiceState.preparingVM, .waitingForJob])
     func simulatorReclaimsAnUnassignedGuestBeforeStartingAndAllowsRewarming(_ phase: RunnerServiceState) async throws {

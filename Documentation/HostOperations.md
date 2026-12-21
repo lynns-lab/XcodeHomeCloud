@@ -60,7 +60,18 @@ The service stages obsolete compiler cache generations under `.obsolete-generati
 
 Check the job’s `runs-on` labels against the runner’s current environment and workload limit. A paused Mac or a limit of zero accepts no new jobs for that queue. Check **General → GitHub** for sign-in errors and select **Repositories → Private** or **Repositories → Public** for repository permissions. The manager needs **Actions: read** to discover queued jobs in private repositories.
 
-For a specific wait, inspect `logs/github-job-timeline.jsonl` on the runner. Entries use UTC. Read `github-job-timeline.previous.jsonl` first if the period crosses a rotation.
+Timeline paths are relative to `~/Library/Application Support/XcodeRunnerKit`. Entries use UTC. Read `github-job-timeline.previous.jsonl` first if the period crosses a rotation.
+
+### Public VM jobs
+
+1. On the manager, open `logs/github-job-timeline.jsonl`. Each selected repository has one listener named `xhr-public-manager-<repositoryID>`. Match `pollSent.capacity` to `pollResponded.assignedJobs` by `pollID`. Capacity includes runners already reserved for this repository and idle VMs that can take its jobs.
+2. Compare `assignmentReceived`, `slotAcquired` and `runnerDispatched` to see when the manager received work, chose a Mac (`macID`, `vmSlot`) and confirmed delivery. For demand reported only as a count, use `pollResponded` or `sessionOpened` and look for `source: assignmentCount`.
+3. On that Mac, including when the manager runs a VM, open `logs/runners/github-job-timeline.jsonl`. Match `dispatchID` to `runnerLaunched` (JIT sent to the VM), `workerObserved` (job start hook) and `admissionEnded` (listener exit).
+4. GitHub can give the runner a different job. Match `repositoryID` and `runnerID` on the manager’s `jobStarted` to the dispatch, then use that event’s `jobID` to find the actual assignment. Compare the timestamps for the same assignment attempt, using `scaleSetAssignTime` to distinguish retries. A zero `runnerRequestID` does not identify a job.
+
+### Private jobs
+
+On the runner, inspect `logs/github-job-timeline.jsonl`.
 
 | Question | Evidence |
 | --- | --- |
