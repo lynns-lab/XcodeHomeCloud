@@ -8,6 +8,10 @@ struct ActionRun: Codable, Identifiable, Equatable, Sendable {
         let login: String
     }
 
+    struct PullRequest: Codable, Equatable, Sendable {
+        let number: Int
+    }
+
     let id: Int64
     let name: String?
     let displayTitle: String?
@@ -23,6 +27,8 @@ struct ActionRun: Codable, Identifiable, Equatable, Sendable {
     var runStartedAt: Date?
     var updatedAt: Date?
     var actor: Actor?
+    var triggeringActor: Actor?
+    var pullRequests: [PullRequest]?
 }
 
 extension ActionRun {
@@ -43,6 +49,8 @@ extension ActionRun {
         runStartedAt = try? values.decode(Date.self, forKey: .runStartedAt)
         updatedAt = try? values.decode(Date.self, forKey: .updatedAt)
         actor = try? values.decode(Actor.self, forKey: .actor)
+        triggeringActor = try? values.decode(Actor.self, forKey: .triggeringActor)
+        pullRequests = try? values.decode([PullRequest].self, forKey: .pullRequests)
     }
 }
 
@@ -119,6 +127,12 @@ extension ActionProgress {
     }
 }
 
+struct ActionSummary: Codable, Equatable, Sendable {
+    var artifacts: Int?
+    var cache: CompilationCacheUsage?
+    var logsUnavailable = false
+}
+
 struct ActionAttempt: Codable, Hashable, Sendable {
     let run: Int64
     let number: Int?
@@ -170,10 +184,12 @@ extension ActionRun {
     }
 
     var origin: String {
-        if event == "schedule" { return "\(trigger) · \(ref)" }
-        let description = event == "workflow_dispatch" ? trigger : "Triggered via \(trigger.lowercased())"
-        let by = actor.map { " by \($0.login)" } ?? ""
-        return "\(description)\(by) · \(ref)"
+        let rerun = (runAttempt ?? 1) > 1
+        let login = event == "schedule" && !rerun ? nil : (triggeringActor ?? actor)?.login
+        let pulls = pullRequests?.map { "#\($0.number)" }.joined(separator: ", ")
+        let who = [login, pulls].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " ")
+        let action = rerun ? "Re-run" : trigger
+        return [action, who, ref].filter { !$0.isEmpty }.joined(separator: " · ")
     }
 
     var duration: String? {
@@ -302,6 +318,18 @@ final class ActionDetails {
     }
 
     private(set) var failure: String?
+    private(set) var summary: ActionSummary?
+
+    func loadSummary(for run: ActionRun, fetch: (ActionAttempt) async throws -> ActionSummary) async {
+        guard failure == nil, (attemptStatus?.status ?? run.status) == "completed" else { return }
+        let requested = ActionAttempt(run: run.id, number: attempt)
+        let reply: ActionSummary
+        do { reply = try await fetch(requested) }
+        catch { reply = ActionSummary(logsUnavailable: true) }
+        guard !Task.isCancelled, requested.number == attempt else { return }
+        summary = reply
+    }
+
     private var attemptStatus: ActionStatus?
     private var hostCheck: Date?
     private var attempt: Int? {
@@ -309,6 +337,7 @@ final class ActionDetails {
     }
 
     private func clearAttempt() {
+        summary = nil
         jobs = nil
         dependencies = nil
         selectedJobID = nil
@@ -461,15 +490,22 @@ private struct ActionRunDetails: View {
         let jobs = details.jobs ?? []
         Form {
             Section {
-                LabeledContent {
-                    status
-                } label: {
-                    Text("\(run.title) #\(String(run.runNumber))").font(.headline)
-                    let workflow = run.name == run.title ? nil : run.name
-                    let attempt = run.runAttempt.flatMap { $0 > 1 ? "Attempt \($0)" : nil }
-                    Text([repository, workflow, attempt].compactMap { $0 }.joined(separator: " · "))
+                let workflow = run.name == run.title ? nil : run.name
+                let attempt = run.runAttempt.flatMap { $0 > 1 ? "Attempt \($0)" : nil }
+                let complete = status.status == "completed"
+                let pending = complete ? (details.failure == nil ? "Loading…" : "Unavailable") : "Pending"
+                let summary = details.summary
+                WorkflowOverview(
+                    title: "\(run.title) #\(run.runNumber)",
+                    subtitle: [repository, workflow, attempt].compactMap { $0 }.joined(separator: " · "),
+                    origin: run.origin, date: run.runStartedAt ?? run.createdAt,
+                    duration: run.duration, live: status.state == .running, status: status,
+                    artifacts: summary.map { $0.artifacts.map(String.init) ?? "Unavailable" } ?? pending,
+                    cache: summary.map { $0.logsUnavailable ? "Unavailable" : $0.cache?.summary ?? "Not measured" } ?? pending
+                )
+                if let summary, summary.logsUnavailable || summary.artifacts == nil {
+                    Button("Retry Summary", action: retry).controlSize(.small)
                 }
-                RunTiming(date: run.createdAt, duration: run.duration, origin: run.origin)
             }
             if let layout = ActionJobLayout(graph: details.dependencies, jobs: jobs) {
                 Section("Jobs") {

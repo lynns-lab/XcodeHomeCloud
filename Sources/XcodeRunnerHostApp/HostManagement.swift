@@ -388,6 +388,12 @@ final class HostManagement {
                             return
                         }
                         try await reply(settings.github.actions(in: repository, attempt: attempt))
+                    case .actionSummary(let repository, let attempt):
+                        guard role == .dashboard, let settings = await self.settings else {
+                            try await reply(.refused("You need dashboard access to view GitHub Actions."))
+                            return
+                        }
+                        try await reply(settings.github.actionSummary(in: repository, attempt: attempt))
                     case .archiveChunk:
                         try await reply(.refused("Start an archive first."))
                     case .buildArchive(let job):

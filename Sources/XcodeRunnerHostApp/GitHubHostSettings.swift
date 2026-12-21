@@ -88,6 +88,7 @@ final class GitHubHostSettings {
     private final class ActionRead {
         var cached: CachedActions?
         var task: Task<HostLinkReply, Never>?
+        var summary: (attempt: Int, task: Task<ActionSummary, Never>)?
     }
     @ObservationIgnored private var actionReads: [ActionKey: ActionRead] = [:]
 
@@ -925,6 +926,47 @@ final class GitHubHostSettings {
         return reply
     }
 
+    // Only the selected, completed attempt needs its logs. Keep the result with
+    // the jobs, so opening the same run on another dashboard shares the download.
+    func actionSummary(in repository: Int, attempt: ActionAttempt) async -> HostLinkReply {
+        let key = ActionKey(repository: repository, attempt: attempt)
+        guard management?.manager == nil, !isShuttingDown, let accountID = account?.id,
+              configuration.repositories.contains(where: { $0.id == repository }),
+              let read = actionReads[key], case .jobs(_, let state, _) = read.cached?.snapshot,
+              state.contents.status == "completed", let number = attempt.number ?? state.contents.runAttempt else {
+            return .refused("Open a completed run in a selected repository.")
+        }
+        let task: Task<ActionSummary, Never>
+        if let pending = read.summary, pending.attempt == number {
+            task = pending.task
+        } else {
+            read.summary?.task.cancel()
+            let quota = quota(for: accountID)
+            task = Task {
+                var result = ActionSummary()
+                do {
+                    result.artifacts = try await authenticated { token in
+                        try await client.artifactCount(in: repository, run: attempt.run, accessToken: token, quota: quota)
+                    }
+                } catch { result.artifacts = nil }
+                do {
+                    try Task.checkCancellation()
+                    result.cache = try await authenticated { token in
+                        try await client.cacheUsage(in: repository, run: attempt.run, attempt: number, accessToken: token, quota: quota)
+                    }
+                } catch { result.logsUnavailable = true }
+                return result
+            }
+            read.summary = (number, task)
+        }
+        let summary = await task.value
+        guard actionReads[key] === read, !task.isCancelled, management?.manager == nil else {
+            return .refused(GitHubError.authenticationChanged.localizedDescription)
+        }
+        if read.summary?.task == task, summary.logsUnavailable || summary.artifacts == nil { read.summary = nil }
+        return .actionSummary(summary)
+    }
+
     private func readActions(_ key: ActionKey, read: ActionRead, quota: GitHubClient.QueueQuota, generation: Int) async -> HostLinkReply {
         func current() -> Bool {
             management?.manager == nil && !isShuttingDown && accountGeneration == generation && actionReads[key] === read
@@ -1047,7 +1089,9 @@ final class GitHubHostSettings {
             completedRuns[repository] = nil
         }
         for key in Array(actionReads.keys) where matches(key.repository) {
-            actionReads.removeValue(forKey: key)?.task?.cancel()
+            let read = actionReads.removeValue(forKey: key)
+            read?.task?.cancel()
+            read?.summary?.task.cancel()
         }
         for key in Array(workflowReads.keys) where matches(key.repository) {
             workflowReads.removeValue(forKey: key)?.task.cancel()
@@ -1059,7 +1103,7 @@ final class GitHubHostSettings {
         let jobs = actionReads.filter { $0.key.attempt != nil && $0.key != current && $0.value.task == nil }
             .compactMapValues { $0.cached?.checked }
         if jobs.count >= 30, let oldest = jobs.min(by: { $0.value < $1.value }) {
-            actionReads[oldest.key] = nil
+            actionReads.removeValue(forKey: oldest.key)?.summary?.task.cancel()
         }
     }
 

@@ -764,6 +764,34 @@ struct GitHubHostSettingsTests {
         await #expect(throws: HostSettingsError.self) { _ = try await accepted() }
     }
 
+    @Test func workflowSummaryKeepsArtifactCountWhenAttemptLogsAreUnavailable() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let path = "/repositories/1/actions/runs/42"
+        let attempt = ActionAttempt(run: 42, number: 2)
+        let (model, transport) = try await actionsHost(at: root, replies: [
+            .init(path: path + "/attempts/2", body: #"{"status":"completed","conclusion":"failure","run_attempt":2}"#),
+            .init(path: path + "/attempts/2/jobs", body: #"{"jobs":[]}"#),
+            .init(path: path + "/artifacts", body: #"{"total_count":12}"#),
+            .init(path: path + "/attempts/2/logs", body: "expired", status: 404)
+        ])
+        guard case .refused = await model.actionSummary(in: 2, attempt: attempt) else { throw HostLinkError.unexpectedReply }
+        let details = ActionDetails()
+        let run = action(42, attempt: 2, conclusion: "failure")
+        await details.watch(attempt: 2) { _ in await model.actions(in: 1, attempt: attempt) }
+        await details.loadSummary(for: run) { requested in
+            guard case .actionSummary(let summary) = await model.actionSummary(in: 1, attempt: requested) else {
+                throw HostLinkError.unexpectedReply
+            }
+            return summary
+        }
+        #expect(details.summary == ActionSummary(artifacts: 12, logsUnavailable: true))
+        #expect(details.failure == nil && details.jobs?.isEmpty == true)
+        #expect(await transport.requests.compactMap { $0.url?.path }.suffix(2) == [path + "/artifacts", path + "/attempts/2/logs"])
+        _ = details.listChanged(from: run, to: action(42, attempt: 3))
+        #expect(details.summary == nil)
+    }
+
     @Test func actionsUsesTheSavedRepositoryAndSelectedAttempt() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -1243,13 +1271,13 @@ struct GitHubHostSettingsTests {
 
     @Test func actionRunDetailsNameTheActorExceptForScheduledRuns() {
         var push = action(7, branch: "main", event: "push")
-        #expect(push.origin == "Triggered via push · main")
+        #expect(push.origin == "Push · main")
         push.actor = .init(login: "author")
-        #expect(push.origin == "Triggered via push by author · main")
+        #expect(push.origin == "Push · author · main")
         var manual = action(8, branch: "release", event: "workflow_dispatch")
         #expect(manual.origin == "Manually run · release")
         manual.actor = push.actor
-        #expect(manual.origin == "Manually run by author · release")
+        #expect(manual.origin == "Manually run · author · release")
         var scheduled = action(9, branch: "main", event: "schedule")
         scheduled.actor = push.actor
         #expect(scheduled.origin == "Scheduled · main")

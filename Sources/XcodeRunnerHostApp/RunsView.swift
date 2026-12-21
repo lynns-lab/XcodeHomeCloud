@@ -9,33 +9,98 @@ extension Duration {
 
 private struct RunElapsed: View {
     let start: Date
-    var showsLabel = false
 
     var body: some View {
         TimelineView(.periodic(from: .now, by: 1)) { context in
             let time = Duration.seconds(max(0, context.date.timeIntervalSince(start))).runTime
-            Text(showsLabel ? "Elapsed \(time)" : time).monospacedDigit()
+            Text(time).monospacedDigit()
         }
     }
 }
 
-struct RunTiming: View {
+struct WorkflowOverview<Status: View>: View {
+    let title: String
+    let subtitle: String?
+    let origin: String
     let date: Date
     let duration: String?
-    var live = false
-    let origin: String
+    let live: Bool
+    let status: Status
+    var artifacts: String?
+    let cache: String
 
     var body: some View {
-        LabeledContent {
-            if let duration {
-                Text("Total duration \(duration)").monospacedDigit()
-            } else if live {
-                RunElapsed(start: date, showsLabel: true)
+        VStack(alignment: .leading, spacing: 12) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(title).font(.headline)
+                if let subtitle { Text(subtitle).foregroundStyle(.secondary) }
             }
-        } label: {
-            Text(origin)
-            Text(date, format: Date.FormatStyle(date: .abbreviated, time: .shortened))
+            Divider()
+            ViewThatFits(in: .horizontal) {
+                HStack(alignment: .top, spacing: 22) {
+                    trigger.frame(minWidth: 180, maxWidth: .infinity, alignment: .leading)
+                    metrics.fixedSize(horizontal: true, vertical: false)
+                }
+                VStack(alignment: .leading, spacing: 12) {
+                    trigger
+                    ViewThatFits(in: .horizontal) {
+                        metrics.fixedSize(horizontal: true, vertical: false)
+                        VStack(alignment: .leading, spacing: 10) {
+                            HStack(alignment: .top, spacing: 18) {
+                                state
+                                elapsed
+                            }
+                            cacheAndArtifacts
+                        }
+                    }
+                }
+            }
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.vertical, 4)
+        .textSelection(.enabled)
+    }
+
+    private var trigger: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(date, format: Date.FormatStyle(date: .abbreviated, time: .shortened))
+                .font(.callout).foregroundStyle(.secondary)
+            Text(origin).fontWeight(.medium).lineLimit(3).truncationMode(.middle).help(origin)
+        }
+    }
+
+    private var metrics: some View {
+        HStack(alignment: .top, spacing: 22) {
+            state
+            elapsed
+            cacheAndArtifacts
+        }
+    }
+
+    private var state: some View {
+        metric("Status") { status }
+    }
+
+    private var elapsed: some View {
+        metric("Total duration") {
+            if let duration { Text(duration) }
+            else if live { RunElapsed(start: date) }
+            else { Text("—") }
+        }
+    }
+
+    @ViewBuilder private var cacheAndArtifacts: some View {
+        if let artifacts { metric("Artifacts") { Text(artifacts) } }
+        metric("Compilation cache hits") { Text(cache) }
+            .help("Hits divided by all cacheable compilation tasks reported by Xcode for this attempt.")
+    }
+
+    private func metric(_ label: LocalizedStringKey, @ViewBuilder value: () -> some View) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(label).font(.callout).foregroundStyle(.secondary)
+            value().font(.headline).monospacedDigit()
+        }
+        .accessibilityElement(children: .combine)
     }
 }
 
@@ -271,6 +336,10 @@ final class RunBrowser {
             await current.details.watch(attempt: run.runAttempt) { number in
                 let attempt = ActionAttempt(run: run.id, number: number)
                 return try await manager.actions(in: repository, attempt: attempt)
+            }
+            guard !Task.isCancelled else { return }
+            await current.details.loadSummary(for: current.selection.run) { attempt in
+                try await manager.actionSummary(in: repository, attempt: attempt)
             }
         }
     }
@@ -919,13 +988,11 @@ struct RunsView: View {
         let status = MacRunStatus(job.phase)
         return Form {
             Section {
-                LabeledContent {
-                    status.label
-                } label: {
-                    Text(job.title).font(.headline)
-                    if let project = job.projectName { Text(project) }
-                }
-                RunTiming(date: job.submittedAt, duration: nil, live: status.active, origin: "Submitted by \(HostPane.macName)")
+                WorkflowOverview(
+                    title: job.title, subtitle: job.projectName, origin: "Submitted by \(HostPane.macName)",
+                    date: job.submittedAt, duration: nil, live: status.active, status: status.label,
+                    cache: status.active ? "Pending" : "Not measured"
+                )
                 if let code = status.visibleExitCode { LabeledContent("Exit code", value: String(code)) }
             }
             Section("Results") {
@@ -1014,20 +1081,15 @@ struct RunsView: View {
         let status = MacRunStatus(run, local: job?.phase)
         return Form {
             Section {
-                LabeledContent {
-                    status.label
-                } label: {
-                    Text(run.title).font(.headline)
-                    if run.project != run.target { Text(run.project) }
-                }
                 let mac = run.submittingMac(for: manager.submitterID)
-                RunTiming(date: run.requestedAt, duration: RunBrowser.duration(of: run),
-                          live: status.active && browser.staleSince == nil,
-                          origin: forwarded ? "Received from \(mac)" : "Submitted by \(mac)")
+                let live = status.active && browser.staleSince == nil
+                WorkflowOverview(
+                    title: run.title, subtitle: run.project == run.target ? nil : run.project,
+                    origin: forwarded ? "Received from \(mac)" : "Submitted by \(mac)",
+                    date: run.requestedAt, duration: RunBrowser.duration(of: run), live: live,
+                    status: status.label, cache: run.compilationCache?.summary ?? (status.active ? "Pending" : "Not measured")
+                )
                 if let runner = run.runner { LabeledContent("Runner", value: runner) }
-                if let cache = run.compilationCache {
-                    LabeledContent("Compilation cache hits", value: cache.summary).monospacedDigit()
-                }
                 if let code = status.visibleExitCode { LabeledContent("Exit code", value: String(code)) }
                 if run.cleanupWarning == true {
                     Label("Check the submitting Mac for a cleanup warning.", systemImage: "exclamationmark.triangle")

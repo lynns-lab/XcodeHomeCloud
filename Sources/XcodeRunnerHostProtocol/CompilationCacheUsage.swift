@@ -32,7 +32,11 @@ package struct CompilationCacheUsage: Codable, Equatable, Sendable {
 /// Reads complete Xcode summaries even when the subprocess splits one across buffers.
 /// Individual compiler remarks and "Cache hit" lines describe the same tasks and must not be counted again.
 package struct CompilationCacheNotes {
-    package init() {}
+    private let timestamps: Bool
+
+    package init(githubTimestamps: Bool = false) {
+        timestamps = githubTimestamps
+    }
     private var partial = Data()
     private var observations: [CompilationCacheUsage] = []
 
@@ -55,8 +59,14 @@ package struct CompilationCacheNotes {
 
     private mutating func finishLine() {
         defer { partial.removeAll(keepingCapacity: true) }
-        guard partial.starts(with: "note: ".utf8), partial.count < 128 else { return }
-        let line = String(decoding: partial, as: UTF8.self)
+        guard partial.count < 128 else { return }
+        var body = partial[...]
+        if timestamps {
+            guard let separator = body.firstIndex(of: 32), body[..<separator].last == 90 else { return }
+            body = body[body.index(after: separator)...]
+        }
+        guard body.starts(with: "note: ".utf8) else { return }
+        let line = String(decoding: body, as: UTF8.self)
         guard let match = line.wholeMatch(of: /note: ([0-9]+) hits? \/ ([0-9]+) cacheable tasks? \([0-9]+%\)\r?/),
               let hits = Int(match.1), let tasks = Int(match.2),
               let usage = CompilationCacheUsage(hits: hits, cacheableTasks: tasks) else { return }

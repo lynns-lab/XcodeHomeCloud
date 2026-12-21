@@ -1,5 +1,6 @@
 import DistributionKit
 import Foundation
+import Subprocess
 import XcodeRunnerGitHub
 import XcodeRunnerHostProtocol
 import XcodeRunnerHostSupport
@@ -152,8 +153,20 @@ struct GitHubClient: Sendable {
         }
     }
 
+    // Account quota applies to the authenticated API request. Download the signed
+    // archive separately, without a token or blocking the queue of status reads.
+    private final class LogRedirect: NSObject, URLSessionTaskDelegate {
+        func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                        newRequest request: URLRequest) async -> URLRequest? { nil }
+    }
+
     init(session: URLSession = URLSession(configuration: .ephemeral)) {
-        transport = { try await session.data(for: $0) }
+        transport = { request in
+            if request.url?.path.wholeMatch(of: /\/repositories\/[0-9]+\/actions\/runs\/[0-9]+\/attempts\/[0-9]+\/logs/) != nil {
+                return try await session.data(for: request, delegate: LogRedirect())
+            }
+            return try await session.data(for: request)
+        }
     }
 
     init(transport: @escaping Transport) {
@@ -662,6 +675,50 @@ struct GitHubClient: Sendable {
         } catch is WorkflowJobDefinitions.Unsupported {
             throw WorkflowFailure.unsupported
         }
+    }
+
+    func artifactCount(in repository: Int, run: Int64, accessToken: String, quota: QueueQuota) async throws -> Int {
+        struct Listing: Decodable { let totalCount: Int }
+        let url = URL(string: "https://api.github.com/repositories/\(repository)/actions/runs/\(run)/artifacts?per_page=1")!
+        let page = try await page(url, accessToken: accessToken, source: .init(quota: quota, repository: repository), previous: nil) {
+            try Self.actionsDecoder().decode(Listing.self, from: $0)
+        }
+        return page.contents.totalCount
+    }
+
+    func cacheUsage(in repository: Int, run: Int64, attempt: Int, accessToken: String,
+                    quota: QueueQuota) async throws -> CompilationCacheUsage? {
+        let url = URL(string: "https://api.github.com/repositories/\(repository)/actions/runs/\(run)/attempts/\(attempt)/logs")!
+        let (data, response) = try await quota.read(apiRequest(url: url, accessToken: accessToken),
+                                                   repository: repository, transport: transport)
+        guard response.statusCode == 302, let location = response.value(forHTTPHeaderField: "Location"),
+              let download = URL(string: location), download.scheme == "https" else {
+            try Self.checkStatus(response, data: data)
+            throw GitHubError.invalidResponse
+        }
+        let session = URLSession(configuration: .ephemeral)
+        defer { session.invalidateAndCancel() }
+        let (file, result) = try await session.download(from: download)
+        defer { try? FileManager.default.removeItem(at: file) }
+        guard (result as? HTTPURLResponse)?.statusCode == 200 else { throw GitHubError.invalidResponse }
+        return try await Self.cacheUsage(inLogs: file)
+    }
+
+    @concurrent static func cacheUsage(inLogs file: URL) async throws -> CompilationCacheUsage? {
+        // The ZIP repeats job output in per-step subfolders. Stream only top-level
+        // job transcripts, keeping credentials and other log content off the dashboard.
+        let result = try await Subprocess.run(.path("/usr/bin/tar"),
+            arguments: .init(["-xOf", file.path, "--exclude", "*/*", "*.txt"]), input: .none, output: .sequence, error: .discarded
+        ) { execution in
+            var notes = CompilationCacheNotes(githubTimestamps: true)
+            for try await buffer in execution.standardOutput {
+                try Task.checkCancellation()
+                notes.append(buffer.withUnsafeBytes { Data($0) })
+            }
+            return notes.finish()
+        }
+        guard result.terminationStatus.isSuccess else { throw GitHubError.invalidResponse }
+        return result.closureResult
     }
 
     enum ActionSnapshot: Sendable {
