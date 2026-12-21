@@ -154,8 +154,9 @@ struct PublicRunnerStatus: Codable, Equatable, Sendable {
         "xhr-public-\(pairing.uuidString.lowercased())" + (slot == 1 ? "" : "-\(slot)")
     }
 
-    static func scaleSetName(manager: UUID, repositoryID: Int) -> String {
-        "xhr-public-manager-\(manager.uuidString.lowercased())-\(repositoryID)"
+    // GitHub returns HTTP 400 for scale set names longer than 64 characters, even during lookup.
+    static func scaleSetName(manager: UUID) -> String {
+        "xhr-public-manager-\(manager.uuidString.lowercased())"
     }
 }
 

@@ -87,12 +87,12 @@ struct GitHubHostSettingsTests {
     }
 
     private func actionsHost(
-        at root: URL, repositories: Int = 1, isPrivate: Bool = true, store: MemorySecretStore = MemorySecretStore(), refreshToken: String? = nil,
+        at root: URL, repositoryIDs: [Int] = [1], isPrivate: Bool = true, store: MemorySecretStore = MemorySecretStore(), refreshToken: String? = nil,
         replies: [GitHubTestTransport.Reply], poll: GitHubClient.Transport? = nil,
         now: @escaping @MainActor () -> ContinuousClock.Instant = { .now }
     ) async throws -> (GitHubHostSettings, GitHubTestTransport) {
         let installation = HostInstallation(homeDirectory: root)
-        let selected = (1...repositories).map {
+        let selected = repositoryIDs.map {
             GitHubRepository(id: $0, fullName: "owner/Project\($0)", isPrivate: isPrivate, visibility: isPrivate ? "private" : "public")
         }
         try GitHubHostConfiguration(repositories: selected).save(to: installation.hostRoot.appending(path: "github-host.json"))
@@ -199,13 +199,14 @@ struct GitHubHostSettingsTests {
         #expect(restored.estimates(for: mac).seconds == [peer.id: 25])
     }
 
-    private func admissionReplies(publicVM: Bool) -> [GitHubTestTransport.Reply] {
-        publicVM ? [
-            .init(path: "/repositories/1", body: #"{"id":1,"full_name":"owner/Project1","private":false,"visibility":"public"}"#),
-            .init(path: "/repositories/1/actions/permissions/fork-pr-contributor-approval", body: #"{"approval_policy":"all_external_contributors"}"#)
+    private func admissionReplies(publicVM: Bool, repositoryID: Int = 1) -> [GitHubTestTransport.Reply] {
+        let path = "/repositories/\(repositoryID)"
+        return publicVM ? [
+            .init(path: path, body: #"{"id":\#(repositoryID),"full_name":"owner/Project\#(repositoryID)","private":false,"visibility":"public"}"#),
+            .init(path: path + "/actions/permissions/fork-pr-contributor-approval", body: #"{"approval_policy":"all_external_contributors"}"#)
         ] : [
-            .init(path: "/repositories/1", body: #"{"id":1,"full_name":"owner/Project1","private":true,"visibility":"private"}"#),
-            .init(path: "/repositories/1/actions/permissions/fork-pr-workflows-private-repos", body: #"{"run_workflows_from_fork_pull_requests":false}"#)
+            .init(path: path, body: #"{"id":\#(repositoryID),"full_name":"owner/Project\#(repositoryID)","private":true,"visibility":"private"}"#),
+            .init(path: path + "/actions/permissions/fork-pr-workflows-private-repos", body: #"{"run_workflows_from_fork_pull_requests":false}"#)
         ]
     }
 
@@ -324,12 +325,17 @@ struct GitHubHostSettingsTests {
         await host.operations.history.flush()
     }
 
-    private func publicSession(_ session: UUID, assigned: Int) -> [GitHubTestTransport.Reply] {
-        let sets = "/_apis/runtime/runnerscalesets"
-        return admissionReplies(publicVM: true) + [
-            .init(path: "/repositories/1/actions/runners/registration-token", body: #"{"token":"host-only"}"#),
+    private func publicScaleSetLookup(in repositoryID: Int) -> [GitHubTestTransport.Reply] {
+        admissionReplies(publicVM: true, repositoryID: repositoryID) + [
+            .init(path: "/repositories/\(repositoryID)/actions/runners/registration-token", body: #"{"token":"host-only"}"#),
             .init(path: "/actions/runner-registration", body: #"{"url":"https://example.com","token":"admin"}"#),
-            .init(path: sets, body: #"{"value":[]}"#),
+            .init(path: "/_apis/runtime/runnerscalesets", body: #"{"value":[]}"#)
+        ]
+    }
+
+    private func publicSession(_ session: UUID, assigned: Int, repositoryID: Int = 1) -> [GitHubTestTransport.Reply] {
+        let sets = "/_apis/runtime/runnerscalesets"
+        return publicScaleSetLookup(in: repositoryID) + [
             .init(path: sets, body: #"{"id":73,"labels":[]}"#),
             .init(path: sets + "/73/sessions",
                   body: #"{"sessionId":"\#(session)","messageQueueUrl":"https://example.com/queue","messageQueueAccessToken":"queue","statistics":{"totalAssignedJobs":\#(assigned)}}"#)
@@ -363,9 +369,9 @@ struct GitHubHostSettingsTests {
         let body = try #require(definitions.first?.httpBody)
         let definition = try #require(try JSONSerialization.jsonObject(with: body) as? [String: Any])
         let name = try #require(definition["name"] as? String)
-        #expect(name == "xhr-public-manager-\(management.hostID.uuidString.lowercased())-1")
+        #expect(name == "xhr-public-manager-\(management.hostID.uuidString.lowercased())")
         let installation = HostInstallation(homeDirectory: root)
-        #expect(FileManager.default.fileExists(atPath: installation.hostRoot.appending(path: "\(name).json").path))
+        #expect(FileManager.default.fileExists(atPath: installation.hostRoot.appending(path: "\(name)-1.json").path))
         let labels = try #require(definition["labels"] as? [[String: String]])
         #expect(Set(labels.compactMap { $0["name"] }) == ["self-hosted", "macOS", "ARM64", PublicRunnerStatus.label])
         #expect(requests.last?.value(forHTTPHeaderField: "X-ScaleSetMaxCapacity") == "0")
@@ -377,6 +383,101 @@ struct GitHubHostSettingsTests {
         let restarted = HostManagement(store: store, name: "Manager", advertises: false)
         #expect(restarted.hostID == management.hostID)
         return name
+    }
+
+    @Test func publicRepositoriesShareAShortManagerNameButKeepSeparateSessions() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let sets = "/_apis/runtime/runnerscalesets"
+        let first = UUID()
+        let second = UUID()
+        let id = Int.max
+        let replies = publicSession(first, assigned: 0) + publicSession(second, assigned: 0, repositoryID: id) + [
+            .init(path: sets + "/73/sessions/" + second.uuidString, body: ""),
+            .init(path: "/repositories/\(id)/actions/runners/registration-token", body: #"{"token":"cleanup"}"#),
+            .init(path: "/actions/runner-registration", body: #"{"url":"https://example.com","token":"admin"}"#),
+            .init(path: sets, body: #"{"value":[{"id":73,"labels":[]}]}"#),
+            .init(path: sets + "/73", body: "", status: 204),
+            .init(path: sets + "/73/sessions/" + first.uuidString, body: "")
+        ]
+        let (model, transport) = try await actionsHost(at: root, repositoryIDs: [1, id], isPrivate: false, replies: replies, poll: { _ in
+            try await Task.sleep(for: .seconds(90))
+            throw URLError(.timedOut)
+        })
+        let host = try manager(at: root, github: model)
+        let timeline = GitHubJobTimeline(logsDirectory: root)
+        try model.saveSelection([1])
+        let listener = Task { await model.listenForPublicJobs(timeline: timeline) }
+        defer { listener.cancel() }
+        try await waitUntil { model.publicPlan(for: UUID()).listening == [1] }
+        try model.saveSelection([1, id])
+        try await waitUntil { model.publicPlan(for: UUID()).listening == [1, id] }
+
+        let name = "xhr-public-manager-\(host.management.hostID.uuidString.lowercased())"
+        let requests = await transport.requests
+        for (path, field) in [(sets, "name"), (sets + "/73/sessions", "ownerName")] {
+            let posts = requests.filter { $0.url?.path == path && $0.httpMethod == "POST" }
+            let names = try posts.map { request in
+                let body = try #require(request.httpBody)
+                let definition = try #require(JSONSerialization.jsonObject(with: body) as? [String: Any])
+                return try #require(definition[field] as? String)
+            }
+            #expect(names == [name, name])
+            // Both fields use the scale set name, which GitHub limits to 64 characters.
+            #expect(names.allSatisfy { $0.count <= 64 })
+        }
+        let directory = host.installation.hostRoot
+        func file(_ repository: Int) -> URL { directory.appending(path: "\(name)-\(repository).json") }
+        for (repository, session) in [(1, first), (id, second)] {
+            let data = try Data(contentsOf: file(repository))
+            let saved = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+            #expect(saved["session"] as? String == session.uuidString)
+        }
+        let saved = GitHubJobDispatch()
+        try saved.restore(in: directory)
+        #expect(saved.idleScaleSets == [1: name, id: name])
+        await timeline.flush()
+        let log = try Data(contentsOf: root.appending(path: "github-job-timeline.jsonl"))
+        var sessions: [Int: String] = [:]
+        for line in log.split(separator: 0x0a) {
+            let entry = try #require(JSONSerialization.jsonObject(with: Data(line)) as? [String: Any])
+            guard entry["event"] as? String == "sessionOpened" else { continue }
+            let details = try #require(entry["listener"] as? [String: Any])
+            #expect(details["name"] as? String == name)
+            sessions[try #require(entry["repositoryID"] as? Int)] = details["sessionID"] as? String
+        }
+        #expect(sessions == [1: first.uuidString, id: second.uuidString])
+
+        try model.saveSelection([1])
+        try await waitUntil { model.dispatch.idleScaleSets.count == 1 }
+        try saved.restore(in: directory)
+        #expect(saved.idleScaleSets == [1: name])
+        #expect(FileManager.default.fileExists(atPath: file(1).path))
+        #expect(!FileManager.default.fileExists(atPath: file(id).path))
+        #expect(model.publicPlan(for: UUID()).listening == [1])
+        listener.cancel()
+        await listener.value
+    }
+
+    @Test(arguments: [true, false])
+    func managerReportsOnlyTheScaleSetErrorMessage(hasMessage: Bool) async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let body = hasMessage
+            ? #"{"typeName":"ArgumentException","message":"Invalid scale set name","token":"private","encodedJITConfig":"private-jit"}"#
+            : #"{"token":"private","encodedJITConfig":"private-jit"}"#
+        let replies = publicScaleSetLookup(in: 1) + [
+            .init(path: "/_apis/runtime/runnerscalesets", body: body, status: 400)
+        ]
+        let (model, _) = try await actionsHost(at: root, isPrivate: false, replies: replies)
+        let host = try manager(at: root, github: model)
+        let listener = Task { await host.github.listenForPublicJobs(timeline: GitHubJobTimeline(logsDirectory: root)) }
+        defer { listener.cancel() }
+        try await waitUntil { model.publicPlan(for: UUID()).errors[1] != nil }
+        let reason = hasMessage ? "Invalid scale set name" : HTTPURLResponse.localizedString(forStatusCode: 400)
+        #expect(model.publicPlan(for: UUID()).errors[1] == "GitHub request failed (HTTP 400): \(reason)")
+        listener.cancel()
+        await listener.value
     }
 
     @Test func managerRemovesTheDeselectedScaleSetAfterTheLastGuestAndRetriesAfterRestart() async throws {
@@ -425,7 +526,7 @@ struct GitHubHostSettingsTests {
         let installation = HostInstallation(homeDirectory: root)
         let pending = GitHubJobDispatch()
         try pending.restore(in: installation.hostRoot)
-        let name = "xhr-public-manager-\(management.hostID.uuidString.lowercased())-1"
+        let name = "xhr-public-manager-\(management.hostID.uuidString.lowercased())"
         #expect(pending.idleScaleSets == [1: name])
         let restarted = Task { await model.listenForPublicJobs(timeline: timeline) }
         defer { restarted.cancel() }
@@ -435,7 +536,7 @@ struct GitHubHostSettingsTests {
         #expect(deletions.map { $0.url?.path } == [close, agents + "/9", agents + "/10", sets + "/73", sets + "/73"])
         let lookups = requests.filter { $0.httpMethod == "GET" && $0.url?.path == sets }
         #expect(lookups.count == 3)
-        #expect(lookups.allSatisfy { $0.url?.query?.contains("name=\(name)") == true })
+        #expect(lookups.allSatisfy { $0.url?.query?.split(separator: "&").contains("name=\(name)") == true })
         restarted.cancel()
         await restarted.value
         let cleaned = GitHubJobDispatch()
@@ -1410,7 +1511,7 @@ struct GitHubHostSettingsTests {
         let run = #"{"id":42,"run_number":7,"head_sha":"abc","event":"push","created_at":"2026-01-01T12:00:00.123Z","html_url":"https://github.com/owner/Project/actions/runs/42"}"#
         var now = ContinuousClock.now
         let interval = repositories == 1 ? 30 : 60
-        let (model, transport) = try await actionsHost(at: root, repositories: repositories, replies: [
+        let (model, transport) = try await actionsHost(at: root, repositoryIDs: Array(1...repositories), replies: [
             .init(path: path, body: #"{"workflow_runs":[\#(run)]}"#, headers: ["ETag": "\"runs\"", "Link": "<next>; rel=\"next\""]),
             .init(path: path, body: "", status: 304)
         ], now: { now })
@@ -1799,7 +1900,7 @@ struct GitHubHostSettingsTests {
         let path = "/repositories/1/actions/runs"
         let reset = Int(Date().timeIntervalSince1970) + 600
         var now = ContinuousClock.now
-        let (model, transport) = try await actionsHost(at: root, repositories: 2, replies: [
+        let (model, transport) = try await actionsHost(at: root, repositoryIDs: [1, 2], replies: [
             .init(path: path, body: #"{"workflow_runs":[]}"#),
             .init(path: "/repositories/2/actions/runs", body: #"{"workflow_runs":[]}"#,
                   headers: ["X-RateLimit-Limit": "5000", "X-RateLimit-Remaining": "500", "X-RateLimit-Reset": String(reset)])
@@ -1864,7 +1965,7 @@ struct GitHubHostSettingsTests {
         let path = "/repositories/1/actions/runs"
         let attempt = ActionAttempt(run: 42, number: 1)
         let reset = Int(Date().timeIntervalSince1970) + 600
-        let (model, transport) = try await actionsHost(at: root, repositories: 2, replies: [
+        let (model, transport) = try await actionsHost(at: root, repositoryIDs: [1, 2], replies: [
             .init(path: "/repositories/2/actions/runs", body: #"{"workflow_runs":[]}"#),
             .init(path: path + "/42/attempts/1", body: #"{"status":"in_progress"}"#),
             .init(path: path + "/42/attempts/1/jobs", body: #"{"jobs":[{"id":1,"name":"Build","status":"in_progress"}]}"#),
@@ -1955,7 +2056,7 @@ struct GitHubHostSettingsTests {
         let path = "/repositories/1/actions/runs"
         let attempt = ActionAttempt(run: 42, number: 1)
         let reset = Int(Date().timeIntervalSince1970) + 600
-        let (model, transport) = try await actionsHost(at: root, repositories: 2, replies: [
+        let (model, transport) = try await actionsHost(at: root, repositoryIDs: [1, 2], replies: [
             .init(path: path, body: #"{"workflow_runs":[]}"#),
             .init(path: path + "/42/attempts/1", body: #"{"status":"in_progress"}"#),
             .init(path: path + "/42/attempts/1/jobs", body: #"{"jobs":[{"id":1,"name":"Build","status":"in_progress"}]}"#),
