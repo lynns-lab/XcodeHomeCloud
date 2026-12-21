@@ -30,7 +30,9 @@ For a separate dashboard, put XcodeHomeRunner.app in `/Applications` and open it
 
 1. On the manager, open **General → Dashboards → Allow Dashboard…**.
 2. Within five minutes, choose **File → Pairing → Pair Manager…** on the dashboard. Select the manager and click **Continue**.
-3. Compare the six-digit codes. If they match, choose **Pair** on the dashboard and **Allow** on the manager.
+3. On the dashboard, enter the six-digit code shown on the manager. Choose **Allow** on the manager.
+
+If an older app shows a code and a **Pair** button, choose **Pair** only if the codes match. Then choose **Allow** on the other Mac. This also applies when adding a runner.
 
 A dashboard pairs with one manager at a time. To switch managers, disconnect the current one first. [Run a build or test](CLI.md#run-a-build-or-test) from your project checkout.
 
@@ -149,7 +151,9 @@ The manager verifies the archive digest, exports a signed IPA and checks the sig
 
 ## Pair additional runners
 
-Follow the [installation steps](#install) on each additional runner. In the runner’s **General → This Mac**, turn off **Manager**. Within five minutes, open **All Runners** on the manager and click **+** (**Add Runner…**) in the toolbar. Select the runner and click **Continue**. If the codes match, choose **Pair** on the manager and **Allow** on the runner.
+Follow the [installation steps](#install) on each additional runner. In the runner’s **General → This Mac**, turn off **Manager**. Within five minutes, open **All Runners** on the manager or a paired dashboard and click **+** (**Add Runner…**) in the toolbar. Select the runner and click **Continue**. Enter the six-digit code shown on the runner, then choose **Allow** on the runner.
+
+If you use **Set Up as a Runner…** to add the dashboard Mac itself, choose **Pair**. The local service checks the code automatically.
 
 ## Install the same Xcode on several runners
 

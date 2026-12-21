@@ -289,8 +289,8 @@ enum HostPreview {
         }
     }
 
-    /// Asks `management` to pair over the loopback interface, so that previews show both Macs' codes.
-    static func requestPairing(from macs: PairedMacs, with management: HostManagement) {
+    /// Pairs over loopback so previews can show either end of the request.
+    static func requestPairing(from macs: PairedMacs, in model: AddMacModel? = nil, with management: HostManagement) {
         switch macs.role {
         case .manager: management.allowManagement()
         case .dashboard: management.allowDashboard()
@@ -298,9 +298,20 @@ enum HostPreview {
         Task {
             // The preview shows the request while both Macs wait, and shows nothing if it fails.
             do {
-                while management.pairingWindow?.port == nil { try await Task.sleep(for: .milliseconds(10)) }
-                guard let port = management.pairingWindow?.port else { return }
-                try await macs.pair(at: .hostPort(host: "127.0.0.1", port: port))
+                while let window = management.pairingWindow {
+                    guard let port = window.port, model == nil || macs.isDiscovering else {
+                        try await Task.sleep(for: .milliseconds(10))
+                        continue
+                    }
+                    let endpoint = NWEndpoint.hostPort(host: "127.0.0.1", port: port)
+                    if let model {
+                        macs.pairableMacsChanged([.init(id: "preview", name: management.name, endpoint: endpoint)])
+                        model.pair()
+                    } else {
+                        try await macs.pair(at: endpoint)
+                    }
+                    return
+                }
             } catch {}
         }
     }

@@ -1470,7 +1470,7 @@ struct NoMacsView: View {
             Label("No Paired Manager", systemImage: "desktopcomputer")
         } description: {
             Text("On the manager, open General → Dashboards in XcodeHomeRunner and choose Allow Dashboard…")
-            Text("Within five minutes, choose Pair Manager here. If the codes match, choose Pair here and Allow on the manager. To submit a run, select Runs and click + in the toolbar.")
+            Text("Within five minutes, choose Pair Manager here. Enter the six-digit code shown on the manager, then choose Allow on the manager. To submit a run, select Runs and click + in the toolbar.")
             if let message = pairing.pairingMessage { ErrorText(message) }
         } actions: {
             if pairing.macs.isEmpty {
