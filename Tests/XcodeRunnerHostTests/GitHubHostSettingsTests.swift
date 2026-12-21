@@ -106,7 +106,7 @@ struct GitHubHostSettingsTests {
             .init(path: "/user/installations/10/repositories", body: listing)
         ] + replies)
         let client = GitHubClient { request in
-            if request.url?.path == "/queue", let poll { return try await poll(request) }
+            if request.url?.path.hasPrefix("/queue") == true, let poll { return try await poll(request) }
             return try await transport.send(request)
         }
         let model = GitHubHostSettings(installation: installation, pool: HostExecutionPool(directory: installation.poolDirectory),
@@ -381,6 +381,102 @@ struct GitHubHostSettingsTests {
         #expect(restarted.commonLabels(for: 1, on: [local, peer.id]) == nil)
     }
 
+    @Test(arguments: [false, true])
+    func nativeListenerDrainsJobsBeforeAddingLabels(initiallyAvailable: Bool) async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let sets = "/_apis/runtime/runnerscalesets"
+        let old = #"{"id":1,"labels":[{"name":"macOS","type":"System"},{"name":"xcode-runnerkit-macos","type":"System"}]}"#
+        let session = UUID()
+        let next = UUID()
+        let available = initiallyAvailable ? 1 : 0
+        let assigned = 1 - available
+        let counts = #"{"totalAssignedJobs":\#(assigned),"totalAvailableJobs":\#(available),"totalAcquiredJobs":0,"totalRunningJobs":0,"totalRegisteredRunners":0}"#
+        let empty = #"{"totalAssignedJobs":0,"totalAvailableJobs":0,"totalAcquiredJobs":0,"totalRunningJobs":0,"totalRegisteredRunners":0}"#
+        let admission = admissionReplies(publicVM: false)
+        let lookup = admission + [
+            .init(path: "/repositories/1/actions/runners/registration-token", body: #"{"token":"registration"}"#),
+            .init(path: "/actions/runner-registration", body: #"{"url":"https://example.com","token":"admin"}"#),
+            .init(path: sets, body: #"{"value":[\#(old)]}"#),
+            .init(path: sets + "/1", body: old)
+        ]
+        let close = sets + "/1/sessions/" + session.uuidString
+        let jit = sets + "/1/generatejitconfig"
+        var replies = lookup + [
+            .init(path: sets + "/1", body: #"{"statistics":\#(counts)}"#),
+            .init(path: sets + "/1/sessions", body: #"{"sessionId":"\#(session)","messageQueueUrl":"https://example.com/queue","messageQueueAccessToken":"old","statistics":\#(counts)}"#)
+        ]
+        var messages: [GitHubTestTransport.Reply] = []
+        if initiallyAvailable {
+            messages += [
+                .init(path: "/queue", body: #"{"messageId":1,"statistics":\#(counts),"body":"[{\"messageType\":\"JobAvailable\",\"runnerRequestId\":77}]"}"#),
+                .init(path: "/queue/1", body: ""),
+                .init(path: "/queue", body: #"{"messageId":2,"statistics":{"totalAssignedJobs":1,"totalAvailableJobs":0}}"#),
+                .init(path: "/queue/2", body: "")
+            ]
+            replies.append(.init(path: sets + "/1/acquirejobs", body: #"{"value":[77]}"#))
+        }
+        let (running, complete) = AsyncStream<Void>.makeStream()
+        defer { complete.finish() }
+        messages += [
+            .init(path: "/queue", body: #"{"messageId":3,"statistics":\#(empty),"body":"[{\"messageType\":\"JobCompleted\",\"runnerId\":9}]"}"#,
+                  beforeReply: { for await _ in running { break } }),
+            .init(path: "/queue/3", body: "")
+        ]
+        let queue = GitHubTestTransport(messages)
+        replies += admission + [
+            .init(path: jit, body: #"{"encodedJITConfig":"one-job","runner":{"id":9}}"#),
+            .init(path: "/_apis/distributedtask/pools/0/agents/9", body: ""),
+            .init(path: close, body: "")
+        ]
+        replies += lookup + [
+            .init(path: sets + "/1", body: #"{"statistics":\#(empty)}"#),
+            .init(path: sets + "/1", body: "", status: 204),
+            .init(path: sets, body: #"{"id":2,"labels":[{"name":"macOS","type":"System"},{"name":"xcode-runnerkit-macos","type":"System"},{"name":"gpu","type":"System"}]}"#),
+            .init(path: sets + "/2/sessions", body: #"{"sessionId":"\#(next)","messageQueueUrl":"https://example.com/queue","messageQueueAccessToken":"new","statistics":\#(empty)}"#),
+            .init(path: sets + "/2/sessions/" + next.uuidString, body: "")
+        ]
+        let (model, transport) = try await actionsHost(at: root, replies: replies, poll: { request in
+            if request.url?.query?.contains("lastMessageId=3") == true || request.value(forHTTPHeaderField: "Authorization") == "Bearer new" {
+                try await Task.sleep(for: .seconds(90))
+                throw URLError(.timedOut)
+            }
+            return try await queue.send(request)
+        })
+        let management = HostManagement(store: MemorySecretStore(), name: "Manager", advertises: false)
+        model.management = management
+        let jobs = try #require(model.native[.macOS])
+        let slot = GitHubJobDispatch.Slot(mac: management.hostID, number: 0)
+        let offer = NativeOffer(service: UUID(), workload: .macOS, number: 0, repositories: [1])
+        _ = try await model.nativePlan(.init(service: offer.service, labels: [.macOS: [1: ["macos", "gpu"]]]), from: slot.mac)
+        let waiting = Task {
+            try await jobs.offer(slot, pinned: nil, native: offer, prepare: { _ in .init(name: "runner", workFolder: "_work") }) { _ in }
+        }
+        defer { waiting.cancel() }
+        try await waitUntil { jobs.capacity(for: 1) == 1 }
+        let listener = Task { await model.listen(for: jobs, timeline: GitHubJobTimeline(logsDirectory: root)) }
+        defer { listener.cancel() }
+        try await waitUntil { await transport.requests.contains { $0.url?.path == jit || $0.url?.path == close } }
+        try #require(await transport.requests.last?.url?.path == jit)
+        let job = try await waiting.value
+        #expect(job.runnerID == 9)
+        try await waitUntil { await !queue.requests.isEmpty }
+        #expect(await queue.requests.first?.value(forHTTPHeaderField: "X-ScaleSetMaxCapacity") == "1")
+        complete.finish()
+        try await waitUntil { await queue.requests.last?.url?.path == "/queue/3" }
+        #expect(jobs.plan([], for: slot.mac).listening == [1])
+        try await jobs.finish(slot, id: job.id, error: nil)
+        try await waitUntil { await transport.requests.last?.url?.path == sets + "/2/sessions" }
+        listener.cancel()
+        await listener.value
+        let requests = await transport.requests
+        #expect(requests.filter { $0.url?.path == sets + "/1" }.map(\.httpMethod) == ["PATCH", "GET", "PATCH", "GET", "DELETE"])
+        let body = try #require(requests.first { $0.url?.path == sets && $0.httpMethod == "POST" }?.httpBody)
+        let definition = try #require(JSONSerialization.jsonObject(with: body) as? [String: Any])
+        let labels = try #require(definition["labels"] as? [[String: String]])
+        #expect(Set(labels.compactMap { $0["name"] }) == ["macos", "gpu", RunnerWorkload.macOS.rawValue])
+    }
+
     @Test func nativeListenerErrorReachesHostStatusWithoutLocalRunnerFolders() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -426,6 +522,7 @@ struct GitHubHostSettingsTests {
         let (intake, _) = try await publicIntake(1, at: root, runners: [9], assigned: 1)
         jobs.open(intake)
         let slot = GitHubJobDispatch.Slot(mac: UUID(), number: 0)
+        try jobs.updateLabels([1: []], for: slot.mac)
         let offer = NativeOffer(service: UUID(), workload: .macOS, number: 0, repositories: [1])
         _ = try await jobs.offer(slot, pinned: nil, native: offer, prepare: { _ in .init(name: "runner", workFolder: "_work") }) { _ in }
         jobs.close(intake)

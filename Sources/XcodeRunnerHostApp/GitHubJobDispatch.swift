@@ -67,7 +67,9 @@ final class GitHubJobDispatch {
         let trace: GitHubJobTimeline.Context
         let authorize: @MainActor () async throws -> VMNetworkPolicy?
         var failure: (any Error)?
-        fileprivate var assigned: Int?
+        fileprivate let routingLabels: Set<String>
+        fileprivate var statistics: GitHubRunnerScaleSet.Statistics?
+        fileprivate var assigned: Int? { statistics?.totalAssignedJobs }
         fileprivate var lastPoll: UUID?
         fileprivate var pending: [Demand] = []
         var repository: Int { trace.repositoryID }
@@ -75,6 +77,7 @@ final class GitHubJobDispatch {
         init(set: GitHubRunnerScaleSet, trace: GitHubJobTimeline.Context,
              authorize: @escaping @MainActor () async throws -> VMNetworkPolicy?) {
             self.set = set
+            routingLabels = Set(set.labels.map { $0.lowercased() })
             self.trace = trace
             self.authorize = authorize
         }
@@ -154,7 +157,6 @@ final class GitHubJobDispatch {
         let repositories: Set<Int>?
         let service: UUID?
         let ready: AsyncStream<Void>.Continuation
-        func accepts(_ id: Int) -> Bool { repositories?.contains(id) ?? true }
     }
 
     private var waiting: [Waiting] = []
@@ -174,7 +176,7 @@ final class GitHubJobDispatch {
     private(set) var labels: [UUID: [Int: Set<String>]] = [:]
 
     func updateLabels(_ reported: [Int: Set<String>], for mac: UUID) throws {
-        let next = reported.isEmpty ? nil : reported
+        let next = reported.isEmpty ? nil : reported.mapValues { Set($0.map { $0.lowercased() }) }
         guard labels[mac] != next else { return }
         let previous = labels[mac]
         labels[mac] = next
@@ -190,8 +192,11 @@ final class GitHubJobDispatch {
         return common.sorted()
     }
 
-    func hasReservations(for id: Int) -> Bool {
-        active.values.contains { $0.repository == id }
+    func canRefreshLabels(_ intake: Intake) -> Bool {
+        guard intake.set.needsLabelRefresh,
+              !active.values.contains(where: { $0.repository == intake.repository }) else { return false }
+        if intake.set.hasStaleRoutingLabels { return true }
+        return intake.pending.isEmpty && intake.assigned == 0 && intake.statistics?.totalAvailableJobs == 0
     }
 
     func reconnect(_ mac: UUID, service: UUID) async {
@@ -277,7 +282,7 @@ final class GitHubJobDispatch {
     func open(_ intake: Intake) {
         intakes[intake.repository] = intake
         errors[intake.repository] = nil
-        intake.assigned = intake.set.session.statistics?.totalAssignedJobs
+        intake.statistics = intake.set.session.statistics
         reconcileDemand(in: intake)
     }
 
@@ -289,12 +294,19 @@ final class GitHubJobDispatch {
         active.values.count { $0.repository == id && !$0.completed }
     }
 
+    private func canUse(_ offer: Waiting, for id: Int) -> Bool {
+        if let repositories = offer.repositories, !repositories.contains(id) { return false }
+        guard let workload, let intake = intakes[id] else { return true }
+        guard let reported = labels[offer.slot.mac]?[id] else { return false }
+        return intake.routingLabels.allSatisfy { $0 == workload.rawValue || reported.contains($0) }
+    }
+
     private func available(for id: Int) -> Int {
-        waiting.count { $0.accepts(id) }
+        waiting.count { canUse($0, for: id) }
     }
 
     func capacity(for id: Int) -> Int {
-        runningCount(for: id) + (intakes[id]?.set.needsLabelRefresh == true ? 0 : available(for: id))
+        runningCount(for: id) + (intakes[id]?.set.hasStaleRoutingLabels == true ? 0 : available(for: id))
     }
 
     // A withdrawal can leave other jobs running in the same set. Retain the oldest unused runners.
@@ -333,7 +345,7 @@ final class GitHubJobDispatch {
             }
         }
         if hasCompletion { try saveRegistrations() }
-        intake.assigned = statistics.totalAssignedJobs
+        intake.statistics = statistics
         intake.lastPoll = pollID
         reconcileDemand(in: intake, pollID: pollID)
     }
@@ -358,7 +370,7 @@ final class GitHubJobDispatch {
                 !intake.set.hasStaleRoutingLabels && intake.failure == nil && !intake.pending.isEmpty && available(for: intake.repository) > 0
             }
             guard let intake = candidates.min(by: { $0.pending[0].time < $1.pending[0].time }) else { return }
-            var eligible = waiting.indices.filter { waiting[$0].accepts(intake.repository) }
+            var eligible = waiting.indices.filter { canUse(waiting[$0], for: intake.repository) }
             if let order = runnerOrder?() {
                 eligible.sort {
                     (order.firstIndex(of: waiting[$0].slot.mac) ?? order.count) <
@@ -478,7 +490,7 @@ final class GitHubJobDispatch {
                 let poll = intake.lastPoll
                 do {
                     let statistics = try await intake.set.currentStatistics()
-                    if intake.lastPoll == poll { intake.assigned = statistics?.totalAssignedJobs }
+                    if intake.lastPoll == poll { intake.statistics = statistics }
                 } catch { intake.failure = error }
             }
             active[slot] = nil

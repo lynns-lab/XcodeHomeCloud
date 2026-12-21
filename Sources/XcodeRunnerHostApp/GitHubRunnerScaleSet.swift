@@ -325,13 +325,13 @@ package struct GitHubRunnerScaleSet: Sendable {
         try await dispatch.retryRemovals(for: trace.repositoryID) { try await removeRunner($0) }
         dispatch.open(intake)
         defer { dispatch.close(intake) }
+        let ended: @MainActor @Sendable () -> Bool = { intake.failure != nil || dispatch.canRefreshLabels(intake) }
         var last: Int?
-        while intake.failure == nil {
-            if needsLabelRefresh && !dispatch.hasReservations(for: trace.repositoryID) { return }
+        while !ended() {
             try Task.checkCancellation()
             guard let result = try await next(after: last, capacity: {
                 dispatch.capacity(for: trace.repositoryID)
-            }, trace: trace, ended: { intake.failure != nil || (needsLabelRefresh && !dispatch.hasReservations(for: trace.repositoryID)) }) else { continue }
+            }, trace: trace, ended: ended) else { continue }
             let message = result.message
             let body = message.body ?? ""
             let events = body.isEmpty ? [] : try JSONDecoder().decode([Offer].self, from: Data(body.utf8))

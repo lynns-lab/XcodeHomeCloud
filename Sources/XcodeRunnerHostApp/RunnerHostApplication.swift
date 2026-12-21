@@ -322,6 +322,11 @@ private final class RunnerService {
 
 /// A folder can change labels without losing the official runner's work directory.
 struct NativeRunnerFolder: Equatable, Sendable {
+    struct Failure {
+        let message: String
+        let failedAt: ContinuousClock.Instant?
+    }
+
     let directory: RunnerDirectory
     let registration: RunnerDirectory.JobRegistration
     let labels: Set<String>
@@ -368,10 +373,15 @@ struct NativeRunnerFolder: Equatable, Sendable {
         offer = NativeOffer(service: service, workload: workload, number: number, repositories: Set(folders.keys))
     }
 
-    static func choices(_ folders: [NativeRunnerFolder], status: HostExecutionPool.Status?) -> [[Int: NativeRunnerFolder]] {
+    static func choices(_ folders: [NativeRunnerFolder], status: HostExecutionPool.Status?,
+                        failures: [URL: NativeRunnerFolder.Failure], now: ContinuousClock.Instant = .now) -> [[Int: NativeRunnerFolder]] {
         guard let status else { return [] }
         let free = max(0, status.freeSlots - status.waitingJobCount)
-        let choices = Dictionary(grouping: folders.sorted { $0.directory.name < $1.directory.name }) { $0.registration.repositoryID }
+        let eligible = folders.filter { folder in
+            guard let failedAt = failures[folder.directory.url]?.failedAt else { return true }
+            return now >= failedAt.advanced(by: .seconds(60))
+        }
+        let choices = Dictionary(grouping: eligible.sorted { $0.directory.name < $1.directory.name }) { $0.registration.repositoryID }
         let count = min(free, choices.values.map(\.count).max() ?? 0)
         return (0..<count).map { index in
             choices.compactMapValues { index < $0.count ? $0[index] : nil }
@@ -509,7 +519,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
     private let nativeService = UUID()
     private var folders: [URL: NativeRunnerFolder] = [:]
     private var slots: [RunnerWorkload: [Int: NativeRunnerSlot]] = [:]
-    private var failures: [URL: String] = [:]
+    private var failures: [URL: NativeRunnerFolder.Failure] = [:]
     private var lastEnvironment: RunnerEnvironment.Detection?
     private var scanned = false
     private var reported: NativeReport?
@@ -989,7 +999,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
         settings.runners = requested.sorted { $0.name < $1.name }.map { runner in
             let running = settings.github.reservations.contains(runner.url)
             let folder = current[runner.url] ?? slots.values.flatMap(\.values).compactMap(\.selected).first { $0.directory == runner }
-            var problem = problems[runner.url] ?? failures[runner.url]
+            var problem = problems[runner.url] ?? failures[runner.url]?.message
             var state: RunnerServiceState = .starting
             if running {
                 state = settings.isPaused ? .finishing : .running
@@ -1059,7 +1069,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
             let idle = folders.values.filter {
                 $0.workload == kind && !settings.github.reservations.contains($0.directory.url)
             }
-            let choices = NativeRunnerSlot.choices(idle, status: status)
+            let choices = NativeRunnerSlot.choices(idle, status: status, failures: failures)
             var index = 0
             for number in 0..<(status?.configuration.maximumConcurrentJobs ?? 0) {
                 let previous = slots[kind]?[number]
@@ -1106,7 +1116,9 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
         do {
             job = try await slot.receive(on: settings, validate: validate)
         } catch {
-            if let selected = slot.selected, !(error is CancellationError) { failures[selected.directory.url] = error.localizedDescription }
+            if let selected = slot.selected, !(error is CancellationError) {
+                failures[selected.directory.url] = .init(message: error.localizedDescription, failedAt: .now)
+            }
             slot.release(on: settings)
             return
         }
@@ -1126,7 +1138,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
         }
         failures[directory.url] = nil
         let endActivity = RunActivity.begin()
-        var failure: String?
+        var failure: NativeRunnerFolder.Failure?
         do {
             try await slot.run(withdrawn: { self.plan.withdrawn.contains(job.id) }, worker: {
                 guard let group = self.serviceGroups[directory.name] else { return false }
@@ -1153,7 +1165,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
             record(.admissionEnded, .finished)
         } catch {
             if !(error is CancellationError) && !plan.withdrawn.contains(job.id) {
-                failure = error.localizedDescription
+                failure = .init(message: error.localizedDescription, failedAt: .now)
                 failures[directory.url] = failure
             }
             record(.admissionEnded, failure == nil ? .cancelled : .failed)
@@ -1162,12 +1174,14 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
         slot.release(on: settings)
         endActivity()
         do {
-            try await slot.finish(job, error: failure, on: settings) { request in
+            try await slot.finish(job, error: failure?.message, on: settings) { request in
                 guard let manager = slot.manager else { throw HostLinkError.unexpectedReply }
                 return try await manager.sendToManager(request, timeout: PairedMacs.changeTimeout)
             }
         } catch {
-            if !Task.isCancelled { failures[directory.url] = error.localizedDescription }
+            if !Task.isCancelled {
+                failures[directory.url] = .init(message: error.localizedDescription, failedAt: failures[directory.url]?.failedAt)
+            }
         }
     }
 

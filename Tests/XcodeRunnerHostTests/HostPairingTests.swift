@@ -4278,7 +4278,7 @@ struct HostPairingTests {
         #expect(NativeRunnerFolder.enabled(a.registration, limits: limits))
         #expect(!NativeRunnerFolder.enabled(mac.registration, limits: limits))
         func choices() async throws -> [[Int: NativeRunnerFolder]] {
-            NativeRunnerSlot.choices([a, b], status: try await pool.status())
+            NativeRunnerSlot.choices([a, b], status: try await pool.status(), failures: [:])
         }
         #expect(try await choices() == [[1: a, 2: b]])
         let direct = try #require(try await pool.reserveAvailableSlot())
@@ -4291,6 +4291,25 @@ struct HostPairingTests {
         #expect(try await choices().count == 1)
     }
 
+    @Test func nativeRunnerFailureExcludesOnlyItsFolderForOneMinute() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let host = managedMac(at: root)
+        try await host.pool.configureHosted(.init(maximumConcurrentJobs: 1))
+        let status = try await host.pool.status()
+        let a = try nativeFolder(at: root, repository: 1)
+        let b = try nativeFolder(at: root, repository: 2)
+        let start = ContinuousClock.now
+        let failures = [
+            a.directory.url: NativeRunnerFolder.Failure(message: "Runner failed", failedAt: start),
+            b.directory.url: NativeRunnerFolder.Failure(message: "Finish report failed", failedAt: nil)
+        ]
+        let before = start.advanced(by: .seconds(59))
+        #expect(NativeRunnerSlot.choices([a], status: status, failures: failures, now: before).isEmpty)
+        #expect(NativeRunnerSlot.choices([a, b], status: status, failures: failures, now: before) == [[2: b]])
+        #expect(NativeRunnerSlot.choices([a, b], status: status, failures: failures, now: start.advanced(by: .seconds(60))) == [[1: a, 2: b]])
+    }
+
     @Test func nativeManagerClaimsItsFolderAndStopsOnlyAnUnusedRunner() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -4300,6 +4319,7 @@ struct HostPairingTests {
         let slot = NativeRunnerSlot(service: UUID(), workload: .simulator, number: 0, manager: nil, folders: [1: folder])
         let dispatch = try #require(host.github.native[.simulator])
         let (intake, transport) = try await publicIntake(1, at: root, runners: [9], assigned: 1)
+        try dispatch.updateLabels([1: folder.labels], for: host.management.hostID)
         dispatch.open(intake)
         let job = try await slot.receive(on: host) { #expect($0 == folder) }
         #expect(job.jit == "one-job" && job.runnerID == 9)
@@ -4353,6 +4373,7 @@ struct HostPairingTests {
         let dispatch = try #require(host.github.native[.simulator])
         let (intake, transport) = try await publicIntake(1, at: root, runners: [9])
         try dispatch.restore(in: root)
+        try dispatch.updateLabels([1: folder.labels], for: mac.id)
         dispatch.open(intake)
         let waiting = Task {
             try await HostLink.exchange(with: endpoint, key: key, identity: "listener") { link in
@@ -4418,6 +4439,7 @@ struct HostPairingTests {
         defer { wrong.cancel() }
         try await waitUntil { other.capacity(for: 1) == 1 }
         let (intake, transport) = try await publicIntake(1, at: root, runners: [9])
+        try jobs.updateLabels([1: folder.labels], for: host.management.hostID)
         jobs.open(intake)
         let waiting = Task { try await first.receive(on: host) { _ in } }
         defer { waiting.cancel() }
@@ -4428,7 +4450,9 @@ struct HostPairingTests {
         #expect(try await host.pool.status()?.waitingJobCount == 0)
         try #require(await transport.requests.count == 3)
         let second = NativeOffer(service: UUID(), workload: .simulator, number: 0, repositories: [1])
-        let job = try await jobs.offer(.init(mac: UUID(), number: 0), pinned: nil, native: second, prepare: { _ in
+        let secondMac = UUID()
+        try jobs.updateLabels([1: folder.labels], for: secondMac)
+        let job = try await jobs.offer(.init(mac: secondMac, number: 0), pinned: nil, native: second, prepare: { _ in
             RunnerTarget(name: "second", workFolder: "/work")
         }) { _ in }
         #expect(job.runnerID == 9 && other.capacity(for: 1) == 1)

@@ -40,15 +40,20 @@ actor GitHubTestTransport {
     var client: GitHubClient { GitHubClient(transport: { try await self.send($0) }) }
 }
 
+private func scaleSet(_ id: Int, _ labels: [String]) -> String {
+    let values = labels.map { #"{"type":"System","name":"\#($0)"}"# }.joined(separator: ",")
+    return #"{"id":\#(id),"labels":[\#(values)]}"#
+}
+
 @MainActor
-func publicIntake(_ id: Int, at root: URL, runners: [Int], assigned: Int = 0,
+func publicIntake(_ id: Int, at root: URL, runners: [Int], assigned: Int = 0, labels: [String] = [],
                   after: [GitHubTestTransport.Reply] = [], poll: (@Sendable (URLRequest) async throws -> (Data, URLResponse))? = nil)
 async throws -> (GitHubJobDispatch.Intake, GitHubTestTransport) {
     try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
     let sets = "/_apis/runtime/runnerscalesets"
     let transport = GitHubTestTransport([
         .init(path: "/actions/runner-registration", body: #"{"url":"https://example.com","token":"admin"}"#),
-        .init(path: sets, body: #"{"value":[{"id":1,"labels":[]}]}"#),
+        .init(path: sets, body: #"{"value":[\#(scaleSet(1, labels))]}"#),
         .init(path: sets + "/1/sessions",
               body: #"{"sessionId":"\#(UUID())","messageQueueUrl":"https://example.com/queue","messageQueueAccessToken":"queue","statistics":{"totalAssignedJobs":\#(assigned)}}"#),
     ] + runners.flatMap { runner -> [GitHubTestTransport.Reply] in
@@ -56,7 +61,7 @@ async throws -> (GitHubJobDispatch.Intake, GitHubTestTransport) {
          .init(path: "/_apis/distributedtask/pools/0/agents/\(runner)", body: "")]
     } + after)
     let grant = GitHubRunnerScaleSet.Grant(repository: "owner/Project\(id)", registrationToken: "host-only")
-    let set = try await GitHubRunnerScaleSet.connect(grant: grant, name: "manager", labels: [], owner: "manager",
+    let set = try await GitHubRunnerScaleSet.connect(grant: grant, name: "manager", labels: labels, owner: "manager",
         sessionFile: root.appending(path: "\(id).json"), renewGrant: { grant }, transport: { request in
             if request.url?.path.hasPrefix("/queue") == true, let poll { return try await poll(request) }
             return try await transport.send(request)
@@ -482,14 +487,47 @@ struct GitHubClientTests {
     }
 
     @MainActor private func offer(_ slot: GitHubJobDispatch.Slot, to dispatch: GitHubJobDispatch,
+                                  labels: [Int: Set<String>] = [1: [], 2: []],
                                   deliver: @MainActor (GitHubRunnerJob) async throws -> Void) async throws -> GitHubRunnerJob {
         if let workload = dispatch.workload {
+            try dispatch.updateLabels(labels, for: slot.mac)
             let native = NativeOffer(service: UUID(), workload: workload, number: slot.number, repositories: [1, 2])
             return try await dispatch.offer(slot, pinned: nil, native: native, prepare: { _ in
                 RunnerTarget(name: "native-\(slot.number)", workFolder: "Work")
             }, deliver: deliver)
         }
         return try await dispatch.offer(slot, pinned: nil, deliver: deliver)
+    }
+
+    @MainActor @Test(.timeLimit(.minutes(1)))
+    func nativeDispatchRequiresTheOpenScaleSetsLabels() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let dispatch = GitHubJobDispatch(workload: .simulator)
+        let (intake, transport) = try await publicIntake(1, at: root, runners: [9],
+            labels: [RunnerWorkload.simulator.rawValue.uppercased(), "Self-Hosted", "GPU"])
+        dispatch.open(intake)
+        let first = GitHubJobDispatch.Slot(mac: UUID(), number: 1)
+        let second = GitHubJobDispatch.Slot(mac: UUID(), number: 2)
+        var receiver: UUID?
+        let one = Task {
+            try await offer(first, to: dispatch, labels: [1: ["self-hosted", "gpu"], 2: ["gpu"]]) { _ in receiver = first.mac }
+        }
+        defer { one.cancel() }
+        try await waitUntil { dispatch.capacity(for: 1) == 1 }
+        try dispatch.updateLabels([1: ["self-hosted"], 2: ["gpu"]], for: first.mac)
+        #expect(dispatch.capacity(for: 1) == 0)
+        let two = Task {
+            try await offer(second, to: dispatch, labels: [1: ["SELF-HOSTED", "gpu", "extra"], 2: []]) { _ in receiver = second.mac }
+        }
+        defer { two.cancel() }
+        try await waitUntil { dispatch.capacity(for: 2) == 2 }
+        #expect(dispatch.capacity(for: 1) == 1)
+        try dispatch.receive([], statistics: .init(totalAssignedJobs: 1, totalAvailableJobs: 0), pollID: UUID(), in: intake)
+        try await waitUntil { receiver != nil }
+        #expect(receiver == second.mac)
+        let body = try #require(await transport.requests.last?.httpBody)
+        #expect(try JSONDecoder().decode([String: String].self, from: body)["name"] == "native-2")
     }
 
     @MainActor @Test(.timeLimit(.minutes(1)), arguments: [false, true])
@@ -903,10 +941,6 @@ struct GitHubClientTests {
         }
         let newLabel = change == .staleReleaseOffer ? PublicRunnerStatus.label : "new"
         let labels = requiresNewQueue ? [newLabel] : oldLabels + [newLabel]
-        func scaleSet(_ id: Int, _ labels: [String]) -> String {
-            let values = labels.map { #"{"type":"System","name":"\#($0)"}"# }.joined(separator: ",")
-            return #"{"id":\#(id),"labels":[\#(values)]}"#
-        }
         let old = scaleSet(1, oldLabels)
         let fresh = scaleSet(2, labels)
         let assigned = hasAssignment ? 1 : 0
