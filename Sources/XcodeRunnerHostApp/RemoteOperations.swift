@@ -43,7 +43,6 @@ final class RemoteOperations {
         var ended = false
         var dispatching = false
         var firstRunnerIndex: Int?
-        var waits = RunnerWaits()
         var environmentRepositoryID: Int?
         var authorizingHold: Hold?
 
@@ -1343,25 +1342,6 @@ extension RemoteOperation {
     }
 }
 
-/// A submission never loses eligibility on a Mac it has already tried, even if estimates change.
-struct RunnerWaits {
-    private var deadlines: [UUID: Date] = [:]
-
-    mutating func shouldWait(on mac: UUID, seconds: TimeInterval?, fastestBusy: TimeInterval?,
-                             requestedAt: Date, now: Date = .now) -> Bool {
-        let deadline: Date
-        if let seconds, let fastestBusy, seconds > fastestBusy {
-            // The dashboard's clock sets the request time. One that runs ahead must not lengthen the wait.
-            deadline = min(requestedAt, now).addingTimeInterval(seconds - fastestBusy)
-        } else {
-            deadline = now
-        }
-        let earliest = min(deadlines[mac] ?? deadline, deadline)
-        deadlines[mac] = earliest
-        return now < earliest
-    }
-}
-
 /// Outcomes for which no checkout has been sent and another Mac can still take the job.
 enum HostAvailability: Error {
     case needsRuntimeDownload
@@ -1467,17 +1447,8 @@ extension HostSettingsModel {
         let peers = includingManagedMacs ? managedMacs.nativeMacs : []
         operations.forgetRemovedPeers(request, keeping: peers)
         let rotation = operations.runnerOrder(for: request, peers: peers)
-        var fastestBusy: TimeInterval?
-        var waitingForFasterRunner = false
         for runner in estimates.ordered(rotation, manager: management.hostID) {
             try request?.checkWaiting()
-            let id = runner?.id ?? management.hostID
-            let seconds = estimates.seconds[id]
-            if includingManagedMacs, let request, let submission = operation.submission,
-               request.waits.shouldWait(on: id, seconds: seconds, fastestBusy: fastestBusy, requestedAt: submission.requestedAt) {
-                waitingForFasterRunner = true
-                continue
-            }
             if let mac = runner {
                 // The runner knows only its manager's pairing. Keep different dashboards' checkout folders distinct.
                 var routed = RemoteOperation(
@@ -1494,14 +1465,9 @@ extension HostSettingsModel {
                     }
                     continue
                 }
-                var verified = false
                 do {
                     do {
-                        let report = try await managedMacs.synchronizedSettings(of: mac, at: endpoint)
-                        verified = report.hostState == .running && !report.isPaused
-                        if case .xcode(let build) = operation.command {
-                            verified = verified && build.confirmedByBusyReply(from: report, allowRuntimeDownload: allowRuntimeDownload)
-                        }
+                        _ = try await managedMacs.synchronizedSettings(of: mac, at: endpoint)
                         routed.submissionHold = try await operations.retainSubmission(request, on: mac, at: endpoint)
                     } catch let error as HostLinkError where error.isConnectionFailure {
                         throw HostAvailability.retryDispatch(error.localizedDescription)
@@ -1532,7 +1498,6 @@ extension HostSettingsModel {
                     needsDownload = true
                 } catch HostAvailability.busy {
                     busy = true
-                    if verified, fastestBusy == nil { fastestBusy = seconds }
                 } catch HostAvailability.retryDispatch(let reason) {
                     if operations.canRetryDispatch(request, on: mac.id) { busy = true }
                     else {
@@ -1560,18 +1525,16 @@ extension HostSettingsModel {
                 let labels: [String]
                 let workload: RunnerWorkload
                 let workflowXcode: String?
-                let verified: Bool
                 switch operation.command {
                 case .workflow(let workflow):
                     workflowXcode = try jobXcode ?? installation.developerDirectory()?.path
                     (labels, workload) = try await operations.route(for: workflow, jobXcode: workflowXcode)
-                    verified = true
                 case .xcode(let build):
                     labels = []
                     workload = build.workload
                     workflowXcode = nil
-                    verified = try await build.checkDestination(savedXcode: installation.developerDirectory(), jobXcode: jobXcode,
-                                                                allowRuntimeDownload: allowRuntimeDownload)
+                    try await build.checkDestination(savedXcode: installation.developerDirectory(), jobXcode: jobXcode,
+                                                     allowRuntimeDownload: allowRuntimeDownload)
                 }
                 let workloadPool = workload.pool(in: pool)
                 let configuration = try workloadPool.configuration()
@@ -1581,7 +1544,6 @@ extension HostSettingsModel {
                 let admission = configuration == nil ? pool : workloadPool
                 guard let reservation = try await operations.reserve(operation, pending: request, in: admission, workload: workload) else {
                     busy = true
-                    if verified, hostState == .running, !isPaused, fastestBusy == nil { fastestBusy = seconds }
                     continue
                 }
                 selected = (reservation, workload, labels, workflowXcode)
@@ -1640,8 +1602,7 @@ extension HostSettingsModel {
         if needsDownload || busy {
             // A lost reply on this attempt can be retried while its submission hold is alive.
             expectsRetry = true
-            // A retry allowing downloads can no longer tell whether a busy peer has the runtime installed.
-            try await reply(.operation(needsDownload && !waitingForFasterRunner ? .needsRuntimeDownload : .busy))
+            try await reply(.operation(needsDownload ? .needsRuntimeDownload : .busy))
         } else {
             try await reply(.operation(.unavailable(reasons.joined(separator: " "))))
         }
@@ -1740,31 +1701,15 @@ extension XcodeInvocation {
         return nil
     }
 
-    private func developerDirectory(jobXcode: String?, fallback: String?) -> String? {
-        value("--developer-directory=") ?? value("--environment=DEVELOPER_DIR=") ?? jobXcode ?? fallback
-    }
-
-    // The CLI resolves an explicit path against its checkout, as does a managed Simulator's
-    // DEVELOPER_DIR. For other destinations xcrun interprets an empty environment value itself.
-    private func requiresCheckout(_ developer: String?) -> Bool {
-        guard let developer, !developer.hasPrefix("/") else { return false }
-        return value("--developer-directory=") != nil || value("--simulator-runtime=") != nil || !developer.isEmpty
-    }
-
-    fileprivate func confirmedByBusyReply(from report: HostSettingsReport, allowRuntimeDownload: Bool) -> Bool {
-        if allowRuntimeDownload, value("--simulator-runtime=") != nil { return false }
-        let jobXcode = report.jobOptions?.environment.first { $0.isEnabled && $0.name == "DEVELOPER_DIR" }?.value
-        return !requiresCheckout(developerDirectory(jobXcode: jobXcode, fallback: nil))
-    }
-
-    /// Returns whether the destination is known to be ready before accepting the checkout.
-    @discardableResult
-    func checkDestination(savedXcode: URL?, jobXcode: String? = nil, allowRuntimeDownload: Bool) async throws -> Bool {
+    func checkDestination(savedXcode: URL?, jobXcode: String? = nil, allowRuntimeDownload: Bool) async throws {
+        let explicitDirectory = value("--developer-directory=")
         let runtime = value("--simulator-runtime=")
-        let developer = developerDirectory(jobXcode: jobXcode,
-                                           fallback: ProcessInfo.processInfo.environment["DEVELOPER_DIR"] ?? savedXcode?.path(percentEncoded: false))
-        if requiresCheckout(developer) { return false }
-        var installedDestination = true
+        let developer = explicitDirectory ?? value("--environment=DEVELOPER_DIR=")
+            ?? jobXcode ?? ProcessInfo.processInfo.environment["DEVELOPER_DIR"] ?? savedXcode?.path(percentEncoded: false)
+        // The CLI resolves an explicit path against its checkout, as does a managed Simulator's
+        // DEVELOPER_DIR. For other destinations xcrun interprets an empty environment value itself.
+        if let developer, !developer.hasPrefix("/"),
+           explicitDirectory != nil || runtime != nil || !developer.isEmpty { return }
         let environment: Subprocess.Environment = developer.map { .inherit.updating(["DEVELOPER_DIR": $0]) } ?? .inherit
         func xcrun(_ arguments: [String]) async throws -> Data {
             let result = try await Subprocess.run(
@@ -1813,7 +1758,6 @@ extension XcodeInvocation {
                     throw RemoteOperationFailure("This Xcode has no \(type) device type.")
                 }
                 guard allowRuntimeDownload else { throw HostAvailability.needsRuntimeDownload }
-                installedDestination = false
             }
         }
         struct Device: Decodable {
@@ -1897,7 +1841,6 @@ extension XcodeInvocation {
                     && fields["OS"].map { $0 == "latest" || device.operatingSystemVersion?.split(separator: " ").first.map(String.init) == $0 } != false
             }) else { throw RemoteOperationFailure("No available destination matching \(specifier).") }
         }
-        return installedDestination
     }
 }
 

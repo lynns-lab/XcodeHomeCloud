@@ -7236,29 +7236,6 @@ struct HostPairingTests {
         #expect(history.durations.estimates(for: operation.durationKey).seconds[runner] != nil)
     }
 
-    @Test func aSubmissionWaitsOnlyUntilTheEarliestDeadlineForEachMac() {
-        var waits = RunnerWaits()
-        let queued = Date.now
-        let mac = UUID()
-        func waiting(_ elapsed: Double, seconds: Double? = 190, fastest: Double? = 72) -> Bool {
-            waits.shouldWait(on: mac, seconds: seconds, fastestBusy: fastest, requestedAt: queued, now: queued.addingTimeInterval(elapsed))
-        }
-        #expect(waiting(117))
-        #expect(!waiting(118))
-        #expect(!waiting(119, seconds: 240))
-        waits = RunnerWaits()
-        #expect(waiting(0))
-        #expect(!waiting(1, fastest: nil))
-        #expect(!waiting(2, seconds: 300))
-        let unknown = waits.shouldWait(on: UUID(), seconds: nil, fastestBusy: 72, requestedAt: queued, now: queued)
-        #expect(!unknown)
-        waits = RunnerWaits()
-        let ahead = queued.addingTimeInterval(300)
-        let early = waits.shouldWait(on: mac, seconds: 190, fastestBusy: 72, requestedAt: ahead, now: queued)
-        let due = waits.shouldWait(on: mac, seconds: 190, fastestBusy: 72, requestedAt: ahead, now: queued.addingTimeInterval(118))
-        #expect(early && !due)
-    }
-
     @Test func recoveryRetainsAnOlderSubmissionThatWasStillActive() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -7518,14 +7495,13 @@ struct HostPairingTests {
         }
     }
 
-    enum FastRunner: CaseIterable, Sendable {
-        case paused, stopping, disconnected, missingRuntime, unavailable, dispatchInProgress, relativeXcode, unknownJob, unknownMac, full
+    enum FastRunner: Sendable {
+        case disconnected, missingRuntime, unavailable, dispatchInProgress, full
     }
 
     private func pairedRunner(_ worker: HostSettingsModel, for host: HostSettingsModel, state: FastRunner,
                               didRequest: @escaping @Sendable () -> Void = {}) async throws -> (PairedMac, Task<Void, any Error>) {
-        worker.hostState = state == .stopping ? .stopping : .running
-        if state == .paused { worker.setPaused(true) }
+        worker.hostState = .running
         let mac = try await pair(host.managedMacs, with: worker.management)
         let runner = try await listener(key: mac.pairing.symmetricKey, identity: mac.id.uuidString) { request, reply, next in
             switch request {
@@ -7540,7 +7516,7 @@ struct HostPairingTests {
                 case .missingRuntime: try await reply(.operation(.needsRuntimeDownload))
                 case .unavailable: try await reply(.operation(.unavailable("Xcode unavailable")))
                 case .dispatchInProgress: try await reply(.operation(.dispatchInProgress))
-                default: try await reply(.operation(.busy))
+                case .full: try await reply(.operation(.busy))
                 }
             default: throw HostLinkError.unexpectedReply
             }
@@ -7549,8 +7525,8 @@ struct HostPairingTests {
         return (mac, runner.task)
     }
 
-    @Test(arguments: FastRunner.allCases.filter { $0 != .full })
-    func onlyAConfirmedFullRunnerCanDelayDispatch(_ state: FastRunner) async throws {
+    @Test(arguments: [FastRunner.disconnected, .missingRuntime, .unavailable, .dispatchInProgress])
+    func dispatchTriesTheNextMacWhenTheFirstCannotStart(_ state: FastRunner) async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let (host, _, shown, endpoint, _) = try await hostAndCheckout(at: root)
@@ -7559,21 +7535,9 @@ struct HostPairingTests {
         let requested = Mutex(false)
         let (mac, runner) = try await pairedRunner(worker, for: host, state: state) { requested.withLock { $0 = true } }
         defer { runner.cancel() }
-        let arguments = state == .relativeXcode ? ["--developer-directory=Tools/Xcode"] : []
-        let operation = RemoteOperation(repository: "Project", name: "Project", directory: "",
-                                        command: .xcode(.init(.build, arguments: arguments)),
+        let operation = RemoteOperation(repository: "Project", name: "Project", directory: "", command: .xcode(.init(.build)),
                                         submission: .init(id: UUID(), requestedAt: .now))
-        if state == .unknownMac {
-            let now = Date.now
-            host.operations.history.durations.record(.init(job: operation.durationKey, mac: mac.id,
-                                                           startedAt: now.addingTimeInterval(-72), exitedAt: now))
-            // Start the rotation on the runner with a measurement.
-            _ = host.operations.archiveOrder(peers: [mac], manager: host.management.hostID)
-        } else {
-            var measured = operation
-            if state == .unknownJob { measured.command = .xcode(.init(.test)) }
-            recordBuilds(measured, on: host, fasterRunner: mac.id)
-        }
+        recordBuilds(operation, on: host, fasterRunner: mac.id)
         let result = try await admission(operation, on: shown, at: endpoint)
         #expect(requested.withLock { $0 })
         guard case .accepted(_, _, "Managed") = result else {
@@ -7585,15 +7549,17 @@ struct HostPairingTests {
         await host.management.shutDown()
     }
 
-    @Test func aMissingRuntimeOnOneRunnerDoesNotBypassAWaitForAnother() async throws {
+    @Test func dispatchRequestsARuntimeDownloadEvenWhenAnotherRunnerIsBusy() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let (host, _, shown, endpoint, _) = try await hostAndCheckout(at: root)
+        host.setPaused(true)
         let missing = managedMac(named: "Missing", at: root.appending(path: "Missing"))
         let full = managedMac(named: "Full", at: root.appending(path: "Full"))
         let (first, download) = try await pairedRunner(missing, for: host, state: .missingRuntime)
         defer { download.cancel() }
-        let (second, busy) = try await pairedRunner(full, for: host, state: .full)
+        let requested = Mutex(false)
+        let (second, busy) = try await pairedRunner(full, for: host, state: .full) { requested.withLock { $0 = true } }
         defer { busy.cancel() }
         let now = Date.now
         let submission = RemoteOperation.Submission(id: UUID(), requestedAt: now)
@@ -7608,8 +7574,9 @@ struct HostPairingTests {
         host.operations.history.durations.record(.init(job: operation.durationKey, mac: first.id,
                                                        startedAt: now.addingTimeInterval(-50), exitedAt: now))
         let result = try await admission(operation, on: shown, at: endpoint)
-        guard case .busy = result else {
-            Issue.record("Expected to keep waiting for the full runner, got \(result)")
+        #expect(requested.withLock { $0 })
+        guard case .needsRuntimeDownload = result else {
+            Issue.record("Expected a runtime download, got \(result)")
             return
         }
         await missing.management.shutDown()
@@ -7619,7 +7586,7 @@ struct HostPairingTests {
     }
 
     @Test(arguments: [false, true])
-    func directRunsPreferTheFastestRunnerWhenIdleOrFull(full: Bool) async throws {
+    func directRunsPreferTheFastestAvailableRunner(full: Bool) async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let (host, _, shown, endpoint, _) = try await hostAndCheckout(at: root)
@@ -7643,23 +7610,12 @@ struct HostPairingTests {
         if full {
             try await worker.pool.withSlot {
                 let result = try await admission(operation, on: shown, at: endpoint)
-                guard case .busy = result else {
-                    Issue.record("The slower Mac should wait, got \(result)")
+                guard case .accepted(_, _, "Managed") = result else {
+                    Issue.record("Expected immediate admission on the slower Mac, got \(result)")
                     return
                 }
-                #expect(try await worker.pool.status()?.waitingJobCount == 1)
-                #expect(try await host.pool.status()?.waitingJobCount == 0)
-                await hold.close()
                 try await waitUntil { try await worker.pool.status()?.waitingJobCount == 0 }
-                var aged = operation
-                aged.submission = .init(id: UUID(), requestedAt: Date.now.addingTimeInterval(-118))
-                aged.submissionHold = nil
-                guard case .accepted(_, _, "Managed") = try await admission(aged, on: shown, at: endpoint) else {
-                    Issue.record("The slower Mac should accept after 118 seconds")
-                    return
-                }
             }
-            try await waitUntil { try await worker.pool.status()?.waitingJobCount == 0 }
         } else {
             let result = try await admission(operation, on: shown, at: endpoint)
             guard case .accepted(_, _, "Fast") = result else {
