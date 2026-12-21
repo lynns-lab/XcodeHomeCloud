@@ -22,22 +22,20 @@ actor CompilerStore {
     static let log = Logger(subsystem: "lynnpd.xcodehomerunner", category: "Shared compiler cache")
     static let batchInterval: TimeInterval = 600
     private let storage: HostInstallation.Storage
-    private let freeBytes: @Sendable (URL) throws -> Int64
+    private let volume: @Sendable (URL) throws -> CacheVolume
     private let started = Date()
     private var lastUse: [String: Date] = [:]
     private static let applicationID: Int32 = 0x58484343 // XHCC
     private let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
 
-    init(storage: HostInstallation.Storage, freeBytes: @escaping @Sendable (URL) throws -> Int64 = { url in
-        var volume = url
-        volume.removeAllCachedResourceValues()
-        guard let bytes = try volume.resourceValues(forKeys: [.volumeAvailableCapacityKey]).volumeAvailableCapacity else {
-            throw POSIXError(.EIO)
-        }
-        return Int64(bytes)
-    }) {
+    init(storage: HostInstallation.Storage, volume: @escaping @Sendable (URL) throws -> CacheVolume = CacheVolume.read) {
         self.storage = storage
-        self.freeBytes = freeBytes
+        self.volume = volume
+    }
+
+    private func needsCleanup(_ directory: URL, continuing: Bool) throws -> Bool {
+        let space = try volume(directory)
+        return (continuing ? space.aboveTarget : space.needsCleanup) || space.available < RunnerStorageSample.lowSpaceBytes
     }
 
     private func folder(_ visibility: String, write: Bool) throws -> URL? {
@@ -80,7 +78,7 @@ actor CompilerStore {
                 throw HostSettingsError("Unexpected shared cache file.")
             }
         }
-        if write, try freeBytes(directory) < RunnerStorageSample.lowSpaceBytes { throw POSIXError(.ENOSPC) }
+        if write, try volume(directory).available < RunnerStorageSample.lowSpaceBytes { throw POSIXError(.ENOSPC) }
         if !exists { try createDatabase(at: file) }
         do {
             let result = try connected(to: file, create: false) { db in
@@ -158,12 +156,12 @@ actor CompilerStore {
         lastUse[file.path] = nil
     }
 
-    func cleanIfNeeded(at now: Date = Date()) throws {
+    func cleanIfNeeded(at now: Date = Date(), continuing: Bool = false) throws {
         // A restart loses the in-memory read times. Preserve the same grace period across startup.
         guard now.timeIntervalSince(started) >= Self.batchInterval else { return }
         let folders = try ["Public", "Private"].compactMap { try folder($0, write: false) }
         var candidates: [(URL, Date)] = []
-        for directory in folders where try freeBytes(directory) < RunnerStorageSample.lowSpaceBytes {
+        for directory in folders where try needsCleanup(directory, continuing: continuing) {
             let urls = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
             for file in urls where file.lastPathComponent.wholeMatch(of: /[0-9]+-[0-9]+\.sqlite/) != nil {
                 var info = stat()
@@ -179,7 +177,7 @@ actor CompilerStore {
         for (file, _) in candidates.sorted(by: { $0.1 < $1.1 }) {
             try Task.checkCancellation()
             let directory = file.deletingLastPathComponent()
-            guard try freeBytes(directory) < RunnerStorageSample.lowSpaceBytes else { continue }
+            guard try needsCleanup(directory, continuing: true) else { continue }
             do { try discard(file) }
             catch { Self.log.notice("Could not reclaim a shared compiler cache. Will retry on the next storage check.") }
         }
@@ -247,7 +245,7 @@ actor CompilerStore {
         guard !keys.isEmpty else { return [] }
         // Check before requesting any bytes from the runner. Commit checks again after the transfer.
         guard let directory = try folder(scope.folder, write: true),
-              try freeBytes(directory) >= RunnerStorageSample.lowSpaceBytes else { throw POSIXError(.ENOSPC) }
+              try volume(directory).available >= RunnerStorageSample.lowSpaceBytes else { throw POSIXError(.ENOSPC) }
         return try database(scope, write: false) { db in
             try statement(db, "SELECT 1 FROM entries WHERE owner=? AND repository=? AND kind=? AND digest=?") { query in
                 try keys.filter { key in

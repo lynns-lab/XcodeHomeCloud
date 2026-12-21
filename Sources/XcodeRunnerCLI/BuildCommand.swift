@@ -323,7 +323,10 @@ struct BuildOptions: ParsableArguments {
         )
         if let host, let cache {
             let maintenance = CompilationCacheMaintenance(directory: host.cacheStorage.compilationCacheDirectory, storage: host.cacheStorage)
-            runner.prepareHostedCompilationCache = { await maintenance.stageBeforeBuild(cache.directory) }
+            runner.prepareHostedCompilationCache = {
+                await maintenance.stageBeforeBuild(cache.directory)
+                return try maintenance.beginBuild(in: cache.directory)
+            }
         }
         runner.removesImplicitDerivedData = action == .test || action == .testWithoutBuilding
         let operationLease: FileHandle?

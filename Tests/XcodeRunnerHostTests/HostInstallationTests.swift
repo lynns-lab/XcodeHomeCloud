@@ -58,7 +58,7 @@ struct HostInstallationTests {
         defer { try? FileManager.default.removeItem(at: root) }
         let installation = HostInstallation(homeDirectory: root.appending(path: "Home"))
         let storage = try installation.initializeStorage(at: root.appending(path: "Job data"))
-        let store = CompilerStore(storage: storage) { _ in RunnerStorageSample.lowSpaceBytes }
+        let store = CompilerStore(storage: storage) { _ in CacheVolume(available: 30_000_000_000, total: 100_000_000_000) }
         let scope = CompilerScope(repository: 3, owner: 2, isPublic: true)
         var object = CompilerObject()
         object.blob.data = Data("compiler result".utf8)
@@ -108,7 +108,8 @@ struct HostInstallationTests {
         #expect(!FileManager.default.fileExists(atPath: storage.directory.path))
     }
 
-    @Test func lowSpaceReclaimsOnlyOldSharedRepositoriesUntilSpaceRecovers() async throws {
+    @Test(arguments: [RunnerStorageSample.lowSpaceBytes - 1, Int64(29_999_999_999), Int64(40_000_000_000)])
+    func lowSpaceReclaimsOnlyOldSharedRepositoriesUntilSpaceRecovers(available: Int64) async throws {
         let files = FileManager.default
         let root = URL.temporaryDirectory.appending(component: UUID().uuidString)
         defer { try? files.removeItem(at: root) }
@@ -122,7 +123,7 @@ struct HostInstallationTests {
         let low = Mutex(false)
         let store = CompilerStore(storage: storage) { _ in
             let underPressure = low.withLock { $0 } && FileManager.default.fileExists(atPath: oldDatabase.path)
-            return RunnerStorageSample.lowSpaceBytes - (underPressure ? 1 : 0)
+            return CacheVolume(available: underPressure ? available : 50_000_000_000, total: 100_000_000_000)
         }
         var object = CompilerObject()
         object.blob.data = Data("compiler output".utf8)
@@ -138,13 +139,22 @@ struct HostInstallationTests {
         #expect(try await store.read(key, in: old) == data)
         #expect(try await store.read(key, in: recent) == data)
         low.withLock { $0 = true }
-        await #expect(throws: POSIXError.self) { try await store.missing([key], in: recent) }
-        await #expect(throws: POSIXError.self) {
-            try await store.commit([key: data], expecting: [key], in: recent)
+        if available < RunnerStorageSample.lowSpaceBytes {
+            await #expect(throws: POSIXError.self) { try await store.missing([key], in: recent) }
+            await #expect(throws: POSIXError.self) {
+                try await store.commit([key: data], expecting: [key], in: recent)
+            }
+        } else {
+            #expect(try await store.missing([key], in: recent).isEmpty)
         }
         try await store.cleanIfNeeded()
         #expect(files.fileExists(atPath: oldDatabase.path))
-        try await store.cleanIfNeeded(at: Date().addingTimeInterval(CompilerStore.batchInterval + 1))
+        let next = Date().addingTimeInterval(CompilerStore.batchInterval + 1)
+        try await store.cleanIfNeeded(at: next)
+        if available == 40_000_000_000 {
+            #expect(files.fileExists(atPath: oldDatabase.path))
+            try await store.cleanIfNeeded(at: next, continuing: true)
+        }
         #expect(try await store.read(key, in: old) == nil)
         #expect(try await store.read(key, in: recent) == data)
         #expect(files.fileExists(atPath: local.path))
@@ -165,7 +175,7 @@ struct HostInstallationTests {
             try files.removeItem(at: storage.compilationCacheDirectory)
         }
         try files.createSymbolicLink(at: storage.compilationCacheDirectory, withDestinationURL: cache)
-        let store = CompilerStore(storage: storage) { _ in RunnerStorageSample.lowSpaceBytes }
+        let store = CompilerStore(storage: storage) { _ in CacheVolume(available: 30_000_000_000, total: 100_000_000_000) }
         let scope = CompilerScope(repository: 1, owner: 2, isPublic: true)
         var object = CompilerObject()
         object.blob.data = Data("object".utf8)
@@ -320,6 +330,56 @@ struct HostInstallationTests {
         _ = await shared.handle(.stage(action, complete))
         await shared.finish()
         #expect(uploads.withLock { $0 } == [[key: value, action: complete, output: bytes], [other: value], [key: value], [action: complete]])
+    }
+
+    @Test func storageAboveSeventyPercentReclaimsOnlyIdleBuildCachesInAgeOrder() throws {
+        let files = FileManager.default
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? files.removeItem(at: root) }
+        let now = Date()
+        let maintenance = CompilationCacheMaintenance(directory: root)
+        func generation(_ name: String, age: TimeInterval) throws -> URL {
+            let folder = root.appending(path: name)
+            let generation = folder.appending(path: "builtin/v1.1")
+            try files.createDirectory(at: generation, withIntermediateDirectories: true)
+            for marker in ["lock", "v1.validation"] {
+                try Data().write(to: folder.appending(path: "builtin/\(marker)"))
+            }
+            for url in [generation, folder] {
+                try files.setAttributes([.modificationDate: now.addingTimeInterval(-age)], ofItemAtPath: url.path)
+            }
+            return generation
+        }
+        let busy = try generation("remote", age: 5000)
+        let lease = try #require(try maintenance.beginBuild(in: root.appending(path: "remote")))
+        defer { withExtendedLifetime(lease) {} }
+        let old = try generation("101", age: 4000)
+        let newer = try generation("102", age: 3000)
+        let recent = try generation("103", age: 0)
+        let unrelated = try generation("unknown", age: 5000)
+        let unmarked = try generation("104", age: 5000)
+        try files.removeItem(at: unmarked.deletingLastPathComponent().appending(path: "v1.validation"))
+        let full = CacheVolume(available: 299_999_999_999, total: 1_000_000_000_000)
+        let threshold = CacheVolume(available: 300_000_000_000, total: full.total)
+        let recovered = CacheVolume(available: 500_000_000_000, total: full.total)
+        try maintenance.deleteStaged(reclaimIfNeeded: true, volume: { _ in threshold }, now: now)
+        #expect(files.fileExists(atPath: old.path))
+        try maintenance.deleteStaged(reclaimIfNeeded: true, volume: { _ in
+            files.fileExists(atPath: old.path) ? full : recovered
+        }, now: now)
+        #expect(!files.fileExists(atPath: old.path))
+        #expect(files.fileExists(atPath: newer.path))
+        let oldest = try generation("105", age: 4000)
+        let moreNeeded = try maintenance.deleteStaged(reclaimIfNeeded: true, volume: { _ in
+            files.fileExists(atPath: oldest.path) ? full : threshold
+        }, now: now)
+        #expect(moreNeeded)
+        #expect(!files.fileExists(atPath: newer.path))
+        #expect(files.fileExists(atPath: recent.path))
+        try maintenance.deleteStaged(reclaimIfNeeded: true, volume: { _ in full }, now: now.addingTimeInterval(601))
+        #expect(files.fileExists(atPath: busy.path))
+        #expect(files.fileExists(atPath: unrelated.path))
+        #expect(files.fileExists(atPath: unmarked.path))
     }
 
     @Test func compilationCacheMaintenancePreservesLiveAndUnrecognizedGenerations() async throws {

@@ -15,7 +15,7 @@ public struct XcodeRunner: Sendable {
     package var packageWorkspacesMoveWithStorage = false
     package var remoteOperationLease: Int32?
     package var validateHostedStorage: (@Sendable () throws -> Void)?
-    package var prepareHostedCompilationCache: (@Sendable () async -> Void)?
+    package var prepareHostedCompilationCache: (@Sendable () async throws -> FileHandle?)?
     package var removesImplicitDerivedData = false
     public var executionPool: HostExecutionPool?
     /// A shared Simulator pool. When nil, runs use executionPool.simulatorPool,
@@ -262,7 +262,9 @@ public struct XcodeRunner: Sendable {
             options.teardownSequence = [
                 .send(signal: .kill, toProcessGroup: true, allowedDurationToNextStep: .zero),
             ]
-            let leases = [remoteOperationLease, inheritedLeaseDescriptor,
+            let cacheLease = try await prepareHostedCompilationCache?()
+            defer { withExtendedLifetime(cacheLease) {} }
+            let leases = [remoteOperationLease, inheritedLeaseDescriptor, cacheLease?.fileDescriptor,
                           packageWorkspace?.lock.fileDescriptor, packageWorkspace?.generation.fileDescriptor].compactMap { $0 }
             if !leases.isEmpty {
                 // An xcodebuild that outlives its parent still owns its job, Simulator, and package folder leases.
@@ -277,7 +279,6 @@ public struct XcodeRunner: Sendable {
             var retriedWithoutCaching = false
             var downloadedMetalToolchain = false
             while true {
-                await prepareHostedCompilationCache?()
                 try Task.checkCancellation()
                 let buildEnvironment = environment.merging(request.secretEnvironment) { _, secret in secret }
                 let execution = try await Subprocess.run(
