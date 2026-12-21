@@ -585,6 +585,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
     private var resourceMonitoring: Task<Void, Never>?
     private var jobStorageMonitoring: Task<Void, Never>?
     private var volumeMonitoring: Task<Void, Never>?
+    private var publicListeners: Task<Void, Never>?
     private var githubMonitoring: Task<Void, Never>?
     private var remoteOperationMaintenance: Task<Void, Never>?
     private var compilationCacheMaintenance: Task<Void, Never>?
@@ -659,6 +660,10 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
         settingsServer?.start()
         settings.management.start()
         settings.managedMacs.start()
+        publicListeners = Task {
+            settings.github.dispatch.durations = settings.operations.history.durations
+            await settings.github.listenForPublicJobs(timeline: githubTimeline)
+        }
         dashboardPairing.dashboardJobs.notifications?.didFinishLaunching { [weak self] in self?.openRun($0) }
         #if arch(arm64)
         if #available(macOS 27, *) {
@@ -1003,6 +1008,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
         resourceMonitoring?.cancel()
         jobStorageMonitoring?.cancel()
         volumeMonitoring?.cancel()
+        publicListeners?.cancel()
         githubMonitoring?.cancel()
         remoteOperationMaintenance?.cancel()
         compilationCacheMaintenance?.cancel()
@@ -1023,6 +1029,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
                 }
             }
             await settings.distribution.shutdown()
+            await publicListeners?.value
             await settings.github.shutDown()
             await settings.management.shutDown()
             await settings.managedMacsRelay.shutDown()

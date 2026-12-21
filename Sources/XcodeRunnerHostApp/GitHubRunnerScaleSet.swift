@@ -3,6 +3,7 @@ import Observation
 import XcodeRunnerHostProtocol
 import XcodeRunnerHostSupport
 import XcodeRunnerKit
+import XcodeRunnerVM
 
 package enum GitHubRunnerAccess: String, Codable, Sendable {
     // A peer predating the private-only check must not acknowledge a native job.
@@ -10,7 +11,6 @@ package enum GitHubRunnerAccess: String, Codable, Sendable {
     case queuedJobs
     case checkConnection
     case acceptJob = "acceptPrivateJob"
-    case connectPublicVM, acceptPublicVMJob
 }
 
 /// One repository runner's GitHub scale set. An offer remains on GitHub until the runner acquires it.
@@ -151,6 +151,7 @@ package struct GitHubRunnerScaleSet: Sendable {
         struct Reference: Decodable { let id: Int }
     }
     private let id: Int
+    let repository: String
     let labels: [String]
     let needsLabelRefresh: Bool
     private let hasStaleRoutingLabels: Bool
@@ -310,7 +311,7 @@ package struct GitHubRunnerScaleSet: Sendable {
             }
         }
         let observedLabels = existing == nil ? scaleSet.labels : updatedLabels ?? scaleSet.labels
-        return Self(id: id, labels: observedLabels.map(\.name).sorted(),
+        return Self(id: id, repository: grant.repository, labels: observedLabels.map(\.name).sorted(),
                     needsLabelRefresh: needsLabelRefresh, hasStaleRoutingLabels: hasStaleRoutingLabels,
                     sessionFile: sessionFile, sessionStorage: sessionStorage, session: session, endpoint: endpoint,
                     runnersURL: runners,
@@ -339,20 +340,9 @@ package struct GitHubRunnerScaleSet: Sendable {
         }
     }
 
-    /// Poll throughout the job, including while the Mac is full. GitHub can withdraw an offer before a runner starts.
-    @MainActor func listen(
-        pool: HostExecutionPool,
-        trace context: GitHubJobTimeline.Context,
-        hasCapacity: @escaping @MainActor @Sendable () -> Bool,
-        jobCapacity: GitHubJobCapacity? = nil,
-        isolatedGuest: Bool = false,
-        initialRead: @Sendable () -> Void = {},
-        stopWhenIdle: @escaping @MainActor @Sendable () -> Bool = { false },
-        workerIsRunning: @escaping @MainActor @Sendable () throws -> Bool,
-        whileAuthorized: @escaping @MainActor @Sendable (GitHubRunnerAccess) async throws -> Void,
-        begin: @escaping @MainActor @Sendable () async throws -> Void, finish: @escaping @MainActor @Sendable () -> Void,
-        run: @escaping @MainActor @Sendable (Int32, @MainActor @Sendable (Int) -> Void, @MainActor @Sendable () -> Void) async throws -> Void
-    ) async throws {
+    private typealias PollCapacity = (slots: Int, reason: GitHubJobTimeline.Capacity?)
+
+    private func opened(_ context: GitHubJobTimeline.Context) -> GitHubJobTimeline.Context {
         var trace = context
         trace.listener.scaleSetID = id
         trace.listener.sessionID = session.sessionId
@@ -361,15 +351,62 @@ package struct GitHubRunnerScaleSet: Sendable {
             $0.assignedJobs = session.statistics?.totalAssignedJobs
             $0.availableJobs = session.statistics?.totalAvailableJobs
         }
+        return trace
+    }
+
+    @MainActor func listen(
+        for dispatch: GitHubJobDispatch, trace context: GitHubJobTimeline.Context,
+        authorize: @escaping @MainActor () async throws -> VMNetworkPolicy?
+    ) async throws {
+        let trace = opened(context)
+        let intake = GitHubJobDispatch.Intake(set: self, trace: trace, authorize: authorize)
         defer { trace.record(.sessionStopped) }
-        let jobs = Jobs(pool: pool, set: self, trace: trace, isolatedGuest: isolatedGuest, workerIsRunning: workerIsRunning,
+        try await dispatch.retryRemovals(for: trace.repositoryID, on: self)
+        dispatch.open(intake)
+        defer { dispatch.close(intake) }
+        var last: Int?
+        while intake.failure == nil {
+            try Task.checkCancellation()
+            guard let result = try await next(after: last, capacity: {
+                (dispatch.capacity(for: trace.repositoryID), nil)
+            }, trace: trace, ended: { intake.failure != nil }) else { continue }
+            let message = result.message
+            let body = message.body ?? ""
+            let events = body.isEmpty ? [] : try JSONDecoder().decode([Offer].self, from: Data(body.utf8))
+            // GitHub can offer work while all VMs are busy. Only the assignment count requests runners.
+            let available = events.filter { $0.messageType == "JobAvailable" }.compactMap(\.runnerRequestId)
+            if !available.isEmpty { _ = try await acquire(available) }
+            var statistics = message.statistics
+            if statistics == nil { statistics = try await currentStatistics() }
+            guard let statistics else { throw GitHubError.invalidResponse }
+            try dispatch.receive(events, statistics: statistics, pollID: result.pollID, in: intake)
+            try await acknowledge(message.messageId)
+            last = message.messageId
+        }
+        if let failure = intake.failure { throw failure }
+    }
+
+    /// Poll throughout the job, including while the Mac is full. GitHub can withdraw an offer before a runner starts.
+    @MainActor func listen(
+        pool: HostExecutionPool,
+        trace context: GitHubJobTimeline.Context,
+        hasCapacity: @escaping @MainActor @Sendable () -> Bool,
+        jobCapacity: GitHubJobCapacity? = nil,
+        stopWhenIdle: @escaping @MainActor @Sendable () -> Bool = { false },
+        workerIsRunning: @escaping @MainActor @Sendable () throws -> Bool,
+        whileAuthorized: @escaping @MainActor @Sendable (GitHubRunnerAccess) async throws -> Void,
+        begin: @escaping @MainActor @Sendable () async throws -> Void, finish: @escaping @MainActor @Sendable () -> Void,
+        run: @escaping @MainActor @Sendable (Int32, @MainActor @Sendable (Int) -> Void, @MainActor @Sendable () -> Void) async throws -> Void
+    ) async throws {
+        let trace = opened(context)
+        defer { trace.record(.sessionStopped) }
+        let jobs = Jobs(pool: pool, set: self, trace: trace, workerIsRunning: workerIsRunning,
                         authorize: { try await whileAuthorized(.acceptJob) }, begin: begin, finish: finish, run: run)
         jobs.capacity = jobCapacity
         jobs.stopWhenIdle = stopWhenIdle
         try await withTaskCancellationHandler {
             do {
                 if !hasStaleRoutingLabels { try await jobs.receive([], statistics: session.statistics, recovering: true) }
-                initialRead()
                 var last: Int?
                 var retryUntil: ContinuousClock.Instant?
                 let done = { @MainActor @Sendable in jobs.ended || (jobs.current == nil && stopWhenIdle()) }
@@ -382,7 +419,10 @@ package struct GitHubRunnerScaleSet: Sendable {
                             if needsLabelRefresh { return .refreshingLabels }
                             return hasCapacity() ? .selected : .notSelected
                         }
-                        guard let result = try await next(after: last, capacity: capacity, trace: trace, ended: done) else {
+                        guard let result = try await next(after: last, capacity: {
+                            let reason = capacity()
+                            return (reason.slots, reason)
+                        }, trace: trace, ended: done) else {
                             if !done() {
                                 if jobs.holdsSlot {
                                     if !jobs.started, try workerIsRunning() { jobs.workerStarted() }
@@ -431,11 +471,7 @@ package struct GitHubRunnerScaleSet: Sendable {
             } catch {
                 // A disconnected managing account stops admissions. A listener or network failure must not kill
                 // an accepted job while its runner still owns the checkout.
-                // A public guest cannot be trusted to report its own exit if the control plane is lost.
-                await jobs.drain(cancel: isolatedGuest || Task.isCancelled)
-                if isolatedGuest, let failure = jobs.failure {
-                    throw HostSettingsError("\(error.localizedDescription) \(failure.localizedDescription)")
-                }
+                await jobs.drain(cancel: Task.isCancelled)
                 throw error
             }
             if let failure = jobs.failure { throw failure }
@@ -459,7 +495,6 @@ package struct GitHubRunnerScaleSet: Sendable {
         let pool: HostExecutionPool
         let set: GitHubRunnerScaleSet
         let trace: GitHubJobTimeline.Context
-        let isolatedGuest: Bool
         let workerIsRunning: @MainActor @Sendable () throws -> Bool
         let authorize: @MainActor @Sendable () async throws -> Void
         let begin: @MainActor @Sendable () async throws -> Void
@@ -511,7 +546,6 @@ package struct GitHubRunnerScaleSet: Sendable {
         private(set) var started = false
         private var wasAssigned = false
         private var pickupRead: Task<Void, Never>?
-        private var guestExitDeadline: Task<Void, Never>?
         private var needsPickupRead = false
         private var assignmentRevision = 0
 
@@ -578,7 +612,7 @@ package struct GitHubRunnerScaleSet: Sendable {
             trace.record(.workerObserved) { $0.runnerID = runnerID }
         }
 
-        init(pool: HostExecutionPool, set: GitHubRunnerScaleSet, trace: GitHubJobTimeline.Context, isolatedGuest: Bool,
+        init(pool: HostExecutionPool, set: GitHubRunnerScaleSet, trace: GitHubJobTimeline.Context,
              workerIsRunning: @escaping @MainActor @Sendable () throws -> Bool,
              authorize: @escaping @MainActor @Sendable () async throws -> Void,
              begin: @escaping @MainActor @Sendable () async throws -> Void, finish: @escaping @MainActor @Sendable () -> Void,
@@ -586,7 +620,6 @@ package struct GitHubRunnerScaleSet: Sendable {
             self.pool = pool
             self.set = set
             self.trace = trace
-            self.isolatedGuest = isolatedGuest
             self.workerIsRunning = workerIsRunning
             self.authorize = authorize
             self.begin = begin
@@ -648,14 +681,6 @@ package struct GitHubRunnerScaleSet: Sendable {
                         guard workerJob.matches(JobIdentity(event)) else { continue }
                     }
                     started = true
-                    // GitHub can finish first. Give the guest time to confirm its cache upload and
-                    // report the listener exit status, but still retire a stuck worker.
-                    if isolatedGuest, guestExitDeadline == nil, let current {
-                        guestExitDeadline = Task {
-                            do { try await Task.sleep(for: .seconds(10)) } catch { return }
-                            current.cancel()
-                        }
-                    }
                 }
                 let withdrawn = events.contains { $0.messageType == "JobCompleted" && pending.matches(JobIdentity($0)) }
                 if !started, workerJob.isEmpty, withdrawn { current?.cancel() }
@@ -727,10 +752,7 @@ package struct GitHubRunnerScaleSet: Sendable {
             else if let predicted { (requestedAt, reason) = (predicted.job.requestedAt, "advertisedRun") }
             else if let queuedAt { (requestedAt, reason) = (queuedAt, "queueTime") }
             else { (requestedAt, reason) = (Date(), "firstObserved") }
-            // The guest may release its slot as soon as the initial read returns, before the task below runs.
-            let waiter = isolatedGuest
-                ? try await pool.enqueue(requestedAt: requestedAt, assigned: assigned)
-                : predicted?.waiter ?? turn?.waiter
+            let waiter = predicted?.waiter ?? turn?.waiter
             admission = Admission(requestID: id, jobID: details?.jobId, pollID: pollID, requestedAt: requestedAt,
                                   queuedAt: queuedAt, priorityAt: predicted?.priorityAt ?? requestedAt, prioritySource: reason, candidateJobID: candidateID)
             wasAssigned = assigned
@@ -747,8 +769,7 @@ package struct GitHubRunnerScaleSet: Sendable {
                     }
                     outcome = Task.isCancelled ? .cancelled : .finished
                 } catch {
-                    let cancelled = error is CancellationError || (error as? URLError)?.code == .cancelled
-                    if !Task.isCancelled || (isolatedGuest && !cancelled) { failure = error }
+                    if !Task.isCancelled { failure = error }
                     outcome = failure == nil || error is CancellationError ? .cancelled : .failed
                 }
                 trace.record(.admissionEnded) {
@@ -756,7 +777,6 @@ package struct GitHubRunnerScaleSet: Sendable {
                     $0.outcome = outcome
                 }
                 ended = true
-                guestExitDeadline?.cancel()
                 pickupRead?.cancel()
                 await pickupRead?.value
             }
@@ -811,7 +831,7 @@ package struct GitHubRunnerScaleSet: Sendable {
         }
     }
 
-    @MainActor private func next(after last: Int?, capacity: @escaping @MainActor @Sendable () -> GitHubJobTimeline.Capacity,
+    @MainActor private func next(after last: Int?, capacity: @escaping @MainActor @Sendable () -> PollCapacity,
                                  trace: GitHubJobTimeline.Context,
                                  ended: @escaping @MainActor @Sendable () -> Bool) async throws -> PolledMessage? {
         let advertised = capacity()
@@ -831,11 +851,11 @@ package struct GitHubRunnerScaleSet: Sendable {
         for await value in Observations(changed) where value { return }
     }
 
-    private func poll(after last: Int?, capacity: GitHubJobTimeline.Capacity, trace: GitHubJobTimeline.Context) async throws -> PolledMessage? {
+    private func poll(after last: Int?, capacity: PollCapacity, trace: GitHubJobTimeline.Context) async throws -> PolledMessage? {
         try await queue.perform { session in try await poll(session, after: last, capacity: capacity, trace: trace) }
     }
 
-    private func poll(_ session: Session, after last: Int?, capacity: GitHubJobTimeline.Capacity,
+    private func poll(_ session: Session, after last: Int?, capacity: PollCapacity,
                       trace: GitHubJobTimeline.Context) async throws -> PolledMessage? {
         var url = session.messageQueueUrl
         if let last { url = url.appending(queryItems: [.init(name: "lastMessageId", value: String(last))]) }
@@ -847,7 +867,7 @@ package struct GitHubRunnerScaleSet: Sendable {
         trace.record(.pollSent) {
             $0.pollID = pollID
             $0.capacity = capacity.slots
-            $0.capacityReason = capacity
+            $0.capacityReason = capacity.reason
         }
         let (data, response): (Data, HTTPURLResponse)
         do {
@@ -928,13 +948,13 @@ package struct GitHubRunnerScaleSet: Sendable {
         }
     }
 
-    private static func serverTime(_ value: String?) -> Date? {
+    static func serverTime(_ value: String?) -> Date? {
         guard let value, !value.hasPrefix("0001-01-01") else { return nil }
         return (try? Date(value, strategy: Date.ISO8601FormatStyle(includingFractionalSeconds: true)))
             ?? (try? Date(value, strategy: .iso8601))
     }
 
-    private func currentStatistics() async throws -> Statistics? {
+    func currentStatistics() async throws -> Statistics? {
         struct State: Decodable { let statistics: Statistics? }
         let url = Self.versioned(endpoint).appending(queryItems: [.init(name: "includeStatistics", value: "true")])
         let state: State = try await admin.perform { credentials in
@@ -954,14 +974,18 @@ package struct GitHubRunnerScaleSet: Sendable {
     }
 
     func acquire(_ job: Int64, stopped: @MainActor @Sendable () -> Bool) async throws -> Bool {
-        let jobs: Listing<Int64> = try await queue.perform { session in
+        try await acquire([job], stopped: stopped).contains(job)
+    }
+
+    private func acquire(_ jobs: [Int64], stopped: @MainActor @Sendable () -> Bool = { false }) async throws -> [Int64] {
+        let acquired: Listing<Int64> = try await queue.perform { session in
             // A 401 can suspend the attempt for credential renewal. A pause takes effect before the retry.
             guard await !stopped() else { return Listing(value: []) }
             return try await Self.json(Self.versioned(endpoint.appending(path: "acquirejobs")), method: "POST",
                 authorization: "Bearer " + session.messageQueueAccessToken,
-                body: JSONEncoder().encode([job]), transport: transport)
+                body: JSONEncoder().encode(jobs), transport: transport)
         }
-        return jobs.value.contains(job)
+        return acquired.value
     }
 
     func configuration(name: String, workFolder: String) async throws -> JIT {
@@ -1013,15 +1037,6 @@ package struct GitHubRunnerScaleSet: Sendable {
         } catch GitHubError.response(status: 404, message: _) { }
         try sessionStorage?.checkSelectedVolume()
         do { try FileManager.default.removeItem(at: sessionFile) } catch CocoaError.fileNoSuchFile { }
-    }
-
-    /// The dedicated VM service owns this set across all of its short-lived sessions.
-    func removeScaleSet() async throws {
-        do {
-            try await admin.perform { credentials in
-                try await Self.delete(Self.versioned(endpoint), token: credentials.token, transport: transport)
-            }
-        } catch GitHubError.response(status: 404, message: _) {}
     }
 
     private static func delete(_ url: URL, token: String, transport: GitHubClient.Transport) async throws {

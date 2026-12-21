@@ -39,6 +39,7 @@ extension GitHubHostConfiguration {
 @MainActor @Observable
 final class GitHubHostSettings {
     let app: GitHubApp
+    let dispatch = GitHubJobDispatch()
     private let installation: HostInstallation
     private let record: URL
     private let authentication: GitHubAuthentication
@@ -1152,7 +1153,7 @@ extension GitHubHostSettings {
 
     static func requestAdmission(from manager: HostPairing, repositoryID: Int, access: GitHubRunnerAccess) async throws -> HostLinkReply {
         let reply = try await manager.sendToManager(.runnerAdmission(repositoryID: repositoryID, access: access),
-            timeout: access == .connect || access == .connectPublicVM || access == .queuedJobs ? PairedMacs.changeTimeout : HostLink.requestTimeout)
+            timeout: access == .connect || access == .queuedJobs ? PairedMacs.changeTimeout : HostLink.requestTimeout)
         if case .refused(let reason) = reply { throw HostSettingsError(reason) }
         if case .queueReadPaused(let retryAfter) = reply {
             // The manager and runner can have different wall clocks.
@@ -1163,53 +1164,168 @@ extension GitHubHostSettings {
 
     /// A deselected repository cannot grant a new listener. The manager can still remove this pairing's set.
     func retirePublicRunner(repositoryID: Int, pairing: UUID, slot: Int) async throws {
-        guard PublicRunnerStatus.supportedVMCounts.contains(slot), management?.manager == nil,
+        guard PublicRunnerStatus.supportedVMCounts.contains(slot) else {
+            throw HostSettingsError("The public repository is no longer available for runner cleanup.")
+        }
+        try await removePublicScaleSet(PublicRunnerStatus.listenerName(pairing: pairing, slot: slot), repositoryID: repositoryID)
+    }
+
+    private func removePublicScaleSet(_ name: String, repositoryID: Int) async throws {
+        guard management?.manager == nil,
               let repository = repositories.first(where: { $0.id == repositoryID }) else {
             throw HostSettingsError("The public repository is no longer available for runner cleanup.")
         }
-        let name = PublicRunnerStatus.listenerName(pairing: pairing, slot: slot)
         try await authenticated { token in
             try await client.removeJobScaleSet(name, in: repository, accessToken: token)
         }
     }
 
-    func authorizeRunner(repositoryID: Int, access: GitHubRunnerAccess) async throws -> HostLinkReply {
+    private func account(for repositoryID: Int, scope: RepositoryScope?) throws -> Int {
         guard management?.manager == nil, !isShuttingDown, let accountID = account?.id else { throw GitHubError.notSignedIn }
         guard let saved = configuration.repositories.first(where: { $0.id == repositoryID }) else {
             throw HostSettingsError("The repository is no longer selected on the manager.")
         }
-        let scope = approvedScope(saved)
-        let publicVM = access == .connectPublicVM || access == .acceptPublicVMJob
-        guard !changedVisibility.contains(repositoryID),
-              access == .checkConnection || scope == (publicVM ? .publicRunners : .privateRunners) else {
+        guard !changedVisibility.contains(repositoryID), scope == nil || approvedScope(saved) == scope else {
             throw HostSettingsError("Select this repository again to authorize its current execution environment.")
         }
-        if access == .checkConnection { return .completed }
-        if access == .queuedJobs { return try await queueSnapshot(repositoryID: repositoryID, accountID: accountID) }
-        let (reply, token): (HostLinkReply, String) = try await authenticated { token in
-            if access == .acceptPublicVMJob {
-                let entry = try await client.admittedRepository(repositoryID, publicVM: true, accessToken: token)
-                let file = installation.hostRoot.appending(path: "PublicVM/Network/\(repositoryID).json")
-                let policy = try VMNetworkPolicy.load(at: file)
-                if let policy, entry.ownerID != policy.ownerID {
-                    throw HostSettingsError("Check the owner ID in the manager’s network policy for repository \(repositoryID).")
-                }
-                return (.publicVMNetwork(policy), token)
+        return accountID
+    }
+
+    private func authorize<Value>(
+        _ repositoryID: Int, scope: RepositoryScope, accepting: Bool,
+        operation: @MainActor (String) async throws -> Value
+    ) async throws -> Value {
+        let accountID = try account(for: repositoryID, scope: scope)
+        let (value, token) = try await authenticated { token in (try await operation(token), token) }
+        guard (try? account(for: repositoryID, scope: scope)) == accountID else { throw GitHubError.authenticationChanged }
+        if accepting { readCompletedRuns(in: repositoryID, token: token, quota: quota(for: accountID)) }
+        return value
+    }
+
+    func authorizeRunner(repositoryID: Int, access: GitHubRunnerAccess) async throws -> HostLinkReply {
+        switch access {
+        case .checkConnection:
+            _ = try account(for: repositoryID, scope: nil)
+            return .completed
+        case .queuedJobs:
+            return try await queueSnapshot(repositoryID: repositoryID, accountID: account(for: repositoryID, scope: .privateRunners))
+        case .connect, .acceptJob:
+            return try await authorize(repositoryID, scope: .privateRunners, accepting: access == .acceptJob) { token in
+                let grant = try await client.authorizeJob(in: repositoryID, issueToken: access == .connect, accessToken: token)
+                return grant.map(HostLinkReply.runnerGrant) ?? .completed
             }
-            let grant = try await client.authorizeJob(
-                in: repositoryID, issueToken: access == .connect || access == .connectPublicVM,
-                publicVM: publicVM, accessToken: token
-            )
-            return (grant.map(HostLinkReply.runnerGrant) ?? .completed, token)
         }
-        guard account?.id == accountID, !changedVisibility.contains(repositoryID),
-              configuration.repositories.contains(where: { $0.id == repositoryID && approvedScope($0) == scope }) else {
-            throw GitHubError.authenticationChanged
+    }
+
+    private func publicGrant(_ id: Int) async throws -> GitHubRunnerScaleSet.Grant {
+        try await authorize(id, scope: .publicRunners, accepting: false) { token in
+            guard let grant = try await client.authorizeJob(in: id, issueToken: true, publicVM: true, accessToken: token)
+            else { throw HostLinkError.unexpectedReply }
+            return grant
         }
-        if access == .acceptJob || access == .acceptPublicVMJob {
-            readCompletedRuns(in: repositoryID, token: token, quota: quota(for: accountID))
+    }
+
+    func publicJobPolicy(_ id: Int, ownerID: Int?) async throws -> VMNetworkPolicy? {
+        try await authorize(id, scope: .publicRunners, accepting: true) { token in
+            let entry = try await client.admittedRepository(id, publicVM: true, accessToken: token)
+            let policy = try VMNetworkPolicy.load(at: installation.hostRoot.appending(path: "PublicVM/Network/\(id).json"))
+            if let policy {
+                guard entry.ownerID == policy.ownerID else {
+                    throw HostSettingsError("Check the owner ID in the manager’s network policy for repository \(id).")
+                }
+                guard ownerID == policy.ownerID else { throw HostSettingsError("The repository owner changed before VM dispatch.") }
+            }
+            return policy
         }
-        return reply
+    }
+
+    func publicPlan(for mac: UUID) -> PublicRunnerPlan {
+        dispatch.plan(selectedPublicRepositories, for: mac)
+    }
+
+    private enum PublicScaleSetOperation { case listen, remove }
+
+    private var publicScaleSetOperations: [Int: PublicScaleSetOperation] {
+        guard let management, management.manager == nil, account != nil, configurationReadError == nil else { return [:] }
+        var operations: [Int: PublicScaleSetOperation] = [:]
+        for repository in selectedPublicRepositories { operations[repository.id] = .listen }
+        let registered = dispatch.idleScaleSets
+        let linked = savedRepositoryIDs
+        for repository in repositories where !linked.contains(repository.id) {
+            if let name = registered[repository.id],
+               name == PublicRunnerStatus.scaleSetName(manager: management.hostID, repositoryID: repository.id) {
+                operations[repository.id] = .remove
+            }
+        }
+        return operations
+    }
+
+    func listenForPublicJobs(timeline: GitHubJobTimeline) async {
+        var tasks: [Int: (operation: PublicScaleSetOperation, task: Task<Void, Never>)] = [:]
+        while !Task.isCancelled {
+            do {
+                try dispatch.restore(in: installation.hostRoot)
+                break
+            } catch {
+                for repository in selectedPublicRepositories { dispatch.errors[repository.id] = error.localizedDescription }
+                do { try await Task.sleep(for: .seconds(60)) } catch { return }
+            }
+        }
+        for await operations in Observations({ self.publicScaleSetOperations }) {
+            for (id, (operation, task)) in tasks where operations[id] != operation {
+                task.cancel()
+                await task.value
+                tasks[id] = nil
+                dispatch.errors[id] = nil
+            }
+            // The repository can be selected again while its previous session is closing.
+            for (id, operation) in publicScaleSetOperations where tasks[id] == nil {
+                tasks[id] = (operation, Task { await managePublicScaleSet(in: id, operation: operation, timeline: timeline) })
+            }
+        }
+        for (_, task) in tasks.values { task.cancel() }
+        for (_, task) in tasks.values { await task.value }
+    }
+
+    private func managePublicScaleSet(in id: Int, operation: PublicScaleSetOperation, timeline: GitHubJobTimeline) async {
+        guard let management else { return }
+        while !Task.isCancelled {
+            var trace: GitHubJobTimeline.Context?
+            do {
+                try management.prepareLocalSubmission()
+                let name = PublicRunnerStatus.scaleSetName(manager: management.hostID, repositoryID: id)
+                if operation == .remove {
+                    try await removePublicScaleSet(name, repositoryID: id)
+                    try dispatch.updateScaleSetRegistration(for: id, name: nil)
+                    return
+                }
+                let context = GitHubJobTimeline.Context(timeline: timeline, repositoryID: id, workload: .macOS, listener: .init(name: name))
+                trace = context
+                let grant = try await publicGrant(id)
+                let set = try await GitHubRunnerScaleSet.connect(
+                    grant: grant, name: name, labels: ["self-hosted", "macOS", "ARM64", PublicRunnerStatus.label],
+                    owner: name, sessionFile: installation.hostRoot.appending(path: "\(name).json"),
+                    renewGrant: { try await self.publicGrant(id) }, serviceOwned: true, transport: client.transport
+                )
+                do {
+                    try dispatch.updateScaleSetRegistration(for: id, name: name)
+                    try await set.listen(for: dispatch, trace: context) {
+                        try await self.publicJobPolicy(id, ownerID: grant.ownerID)
+                    }
+                } catch {
+                    let failure = error
+                    do { try await Task { try await set.close() }.value }
+                    catch { throw HostSettingsError("\(failure.localizedDescription) Cleanup failed: \(error.localizedDescription)") }
+                    throw failure
+                }
+            } catch {
+                if Task.isCancelled && (error is CancellationError || (error as? URLError)?.code == .cancelled) { return }
+                dispatch.errors[id] = error.localizedDescription
+                trace?.record(.listenerUnavailable)
+                FileHandle.standardError.write(Data("Public repository \(id): \(error.localizedDescription)\n".utf8))
+                do { try await Task.sleep(for: .seconds(60)) } catch { return }
+            }
+        }
     }
 
     private func readCompletedRuns(in repository: Int, token: String, quota: GitHubClient.QueueQuota) {

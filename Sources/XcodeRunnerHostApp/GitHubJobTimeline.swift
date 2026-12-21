@@ -12,7 +12,7 @@ final class GitHubJobTimeline: Sendable {
         case pollSent, pollResponded, pollInterrupted, messageUndecodable
         case offerReceived, assignmentReceived, jobStarted, jobCompleted
         case admissionQueued, slotAcquired, githubAcquireStarted, githubAcquireFinished
-        case runnerLaunched, workerObserved, admissionEnded
+        case runnerDispatched, runnerLaunched, workerObserved, admissionEnded
         case dashboardOperationStopped, storagePreparationDelayed
     }
 
@@ -76,6 +76,9 @@ final class GitHubJobTimeline: Sendable {
         var assignedJobs: Int?
         var runnerRequestID: Int64?
         var runnerID: Int?
+        var macID: UUID?
+        var vmSlot: Int?
+        var dispatchID: UUID?
         var workflowRunID: Int64?
         var jobID: UUID?
         var requestedLabels: [String]?

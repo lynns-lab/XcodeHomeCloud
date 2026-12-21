@@ -57,10 +57,12 @@ struct HostPairing: Codable, Equatable, Identifiable, Sendable {
         }
     }
 
+    var managerEndpoint: NWEndpoint {
+        .service(name: PackageFetch.serviceName(id), type: HostLink.managementService, domain: "local.", interface: nil)
+    }
+
     func sendToManager(_ request: HostLinkRequest, timeout: Duration = HostLink.requestTimeout) async throws -> HostLinkReply {
-        let endpoint = NWEndpoint.service(name: PackageFetch.serviceName(id), type: HostLink.managementService,
-                                          domain: "local.", interface: nil)
-        return try await HostLink.send(request, to: endpoint, key: managerKey, identity: id.uuidString, timeout: timeout)
+        try await HostLink.send(request, to: managerEndpoint, key: managerKey, identity: id.uuidString, timeout: timeout)
     }
 }
 
@@ -83,7 +85,9 @@ enum HostLinkRequest: Codable, Sendable {
     case fetchPackage(PackageFetch)
     case runnerAdmission(repositoryID: Int, access: GitHubRunnerAccess)
     case retirePublicRunner(repositoryID: Int, slot: Int)
-    case publicRunner(repositoryID: Int, state: RunnerServiceState)
+    case publicVMReady(slot: Int, repositoryID: Int?)
+    case publicVMReceived(UUID)
+    case publicVMFinished(slot: Int, id: UUID, error: String?)
     case publicRepositories
     case publicRunnerReport(repositoryID: Int?, state: RunnerServiceState, details: PublicRunnerStatus.Details, activity: [RunnerMetricSample])
     case packageData(Data)
@@ -361,10 +365,9 @@ enum HostLinkReply: Codable, Sendable {
     case distribution(DistributionReport)
     case archiveEvent(ArchiveEvent)
     case runnerSlots(RunnerSlots, publicVM: PublicRunnerStatus? = nil)
-    case publicRunnerChange(PublicRunnerChange)
-    case publicRunnerPlan([GitHubRepository], change: PublicRunnerChange?)
+    case publicRunnerPlan(PublicRunnerPlan, change: PublicRunnerChange?)
     case runnerGrant(GitHubRunnerScaleSet.Grant)
-    case publicVMNetwork(VMNetworkPolicy?)
+    case publicVMJob(PublicVMJob)
     case finishingGitHubJob
     case activity([RunnerMetricSample])
     case simulatorRuntimes(SimulatorRuntimeReply)
@@ -536,7 +539,7 @@ enum HostLink {
     /// The TXT record key of both services holding `version`, so a Mac can tell before it connects.
     static let versionKeyName = "version"
     /// Increment whenever the protocol changes. Each connection requires an exact match.
-    static let version = 55
+    static let version = 56
 
     private struct Greeting: Codable, Sendable {
         let version: Int

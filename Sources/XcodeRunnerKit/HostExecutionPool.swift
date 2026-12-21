@@ -498,9 +498,8 @@ public struct HostExecutionPool: Sendable {
         package func withdraw() throws { try HostExecutionPool.removeWaiter(waiter.url) }
     }
 
-    /// An assignment bound to this pool precedes offers that other runners can still take.
-    package func enqueue(requestedAt: Date, assigned: Bool = false) async throws -> WaitingJob {
-        let (waiter, ownership) = try await registerWaiter(requestedAt: requestedAt, assigned: assigned)
+    package func enqueue(requestedAt: Date) async throws -> WaitingJob {
+        let (waiter, ownership) = try await registerWaiter(requestedAt: requestedAt)
         return WaitingJob(waiter: waiter, ownership: ownership)
     }
 
@@ -727,13 +726,12 @@ public struct HostExecutionPool: Sendable {
     }
 
     fileprivate struct Waiter: Sendable {
-        let assigned: Bool
         let requestedAt: Date
         let sequence: Int
         let url: URL
     }
 
-    private func registerWaiter(requestedAt: Date, assigned: Bool = false) async throws -> (waiter: Waiter, ownership: FileHandle) {
+    private func registerWaiter(requestedAt: Date) async throws -> (waiter: Waiter, ownership: FileHandle) {
         try await withCoordinator {
             guard try configuration() != nil else { throw ConfigurationError.notConfigured(directory: directory) }
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -746,10 +744,8 @@ public struct HostExecutionPool: Sendable {
                 guard try Self.tryLock(handle) else {
                     throw NSError(domain: NSPOSIXErrorDomain, code: Int(EAGAIN))
                 }
-                // A one-byte file marks an assignment. Set the queue time after resizing changes mtime.
-                if assigned { try handle.truncate(atOffset: 1) }
                 try FileManager.default.setAttributes([.modificationDate: requestedAt], ofItemAtPath: url.path)
-                return (Waiter(assigned: assigned, requestedAt: requestedAt, sequence: sequence, url: url), handle)
+                return (Waiter(requestedAt: requestedAt, sequence: sequence, url: url), handle)
             } catch {
                 return try Self.withHandle(handle) { throw error }
             }
@@ -771,12 +767,11 @@ public struct HostExecutionPool: Sendable {
                     guard fstat(handle.fileDescriptor, &info) == 0 else { throw Self.posixError() }
                     let modified = info.st_mtimespec
                     let date = Date(timeIntervalSince1970: Double(modified.tv_sec) + Double(modified.tv_nsec) / 1e9)
-                    waiters.append(Waiter(assigned: info.st_size == 1, requestedAt: date, sequence: sequence, url: entry))
+                    waiters.append(Waiter(requestedAt: date, sequence: sequence, url: entry))
                 }
             }
         }
         return waiters.sorted {
-            if $0.assigned != $1.assigned { return $0.assigned }
             return ($0.requestedAt, $0.sequence) < ($1.requestedAt, $1.sequence)
         }
     }

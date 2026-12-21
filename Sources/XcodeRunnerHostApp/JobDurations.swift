@@ -111,9 +111,15 @@ final class JobDurations {
         }
     }
 
-    func estimates(for job: Job? = nil, at now: Date = .now) -> Estimates {
+    func estimates(for job: Job? = nil, route: GitHubRoute? = nil, at now: Date = .now) -> Estimates {
         discardOldSamples(at: now)
-        let durations = samples.mapValues { macs in
+        let comparable = route.map { route in
+            samples.filter { key, _ in
+                if case .github(let kind, _, _, _) = key { return kind == route }
+                return false
+            }
+        } ?? samples
+        let durations = comparable.mapValues { macs in
             macs.compactMapValues { runs in
                 Self.median(runs.map { $0.exitedAt.timeIntervalSince($0.startedAt) }.filter { $0 > 0 })
             }

@@ -107,7 +107,7 @@ final class PairedMacSettings {
         return receipt
     }
 
-    func publicRunnerReply(nativeRepositoryIDs: Set<Int>? = nil) -> HostLinkReply {
+    func publicRunnerChange(nativeRepositoryIDs: Set<Int>?) -> PublicRunnerChange? {
         // A registration check must not block a pause or a storage edit.
         var next: PublicRunnerChange?
         for pending in [pendingChange, pendingCheck].compactMap({ $0 }) {
@@ -120,7 +120,7 @@ final class PairedMacSettings {
                 next = pending.change
             }
         }
-        return next.map(HostLinkReply.publicRunnerChange) ?? .completed
+        return next
     }
 
     /// When `report` was read.
@@ -451,6 +451,9 @@ final class PairedMacs: MacList {
     private let openURL: @MainActor (URL) -> Bool
     private(set) var macs: [PairedMac] = [] {
         didSet {
+            for mac in oldValue where !macs.contains(where: { $0.id == mac.id }) {
+                managingHost?.github.dispatch.unpair(mac.id)
+            }
             if packageServiceStarted { updatePackageListeners() }
             managingHost?.management.updateGrantedListeners()
         }
@@ -855,7 +858,19 @@ final class PairedMacs: MacList {
         }
         switch request {
         case .publicRepositories:
-            return try await reply(.publicRunnerPlan(owner.github.selectedPublicRepositories, change: nil))
+            return try await reply(.publicRunnerPlan(owner.github.publicPlan(for: pairing.id), change: nil))
+        case .publicVMReady(let number, let pinned):
+            guard PublicRunnerStatus.supportedVMCounts.contains(number) else { throw HostLinkError.rejected }
+            let slot = GitHubJobDispatch.Slot(mac: pairing.id, number: number)
+            try await owner.github.dispatch.transfer(slot, pinned: pinned, reply: reply, next: next) {
+                self.mac(pairing.id)?.pairing == pairing && owner.management.manager == nil
+            }
+            return
+        case .publicVMFinished(let number, let id, let error):
+            do {
+                try await owner.github.dispatch.finish(.init(mac: pairing.id, number: number), id: id, error: error)
+            } catch { return try await reply(.refused(error.localizedDescription)) }
+            return try await reply(.completed)
         case .retirePublicRunner(let id, let slot):
             do {
                 try await owner.github.retirePublicRunner(repositoryID: id, pairing: pairing.id, slot: slot)
@@ -863,21 +878,13 @@ final class PairedMacs: MacList {
                 return try await reply(.refused(error.localizedDescription))
             }
             return try await reply(.completed)
-        case .publicRunner(let id, let state):
-            recordVM(id, state)
-            return try await reply(.completed)
         case .publicRunnerReport(let id, let state, let details, let activity):
             // Only the requesting manager receives the result, never a dashboard or a guest.
             var report = details
             report.receipt?.nativeRepositoryIDs = nil
             recordVM(id, state, details: report, activity: activity)
-            let response = settings[pairing.id]?.publicRunnerReply(nativeRepositoryIDs: details.receipt?.nativeRepositoryIDs) ?? .completed
-            if id == nil {
-                let change: PublicRunnerChange?
-                if case .publicRunnerChange(let pending) = response { change = pending } else { change = nil }
-                return try await reply(.publicRunnerPlan(owner.github.selectedPublicRepositories, change: change))
-            }
-            return try await reply(response)
+            let change = settings[pairing.id]?.publicRunnerChange(nativeRepositoryIDs: details.receipt?.nativeRepositoryIDs)
+            return try await reply(.publicRunnerPlan(owner.github.publicPlan(for: pairing.id), change: change))
         default: break
         }
         if case let .runnerAdmission(repositoryID, access) = request {
@@ -1956,7 +1963,7 @@ extension HostLinkRequest {
         switch self {
         case .runs, .settings(.read), .installDashboardGrant, .github(.read):
             HostLink.requestTimeout
-        case .releaseKeys, .repositoryEntries, .distribution, .buildArchive, .archiveChunk, .actions, .settings, .syncJobOptions, .github, .runnerAdmission, .retirePublicRunner, .publicRepositories, .publicRunner, .publicRunnerReport, .fetchPackage, .packageData, .packageEnd, .compilerCache:
+        case .releaseKeys, .repositoryEntries, .distribution, .buildArchive, .archiveChunk, .actions, .settings, .syncJobOptions, .github, .runnerAdmission, .retirePublicRunner, .publicRepositories, .publicVMReady, .publicVMReceived, .publicVMFinished, .publicRunnerReport, .fetchPackage, .packageData, .packageEnd, .compilerCache:
             PairedMacs.changeTimeout
         case .macs(let request):
             // The manager reads or changes one of its Macs before it answers, within its own time limits.

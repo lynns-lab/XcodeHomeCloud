@@ -117,7 +117,7 @@ extension ActionJob: GitHubWorkflowJob {}
 
 struct GitHubClient: Sendable {
     typealias Transport = @Sendable (URLRequest) async throws -> (Data, URLResponse)
-    private let transport: Transport
+    let transport: Transport
 
     /// One account's background pages. Authorization uses the normal transport directly.
     actor QueueQuota {
