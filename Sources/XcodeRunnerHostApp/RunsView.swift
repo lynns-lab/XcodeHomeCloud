@@ -218,6 +218,11 @@ final class RunBrowser {
     private(set) var report: RunReport?
     private let lists = RefreshTask()
     private let jobs = RefreshTask()
+    @ObservationIgnored private var summary: Task<Void, Never>? {
+        willSet { summary?.cancel() }
+    }
+
+    isolated deinit { summary?.cancel() }
     @ObservationIgnored private var observation: WindowObservation?
     @ObservationIgnored private var sources: [ActionsView.Source]?
     @ObservationIgnored private(set) weak var watching: ActionPage?
@@ -253,6 +258,7 @@ final class RunBrowser {
         watching = nil
         stopLists()
         jobs.stop()
+        summary = nil
         for result in results.values { result.stop() }
     }
 
@@ -326,11 +332,13 @@ final class RunBrowser {
         guard hasEndpoint, let current, ids.contains(current.selection.source.id) else {
             watching = nil
             jobs.stop()
+            summary = nil
             return
         }
         guard watching !== current || changed else { return }
         watching = current
-        jobs.start {
+        summary = nil
+        jobs.start { [weak self] in
             let run = current.selection.run
             let repository = current.selection.source.repository.id
             await current.details.watch(attempt: run.runAttempt) { number in
@@ -338,8 +346,11 @@ final class RunBrowser {
                 return try await manager.actions(in: repository, attempt: attempt)
             }
             guard !Task.isCancelled else { return }
-            await current.details.loadSummary(for: current.selection.run) { attempt in
-                try await manager.actionSummary(in: repository, attempt: attempt)
+            // A shared log download can outlive this selection. Let the next jobs read start immediately.
+            self?.summary = Task {
+                await current.details.loadSummary(for: current.selection.run) { attempt in
+                    try await manager.actionSummary(in: repository, attempt: attempt)
+                }
             }
         }
     }

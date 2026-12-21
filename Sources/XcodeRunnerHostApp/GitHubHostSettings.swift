@@ -89,6 +89,8 @@ final class GitHubHostSettings {
         var cached: CachedActions?
         var task: Task<HostLinkReply, Never>?
         var summary: (attempt: Int, task: Task<ActionSummary, Never>)?
+        var measurement: (attempt: Int, cache: CompilationCacheUsage?)?
+        var artifacts: (count: Int, checked: ContinuousClock.Instant)?
     }
     @ObservationIgnored private var actionReads: [ActionKey: ActionRead] = [:]
 
@@ -942,13 +944,24 @@ final class GitHubHostSettings {
         } else {
             read.summary?.task.cancel()
             let quota = quota(for: accountID)
+            let measurement = read.measurement
+            let artifacts = read.artifacts
             task = Task {
                 var result = ActionSummary()
-                do {
-                    result.artifacts = try await authenticated { token in
-                        try await client.artifactCount(in: repository, run: attempt.run, accessToken: token, quota: quota)
-                    }
-                } catch { result.artifacts = nil }
+                if let artifacts, artifacts.checked.duration(to: queueNow()) < .seconds(30) {
+                    result.artifacts = artifacts.count
+                } else {
+                    do {
+                        result.artifacts = try await authenticated { token in
+                            try await client.artifactCount(in: repository, run: attempt.run, accessToken: token, quota: quota)
+                        }
+                        if let count = result.artifacts, !Task.isCancelled { read.artifacts = (count, queueNow()) }
+                    } catch { result.artifacts = nil }
+                }
+                if let measurement, measurement.attempt == number {
+                    result.cache = measurement.cache
+                    return result
+                }
                 do {
                     try Task.checkCancellation()
                     result.cache = try await authenticated { token in
@@ -963,7 +976,10 @@ final class GitHubHostSettings {
         guard actionReads[key] === read, !task.isCancelled, management?.manager == nil else {
             return .refused(GitHubError.authenticationChanged.localizedDescription)
         }
-        if read.summary?.task == task, summary.logsUnavailable || summary.artifacts == nil { read.summary = nil }
+        if read.summary?.task == task {
+            read.summary = nil
+            if !summary.logsUnavailable { read.measurement = (number, summary.cache) }
+        }
         return .actionSummary(summary)
     }
 
