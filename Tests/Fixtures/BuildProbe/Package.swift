@@ -2,7 +2,7 @@
 import PackageDescription
 let package = Package(
     name: "BuildProbe",
-    platforms: [.macOS(.v26), .iOS(.v18)],
+    platforms: [.macOS(.v26), .iOS(.v17)],
     products: [.library(name: "BuildProbe", targets: ["BuildProbe"])],
     targets: [
         .target(name: "CProbe"),

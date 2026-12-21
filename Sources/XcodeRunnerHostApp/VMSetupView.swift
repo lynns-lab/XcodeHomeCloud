@@ -49,9 +49,9 @@ private final class GuestRuntimes: Identifiable {
                 runtimeError = "The runner did not return its installed runtimes."
                 return
             }
-            // The guest verifies each selection with BuildProbe, which targets iOS 18.
+            // The guest verifies each selection with BuildProbe, which targets iOS 17.
             runtimes = inventory.installed.filter {
-                $0.isAvailable && $0.platform == "iOS" && $0.version.compare("18", options: .numeric) != .orderedAscending
+                $0.isAvailable && $0.platform == "iOS" && $0.version.compare("17", options: .numeric) != .orderedAscending
             }
         } catch {
             if !Task.isCancelled { runtimeError = error.localizedDescription }
@@ -112,7 +112,7 @@ private struct VMSetupSheet: View {
                 if !existing && !xcode.isEmpty {
                     Section("iOS Simulator Runtimes") {
                         if let runtimes = inventory.runtimes {
-                            if runtimes.isEmpty { Text("No available iOS 18 or later runtimes for this Xcode.") }
+                            if runtimes.isEmpty { Text("No available iOS 17 or later runtimes for this Xcode.") }
                             ForEach(runtimes) { runtime in
                                 Toggle(isOn: Binding(
                                     get: { selectedBuilds.contains(runtime.buildVersion) },

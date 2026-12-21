@@ -20,8 +20,8 @@ size = 0
 for build in dict.fromkeys(sys.argv[2:]):
     if build not in available:
         sys.exit(f"iOS Simulator build {build} is unavailable with the selected Xcode.")
-    if int(available[build].split(".")[0]) < 18:
-        sys.exit(f"BuildProbe requires iOS 18 or later. Build {build} is iOS {available[build]}.")
+    if int(available[build].split(".")[0]) < 17:
+        sys.exit(f"BuildProbe requires iOS 17 or later. Build {build} is iOS {available[build]}.")
     for image in images:
         if image.get("state") != "Ready" or image.get("build") != build:
             continue

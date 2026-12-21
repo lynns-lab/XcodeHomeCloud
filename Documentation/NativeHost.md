@@ -254,7 +254,7 @@ To run a different macOS version, enter the path to an Apple IPSW on the runner 
 
 For macOS 26, also check the macOS license box if you are authorized to accept the agreement. The runner uses Vision and a temporary VNC console to complete Setup Assistant in English, create the builder account and turn on Remote Login. The console stops accepting connections before the runner attaches the VM and closes before SSH setup starts. This depends on private Virtualization APIs and the guest’s setup screens. If the runner cannot recognize a required screen, setup stops and reports the step. macOS 27 and later use Apple’s guest provisioning API.
 
-To run iOS tests, select the installed builds under **iOS Simulator Runtimes**. The list shows iOS 18 and later builds available to the selected Xcode on the runner. The verification package requires iOS 18. Match the build number as well as the OS version if the Mac has more than one build. Leave the list empty for macOS-only jobs.
+To run iOS tests, select the installed builds under **iOS Simulator Runtimes**. The list shows iOS 17 and later builds available to the selected Xcode on the runner. The verification package requires iOS 17. Match the build number as well as the OS version if the Mac has more than one build. Leave the list empty for macOS-only jobs.
 
 The CLI can start the same setup on the paired manager. Use `--mac NAME` for a managed runner or `--local` for this Mac’s running service. All paths refer to the target Mac. Creating an image downloads the Actions runner and **accepts the Xcode license in the guest**. Only proceed if authorized.
 
@@ -263,11 +263,11 @@ xcode-runner host vm setup --xcode /Applications/Xcode.app --accept-guest-xcode-
 xcode-runner host status
 ```
 
-Use `xcode-runner host runtimes list` to find build numbers on the same Mac. Repeat `--ios-runtime-build` for each build you want in the image. For example, to include iOS 18.6, 26.5 and 27.3 on a Mac with those builds installed, run
+Use `xcode-runner host runtimes list` to find build numbers on the same Mac. Repeat `--ios-runtime-build` for each build you want in the image. For example, to include iOS 17.5, 18.6, 26.5 and 27.3 on a Mac with those builds installed, run
 
 ```sh
 xcode-runner host vm setup --xcode /Applications/Xcode_27.3.app --accept-guest-xcode-license \
-    --ios-runtime-build 22G86 --ios-runtime-build 23F77 --ios-runtime-build 24C64
+    --ios-runtime-build 21F79 --ios-runtime-build 22G86 --ios-runtime-build 23F77 --ios-runtime-build 24C64
 ```
 
 Setup copies the selected Xcode and streams the installed runtime images into the trusted guest once. Allow space for one copy of each in the template. The VMs share the template's blocks and write to separate overlays. Public jobs have no access to the physical Mac's developer directories or Simulator data. Later changes on the Mac require a new image.
@@ -309,7 +309,7 @@ Scripts/provision-public-vm.sh "$image" "$tools" "$app" \
 "$runner" host vm verify --image "$image"
 ```
 
-To include iOS runtimes, pass `--ios-runtime-build` for each installed build to `host vm install`. This adds space to the sparse disk for the selected images. Append the same build numbers as positional arguments after the license flags in the provisioning command, for example `22G86 23F77 24C64`. The second verification guest runs the bundled test package on an iPhone Simulator for each selected runtime. Check the reported builds before enabling jobs.
+To include iOS runtimes, pass `--ios-runtime-build` for each installed build to `host vm install`. This adds space to the sparse disk for the selected images. Append the same build numbers as positional arguments after the license flags in the provisioning command, for example `21F79 22G86 23F77 24C64`. The second verification guest runs the bundled test package on an iPhone Simulator for each selected runtime. Check the reported builds before enabling jobs.
 
 `seed` tests the bundled Swift and C package offline and checks reuse from a second clean guest before publishing the cache. `verify` runs two guests. The first writes to the home and cache directories and edits a source file. The second checks for those markers before building the original source. Each test uses a different checkout and DerivedData directory. Compare the preflight and job hit counts. The denominator includes only tasks that Xcode reports as cacheable.
 
