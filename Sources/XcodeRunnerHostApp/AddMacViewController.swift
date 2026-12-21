@@ -1,14 +1,121 @@
+import ABIBridge
 import AppKit
 import SwiftUI
 
 /// The sheet that pairs with a Mac.
 @MainActor
 final class AddMacViewController: NSHostingController<AddMacView> {
+    private var observation: WindowObservation?
+    private var prompt: PairingPrompt?
+
     init(model: AddMacModel) {
         super.init(rootView: AddMacView(model: model))
     }
 
     required init?(coder: NSCoder) { nil }
+
+    override func viewDidAppear() {
+        super.viewDidAppear()
+        observation = WindowObservation { [weak self] in self?.updatePrompt() }
+    }
+
+    override func viewWillDisappear() {
+        observation = nil
+        dismissPrompt()
+        super.viewWillDisappear()
+    }
+
+    private func updatePrompt() {
+        let model = rootView.model
+        let request = model.codeRequest
+        guard prompt?.request != request else { return }
+        dismissPrompt()
+        guard let request else { return }
+        do {
+            let entry = try PairingPrompt(request: request)
+            prompt = entry
+            try entry.present(on: self) { [weak self, weak entry] code in
+                guard let self, let entry, self.prompt === entry, model.codeRequest == request else { return }
+                guard let code else {
+                    self.prompt = nil
+                    model.cancel()
+                    return
+                }
+                if !model.verify(code) {
+                    do { try entry.retry() }
+                    catch { self.promptFailed(error) }
+                }
+            }
+        } catch {
+            promptFailed(error)
+        }
+    }
+
+    private func promptFailed(_ error: any Error) {
+        rootView.model.failPairing("Could not enter the pairing code: \(error.localizedDescription)")
+        dismissPrompt()
+    }
+
+    private func dismissPrompt() {
+        let entry = prompt
+        // RapportUI also calls its invalidation handler when we close a successful prompt.
+        prompt = nil
+        do { try entry?.invalidate() }
+        catch { rootView.model.failPairing("Could not close the pairing prompt: \(error.localizedDescription)") }
+    }
+}
+
+/// RapportUI owns the sheet and its PIN editor. HostLink still authenticates the connection.
+@MainActor
+private final class PairingPrompt {
+    private typealias PINHandler = @convention(block) (NSString) -> Void
+    private typealias InvalidationHandler = @convention(block) () -> Void
+
+    let request: PairedMacs.CodeConfirmation
+    private let controller: NSObject
+    private let prompt: NativeBoundObjCMethod<Void, UInt32, Int32>
+    private let close: NativeBoundObjCMethod<Void>
+
+    init(request: PairedMacs.CodeConfirmation) throws {
+        self.request = request
+        guard let bundle = Bundle(path: "/System/Library/PrivateFrameworks/RapportUI.framework") else {
+            throw CocoaError(.executableNotLoadable)
+        }
+        try bundle.loadAndReturnError()
+        guard let type = bundle.classNamed("RPPairingUIController") as? NSObject.Type else {
+            throw CocoaError(.executableNotLoadable)
+        }
+        controller = type.init()
+        let ui = ABIRuntime.shared.object(controller)
+        prompt = try ui.resolveAndWait(.objc(.method("promptWithFlags:throttleSeconds:", as: ((UInt32, Int32) -> Void).self)))
+        close = try ui.resolveAndWait(.objc(.method("invalidate", as: (() -> Void).self)))
+    }
+
+    func present(on presenter: NSViewController, respond: @escaping @MainActor (String?) -> Void) throws {
+        let ui = ABIRuntime.shared.object(controller)
+        let queue = try ui.resolveAndWait(.objc(.method("setDispatchQueue:", as: ((AnyObject) -> Void).self)))
+        let parent = try ui.resolveAndWait(.objc(.method("setPresentingViewController:", as: ((NSViewController) -> Void).self)))
+        let submit = try ui.resolveAndWait(.objc(.method("setTryPINHandler:", as: ((PINHandler?) -> Void).self)))
+        let cancel = try ui.resolveAndWait(.objc(.method("setInvalidationHandler:", as: ((InvalidationHandler?) -> Void).self)))
+        let activate = try ui.resolveAndWait(.objc(.method("activate", as: (() -> Void).self)))
+        try unsafe queue.unsafeInvoke(DispatchQueue.main)
+        try unsafe parent.unsafeInvoke(presenter)
+        let entered: PINHandler = { code in respond(code as String) }
+        let cancelled: InvalidationHandler = { respond(nil) }
+        try unsafe submit.unsafeInvoke(entered)
+        try unsafe cancel.unsafeInvoke(cancelled)
+        try unsafe activate.unsafeInvoke()
+        try unsafe prompt.unsafeInvoke(0, 0)
+    }
+
+    func retry() throws {
+        // RapportUI's incorrect-PIN flag clears the digits and refocuses the editor.
+        try unsafe prompt.unsafeInvoke(1 << 16, 0)
+    }
+
+    func invalidate() throws {
+        try unsafe close.unsafeInvoke()
+    }
 }
 
 @MainActor
@@ -42,8 +149,11 @@ struct AddMacView: View {
                 Spacer()
                 Button("Cancel", role: .cancel) { model.cancel() }
                     .keyboardShortcut(.cancelAction)
-                if let confirmation = model.codeConfirmation, !confirmation.isConfirmed {
-                    Button("Pair") { model.confirmCode() }
+                if model.retryMessage != nil {
+                    Button("Try Again") { model.retryConfirmation() }
+                        .keyboardShortcut(.defaultAction)
+                } else if !model.isConfirming, model.isPairingThisMac, model.codeConfirmation?.isConfirmed == false {
+                    Button("Pair") { model.pairThisMac() }
                         .keyboardShortcut(.defaultAction)
                         .accessibilityIdentifier("confirm-pairing-code")
                 } else if model.isChoosingMac {
@@ -95,17 +205,24 @@ struct AddMacView: View {
 
     private func codeSection(_ confirmation: PairedMacs.CodeConfirmation) -> some View {
         Section {
-            LabeledContent("Code") { PairingCode(confirmation.code) }
             if confirmation.isConfirmed {
+                // Older receiving Macs and the CLI ask to check this code before allowing the pairing.
+                LabeledContent("Code") { PairingCode(confirmation.code) }
                 HStack {
                     ProgressView().controlSize(.small)
                     Text("Waiting for you to choose Allow on \(confirmation.macName)…").foregroundStyle(.secondary)
                 }
+            } else if let message = model.retryMessage {
+                ErrorText(message)
+            } else if model.isConfirming {
+                ProgressView("Confirming pairing…").controlSize(.small)
+            } else if model.isPairingThisMac {
+                Text("Choose Pair to let the manager run jobs on this Mac. This Mac will check the code automatically.")
+            } else {
+                Text("Enter the six-digit code shown on \(confirmation.macName).")
             }
         } header: {
             Text("Pair with \(confirmation.macName)")
-        } footer: {
-            Text("Choose Pair only if \(confirmation.macName) shows the same code, then choose Allow on \(confirmation.macName). A different code means that another device answered.")
         }
     }
 }
@@ -203,8 +320,9 @@ struct ThisMacSetupRow: View {
 }
 #Preview("Add Runner Code", traits: .sizeThatFitsLayout) {
     let macs = PairedMacs(store: PreviewSecretStore(), name: HostPane.macName, role: .manager, browses: false)
-    HostPreview.requestPairing(from: macs, with: HostManagement(store: PreviewSecretStore(), name: "MacBook Air", advertises: false))
-    return AddMacViewController(model: AddMacModel(macs: macs))
+    let model = AddMacModel(macs: macs)
+    HostPreview.requestPairing(from: macs, in: model, with: HostManagement(store: PreviewSecretStore(), name: "MacBook Air", advertises: false))
+    return AddMacViewController(model: model)
 }
 #Preview("Dashboard Add Runner", traits: .sizeThatFitsLayout) {
     AddMacViewController(model: AddMacModel(

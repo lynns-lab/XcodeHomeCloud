@@ -8,9 +8,13 @@ final class AddMacModel {
     /// Called when the sheet is done, with the Mac that it paired with unless the person cancelled.
     @ObservationIgnored var onFinish: (@MainActor (ListedMac?) -> Void)?
     private var chosenMac: WaitingMac.ID?
-    /// The Mac that a pairing connects to, until the Macs show their codes.
+    /// The Mac selected in this sheet, until the pairing ends.
     private(set) var connectingMac: WaitingMac?
     private(set) var errorMessage: String?
+    // A manager can accept the code before its reply reaches the dashboard. Keep the
+    // prompt closed even if the local service already reports that it is managed.
+    private(set) var isConfirming = false
+    private var confirmationError: String?
     @ObservationIgnored private var pairing: Task<Void, Never>?
 
     /// Sets up this Mac as a runner if the service isn’t installed.
@@ -26,7 +30,23 @@ final class AddMacModel {
 
     /// What the Mac that pairs does with the Mac that it pairs with.
     var role: PairingRole { macs.role }
-    var codeConfirmation: PairedMacs.CodeConfirmation? { macs.codeConfirmation }
+
+    // A dashboard or command can be pairing through the same manager.
+    var codeConfirmation: PairedMacs.CodeConfirmation? { connectingMac == nil ? nil : macs.codeConfirmation }
+
+    var isPairingThisMac: Bool {
+        thisMac?.phase == .waiting && codeConfirmation?.macName == HostPane.macName
+    }
+
+    var codeRequest: PairedMacs.CodeConfirmation? {
+        guard !isConfirming, let codeConfirmation, !codeConfirmation.isConfirmed, !isPairingThisMac else { return nil }
+        return codeConfirmation
+    }
+
+    var retryMessage: String? {
+        codeConfirmation?.isConfirmed == false ? confirmationError : nil
+    }
+
     var isLookingForMacs: Bool { macs.hasDiscoveryTask }
     /// Why no Macs can be listed.
     var discoveryMessage: String? { macs.discoveryMessage }
@@ -45,7 +65,7 @@ final class AddMacModel {
     }
 
     /// Whether the person chooses a Mac, which they do until a pairing starts.
-    var isChoosingMac: Bool { connectingMac == nil && codeConfirmation == nil }
+    var isChoosingMac: Bool { connectingMac == nil }
 
     /// Lists the Macs that wait to pair until `stop()`.
     func start() { macs.discoverPairableMacs() }
@@ -55,47 +75,73 @@ final class AddMacModel {
         macs.stopDiscoveringPairableMacs()
     }
 
-    /// Pairs with the selected Mac. The pairing finishes after the person confirms the code here and allows the
-    /// pairing on that Mac.
+    /// Pairing needs both code verification here and permission on the selected Mac.
     func pair() {
         guard isChoosingMac, let mac = pairableMacs.first(where: { $0.id == selection }) else { return }
         errorMessage = nil
         connectingMac = mac
         pairing = Task {
+            defer {
+                connectingMac = nil
+                isConfirming = false
+                confirmationError = nil
+            }
             do {
-                onFinish?(try await macs.pair(with: mac.id))
+                let paired = try await macs.pair(with: mac.id)
+                onFinish?(paired)
             } catch is CancellationError {
             } catch {
                 errorMessage = "Could not pair with \(mac.name): \(error.localizedDescription)"
             }
-            connectingMac = nil
         }
     }
 
-    /// Confirms that the other Mac shows the same code.
-    ///
-    /// When setting up this Mac as a runner, the local service checks the manager's code
-    /// before the sheet confirms it. A different Mac with the same name would have a different code.
-    func confirmCode() {
-        guard let confirmation = macs.codeConfirmation else { return }
-        errorMessage = nil
+    func verify(_ code: String) -> Bool {
+        guard let request = codeRequest, code == request.code else { return false }
+        confirm(request)
+        return true
+    }
+
+    /// The service on this Mac checks the manager's code before the dashboard confirms it.
+    func pairThisMac() {
+        guard !isConfirming, isPairingThisMac, let thisMac, let confirmation = codeConfirmation, !confirmation.isConfirmed else { return }
+        confirm(confirmation, locally: thisMac)
+    }
+
+    func retryConfirmation() {
+        guard retryMessage != nil, let confirmation = codeConfirmation else { return }
+        confirm(confirmation)
+    }
+
+    private func confirm(_ confirmation: PairedMacs.CodeConfirmation, locally setup: ThisMacSetup? = nil) {
+        isConfirming = true
+        confirmationError = nil
         Task {
-            if let thisMac, thisMac.phase == .waiting, confirmation.macName == HostPane.macName {
-                do { try await thisMac.allowPairing(showing: confirmation.code) }
+            if let setup {
+                guard codeConfirmation == confirmation, pairing?.isCancelled == false else { return }
+                do { try await setup.allowPairing(showing: confirmation.code) }
                 catch {
-                    pairing?.cancel()
-                    errorMessage = "XcodeHomeRunner on this Mac refused the pairing: \(error.localizedDescription)"
+                    if codeConfirmation == confirmation {
+                        failPairing("XcodeHomeRunner on this Mac refused the pairing: \(error.localizedDescription)")
+                    }
                     return
                 }
             }
-            guard macs.codeConfirmation == confirmation else { return }
+            guard codeConfirmation == confirmation, pairing?.isCancelled == false else { return }
             do { try await macs.confirmCode() }
             catch {
-                if macs.codeConfirmation == confirmation {
-                    errorMessage = PairedMacSettings.changeFailure(error, on: macs.pairedWith.subject)
+                if codeConfirmation == confirmation {
+                    // Keep polling the manager for this attempt. Only resend the confirmation
+                    // if the user asks and the manager still hasn't acknowledged it.
+                    confirmationError = PairedMacSettings.changeFailure(error, on: macs.pairedWith.subject)
                 }
             }
         }
+    }
+
+    func failPairing(_ message: String) {
+        pairing?.cancel()
+        errorMessage = message
     }
 
     func cancel() {

@@ -2571,7 +2571,7 @@ struct HostPairingTests {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         // The service that the installer starts on this Mac, which answers once it is installed.
-        let thisMac = managedMac(at: root)
+        let thisMac = managedMac(named: HostPane.macName, at: root)
         let storage = try thisMac.installation.initializeStorage()
         await thisMac.configureDefaultPool()
         await thisMac.refreshPoolStatus()
@@ -2614,11 +2614,15 @@ struct HostPairingTests {
 
         setup.start()
         try await waitUntil { setup.phase == .waiting && thisMac.management.pairingWindow?.port != nil }
-        let secondPairing = Task { try await host.pair(at: try local(thisMac.management.pairingWindow?.port)) }
-        try await waitUntil { host.codeConfirmation != nil }
-        try await setup.allowPairing(showing: try #require(host.codeConfirmation?.code))
-        host.confirmCode()
-        let runner = try await secondPairing.value
+        sheet.start()
+        defer { sheet.stop() }
+        host.pairableMacsChanged([.init(id: "this", name: HostPane.macName, endpoint: try local(thisMac.management.pairingWindow?.port))])
+        sheet.pair()
+        try await waitUntil { sheet.isPairingThisMac }
+        #expect(sheet.codeRequest == nil)
+        sheet.pairThisMac()
+        try await waitUntil { sheet.isChoosingMac }
+        let runner = try #require(host.macs.first)
         #expect(thisMac.management.manager?.name == "Manager")
 
         // General stays open when the sheet closes and the manager later removes this Mac.
@@ -2635,6 +2639,150 @@ struct HostPairingTests {
 
         await thisMac.management.shutDown()
         await host.shutDown()
+    }
+
+    @Test func addingThisMacKeepsPollingWhenTheManagerLosesItsConfirmationReply() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let host = managedMac(named: "Manager", at: root.appending(path: "Manager"))
+        let runner = managedMac(named: HostPane.macName, at: root.appending(path: "Runner"))
+        let dashboard = PairedMacs(store: MemorySecretStore(), name: HostPane.macName, role: .dashboard, browses: false)
+        let shown = try await pair(dashboard, with: host.management)
+        let confirmationCount = Mutex(0)
+        let delayed = Mutex<ManagedMacsReport?>(nil)
+        let server = try await listener(key: shown.pairing.symmetricKey, identity: shown.id.uuidString) { request, reply, next in
+            switch request {
+            case .settings(.read):
+                try await reply(await host.answer(.read))
+                guard case .github(.read) = try await next() else { throw HostLinkError.unexpectedReply }
+                try await reply(await host.github.answer(.read))
+                guard case .macs(.read) = try await next() else { throw HostLinkError.unexpectedReply }
+                try await reply(.macs(await host.managedMacsRelay.report(for: shown.id, on: host)))
+            case .macs(let change):
+                if case .confirmCode = change {
+                    // Lose the first request, then lose only the reply to the retry.
+                    if confirmationCount.withLock({ $0 += 1; return $0 }) == 1 { throw NWError.posix(.ECONNRESET) }
+                    let previous = await host.managedMacsRelay.report(for: shown.id, on: host)
+                    delayed.withLock { $0 = previous }
+                    _ = await host.managedMacsRelay.answer(change, from: shown.id, on: host)
+                    throw NWError.posix(.ECONNRESET)
+                }
+                if let previous = delayed.withLock({ $0 }) { return try await reply(.macs(previous)) }
+                try await reply(await host.managedMacsRelay.answer(change, from: shown.id, on: host).reply)
+            default: throw HostLinkError.unexpectedReply
+            }
+        }
+        defer {
+            server.task.cancel()
+            await dashboard.shutDown()
+            await host.managedMacsRelay.shutDown()
+            await host.managedMacs.shutDown()
+            await host.management.shutDown()
+        }
+        await dashboard.checkStatus(of: shown.id, at: server.endpoint)
+        let setup = ThisMacSetup(install: { _ in }, pairing: { try await runner.answer(pairing: $0) }, hasHost: { true })
+        let sheet = AddMacModel(macs: dashboard.macsManaged(by: shown.id), thisMac: setup)
+        var paired: ListedMac?
+        sheet.onFinish = { paired = $0 }
+        sheet.start()
+        defer { sheet.stop(); await runner.management.shutDown() }
+        setup.start()
+        try await waitUntil { host.managedMacs.isDiscovering && runner.management.pairingWindow?.port != nil }
+        let endpoint = try local(runner.management.pairingWindow?.port)
+        host.managedMacs.pairableMacsChanged([.init(id: "this", name: HostPane.macName, endpoint: endpoint)])
+        try await waitUntil { sheet.selection == "this" }
+        sheet.pair()
+        try await waitUntil { sheet.isPairingThisMac }
+        sheet.pairThisMac()
+        try await waitUntil { sheet.retryMessage != nil }
+        #expect(runner.management.pairingWindow?.request?.isAllowed == true)
+        sheet.retryConfirmation()
+        try await waitUntil { setup.phase == .managed && sheet.retryMessage != nil }
+        #expect(sheet.codeRequest == nil)
+        delayed.withLock { $0 = nil }
+        try await waitUntil { sheet.isChoosingMac }
+        #expect(sheet.errorMessage == nil && sheet.retryMessage == nil)
+        #expect(try #require(paired).id == runner.management.manager?.id)
+    }
+
+    @Test func dashboardVerifiesTheManagersCodeInRapportUI() async throws {
+        _ = NSApplication.shared
+        let manager = HostManagement(store: MemorySecretStore(), name: "Manager", advertises: false)
+        let dashboard = PairedMacs(store: MemorySecretStore(), name: "Dashboard", role: .dashboard, browses: false)
+        let model = AddMacModel(macs: dashboard)
+        let sheet = AddMacViewController(model: model)
+        let window = NSWindow(contentViewController: sheet)
+        sheet.viewDidAppear()
+        model.start()
+        defer {
+            sheet.viewWillDisappear()
+            window.contentViewController = nil
+            model.stop()
+        }
+        var finished = false
+        model.onFinish = { _ in finished = true }
+        func request() async throws {
+            let endpoint = try await waitToPair(manager, as: .dashboard)
+            dashboard.pairableMacsChanged([.init(id: "manager", name: manager.name, endpoint: endpoint)])
+            model.pair()
+            try await waitUntil {
+                model.errorMessage != nil || (manager.pairingWindow?.request?.code != nil &&
+                    window.attachedSheet?.firstResponder?.responds(to: NSSelectorFromString("text")) == true)
+            }
+            try #require(model.errorMessage == nil)
+        }
+        // Dismissing the PIN prompt after a refusal leaves Add Mac open to retry.
+        try await request()
+        manager.refusePairing()
+        try await waitUntil { model.isChoosingMac && window.attachedSheet == nil }
+        #expect(!finished && model.errorMessage != nil)
+
+        try await request()
+        let code = try #require(manager.pairingWindow?.request?.code)
+        let editor = try #require(window.attachedSheet?.firstResponder as? NSView)
+        func enter(_ digits: String) {
+            for digit in digits { editor.insertText(String(digit)) }
+        }
+        enter(code == "000000" ? "111111" : "000000")
+        try await waitUntil { (editor.value(forKey: "text") as? String)?.isEmpty == true || model.codeRequest == nil }
+        #expect(model.codeRequest != nil)
+        enter(code)
+        try await waitUntil { model.codeConfirmation?.isConfirmed == true && window.attachedSheet == nil }
+        #expect(!finished && dashboard.macs.isEmpty)
+        manager.allowPairing()
+        try await waitUntil { model.isChoosingMac }
+        #expect(finished)
+        #expect(dashboard.dashboardHost?.name == "Manager")
+        await manager.shutDown()
+        await dashboard.shutDown()
+    }
+
+    @Test func cancellingTheRunnerCodePromptStopsPairing() async throws {
+        _ = NSApplication.shared
+        let runner = HostManagement(store: MemorySecretStore(), name: "Runner", advertises: false)
+        let manager = PairedMacs(store: MemorySecretStore(), name: "Manager", role: .manager, browses: false)
+        let model = AddMacModel(macs: manager)
+        let sheet = AddMacViewController(model: model)
+        let parent = NSViewController()
+        parent.view = NSView(frame: NSRect(x: 0, y: 0, width: 800, height: 600))
+        let window = NSWindow(contentViewController: parent)
+        defer { window.contentViewController = nil }
+        var cancelled = false
+        model.onFinish = { mac in
+            cancelled = mac == nil
+            parent.dismiss(sheet)
+        }
+        parent.presentAsSheet(sheet)
+        try await waitUntil { manager.isDiscovering }
+        manager.pairableMacsChanged([.init(id: "runner", name: runner.name, endpoint: try await waitToPair(runner))])
+        model.pair()
+        try await waitUntil { model.errorMessage != nil || window.attachedSheet?.attachedSheet != nil }
+        let prompt = try #require(window.attachedSheet?.attachedSheet)
+        prompt.cancelOperation(nil)
+        try await waitUntil { window.attachedSheet == nil && runner.pairingWindow == nil }
+        #expect(cancelled && manager.macs.isEmpty && runner.manager == nil)
+        await runner.shutDown()
+        await manager.shutDown()
     }
 
     @Test func commandsPairAManagerWithADashboardGivenItsCode() async throws {
@@ -5546,7 +5694,7 @@ struct HostPairingTests {
         #expect(settings.restartError == nil)
         try await waitUntil { restarts == 1 }
 
-        // The manager pairs with a waiting Mac, and the person compares the code on the dashboard.
+        // The manager pairs with a waiting Mac, and the person enters its code on the dashboard.
         let other = HostManagement(store: MemorySecretStore(), name: "Other", advertises: false)
         let waiting = try await waitToPair(other)
         let sheet = AddMacModel(macs: macs)
@@ -5555,7 +5703,7 @@ struct HostPairingTests {
         try await waitUntil { host.managedMacs.isDiscovering }
         host.managedMacs.pairableMacsChanged([.init(id: "other", name: "Other", endpoint: waiting)])
         try await waitUntil { macs.waitingMacs == [WaitingMac(id: "other", name: "Other")] }
-        let adding = Task { try await macs.pair(with: "other") }
+        sheet.pair()
         try await waitUntil { macs.codeConfirmation != nil && other.pairingWindow?.request?.code != nil }
         #expect(macs.codeConfirmation?.code == other.pairingWindow?.request?.code)
         #expect(other.pairingWindow?.request?.requesterName == "Manager")
@@ -5565,9 +5713,13 @@ struct HostPairingTests {
         #expect(host.managedMacsRelay.report(for: anotherDashboard, on: host).codeConfirmation == nil)
         _ = await host.managedMacsRelay.answer(.confirmCode(attempt: attempt), from: anotherDashboard, on: host)
         #expect(host.managedMacs.codeConfirmation?.isConfirmed == false)
-        sheet.confirmCode()
+        let code = try #require(other.pairingWindow?.request?.code)
+        #expect(!sheet.verify(code == "000000" ? "111111" : "000000"))
+        #expect(host.managedMacs.codeConfirmation?.isConfirmed == false)
+        #expect(sheet.verify(code))
         other.allowPairing()
-        let added = try await adding.value
+        try await waitUntil { sheet.isChoosingMac }
+        let added = try #require(macs.listedMacs.first { $0.name == "Other" })
         #expect(added.name == "Other")
         #expect(host.managedMacs.macs.map(\.id) == [managed.id, added.id])
         #expect(other.manager?.name == "Manager")

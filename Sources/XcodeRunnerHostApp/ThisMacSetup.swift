@@ -148,9 +148,9 @@ final class ThisMacSetup {
         }
     }
 
-    /// The local service compares the manager’s code with its own because both appear on this Mac.
+    /// The local service can check the manager’s code directly when adding this Mac.
     func allowPairing(showing code: String) async throws {
-        guard phase == .waiting else { return }
+        guard phase == .waiting else { throw HostSettingsError("This Mac is no longer waiting for a manager.") }
         // The service shows its code a moment after the sheet shows the other one.
         let deadline = ContinuousClock.now + .seconds(15)
         while try await pairing(.read).window?.code == nil, ContinuousClock.now < deadline {

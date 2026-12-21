@@ -113,10 +113,10 @@ struct PairingWindowRows: View {
             if request.isAllowed {
                 HStack {
                     ProgressView().controlSize(.small)
-                    Text("Waiting for you to choose Pair on \(request.requesterName)…").foregroundStyle(.secondary)
+                    Text("Waiting for the other Mac to confirm…").foregroundStyle(.secondary)
                 }
             } else {
-                Text("Allow only if \(request.requesterName) shows the same code. A different code means that another device asked.")
+                Text("On the Mac where you started pairing, enter this code. If it already shows a code, choose Pair only if the codes match. Then choose Allow here.")
                     .font(.callout).foregroundStyle(.secondary)
                 HStack {
                     Spacer()
