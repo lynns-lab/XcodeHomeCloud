@@ -4309,7 +4309,7 @@ struct HostPairingTests {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         let host = managedMac(at: root)
         let storage = try host.installation.initializeStorage()
-        let image = XcodeJobImage(storage: storage)
+        let image = XcodeJobImage(storage: storage, installation: host.installation)
         defer {
             do {
                 try await image.eject()
@@ -4360,15 +4360,15 @@ struct HostPairingTests {
         #expect(again.volumeUUID == jobs.volumeUUID)
         let destination = root.appending(path: "Moved")
         try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: false)
-        let conflict = destination.appending(path: ".XcodeJobs")
-        try Data("another file".utf8).write(to: conflict)
-        await #expect(throws: (any Error).self) { try await host.installation.requestStorageDirectory(destination) }
+        let conflict = jobs.directory.appending(path: "Nested")
+        try FileManager.default.createDirectory(at: conflict, withIntermediateDirectories: false)
+        await #expect(throws: (any Error).self) { try await host.installation.requestStorageDirectory(conflict) }
         try FileManager.default.removeItem(at: conflict)
         _ = try await host.installation.requestStorageDirectory(destination)
         await #expect(throws: (any Error).self) { try await host.installation.prepareStorageForLaunch() }
         #expect(try host.installation.storage()?.directory == storage.directory)
         // Leave the backing device attached, as can happen on an interrupted mount.
-        let unmount = try Process.run(URL(filePath: "/usr/sbin/diskutil"), arguments: ["unmount", storage.macOSJobMount.path])
+        let unmount = try Process.run(URL(filePath: "/usr/sbin/diskutil"), arguments: ["unmount", host.installation.macOSJobMount.path])
         unmount.waitUntilExit()
         try #require(unmount.terminationStatus == 0)
         await #expect(throws: (any Error).self) { try await slot.claim(1, on: host) }
@@ -4388,16 +4388,17 @@ struct HostPairingTests {
         try installation.saveDeveloperDirectory(nil)
         await host.refreshPoolStatus()
         await check()
-        #expect(host.macOSStorage?.volumeUUID == jobs.volumeUUID)
+        let remounted = try #require(host.macOSStorage)
+        #expect(remounted.volumeUUID == jobs.volumeUUID)
         #expect(try Data(contentsOf: previous) == Data("retained".utf8))
         #expect(try Data(contentsOf: original) == Data("original".utf8))
         let wrongDisk = HostInstallation.Storage(directory: storage.directory, volumeUUID: UUID().uuidString)
-        await #expect(throws: HostInstallation.ConfigurationError.self) { try await XcodeJobImage(storage: wrongDisk).eject() }
+        await #expect(throws: HostInstallation.ConfigurationError.self) { try await XcodeJobImage(storage: wrongDisk, installation: host.installation).eject() }
         try await RemoteOperations.requireStorage(jobs)
         let moved = try await host.installation.waitForStorageForLaunch(beforeMigration: { active in
             try await host.operations.prepareForMigration(active)
         }, onUnavailable: { error in Issue.record(error) })
-        let copy = XcodeJobImage(storage: moved)
+        let copy = XcodeJobImage(storage: moved, installation: host.installation)
         defer {
             do { try await copy.eject() }
             catch { Issue.record(error) }
@@ -4406,11 +4407,11 @@ struct HostPairingTests {
         restarted.storageDidBecomeAvailable(moved)
         let readable = managedMac(at: root)
         readable.storageDidBecomeAvailable(moved)
-        try Data().write(to: moved.macOSJobMount)
+        try Data().write(to: installation.macOSJobMount)
         await readable.refreshXcodeStorageAccess(in: moved) { _, _, _ in .exited(0) }
         #expect(readable.xcodeStorageAccess.deniedVolume == nil)
-        #expect(HostSettingsReport(readable).xcodeStorageWarning?.contains(moved.macOSJobMount.path) == true)
-        try FileManager.default.removeItem(at: moved.macOSJobMount)
+        #expect(HostSettingsReport(readable).xcodeStorageWarning?.contains(installation.macOSJobMount.path) == true)
+        try FileManager.default.removeItem(at: installation.macOSJobMount)
         await restarted.refreshXcodeStorageAccess(in: moved) { _, _, disclaim in .exited(disclaim ? 1 : 0) }
         #expect(restarted.mountedJobStorage?.directory.path == copy.jobs.path)
         #expect(restarted.macOSStorage == nil)
@@ -4423,7 +4424,7 @@ struct HostPairingTests {
     @Test func aMoveCleansUpInterruptedOperationsInTheOriginalJobImage() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         let (host, storage, shown, endpoint, directory) = try await hostAndCheckout(at: root)
-        let image = XcodeJobImage(storage: storage)
+        let image = XcodeJobImage(storage: storage, installation: host.installation)
         let files = FileManager.default
         defer {
             await host.management.shutDown()
@@ -7518,7 +7519,7 @@ struct HostPairingTests {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         // A freely chosen storage path can end with the same components as a mounted job disk.
         let installation = HostInstallation(homeDirectory: root.appending(path: "Home"))
-        _ = try installation.initializeStorage(at: root.appending(path: ".XcodeJobs/Jobs"))
+        _ = try installation.initializeStorage(at: root.appending(path: "Library/XcodeRunnerKit/JobVolume/Jobs"))
         let (host, storage, shown, endpoint, directory) = try await hostAndCheckout(at: root)
         let build = storage.buildDirectory.appending(path: "Remote")
         let files = FileManager.default

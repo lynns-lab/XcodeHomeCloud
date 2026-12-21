@@ -52,7 +52,7 @@ Drain jobs and stop other tools using the files, then choose **Restart to Apply�
 | `RemotePackages` | Swift package seeds and writable working copies |
 | `Runners` | GitHub runner installations and credentials |
 
-When Xcode can’t read external storage, the runner keeps macOS workspaces and build products in `Build/XcodeHomeRunner.asif` on the selected disk. The image grows as jobs write data. The runner mounts it at `.XcodeJobs` and passes its `Jobs` folder to macOS jobs and dashboard workflows as `XCODE_RUNNER_HOST_STORAGE_DIRECTORY`. Existing files outside the image stay in place. The shared compiler cache and runner installations keep their original locations.
+When Xcode can’t read external storage, the runner keeps macOS workspaces and build products in `Build/XcodeHomeRunner.asif` on the selected disk. The image grows as jobs write data. The runner mounts it at `~/Library/XcodeRunnerKit/JobVolume` and passes its `Jobs` folder to macOS jobs and dashboard workflows as `XCODE_RUNNER_HOST_STORAGE_DIRECTORY`. Existing files outside the image stay in place. The shared compiler cache and runner installations keep their original locations.
 
 The runner reuses the image on subsequent launches, even if Xcode later gains access to the disk. When you move storage to a larger disk, the runner increases the image’s capacity at the next mount. The runner ejects the image at shutdown. If another process keeps it open, the runner can reuse it at startup. Close tools using the image before moving storage.
 

@@ -1031,7 +1031,7 @@ final class HostSettingsModel {
         run: XcodeStorageAccess.Run = XcodeStorageAccess.runLipo,
         isExternal: @Sendable (URL) throws -> Bool = XcodeJobImage.isExternal
     ) async {
-        let image = XcodeJobImage(storage: storage)
+        let image = XcodeJobImage(storage: storage, installation: installation)
         var mounted = mountedJobStorage
         if let current = mounted {
             do {

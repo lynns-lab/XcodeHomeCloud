@@ -578,7 +578,7 @@ final class RemoteOperations {
 
     @concurrent nonisolated func prepareForMigration(_ storage: HostInstallation.Storage) async throws {
         guard try storage.hasJobImage() else { return }
-        let image = XcodeJobImage(storage: storage)
+        let image = XcodeJobImage(storage: storage, installation: installation)
         // The original image stays on the source disk. Clean both checkouts and
         // results before copying so completing a receipt cannot strand the originals.
         var pending = false

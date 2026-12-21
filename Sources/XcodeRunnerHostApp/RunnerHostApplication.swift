@@ -694,7 +694,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
                 await settings.github.preparePackageAccess()
                 try Task.checkCancellation()
                 let storage = try await waitForStorageForLaunch()
-                jobImage = XcodeJobImage(storage: storage)
+                jobImage = XcodeJobImage(storage: storage, installation: installation)
                 await settings.refreshXcodeStorageAccess(in: storage)
                 try Task.checkCancellation()
                 environment = installation.environment(for: storage, hostExecutable: executable)

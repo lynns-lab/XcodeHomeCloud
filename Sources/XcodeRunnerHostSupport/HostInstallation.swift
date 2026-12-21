@@ -30,6 +30,27 @@ package struct HostInstallation: Sendable {
     package var hostRoot: URL { homeDirectory.appending(path: "Library/Application Support/XcodeRunnerKit") }
     /// Runner installations of storage folders whose path contains whitespace.
     package var legacyRunnersRoot: URL { homeDirectory.appending(path: "Library/XcodeRunnerKit/runners") }
+    // Disk Arbitration checks the owner of a custom mount point. On a disk
+    // that ignores ownership diskutil can ask for admin access on every attach.
+    package var macOSJobMount: URL { homeDirectory.appending(path: "Library/XcodeRunnerKit/JobVolume") }
+
+    package func prepareJobMount() throws {
+        let mount = macOSJobMount
+        let parent = mount.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        _ = try Storage.protectedVolume(containing: parent)
+        var info = stat()
+        if lstat(mount.path, &info) != 0 {
+            if errno == ENOENT { return }
+            throw POSIXError(.init(rawValue: errno) ?? .EIO)
+        }
+        guard info.st_mode & S_IFMT == S_IFDIR, info.st_uid == geteuid(),
+              try mount.resourceValues(forKeys: [.volumeURLKey]).volume?.path != mount.path,
+              try FileManager.default.contentsOfDirectory(atPath: mount.path).isEmpty else {
+            throw ConfigurationError.unsafeStorage("Another item occupies the macOS job mount point at \(mount.path).")
+        }
+    }
+
     package var toolsDirectory: URL { hostRoot.appending(path: "bin") }
     package var poolDirectory: URL { Self.poolDirectory(hostRoot: hostRoot) }
     package var logsDirectory: URL { hostRoot.appending(path: "logs/runners") }
@@ -197,9 +218,7 @@ package struct HostInstallation: Sendable {
         package var remotePackagesDirectory: URL { directory.appending(path: "RemotePackages") }
         package var compilationCacheDirectory: URL { directory.appending(path: "CompilationCache") }
         package var buildDirectory: URL { directory.appending(path: "Build") }
-        // Migrations copy Build. The mounted contents must stay outside that tree.
         package var macOSJobImage: URL { buildDirectory.appending(path: "XcodeHomeRunner.asif") }
-        package var macOSJobMount: URL { directory.appending(path: ".XcodeJobs") }
         /// Runner installations, unless the path contains whitespace. See `HostInstallation.runnersRoot(for:)`.
         package var runnersDirectory: URL { directory.appending(path: "Runners") }
 
@@ -220,20 +239,6 @@ package struct HostInstallation: Sendable {
                 throw ConfigurationError.unsafeStorage("Expected a private disk image at \(macOSJobImage.path).")
             }
             return true
-        }
-
-        package func requireFreeJobMount() throws {
-            try Self.requireProtectedAncestors(of: directory)
-            var info = stat()
-            if lstat(macOSJobMount.path, &info) != 0 {
-                if errno == ENOENT { return }
-                throw POSIXError(.init(rawValue: errno) ?? .EIO)
-            }
-            guard info.st_mode & S_IFMT == S_IFDIR,
-                  try macOSJobMount.resourceValues(forKeys: [.volumeURLKey]).volume?.path != macOSJobMount.path,
-                  try FileManager.default.contentsOfDirectory(atPath: macOSJobMount.path).isEmpty else {
-                throw ConfigurationError.unsafeStorage("Another item occupies the macOS job mount point at \(macOSJobMount.path).")
-            }
         }
 
         package func requireMatchingDirectory(_ requested: URL) throws {

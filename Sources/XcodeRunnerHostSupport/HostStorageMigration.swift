@@ -56,7 +56,12 @@ extension HostInstallation {
                     try active.requireAvailableParent()
                     try await beforeMigration(active)
                 }
-                return try await withStorageLock { try prepareStorageWhileLocked(requested: requested) }
+                // Ejection may return before the disk image driver releases its lock.
+                let deadline = ContinuousClock.now + .seconds(5)
+                while true {
+                    do { return try await withStorageLock { try prepareStorageWhileLocked(requested: requested) } }
+                    catch is JobImageBusy where .now < deadline { try await Task.sleep(for: .milliseconds(50)) }
+                }
             } catch {
                 switch error {
                 case let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile:
@@ -139,11 +144,8 @@ extension HostInstallation {
 
     // Check the selection without touching runner data. Re-read the sources at launch before copying them.
     private func validateDestination(_ target: Storage, from source: Storage) throws {
-        if try source.hasJobImage() {
-            if target.directory.pathComponents.starts(with: source.macOSJobMount.pathComponents) {
-                throw StorageMigrationError("Choose a storage folder outside the macOS job disk.")
-            }
-            try target.requireFreeJobMount()
+        if target.directory.resolvingSymlinksInPath().pathComponents.starts(with: macOSJobMount.pathComponents) {
+            throw StorageMigrationError("Choose a storage folder outside the macOS job disk.")
         }
         for name in MigrationJournal.directoryNames {
             let destination = target.directory.appending(path: name)
@@ -204,7 +206,7 @@ extension HostInstallation {
             let descriptor = open(source.macOSJobImage.path, O_RDONLY | O_EXLOCK | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW)
             guard descriptor >= 0 else {
                 guard errno == EWOULDBLOCK else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
-                throw StorageMigrationError("The macOS job disk is still in use. Close any tools using it, eject it and restart XcodeHomeRunner to move storage.")
+                throw JobImageBusy()
             }
             image = descriptor
         }
@@ -446,6 +448,12 @@ extension HostInstallation {
         }
         try Storage(directory: journal.target).requireAvailableParent()
         try FileManager.default.removeItem(at: migrationRecord)
+    }
+}
+
+private struct JobImageBusy: LocalizedError {
+    var errorDescription: String? {
+        "The macOS job disk is still in use. Close any tools using it, eject it and restart XcodeHomeRunner to move storage."
     }
 }
 

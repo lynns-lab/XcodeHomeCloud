@@ -88,7 +88,8 @@ enum XcodeStorageAccess: Equatable, Sendable {
 struct XcodeJobImage: Sendable {
     let storage: HostInstallation.Storage
     private var image: URL { storage.macOSJobImage }
-    private var mount: URL { storage.macOSJobMount }
+    let installation: HostInstallation
+    private var mount: URL { installation.macOSJobMount }
     var jobs: URL { mount.appending(path: "Jobs") }
 
     static func isExternal(_ folder: URL) throws -> Bool {
@@ -106,7 +107,7 @@ struct XcodeJobImage: Sendable {
         }
         let attached = previous?.mounted == true
         if !attached {
-            try storage.requireFreeJobMount()
+            try installation.prepareJobMount()
             if !exists, FileManager.default.fileExists(atPath: image.path) {
                 throw HostSettingsError("Another file occupies \(image.path).")
             }
@@ -199,7 +200,9 @@ struct XcodeJobImage: Sendable {
         let attached = try PropertyListDecoder().decode(Images.self, from: Data(result.standardOutput))
         guard let entry = attached.images.first(where: { $0.imagePath == image.path }) else { return nil }
         let mounts = entry.entities.compactMap(\.mountPoint)
-        guard let device = entry.entities.first?.device, mounts.allSatisfy({ $0 == mount.path }) else {
+        // DiskImages reports the physical path, including /private for a home under /var.
+        guard let device = entry.entities.first?.device,
+              mounts.allSatisfy({ URL(filePath: $0).resolvingSymlinksInPath().path == mount.path }) else {
             throw HostSettingsError("Eject \(image.lastPathComponent) from its other location so the runner can mount it.")
         }
         return (device, !mounts.isEmpty)
