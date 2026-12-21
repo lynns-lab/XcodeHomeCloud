@@ -96,7 +96,7 @@ public enum RunnerHostApplication {
         main(authorization: nil, transport: { try await URLSession.shared.data(for: $0) })
     }
 
-    package typealias Authorization = @MainActor @Sendable (Int, GitHubRunnerAccess) async throws -> GitHubRunnerScaleSet.Grant?
+    package typealias Authorization = @MainActor @Sendable (Int, Bool) async throws -> GitHubRunnerScaleSet.Grant?
     package typealias Transport = @Sendable (URLRequest) async throws -> (Data, URLResponse)
 
     @MainActor package static func main(authorization: Authorization?, transport: @escaping Transport) {
@@ -320,211 +320,193 @@ private final class RunnerService {
     }
 }
 
-/// The manager supplies the same repository backlog to each Mac. Only a Mac with an eligible
-/// pool waiter advertises a slot for a known job. GitHub chooses the eventual worker assignment.
-@MainActor @Observable final class GitHubJobCapacity {
-    private(set) var offered: Set<String> = []
-    private(set) var eligibleSlots = 0
-    var labels: [String: Set<String>] = [:]
-    var queues: [Int: [GitHubQueuedJob]] = [:] {
-        didSet {
-            let queuedIDs = Set(queues.values.flatMap { $0.map(\.id) })
-            retries = retries.filter { queuedIDs.contains($0.key) }
-        }
-    }
-    struct Candidate {
-        let job: GitHubQueuedJob
-        let waiter: HostExecutionPool.WaitingJob
-        let priorityAt: Date
-        var advertisedAt: ContinuousClock.Instant?
-    }
-    private(set) var candidates: [String: Candidate] = [:]
-    // A failed offer goes behind work already waiting. Keep this rank across REST refreshes
-    // while the same job remains queued, including when several sets cannot receive it.
-    private var retries: [Int64: (at: Date, listener: String)] = [:]
-    private var admitting: Set<String> = []
-    private(set) var discoveryTurn: (name: String, waiter: HostExecutionPool.WaitingJob, requestedAt: Date)?
-    private var probeStarted: ContinuousClock.Instant?
-    private var nextProbe = ContinuousClock.now
-    private var previousProbe: String?
-
-    func takeDiscoveryTurn(for name: String) -> (waiter: HostExecutionPool.WaitingJob, requestedAt: Date)? {
-        guard let turn = discoveryTurn, turn.name == name else { return nil }
-        discoveryTurn = nil
-        return (turn.waiter, turn.requestedAt)
+/// A folder can change labels without losing the official runner's work directory.
+struct NativeRunnerFolder: Equatable, Sendable {
+    struct Failure {
+        let message: String
+        let failedAt: ContinuousClock.Instant?
     }
 
-    func takeCandidate(for name: String, runID: Int64? = nil, jobName: String? = nil) -> Candidate? {
-        offered.remove(name)
-        admitting.insert(name)
-        guard let candidate = candidates.removeValue(forKey: name),
-              runID == nil || runID == candidate.job.runID, jobName == nil || jobName == candidate.job.name else { return nil }
-        retries[candidate.job.id] = (Date(), name)
-        return candidate
+    let directory: RunnerDirectory
+    let registration: RunnerDirectory.JobRegistration
+    let labels: Set<String>
+    let pinnedDeveloperDirectory: String?
+    let target: RunnerTarget
+    var workload: RunnerWorkload { Self.kind(of: registration) }
+
+    static func kind(of registration: RunnerDirectory.JobRegistration) -> RunnerWorkload {
+        registration.workloadLabel.flatMap(RunnerWorkload.init(rawValue:)) ?? .simulator
     }
 
-    func finishedSession(_ name: String) {
-        admitting.remove(name)
-        offered.remove(name)
+    static func enabled(_ registration: RunnerDirectory.JobRegistration, limits: HostExecutionPool.Configuration?) -> Bool {
+        (limits?.limit(for: kind(of: registration)) ?? 0) > 0
     }
 
-    func disconnected(_ name: String) {
-        if discoveryTurn?.name == name { discoveryTurn = nil }
-        labels[name] = nil
-        candidates[name] = nil
-        admitting.remove(name)
-        offered.remove(name)
-    }
-
-    private func priority(_ job: GitHubQueuedJob) -> Date { max(job.requestedAt, retries[job.id]?.at ?? job.requestedAt) }
-
-    private func precedes(_ first: GitHubQueuedJob, _ second: GitHubQueuedJob) -> Bool {
-        let lhs = priority(first), rhs = priority(second)
-        return lhs == rhs ? GitHubQueuedJob.oldestFirst(first, second) : lhs < rhs
-    }
-
-    /// Keep older jobs in the matching when a more constrained sibling needs their listener.
-    private func match(_ jobs: [GitHubQueuedJob], to names: [String]) -> [String: GitHubQueuedJob] {
-        var selected: [String: GitHubQueuedJob] = [:]
-        func place(_ job: GitHubQueuedJob, visiting: inout Set<String>) -> Bool {
-            let required = Set(job.labels.map { $0.lowercased() })
-            var matching = names.filter { required.isSubset(of: labels[$0, default: []]) }
-            if let previous = retries[job.id]?.listener, let index = matching.firstIndex(of: previous) {
-                matching = Array(matching.dropFirst(index + 1) + matching.prefix(index + 1))
-            }
-            if let free = matching.first(where: { selected[$0] == nil }) {
-                selected[free] = job
-                return true
-            }
-            for name in matching where visiting.insert(name).inserted {
-                if let previous = selected[name], place(previous, visiting: &visiting) {
-                    selected[name] = job
-                    return true
-                }
-            }
-            return false
-        }
-        for job in jobs.sorted(by: { precedes($0, $1) }) {
-            if selected.count == names.count { break }
-            var visiting: Set<String> = []
-            _ = place(job, visiting: &visiting)
-        }
-        return selected
-    }
-
-    func withdrawOffers() {
-        candidates.removeAll()
-        discoveryTurn = nil
-        discovery = []
-        eligibleSlots = 0
-        offered = []
-    }
-
-    func schedule(listening: [Int: [String]], occupied: [Int: [String]] = [:], pool: HostExecutionPool, freeSlots: Int, waitingJobs: Int, enabled: Bool,
-                  now: ContinuousClock.Instant = .now) async throws {
-        guard enabled else { withdrawOffers(); return }
-        for (name, candidate) in candidates {
-            if let start = candidate.advertisedAt, now - start >= .seconds(10) {
-                retries[candidate.job.id] = (Date(), name)
-            }
-        }
-        var selected: [String: GitHubQueuedJob] = [:]
-        for repo in Set(listening.keys).union(occupied.keys) {
-            var names = listening[repo, default: []].filter { labels[$0] != nil && !admitting.contains($0) }.sorted()
-            if freeSlots <= 0 {
-                // Queue the next run before this worker releases its slot to a younger local caller.
-                names += occupied[repo, default: []].filter { labels[$0] != nil }.sorted()
-            }
-            selected.merge(match(queues[repo, default: []], to: names)) { _, new in new }
-        }
-        candidates = candidates.filter { name, candidate in
-            selected[name]?.id == candidate.job.id && candidate.priorityAt == priority(candidate.job)
-        }
-        for (name, job) in selected.sorted(by: { precedes($0.value, $1.value) }) where candidates[name] == nil {
-            let priorityAt = priority(job)
-            let waiter = try await pool.enqueue(requestedAt: priorityAt)
-            guard labels[name] != nil else { continue }
-            candidates[name] = Candidate(job: job, waiter: waiter, priorityAt: priorityAt)
-        }
-        // A snapshot may be unavailable, or a job may have queued since it was read. Give other
-        // listeners a turn ahead of a failed candidate's retry or a later local submission.
-        let discoverable = listening.values.flatMap { $0 }
-            .filter { labels[$0] != nil && !admitting.contains($0) && candidates[$0] == nil }.sorted()
-        if let turn = discoveryTurn,
-           !discoverable.contains(turn.name) || (probeStarted.map { now - $0 >= .seconds(6) } ?? false) {
-            discoveryTurn = nil
-            nextProbe = now.advanced(by: .seconds(6))
-        }
-        if discoveryTurn == nil, (waitingJobs > 0 || !candidates.isEmpty || freeSlots <= 0), !discoverable.isEmpty, now >= nextProbe {
-            let name = previousProbe.flatMap { last in discoverable.first { $0 > last } } ?? discoverable[0]
-            let date = Date()
-            let waiter = try await pool.enqueue(requestedAt: date)
-            if labels[name] != nil, !admitting.contains(name) {
-                discoveryTurn = (name, waiter, date)
-                previousProbe = name
-                probeStarted = nil
-            }
-        }
-        let eligible = candidates.isEmpty && discoveryTurn == nil && waitingJobs == 0 ? [] : try await pool.eligibleWaitingJobs()
-        var known: Set<String> = []
-        for (name, candidate) in candidates {
-            if !admitting.contains(name), eligible.contains(candidate.waiter.identifier) {
-                known.insert(name)
-                candidates[name]?.advertisedAt = candidate.advertisedAt ?? now
-            } else { candidates[name]?.advertisedAt = nil }
-        }
-        if let turn = discoveryTurn, eligible.contains(turn.waiter.identifier) {
-            known.insert(turn.name)
-            probeStarted = probeStarted ?? now
-        }
-        let unranked = listening.mapValues { names in
-            names.filter { labels[$0] != nil && candidates[$0] == nil && $0 != discoveryTurn?.name && !admitting.contains($0) }
-        }
-        update(listening: unranked, freeSlots: max(0, freeSlots - eligible.count), now: now)
-        eligibleSlots += known.count
-        offered = discovery.union(known)
-    }
-
-    private var discovery: Set<String> = []
-    private var nextName: String?
-    private var rotateAt = ContinuousClock.now
-
-    func update(listening: [Int: [String]], freeSlots: Int, now: ContinuousClock.Instant = .now) {
-        eligibleSlots = max(0, freeSlots)
-        let repositories = listening.keys.sorted().map { listening[$0, default: []].sorted() }
-        let names = (0..<(repositories.map(\.count).max() ?? 0)).flatMap { index in
-            repositories.compactMap { $0.indices.contains(index) ? $0[index] : nil }
-        }
-        let count = min(max(0, freeSlots), names.count)
-        if count == 0 { discovery = []; offered = []; return }
-        if now < rotateAt, discovery.count == count, discovery.isSubset(of: names) { offered = discovery; return }
-        let index = nextName.flatMap { names.firstIndex(of: $0) } ?? 0
-        let round = names[index...] + names[..<index]
-        discovery = Set(round.prefix(count))
-        offered = discovery
-        nextName = names[(index + count) % names.count]
-        rotateAt = now.advanced(by: .seconds(6))
+    init(_ directory: RunnerDirectory, registration: RunnerDirectory.JobRegistration, xcode: RunnerEnvironment.Xcode?) throws {
+        struct WorkSettings: Decodable { let workFolder: String }
+        let work = try directory.registration(as: WorkSettings.self).workFolder
+        target = RunnerTarget(name: registration.name,
+                              workFolder: URL(filePath: work, relativeTo: directory.url).standardizedFileURL.path(percentEncoded: false))
+        self.directory = directory
+        self.registration = registration
+        let supported = xcode?.routingLabels ?? []
+        labels = Set(registration.labels.map { $0.lowercased() }.filter {
+            $0 != PublicRunnerStatus.label && (!RunnerEnvironment.requiresSelectedXcode($0) || supported.contains($0))
+        })
+        pinnedDeveloperDirectory = labels.contains(where: RunnerEnvironment.requiresSelectedXcode) ? xcode?.developerDirectory : nil
     }
 }
 
-extension GitHubRunnerScaleSet {
-    @MainActor func runNativeJob(
-        name: String, workFolder: String, registered: (Int) -> Void,
-        beginActivity: RunActivity.Begin = RunActivity.begin, launch: (String, Int) async throws -> Void
-    ) async throws {
-        let endActivity = beginActivity()
-        defer { endActivity() }
-        let configuration = try await configuration(name: name, workFolder: workFolder)
-        registered(configuration.runner.id)
-        do {
-            try await launch(configuration.encodedJITConfig, configuration.runner.id)
-        } catch {
-            let original = error
-            do { try await Task { try await removeRunner(configuration.runner.id) }.value }
-            catch { throw HostSettingsError("\(original.localizedDescription) Could not remove the GitHub job runner: \(error.localizedDescription)") }
-            throw original
+/// One outstanding offer per free pool slot, shared by all repositories with an idle folder.
+@MainActor final class NativeRunnerSlot {
+    let offer: NativeOffer
+    let manager: HostPairing?
+    let folders: [Int: NativeRunnerFolder]
+    private(set) var selected: NativeRunnerFolder?
+    private var reservation: HostExecutionPool.Reservation?
+    var task: Task<Void, Never>?
+    var finishing = false
+
+    init(service: UUID, workload: RunnerWorkload, number: Int, manager: HostPairing?, folders: [Int: NativeRunnerFolder]) {
+        self.manager = manager
+        self.folders = folders
+        offer = NativeOffer(service: service, workload: workload, number: number, repositories: Set(folders.keys))
+    }
+
+    static func choices(_ folders: [NativeRunnerFolder], status: HostExecutionPool.Status?,
+                        failures: [URL: NativeRunnerFolder.Failure], now: ContinuousClock.Instant = .now) -> [[Int: NativeRunnerFolder]] {
+        guard let status else { return [] }
+        let free = max(0, status.freeSlots - status.waitingJobCount)
+        let eligible = folders.filter { folder in
+            guard let failedAt = failures[folder.directory.url]?.failedAt else { return true }
+            return now >= failedAt.advanced(by: .seconds(60))
         }
-        try await removeRunner(configuration.runner.id)
+        let choices = Dictionary(grouping: eligible.sorted { $0.directory.name < $1.directory.name }) { $0.registration.repositoryID }
+        let count = min(free, choices.values.map(\.count).max() ?? 0)
+        return (0..<count).map { index in
+            choices.compactMapValues { index < $0.count ? $0[index] : nil }
+        }
+    }
+
+    func claim(_ id: Int, on host: HostSettingsModel) async throws -> RunnerTarget {
+        guard let folder = folders[id], !host.isPaused,
+              let slot = try await offer.workload.pool(in: host.pool).reserveAvailableSlot() else { throw CancellationError() }
+        try Task.checkCancellation()
+        let directory = folder.directory
+        guard !host.isPaused, try directory.jobRegistration() == folder.registration,
+              !host.github.reservations.contains(directory.url) else { throw CancellationError() }
+        try host.github.reservations.begin(directory, installation: host.installation)
+        selected = folder
+        reservation = slot
+        return folder.target
+    }
+
+    func release(on host: HostSettingsModel) {
+        if let selected { host.github.reservations.finish(selected.directory.url) }
+        selected = nil
+        reservation = nil
+    }
+
+    func release(on host: HostSettingsModel, after error: any Error, failures: inout [URL: NativeRunnerFolder.Failure]) {
+        _ = recordFailure(error, in: &failures)
+        release(on: host)
+    }
+
+    func recordFailure(_ error: any Error, in failures: inout [URL: NativeRunnerFolder.Failure]) -> NativeRunnerFolder.Failure? {
+        guard let selected, !(error is CancellationError) else { return nil }
+        let failure = NativeRunnerFolder.Failure(message: error.localizedDescription, failedAt: .now)
+        failures[selected.directory.url] = failure
+        return failure
+    }
+
+    func receive(on host: HostSettingsModel, validate: @escaping @MainActor @Sendable (NativeRunnerFolder) async throws -> Void) async throws -> GitHubRunnerJob {
+        let prepare: @MainActor @Sendable (Int) async throws -> RunnerTarget = { id in
+            let target = try await self.claim(id, on: host)
+            if let folder = self.selected { try await validate(folder) }
+            return target
+        }
+        if let manager {
+            return try await HostLink.exchange(with: manager.managerEndpoint, key: manager.managerKey, identity: manager.id.uuidString) { link in
+                try await self.receive(over: link, prepare: prepare)
+            }
+        }
+        let location = GitHubJobDispatch.Slot(mac: host.management.hostID, number: offer.number)
+        return try await host.github.native[offer.workload]!.offer(location, pinned: nil, native: offer, prepare: prepare) { _ in }
+    }
+
+    func receive(over link: HostLink.Exchange, timeout: Duration = PairedMacs.changeTimeout,
+                 prepare: @MainActor (Int) async throws -> RunnerTarget) async throws -> GitHubRunnerJob {
+        try await link.send(.nativeReady(offer))
+        guard case .prepareNative(let repository) = try await link.receive() else { throw HostLinkError.unexpectedReply }
+        let target = try await prepare(repository)
+        return try await HostLink.within(timeout) {
+            try await link.send(.nativePrepared(target))
+            guard case .runnerJob(let job) = try await link.receive() else { throw HostLinkError.unexpectedReply }
+            try await link.send(.runnerReceived(job.id))
+            guard case .completed = try await link.receive() else { throw HostLinkError.unexpectedReply }
+            return job
+        }
+    }
+
+    func run(withdrawn: @escaping @MainActor () -> Bool,
+             worker: @escaping @MainActor () throws -> Bool, observed: @escaping @MainActor () -> Void,
+             launch: @escaping @MainActor @Sendable (Int32) async throws -> Void) async throws {
+        guard let reservation else { throw CancellationError() }
+        try await reservation.withDescriptor { slot in
+            try await reservation.waitUntilReady()
+            try await Self.monitor(withdrawn: withdrawn, worker: worker, observed: observed) {
+                try await launch(slot)
+            }
+        }
+    }
+
+    private static func monitor(withdrawn: @escaping @MainActor () -> Bool, worker: @escaping @MainActor () throws -> Bool,
+                                observed: @escaping @MainActor () -> Void,
+                                launch: @escaping @MainActor () async throws -> Void) async throws {
+        let process = Task { try await launch() }
+        var started = false
+        let monitor = Task {
+            while !Task.isCancelled {
+                do {
+                    if try worker() {
+                        started = true
+                        observed()
+                        return
+                    }
+                    if withdrawn() { process.cancel(); return }
+                } catch {
+                    // A process inspection failure cannot establish that the runner is idle.
+                    FileHandle.standardError.write(Data("Runner inspection: \(error.localizedDescription)\n".utf8))
+                }
+                do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
+            }
+        }
+        defer { monitor.cancel() }
+        try await withTaskCancellationHandler { try await process.value } onCancel: { process.cancel() }
+        if !started && !Task.isCancelled && !withdrawn() {
+            throw HostSettingsError("The GitHub runner exited while a job was still awaiting pickup. See the runner log.")
+        }
+    }
+
+    func finish(_ job: GitHubRunnerJob, error: String?, on host: HostSettingsModel,
+                send: @escaping @MainActor (HostLinkRequest) async throws -> HostLinkReply) async throws {
+        guard manager != nil else {
+            try await host.github.finishNative(.init(mac: host.management.hostID, number: offer.number),
+                                               workload: offer.workload, id: job.id, error: error)
+            return
+        }
+        let message = HostLinkRequest.nativeFinished(workload: offer.workload, slot: offer.number, id: job.id, error: error)
+        while host.management.manager == manager {
+            let reply: HostLinkReply
+            do { reply = try await send(message) }
+            catch {
+                try await Task.sleep(for: PairedMacs.settingsInterval)
+                continue
+            }
+            if case .refused(let reason) = reply { throw HostSettingsError(reason) }
+            guard case .completed = reply else { throw HostLinkError.unexpectedReply }
+            return
+        }
     }
 }
 
@@ -557,17 +539,19 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
     private let executable: URL
     private let installation: HostInstallation
     private var environment: [String: String] = [:]
-    private struct HostedRunner {
-        let task: Task<Void, Never>
-        let registration: RunnerDirectory.JobRegistration
-        var state: RunnerServiceState
-        var problem: String?
-    }
-    private var runners: [URL: HostedRunner] = [:]
     private var serviceGroups: [String: Int32] = [:]
-    private let githubCapacity = Dictionary(uniqueKeysWithValues: RunnerWorkload.allCases.map { ($0, GitHubJobCapacity()) })
-    private let authorization: RunnerHostApplication.Authorization
-    private let transport: RunnerHostApplication.Transport
+    private let nativeService = UUID()
+    private var folders: [URL: NativeRunnerFolder] = [:]
+    private var slots: [RunnerWorkload: [Int: NativeRunnerSlot]] = [:]
+    private var failures: [URL: NativeRunnerFolder.Failure] = [:]
+    private var lastEnvironment: RunnerEnvironment.Detection?
+    private var scanned = false
+    private var reported: NativeReport?
+    private var reportedManager: HostPairing?
+    private var nextReport = ContinuousClock.now
+    private var reporting: Task<Void, Never>?
+    private var plan = NativePlan()
+    private var connectionProblem: String?
     private let settings: HostSettingsModel
     private var settingsServer: HostSettingsServer?
     private var statusItem: NSStatusItem?
@@ -578,14 +562,12 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
     private var monitoring: Task<Void, Never>?
     private var virtualMachines: Task<Void, Never>?
     private var vmShutdown: AsyncStream<Void>?
-    private var queueReads: [Int: Task<Void, Never>] = [:]
-    private var nextQueueRead: [Int: ContinuousClock.Instant] = [:]
     private var poolMonitoring: Task<Void, Never>?
     private var simulatorMaintenance: Task<Void, Never>?
     private var resourceMonitoring: Task<Void, Never>?
     private var jobStorageMonitoring: Task<Void, Never>?
     private var volumeMonitoring: Task<Void, Never>?
-    private var publicListeners: Task<Void, Never>?
+    private var jobListeners: Task<Void, Never>?
     private var githubMonitoring: Task<Void, Never>?
     private var remoteOperationMaintenance: Task<Void, Never>?
     private var compilationCacheMaintenance: Task<Void, Never>?
@@ -622,20 +604,12 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
         let settings = HostSettingsModel(installation: installation)
         githubTimeline = settings.operations.timeline
         self.settings = settings
-        self.transport = transport
-        self.authorization = authorization ?? { id, access in
-            switch try await settings.github.runnerAdmission(repositoryID: id, access: access) {
-            case .runnerGrant(let grant): return grant
-            case .completed where access != .connect: return nil
-            default: throw HostLinkError.unexpectedReply
-            }
-        }
+        if let authorization { settings.github.probe = (authorization, transport) }
         dashboardPairing = PairedMacs(dashboardOf: installation)
         settings.management.attachDashboard(dashboardPairing)
         super.init()
         // Recover unfinished submissions as soon as this process holds the installation lock.
         _ = settings.operations.history
-        settings.github.queueTimeline = githubTimeline
         settings.github.enablePackageAccess(on: installation)
         if settingsService {
             settingsServer = HostSettingsServer(settings: settings)
@@ -660,9 +634,8 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
         settingsServer?.start()
         settings.management.start()
         settings.managedMacs.start()
-        publicListeners = Task {
-            settings.github.dispatch.durations = settings.operations.history.durations
-            await settings.github.listenForPublicJobs(timeline: githubTimeline)
+        jobListeners = Task {
+            await settings.github.listenForJobs(timeline: githubTimeline)
         }
         dashboardPairing.dashboardJobs.notifications?.didFinishLaunching { [weak self] in self?.openRun($0) }
         #if arch(arm64)
@@ -759,74 +732,9 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
             }
         }
         poolMonitoring = Task {
-            var previousOffers: [String: GitHubJobTimeline.Entry] = [:]
-            var lastRecorded: [RunnerWorkload: (GitHubJobTimeline.PoolSample, ContinuousClock.Instant)] = [:]
             while !Task.isCancelled {
                 await settings.refreshPoolStatus()
-                for (kind, offers) in githubCapacity {
-                    var listening: [Int: [String]] = [:]
-                    var occupied: [Int: [String]] = [:]
-                    for runner in runners.values where (runner.registration.workloadLabel.flatMap(RunnerWorkload.init(rawValue:)) ?? .simulator) == kind {
-                        let registration = runner.registration
-                        if runner.state == .listening { listening[registration.repositoryID, default: []].append(registration.name) }
-                        if runner.state == .running { occupied[registration.repositoryID, default: []].append(registration.name) }
-                    }
-                    let status = kind == .simulator ? settings.poolStatus : settings.additionalPoolStatus[kind.rawValue]
-                    let freeSlots: Int
-                    if let status, !settings.isPaused {
-                        freeSlots = status.freeSlots
-                    } else { freeSlots = 0 }
-                    for repo in Set(listening.keys).union(occupied.keys) { refreshQueue(repo) }
-                    var unreadable = settings.poolError != nil
-                    do {
-                        try await offers.schedule(listening: listening, occupied: occupied, pool: kind.pool(in: settings.pool), freeSlots: freeSlots,
-                            waitingJobs: status?.waitingJobCount ?? 0, enabled: !settings.isPaused && (status?.configuration.maximumConcurrentJobs ?? 0) > 0)
-                    } catch {
-                        // A fresh pool inspection is required before advertising another slot.
-                        offers.withdrawOffers()
-                        unreadable = true
-                        print("Could not read waiting jobs for \(kind.rawValue): \(error.localizedDescription)")
-                    }
-                    for (repo, names) in listening {
-                        for name in names {
-                            guard offers.offered.contains(name) else { previousOffers[name] = nil; continue }
-                            let ticket = offers.candidates[name]
-                            let candidate = ticket?.job
-                            let probe = offers.discoveryTurn
-                            let reason: String
-                            if let ticket { reason = ticket.priorityAt == ticket.job.requestedAt ? "oldestEligible" : "retryAfterUnmatched" }
-                            else { reason = probe?.name == name ? "discoveryTurn" : "idleDiscovery" }
-                            let previous = previousOffers[name]
-                            guard previous?.candidateJobID != candidate?.id || previous?.prioritySource != reason else { continue }
-                            let entry = GitHubJobTimeline.Entry(event: .capacityOffered, workload: kind.rawValue,
-                                repositoryID: repo, listener: .init(name: name), workflowRunID: candidate?.runID,
-                                requestedAt: candidate?.requestedAt ?? (probe?.name == name ? probe?.requestedAt : nil),
-                                priorityAt: ticket?.priorityAt, prioritySource: reason, candidateJobID: candidate?.id, queueTime: candidate?.queuedAt)
-                            githubTimeline.record(entry)
-                            previousOffers[name] = entry
-                        }
-                    }
-                    let state: GitHubJobTimeline.PoolSample.State
-                    if settings.isPaused { state = .paused }
-                    else if unreadable { state = .unreadable }
-                    else if let status {
-                        if status.configuration.maximumConcurrentJobs == 0 { state = .disabled }
-                        else if status.waitingJobCount > 0 { state = .queuedWork }
-                        else if freeSlots <= 0 { state = .full }
-                        else { state = .available }
-                    } else { state = .unconfigured }
-                    let sample = GitHubJobTimeline.PoolSample(
-                        state: state, maximumSlots: status?.configuration.maximumConcurrentJobs,
-                        activeSlots: status?.usedSlots, waitingJobs: status?.waitingJobCount,
-                        freeSlots: status?.freeSlots,
-                        eligibleSlots: offers.eligibleSlots, listeningScaleSets: listening.values.reduce(0) { $0 + $1.count },
-                        selectedScaleSets: offers.offered.count
-                    )
-                    let now = ContinuousClock.now
-                    if let (previous, sampledAt) = lastRecorded[kind], previous == sample, now - sampledAt < .seconds(60) { continue }
-                    lastRecorded[kind] = (sample, now)
-                    githubTimeline.record(.init(event: .poolSample, workload: kind.rawValue, pool: sample))
-                }
+                updateOffers()
                 updatePoolMenuItem()
                 do { try await Task.sleep(for: .seconds(2)) }
                 catch { break }
@@ -861,45 +769,12 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
         }
     }
 
-    private func refreshQueue(_ repository: Int) {
-        guard queueReads[repository] == nil, nextQueueRead[repository].map({ $0 <= .now }) ?? true else { return }
-        queueReads[repository] = Task {
-            var delay = Duration.seconds(90)
-            defer {
-                nextQueueRead[repository] = .now.advanced(by: delay)
-                queueReads[repository] = nil
-            }
-            do {
-                guard case .queuedJobs(let jobs, let refreshAfter) = try await settings.github.runnerAdmission(repositoryID: repository, access: .queuedJobs)
-                else { throw HostLinkError.unexpectedReply }
-                if let refreshAfter { delay = min(delay, .seconds(refreshAfter)) }
-                let previous = Set((githubCapacity.values.first?.queues[repository] ?? []).map(\.id))
-                for job in jobs where !previous.contains(job.id) {
-                    githubTimeline.record(.init(event: .queueObserved, workload: "all", repositoryID: repository,
-                        workflowRunID: job.runID, requestedLabels: job.labels, requestedAt: job.requestedAt,
-                        candidateJobID: job.id, queueTime: job.queuedAt))
-                }
-                for capacity in githubCapacity.values { capacity.queues[repository] = jobs }
-            } catch {
-                for capacity in githubCapacity.values { capacity.queues[repository] = nil }
-                var entry = GitHubJobTimeline.Entry(event: .queueUnavailable, workload: "all", repositoryID: repository)
-                if case GitHubError.response(let status, _) = error { entry.httpStatus = status }
-                if case GitHubError.queueAccessDenied(let status) = error { entry.httpStatus = status }
-                if case GitHubError.queueReadPaused(let until) = error {
-                    // The manager owns the quota. Check for an account switch at the normal cadence.
-                    delay = min(delay, .seconds(max(0, until.timeIntervalSinceNow)))
-                    entry.retryAt = until
-                }
-                githubTimeline.record(entry)
-            }
-        }
-    }
-
     private func startRunnerMonitoring() {
         monitoring = Task {
             while !Task.isCancelled {
                 do {
                     try await reconcile()
+                    scanned = true
                     try await Task.sleep(for: .seconds(2))
                 } catch is CancellationError {
                     break
@@ -985,7 +860,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         if stopped { return .terminateNow }
         if quitRequested, !stopping, let message = settings.quitConsequence(
-            githubJobs: runners.values.count { $0.state == .running }, dashboardJobs: dashboardPairing.dashboardJobs
+            githubJobs: slots.values.flatMap(\.values).count { $0.selected != nil }, dashboardJobs: dashboardPairing.dashboardJobs
         ) {
             quitRequested = false
             guard sender.confirmQuit(message: message) else { return .terminateCancel }
@@ -1003,19 +878,19 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
         virtualMachines?.cancel()
         monitoring?.cancel()
         poolMonitoring?.cancel()
-        for task in queueReads.values { task.cancel() }
+        reporting?.cancel()
         simulatorMaintenance?.cancel()
         resourceMonitoring?.cancel()
         jobStorageMonitoring?.cancel()
         volumeMonitoring?.cancel()
-        publicListeners?.cancel()
+        jobListeners?.cancel()
         githubMonitoring?.cancel()
         remoteOperationMaintenance?.cancel()
         compilationCacheMaintenance?.cancel()
         storagePreparation?.task.cancel()
         storageWarning?.cancel()
         Task {
-            for runner in runners.values { runner.task.cancel() }
+            for slot in slots.values.flatMap(\.values) { slot.task?.cancel() }
             // Registration and management requests can both be waiting for a read from a managed runner.
             async let stopManagedMacs: Void = settings.managedMacs.shutDown()
             if let completion = vmShutdown {
@@ -1029,7 +904,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
                 }
             }
             await settings.distribution.shutdown()
-            await publicListeners?.value
+            await jobListeners?.value
             await settings.github.shutDown()
             await settings.management.shutDown()
             await settings.managedMacsRelay.shutDown()
@@ -1048,11 +923,12 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
             }
             await monitoring?.value
             await poolMonitoring?.value
+            await reporting?.value
             await simulatorMaintenance?.value
             await githubMonitoring?.value
             await remoteOperationMaintenance?.value
             await compilationCacheMaintenance?.value
-            for runner in runners.values { await runner.task.value }
+            for slot in slots.values.flatMap(\.values) { await slot.task?.value }
             await githubTimeline.flush()
             await settings.operations.history.flush()
             stopped = true
@@ -1106,68 +982,224 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
         if let unreadable = scan.unreadable.first { throw unreadable.error }
         let removed = try scan.directories.filter { try $0.isRemoved() }
         let requested = try scan.directories.filter { try $0.isHosted() && $0.hasRegistration() && !removed.contains($0) }
-        var registrations: [URL: RunnerDirectory.JobRegistration] = [:]
+        var current: [URL: NativeRunnerFolder] = [:]
         var registeredEnvironmentLabels: Set<String> = []
         var disabled: Set<URL> = []
+        var individual: Set<URL> = []
         var problems: [URL: String] = [:]
         let limits = try settings.pool.configuration()
+        let environment = settings.runnerEnvironment
         for runner in requested {
             do {
-                if let registration = try runner.jobRegistration() {
-                    registeredEnvironmentLabels.formUnion(registration.labels.filter(RunnerEnvironment.isVersionLabel))
-                    let kind = registration.workloadLabel.flatMap(RunnerWorkload.init(rawValue:)) ?? .simulator
-                    if limits?.limit(for: kind) == 0 { disabled.insert(runner.url) }
-                    else { registrations[runner.url] = registration }
+                if try runner.hasIndividualService() { individual.insert(runner.url); continue }
+                guard let registration = try runner.jobRegistration() else { continue }
+                registeredEnvironmentLabels.formUnion(registration.labels.filter(RunnerEnvironment.isVersionLabel))
+                if try !NativeRunnerFolder.enabled(registration, limits: limits) || runner.unregisteringRepository() != nil {
+                    disabled.insert(runner.url)
+                    continue
                 }
-            }
-            catch { problems[runner.url] = error.localizedDescription }
-        }
-        for (directory, runner) in runners where settings.isPaused || registrations[directory] != runner.registration || runner.state == .stopped {
-            // A job includes checkout and post-job cleanup, even when Runner.Worker is not present yet.
-            if settings.github.reservations.contains(directory) { continue }
-            runner.task.cancel()
-            await runner.task.value
-            runners[directory] = nil
+                if let previous = folders[runner.url], previous.registration == registration,
+                   environment?.changesRouting(since: lastEnvironment, directory: registration.developerDirectory,
+                        registered: Set(registration.labels.filter(RunnerEnvironment.requiresSelectedXcode)),
+                        advertised: previous.labels.filter(RunnerEnvironment.requiresSelectedXcode)) != true {
+                    current[runner.url] = previous
+                } else {
+                    current[runner.url] = try NativeRunnerFolder(runner, registration: registration, xcode: try await githubXcode(for: registration))
+                }
+            } catch { problems[runner.url] = error.localizedDescription }
         }
         try Task.checkCancellation()
-        // The service of a removed runner stopped above, so its folder is no longer in use.
-        for directory in removed where runners[directory.url] == nil {
+        for directory in removed where !settings.github.reservations.contains(directory.url) {
             try await requireJobStorage()
             guard try directory.isRemoved() else { continue }
             try FileManager.default.removeItem(at: directory.url)
             print("Removed \(directory.name).")
         }
-        // Read after the waits above, during which the Mac can be paused or resumed.
-        let isPaused = settings.isPaused
-        var individual: Set<URL> = []
-        for runner in requested where runners[runner.url] == nil {
-            if try runner.hasIndividualService() {
-                if !isPaused { print("Skipped \(runner.name): uninstall its individual service before opting in.") }
-                individual.insert(runner.url)
-            } else if !isPaused, let registration = registrations[runner.url] {
-                runners[runner.url] = HostedRunner(task: Task { await listen(runner, registration: registration) }, registration: registration, state: .starting)
-            }
-        }
+        lastEnvironment = environment
+        failures = failures.filter { current[$0.key] == folders[$0.key] && current[$0.key] != nil }
+        folders = current
         settings.runnerScanError = nil
         settings.registeredEnvironmentLabels = registeredEnvironmentLabels.sorted()
         settings.runners = requested.sorted { $0.name < $1.name }.map { runner in
-            let state: RunnerServiceState = if isPaused, settings.github.reservations.contains(runner.url) {
-                .finishing
-            } else if problems[runner.url] != nil {
-                .failed
-            } else if let hosted = runners[runner.url] {
-                hosted.state
-            } else {
-                individual.contains(runner.url) ? .individualService : (isPaused || disabled.contains(runner.url) ? .paused : .starting)
-            }
-            var problem = problems[runner.url] ?? runners[runner.url]?.problem
-            if state == .starting, registrations[runner.url] == nil, settings.management.manager != nil {
-                problem = "Waiting for GitHub runner configuration. Update the manager to a version that supports job reservations."
-            }
+            let running = settings.github.reservations.contains(runner.url)
+            let folder = current[runner.url] ?? slots.values.flatMap(\.values).compactMap(\.selected).first { $0.directory == runner }
+            var problem = problems[runner.url] ?? failures[runner.url]?.message
+            var state: RunnerServiceState = .starting
+            if running {
+                state = settings.isPaused ? .finishing : .running
+            } else if individual.contains(runner.url) { state = .individualService }
+            else if settings.isPaused || disabled.contains(runner.url) { state = .paused }
+            else if let folder {
+                let id = folder.registration.repositoryID
+                problem = plan.errors[folder.workload]?[id] ?? connectionProblem ?? problem
+                if plan.listening[folder.workload]?.contains(id) == true { state = .listening }
+            } else if settings.management.manager != nil { problem = problem ?? "Waiting for GitHub runner configuration." }
+            if !running && problem != nil { state = .failed }
             var row = RunnerSettingsRow.read(runner, state: state, problem: problem)
-            row.jobName = registrations[runner.url]?.name
-            row.jobRepositoryID = registrations[runner.url]?.repositoryID
+            row.jobName = folder?.registration.name
+            row.jobRepositoryID = folder?.registration.repositoryID
+            row.jobWorkload = folder?.workload.rawValue
             return row
+        }
+    }
+
+    private func report(_ report: NativeReport, to manager: HostPairing?) async {
+        defer { reporting = nil }
+        do {
+            if let manager {
+                let reply = try await manager.sendToManager(.nativeReport(report))
+                if case .refused(let reason) = reply { throw HostSettingsError(reason) }
+                guard case .nativePlan(let response) = reply else { throw HostLinkError.unexpectedReply }
+                plan = response
+            } else {
+                plan = try await settings.github.nativePlan(report, from: settings.management.hostID)
+            }
+            reportedManager = manager
+            reported = report
+            connectionProblem = nil
+            nextReport = .now.advanced(by: PairedMacs.settingsInterval)
+            updateOffers()
+        } catch {
+            connectionProblem = error.localizedDescription
+            withdrawOffers()
+        }
+    }
+
+    private func updateOffers() {
+        guard !stopping, !Task.isCancelled else { return }
+        let manager = settings.management.manager
+        var labels: [RunnerWorkload: [Int: Set<String>]] = [:]
+        for folder in folders.values {
+            let id = folder.registration.repositoryID
+            let existing = labels[folder.workload]?[id]
+            labels[folder.workload, default: [:]][id] = existing?.intersection(folder.labels) ?? folder.labels
+        }
+        let report = NativeReport(service: nativeService, labels: labels)
+        guard settings.runnerScanError == nil, settings.poolError == nil, scanned else {
+            withdrawOffers()
+            return
+        }
+        // A slow status reply must not delay withdrawal when a direct submission claims a slot.
+        let changed = manager != reportedManager || report != reported
+        if reporting == nil && (changed || .now >= nextReport) {
+            reporting = Task { await self.report(report, to: manager) }
+        }
+        guard !changed, !settings.isPaused, connectionProblem == nil else {
+            withdrawOffers()
+            return
+        }
+        for kind in RunnerWorkload.allCases {
+            let status = kind == .simulator ? settings.poolStatus : settings.additionalPoolStatus[kind.rawValue]
+            let idle = folders.values.filter {
+                $0.workload == kind && !settings.github.reservations.contains($0.directory.url)
+            }
+            let choices = NativeRunnerSlot.choices(idle, status: status, failures: failures)
+            var index = 0
+            for number in 0..<(status?.configuration.maximumConcurrentJobs ?? 0) {
+                let previous = slots[kind]?[number]
+                if previous?.selected != nil || previous?.finishing == true { continue }
+                let candidates = index < choices.count ? choices[index] : [:]
+                index += 1
+                if let previous {
+                    if previous.folders != candidates { previous.task?.cancel() }
+                } else if !candidates.isEmpty {
+                    let slot = NativeRunnerSlot(service: nativeService, workload: kind, number: number, manager: manager, folders: candidates)
+                    slots[kind, default: [:]][number] = slot
+                    slot.task = Task {
+                        defer { slots[kind]?[number] = nil }
+                        await run(slot)
+                    }
+                }
+            }
+            for (number, slot) in slots[kind] ?? [:] where !slot.finishing && slot.selected == nil && number >= (status?.configuration.maximumConcurrentJobs ?? 0) {
+                slot.task?.cancel()
+            }
+        }
+    }
+
+    private func withdrawOffers() {
+        for group in slots.values {
+            for slot in group.values where !slot.finishing && slot.selected == nil { slot.task?.cancel() }
+        }
+    }
+
+    private func validate(_ folder: NativeRunnerFolder) async throws {
+        try await requireJobStorage()
+        let current = try await githubXcode(for: folder.registration)
+        let updated = try NativeRunnerFolder(folder.directory, registration: folder.registration, xcode: current)
+        guard updated == folder else {
+            folders[folder.directory.url] = updated
+            withdrawOffers()
+            throw CancellationError()
+        }
+        try Task.checkCancellation()
+    }
+
+    private func run(_ slot: NativeRunnerSlot) async {
+        let job: GitHubRunnerJob
+        do {
+            job = try await slot.receive(on: settings, validate: validate)
+        } catch {
+            slot.release(on: settings, after: error, failures: &failures)
+            return
+        }
+        guard let folder = slot.selected else { return }
+        let directory = folder.directory
+        let name = folder.registration.name
+        let trace = GitHubJobTimeline.Context(timeline: githubTimeline, repositoryID: job.repositoryID,
+                                             workload: folder.workload, listener: .init(name: name))
+        let location = slot.manager?.id ?? settings.management.hostID
+        @MainActor func record(_ event: GitHubJobTimeline.Event, _ outcome: GitHubJobTimeline.Outcome? = nil) {
+            trace.record(event) {
+                $0.dispatchID = job.id
+                $0.macID = location
+                $0.runnerID = job.runnerID
+                $0.outcome = outcome
+            }
+        }
+        failures[directory.url] = nil
+        let endActivity = RunActivity.begin()
+        var failure: NativeRunnerFolder.Failure?
+        do {
+            try await slot.run(withdrawn: { self.plan.withdrawn.contains(job.id) }, worker: {
+                guard let group = self.serviceGroups[directory.name] else { return false }
+                return try Self.jobWorker(inGroup: group) != nil
+            }, observed: { record(.workerObserved) }) { descriptor in
+                let pinned = folder.pinnedDeveloperDirectory
+                try await self.requireJobStorage()
+                let runtime = try await Self.jobRuntime(in: directory.url, pinsXcode: pinned != nil, installation: self.installation)
+                if pinned != nil { try await self.validate(folder) }
+                let cache = self.settings.sharedCompilerCache
+                let session = CompilerJobSession { run in
+                    let id = CompilerJobID(run: run, runner: job.runnerID, name: name)
+                    return await cache.open(repository: job.repositoryID, isPublic: false, job: id)
+                }
+                let service = await session.serve(repository: job.repositoryID, storage: self.settings.operations.storage)
+                defer {
+                    withExtendedLifetime(service) {}
+                    Task { await session.finish() }
+                }
+                try await self.launchJob(runtime, name: directory.name, configuration: job.jit,
+                                         slot: descriptor, cache: service, pinnedDeveloperDirectory: pinned,
+                                         launched: { record(.runnerLaunched) })
+            }
+            record(.admissionEnded, .finished)
+        } catch {
+            if !plan.withdrawn.contains(job.id) { failure = slot.recordFailure(error, in: &failures) }
+            record(.admissionEnded, failure == nil ? .cancelled : .failed)
+        }
+        slot.finishing = true
+        slot.release(on: settings)
+        endActivity()
+        do {
+            try await slot.finish(job, error: failure?.message, on: settings) { request in
+                guard let manager = slot.manager else { throw HostLinkError.unexpectedReply }
+                return try await manager.sendToManager(request, timeout: PairedMacs.changeTimeout)
+            }
+        } catch {
+            if !Task.isCancelled {
+                failures[directory.url] = .init(message: error.localizedDescription, failedAt: failures[directory.url]?.failedAt)
+            }
         }
     }
 
@@ -1245,8 +1277,6 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
         return Array(members.prefix(Int(count) / MemoryLayout<Int32>.stride))
     }
 
-    private struct GitHubXcodeChanged: Error {}
-
     private func githubXcode(for registration: RunnerDirectory.JobRegistration) async throws -> RunnerEnvironment.Xcode? {
         guard registration.labels.contains(where: RunnerEnvironment.requiresSelectedXcode) else { return nil }
         let includeRuntimes = registration.labels.contains(where: RunnerEnvironment.isSimulatorLabel)
@@ -1261,132 +1291,6 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
             try Task.checkCancellation()
             return nil
         }
-    }
-
-    private func listen(_ directory: RunnerDirectory, registration: RunnerDirectory.JobRegistration) async {
-        let kind = registration.workloadLabel.flatMap(RunnerWorkload.init(rawValue:)) ?? .simulator
-        while !Task.isCancelled && !settings.isPaused {
-            let trace = GitHubJobTimeline.Context(timeline: githubTimeline, repositoryID: registration.repositoryID,
-                                                  workload: kind, listener: .init(name: registration.name))
-            trace.record(.listenerConnecting)
-            do {
-                try await requireJobStorage()
-                struct WorkSettings: Decodable { let workFolder: String }
-                let work = try directory.registration(as: WorkSettings.self).workFolder
-                let workFolder = URL(filePath: work, relativeTo: directory.url).standardizedFileURL.path(percentEncoded: false)
-                let renew: @MainActor @Sendable () async throws -> GitHubRunnerScaleSet.Grant = {
-                    guard let grant = try await self.authorization(registration.repositoryID, .connect) else {
-                        throw HostLinkError.unexpectedReply
-                    }
-                    return grant
-                }
-                let grant = try await renew()
-                let name = registration.name
-                let initialEnvironment = settings.runnerEnvironment
-                let xcode = try await githubXcode(for: registration)
-                let supported = xcode?.routingLabels ?? []
-                let labels = registration.labels.filter {
-                    $0.lowercased() != PublicRunnerStatus.label && (!RunnerEnvironment.requiresSelectedXcode($0) || supported.contains($0))
-                }
-                let advertisedXcodeLabels = Set(labels.filter(RunnerEnvironment.requiresSelectedXcode))
-                let registeredXcodeLabels = Set(registration.labels.filter(RunnerEnvironment.requiresSelectedXcode))
-                let pinnedDeveloperDirectory = advertisedXcodeLabels.isEmpty ? nil : xcode?.developerDirectory
-                let validateXcode: @MainActor @Sendable () async throws -> Void = {
-                    let current = try await self.githubXcode(for: registration)
-                    if registeredXcodeLabels.intersection(current?.routingLabels ?? []) != advertisedXcodeLabels
-                        || (pinnedDeveloperDirectory != nil && current?.developerDirectory != pinnedDeveloperDirectory) {
-                        throw GitHubXcodeChanged()
-                    }
-                }
-                let set: GitHubRunnerScaleSet
-                do {
-                    // Unlinking must drain an in-flight creation before looking up and deleting its scale set.
-                    try Task.checkCancellation()
-                    try settings.github.reservations.begin(directory, installation: installation)
-                    defer { settings.github.reservations.finish(directory.url) }
-                    set = try await GitHubRunnerScaleSet.connect(grant: grant, name: name, labels: labels,
-                                                               owner: name, sessionFile: directory.url.appending(path: ".xcode-home-runner-session.json"),
-                                                               renewGrant: renew, sessionStorage: settings.operations.storage, transport: transport)
-                }
-                let capacity = githubCapacity[kind]
-                capacity?.labels[name] = set.needsLabelRefresh ? nil : Set((set.labels + [name]).map { $0.lowercased() })
-                runners[directory.url]?.state = .listening
-                runners[directory.url]?.problem = nil
-                do {
-                    try await set.listen(pool: kind.pool(in: settings.pool), trace: trace, hasCapacity: {
-                        capacity?.offered.contains(name) == true
-                    }, jobCapacity: capacity, stopWhenIdle: {
-                        // A sync can restore a temporarily unavailable label without changing the registration file.
-                        self.settings.runnerEnvironment?.changesRouting(
-                            since: initialEnvironment, directory: registration.developerDirectory,
-                            registered: registeredXcodeLabels, advertised: advertisedXcodeLabels
-                        ) == true
-                    }, workerIsRunning: {
-                        guard let group = self.serviceGroups[directory.name] else { return false }
-                        return try Self.jobWorker(inGroup: group) != nil
-                    }, whileAuthorized: { access in
-                        try Task.checkCancellation()
-                        guard !self.installation.isPaused(), try !directory.isRemoved(),
-                              try directory.unregisteringRepository() == nil else { throw CancellationError() }
-                        _ = try await self.authorization(registration.repositoryID, access)
-                        if access == .acceptJob { try await validateXcode() }
-                        try await self.requireJobStorage()
-                        try Task.checkCancellation()
-                    }, begin: {
-                        guard try directory.jobRegistration() == registration else { throw CancellationError() }
-                        try self.settings.github.reservations.begin(directory, installation: self.installation)
-                        self.runners[directory.url]?.state = .running
-                    }, finish: {
-                        self.settings.github.reservations.finish(directory.url)
-                        capacity?.finishedSession(name)
-                        self.runners[directory.url]?.state = .listening
-                    }, run: { slot, registered, launched in
-                        try await set.runNativeJob(name: name, workFolder: workFolder, registered: registered) { configuration, runner in
-                            try await self.requireJobStorage()
-                            let runtime = try await Self.jobRuntime(in: directory.url, pinsXcode: pinnedDeveloperDirectory != nil, installation: self.installation)
-                            if pinnedDeveloperDirectory != nil { try await validateXcode() }
-                            let id = registration.repositoryID
-                            let cache = self.settings.sharedCompilerCache
-                            let session = CompilerJobSession { run in
-                                let job = CompilerJobID(run: run, runner: runner, name: name)
-                                return await cache.open(repository: id, isPublic: false, job: job)
-                            }
-                            let service = await session.serve(repository: id, storage: self.settings.operations.storage)
-                            defer {
-                                withExtendedLifetime(service) {}
-                                Task { await session.finish() }
-                            }
-                            try await self.launchJob(runtime, name: directory.name, configuration: configuration,
-                                                     slot: slot, cache: service, pinnedDeveloperDirectory: pinnedDeveloperDirectory, launched: launched)
-                        }
-                    })
-                } catch {
-                    let original = error
-                    do { try await Task { try await set.close() }.value }
-                    catch { print("Could not close the GitHub session for \(directory.name): \(error.localizedDescription)") }
-                    throw original
-                }
-                try await set.close()
-                capacity?.finishedSession(name)
-            } catch is GitHubXcodeChanged {
-                githubCapacity[kind]?.disconnected(registration.name)
-                // Reconnect with the labels that the saved Xcode still supports.
-                trace.record(.listenerUnavailable) { $0.outcome = .labelsChanged }
-                continue
-            } catch {
-                githubCapacity[kind]?.disconnected(registration.name)
-                if Task.isCancelled || settings.isPaused { break }
-                trace.record(.listenerUnavailable) { $0.outcome = .failed }
-                if runners[directory.url]?.state != .failed {
-                    print("Could not take GitHub jobs for \(directory.name): \(error.localizedDescription)")
-                }
-                runners[directory.url]?.state = .failed
-                runners[directory.url]?.problem = error.localizedDescription
-                do { try await Task.sleep(for: .seconds(15)) } catch { break }
-            }
-        }
-        githubCapacity[kind]?.disconnected(registration.name)
-        runners[directory.url]?.state = .stopped
     }
 
     /// The official run script keeps its self-updates here. JIT credentials must never replace the registration

@@ -195,7 +195,7 @@ Jobs run serially on one Mac against the submitted checkout. For local workflow 
 
 Only private repositories can run Actions jobs directly on a Mac. Disable fork PR workflows or require approval and review the code before approving a run. Restrict `pull_request_target` jobs to trusted code. Public repositories remain available in the Actions browser. They require an isolated VM for self-hosted execution.
 
-Upgrade the manager and its managed runners together. Native listeners cannot accept work through a peer that predates the private-repository check. Stop any separately installed runner services before making a repository public.
+Upgrade the manager and its managed runners together. The manager listens for GitHub jobs and hands them to Macs with a free slot. Stop any separately installed runner services before making a repository public.
 
 1. On the manager or a paired dashboard, open **General → GitHub** and choose **Connect GitHub…**. Enter the code from the app on GitHub’s device page.
 2. Open **Private** or **Public** under **Repositories** in the sidebar. Click **+** in the toolbar and choose **Add Repositories on GitHub…** or **Add Organization…**. Install the [XcodeHomeRunner GitHub App](https://github.com/apps/xcodehomerunner) and select the repositories. An organization owner may need to approve the installation.
@@ -215,7 +215,7 @@ Under **Jobs** on each runner, set the limits for **Simulator jobs**, **macOS bu
 | Native macOS build or test | `xcode-runnerkit-macos` |
 | Short macOS check | `xcode-runnerkit-checks` |
 
-For example, use `runs-on: [xcode-runnerkit-simulator, ios-simulator-27.3]`. Use `xcode-27.3` to require the selected Xcode, or `xcode-installed-27.3` for a job that selects its own developer directory. Labels update when the manager synchronizes. In workflow steps, invoke `exec "$XCODE_RUNNER_HOST_ROOT/bin/xcode-runner" …` to use the reserved slot and forward cancellation.
+For example, use `runs-on: [xcode-runnerkit-simulator, ios-simulator-27.3]`. Use `xcode-27.3` to require the selected Xcode, or `xcode-installed-27.3` for a job that selects its own developer directory. The manager advertises only labels shared by the Macs configured for this repository and workload. A job requiring a runtime installed on only some of those Macs stays queued on GitHub. Labels update when the manager synchronizes. In workflow steps, invoke `exec "$XCODE_RUNNER_HOST_ROOT/bin/xcode-runner" …` to use the reserved slot and forward cancellation.
 
 ### Select repositories from the CLI
 

@@ -70,11 +70,11 @@ struct HostExecutionPoolTests {
         #expect(try await pool.reserveVM(1, forJob: true) == nil)
         #expect(try await pool.reserveAvailableSlot() == nil)
         let waiter = try await pool.enqueue(requestedAt: Date())
-        #expect(try await pool.eligibleWaitingJobs().isEmpty)
+        #expect(try await pool.reserve(waiter) == nil)
         try await pool.configureHosted(.init(shareSimulatorSlots: false))
-        #expect(try await pool.eligibleWaitingJobs() == [waiter.identifier])
+        let native = try #require(try await pool.reserve(waiter))
+        try await native.withDescriptor { _ in }
         #expect(try await pool.excessVMs().isEmpty)
-        try waiter.withdraw()
     }
 
     @Test func concurrentPartialUpdatesPreserveBothSettings() async throws {

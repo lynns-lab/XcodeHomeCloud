@@ -155,8 +155,9 @@ struct PublicRunnerStatus: Codable, Equatable, Sendable {
     }
 
     // GitHub returns HTTP 400 for scale set names longer than 64 characters, even during lookup.
-    static func scaleSetName(manager: UUID) -> String {
-        "xhr-public-manager-\(manager.uuidString.lowercased())"
+    static func scaleSetName(manager: UUID, workload: RunnerWorkload? = nil) -> String {
+        let kind = workload.map { String($0.rawValue.dropFirst("xcode-runnerkit-".count)) } ?? "public"
+        return "xhr-\(kind)-manager-\(manager.uuidString.lowercased())"
     }
 }
 

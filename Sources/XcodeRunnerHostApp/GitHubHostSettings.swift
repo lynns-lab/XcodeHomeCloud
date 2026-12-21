@@ -40,24 +40,16 @@ extension GitHubHostConfiguration {
 final class GitHubHostSettings {
     let app: GitHubApp
     let dispatch = GitHubJobDispatch()
+    let native = Dictionary(uniqueKeysWithValues: RunnerWorkload.allCases.map { ($0, GitHubJobDispatch(workload: $0)) })
+    @ObservationIgnored var probe: (authorize: RunnerHostApplication.Authorization, transport: GitHubClient.Transport)?
     private let installation: HostInstallation
     private let record: URL
     private let authentication: GitHubAuthentication
     @ObservationIgnored private var packageAccess: GitHubPackageAccess?
     @ObservationIgnored private var packageUpdate: Task<Void, Never>?
 
-    private struct QueueRead {
-        let started: ContinuousClock.Instant
-        var expires: ContinuousClock.Instant?
-        let task: Task<GitHubClient.QueueSnapshot, any Error>
-    }
     @ObservationIgnored private let queueNow: @MainActor () -> ContinuousClock.Instant
-    @ObservationIgnored var queueTimeline: GitHubJobTimeline?
     @ObservationIgnored private var queueQuotas: [Int: GitHubClient.QueueQuota] = [:]
-    @ObservationIgnored private var queueReads: [Int: QueueRead] = [:]
-    @ObservationIgnored private var queueSnapshots: [Int: GitHubClient.QueueSnapshot] = [:]
-    private var queueAccessDenied: Set<Int> = []
-
     private final class CompletedRuns {
         var page: GitHubClient.Page<[GitHubClient.CompletedRun]>?
         var read: [ActionAttempt: Date] = [:]
@@ -150,7 +142,6 @@ final class GitHubHostSettings {
             accountGeneration += 1
             clearActionReads()
             if oldValue?.id != account?.id {
-                clearQueueReads()
                 listingError = nil
                 registrationError = nil
                 selectedRepositoryIDs = savedRepositoryIDs
@@ -408,9 +399,6 @@ final class GitHubHostSettings {
 
     /// What this Mac's window shows, and what this Mac sends a dashboard.
     var report: GitHubReport {
-        let denied = configuration.repositories.filter { queueAccessDenied.contains($0.id) }.map(\.fullName)
-        let queueWarning = denied.isEmpty ? nil :
-            "Oldest-first scheduling is unavailable for queued GitHub jobs in \(denied.joined(separator: ", ")). Check that the GitHub App has Actions: read and that the installation has approved it."
         return GitHubReport(
             accountLogin: account?.login, hasRestored: hasRestored, isConnecting: isConnecting,
             signInCode: deviceAuthorization.map { .init(userCode: $0.userCode, verificationURI: $0.verificationURI) },
@@ -419,7 +407,7 @@ final class GitHubHostSettings {
             selectableRepositories: selectableRepositories, hasListedRepositories: !repositories.isEmpty,
             savedRepositoryIDs: savedRepositoryIDs,
             runnerStatuses: runnerStatuses.map(RepositoryRunnerReport.init),
-            configurationReadError: configurationReadError, errorMessage: errorMessage, queueAccessWarning: queueWarning,
+            configurationReadError: configurationReadError, errorMessage: errorMessage,
             installationURL: installationURL, addOrganizationURL: app.installationURL,
             managerName: management?.manager?.name, managesMacs: pairedMacs?.macs.isEmpty == false,
             ownerSettings: Dictionary(installations.compactMap { installation -> (String, URL)? in
@@ -547,11 +535,6 @@ final class GitHubHostSettings {
             next.unlinkedRepositories = unlinked.values.sorted { $0.id < $1.id }
         }
         actionError = packageAccessError
-        for id in Array(queueReads.keys) where !selectedIDs.contains(id) {
-            queueReads.removeValue(forKey: id)?.task.cancel()
-        }
-        queueSnapshots = queueSnapshots.filter { selectedIDs.contains($0.key) }
-        queueAccessDenied.formIntersection(selectedIDs)
         selectedRepositoryIDs = report.updating(selectedRepositoryIDs, from: previous)
     }
 
@@ -820,7 +803,7 @@ final class GitHubHostSettings {
     func answer(_ request: RunnerRequest) async -> HostLinkReply {
         switch request {
         case .hostName, .inventory, .markLabelsApplied: break
-        case .prepareArchive, .installPrivateRunner, .configureJobRunner, .markUnregistering, .retainRegistration, .markRemoved:
+        case .prepareArchive, .installPrivateRunner, .didRetireScaleSet, .configureJobRunner, .markUnregistering, .retainRegistration, .markRemoved:
             guard storageIsReady, !isShuttingDown else {
                 return .refused("Runner changes wait until storage is ready and XcodeHomeRunner is running.")
             }
@@ -833,7 +816,8 @@ final class GitHubHostSettings {
                 case .prepareArchive(let download): return .archive(try await mac.prepareArchive(download))
                 case .installPrivateRunner(let installation): try await mac.install(installation)
                 case let .markUnregistering(runner, repositoryID):
-                    return try await mac.markUnregistering(runner, from: repositoryID) ? .completed : .finishingGitHubJob
+                    return .canRemoveRunner(try await mac.markUnregistering(runner, from: repositoryID))
+                case let .didRetireScaleSet(name, runner): try await mac.didRetireScaleSet(name, in: runner)
                 case let .configureJobRunner(runner, repositoryID, labels, developerDirectory):
                     try await mac.configureJobRunner(runner, repositoryID: repositoryID, labels: labels, developerDirectory: developerDirectory)
                 case .retainRegistration(let runner): try await mac.retainRegistration(runner)
@@ -1115,17 +1099,9 @@ final class GitHubHostSettings {
         }
     }
 
-    private func clearQueueReads() {
-        for read in queueReads.values { read.task.cancel() }
-        queueReads.removeAll()
-        queueSnapshots.removeAll()
-        queueAccessDenied.removeAll()
-    }
-
     func shutDown() async {
         isShuttingDown = true
         clearActionReads()
-        clearQueueReads()
         await packageUpdate?.value
         await packageAccess?.stop()
         packageAccess = nil
@@ -1143,39 +1119,25 @@ final class GitHubHostSettings {
 }
 
 extension GitHubHostSettings {
-    /// Only the manager uses its account token. Its runner receives a short-lived registration token.
-    func runnerAdmission(repositoryID: Int, access: GitHubRunnerAccess) async throws -> HostLinkReply {
-        if let manager = management?.manager {
-            return try await Self.requestAdmission(from: manager, repositoryID: repositoryID, access: access)
-        }
-        return try await authorizeRunner(repositoryID: repositoryID, access: access)
-    }
-
-    static func requestAdmission(from manager: HostPairing, repositoryID: Int, access: GitHubRunnerAccess) async throws -> HostLinkReply {
-        let reply = try await manager.sendToManager(.runnerAdmission(repositoryID: repositoryID, access: access),
-            timeout: access == .connect || access == .queuedJobs ? PairedMacs.changeTimeout : HostLink.requestTimeout)
-        if case .refused(let reason) = reply { throw HostSettingsError(reason) }
-        if case .queueReadPaused(let retryAfter) = reply {
-            // The manager and runner can have different wall clocks.
-            throw GitHubError.queueReadPaused(until: Date().addingTimeInterval(retryAfter))
-        }
-        return reply
-    }
-
     /// A deselected repository cannot grant a new listener. The manager can still remove this pairing's set.
     func retirePublicRunner(repositoryID: Int, pairing: UUID, slot: Int) async throws {
         guard PublicRunnerStatus.supportedVMCounts.contains(slot) else {
             throw HostSettingsError("The public repository is no longer available for runner cleanup.")
         }
-        try await removePublicScaleSet(PublicRunnerStatus.listenerName(pairing: pairing, slot: slot), repositoryID: repositoryID)
+        try await removeScaleSet(PublicRunnerStatus.listenerName(pairing: pairing, slot: slot), repositoryID: repositoryID)
     }
 
-    private func removePublicScaleSet(_ name: String, repositoryID: Int) async throws {
+    private func removeScaleSet(_ name: String, repositoryID: Int, jobs: GitHubJobDispatch? = nil) async throws {
         guard management?.manager == nil,
               let repository = repositories.first(where: { $0.id == repositoryID }) else {
-            throw HostSettingsError("The public repository is no longer available for runner cleanup.")
+            throw HostSettingsError("The repository is no longer available for runner cleanup.")
         }
         try await authenticated { token in
+            // A restart can leave a pending runner deletion on a repository that no longer has a listener.
+            try await jobs?.retryRemovals(for: repositoryID) { runner in
+                do { try await client.removeRunner(runner, from: repository, accessToken: token) }
+                catch GitHubError.response(status: 404, message: _) {}
+            }
             try await client.removeJobScaleSet(name, in: repository, accessToken: token)
         }
     }
@@ -1202,26 +1164,20 @@ extension GitHubHostSettings {
         return value
     }
 
-    func authorizeRunner(repositoryID: Int, access: GitHubRunnerAccess) async throws -> HostLinkReply {
-        switch access {
-        case .checkConnection:
-            _ = try account(for: repositoryID, scope: nil)
-            return .completed
-        case .queuedJobs:
-            return try await queueSnapshot(repositoryID: repositoryID, accountID: account(for: repositoryID, scope: .privateRunners))
-        case .connect, .acceptJob:
-            return try await authorize(repositoryID, scope: .privateRunners, accepting: access == .acceptJob) { token in
-                let grant = try await client.authorizeJob(in: repositoryID, issueToken: access == .connect, accessToken: token)
-                return grant.map(HostLinkReply.runnerGrant) ?? .completed
-            }
+    func acceptNativeJob(_ id: Int) async throws {
+        if let probe { _ = try await probe.authorize(id, false); return }
+        try await authorize(id, scope: .privateRunners, accepting: true) { token in
+            _ = try await client.admittedRepository(id, publicVM: false, accessToken: token)
         }
     }
 
-    private func publicGrant(_ id: Int) async throws -> GitHubRunnerScaleSet.Grant {
-        try await authorize(id, scope: .publicRunners, accepting: false) { token in
-            guard let grant = try await client.authorizeJob(in: id, issueToken: true, publicVM: true, accessToken: token)
-            else { throw HostLinkError.unexpectedReply }
+    private func grant(_ id: Int, publicVM: Bool) async throws -> GitHubRunnerScaleSet.Grant {
+        if !publicVM, let probe {
+            guard let grant = try await probe.authorize(id, true) else { throw GitHubError.invalidResponse }
             return grant
+        }
+        return try await authorize(id, scope: publicVM ? .publicRunners : .privateRunners, accepting: false) { token in
+            try await client.authorizeJob(in: id, publicVM: publicVM, accessToken: token)
         }
     }
 
@@ -1243,33 +1199,93 @@ extension GitHubHostSettings {
         dispatch.plan(selectedPublicRepositories, for: mac)
     }
 
-    private enum PublicScaleSetOperation { case listen, remove }
+    func finishNative(_ slot: GitHubJobDispatch.Slot, workload: RunnerWorkload, id: UUID, error: String?) async throws {
+        let jobs = native[workload]!
+        try jobs.restoreIfNeeded(in: installation.hostRoot)
+        try await jobs.finish(slot, id: id, error: error)
+    }
 
-    private var publicScaleSetOperations: [Int: PublicScaleSetOperation] {
-        guard let management, management.manager == nil, account != nil, configurationReadError == nil else { return [:] }
-        var operations: [Int: PublicScaleSetOperation] = [:]
-        for repository in selectedPublicRepositories { operations[repository.id] = .listen }
-        let registered = dispatch.idleScaleSets
+    func nativePlan(_ report: NativeReport, from mac: UUID) async throws -> NativePlan {
+        var result = NativePlan()
+        for (kind, jobs) in native {
+            try jobs.restoreIfNeeded(in: installation.hostRoot)
+            try jobs.updateLabels(report.labels[kind] ?? [:], for: mac)
+            await jobs.reconnect(mac, service: report.service)
+            let plan = jobs.plan([], for: mac)
+            result.listening[kind] = plan.listening
+            result.errors[kind] = plan.errors
+            result.withdrawn.formUnion(plan.withdrawn)
+        }
+        return result
+    }
+
+    private enum ScaleSetOperation: Equatable {
+        case listen([String])
+        case remove
+    }
+
+    private func operations(for jobs: GitHubJobDispatch) -> [Int: ScaleSetOperation] {
+        guard let management, management.manager == nil else { return [:] }
+        var operations: [Int: ScaleSetOperation] = [:]
+        let members = Set((pairedMacs?.macs.map(\.id) ?? []) + [management.hostID])
+        if probe != nil, jobs.workload != nil {
+            for id in jobs.labels[management.hostID]?.keys ?? [:].keys {
+                if let labels = jobs.commonLabels(for: id, on: members) { operations[id] = .listen(labels) }
+            }
+            return operations
+        }
+        guard account != nil, configurationReadError == nil else { return [:] }
+        if jobs.workload == nil {
+            for repository in selectedPublicRepositories {
+                operations[repository.id] = .listen(["self-hosted", "macOS", "ARM64", PublicRunnerStatus.label])
+            }
+        } else {
+            for repository in repositories where selectedPrivateRepository(repository.id) != nil {
+                if let labels = jobs.commonLabels(for: repository.id, on: members) {
+                    operations[repository.id] = .listen(labels)
+                }
+            }
+        }
+        let registered = jobs.idleScaleSets
         let linked = savedRepositoryIDs
-        let name = PublicRunnerStatus.scaleSetName(manager: management.hostID)
-        for repository in repositories where !linked.contains(repository.id) && registered[repository.id] == name {
-            operations[repository.id] = .remove
+        let name = PublicRunnerStatus.scaleSetName(manager: management.hostID, workload: jobs.workload)
+        for repository in repositories where operations[repository.id] == nil && registered[repository.id] == name {
+            if jobs.workload != nil || !linked.contains(repository.id) { operations[repository.id] = .remove }
         }
         return operations
     }
 
-    func listenForPublicJobs(timeline: GitHubJobTimeline) async {
-        var tasks: [Int: (operation: PublicScaleSetOperation, task: Task<Void, Never>)] = [:]
+    func listenForJobs(timeline: GitHubJobTimeline) async {
+        await withTaskGroup(of: Void.self) { group in
+            for jobs in [dispatch] + Array(native.values) {
+                jobs.durations = management?.settings?.operations.history.durations
+                if jobs.workload != nil {
+                    jobs.runnerOrder = { [weak self] in
+                        guard let host = self?.management?.settings else { return [] }
+                        return host.operations.githubRunnerOrder(peers: host.managedMacs.macs, manager: host.management.hostID)
+                    }
+                }
+                group.addTask { await self.listen(for: jobs, timeline: timeline) }
+            }
+        }
+    }
+
+    func listen(for dispatch: GitHubJobDispatch, timeline: GitHubJobTimeline) async {
+        var tasks: [Int: (operation: ScaleSetOperation, task: Task<Void, Never>)] = [:]
         while !Task.isCancelled {
             do {
-                try dispatch.restore(in: installation.hostRoot)
+                try dispatch.restoreIfNeeded(in: installation.hostRoot)
+                if dispatch.workload != nil, let management, management.manager == nil, management.errorMessage == nil,
+                   let pairedMacs, pairedMacs.pairingMessage == nil {
+                    dispatch.discardUnpairedMacs(keeping: Set(pairedMacs.macs.map(\.id) + [management.hostID]))
+                }
                 break
             } catch {
-                for repository in selectedPublicRepositories { dispatch.errors[repository.id] = error.localizedDescription }
+                for repository in repositories { dispatch.errors[repository.id] = error.localizedDescription }
                 do { try await Task.sleep(for: .seconds(60)) } catch { return }
             }
         }
-        for await operations in Observations({ self.publicScaleSetOperations }) {
+        for await operations in Observations({ self.operations(for: dispatch) }) {
             for (id, (operation, task)) in tasks where operations[id] != operation {
                 task.cancel()
                 await task.value
@@ -1277,38 +1293,42 @@ extension GitHubHostSettings {
                 dispatch.errors[id] = nil
             }
             // The repository can be selected again while its previous session is closing.
-            for (id, operation) in publicScaleSetOperations where tasks[id] == nil {
-                tasks[id] = (operation, Task { await managePublicScaleSet(in: id, operation: operation, timeline: timeline) })
+            for (id, operation) in self.operations(for: dispatch) where tasks[id] == nil {
+                tasks[id] = (operation, Task { await manageScaleSet(in: id, operation: operation, dispatch: dispatch, timeline: timeline) })
             }
         }
         for (_, task) in tasks.values { task.cancel() }
         for (_, task) in tasks.values { await task.value }
     }
 
-    private func managePublicScaleSet(in id: Int, operation: PublicScaleSetOperation, timeline: GitHubJobTimeline) async {
+    private func manageScaleSet(in id: Int, operation: ScaleSetOperation, dispatch: GitHubJobDispatch, timeline: GitHubJobTimeline) async {
         guard let management else { return }
         while !Task.isCancelled {
             var trace: GitHubJobTimeline.Context?
             do {
-                try management.prepareLocalSubmission()
-                let name = PublicRunnerStatus.scaleSetName(manager: management.hostID)
-                if operation == .remove {
-                    try await removePublicScaleSet(name, repositoryID: id)
+                if probe == nil { try management.prepareLocalSubmission() }
+                let workload = dispatch.workload
+                let name = PublicRunnerStatus.scaleSetName(manager: management.hostID, workload: workload)
+                guard case .listen(let labels) = operation else {
+                    try await removeScaleSet(name, repositoryID: id, jobs: dispatch)
                     try dispatch.updateScaleSetRegistration(for: id, name: nil)
                     return
                 }
-                let context = GitHubJobTimeline.Context(timeline: timeline, repositoryID: id, workload: .macOS, listener: .init(name: name))
+                let context = GitHubJobTimeline.Context(timeline: timeline, repositoryID: id, workload: workload ?? .macOS, listener: .init(name: name))
                 trace = context
-                let grant = try await publicGrant(id)
+                let grant = try await grant(id, publicVM: workload == nil)
                 let set = try await GitHubRunnerScaleSet.connect(
-                    grant: grant, name: name, labels: ["self-hosted", "macOS", "ARM64", PublicRunnerStatus.label],
+                    grant: grant, name: name, labels: labels,
                     owner: name, sessionFile: installation.hostRoot.appending(path: "\(name)-\(id).json"),
-                    renewGrant: { try await self.publicGrant(id) }, serviceOwned: true, transport: client.transport
+                    renewGrant: { try await self.grant(id, publicVM: workload == nil) },
+                    transport: probe?.transport ?? client.transport
                 )
                 do {
                     try dispatch.updateScaleSetRegistration(for: id, name: name)
                     try await set.listen(for: dispatch, trace: context) {
-                        try await self.publicJobPolicy(id, ownerID: grant.ownerID)
+                        if workload == nil { return try await self.publicJobPolicy(id, ownerID: grant.ownerID) }
+                        try await self.acceptNativeJob(id)
+                        return nil
                     }
                 } catch {
                     let failure = error
@@ -1316,11 +1336,15 @@ extension GitHubHostSettings {
                     catch { throw HostSettingsError("\(failure.localizedDescription) Cleanup failed: \(error.localizedDescription)") }
                     throw failure
                 }
+                try await set.close()
+                // An assigned job can keep GitHub from replacing a set with incompatible labels.
+                try await Task.sleep(for: PairedMacs.settingsInterval)
             } catch {
                 if Task.isCancelled && (error is CancellationError || (error as? URLError)?.code == .cancelled) { return }
                 dispatch.errors[id] = error.localizedDescription
                 trace?.record(.listenerUnavailable)
-                FileHandle.standardError.write(Data("Public repository \(id): \(error.localizedDescription)\n".utf8))
+                let source = dispatch.workload?.rawValue ?? "Public"
+                FileHandle.standardError.write(Data("\(source) repository \(id): \(error.localizedDescription)\n".utf8))
                 do { try await Task.sleep(for: .seconds(60)) } catch { return }
             }
         }
@@ -1349,7 +1373,7 @@ extension GitHubHostSettings {
                     guard history.read[attempt] == nil else { continue }
                     do {
                         timings += try await client.completedJobs(in: repository, run: run, number: number, accessToken: token,
-                                                                 quota: quota, queue: queueSnapshots[repository])
+                                                                 quota: quota)
                         history.read[attempt] = run.updatedAt
                     } catch is GitHubClient.QueueQuota.Pause {
                         break runs
@@ -1397,59 +1421,6 @@ extension GitHubHostSettings {
         let quota = queueQuotas[accountID] ?? GitHubClient.QueueQuota()
         queueQuotas[accountID] = quota
         return quota
-    }
-
-    private func queueSnapshot(repositoryID: Int, accountID: Int) async throws -> HostLinkReply {
-        // Both Macs and all workloads share one read and retry deadline per repository.
-        let read: QueueRead
-        let now = queueNow()
-        if let cached = queueReads[repositoryID], cached.expires.map({ $0 > now }) ?? true {
-            read = cached
-        } else {
-            let quota = quota(for: accountID)
-            let previous = queueSnapshots[repositoryID] ?? .init()
-            let task = Task {
-                try await self.authenticated { token in
-                    guard self.account?.id == accountID else { throw GitHubError.authenticationChanged }
-                    return try await self.client.queuedJobs(repositoryID: repositoryID, accessToken: token, quota: quota,
-                                                            previous: previous, timeline: self.queueTimeline)
-                }
-            }
-            read = QueueRead(started: now, task: task)
-            queueReads[repositoryID] = read
-        }
-        do {
-            let snapshot = try await read.task.value
-            guard account?.id == accountID, let current = queueReads[repositoryID], current.task == read.task else {
-                throw GitHubError.authenticationChanged
-            }
-            let expires = current.expires ?? nextQueueRefresh(startedAt: read.started)
-            if current.expires == nil {
-                queueSnapshots[repositoryID] = snapshot
-                record(snapshot.timings, in: repositoryID)
-                queueAccessDenied.remove(repositoryID)
-                queueReads[repositoryID]?.expires = expires
-            }
-            let remaining = max(.zero, queueNow().duration(to: expires))
-            let (seconds, attoseconds) = remaining.components
-            return .queuedJobs(snapshot.jobs, refreshAfter: Double(seconds) + Double(attoseconds) / 1e18)
-        } catch {
-            if let current = queueReads[repositoryID], current.task == read.task, current.expires == nil {
-                switch error {
-                case GitHubError.queueReadPaused:
-                    // The account quota owns this deadline. A repository cache must not extend it.
-                    queueReads[repositoryID] = nil
-                case GitHubError.queueAccessDenied:
-                    clearActionReads { $0 == repositoryID }
-                    queueSnapshots[repositoryID] = nil
-                    queueAccessDenied.insert(repositoryID)
-                    queueReads[repositoryID]?.expires = queueNow().advanced(by: .seconds(15 * 60))
-                default:
-                    queueReads[repositoryID]?.expires = nextQueueRefresh(startedAt: read.started)
-                }
-            }
-            throw error
-        }
     }
 
     private func nextQueueRefresh(startedAt: ContinuousClock.Instant) -> ContinuousClock.Instant {

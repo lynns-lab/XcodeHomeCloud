@@ -336,6 +336,10 @@ actor RunnerProvisioner {
                 try Task.checkCancellation()
                 guard let snapshot = snapshots[repository.id] else { throw CancellationError() }
                 var remote = try snapshot.get()
+                for folder in inventory.folders {
+                    do { try await retireLegacyScaleSet(in: folder, repository: repository, token: token) }
+                    catch { problems.append(.failed("Could not retire \(folder.name): \(error.localizedDescription)")) }
+                }
                 guard let ownership = localOwnership[repository.id] else { throw CancellationError() }
                 var local = try ownership.get()
                 knownRunners = Self.managedRunners(local: local, remote: remote)
@@ -579,7 +583,7 @@ actor RunnerProvisioner {
                             continue
                         }
                         do {
-                            if let jobName { try await client.removeJobScaleSet(jobName, in: repository, accessToken: token) }
+                            try await retireLegacyScaleSet(in: candidate.folder, repository: repository, token: token)
                             if let registered = candidate.registered {
                                 try await client.removeRunner(registered.id, from: repository, accessToken: token)
                             }
@@ -618,6 +622,12 @@ actor RunnerProvisioner {
             throw RunnerProvisioningAuthenticationFailure(statuses: statuses, underlyingError: authenticationError)
         }
         return statuses
+    }
+
+    private func retireLegacyScaleSet(in folder: RunnerFolder, repository: GitHubRepository, token: String) async throws {
+        guard let job = try folder.jobRegistration(), job.repositoryID == repository.id, job.managerIntake != true else { return }
+        try await client.removeJobScaleSet(job.name, in: repository, accessToken: token)
+        try await mac.didRetireScaleSet(job.name, in: folder.name)
     }
 
     private func configureJobRunner(_ runner: LocalRunner, repository: GitHubRepository, labels: [String], developerDirectory: String?) async throws {

@@ -83,10 +83,13 @@ struct DashboardGrant: Codable, Equatable, Sendable {
 enum HostLinkRequest: Codable, Sendable {
     case compilerCache(CompilerRequest)
     case fetchPackage(PackageFetch)
-    case runnerAdmission(repositoryID: Int, access: GitHubRunnerAccess)
+    case nativeReport(NativeReport)
+    case nativeReady(NativeOffer)
+    case nativePrepared(RunnerTarget)
+    case nativeFinished(workload: RunnerWorkload, slot: Int, id: UUID, error: String?)
     case retirePublicRunner(repositoryID: Int, slot: Int)
     case publicVMReady(slot: Int, repositoryID: Int?)
-    case publicVMReceived(UUID)
+    case runnerReceived(UUID)
     case publicVMFinished(slot: Int, id: UUID, error: String?)
     case publicRepositories
     case publicRunnerReport(repositoryID: Int?, state: RunnerServiceState, details: PublicRunnerStatus.Details, activity: [RunnerMetricSample])
@@ -179,6 +182,7 @@ enum RunnerRequest: Codable, Sendable {
     case inventory
     case prepareArchive(GitHubRunnerDownload)
     case installPrivateRunner(RunnerProvisioner.InstallationRequest)
+    case didRetireScaleSet(name: String, runner: String)
     case configureJobRunner(runner: String, repositoryID: Int, labels: [String], developerDirectory: String?)
     case retainRegistration(runner: String)
     case markUnregistering(runner: String, repositoryID: Int)
@@ -354,8 +358,8 @@ enum RemoteOperationEvent: Codable, Sendable {
 
 enum HostLinkReply: Codable, Sendable {
     case compilerCache(CompilerReply)
-    case queuedJobs([GitHubQueuedJob], refreshAfter: TimeInterval? = nil)
-    case queueReadPaused(retryAfter: TimeInterval)
+    case nativePlan(NativePlan)
+    case prepareNative(Int)
     case actionRuns([ActionRun], refreshAfter: TimeInterval? = nil, readAt: Date? = nil)
     case actionJobs([ActionJob], status: String? = nil, conclusion: String? = nil,
                     refreshAfter: TimeInterval? = nil, readAt: Date? = nil, dependencies: ActionJobGraph? = nil)
@@ -366,9 +370,8 @@ enum HostLinkReply: Codable, Sendable {
     case archiveEvent(ArchiveEvent)
     case runnerSlots(RunnerSlots, publicVM: PublicRunnerStatus? = nil)
     case publicRunnerPlan(PublicRunnerPlan, change: PublicRunnerChange?)
-    case runnerGrant(GitHubRunnerScaleSet.Grant)
-    case publicVMJob(PublicVMJob)
-    case finishingGitHubJob
+    case runnerJob(GitHubRunnerJob)
+    case canRemoveRunner(Bool)
     case activity([RunnerMetricSample])
     case simulatorRuntimes(SimulatorRuntimeReply)
     case packageResponse(PackageFetch.Response)
@@ -539,7 +542,7 @@ enum HostLink {
     /// The TXT record key of both services holding `version`, so a Mac can tell before it connects.
     static let versionKeyName = "version"
     /// Increment whenever the protocol changes. Each connection requires an exact match.
-    static let version = 56
+    static let version = 57
 
     private struct Greeting: Codable, Sendable {
         let version: Int

@@ -7,39 +7,12 @@ import XcodeRunnerKit
 /// A local timeline of what XcodeHomeRunner observed on this Mac before a GitHub job started.
 final class GitHubJobTimeline: Sendable {
     enum Event: String, Encodable, Sendable {
-        case poolSample, queueObserved, queueRead, queueUnavailable, capacityOffered, availableJobsLookupFailed
-        case listenerConnecting, listenerUnavailable, sessionOpened, sessionStopped
+        case listenerUnavailable, sessionOpened, sessionStopped
         case pollSent, pollResponded, pollInterrupted, messageUndecodable
         case offerReceived, assignmentReceived, jobStarted, jobCompleted
-        case admissionQueued, slotAcquired, githubAcquireStarted, githubAcquireFinished
+        case admissionQueued, slotAcquired
         case runnerDispatched, runnerLaunched, workerObserved, admissionEnded
         case dashboardOperationStopped, storagePreparationDelayed
-    }
-
-    enum Capacity: String, Encodable, Sendable {
-        case selected, holdingSlot, workerRunning, notSelected, refreshingLabels
-
-        var slots: Int {
-            switch self {
-            case .selected, .holdingSlot: 1
-            case .notSelected, .refreshingLabels, .workerRunning: 0
-            }
-        }
-    }
-
-    struct PoolSample: Encodable, Equatable, Sendable {
-        enum State: String, Encodable, Sendable {
-            case paused, unreadable, unconfigured, disabled, full, queuedWork, available
-        }
-
-        let state: State
-        let maximumSlots: Int?
-        let activeSlots: Int?
-        let waitingJobs: Int?
-        let freeSlots: Int?
-        let eligibleSlots: Int
-        let listeningScaleSets: Int
-        let selectedScaleSets: Int
     }
 
     struct Listener: Encodable, Sendable {
@@ -50,12 +23,10 @@ final class GitHubJobTimeline: Sendable {
     }
 
     enum AdmissionSource: String, Encodable, Sendable {
-        case offer, assignment, assignmentCount, availableJobsLookup
+        case assignment, assignmentCount
     }
 
-    enum Outcome: String, Encodable, Sendable { case finished, failed, cancelled, labelsChanged }
-
-    enum QueueReadResult: String, Encodable, Sendable { case fetched, unchanged, failed }
+    enum Outcome: String, Encodable, Sendable { case finished, failed, cancelled }
 
     struct Entry: Encodable, Sendable {
         let event: Event
@@ -64,13 +35,9 @@ final class GitHubJobTimeline: Sendable {
         var repositoryID: Int?
         var connectionID: UUID?
         var listener: Listener?
-        var pool: PoolSample?
         var pollID: UUID?
         var capacity: Int?
-        var capacityReason: Capacity?
         var httpStatus: Int?
-        var queueReadResult: QueueReadResult?
-        var retryAt: Date?
         var messageID: Int?
         var availableJobs: Int?
         var assignedJobs: Int?
@@ -83,16 +50,13 @@ final class GitHubJobTimeline: Sendable {
         var jobID: UUID?
         var requestedLabels: [String]?
         var requestedAt: Date?
-        var priorityAt: Date?
         var prioritySource: String?
-        var candidateJobID: Int64?
         var submissionID: UUID?
         var queueTime: Date?
         var scaleSetAssignTime: Date?
         var runnerAssignTime: Date?
         var finishTime: Date?
         var source: AdmissionSource?
-        var acquired: Bool?
         var outcome: Outcome?
         var reason: String?
     }

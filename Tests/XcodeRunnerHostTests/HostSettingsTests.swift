@@ -294,7 +294,6 @@ struct HostSettingsTests {
         for await _ in started.stream { break }
         let pool = HostExecutionPool(directory: host.pool.directory)
         let waiter = try await pool.enqueue(requestedAt: Date())
-        #expect(try await pool.eligibleWaitingJobs() == [waiter.identifier])
         #expect(try await pool.excessVMs().isEmpty)
         let reservation = try #require(try await pool.reserve(waiter))
         try await reservation.waitUntilReady()

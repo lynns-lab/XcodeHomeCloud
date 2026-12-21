@@ -58,7 +58,7 @@ The service stages obsolete compiler cache generations under `.obsolete-generati
 
 ## Diagnose a queued GitHub job
 
-Check the job’s `runs-on` labels against the runner’s current environment and workload limit. A paused Mac or a limit of zero accepts no new jobs for that queue. Check **General → GitHub** for sign-in errors and select **Repositories → Private** or **Repositories → Public** for repository permissions. The manager needs **Actions: read** to discover queued jobs in private repositories.
+Check the job’s `runs-on` labels against the runner’s current environment and workload limit. A paused Mac or a limit of zero accepts no new jobs for that queue. Check **General → GitHub** for sign-in errors and select **Repositories → Private** or **Repositories → Public** for repository permissions. The manager uses **Actions: read** for run history and job durations.
 
 Timeline paths are relative to `~/Library/Application Support/XcodeRunnerKit`. Entries use UTC. Read `github-job-timeline.previous.jsonl` first if the period crosses a rotation.
 
@@ -71,14 +71,14 @@ Timeline paths are relative to `~/Library/Application Support/XcodeRunnerKit`. E
 
 ### Private jobs
 
-On the runner, inspect `logs/github-job-timeline.jsonl`.
+The manager opens one scale set per selected private repository and workload. Its name is `xhr-<workload>-manager-<hostID>`, where the workload is `simulator`, `macos` or `checks`. Each set advertises the workload label and the labels shared by all configured Macs for that repository and workload. A paused or sleeping Mac retains its labels but contributes no idle slots. A limit of zero removes that Mac from the label calculation.
 
-| Question | Evidence |
-| --- | --- |
-| Did the manager discover the job? | On the manager, `queueRead` reports the repository request. On the runner, match the Actions job ID to `queueObserved.candidateJobID` and the run to `workflowRunID`. |
-| Did the runner offer capacity? | Match `pollSent` and `pollResponded` by `pollID`. For zero capacity, check `capacityReason` and the workload’s `poolSample`. |
-| How long did it wait locally? | Compare `admissionQueued` with `slotAcquired`. The workload pool’s `slot-admissions.jsonl` also covers local CLI jobs. |
-| Which job ran? | Follow the listener session from offer or assignment through `runnerLaunched` and `jobStarted`. GitHub may send a different job to the runner than the candidate it offered capacity for. |
+1. In the manager’s `logs/github-job-timeline.jsonl`, filter by `repositoryID` and `workload`. Check `sessionOpened` and match `pollSent.capacity` to `pollResponded.assignedJobs` by `pollID`. Capacity counts active reservations for the set and idle slots with an available runner folder. Slots needed by earlier pool waiters are excluded.
+2. Look for `assignmentReceived`, `slotAcquired` and `runnerDispatched`. The latter two share a `dispatchID` and identify the Mac by `macID`. A dispatch based on statistics alone has `source: assignmentCount`.
+3. On that Mac, match the same `dispatchID` in `logs/github-job-timeline.jsonl` to `runnerLaunched`, `workerObserved` and `admissionEnded`. On the manager, use `repositoryID` and `runnerID` to find the actual job in `jobStarted` and `jobCompleted`. GitHub can give a runner any pending job in its set.
+4. For `listenerUnavailable`, check the manager’s `logs/runner-host.stderr.log`. On the manager, `xcode-runner host status` lists failures under `nativeListenerErrors[workload][repositoryID]` even when the manager has no local runner folders. In `xcode-runner host status --mac NAME`, find the row in `runners` by `jobRepositoryID` and `jobWorkload`, then read `state` and `configurationError`.
+
+Direct submissions still record `admissionQueued` and `slotAcquired` with `prioritySource: dashboard`. Local CLI and direct submissions can reserve slots before a GitHub runner starts.
 
 Use `repositoryID`, `listener.scaleSetID` and a nonzero `runnerRequestID` to follow a request across sessions. A workflow run can have several jobs. Use `jobID` when the request ID is missing, or `pollID` for an aggregate assignment. Dashboard submissions use `submissionID`. For a stopped dashboard run, `dashboardOperationStopped` records the reason. Check the `GitHub job timeline` category in Console for write failures.
 

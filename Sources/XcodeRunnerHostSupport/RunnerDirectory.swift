@@ -50,6 +50,8 @@ package struct RunnerDirectory: Sendable, Hashable {
         package let labels: [String]
         package var workloadLabel: String? = nil
         package var developerDirectory: String? = nil
+        // Older services could create a scale set as soon as this record existed, before saving a session.
+        package var managerIntake: Bool?
     }
 
     package func jobRegistration() throws -> JobRegistration? {
@@ -63,11 +65,20 @@ package struct RunnerDirectory: Sendable, Hashable {
         let existing = try jobRegistration()
         let suffix = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased().prefix(16)
         let value = JobRegistration(name: existing?.name ?? "\(name.prefix(42))-ci-\(suffix)",
-                                    repositoryID: repositoryID, labels: labels, workloadLabel: workloadLabel, developerDirectory: developerDirectory)
+                                    repositoryID: repositoryID, labels: labels, workloadLabel: workloadLabel, developerDirectory: developerDirectory,
+                                    managerIntake: existing == nil ? true : existing?.managerIntake)
         if value != existing {
             try JSONEncoder().encode(value).write(to: url.appending(path: ".xcode-home-runner-job.json"), options: .atomic)
         }
         return value
+    }
+
+    package func didRetireScaleSet(_ name: String) throws {
+        guard var job = try jobRegistration(), job.name == name else { return }
+        do { try FileManager.default.removeItem(at: url.appending(path: ".xcode-home-runner-session.json")) }
+        catch CocoaError.fileNoSuchFile {}
+        job.managerIntake = true
+        try JSONEncoder().encode(job).write(to: url.appending(path: ".xcode-home-runner-job.json"), options: .atomic)
     }
 
     package func clearUnregistering() throws {

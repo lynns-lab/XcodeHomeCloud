@@ -374,11 +374,14 @@ struct PairedRunnerMac: RunnerMac {
 
     func markUnregistering(_ runner: String, from repositoryID: Int) async throws -> Bool {
         switch try await macs.requestRunners(.markUnregistering(runner: runner, repositoryID: repositoryID), from: id) {
-        case .completed: true
-        case .finishingGitHubJob: false
+        case .canRemoveRunner(let allowed): allowed
         default: throw HostLinkError.unexpectedReply
         }
     }
+    func didRetireScaleSet(_ name: String, in runner: String) async throws {
+        try await change(.didRetireScaleSet(name: name, runner: runner))
+    }
+
     func configureJobRunner(_ runner: String, repositoryID: Int, labels: [String], developerDirectory: String?) async throws {
         try await change(.configureJobRunner(runner: runner, repositoryID: repositoryID, labels: labels, developerDirectory: developerDirectory))
     }
@@ -453,6 +456,9 @@ final class PairedMacs: MacList {
         didSet {
             for mac in oldValue where !macs.contains(where: { $0.id == mac.id }) {
                 managingHost?.github.dispatch.unpair(mac.id)
+                if let managingHost {
+                    for jobs in managingHost.github.native.values { jobs.unpair(mac.id) }
+                }
             }
             if packageServiceStarted { updatePackageListeners() }
             managingHost?.management.updateGrantedListeners()
@@ -857,6 +863,21 @@ final class PairedMacs: MacList {
             }
         }
         switch request {
+        case .nativeReport(let report):
+            let plan: NativePlan
+            do { plan = try await owner.github.nativePlan(report, from: pairing.id) }
+            catch { return try await reply(.refused(error.localizedDescription)) }
+            return try await reply(.nativePlan(plan))
+        case .nativeReady(let offer):
+            let slot = GitHubJobDispatch.Slot(mac: pairing.id, number: offer.number)
+            try await owner.github.native[offer.workload]!.transfer(slot, pinned: nil, native: offer, reply: reply, next: next) {
+                self.mac(pairing.id)?.pairing == pairing && owner.management.manager == nil
+            }
+            return
+        case .nativeFinished(let kind, let number, let id, let error):
+            do { try await owner.github.finishNative(.init(mac: pairing.id, number: number), workload: kind, id: id, error: error) }
+            catch { return try await reply(.refused(error.localizedDescription)) }
+            return try await reply(.completed)
         case .publicRepositories:
             return try await reply(.publicRunnerPlan(owner.github.publicPlan(for: pairing.id), change: nil))
         case .publicVMReady(let number, let pinned):
@@ -886,14 +907,6 @@ final class PairedMacs: MacList {
             let change = settings[pairing.id]?.publicRunnerChange(nativeRepositoryIDs: details.receipt?.nativeRepositoryIDs)
             return try await reply(.publicRunnerPlan(owner.github.publicPlan(for: pairing.id), change: change))
         default: break
-        }
-        if case let .runnerAdmission(repositoryID, access) = request {
-            do { try await reply(try await owner.github.authorizeRunner(repositoryID: repositoryID, access: access)) }
-            catch GitHubError.queueReadPaused(let until) {
-                try await reply(.queueReadPaused(retryAfter: max(0, until.timeIntervalSinceNow)))
-            }
-            catch { try await reply(.refused(error.localizedDescription)) }
-            return
         }
         if case .compilerCache(let operation) = request {
             do {
@@ -1963,7 +1976,7 @@ extension HostLinkRequest {
         switch self {
         case .runs, .settings(.read), .installDashboardGrant, .github(.read):
             HostLink.requestTimeout
-        case .releaseKeys, .repositoryEntries, .distribution, .buildArchive, .archiveChunk, .actions, .settings, .syncJobOptions, .github, .runnerAdmission, .retirePublicRunner, .publicRepositories, .publicVMReady, .publicVMReceived, .publicVMFinished, .publicRunnerReport, .fetchPackage, .packageData, .packageEnd, .compilerCache:
+        case .releaseKeys, .repositoryEntries, .distribution, .buildArchive, .archiveChunk, .actions, .settings, .syncJobOptions, .github, .nativeReport, .nativeReady, .nativePrepared, .nativeFinished, .retirePublicRunner, .publicRepositories, .publicVMReady, .runnerReceived, .publicVMFinished, .publicRunnerReport, .fetchPackage, .packageData, .packageEnd, .compilerCache:
             PairedMacs.changeTimeout
         case .macs(let request):
             // The manager reads or changes one of its Macs before it answers, within its own time limits.

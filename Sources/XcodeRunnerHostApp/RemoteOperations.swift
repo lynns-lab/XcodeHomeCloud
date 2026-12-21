@@ -82,6 +82,14 @@ final class RemoteOperations {
     // A superseded connection can still reference the request after its last valid hold ends.
     private var pending: [HostRun.ID: (request: Pending, activity: RunActivity)] = [:]
     private var nextRunnerIndex = 0
+    private var nextGitHubRunnerIndex = 0
+
+    func githubRunnerOrder(peers: [PairedMac], manager: UUID) -> [UUID] {
+        let runners = [manager] + peers.map(\.id)
+        let start = nextGitHubRunnerIndex % runners.count
+        nextGitHubRunnerIndex = (start + 1) % runners.count
+        return Array(runners[start...] + runners[..<start])
+    }
 
     func archiveOrder(peers: [PairedMac], manager: UUID) -> [PairedMac?] {
         history.durations.estimates().ordered(runnerOrder(for: nil, peers: peers), manager: manager)

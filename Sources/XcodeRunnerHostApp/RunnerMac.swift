@@ -140,6 +140,7 @@ protocol RunnerMac: Sendable {
     func install(_ request: RunnerProvisioner.InstallationRequest) async throws
     func markUnregistering(_ runner: String, from repositoryID: Int) async throws -> Bool
     func configureJobRunner(_ runner: String, repositoryID: Int, labels: [String], developerDirectory: String?) async throws
+    func didRetireScaleSet(_ name: String, in runner: String) async throws
     func retainRegistration(_ runner: String) async throws
     func markRemoved(_ runner: String) async throws
     /// Records the labels of the Mac's lists that its runners have, after the manager put them on the runners.
@@ -327,6 +328,10 @@ struct LocalRunnerMac: RunnerMac {
         }
         try directory(named: runner).configureJobRunner(repositoryID: repositoryID, labels: labels,
             workloadLabel: RunnerWorkload(labels: labels).rawValue, developerDirectory: developerDirectory)
+    }
+
+    func didRetireScaleSet(_ name: String, in runner: String) throws {
+        try directory(named: runner).didRetireScaleSet(name)
     }
 
     func retainRegistration(_ runner: String) throws { try directory(named: runner).clearUnregistering() }
