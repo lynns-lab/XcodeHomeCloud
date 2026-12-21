@@ -579,6 +579,30 @@ final class RemoteOperations {
         return value
     }
 
+    func prepareForMigration(_ storage: HostInstallation.Storage) async throws {
+        guard try storage.hasJobImage() else { return }
+        let image = XcodeJobImage(storage: storage)
+        // The original image stays on the source disk. Clean both checkouts and
+        // results before copying so completing a receipt cannot strand the originals.
+        var pending = false
+        do {
+            if try await operationStorage.hasImageReceipts(),
+               let jobs = try await image.prepare(createIfNeeded: false), let uuid = jobs.volumeUUID {
+                await operationStorage.recover(in: jobs, imageUUID: uuid)
+                pending = try await operationStorage.hasImageReceipts(for: uuid)
+            }
+        } catch {
+            let original = error
+            do { try await image.eject() }
+            catch { throw HostSettingsError("\(original.localizedDescription) Could not eject the macOS job disk: \(error.localizedDescription)") }
+            throw original
+        }
+        try await image.eject()
+        if pending {
+            throw HostSettingsError("A macOS job still needs cleanup. Close tools using its files and restart the Mac before moving storage.")
+        }
+    }
+
     func recoverLeftovers(macOSStorage: HostInstallation.Storage? = nil) async {
         guard let storage else { return }
         do { try await Self.requireStorage(storage) }
@@ -1009,6 +1033,18 @@ private actor RemoteOperationStorage {
     // identity when copied, even if its path changes during migration.
     private func records(for imageUUID: String?) -> URL {
         imageUUID.map { records.appending(path: "Images").appending(component: $0) } ?? records
+    }
+
+    func hasImageReceipts(for uuid: String? = nil) throws -> Bool {
+        let directory = uuid.map { records(for: $0) } ?? records.appending(path: "Images")
+        do {
+            let entries = try files.contentsOfDirectory(atPath: directory.path)
+            return try entries.contains { name in
+                guard UUID(uuidString: name) != nil else { return false }
+                if uuid != nil { return true }
+                return try hasImageReceipts(for: name)
+            }
+        } catch CocoaError.fileReadNoSuchFile { return false }
     }
 
     func prepare(in storage: HostInstallation.Storage, imageUUID: String? = nil, repository: String, workflow: Bool) async throws -> Allocation {

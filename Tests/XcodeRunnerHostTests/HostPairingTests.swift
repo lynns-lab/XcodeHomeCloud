@@ -4367,7 +4367,10 @@ struct HostPairingTests {
         _ = try await host.installation.requestStorageDirectory(destination)
         await #expect(throws: (any Error).self) { try await host.installation.prepareStorageForLaunch() }
         #expect(try host.installation.storage()?.directory == storage.directory)
-        try await image.eject()
+        // Leave the backing device attached, as can happen on an interrupted mount.
+        let unmount = try Process.run(URL(filePath: "/usr/sbin/diskutil"), arguments: ["unmount", storage.macOSJobMount.path])
+        unmount.waitUntilExit()
+        try #require(unmount.terminationStatus == 0)
         await #expect(throws: (any Error).self) { try await slot.claim(1, on: host) }
         #expect(slot.selected == nil)
         let installation = host.installation
@@ -4392,7 +4395,7 @@ struct HostPairingTests {
         await #expect(throws: HostInstallation.ConfigurationError.self) { try await XcodeJobImage(storage: wrongDisk).eject() }
         try await RemoteOperations.requireStorage(jobs)
         let moved = try await host.installation.waitForStorageForLaunch(beforeMigration: { active in
-            try await XcodeJobImage(storage: active).eject()
+            try await host.operations.prepareForMigration(active)
         }, onUnavailable: { error in Issue.record(error) })
         let copy = XcodeJobImage(storage: moved)
         defer {
@@ -4408,6 +4411,38 @@ struct HostPairingTests {
         await restarted.refreshXcodeStorageAccess(in: moved) { _, _, _ in .exited(0) }
         let mounted = try #require(restarted.macOSStorage)
         #expect(try Data(contentsOf: mounted.buildDirectory.appending(path: "retained")) == Data("retained".utf8))
+    }
+
+    @Test func aMoveCleansUpInterruptedOperationsInTheOriginalJobImage() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        let (host, storage, shown, endpoint, directory) = try await hostAndCheckout(at: root)
+        let image = XcodeJobImage(storage: storage)
+        let files = FileManager.default
+        defer {
+            await host.management.shutDown()
+            do {
+                try await image.eject()
+                try files.removeItem(at: root)
+            } catch { Issue.record(error) }
+        }
+        await host.refreshXcodeStorageAccess(in: storage, run: { _, file, disclaim in
+            .exited(disclaim && file.deletingLastPathComponent().path == storage.buildDirectory.path ? 1 : 0)
+        }, isExternal: { _ in true })
+        let jobs = try #require(host.macOSStorage)
+        try Data().write(to: directory.appending(path: "block-cleanup"))
+        let status = try await RemoteOperationClient.run(
+            .xcode(.init(.build)), in: Checkout.containing(directory), on: shown, at: endpoint,
+            outputDirectory: root.appending(path: "Output"), warning: { _ in }
+        ) { _ in }
+        #expect(status == 3)
+        let build = jobs.buildDirectory.appending(path: "Remote")
+        let leftover = build.appending(path: try #require(files.contentsOfDirectory(atPath: build.path).first))
+        try #require(chflags(leftover.appending(path: "Job/CleanupBlocked").path, 0) == 0)
+        try await image.eject()
+        try await host.operations.prepareForMigration(storage)
+        let reopened = try #require(try await image.prepare(createIfNeeded: false))
+        #expect(reopened.directory == jobs.directory)
+        #expect(!files.fileExists(atPath: leftover.path))
     }
 
     @Test func xcodeStorageAccessWithdrawsAndRestoresOnlyMacOSOffers() async throws {

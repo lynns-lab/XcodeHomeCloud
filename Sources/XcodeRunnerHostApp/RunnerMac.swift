@@ -97,7 +97,11 @@ struct XcodeJobImage: Sendable {
         let exists = try storage.hasJobImage()
         guard try exists || (createIfNeeded && isExternal(storage.buildDirectory)) else { return nil }
         try await RemoteOperations.requireStorage(storage)
-        let attached = exists ? try await isMounted() : false
+        let previous = exists ? try await attachment() : nil
+        if let previous, !previous.mounted {
+            try await diskutil(["eject", previous.device])
+        }
+        let attached = previous?.mounted == true
         if !attached {
             try storage.requireFreeJobMount()
             if !exists, FileManager.default.fileExists(atPath: image.path) {
@@ -121,7 +125,7 @@ struct XcodeJobImage: Sendable {
         do {
             if !attached {
                 try await diskutil(["image", "attach", "--nobrowse", "--mountOptions", "owners", "--mountPoint", mount.path, image.path])
-                guard try await isMounted() else { throw HostSettingsError("Could not mount \(image.path) at \(mount.path).") }
+                guard try await attachment()?.mounted == true else { throw HostSettingsError("Could not mount \(image.path) at \(mount.path).") }
             }
             let uuid = try HostInstallation.Storage.protectedVolume(containing: jobs)
             let result = HostInstallation.Storage(directory: jobs, volumeUUID: uuid)
@@ -165,21 +169,18 @@ struct XcodeJobImage: Sendable {
         try files.removeItem(at: staging)
     }
 
-    private func mountPointExists() throws -> Bool {
-        var info = stat()
-        if lstat(mount.path, &info) == 0 { return true }
-        guard errno == ENOENT else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
-        return false
-    }
-
-    private func isMounted() async throws -> Bool {
-        guard try mountPointExists() else { return false }
+    // The device can survive an interrupted attach or an unmount without eject.
+    private func attachment() async throws -> (device: String, mounted: Bool)? {
         struct Images: Decodable {
             struct Image: Decodable {
                 let imagePath: String
                 struct Entity: Decodable {
+                    let device: String?
                     let mountPoint: String?
-                    enum CodingKeys: String, CodingKey { case mountPoint = "mount-point" }
+                    enum CodingKeys: String, CodingKey {
+                        case device = "dev-entry"
+                        case mountPoint = "mount-point"
+                    }
                 }
                 let entities: [Entity]
                 enum CodingKeys: String, CodingKey {
@@ -193,15 +194,18 @@ struct XcodeJobImage: Sendable {
                                               output: .bytes(limit: 4 * 1024 * 1024), error: .string(limit: 2048))
         guard result.terminationStatus.isSuccess else { throw HostSettingsError(result.standardError) }
         let attached = try PropertyListDecoder().decode(Images.self, from: Data(result.standardOutput))
-        return attached.images.contains { entry in
-            entry.imagePath == image.path && entry.entities.contains { $0.mountPoint == mount.path }
+        guard let entry = attached.images.first(where: { $0.imagePath == image.path }) else { return nil }
+        let mounts = entry.entities.compactMap(\.mountPoint)
+        guard let device = entry.entities.first?.device, mounts.allSatisfy({ $0 == mount.path }) else {
+            throw HostSettingsError("Eject \(image.lastPathComponent) from its other location so the runner can mount it.")
         }
+        return (device, !mounts.isEmpty)
     }
 
     @concurrent func eject() async throws {
         try storage.checkSelectedVolume()
-        guard try storage.hasJobImage(), try await isMounted() else { return }
-        try await diskutil(["eject", mount.path])
+        guard try storage.hasJobImage(), let attached = try await attachment() else { return }
+        try await diskutil(["eject", attached.device])
     }
 
     @discardableResult private func diskutil(_ arguments: [String]) async throws -> Data {

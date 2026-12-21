@@ -774,9 +774,8 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
     private func waitForStorageForLaunch() async throws -> HostInstallation.Storage {
         startStorageWarning()
         defer { storageWarning?.cancel() }
-        return try await installation.waitForStorageForLaunch(beforeMigration: { active in
-            // A previous process may have exited before the disk was ejected.
-            try await XcodeJobImage(storage: active).eject()
+        return try await installation.waitForStorageForLaunch(beforeMigration: { [operations = settings.operations] active in
+            try await operations.prepareForMigration(active)
         }, onRetry: { @MainActor in
             self.startStorageWarning()
         }) { @MainActor error in
@@ -961,8 +960,19 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
             await compilationCacheMaintenance?.value
             for slot in slots.values.flatMap(\.values) { await slot.task?.value }
             if let jobImage {
-                do { try await jobImage.eject() }
-                catch { print("Could not eject the macOS job disk. The next launch can reuse it: \(error.localizedDescription)") }
+                // Filesystem calls can outlive cancellation if the external disk stalls.
+                let (completion, finished) = AsyncStream<Void>.makeStream()
+                let eject = Task {
+                    defer { finished.finish() }
+                    do { try await jobImage.eject() }
+                    catch { print("Could not eject the macOS job disk. The next launch can reuse it: \(error.localizedDescription)") }
+                }
+                do {
+                    try await HostLink.within(.seconds(5)) { for await _ in completion {} }
+                } catch {
+                    eject.cancel()
+                    print("Disk ejection did not finish. Deferring disk cleanup to the next launch.")
+                }
             }
             await githubTimeline.flush()
             await settings.operations.history.flush()
