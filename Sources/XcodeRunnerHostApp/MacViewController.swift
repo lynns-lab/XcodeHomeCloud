@@ -63,7 +63,7 @@ struct MacPaneView: View {
                             if let report {
                                 HostStatusRows(settings: report)
                                 if let warning = report.xcodeStorageWarning {
-                                    XcodeStorageWarning(message: warning, isLocal: model.mac.name == nil)
+                                    XcodeStorageWarning(message: warning, mac: model.mac)
                                 }
                                 TakeJobsToggle(model: model, vm: nil)
                             }

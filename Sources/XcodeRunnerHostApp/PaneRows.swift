@@ -14,12 +14,12 @@ struct ErrorText: View {
 
 struct XcodeStorageWarning: View {
     let message: String
-    let isLocal: Bool
+    let mac: MacReference
 
     var body: some View {
         ErrorText(message)
-        Text(XcodeStorageAccess.instructions).font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
-        if isLocal {
+        Text(XcodeStorageAccess.instructions(on: mac)).font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
+        if mac.name == nil {
             Button("Open Privacy & Security…") {
                 if let url = URL(string: "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension") {
                     NSWorkspace.shared.open(url)

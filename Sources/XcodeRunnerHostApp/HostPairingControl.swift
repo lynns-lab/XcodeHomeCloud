@@ -5,7 +5,6 @@ import XcodeRunnerHostSupport
 /// What a command asks of this Mac's pairings, as the Management and Dashboards sections of its window do.
 enum HostPairingRequest: Codable, Sendable {
     case read
-    case readForSetup
     /// Waits five minutes for a Mac to pair in this role.
     case allow(PairingRole)
     /// Allows the Mac that asks to pair if the code that it shows is `code`, and refuses it otherwise.
@@ -57,9 +56,9 @@ struct HostPairingReport: Codable, Equatable, Sendable {
     /// Why the last wait ended without a pairing.
     let message: String?
     let errorMessage: String?
-    let xcodeStorageWarning: String?
+    let xcodeStorageAccessDeniedOnVolume: String?
 
-    @MainActor init(_ management: HostManagement, duringSetup: Bool = false) {
+    @MainActor init(_ management: HostManagement) {
         manager = management.manager.map(Mac.init)
         dashboards = management.dashboards.map(Mac.init)
         window = management.pairingWindow.map {
@@ -71,10 +70,7 @@ struct HostPairingReport: Codable, Equatable, Sendable {
         ended = management.endedPairing.map { Ended(id: $0.window, paired: $0.paired) }
         message = management.pairingMessage
         errorMessage = management.errorMessage
-        xcodeStorageWarning = XcodeStorageAccess.warning(
-            volume: management.settings?.xcodeStorageAccess.deniedVolume, pool: management.settings?.poolStatus,
-            duringSetup: duringSetup
-        )
+        xcodeStorageAccessDeniedOnVolume = management.settings?.xcodeStorageAccess.deniedVolume
     }
 }
 
@@ -97,8 +93,6 @@ extension HostSettingsModel {
         switch request {
         case .read:
             break
-        case .readForSetup:
-            return HostPairingReport(management, duringSetup: true)
         case .allow(let role):
             if role == .manager, !canAllowManagement {
                 throw HostSettingsError("Remove all runners managed by \(HostPane.macName) before pairing it with another manager.")

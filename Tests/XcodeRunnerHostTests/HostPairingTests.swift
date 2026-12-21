@@ -1356,6 +1356,8 @@ struct HostPairingTests {
         let panes = try #require(model.panes)
         #expect(panes.runner(original.id) === pane)
         #expect(panes.runner(sibling.id) !== pane && !panes.runner(sibling.id).canChooseFiles)
+        #expect(XcodeStorageAccess.instructions(on: pane.mac).hasPrefix("In System Settings"))
+        #expect(XcodeStorageAccess.instructions(on: panes.runner(sibling.id).mac).hasPrefix("On Mini, in System Settings"))
         #expect(model.sidebarGroups.last?.rows.map(\.title) == ["All Runners", "Studio", "Mini", "Mini"])
         #expect(model.shownPane == .settings(.managedMac(original.id)))
         dashboard.browsingStateChanged(.waiting(.posix(.ENETDOWN)))
@@ -2601,10 +2603,10 @@ struct HostPairingTests {
         #expect(setup.xcodeStorageWarning == nil)
         sheet.thisMac?.start()
         try await waitUntil { setup.phase == .waiting && setup.xcodeStorageWarning != nil }
-        let volume = try #require(thisMac.xcodeStorageAccess.deniedVolume)
+        let report = try await thisMac.answer(pairing: .read)
+        let volume = try #require(report.xcodeStorageAccessDeniedOnVolume)
         #expect(setup.xcodeStorageWarning?.contains(volume) == true)
         #expect(HostSettingsReport(thisMac).xcodeStorageWarning == nil)
-        #expect(try await thisMac.answer(pairing: .read).xcodeStorageWarning == nil)
         await thisMac.refreshXcodeStorageAccess(in: storage) { _, _, _ in .exited(0) }
         try await waitUntil { setup.xcodeStorageWarning == nil }
         #expect(!login.enabled)

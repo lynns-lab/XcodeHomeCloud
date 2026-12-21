@@ -123,8 +123,8 @@ final class ThisMacSetup {
     }
 
     private func refresh() async {
-        guard let report = try? await pairing(.readForSetup), !Task.isCancelled else { return }
-        xcodeStorageWarning = report.xcodeStorageWarning
+        guard let report = try? await pairing(.read), !Task.isCancelled else { return }
+        xcodeStorageWarning = report.xcodeStorageAccessDeniedOnVolume.map(XcodeStorageAccess.warning)
         let current: Phase
         if report.manager != nil { current = .managed }
         else if report.window?.role == .manager { current = .waiting }

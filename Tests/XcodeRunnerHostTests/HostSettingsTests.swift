@@ -746,8 +746,9 @@ struct HostSettingsTests {
         await host.refreshPoolStatus()
         await host.refreshXcodeStorageAccess(in: storage) { _, _, disclaim in .exited(disclaim ? 1 : 0) }
         let volume = try #require(host.xcodeStorageAccess.deniedVolume)
-        #expect(HostSettingsReport(host).xcodeStorageWarning == nil)
-        #expect(HostPairingReport(host.management).xcodeStorageWarning == nil)
+        let disabled = HostSettingsReport(host)
+        #expect(disabled.xcodeStorageAccessDeniedOnVolume == volume)
+        #expect(disabled.xcodeStorageWarning == nil)
         #expect(await host.readRunnerSlots().workloads?.compactMap(\.reason) == [])
 
         try await host.pool.configureHosted(.init(macOSJobs: 1))

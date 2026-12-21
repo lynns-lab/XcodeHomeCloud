@@ -575,13 +575,18 @@ struct HostSettingsBridgeTests {
         #expect(hostFields["xcodeStorageAccessDeniedOnVolume"] is NSNull)
         #expect(hostFields["xcodeStorageWarning"] == nil)
         #expect(runnerFields["xcodeStorageAccessDeniedOnVolume"] as? String == volume)
-        #expect((runnerFields["xcodeStorageWarning"] as? String)?.contains("Removable Volumes") == true)
+        let warning = try #require(runnerFields["xcodeStorageWarning"] as? String)
+        #expect(warning.contains("macOS tests. In System Settings") && warning.contains("Removable Volumes"))
         let (localServer, localBridge) = serve(managed)
         defer { localServer.stop() }
+        let pairingStatus = try await HostControl.pairing(.read, over: localBridge)
+        let pairingFields = try #require(JSONSerialization.jsonObject(with: encoder.encode(pairingStatus)) as? [String: Any])
+        #expect(pairingFields["xcodeStorageAccessDeniedOnVolume"] as? String == volume)
+        #expect(pairingFields["xcodeStorageWarning"] == nil)
         let local = try await HostControl.Status.output(host: nil, mac: nil, over: localBridge)
         let localFields = try #require(JSONSerialization.jsonObject(with: encoder.encode(local)) as? [String: Any])
         #expect(localFields["xcodeStorageAccessDeniedOnVolume"] as? String == volume)
-        #expect(localFields["xcodeStorageWarning"] as? String == runnerFields["xcodeStorageWarning"] as? String)
+        #expect(localFields["xcodeStorageWarning"] as? String == warning)
         await #expect(throws: HostSettingsError.self) {
             _ = try await HostControl.Status.output(host: nil, mac: "Another Mac", over: bridge)
         }

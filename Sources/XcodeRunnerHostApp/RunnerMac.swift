@@ -20,14 +20,16 @@ enum XcodeStorageAccess: Equatable, Sendable {
         workload != .macOS || deniedVolume == nil
     }
 
-    static let instructions = """
-        In System Settings → Privacy & Security → Files and Folders, turn on Removable Volumes for Xcode. \
-        If Xcode isn’t listed, add it to Full Disk Access.
-        """
+    static func instructions(on mac: MacReference = .thisMac) -> String {
+        let start = mac.name.map { "On \($0), in" } ?? "In"
+        return """
+            \(start) System Settings → Privacy & Security → Files and Folders, turn on Removable Volumes for Xcode. \
+            If Xcode isn’t listed, add it to Full Disk Access.
+            """
+    }
 
-    static func warning(volume: String?, pool: HostExecutionPool.Status?, duringSetup: Bool = false) -> String? {
-        guard let volume, duringSetup || (pool?.configuration.macOSJobs ?? 0) > 0 else { return nil }
-        return "Xcode can’t read “\(volume)”. Until you allow access, this Mac won’t take macOS jobs from GitHub or run macOS tests."
+    static func warning(volume: String) -> String {
+        "Xcode can’t read “\(volume)”. Until you allow access, this Mac won’t take macOS jobs from GitHub or run macOS tests."
     }
 
     typealias Run = @Sendable (_ lipo: URL, _ file: URL, _ disclaim: Bool) async throws -> Subprocess.TerminationStatus

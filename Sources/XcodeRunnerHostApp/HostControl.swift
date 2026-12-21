@@ -697,7 +697,7 @@ struct HostControl: AsyncParsableCommand {
                 try container.encode(report.savedXcodeIsMissing, forKey: .savedXcodeIsMissing)
                 try container.encode(report.xcodeStorageAccessDeniedOnVolume, forKey: .xcodeStorageAccessDeniedOnVolume)
                 if let warning = report.xcodeStorageWarning {
-                    try container.encode("\(warning) \(XcodeStorageAccess.instructions)", forKey: .xcodeStorageWarning)
+                    try container.encode("\(warning) \(XcodeStorageAccess.instructions())", forKey: .xcodeStorageWarning)
                 }
                 try container.encodeIfPresent(report.xcodeError, forKey: .xcodeError)
                 try container.encodeIfPresent(report.savedBuildService, forKey: .savedBuildService)
