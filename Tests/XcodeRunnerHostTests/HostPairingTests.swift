@@ -4370,9 +4370,20 @@ struct HostPairingTests {
         try await image.eject()
         await #expect(throws: (any Error).self) { try await slot.claim(1, on: host) }
         #expect(slot.selected == nil)
-        await host.refreshXcodeStorageAccess(in: storage) { _, _, disclaim in .exited(disclaim ? 1 : 0) }
+        let installation = host.installation
+        await host.refreshXcodeStorageAccess(in: storage) { _, file, disclaim in
+            if disclaim, file.deletingLastPathComponent().path == jobs.buildDirectory.path, try installation.developerDirectory() == nil {
+                try installation.saveDeveloperDirectory(root)
+                await host.refreshPoolStatus()
+                return .exited(0)
+            }
+            return .exited(disclaim ? 1 : 0)
+        }
+        #expect(host.savedDeveloperDirectory != nil)
         #expect(host.macOSStorage == nil)
         #expect(throws: HostAvailability.self) { try host.jobStorage(for: .simulator, command: .xcode(mixed)) }
+        try installation.saveDeveloperDirectory(nil)
+        await host.refreshPoolStatus()
         await check()
         #expect(host.macOSStorage?.volumeUUID == jobs.volumeUUID)
         #expect(try Data(contentsOf: previous) == Data("retained".utf8))
@@ -7463,6 +7474,9 @@ struct HostPairingTests {
 
     @Test func aDashboardKeepsResultsWhenRunnerCleanupFails() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        // A freely chosen storage path can end with the same components as a mounted job disk.
+        let installation = HostInstallation(homeDirectory: root.appending(path: "Home"))
+        _ = try installation.initializeStorage(at: root.appending(path: ".XcodeJobs/Jobs"))
         let (host, storage, shown, endpoint, directory) = try await hostAndCheckout(at: root)
         let build = storage.buildDirectory.appending(path: "Remote")
         let files = FileManager.default

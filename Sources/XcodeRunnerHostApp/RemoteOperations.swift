@@ -349,6 +349,7 @@ final class RemoteOperations {
         let key = SHA256.hash(data: Data("\(dashboard.uuidString)/\(operation.repository)".utf8)).prefix(8)
             .map { String(format: "%02x", $0) }.joined()
         var hostEnvironment = installation.environment(for: storage, hostExecutable: Bundle.main.executableURL, cacheStorage: cacheStorage)
+        let imageUUID = storage.directory == cacheStorage.directory ? nil : storage.volumeUUID
         let folders: RemoteOperationStorage.Allocation
         let checkout: URL
         let executable: URL
@@ -365,7 +366,7 @@ final class RemoteOperations {
                 if let developer = try workflowXcode ?? installation.developerDirectory()?.path {
                     hostEnvironment["DEVELOPER_DIR"] = developer
                 }
-                folders = try await operationStorage.prepare(in: storage, repository: key, workflow: true)
+                folders = try await operationStorage.prepare(in: storage, imageUUID: imageUUID, repository: key, workflow: true)
                 checkout = folders.checkout.url.appending(path: operation.name)
                 executable = URL(filePath: "/usr/bin/python3")
                 arguments = [script.path, workflowEngine.path, checkout.path, folders.output.url.path, workflow.file,
@@ -377,7 +378,7 @@ final class RemoteOperations {
                 hostEnvironment["XCODE_RUNNER_REMOTE_OPERATION_FD"] = String(folders.lease.fileDescriptor)
                 hostEnvironment["XCODE_RUNNER_WORKFLOW_SLOT_FD"] = String(slot.descriptor)
             case .xcode(let build):
-                folders = try await operationStorage.prepare(in: storage, repository: key, workflow: false)
+                folders = try await operationStorage.prepare(in: storage, imageUUID: imageUUID, repository: key, workflow: false)
                 checkout = folders.checkout.url.appending(path: operation.name)
                 executable = tool
                 hostEnvironment["XCODE_RUNNER_DASHBOARD_CHECKOUT"] = checkout.path(percentEncoded: false)
@@ -582,7 +583,12 @@ final class RemoteOperations {
         guard let storage else { return }
         do { try await Self.requireStorage(storage) }
         catch { return }
-        await operationStorage.recover(in: storage, macOSStorage: macOSStorage)
+        await operationStorage.recover(in: storage)
+        if let macOSStorage, let uuid = macOSStorage.volumeUUID {
+            do { try await Self.requireStorage(macOSStorage) }
+            catch { return }
+            await operationStorage.recover(in: macOSStorage, imageUUID: uuid)
+        }
     }
 
     @concurrent nonisolated static func requireStorage(_ storage: HostInstallation.Storage) async throws {
@@ -999,8 +1005,14 @@ private actor RemoteOperationStorage {
 
     init(records: URL) { self.records = records }
 
-    func prepare(in storage: HostInstallation.Storage, repository: String, workflow: Bool) async throws -> Allocation {
-        let record = records.appending(path: UUID().uuidString)
+    // Keep the existing receipts for ordinary storage. An image keeps its volume
+    // identity when copied, even if its path changes during migration.
+    private func records(for imageUUID: String?) -> URL {
+        imageUUID.map { records.appending(path: "Images").appending(component: $0) } ?? records
+    }
+
+    func prepare(in storage: HostInstallation.Storage, imageUUID: String? = nil, repository: String, workflow: Bool) async throws -> Allocation {
+        let record = records(for: imageUUID).appending(path: UUID().uuidString)
         try files.createDirectory(at: record, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         var receipt = Receipt()
         do {
@@ -1118,25 +1130,19 @@ private actor RemoteOperationStorage {
         return failures
     }
 
-    func recover(in storage: HostInstallation.Storage, macOSStorage: HostInstallation.Storage?) async {
+    func recover(in storage: HostInstallation.Storage, imageUUID: String? = nil) async {
         do {
-            let entries = try files.contentsOfDirectory(at: records, includingPropertiesForKeys: nil)
+            let entries = try files.contentsOfDirectory(at: records(for: imageUUID), includingPropertiesForKeys: nil)
             for record in entries where UUID(uuidString: record.lastPathComponent) != nil {
                 if Task.isCancelled { return }
                 do {
                     let data = try Data(contentsOf: record.appending(path: "folders.json"))
                     var receipt = try JSONDecoder().decode(Receipt.self, from: data)
                     var locations = receipt.migratedLocations ?? []
-                    // A storage move copies the disk image with Build. Its job folders
-                    // can only be recovered inside the new mount, never in the outer Work directory.
-                    let imageRoot = XcodeJobImage(storage: storage).jobs.pathComponents.suffix(2)
-                    let onImage = receipt.folders.first?.storage.pathComponents.suffix(2) == imageRoot
-                    if onImage {
-                        guard let macOSStorage else { continue }
+                    if imageUUID != nil {
                         // Copying the whole filesystem preserves inode and creation time.
-                        // The previous, detached image stays intact with the original storage.
                         for index in receipt.folders.indices {
-                            receipt.folders[index].storage = macOSStorage.directory
+                            receipt.folders[index].storage = storage.directory
                         }
                     } else if receipt.folders.contains(where: { $0.migrationToken != nil && $0.storage.path != storage.directory.path }),
                        !locations.contains(where: { $0.path == storage.directory.path }) {

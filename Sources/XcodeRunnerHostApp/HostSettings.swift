@@ -1031,9 +1031,7 @@ final class HostSettingsModel {
         run: XcodeStorageAccess.Run = XcodeStorageAccess.runLipo,
         isExternal: @Sendable (URL) throws -> Bool = XcodeJobImage.isExternal
     ) async {
-        let selection = savedDeveloperDirectory
         let image = XcodeJobImage(storage: storage)
-        let canCheck = xcodeError == nil && !savedXcodeIsMissing
         var mounted = mountedJobStorage
         if let current = mounted {
             do {
@@ -1041,33 +1039,42 @@ final class HostSettingsModel {
                 if current.directory.path != image.jobs.path { mounted = nil }
             } catch { mounted = nil }
         }
-        let previousCheck = mounted == nil ? XcodeStorageAccess.unknown : xcodeStorageAccess
-        var access = XcodeStorageAccess.unknown
-        var preparationError: String?
-        if mounted == nil {
-            if canCheck { access = await xcodeStorageAccess.checking(storage, selection: selection, run: run) }
-            do {
-                // Recovery needs the image even when Xcode is missing or cannot read it.
-                mounted = try await image.prepare(createIfNeeded: access.deniedVolume != nil, isExternal: isExternal)
-            } catch {
-                preparationError = error.localizedDescription
-                if !Task.isCancelled { print("Could not prepare macOS job storage: \(error.localizedDescription)") }
+        // Do not carry a successful check across a remount, including a new
+        // filesystem at the same path. A selection change invalidates the probe too.
+        var cached = mounted == nil && mountedJobStorage != nil ? XcodeStorageAccess.unknown : xcodeStorageAccess
+        while !Task.isCancelled {
+            let selection = savedDeveloperDirectory
+            let canCheck = xcodeError == nil && !savedXcodeIsMissing
+            var access = XcodeStorageAccess.unknown
+            var preparationError: String?
+            if mounted == nil {
+                if canCheck { access = await cached.checking(storage, selection: selection, run: run) }
+                do {
+                    // Recovery needs the image even when Xcode is missing or cannot read it.
+                    mounted = try await image.prepare(createIfNeeded: access.deniedVolume != nil, isExternal: isExternal)
+                } catch {
+                    preparationError = error.localizedDescription
+                    if !Task.isCancelled { print("Could not prepare macOS job storage: \(error.localizedDescription)") }
+                }
             }
-        }
-        if let mounted, canCheck {
-            let check = await previousCheck.checking(mounted, selection: selection, run: run)
-            if case .readable = check {
-                access = check
-            } else if access == .unknown {
-                // The image may be usable for cleanup even if new jobs need the original disk.
-                access = await xcodeStorageAccess.checking(storage, selection: selection, run: run)
+            if let mounted, canCheck {
+                let check = await cached.checking(mounted, selection: selection, run: run)
+                if case .readable = check {
+                    access = check
+                } else if access == .unknown {
+                    access = await cached.checking(storage, selection: selection, run: run)
+                }
             }
+            guard !Task.isCancelled else { return }
+            guard selection == savedDeveloperDirectory, canCheck == (xcodeError == nil && !savedXcodeIsMissing) else {
+                cached = .unknown
+                continue
+            }
+            mountedJobStorage = mounted
+            xcodeStoragePreparationError = preparationError
+            if access != xcodeStorageAccess { xcodeStorageAccess = access }
+            return
         }
-        guard !Task.isCancelled else { return }
-        mountedJobStorage = mounted
-        guard selection == savedDeveloperDirectory, canCheck == (xcodeError == nil && !savedXcodeIsMissing) else { return }
-        xcodeStoragePreparationError = preparationError
-        if access != xcodeStorageAccess { xcodeStorageAccess = access }
     }
 
     func saveXcodeSelection() async {
