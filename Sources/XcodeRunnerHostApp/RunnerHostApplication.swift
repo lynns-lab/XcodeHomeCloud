@@ -1218,8 +1218,10 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
                     withExtendedLifetime(service) {}
                     Task { await session.finish() }
                 }
+                let signing = try? NativeSigningSocket()
+                async let _: Void = signing?.serve(job: job, manager: slot.manager, settings: self.settings) ?? ()
                 try await self.launchJob(runtime, name: directory.name, configuration: job.jit, jobStorage: slot.jobStorage,
-                                         slot: descriptor, cache: service, pinnedDeveloperDirectory: pinned,
+                                         slot: descriptor, cache: service, signing: signing?.path, pinnedDeveloperDirectory: pinned,
                                          launched: { record(.runnerLaunched) })
             }
             record(.admissionEnded, .finished)
@@ -1412,7 +1414,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
     }
 
     private func launchJob(_ directory: URL, name: String, configuration: String, jobStorage: HostInstallation.Storage?,
-                           slot: Int32, cache: CompilerService?, pinnedDeveloperDirectory: String?,
+                           slot: Int32, cache: CompilerService?, signing: String?, pinnedDeveloperDirectory: String?,
                            launched: @MainActor @Sendable () -> Void) async throws {
         try await requireJobStorage()
         let log = logs.appending(path: name + ".log")
@@ -1447,6 +1449,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
             let jobXcode = try? settings.optionsForJobs().values(for: .environment)["DEVELOPER_DIR"]
             jobEnvironment["DEVELOPER_DIR"] = jobXcode ?? (try? installation.developerDirectory()?.path(percentEncoded: false))
         }
+        jobEnvironment["XCODE_HOME_SIGNING_SOCKET"] = signing
         jobEnvironment["ACTIONS_RUNNER_INPUT_JITCONFIG"] = configuration
         defer { serviceGroups[name] = nil }
         let result = try await Subprocess.run(

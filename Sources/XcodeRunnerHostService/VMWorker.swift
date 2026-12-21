@@ -8,7 +8,9 @@ import XcodeRunnerVM
 @available(macOS 27, *)
 @MainActor package final class VMWorker {
     private let process = Process()
-    private let started = Pipe()
+    private let started: FileHandle
+    package let signingWire: VMWire
+    private var observedStart = false
     private let socket: FileHandle
     private let cacheSocket: FileHandle?
     package let cacheWire: VMWire?
@@ -17,8 +19,11 @@ import XcodeRunnerVM
     private var waiting = false
 
     package var workerStarted: Bool {
-        var event = pollfd(fd: started.fileHandleForReading.fileDescriptor, events: Int16(POLLIN), revents: 0)
-        return poll(&event, 1, 0) > 0 && event.revents & Int16(POLLIN) != 0
+        if !observedStart {
+            var marker: UInt8 = 0
+            observedStart = recv(signingWire.fd, &marker, 1, MSG_DONTWAIT) == 1 && marker == 1
+        }
+        return observedStart
     }
 
     package static func executable() throws -> URL {
@@ -60,7 +65,11 @@ import XcodeRunnerVM
         process.environment = ["PATH": "/usr/bin:/bin"]
         process.currentDirectoryURL = URL(filePath: "/")
         process.standardInput = other
-        process.standardOutput = started
+        guard socketpair(AF_UNIX, SOCK_STREAM, 0, &fds) == 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
+        started = FileHandle(fileDescriptor: fds[0], closeOnDealloc: true)
+        signingWire = try VMWire(fds[0])
+        let output = FileHandle(fileDescriptor: fds[1], closeOnDealloc: true)
+        process.standardOutput = output
         // Process passes only standard descriptors into the sandbox. The helper moves this socket off
         // stderr before starting the guest. Cache traffic never shares the listener or its start marker.
         let peer: FileHandle?
@@ -76,6 +85,7 @@ import XcodeRunnerVM
         process.standardError = peer ?? FileHandle.nullDevice
         try process.run()
         try other.close()
+        try output.close()
         try peer?.close()
     }
 
@@ -104,6 +114,7 @@ import XcodeRunnerVM
             try? await wire.send(false)
         }
         shutdown(socket.fileDescriptor, SHUT_RDWR)
+        shutdown(started.fileDescriptor, SHUT_RDWR)
         if let cacheSocket { shutdown(cacheSocket.fileDescriptor, SHUT_RDWR) }
         let deadline = ContinuousClock.now + .seconds(5)
         while process.isRunning && .now < deadline { try await Task.sleep(for: .milliseconds(50)) }

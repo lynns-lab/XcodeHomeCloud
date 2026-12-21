@@ -76,6 +76,8 @@ struct DashboardGrant: Codable, Equatable, Sendable {
 
 /// A request from a manager or a dashboard to a Mac paired with it.
 enum HostLinkRequest: Codable, Sendable {
+    case signingJob(repository: Int, runner: Int, publicVM: Bool, request: SigningFrame)
+    case signingFrame(SigningFrame)
     case compilerCache(CompilerRequest)
     case fetchPackage(PackageFetch)
     case nativeReport(NativeReport)
@@ -113,7 +115,7 @@ enum HostLinkRequest: Codable, Sendable {
 
     var isChunk: Bool {
         switch self {
-        case .packageData, .operation(.files), .archiveChunk: true
+        case .signingFrame, .packageData, .operation(.files), .archiveChunk: true
         default: false
         }
     }
@@ -351,6 +353,7 @@ enum RemoteOperationEvent: Codable, Sendable {
 }
 
 enum HostLinkReply: Codable, Sendable {
+    case signingFrame(SigningFrame)
     case compilerCache(CompilerReply)
     case nativePlan(NativePlan)
     case prepareNative(Int)
@@ -388,7 +391,7 @@ enum HostLinkReply: Codable, Sendable {
 
     var isChunk: Bool {
         switch self {
-        case .packageData, .operation(.results), .operation(.output(_, nil)), .archiveEvent(.bytes): true
+        case .signingFrame, .packageData, .operation(.results), .operation(.output(_, nil)), .archiveEvent(.bytes): true
         default: false
         }
     }
@@ -537,7 +540,7 @@ enum HostLink {
     /// The TXT record key of both services holding `version`, so a Mac can tell before it connects.
     static let versionKeyName = "version"
     /// Increment whenever the protocol changes. Each connection requires an exact match.
-    static let version = 60
+    static let version = 61
 
     private struct Greeting: Codable, Sendable {
         let version: Int

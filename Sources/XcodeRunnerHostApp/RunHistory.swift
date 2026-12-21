@@ -115,6 +115,7 @@ struct InterruptedWork {
     var transfers = 0
     var archives = 0
     var uploads = 0
+    var signingRequests = 0
     var githubJobs = 0
     var vmJobs = 0
     var includesOtherRunners = false
@@ -150,6 +151,7 @@ struct InterruptedWork {
         stop(transfers, "result transfer", location: includesOtherRunners ? nil : mac)
         stop(archives, "archive", location: mac)
         stop(uploads, "TestFlight upload")
+        stop(signingRequests, "signing request")
         stop(githubJobs, "GitHub Actions job", location: "this Mac")
         stop(vmJobs, "GitHub Actions job", location: "public VMs")
         return sentences.isEmpty ? nil : sentences.joined(separator: " ")

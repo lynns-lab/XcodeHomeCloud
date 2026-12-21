@@ -44,7 +44,11 @@ final class ReleaseKeychainModel {
                 self?.keys = result.keys
                 self?.issue = nil
             } catch {
-                if !Task.isCancelled { self?.issue = error.localizedDescription }
+                if !Task.isCancelled {
+                    self?.keys = []
+                    self?.editor = nil
+                    self?.issue = error.localizedDescription
+                }
             }
         }
     }
@@ -119,6 +123,9 @@ struct ReleaseKeyView: View {
             } header: {
                 Label(key.typeName, systemImage: key.symbol)
             }
+            if case .notarization = key.kind {
+                SigningAccess(model: model, key: key)
+            }
             Section {
                 if repositories.isEmpty {
                     Text("Select repositories on the manager to allow access.")
@@ -137,7 +144,11 @@ struct ReleaseKeyView: View {
             } header: {
                 Text("Allowed Repositories (\(repositories.filter(key.allows).count))")
             } footer: {
-                Text("These permissions apply to the manager’s key registry. GitHub Actions and TestFlight keep their current signing settings.")
+                if key.signing != nil {
+                    Text("Allowed accounts can sign for every selected repository through its release workflow.")
+                } else {
+                    Text("Registry access alone does not enable automatic signing.")
+                }
             }
             if !inactive.isEmpty {
                 Section {
@@ -172,6 +183,89 @@ struct ReleaseKeyView: View {
 
     private func change(_ repository: GitHubRepository, allow: Bool) {
         model.keychain.change(.access(id: key.id, revision: key.revision, repository: repository, allow: allow), using: model)
+    }
+}
+
+private struct SigningAccess: View {
+    let model: OverviewModel
+    let key: ReleaseKey
+    @State private var identities: [DeveloperIdentity] = []
+    @State private var login = ""
+    @State private var issue: String?
+    @State private var loading = true
+    @State private var disabling = false
+
+    var body: some View {
+        Section {
+            if let signing = key.signing {
+                LabeledContent("Team ID", value: signing.teamID)
+                if let identity = DeveloperIdentity.preferred(for: signing.teamID, in: identities) {
+                    LabeledContent("Developer ID", value: "\(identity.name) · \(identity.id.suffix(12))")
+                } else if !loading {
+                    Text("Install a valid Developer ID Application identity for this team on the manager.")
+                }
+                Button("Disable Automatic Signing…", role: .destructive) { disabling = true }
+                    .confirmationDialog("Disable signing and remove the allowed accounts?", isPresented: $disabling) {
+                        Button("Disable", role: .destructive) {
+                            model.keychain.change(.automatic(id: key.id, revision: key.revision, team: nil), using: model)
+                        }
+                    }
+            } else if identities.isEmpty && !loading {
+                Text("Install a Developer ID Application identity on the manager to enable automatic signing.")
+            } else {
+                ForEach(Set(identities.compactMap(\.teamID)).sorted(), id: \.self) { team in
+                    Button("Enable for Team \(team)") {
+                        model.keychain.change(.automatic(id: key.id, revision: key.revision, team: team), using: model)
+                    }
+                }
+            }
+            if loading { ProgressView().controlSize(.small) }
+            if let issue { ErrorText(issue) }
+            Button("Refresh Identities") { Task { await refresh() } }.disabled(loading)
+        } header: {
+            Text("Automatic Signing")
+        } footer: {
+            Text("Choose the team that owns this API key. The manager uses its valid Developer ID Application certificate with the latest expiration date.")
+        }.task { await refresh() }
+        if let signing = key.signing {
+            Section {
+                ForEach(signing.users) { user in
+                    LabeledContent("@\(user.login) · \(String(user.id))") {
+                        Button("Revoke", role: .destructive) {
+                            model.keychain.change(.removeUser(id: key.id, revision: key.revision, user: user.id), using: model)
+                        }
+                    }
+                }
+                HStack {
+                    TextField("GitHub username", text: $login)
+                    Button("Allow") {
+                        let request = ReleaseKeyRequest.addUser(id: key.id, revision: key.revision, login: login)
+                        Task {
+                            do {
+                                try await model.keychain.save(request, using: model)
+                                login = ""
+                            } catch { model.keychain.changeError = error.localizedDescription }
+                        }
+                    }.disabled(login.isEmpty)
+                }
+            } header: {
+                Text("Allowed GitHub Accounts (\(signing.users.count))")
+            } footer: {
+                Text("Both the original actor and anyone who reruns release.yml must be allowed. An empty list blocks all signing requests.")
+            }
+        }
+    }
+
+    private func refresh() async {
+        loading = true
+        defer { loading = false }
+        do {
+            identities = try await model.manager.releaseKeys(.identities).identities
+            issue = nil
+        } catch {
+            identities = []
+            issue = error.localizedDescription
+        }
     }
 }
 

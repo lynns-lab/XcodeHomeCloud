@@ -894,6 +894,16 @@ final class PairedMacs: MacList {
             return try await reply(.publicRunnerPlan(owner.github.publicPlan(for: pairing.id), change: change))
         default: break
         }
+        if case .signingJob(let repository, let runner, let publicVM, let first) = request {
+            let signing = ReleaseSigning(repository: repository, runner: runner, publicVM: publicVM)
+            try await signing.respond(to: first, on: owner, mac: pairing.id, paired: true, send: { try await reply(.signingFrame($0)) }) {
+                try await HostLink.within(.seconds(120)) {
+                    guard case .signingFrame(let frame) = try await next() else { throw HostLinkError.unexpectedReply }
+                    return frame
+                }
+            }
+            return
+        }
         if case .compilerCache(let operation) = request {
             do {
                 guard allowsCompilerCache(operation, from: pairing) else { throw HostLinkError.rejected }
@@ -1943,7 +1953,7 @@ extension HostLinkRequest {
         switch self {
         case .runs, .settings(.read), .installDashboardGrant, .github(.read):
             HostLink.requestTimeout
-        case .releaseKeys, .repositoryEntries, .distribution, .buildArchive, .archiveChunk, .actions, .actionSummary, .settings, .syncJobOptions, .github, .nativeReport, .nativeReady, .nativePrepared, .nativeFinished, .publicRepositories, .publicVMReady, .runnerReceived, .publicVMFinished, .publicRunnerReport, .fetchPackage, .packageData, .packageEnd, .compilerCache:
+        case .releaseKeys, .repositoryEntries, .distribution, .buildArchive, .archiveChunk, .actions, .actionSummary, .settings, .syncJobOptions, .github, .nativeReport, .nativeReady, .nativePrepared, .nativeFinished, .publicRepositories, .publicVMReady, .runnerReceived, .publicVMFinished, .publicRunnerReport, .fetchPackage, .packageData, .packageEnd, .compilerCache, .signingJob, .signingFrame:
             PairedMacs.changeTimeout
         case .macs(let request):
             // The manager reads or changes one of its Macs before it answers, within its own time limits.

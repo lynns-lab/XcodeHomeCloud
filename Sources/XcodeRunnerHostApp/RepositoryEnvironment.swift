@@ -7,12 +7,16 @@ extension HostSettingsModel {
     func manageReleaseKeys(_ request: ReleaseKeyRequest, from dashboard: UUID? = nil) async throws -> ReleaseKeyReport {
         func checkAccess() throws {
             try management.restorePairingsIfNeeded()
-            guard management.manager == nil, dashboard.map(authorizesDashboard) ?? true else {
-                throw HostSettingsError("Manage release keys on the manager or a paired dashboard.")
+            guard management.manager == nil, dashboard.map({ id in
+                hostState != .stopping && management.dashboard(id).map(management.mayManageKeys) == true
+            }) ?? true else {
+                throw HostSettingsError("Ask an administrator to allow this dashboard under Manager Keychain on the manager.")
             }
         }
         try checkAccess()
-        return try await releaseKeys.answer(request) {
+        return try await releaseKeys.answer(request, resolve: { login in
+            try await self.github.signingUser(login)
+        }) {
             try checkAccess()
             let report = self.github.report
             guard report.configurationReadError == nil else { return [] }

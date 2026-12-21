@@ -1104,6 +1104,103 @@ struct DistributionTests {
         #expect(removed.keys.isEmpty && store.read() == nil)
     }
 
+    @Test func automaticSigningUsesOneTeamKeyAndCurrentAccountGrants() async throws {
+        let store = MemorySecretStore()
+        let repository = GitHubRepository(id: 1, fullName: "owner/Tool", isPrivate: false, visibility: "public")
+        let material = ReleaseKeyRequest.Material.notarization(keyID: "TEST", issuerID: UUID(),
+                                                               pem: Data(P256.Signing.PrivateKey().pemRepresentation.utf8))
+        let identities = try JSONDecoder().decode([DeveloperIdentity].self, from: Data("""
+        [{"id":"a","name":"Old","selector":"a","teamID":"TEAM","expiration":100},
+         {"id":"b","name":"New","selector":"b","teamID":"TEAM","expiration":200},
+         {"id":"c","name":"Other","selector":"c","teamID":"OTHER","expiration":300}]
+        """.utf8))
+        #expect(DeveloperIdentity.preferred(for: "TEAM", in: identities)?.id == "b")
+        let registry = ReleaseKeychain(store: store, identities: { identities })
+        func change(_ request: ReleaseKeyRequest) async throws -> ReleaseKey {
+            let report = try await registry.answer(request, resolve: { login in
+                SigningUser(id: 7, login: login, type: "User")
+            }, authorize: { [repository] })
+            return try #require(report.keys.first)
+        }
+        var key = try await change(.add(name: "Key", material: material))
+        key = try await change(.access(id: key.id, revision: key.revision, repository: repository, allow: true))
+        await #expect(throws: HostSettingsError.self) { try await registry.signingKey(for: repository, team: "TEAM") }
+        key = try await change(.automatic(id: key.id, revision: key.revision, team: "TEAM"))
+        await #expect(throws: HostSettingsError.self) { try await registry.signingKey(for: repository, team: "TEAM") }
+        key = try await change(.addUser(id: key.id, revision: key.revision, login: "owner"))
+        let restored = try await ReleaseKeychain(store: store).signingKey(for: repository, team: "TEAM")
+        #expect(restored.signing?.users.map(\.id) == [7])
+        await #expect(throws: HostSettingsError.self) { try await registry.signingKey(for: repository, team: "OTHER") }
+        let renamed = GitHubRepository(id: 1, fullName: "other/Tool", isPrivate: false, visibility: "public")
+        await #expect(throws: HostSettingsError.self) { try await registry.signingKey(for: renamed, team: "TEAM") }
+        _ = try await change(.removeUser(id: key.id, revision: key.revision, user: 7))
+        await #expect(throws: HostSettingsError.self) { try await registry.signingKey(for: repository, team: "TEAM") }
+    }
+
+    @Test func concurrentReleasesReserveSpaceUntilCleanup() throws {
+        var storage = SigningStorage()
+        let first = storage.begin()
+        let second = storage.begin()
+        try storage.reserve(first, bytes: 10, free: 20)
+        try storage.reserve(second, bytes: 10, free: 20)
+        #expect(throws: HostSettingsError.self) { try storage.reserve(second, bytes: 11, free: 20) }
+        storage.release(first)
+        try storage.reserve(second, bytes: 11, free: 20)
+    }
+
+    @Test func losingTheRunnerAssignmentCancelsSigning() async throws {
+        await #expect(throws: HostLinkError.self) {
+            try await ReleaseSigning.whileAssigned({ throw HostLinkError.rejected }) {
+                try await Task.sleep(for: .seconds(10))
+                return URL.temporaryDirectory
+            }
+        }
+    }
+
+    @Test func signingDownloadStopsWhenAccessIsRevoked() async throws {
+        let file = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: file) }
+        try Data(repeating: 7, count: 1024 * 1024 + 1).write(to: file)
+        @MainActor final class Transfer {
+            var chunks = 0
+            var allowed = true
+            func sent() { chunks += 1 }
+            func revoke() { allowed = false }
+        }
+        let transfer = Transfer()
+        await #expect(throws: HostLinkError.self) {
+            try await ReleaseSigning.download(file, send: { _ in await transfer.sent() }, receive: {
+                await transfer.revoke()
+                return .init()
+            }, checkAccess: {
+                if !transfer.allowed { throw HostLinkError.rejected }
+            })
+        }
+        #expect(transfer.chunks == 1)
+    }
+
+    @Test func signingPackageKeepsRelativeLinksInsideTheProduct() throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: root) }
+        func unpack(link: String) throws -> ReleaseSigner.Product {
+            var data = Data()
+            for entry in [#"{"path":"CLI"}"#, #"{"path":"CLI/bin"}"#,
+                          #"{"path":"CLI/tool","size":0,"executable":true,"sign":true}"#,
+                          #"{"path":"CLI/bin/tool","link":"\#(link)"}"#] {
+                data.append(withUnsafeBytes(of: UInt32(entry.utf8.count).bigEndian) { Data($0) })
+                data.append(contentsOf: entry.utf8)
+            }
+            let input = root.appending(path: "request")
+            try data.write(to: input)
+            return try ReleaseSigner.unpack(input, into: root.appending(path: UUID().uuidString))
+        }
+        let product = try unpack(link: "../tool")
+        #expect(product.targets.map(\.lastPathComponent) == ["tool"])
+        #expect(FileManager.default.isExecutableFile(atPath: product.url.appending(path: "bin/tool").path))
+        #expect(throws: HostSettingsError.self) { try unpack(link: "../../../request") }
+    }
+
     @Test func failedReleaseKeyEditsKeepTheStoredKeyAndPermissions() async throws {
         let store = MemorySecretStore()
         let registry = ReleaseKeychain(store: store)

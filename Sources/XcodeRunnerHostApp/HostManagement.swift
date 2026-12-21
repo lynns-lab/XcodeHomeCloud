@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import Network
 import Observation
@@ -46,6 +47,7 @@ final class HostManagement {
         let hostID: UUID
         var manager: HostPairing?
         var dashboards: [HostPairing] = []
+        var keyAdministrators: [UUID: Data]?
         var dashboardGrant: DashboardGrant?
         // A dedicated service can start and stop while the manager is unreachable.
         var nativeGeneration: UUID?
@@ -67,6 +69,32 @@ final class HostManagement {
     /// The Macs that show this Mac in their window. They change its settings and leave its runners to this Mac or
     /// its manager.
     private(set) var dashboards: [HostPairing] = []
+    private var keyAdministrators: [UUID: Data] = [:]
+
+    func mayManageKeys(_ dashboard: HostPairing) -> Bool {
+        guard let key = dashboard.key, !dashboard.needsPairing else { return false }
+        return keyAdministrators[dashboard.id] == Data(SHA256.hash(data: key))
+    }
+
+    var availableKeyAdministrators: [HostPairing] {
+        (dashboards + (settings?.managedMacs.runnerDashboards ?? [])).filter { !$0.needsPairing }
+    }
+
+    // Local UI only. A new pairing or runner dashboard grant has a different ID.
+    func allowKeyAdministration(_ allow: Bool, for id: UUID) throws {
+        try restorePairingsIfNeeded()
+        let candidates = availableKeyAdministrators
+        guard manager == nil, let key = candidates.first(where: { $0.id == id })?.key else {
+            throw HostSettingsError("Select a current dashboard on the manager.")
+        }
+        var record = try recordForChange()
+        var approved = keyAdministrators.filter { id, _ in candidates.contains { $0.id == id && mayManageKeys($0) } }
+        approved[id] = allow ? Data(SHA256.hash(data: key)) : nil
+        record.keyAdministrators = approved
+        try store.write(JSONEncoder().encode(record))
+        keyAdministrators = approved
+    }
+
     private(set) var pairingWindow: PairingWindow?
     /// How the last wait for a Mac to pair ended, for a command that follows the wait it started or confirmed.
     private(set) var endedPairing: EndedPairing?
@@ -133,6 +161,7 @@ final class HostManagement {
         dashboardGrant = record?.dashboardGrant
         nativeGeneration = record?.nativeGeneration
         dashboards = record?.dashboards ?? []
+        keyAdministrators = record?.keyAdministrators ?? [:]
         dashboardClient?.useGrant(grantedHost)
         hasReadPairings = true
         pairingError = nil
@@ -142,6 +171,7 @@ final class HostManagement {
         if let data = try store.read() {
             let record = try JSONDecoder().decode(Record.self, from: data)
             guard record.hostID == hostID, record.manager == manager, record.dashboards == dashboards,
+                  (record.keyAdministrators ?? [:]) == keyAdministrators,
                   record.dashboardGrant == dashboardGrant, record.nativeGeneration == nativeGeneration else {
                 throw HostSettingsError("This Mac’s pairings changed. Reopen XcodeHomeRunner.")
             }
@@ -315,7 +345,7 @@ final class HostManagement {
                         } else {
                             try await reply(.activity(await settings.resourceHistory.samples(after: clock)))
                         }
-                    case .nativeReport, .nativeReady, .nativePrepared, .nativeFinished, .publicRepositories, .publicVMReady, .runnerReceived, .publicVMFinished, .publicRunnerReport, .fetchPackage, .packageData, .packageEnd, .compilerCache:
+                    case .nativeReport, .nativeReady, .nativePrepared, .nativeFinished, .publicRepositories, .publicVMReady, .runnerReceived, .publicVMFinished, .publicRunnerReport, .fetchPackage, .packageData, .packageEnd, .compilerCache, .signingJob, .signingFrame:
                         try await reply(.refused("Use the manager’s package service."))
                     case .runnerSlots:
                         guard let settings = await self.settings else {
@@ -742,6 +772,8 @@ final class HostManagement {
             replaced = pairing.dashboardID.map { id in dashboards.filter { $0.dashboardID == id } } ?? []
             record.dashboards.removeAll { replaced.contains($0) }
             record.dashboards.append(pairing)
+            for old in replaced { record.keyAdministrators?[old.id] = nil }
+            record.keyAdministrators?[pairing.id] = nil
         }
         do {
             try store.write(JSONEncoder().encode(record))
@@ -757,6 +789,7 @@ final class HostManagement {
         dashboardGrant = record.dashboardGrant
         nativeGeneration = record.nativeGeneration
         dashboards = record.dashboards
+        keyAdministrators = record.keyAdministrators ?? [:]
         if open.role == .manager { managementChanged() }
         listen(to: pairing, as: open.role)
     }
@@ -783,6 +816,7 @@ final class HostManagement {
                 record.nativeGeneration = nil
             }
             record.dashboards.removeAll { $0.id == id }
+            record.keyAdministrators?[id] = nil
             guard record.manager != manager || record.dashboards != dashboards else { return .success(()) }
             try store.write(JSONEncoder().encode(record))
             hasStoredIdentity = true
@@ -795,6 +829,7 @@ final class HostManagement {
         dashboardGrant = record.dashboardGrant
         nativeGeneration = record.nativeGeneration
         dashboards = record.dashboards
+        keyAdministrators = record.keyAdministrators ?? [:]
         if managerChanged { managementChanged() }
         pairingError = nil
         return .success(())

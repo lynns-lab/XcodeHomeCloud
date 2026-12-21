@@ -1254,6 +1254,30 @@ extension GitHubHostSettings {
         return value
     }
 
+    func signingRepository(_ id: Int, publicVM: Bool) throws -> GitHubRepository {
+        guard compilerScope(repository: id, isPublic: publicVM) != nil,
+              let repo = repositories.first(where: { $0.id == id }) else {
+            throw HostSettingsError("Choose an active repository on the manager.")
+        }
+        return repo
+    }
+
+    func checkSigningRun(_ claims: ReleaseClaims, repository: GitHubRepository, runner: Int,
+                         policy: AutomaticSigning) async throws {
+        let publicVM = !repository.allowsNativeRunner
+        guard let owner = appAccess.repositoryOwnerIDs[repository.id] else { throw GitHubError.authenticationChanged }
+        try await authorize(repository.id, scope: publicVM ? .publicRunners : .privateRunners, accepting: false) { token in
+            try await client.checkSigningRun(claims, repository: repository, owner: owner, runner: runner,
+                                             policy: policy, accessToken: token)
+        }
+        guard try signingRepository(repository.id, publicVM: publicVM) == repository,
+              appAccess.repositoryOwnerIDs[repository.id] == owner else { throw GitHubError.authenticationChanged }
+    }
+
+    func signingUser(_ login: String) async throws -> SigningUser {
+        try await authenticated { token in try await client.signingUser(login, accessToken: token) }
+    }
+
     func acceptNativeJob(_ id: Int) async throws {
         if let probe { _ = try await probe.authorize(id, false); return }
         try await authorize(id, scope: .privateRunners, accepting: true) { token in

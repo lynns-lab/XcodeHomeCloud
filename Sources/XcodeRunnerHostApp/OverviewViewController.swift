@@ -275,6 +275,23 @@ struct EnvironmentsList: View {
         List(selection: $model.selectedEnvironment) {
             if model.github?.managerName == nil {
                 Section("Manager Keychain") {
+                    if let settings = model.manager.localSettings {
+                        let management = settings.management
+                        DisclosureGroup("Key Administrators") {
+                            Text("This Mac").foregroundStyle(.secondary)
+                            ForEach(management.availableKeyAdministrators) { dashboard in
+                                Toggle(isOn: Binding(get: {
+                                    management.mayManageKeys(dashboard)
+                                }, set: { allow in
+                                    do { try management.allowKeyAdministration(allow, for: dashboard.id) }
+                                    catch { model.keychain.changeError = error.localizedDescription }
+                                })) {
+                                    Text(dashboard.name)
+                                    Text(String(dashboard.id.uuidString.prefix(8)))
+                                }.toggleStyle(.checkbox)
+                            }
+                        }
+                    }
                     ForEach(model.keychain.keys) { key in
                         Label {
                             Text(key.name)
@@ -285,7 +302,7 @@ struct EnvironmentsList: View {
                         .tag(Selection.releaseKey(key.id))
                     }
                     Button("Add Key…", systemImage: "plus") { model.keychain.editor = ReleaseKeyEditorDraft() }
-                        .disabled(model.connection != nil || model.keychain.saving)
+                        .disabled(model.connection != nil || model.keychain.saving || model.keychain.issue != nil)
                     if let error = model.keychain.issue {
                         ErrorText(error)
                         Button("Refresh") { model.keychain.update(model.manager, visible: true, refresh: true) }

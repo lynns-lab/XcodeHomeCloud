@@ -1,5 +1,6 @@
 @testable import CompilerCacheKit
 import CryptoExtras
+@testable import DistributionKit
 import Foundation
 import Synchronization
 import Testing
@@ -179,7 +180,7 @@ struct GitHubClientTests {
             throw HostLinkError.unexpectedReply
         }
         #expect(previous.map(\.id) == [12])
-        #expect(HostLink.version == 60)
+        #expect(HostLink.version == 61)
     }
 
     @Test func workflowFileUsesTheAttemptCommitAndTheSharedQuota() async throws {
@@ -840,6 +841,8 @@ struct GitHubClientTests {
         let first = GitHubJobDispatch.Slot(mac: UUID(), number: 1)
         let second = GitHubJobDispatch.Slot(mac: UUID(), number: 1)
         let previous = try await dispatch.offer(first, pinned: nil) { _ in }
+        #expect(dispatch.owns(repository: 1, runner: 9, mac: first.mac))
+        #expect(!dispatch.owns(repository: 1, runner: 9, mac: second.mac))
         let waiting = Task { try await dispatch.offer(second, pinned: nil) { _ in } }
         defer { waiting.cancel() }
         try await waitUntil { dispatch.capacity(for: 1) == 2 }
@@ -849,6 +852,8 @@ struct GitHubClientTests {
         try #require(dispatch.capacity(for: 1) == 1)
         let restarted = GitHubJobDispatch()
         try restarted.restore(in: root)
+        #expect(!dispatch.owns(repository: 1, runner: 9, mac: first.mac))
+        #expect(!restarted.owns(repository: 1, runner: 9, mac: first.mac))
         #expect(restarted.capacity(for: 1) == 0)
         #expect(restarted.plan([], for: first.mac).completed == [previous.id])
         let job = try await waiting.value
@@ -1258,6 +1263,87 @@ struct GitHubClientTests {
         try await agent.value
         #expect(retired)
         #expect(activities.started == 1 && activities.active == 0)
+    }
+
+    @MainActor @Test func signingRelayEndsAnAbandonedChallengeBeforeTheNextProduct() async throws {
+        var channel: [Int32] = [-1, -1]
+        try #require(socketpair(AF_UNIX, SOCK_STREAM, 0, &channel) == 0)
+        defer { for fd in channel { close(fd) } }
+        let supervisor = try VMWire(channel[0])
+        let worker = try VMWire(channel[1])
+        for abandoned in [true, false] {
+            var sockets: [Int32] = [-1, -1]
+            try #require(socketpair(AF_UNIX, SOCK_STREAM, 0, &sockets) == 0)
+            defer { for fd in sockets { close(fd) } }
+            let guest = try VMWire(sockets[0])
+            let relay = try VMWire(sockets[1])
+            async let service: Void = VMListener.relaySigning(from: relay, to: worker) {}
+            try await guest.send(SigningFrame())
+            _ = try await supervisor.receive(SigningFrame.self, timeout: .seconds(2))
+            if abandoned {
+                try await supervisor.send(SigningFrame(challenge: "challenge"))
+                _ = try await guest.receive(SigningFrame.self, timeout: .seconds(2))
+                shutdown(guest.fd, SHUT_RDWR)
+                let cancelled = try await supervisor.receive(SigningFrame.self, timeout: .seconds(2))
+                #expect(cancelled.done == true)
+            }
+            try await supervisor.send(SigningFrame(done: true))
+            if !abandoned {
+                let response = try await guest.receive(SigningFrame.self, timeout: .seconds(2))
+                #expect(response.done == true)
+            }
+            try await service
+        }
+    }
+
+    @MainActor @Test func signingBridgeAnswersRetriesWhenTheManagerIsUnavailable() async throws {
+        var sockets: [Int32] = [-1, -1]
+        try #require(socketpair(AF_UNIX, SOCK_STREAM, 0, &sockets) == 0)
+        defer { for fd in sockets { close(fd) } }
+        let supervisor = try VMWire(sockets[0])
+        let worker = try VMWire(sockets[1])
+        let job = ReleaseSigning(repository: 12, runner: 27, publicVM: true)
+        async let service: Void = job.serve(supervisor, manager: nil, settings: nil)
+        for _ in 0..<2 {
+            try await worker.send(SigningFrame())
+            let reply = try await worker.receive(SigningFrame.self, timeout: .seconds(2))
+            #expect(reply.done == true && reply.error != nil)
+        }
+        shutdown(worker.fd, SHUT_RDWR)
+        await service
+    }
+
+    @Test func signingChecksBothAccountsAndTheCurrentJobAttempt() async throws {
+        let repo = GitHubRepository(id: 12, fullName: "owner/repo", isPrivate: false, visibility: "public")
+        let actor = SigningUser(id: 2, login: "alice", type: "User")
+        let rerun = SigningUser(id: 3, login: "bob", type: "User")
+        let claims = try JSONDecoder().decode(ReleaseClaims.self, from: Data("""
+        {"iss":"github","aud":"guest","nbf":100,"exp":200,"repository":"owner/repo","repository_id":"12",
+         "repository_owner_id":"42","repository_visibility":"public","actor_id":"2","run_id":"8","run_attempt":"2",
+         "event_name":"workflow_dispatch","ref":"refs/heads/main","runner_environment":"self-hosted","environment":"release-signing",
+         "workflow_ref":"owner/repo/.github/workflows/release.yml@refs/heads/main","workflow_sha":"abc","sha":"abc"}
+        """.utf8))
+        func check(_ users: [SigningUser], attempt: Int = 2, runner: Int = 27) async throws {
+            let transport = GitHubTestTransport([
+                .init(path: "/repositories/12", body: """
+                {"id":12,"owner":{"id":42},"full_name":"owner/repo","default_branch":"main","visibility":"public"}
+                """),
+                .init(path: "/repositories/12/actions/runs/8", body: """
+                {"id":8,"run_attempt":\(attempt),"status":"in_progress","head_sha":"abc","head_repository":{"id":12},
+                 "actor":{"id":2,"login":"renamed","type":"User"},"triggering_actor":{"id":3,"login":"bob","type":"User"},
+                 "path":".github/workflows/release.yml","event":"workflow_dispatch"}
+                """),
+                .init(path: "/repositories/12/actions/runs/8/attempts/2/jobs",
+                      body: #"{"jobs":[{"runner_id":27,"status":"in_progress"}]}"#)
+            ])
+            try await transport.client.checkSigningRun(claims, repository: repo, owner: 42, runner: runner,
+                policy: AutomaticSigning(teamID: "TEAM", users: users), accessToken: "test")
+        }
+        try await check([actor, rerun])
+        await #expect(throws: HostSettingsError.self) { try await check([actor]) }
+        await #expect(throws: HostSettingsError.self) { try await check([rerun]) }
+        await #expect(throws: HostSettingsError.self) { try await check([actor, rerun], attempt: 3) }
+        await #expect(throws: HostSettingsError.self) { try await check([actor, rerun], runner: 28) }
     }
 
     @Test func releaseAccessRequiresGitHubClaimsBoundToThisGuest() throws {
