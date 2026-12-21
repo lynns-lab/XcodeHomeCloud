@@ -92,6 +92,7 @@ final class GitHubHostSettings {
         var measurement: (attempt: Int, cache: CompilationCacheUsage?)?
         var artifacts: (count: Int, checked: ContinuousClock.Instant)?
     }
+    @ObservationIgnored private var logDownload: Task<CompilationCacheUsage?, Error>?
     @ObservationIgnored private var actionReads: [ActionKey: ActionRead] = [:]
 
     private struct WorkflowKey: Hashable {
@@ -967,11 +968,21 @@ final class GitHubHostSettings {
                     result.cache = measurement.cache
                     return result
                 }
-                do {
+                // Serialize archive processing separately from status reads. Request
+                // the short-lived URL only after the previous archive has closed.
+                let download = Task { [previous = logDownload] in
+                    _ = await previous?.result
                     try Task.checkCancellation()
-                    result.cache = try await authenticated { token in
+                    return try await authenticated { token in
                         try await client.cacheUsage(in: repository, run: attempt.run, attempt: number, accessToken: token, quota: quota)
                     }
+                }
+                logDownload = download
+                defer { if logDownload == download { logDownload = nil } }
+                do {
+                    result.cache = try await withTaskCancellationHandler {
+                        try await download.value
+                    } onCancel: { download.cancel() }
                 } catch { result.logsUnavailable = true }
                 return result
             }

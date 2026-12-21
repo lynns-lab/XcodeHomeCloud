@@ -1,5 +1,6 @@
 import DistributionKit
 import SwiftUI
+import XcodeRunnerHostProtocol
 
 extension Duration {
     var runTime: String {
@@ -995,6 +996,16 @@ struct RunsView: View {
     private var jobs: DashboardJobs { model.pairing.dashboardJobs }
     private var report: RunReport? { browser.report }
 
+    private func cacheSummary(for id: HostRun.ID, active: Bool) -> String {
+        let folders = browser.results[id]?.folders ?? []
+        let measurements = folders.compactMap { folder -> CompilationCacheUsage? in
+            guard case .success(let contents) = folder.result else { return nil }
+            return contents.workflow?.cacheTotal
+        }
+        if let total = CompilationCacheUsage.total(measurements) { return total.summary }
+        return active || folders.contains(where: { $0.result == nil }) ? "Pending" : "Not measured"
+    }
+
     private func pendingJob(_ job: DashboardJob) -> some View {
         let status = MacRunStatus(job.phase)
         return Form {
@@ -1002,7 +1013,7 @@ struct RunsView: View {
                 WorkflowOverview(
                     title: job.title, subtitle: job.projectName, origin: "Submitted by \(HostPane.macName)",
                     date: job.submittedAt, duration: nil, live: status.active, status: status.label,
-                    cache: status.active ? "Pending" : "Not measured"
+                    cache: cacheSummary(for: job.id, active: status.active)
                 )
                 if let code = status.visibleExitCode { LabeledContent("Exit code", value: String(code)) }
             }
@@ -1098,7 +1109,7 @@ struct RunsView: View {
                     title: run.title, subtitle: run.project == run.target ? nil : run.project,
                     origin: forwarded ? "Received from \(mac)" : "Submitted by \(mac)",
                     date: run.requestedAt, duration: RunBrowser.duration(of: run), live: live,
-                    status: status.label, cache: run.compilationCache?.summary ?? (status.active ? "Pending" : "Not measured")
+                    status: status.label, cache: run.compilationCache?.summary ?? cacheSummary(for: run.id, active: status.active)
                 )
                 if let runner = run.runner { LabeledContent("Runner", value: runner) }
                 if let code = status.visibleExitCode { LabeledContent("Exit code", value: String(code)) }

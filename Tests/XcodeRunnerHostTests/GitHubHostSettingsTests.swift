@@ -1098,6 +1098,12 @@ struct GitHubHostSettingsTests {
         await details.watch { _ in .actionJobs([], status: "completed", conclusion: "success") }
         await details.loadSummary(for: finished) { _ in ActionSummary(artifacts: 2) }
         #expect(details.summary?.artifacts == 2)
+        var completedAgain = finished
+        completedAgain.runStartedAt = .now
+        #expect(details.listChanged(from: finished, to: completedAgain))
+        #expect(details.summary == nil)
+        await details.watch { _ in .actionJobs([], status: "completed", conclusion: "success") }
+        await details.loadSummary(for: completedAgain) { _ in ActionSummary(artifacts: 1) }
         await details.watch { _ in .actionJobs([], status: "in_progress") }
         #expect(details.summary == nil)
         #expect(!details.listChanged(from: finished, to: action(7, attempt: nil, conclusion: "success", title: "CI")))
@@ -1293,6 +1299,9 @@ struct GitHubHostSettingsTests {
         var scheduled = action(9, branch: "main", event: "schedule")
         scheduled.actor = push.actor
         #expect(scheduled.origin == "Scheduled · main")
+        var rerun = action(10, attempt: 2, branch: "main")
+        rerun.actor = push.actor
+        #expect(rerun.origin == "Re-run · main")
     }
 
     @MainActor private final class ActionReads {

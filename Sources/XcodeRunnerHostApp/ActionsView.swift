@@ -185,7 +185,7 @@ extension ActionRun {
 
     var origin: String {
         let rerun = (runAttempt ?? 1) > 1
-        let login = event == "schedule" && !rerun ? nil : (triggeringActor ?? actor)?.login
+        let login = rerun ? triggeringActor?.login : (event == "schedule" ? nil : actor?.login)
         let pulls = pullRequests?.map { "#\($0.number)" }.joined(separator: ", ")
         let who = [login, pulls].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " ")
         let action = rerun ? "Re-run" : trigger
@@ -357,6 +357,8 @@ final class ActionDetails {
     func listChanged(from previous: ActionRun, to run: ActionRun) -> Bool {
         if previous.runAttempt != run.runAttempt {
             attempt = run.runAttempt
+        } else if run.runAttempt == nil, run.runStartedAt != previous.runStartedAt {
+            clearAttempt()
         } else if previous.status == run.status, previous.conclusion == run.conclusion {
             return false
         } else if run.runAttempt == nil, previous.status == "completed", let status = run.status, status != "completed" {
