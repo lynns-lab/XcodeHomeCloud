@@ -4404,6 +4404,13 @@ struct HostPairingTests {
         }
         let restarted = managedMac(at: root)
         restarted.storageDidBecomeAvailable(moved)
+        let readable = managedMac(at: root)
+        readable.storageDidBecomeAvailable(moved)
+        try Data().write(to: moved.macOSJobMount)
+        await readable.refreshXcodeStorageAccess(in: moved) { _, _, _ in .exited(0) }
+        #expect(readable.xcodeStorageAccess.deniedVolume == nil)
+        #expect(HostSettingsReport(readable).xcodeStorageWarning?.contains(moved.macOSJobMount.path) == true)
+        try FileManager.default.removeItem(at: moved.macOSJobMount)
         await restarted.refreshXcodeStorageAccess(in: moved) { _, _, disclaim in .exited(disclaim ? 1 : 0) }
         #expect(restarted.mountedJobStorage?.directory.path == copy.jobs.path)
         #expect(restarted.macOSStorage == nil)

@@ -25,7 +25,10 @@ enum XcodeStorageAccess: Equatable, Sendable {
         return "\(name) will retry automatically."
     }
 
-    static func warning(volume: String, error: String?) -> String {
+    static func warning(volume: String?, error: String?) -> String? {
+        guard let volume else {
+            return error.map { "Couldn’t prepare the macOS job disk. \($0)" }
+        }
         let reason = error.map { "Couldn’t prepare macOS jobs on “\(volume)”. \($0)" }
             ?? "Xcode can’t read job files on “\(volume)”."
         return "\(reason) This Mac has paused macOS jobs from GitHub and direct macOS tests."

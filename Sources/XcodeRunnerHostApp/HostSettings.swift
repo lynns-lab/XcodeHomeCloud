@@ -225,8 +225,8 @@ extension HostSettingsReport {
     var needsXcodePlaceholder: Bool { xcodeError != nil && savedDeveloperDirectory == nil }
 
     var xcodeStorageWarning: String? {
-        guard (poolStatus?.configuration.macOSJobs ?? 0) > 0 else { return nil }
-        return xcodeStorageAccessDeniedOnVolume.map { XcodeStorageAccess.warning(volume: $0, error: xcodeStoragePreparationError) }
+        let volume = (poolStatus?.configuration.macOSJobs ?? 0) > 0 ? xcodeStorageAccessDeniedOnVolume : nil
+        return XcodeStorageAccess.warning(volume: volume, error: xcodeStoragePreparationError)
     }
 
     /// Whether Save saves every pool setting, because the pool has none saved.

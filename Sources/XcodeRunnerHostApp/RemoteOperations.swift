@@ -383,10 +383,7 @@ final class RemoteOperations {
                 executable = tool
                 hostEnvironment["XCODE_RUNNER_DASHBOARD_CHECKOUT"] = checkout.path(percentEncoded: false)
                 // Git working copies may borrow objects by absolute path. A storage move needs a new workspace.
-                var parts = [key, operation.directory, build.projectArgument]
-                // The disk image moves with Build, including its package working copies.
-                if storage.directory != cacheStorage.directory { parts.append(storage.directory.path) }
-                let identity = parts.joined(separator: "\0")
+                let identity = [key, operation.directory, build.projectArgument].joined(separator: "\0")
                 let packageKey = SHA256.hash(data: Data(identity.utf8)).map { String(format: "%02x", $0) }.joined()
                 hostEnvironment["XCODE_RUNNER_PACKAGE_WORKSPACES"] = storage.remotePackagesDirectory
                     .appending(path: packageKey).path(percentEncoded: false)
@@ -579,7 +576,7 @@ final class RemoteOperations {
         return value
     }
 
-    func prepareForMigration(_ storage: HostInstallation.Storage) async throws {
+    @concurrent nonisolated func prepareForMigration(_ storage: HostInstallation.Storage) async throws {
         guard try storage.hasJobImage() else { return }
         let image = XcodeJobImage(storage: storage)
         // The original image stays on the source disk. Clean both checkouts and
