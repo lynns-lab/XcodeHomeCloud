@@ -85,10 +85,10 @@ final class GitHubHostSettings {
         }
     }
 
-    private final class ActionRead {
+    @MainActor private final class ActionRead {
         var cached: CachedActions?
         var task: Task<HostLinkReply, Never>?
-        var summary: (attempt: Int?, task: Task<ActionSummary, Never>)?
+        var summary: (attempt: Int?, task: Task<ActionSummary, Never>, viewers: Int)?
         var measurement: (attempt: Int, cache: CompilationCacheUsage?)?
         var artifacts: (count: Int, checked: ContinuousClock.Instant)?
     }
@@ -943,6 +943,7 @@ final class GitHubHostSettings {
         let task: Task<ActionSummary, Never>
         if let pending = read.summary, pending.attempt == number {
             task = pending.task
+            read.summary?.viewers += 1
         } else {
             read.summary?.task.cancel()
             let quota = quota(for: accountID)
@@ -958,7 +959,9 @@ final class GitHubHostSettings {
                             try await client.artifactCount(in: repository, run: attempt.run, accessToken: token, quota: quota)
                         }
                         if let count = result.artifacts, !Task.isCancelled { read.artifacts = (count, queueNow()) }
-                    } catch { result.artifacts = nil }
+                    } catch {
+                        if await summaryAccessLost(error, key: key, read: read, readingLogs: false) { return result }
+                    }
                 }
                 guard let number else {
                     result.logsUnavailable = true
@@ -983,12 +986,26 @@ final class GitHubHostSettings {
                     result.cache = try await withTaskCancellationHandler {
                         try await download.value
                     } onCancel: { download.cancel() }
-                } catch { result.logsUnavailable = true }
+                } catch {
+                    _ = await summaryAccessLost(error, key: key, read: read, readingLogs: true)
+                    result.logsUnavailable = true
+                }
                 return result
             }
-            read.summary = (number, task)
+            read.summary = (number, task, 1)
         }
-        let summary = await task.value
+        let summary = await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            Task { @MainActor in
+                guard read.summary?.task == task else { return }
+                read.summary?.viewers -= 1
+                if read.summary?.viewers == 0 {
+                    read.summary = nil
+                    task.cancel()
+                }
+            }
+        }
         guard actionReads[key] === read, !task.isCancelled, management?.manager == nil else {
             return .refused(GitHubError.authenticationChanged.localizedDescription)
         }
@@ -997,6 +1014,18 @@ final class GitHubHostSettings {
             if let number, !summary.logsUnavailable { read.measurement = (number, summary.cache) }
         }
         return .actionSummary(summary)
+    }
+
+    private func summaryAccessLost(_ error: Error, key: ActionKey, read: ActionRead, readingLogs: Bool) async -> Bool {
+        guard actionReads[key] === read, !Task.isCancelled else { return true }
+        // A missing log archive can simply have expired. A missing artifact listing
+        // for the run, like a denied jobs request, invalidates the repository read.
+        if case GitHubError.response(let status, _) = error, status == 403 || (status == 404 && !readingLogs) {
+            clearActionReads { $0 == key.repository }
+            return true
+        }
+        await clearInvalidAccount(after: error)
+        return actionReads[key] !== read
     }
 
     private func readActions(_ key: ActionKey, read: ActionRead, quota: GitHubClient.QueueQuota, generation: Int) async -> HostLinkReply {

@@ -776,7 +776,8 @@ struct GitHubHostSettingsTests {
             .init(path: path + "/artifacts", body: #"{"total_count":12}"#),
             .init(path: path + "/attempts/2/logs", body: "expired", status: 404),
             .init(path: path + "/artifacts", body: #"{"total_count":11}"#),
-            .init(path: path + "/attempts/2/logs", body: "expired", status: 404)
+            .init(path: path + "/attempts/2/logs", body: "expired", status: 404),
+            .init(path: path + "/artifacts", body: "access denied", status: 403)
         ], now: { now })
         guard case .refused = await model.actionSummary(in: 2, attempt: attempt) else { throw HostLinkError.unexpectedReply }
         let details = ActionDetails()
@@ -796,6 +797,9 @@ struct GitHubHostSettingsTests {
             throw HostLinkError.unexpectedReply
         }
         #expect(refreshed.artifacts == 11)
+        now += .seconds(31)
+        guard case .refused = await model.actionSummary(in: 1, attempt: attempt) else { throw HostLinkError.unexpectedReply }
+        guard case .refused = await model.actionSummary(in: 1, attempt: attempt) else { throw HostLinkError.unexpectedReply }
         _ = details.listChanged(from: run, to: action(42, attempt: 3))
         #expect(details.summary == nil)
     }

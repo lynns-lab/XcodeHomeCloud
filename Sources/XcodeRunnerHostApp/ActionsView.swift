@@ -136,6 +136,13 @@ struct ActionSummary: Codable, Equatable, Sendable {
 struct ActionAttempt: Codable, Hashable, Sendable {
     let run: Int64
     let number: Int?
+    var startedAt: Date?
+
+    init(run: Int64, number: Int?, startedAt: Date? = nil) {
+        self.run = run
+        self.number = number
+        self.startedAt = number == nil ? startedAt : nil
+    }
 }
 
 private extension HostRun.State {
@@ -322,7 +329,7 @@ final class ActionDetails {
 
     func loadSummary(for run: ActionRun, fetch: (ActionAttempt) async throws -> ActionSummary) async {
         guard failure == nil, (attemptStatus?.status ?? run.status) == "completed" else { return }
-        let requested = ActionAttempt(run: run.id, number: attempt)
+        let requested = ActionAttempt(run: run.id, number: attempt, startedAt: run.runStartedAt)
         let reply: ActionSummary
         do { reply = try await fetch(requested) }
         catch { reply = ActionSummary(logsUnavailable: true) }

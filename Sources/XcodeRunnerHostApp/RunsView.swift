@@ -343,7 +343,7 @@ final class RunBrowser {
             let run = current.selection.run
             let repository = current.selection.source.repository.id
             await current.details.watch(attempt: run.runAttempt) { number in
-                let attempt = ActionAttempt(run: run.id, number: number)
+                let attempt = ActionAttempt(run: run.id, number: number, startedAt: current.selection.run.runStartedAt)
                 return try await manager.actions(in: repository, attempt: attempt)
             }
             guard !Task.isCancelled else { return }
