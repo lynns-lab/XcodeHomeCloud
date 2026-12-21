@@ -338,8 +338,10 @@ struct NativeRunnerFolder: Equatable, Sendable {
         registration.workloadLabel.flatMap(RunnerWorkload.init(rawValue:)) ?? .simulator
     }
 
-    static func enabled(_ registration: RunnerDirectory.JobRegistration, limits: HostExecutionPool.Configuration?) -> Bool {
-        (limits?.limit(for: kind(of: registration)) ?? 0) > 0
+    static func enabled(_ registration: RunnerDirectory.JobRegistration, limits: HostExecutionPool.Configuration?,
+                        access: XcodeStorageAccess) -> Bool {
+        let workload = kind(of: registration)
+        return (limits?.limit(for: workload) ?? 0) > 0 && access.allowsGitHubJobs(workload)
     }
 
     init(_ directory: RunnerDirectory, registration: RunnerDirectory.JobRegistration, xcode: RunnerEnvironment.Xcode?) throws {
@@ -354,6 +356,18 @@ struct NativeRunnerFolder: Equatable, Sendable {
             $0 != PublicRunnerStatus.label && (!RunnerEnvironment.requiresSelectedXcode($0) || supported.contains($0))
         })
         pinnedDeveloperDirectory = labels.contains(where: RunnerEnvironment.requiresSelectedXcode) ? xcode?.developerDirectory : nil
+    }
+}
+
+extension NativeReport {
+    init(service: UUID, folders: some Sequence<NativeRunnerFolder>) {
+        var labels: [RunnerWorkload: [Int: Set<String>]] = [:]
+        for folder in folders {
+            let id = folder.registration.repositoryID
+            let existing = labels[folder.workload]?[id]
+            labels[folder.workload, default: [:]][id] = existing?.intersection(folder.labels) ?? folder.labels
+        }
+        self.init(service: service, labels: labels)
     }
 }
 
@@ -393,7 +407,8 @@ struct NativeRunnerFolder: Equatable, Sendable {
               let slot = try await offer.workload.pool(in: host.pool).reserveAvailableSlot() else { throw CancellationError() }
         try Task.checkCancellation()
         let directory = folder.directory
-        guard !host.isPaused, try directory.jobRegistration() == folder.registration,
+        guard !host.isPaused, host.xcodeStorageAccess.allowsGitHubJobs(offer.workload),
+              try directory.jobRegistration() == folder.registration,
               !host.github.reservations.contains(directory.url) else { throw CancellationError() }
         try host.github.reservations.begin(directory, installation: host.installation)
         selected = folder
@@ -667,6 +682,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
                 await settings.github.preparePackageAccess()
                 try Task.checkCancellation()
                 let storage = try await waitForStorageForLaunch()
+                await settings.refreshXcodeStorageAccess(in: storage)
                 try Task.checkCancellation()
                 environment = installation.environment(for: storage, hostExecutable: executable)
                 root = installation.runnersRoot(for: storage).resolvingSymlinksInPath()
@@ -677,6 +693,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
                     while !Task.isCancelled {
                         settings.jobStorage = await RunnerStorageSample.read(in: storage.directory)
                         do { try await Task.sleep(for: RunnerStorageSample.interval) } catch { return }
+                        await settings.refreshXcodeStorageAccess(in: storage)
                     }
                 }
                 let cache = storage.compilationCacheDirectory
@@ -994,7 +1011,8 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
                 if try runner.hasIndividualService() { individual.insert(runner.url); continue }
                 guard let registration = try runner.jobRegistration() else { continue }
                 registeredEnvironmentLabels.formUnion(registration.labels.filter(RunnerEnvironment.isVersionLabel))
-                if try !NativeRunnerFolder.enabled(registration, limits: limits) || runner.unregisteringRepository() != nil {
+                if try !NativeRunnerFolder.enabled(registration, limits: limits, access: settings.xcodeStorageAccess)
+                    || runner.unregisteringRepository() != nil {
                     disabled.insert(runner.url)
                     continue
                 }
@@ -1068,13 +1086,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
     private func updateOffers() {
         guard !stopping, !Task.isCancelled else { return }
         let manager = settings.management.manager
-        var labels: [RunnerWorkload: [Int: Set<String>]] = [:]
-        for folder in folders.values {
-            let id = folder.registration.repositoryID
-            let existing = labels[folder.workload]?[id]
-            labels[folder.workload, default: [:]][id] = existing?.intersection(folder.labels) ?? folder.labels
-        }
-        let report = NativeReport(service: nativeService, labels: labels)
+        let report = NativeReport(service: nativeService, folders: folders.values)
         guard settings.runnerScanError == nil, settings.poolError == nil, scanned else {
             withdrawOffers()
             return

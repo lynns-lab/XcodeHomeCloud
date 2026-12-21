@@ -224,6 +224,11 @@ extension HostSettingsReport {
 
     var needsXcodePlaceholder: Bool { xcodeError != nil && savedDeveloperDirectory == nil }
 
+    var xcodeStorageWarning: String? {
+        guard (poolStatus?.configuration.macOSJobs ?? 0) > 0 else { return nil }
+        return xcodeStorageAccessDeniedOnVolume.map(XcodeStorageAccess.warning)
+    }
+
     /// Whether Save saves every pool setting, because the pool has none saved.
     var isNewPool: Bool { poolStatus == nil && poolError == nil }
 
@@ -305,6 +310,7 @@ struct HostSettingsReport: Codable, Equatable, Sendable {
     let savedDeveloperDirectory: URL?
     let installedXcodes: [InstalledXcode]
     let savedXcodeIsMissing: Bool
+    let xcodeStorageAccessDeniedOnVolume: String?
     let xcodeError: String?
     let savedBuildService: URL?
     let savedBuildServiceIsMissing: Bool
@@ -354,6 +360,7 @@ struct HostSettingsReport: Codable, Equatable, Sendable {
         savedDeveloperDirectory = settings.savedDeveloperDirectory
         installedXcodes = settings.installedXcodes
         savedXcodeIsMissing = settings.savedXcodeIsMissing
+        xcodeStorageAccessDeniedOnVolume = settings.xcodeStorageAccess.deniedVolume
         xcodeError = settings.xcodeError
         savedBuildService = settings.savedBuildService
         savedBuildServiceIsMissing = settings.savedBuildServiceIsMissing
@@ -696,6 +703,7 @@ final class HostSettingsModel {
     }
     private(set) var installedXcodes: [InstalledXcode] = []
     private(set) var savedXcodeIsMissing = false
+    private(set) var xcodeStorageAccess = XcodeStorageAccess.unknown
     private(set) var xcodeError: String?
     private(set) var savedBuildService: URL? {
         didSet { runnerDraft.updateBuildService(from: oldValue, to: savedBuildService, wasUnreadable: buildServiceError != nil) }
@@ -1002,9 +1010,21 @@ final class HostSettingsModel {
         savedXcodeIsMissing = savedDeveloperDirectory.map {
             !FileManager.default.fileExists(atPath: $0.path(percentEncoded: false))
         } ?? false
+        if xcodeError != nil || savedXcodeIsMissing { xcodeStorageAccess = .unknown }
         if let xcodesListedAt, xcodesListedAt.duration(to: .now) < Self.xcodeListLifetime { return }
         installedXcodes = listInstalledXcodes()
         xcodesListedAt = .now
+    }
+
+    // A pending move takes effect at restart. Check the storage the jobs actually use.
+    func refreshXcodeStorageAccess(
+        in storage: HostInstallation.Storage, run: XcodeStorageAccess.Run = XcodeStorageAccess.runLipo
+    ) async {
+        guard xcodeError == nil, !savedXcodeIsMissing else { return }
+        let selection = savedDeveloperDirectory
+        let access = await xcodeStorageAccess.checking(storage, selection: selection, run: run)
+        guard selection == savedDeveloperDirectory, xcodeError == nil, !savedXcodeIsMissing else { return }
+        if access != xcodeStorageAccess { xcodeStorageAccess = access }
     }
 
     func saveXcodeSelection() async {

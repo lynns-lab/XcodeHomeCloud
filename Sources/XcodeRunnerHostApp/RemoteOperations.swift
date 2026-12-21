@@ -1359,6 +1359,11 @@ enum HostAvailability: Error {
 }
 
 extension HostSettingsModel {
+    func macOSTestUnavailableReason(for build: XcodeInvocation) -> String? {
+        guard let volume = xcodeStorageAccess.deniedVolume, build.testsOnMacOS else { return nil }
+        return "Xcode can’t read “\(volume)” on \(HostPane.macName)."
+    }
+
     /// Forwarded requests stay on the receiving Mac, even when it manages other runners.
     func dispatch(
         _ operation: RemoteOperation, from dashboard: HostPairing.ID, includingManagedMacs: Bool, allowRuntimeDownload: Bool,
@@ -1549,6 +1554,9 @@ extension HostSettingsModel {
                 if configuration?.maximumConcurrentJobs == 0 {
                     throw HostAvailability.unavailable("\(HostPane.macName) has no slots enabled for \(workload.rawValue).")
                 }
+                if case .xcode(let build) = operation.command, let reason = macOSTestUnavailableReason(for: build) {
+                    throw HostAvailability.unavailable(reason)
+                }
                 let admission = configuration == nil ? pool : workloadPool
                 guard let reservation = try await operations.reserve(operation, pending: request, in: admission, workload: workload) else {
                     busy = true
@@ -1692,10 +1700,22 @@ extension XcodeInvocation {
         options.first { $0.hasPrefix("--workspace=") || $0.hasPrefix("--project=") || $0.hasPrefix("--package=") } ?? ""
     }
 
+    private var destination: String? {
+        if options.contains(where: { $0.hasPrefix("--simulator-runtime=") }) { return nil }
+        return options.last { $0.hasPrefix("--destination=") }.map { String($0.dropFirst("--destination=".count)) }
+            ?? "platform=macOS"
+    }
+
     var workload: RunnerWorkload {
-        if options.contains(where: { $0.hasPrefix("--simulator-runtime=") }) { return .simulator }
-        let destination = options.last { $0.hasPrefix("--destination=") }.map { String($0.dropFirst("--destination=".count)) }
-        return RunnerWorkload(destination: destination ?? "platform=macOS", additionalArguments: additionalArguments)
+        guard let destination else { return .simulator }
+        return RunnerWorkload(destination: destination, additionalArguments: additionalArguments)
+    }
+
+    fileprivate var testsOnMacOS: Bool {
+        guard action == .test || action == .testWithoutBuilding else { return false }
+        // A mixed run uses a Simulator slot but still launches xctest on the Mac.
+        return destination.map(RunnerWorkload.isMacDestination) == true
+            || RunnerWorkload.forwardedDestinations(in: additionalArguments).contains(where: RunnerWorkload.isMacDestination)
     }
 
     /// The dashboard joins each option to its value, except for empty values, which ArgumentParser reads separately.

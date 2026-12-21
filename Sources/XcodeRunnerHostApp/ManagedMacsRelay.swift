@@ -36,12 +36,18 @@ enum ManagedMacsRequest: Codable, Sendable {
 
 extension RunnerSlots {
     @MainActor func forHost(_ host: HostSettingsModel) -> Self {
+        var slots = self
+        // Direct builds can still use the macOS slots, so keep the counts.
+        if let volume = host.xcodeStorageAccess.deniedVolume,
+           let index = workloads?.firstIndex(where: { $0.id == RunnerWorkload.macOS.rawValue && $0.limit > 0 }) {
+            slots.workloads?[index].reason = "Xcode can’t read “\(volume)”. No GitHub jobs or direct tests."
+        }
         if host.isPaused || host.hostState != .running || host.activeStorageDirectory == nil {
             let reason = host.isPaused ? nil : (host.storageError ?? host.hostState.rawValue)
             return Self(state: host.isPaused ? "paused" : "unavailable", limit: limit, active: active,
-                              waiting: waiting, reason: reason, workloads: workloads)
+                              waiting: waiting, reason: reason, workloads: slots.workloads)
         }
-        return self
+        return slots
     }
 }
 

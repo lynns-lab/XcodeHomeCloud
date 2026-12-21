@@ -12,6 +12,23 @@ struct ErrorText: View {
     }
 }
 
+struct XcodeStorageWarning: View {
+    let message: String
+    let mac: MacReference
+
+    var body: some View {
+        ErrorText(message)
+        Text(XcodeStorageAccess.instructions(on: mac)).font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
+        if mac.name == nil {
+            Button("Open Privacy & Security…") {
+                if let url = URL(string: "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension") {
+                    NSWorkspace.shared.open(url)
+                }
+            }
+        }
+    }
+}
+
 /// A Mac's service status.
 @MainActor
 struct HostStatusRows: View {
@@ -73,6 +90,7 @@ extension HostSettingsReport {
         var warnings = [runnerServiceWarning, vmError, vmSetupWarning].compactMap { $0 }
         if let xcodeError { warnings.append(xcodeError) }
         else if savedXcodeIsMissing { warnings.append("The saved Xcode is no longer installed.") }
+        if let xcodeStorageWarning { warnings.append(xcodeStorageWarning) }
         if let buildServiceError { warnings.append(buildServiceError) }
         else if savedBuildServiceIsMissing { warnings.append("The saved build service is missing.") }
         if jobOptionsReadError != nil { warnings.append("Could not read job defaults.") }

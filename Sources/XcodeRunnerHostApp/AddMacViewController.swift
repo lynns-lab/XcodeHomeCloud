@@ -55,7 +55,7 @@ struct AddMacView: View {
             }
             .padding()
         }
-        .frame(width: 440, height: 400)
+        .frame(width: 440, height: model.isChoosingMac && model.thisMac?.xcodeStorageWarning != nil ? 480 : 400)
         .onAppear { model.start() }
         .onDisappear { model.stop() }
     }
@@ -164,6 +164,9 @@ struct ThisMacSetupRow: View {
                 }
             case .managed:
                 Text("This Mac is paired with a manager.").foregroundStyle(.secondary)
+            }
+            if let warning = setup.xcodeStorageWarning {
+                XcodeStorageWarning(message: warning, mac: .thisMac)
             }
         }
         .task { await setup.refreshDisks() }

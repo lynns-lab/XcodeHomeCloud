@@ -26,7 +26,7 @@ package enum RunnerWorkload: String, CaseIterable, Codable, Sendable {
         }
     }
 
-    private static func isMacDestination(_ destination: String) -> Bool {
+    package static func isMacDestination(_ destination: String) -> Bool {
         let platform = destination.split(separator: ",").compactMap { part -> String? in
             let field = part.split(separator: "=", maxSplits: 1).map { $0.trimmingCharacters(in: .whitespaces) }
             guard field.count == 2, field[0] == "platform" || field[0] == "generic/platform" else { return nil }
