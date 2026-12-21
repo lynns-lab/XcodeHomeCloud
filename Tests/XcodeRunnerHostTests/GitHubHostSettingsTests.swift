@@ -1120,6 +1120,19 @@ struct GitHubHostSettingsTests {
             }
         }
         #expect(details.status(fallback: .init(status: "completed", conclusion: "success")).state == .running)
+        completedAgain.runStartedAt = completedAgain.runStartedAt?.addingTimeInterval(10)
+        var reads = 0
+        await details.watch(sleepUntil: { _ in }) { _ in
+            reads += 1
+            if reads == 1 { return .actionJobs([], status: "in_progress", refreshAfter: 10) }
+            if reads == 2 {
+                #expect(!details.listChanged(from: rerun, to: completedAgain))
+                return .actionJobs([], status: "completed", conclusion: "failure")
+            }
+            return .actionJobs([], status: "completed", conclusion: "success")
+        }
+        #expect(reads == 3)
+        #expect(details.status(fallback: .init(status: "in_progress", conclusion: nil)).state == .succeeded)
     }
 
     @Test(arguments: [1, 2])
