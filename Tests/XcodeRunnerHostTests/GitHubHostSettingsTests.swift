@@ -423,8 +423,8 @@ struct GitHubHostSettingsTests {
                 return try #require(definition[field] as? String)
             }
             #expect(names == [name, name])
-            // RunnerDirectory.configureJobRunner produces names of up to 62 characters.
-            #expect(names.allSatisfy { $0.count <= 62 })
+            // Both fields use the scale set name, which GitHub limits to 64 characters.
+            #expect(names.allSatisfy { $0.count <= 64 })
         }
         let directory = host.installation.hostRoot
         func file(_ repository: Int) -> URL { directory.appending(path: "\(name)-\(repository).json") }
