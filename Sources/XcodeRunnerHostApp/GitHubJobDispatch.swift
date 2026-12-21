@@ -1,9 +1,33 @@
 import Foundation
 import Observation
 import XcodeRunnerHostProtocol
+import XcodeRunnerKit
 import XcodeRunnerVM
 
-struct PublicVMJob: Codable, Sendable {
+struct RunnerTarget: Codable, Equatable, Sendable {
+    let name: String
+    let workFolder: String
+}
+
+struct NativeOffer: Codable, Sendable {
+    let service: UUID
+    let workload: RunnerWorkload
+    let number: Int
+    let repositories: Set<Int>
+}
+
+struct NativeReport: Codable, Sendable, Equatable {
+    let service: UUID
+    let labels: [RunnerWorkload: [Int: Set<String>]]
+}
+
+struct NativePlan: Codable, Sendable {
+    var listening: [RunnerWorkload: Set<Int>] = [:]
+    var errors: [RunnerWorkload: [Int: String]] = [:]
+    var withdrawn: Set<UUID> = []
+}
+
+struct GitHubRunnerJob: Codable, Sendable {
     let id: UUID
     let repositoryID: Int
     let repository: String
@@ -24,6 +48,13 @@ struct PublicRunnerPlan: Codable, Sendable {
 /// One listener per repository. A reservation counts against demand during JIT creation, too.
 @MainActor @Observable
 final class GitHubJobDispatch {
+    let workload: RunnerWorkload?
+    var runnerOrder: (() -> [UUID])?
+
+    init(workload: RunnerWorkload? = nil) {
+        self.workload = workload
+    }
+
     struct Slot: Codable, Hashable, Sendable {
         let mac: UUID
         let number: Int
@@ -67,6 +98,7 @@ final class GitHubJobDispatch {
         let repository: Int
         let runner: Int
         let completed: Bool?
+        let service: UUID?
     }
 
     @MainActor private final class Reservation {
@@ -74,13 +106,15 @@ final class GitHubJobDispatch {
         let repository: Int
         let intake: Intake?
         let demand: Demand
+        let service: UUID?
         var runner: Int?
         var pickedUp: Demand?
         var completed = false
         var delivered = false
         var removal: Task<Void, any Error>?
 
-        init(_ intake: Intake, _ demand: Demand) {
+        init(_ intake: Intake, _ demand: Demand, service: UUID?) {
+            self.service = service
             id = UUID()
             repository = intake.repository
             self.intake = intake
@@ -88,6 +122,7 @@ final class GitHubJobDispatch {
         }
 
         init(_ saved: Registration) {
+            service = saved.service
             id = saved.id
             repository = saved.repository
             runner = saved.runner
@@ -97,8 +132,9 @@ final class GitHubJobDispatch {
             delivered = true
         }
 
-        func record(_ event: GitHubJobTimeline.Event, slot: Slot, outcome: GitHubJobTimeline.Outcome? = nil) {
-            intake?.trace.record(event) {
+        func record(_ event: GitHubJobTimeline.Event, slot: Slot, outcome: GitHubJobTimeline.Outcome? = nil,
+                    restoredTrace: GitHubJobTimeline.Context? = nil) {
+            (intake?.trace ?? restoredTrace)?.record(event) {
                 demand.event?.details?.record(in: &$0)
                 $0.source = demand.event == nil ? .assignmentCount : .assignment
                 $0.requestedAt = demand.time
@@ -107,7 +143,7 @@ final class GitHubJobDispatch {
                 $0.dispatchID = id
                 $0.runnerID = runner
                 $0.macID = slot.mac
-                $0.vmSlot = slot.number
+                if service == nil { $0.vmSlot = slot.number }
                 $0.outcome = outcome
             }
         }
@@ -115,9 +151,10 @@ final class GitHubJobDispatch {
 
     private struct Waiting {
         let slot: Slot
-        let pinned: Int?
+        let repositories: Set<Int>?
+        let service: UUID?
         let ready: AsyncStream<Void>.Continuation
-        func accepts(_ id: Int) -> Bool { pinned == nil || pinned == id }
+        func accepts(_ id: Int) -> Bool { repositories?.contains(id) ?? true }
     }
 
     private var waiting: [Waiting] = []
@@ -131,25 +168,65 @@ final class GitHubJobDispatch {
         let running: [Slot: Registration]
         let removals: [Int: Set<Int>]
         let scaleSets: [Int: String]
+        let labels: [UUID: [Int: Set<String>]]?
+    }
+
+    private(set) var labels: [UUID: [Int: Set<String>]] = [:]
+
+    func updateLabels(_ reported: [Int: Set<String>], for mac: UUID) throws {
+        let next = reported.isEmpty ? nil : reported
+        guard labels[mac] != next else { return }
+        let previous = labels[mac]
+        labels[mac] = next
+        do { try saveRegistrations() }
+        catch { labels[mac] = previous; throw error }
+    }
+
+    func commonLabels(for repository: Int, on members: Set<UUID>) -> [String]? {
+        let sets = members.compactMap { labels[$0]?[repository] }
+        guard let workload, let first = sets.first else { return nil }
+        var common = sets.dropFirst().reduce(first) { $0.intersection($1) }
+        common.insert(workload.rawValue)
+        return common.sorted()
+    }
+
+    func hasReservations(for id: Int) -> Bool {
+        active.values.contains { $0.repository == id }
+    }
+
+    func reconnect(_ mac: UUID, service: UUID) async {
+        for (slot, run) in active where slot.mac == mac && run.delivered && run.service != service {
+            await cleanUp(slot, run: run)
+        }
+    }
+
+    private func cleanUp(_ slot: Slot, run: Reservation) async {
+        do { try await remove(slot, run: run) }
+        catch { FileHandle.standardError.write(Data("Runner cleanup: \(error.localizedDescription)\n".utf8)) }
     }
 
     private var registrations: URL?
     private var removals: [Int: Set<Int>] = [:]
     private var scaleSets: [Int: String] = [:]
 
-    // GitHub can finish the job before the guest exits and its runner is removed.
+    // GitHub can finish the job before the runner exits and its registration is removed.
     var idleScaleSets: [Int: String] {
         let busy = Set(active.values.map(\.repository))
         return scaleSets.filter { !busy.contains($0.key) }
     }
 
+    func restoreIfNeeded(in root: URL) throws {
+        if registrations == nil { try restore(in: root) }
+    }
+
     func restore(in root: URL) throws {
-        let file = root.appending(path: "PublicVMRunners.json")
+        let file = root.appending(path: workload.map { "\($0.rawValue)-runners.json" } ?? "PublicVMRunners.json")
         do {
             let saved = try JSONDecoder().decode(Registry.self, from: Data(contentsOf: file))
             active = saved.running.mapValues(Reservation.init)
             removals = saved.removals
             scaleSets = saved.scaleSets
+            labels = saved.labels ?? [:]
         } catch CocoaError.fileReadNoSuchFile {}
         registrations = file
     }
@@ -165,9 +242,10 @@ final class GitHubJobDispatch {
     private func saveRegistrations(scaleSets: [Int: String]? = nil) throws {
         guard let registrations else { return }
         let running = active.compactMapValues { run in
-            run.runner.map { Registration(id: run.id, repository: run.repository, runner: $0, completed: run.completed) }
+            run.runner.map { Registration(id: run.id, repository: run.repository, runner: $0, completed: run.completed, service: run.service) }
         }
-        let registry = Registry(running: running, removals: removals, scaleSets: scaleSets ?? self.scaleSets)
+        let registry = Registry(running: running, removals: removals, scaleSets: scaleSets ?? self.scaleSets,
+                                labels: workload == nil ? nil : labels)
         try JSONEncoder().encode(registry).write(to: registrations, options: .atomic)
     }
 
@@ -186,10 +264,10 @@ final class GitHubJobDispatch {
                      completed: Set(runs.filter(\.completed).map(\.id)), withdrawn: Set(withdrawn.map(\.id)))
     }
 
-    func retryRemovals(for repository: Int, on set: GitHubRunnerScaleSet) async throws {
+    func retryRemovals(for repository: Int, remove: (Int) async throws -> Void) async throws {
         guard let pending = removals[repository] else { return }
         for runner in pending {
-            try await set.removeRunner(runner)
+            try await remove(runner)
             removals[repository]?.remove(runner)
         }
         if removals[repository]?.isEmpty == true { removals[repository] = nil }
@@ -216,7 +294,7 @@ final class GitHubJobDispatch {
     }
 
     func capacity(for id: Int) -> Int {
-        runningCount(for: id) + available(for: id)
+        runningCount(for: id) + (intakes[id]?.set.needsLabelRefresh == true ? 0 : available(for: id))
     }
 
     // A withdrawal can leave other jobs running in the same set. Retain the oldest unused runners.
@@ -277,17 +355,23 @@ final class GitHubJobDispatch {
     private func schedule() {
         while !waiting.isEmpty {
             let candidates = intakes.values.filter { intake in
-                intake.failure == nil && !intake.pending.isEmpty && available(for: intake.repository) > 0
+                !intake.set.hasStaleRoutingLabels && intake.failure == nil && !intake.pending.isEmpty && available(for: intake.repository) > 0
             }
             guard let intake = candidates.min(by: { $0.pending[0].time < $1.pending[0].time }) else { return }
-            let eligible = waiting.indices.filter { waiting[$0].accepts(intake.repository) }
-            let times = eligible.count > 1 ? durations?.estimates(route: .publicVM).ratios ?? [:] : [:]
+            var eligible = waiting.indices.filter { waiting[$0].accepts(intake.repository) }
+            if let order = runnerOrder?() {
+                eligible.sort {
+                    (order.firstIndex(of: waiting[$0].slot.mac) ?? order.count) <
+                    (order.firstIndex(of: waiting[$1].slot.mac) ?? order.count)
+                }
+            }
+            let times = eligible.count > 1 ? durations?.estimates(route: workload == nil ? .publicVM : .runner).ratios ?? [:] : [:]
             let fastest = eligible.compactMap { times[waiting[$0].slot.mac] }.min() ?? 0
             guard let index = eligible.min(by: {
                 (times[waiting[$0].slot.mac] ?? fastest) < (times[waiting[$1].slot.mac] ?? fastest)
             }) else { return }
             let offer = waiting.remove(at: index)
-            let run = Reservation(intake, intake.pending.removeFirst())
+            let run = Reservation(intake, intake.pending.removeFirst(), service: offer.service)
             active[offer.slot] = run
             run.record(.slotAcquired, slot: offer.slot)
             offer.ready.yield()
@@ -295,8 +379,10 @@ final class GitHubJobDispatch {
     }
 
     /// The offer lives exactly as long as the idle connection. Only the acknowledgement commits it.
-    func offer(_ slot: Slot, pinned: Int?, deliver: @MainActor (PublicVMJob) async throws -> Void) async throws -> PublicVMJob {
-        // A fresh preflight on the same slot proves its last guest is gone even if its report was lost.
+    func offer(_ slot: Slot, pinned: Int?, native: NativeOffer? = nil,
+               prepare: (@MainActor @Sendable (Int) async throws -> RunnerTarget)? = nil,
+               deliver: @MainActor (GitHubRunnerJob) async throws -> Void) async throws -> GitHubRunnerJob {
+        // A new offer on the same slot proves its previous runner exited even if the report was lost.
         if let previous = active[slot], previous.delivered || previous.removal != nil {
             try await remove(slot, run: previous)
         }
@@ -304,23 +390,33 @@ final class GitHubJobDispatch {
         guard active[slot] == nil, !waiting.contains(where: { $0.slot == slot }) else { throw HostLinkError.rejected }
         guestErrors[slot] = nil
         let (stream, ready) = AsyncStream<Void>.makeStream()
-        waiting.append(.init(slot: slot, pinned: pinned, ready: ready))
+        waiting.append(.init(slot: slot, repositories: native?.repositories ?? pinned.map { [$0] },
+                             service: native?.service, ready: ready))
         schedule()
         for await _ in stream { break }
         waiting.removeAll { $0.slot == slot }
         guard let run = active[slot], let intake = run.intake else { throw CancellationError() }
         do {
             try Task.checkCancellation()
-            let job: PublicVMJob
+            let target: RunnerTarget
+            if let prepare {
+                target = try await prepare(intake.repository)
+                try Task.checkCancellation()
+            } else {
+                target = RunnerTarget(name: slot.name, workFolder: "_work")
+            }
+            let job: GitHubRunnerJob
             do {
+                if native != nil { _ = try await intake.authorize() }
+                try Task.checkCancellation()
                 // A disconnect during the POST must not discard the ID needed for DELETE.
                 let configuration = try await Task {
-                    try await intake.set.configuration(name: slot.name, workFolder: "_work")
+                    try await intake.set.configuration(name: target.name, workFolder: target.workFolder)
                 }.value
                 run.runner = configuration.runner.id
                 try Task.checkCancellation()
-                let policy = try await intake.authorize()
-                job = PublicVMJob(id: run.id, repositoryID: intake.repository, repository: intake.set.repository,
+                let policy = native == nil ? try await intake.authorize() : nil
+                job = GitHubRunnerJob(id: run.id, repositoryID: intake.repository, repository: intake.set.repository,
                                   runnerID: configuration.runner.id, jit: configuration.encodedJITConfig, policy: policy)
             } catch {
                 if !Task.isCancelled { intake.failure = error }
@@ -350,8 +446,9 @@ final class GitHubJobDispatch {
 
     func finish(_ slot: Slot, id: UUID, error: String?) async throws {
         guard let run = active[slot], run.id == id, run.delivered else { return }
-        run.record(.admissionEnded, slot: slot, outcome: error == nil ? .finished : .failed)
-        if let error { guestErrors[slot] = (run.repository, error) }
+        run.record(.admissionEnded, slot: slot, outcome: error == nil ? .finished : .failed,
+                   restoredTrace: intakes[run.repository]?.trace)
+        if workload == nil, let error { guestErrors[slot] = (run.repository, error) }
         try await remove(slot, run: run)
     }
 
@@ -376,7 +473,7 @@ final class GitHubJobDispatch {
                     throw failure
                 }
             }
-            // A VM can report its exit before GitHub reports completion. Don't provision from the old count.
+            // A Mac can report its exit before GitHub reports completion. Don't provision from the old count.
             if run.delivered, !run.completed, let intake = intakes[repository], (intake.assigned ?? 0) > 0 {
                 let poll = intake.lastPoll
                 do {
@@ -400,35 +497,53 @@ final class GitHubJobDispatch {
         }
     }
 
+    // Pairing removal can commit before the service has persisted the runner cleanup.
+    func discardUnpairedMacs(keeping members: Set<UUID>) {
+        for mac in Set(labels.keys).union(active.keys.map(\.mac)).subtracting(members) { unpair(mac) }
+    }
+
     func unpair(_ mac: UUID) {
+        do { try updateLabels([:], for: mac) }
+        catch { FileHandle.standardError.write(Data("Runner labels: \(error.localizedDescription)\n".utf8)) }
         guestErrors = guestErrors.filter { $0.key.mac != mac }
         for offer in waiting where offer.slot.mac == mac { offer.ready.finish() }
         waiting.removeAll { $0.slot.mac == mac }
         for (slot, run) in active where slot.mac == mac && run.delivered {
-            Task {
-                do { try await remove(slot, run: run) }
-                catch { FileHandle.standardError.write(Data("Runner cleanup: \(error.localizedDescription)\n".utf8)) }
-            }
+            Task { await cleanUp(slot, run: run) }
         }
     }
 }
 
 extension GitHubJobDispatch {
-    /// Read concurrently so a disconnected guest stops contributing capacity even when GitHub is idle.
+    /// Read concurrently so a disconnected Mac stops contributing capacity even when GitHub is idle.
     func transfer(
-        _ slot: Slot, pinned: Int?, reply: @escaping @Sendable (HostLinkReply) async throws -> Void,
+        _ slot: Slot, pinned: Int?, native: NativeOffer? = nil, reply: @escaping @Sendable (HostLinkReply) async throws -> Void,
         next: @escaping @Sendable () async throws -> HostLinkRequest, paired: @escaping @MainActor @Sendable () -> Bool
     ) async throws {
+        let (targets, prepared) = AsyncStream<RunnerTarget>.makeStream()
         let (receipts, received) = AsyncStream<UUID>.makeStream()
         try await withThrowingTaskGroup(of: Void.self) { group in
             group.addTask {
-                guard case .publicVMReceived(let id) = try await next() else { throw HostLinkError.unexpectedReply }
+                if native != nil {
+                    guard case .nativePrepared(let target) = try await next() else { throw HostLinkError.rejected }
+                    prepared.yield(target)
+                }
+                guard case .runnerReceived(let id) = try await next() else { throw HostLinkError.unexpectedReply }
                 received.yield(id)
             }
             group.addTask {
-                _ = try await self.offer(slot, pinned: pinned) { job in
+                let prepare: @MainActor @Sendable (Int) async throws -> RunnerTarget = { repository in
                     guard paired() else { throw HostLinkError.rejected }
-                    try await reply(.publicVMJob(job))
+                    try await reply(.prepareNative(repository))
+                    return try await HostLink.within(PairedMacs.changeTimeout) {
+                        var iterator = targets.makeAsyncIterator()
+                        guard let target = await iterator.next() else { throw HostLinkError.unexpectedReply }
+                        return target
+                    }
+                }
+                _ = try await self.offer(slot, pinned: pinned, native: native, prepare: native == nil ? nil : prepare) { job in
+                    guard paired() else { throw HostLinkError.rejected }
+                    try await reply(.runnerJob(job))
                     try await HostLink.within(HostLink.requestTimeout) {
                         var iterator = receipts.makeAsyncIterator()
                         guard await iterator.next() == job.id else { throw HostLinkError.unexpectedReply }

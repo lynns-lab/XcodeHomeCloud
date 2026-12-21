@@ -206,8 +206,8 @@ final class PublicRunnerControls {
         }
     }
 
-    func waitForJob(on wire: VMWire, at location: GitHubJobDispatch.Slot, manager: HostPairing?) async throws -> PublicVMJob? {
-        try await withThrowingTaskGroup(of: PublicVMJob?.self) { group in
+    func waitForJob(on wire: VMWire, at location: GitHubJobDispatch.Slot, manager: HostPairing?) async throws -> GitHubRunnerJob? {
+        try await withThrowingTaskGroup(of: GitHubRunnerJob?.self) { group in
             group.addTask { try await self.requestJob(at: location, manager: manager) }
             group.addTask {
                 try await self.waitUntilUnavailable(on: wire)
@@ -224,7 +224,7 @@ final class PublicRunnerControls {
         }
     }
 
-    private func requestJob(at location: GitHubJobDispatch.Slot, manager: HostPairing?) async throws -> PublicVMJob {
+    private func requestJob(at location: GitHubJobDispatch.Slot, manager: HostPairing?) async throws -> GitHubRunnerJob {
         let pinned = controls.pinnedRepositoryID
         while true {
             try controls.checkAdmission(slot: number)
@@ -233,9 +233,9 @@ final class PublicRunnerControls {
                 if let manager {
                     return try await HostLink.exchange(with: manager.managerEndpoint, key: manager.managerKey, identity: manager.id.uuidString) { link in
                         try await link.send(.publicVMReady(slot: location.number, repositoryID: pinned))
-                        guard case .publicVMJob(let job) = try await link.receive() else { throw HostLinkError.unexpectedReply }
+                        guard case .runnerJob(let job) = try await link.receive() else { throw HostLinkError.unexpectedReply }
                         try await self.claim(job.repositoryID, name: job.repository)
-                        try await link.send(.publicVMReceived(job.id))
+                        try await link.send(.runnerReceived(job.id))
                         guard case .completed = try await link.receive() else { throw HostLinkError.unexpectedReply }
                         return job
                     }
@@ -256,7 +256,7 @@ final class PublicRunnerControls {
         }
     }
 
-    func monitor(_ job: PublicVMJob, started: () -> Bool, observed: () -> Void) async throws {
+    func monitor(_ job: GitHubRunnerJob, started: () -> Bool, observed: () -> Void) async throws {
         var running = false
         defer { if !running && started() { observed() } }
         while true {
@@ -729,7 +729,7 @@ extension VMImage {
     }
 
     static func dispatchJob(
-        on wire: VMWire, job: PublicVMJob,
+        on wire: VMWire, job: GitHubRunnerJob,
         cacheWire: VMWire? = nil, openCache: @MainActor (Int) async -> CompilerJobSession? = { _ in nil },
         launched: () -> Void, monitor: @escaping @MainActor @Sendable () async throws -> Void,
         retire: @escaping @MainActor @Sendable () async throws -> Void

@@ -188,7 +188,7 @@ def fixture(root, name):
     (directory / '.runner').write_text(json.dumps({'agentId': zlib.crc32(name.encode()), 'agentName': name,
                                                         'gitHubUrl': 'https://github.com/fixture/Project', 'workFolder': str(work.resolve())}))
     (directory / '.xcode-home-runner-job.json').write_text(json.dumps({
-        'name': name + '-ci-fixture', 'repositoryID': zlib.crc32(name.encode()), 'labels': ['fixture']}))
+        'name': name + '-ci-fixture', 'repositoryID': zlib.crc32(name.encode()), 'labels': ['fixture'], 'managerIntake': True}))
     (directory / '.xcode-runner-host').touch()
     (directory / 'worker.py').write_text('''import json, os, signal, time
 from pathlib import Path
@@ -422,7 +422,7 @@ with tempfile.TemporaryDirectory(prefix='RunnerHost pause ') as temporary:
             (host_root/'paused').touch()
             (idle/'no-work').unlink()
             time.sleep(3)
-            assert not (idle/'acquired').exists() and alive(busy_pid)
+            assert not (idle/'provisioned').exists() and alive(busy_pid)
             os.kill(busy_pid, signal.SIGTERM)
             wait_for(lambda:not alive(busy_pid), 'The completed job did not exit')
             (host_root/'paused').unlink()
@@ -476,7 +476,7 @@ printf 'Fixture build selected %s\\n' "$DEVELOPER_DIR"''',
                 wait_for(lambda:(runner/'subscribed').exists(), 'Xcode runner did not connect')
                 routing = runner/'routing-labels'
                 assert not (developer/'unexpected-version-probe').exists()
-                assert json.loads(routing.read_text()) == registration['labels']
+                assert set(json.loads(routing.read_text())) == set(registration['labels'] + ['xcode-runnerkit-simulator'])
                 if remove_xcode == 'before-acquire':
                     (tools/'xcodebuild').unlink()
                     # Polling must keep the current labels until inventory sync or admission.
@@ -489,14 +489,14 @@ printf 'Fixture build selected %s\\n' "$DEVELOPER_DIR"''',
 
                     before = empty_polls()
                     wait_for(lambda: empty_polls() >= before + 2, 'The idle runner stopped polling')
-                    assert json.loads(routing.read_text()) == registration['labels']
+                    assert set(json.loads(routing.read_text())) == set(registration['labels'] + ['xcode-runnerkit-simulator'])
                 elif remove_xcode == 'during-jit':
                     (runner/'remove-xcode-at-jit').write_text(str(tools/'xcodebuild'))
                 (runner/'no-work').unlink()
                 if remove_xcode:
-                    wait_for(lambda:json.loads(routing.read_text()) == ['fixture'], 'Unavailable Xcode labels were retained')
+                    wait_for(lambda:json.loads(routing.read_text()) == ['fixture', 'xcode-runnerkit-simulator'], 'Unavailable Xcode labels were retained')
                     if remove_xcode == 'before-acquire':
-                        assert not (runner/'acquired').exists(), 'An offer for the unavailable Xcode was acquired'
+                        assert not (runner/'provisioned').exists(), 'A runner for the unavailable Xcode was provisioned'
                     else:
                         assert (runner/'removed-jit-runner').exists(), 'The unused JIT runner was retained'
                         assert not (runner/'pid.json').exists(), 'A worker started after Xcode disappeared during JIT setup'
@@ -536,19 +536,17 @@ printf 'Fixture build selected %s\\n' "$DEVELOPER_DIR"''',
                 stop_host(watched.process, runners)
                 watched.close()
 
-# With one direct build in the pool, a GitHub offer remains unacquired. Disconnecting drains an accepted job.
+# One direct build fills the pool. A disconnected manager must not stop an accepted job.
 with tempfile.TemporaryDirectory(prefix='RunnerHost admission ') as temporary:
     root = Path(temporary)
     home = root/'home'
     runners = home/'Library/XcodeRunnerKit/runners'
     runners.mkdir(parents=True)
     job = fixture(runners, 'github')
-    (job/'recover-offer').touch()
+    (job/'offer').touch()
     malformed = fixture(runners, 'damaged')
     (malformed/'.xcode-home-runner-job.json').write_text('{')
     (job/'expire-credentials').touch()
-    (job/'retry-poll').touch()
-    (job/'stale-demand').touch()
     host_root = home/'Library/Application Support/XcodeRunnerKit'
     pool = host_root/'Pool'
     timeline = host_root/'logs/github-job-timeline.jsonl'
@@ -567,66 +565,33 @@ with tempfile.TemporaryDirectory(prefix='RunnerHost admission ') as temporary:
         fcntl.flock(slot, fcntl.LOCK_EX)
         host = subprocess.Popen([executable, '--host', '--home-directory', str(home)], stdout=log, stderr=log)
         try:
-            wait_for(lambda:list(pool.glob('waiter-*.lock')), 'The GitHub offer did not reach the occupied pool')
-            wait_for(lambda:(job/'capacity-after-offer').exists(), 'The runner did not report capacity after the offer')
-            assert (job/'capacity-after-offer').read_text() == '0'
-            assert not (job/'provisioned').exists()
-            assert (job/'acknowledged').exists()
-            wait_for(lambda:any(record['event'] == 'poolSample' and record['workload'] == 'xcode-runnerkit-simulator'
-                                and record['pool'].get('activeSlots') == 1 and record['pool'].get('freeSlots') == 0
-                                for record in timeline_records()), 'The timeline did not sample the occupied slot')
-            stop_host(host, runners)
-            records = timeline_records()
-            offer = next(record for record in records if record['event'] == 'offerReceived')
-            assert offer['repositoryID'] == request_id and offer['runnerRequestID'] == request_id
-            assert offer['listener']['labels'] == ['fixture'] and offer['requestedLabels'] == ['fixture']
-            assert offer['workflowRunID'] == 47 and offer['queueTime'] == '2026-01-01T12:00:00.123Z'
-            assert offer['scaleSetAssignTime'] == '2026-01-01T12:01:00.000Z'
-            queued = next(record for record in records if record['event'] == 'admissionQueued')
-            assert queued['jobID'] == offer['jobID'] and queued['pollID'] == offer['pollID']
-            assert any(record['event'] == 'availableJobsLookupFailed' and record['httpStatus'] == 503
-                       and record['pollID'] == offer['pollID'] for record in records)
-            response = next(record for record in records if record['event'] == 'pollResponded' and record['pollID'] == offer['pollID'])
-            poll = next(record for record in records if record['event'] == 'pollSent' and record['pollID'] == response['pollID'])
-            assert poll['capacity'] == 0 and poll['capacityReason'] == 'notSelected'
-            assert poll['timestamp'] <= response['timestamp'] <= offer['timestamp']
-            assert offer['workload'] == 'xcode-runnerkit-simulator'
-            assert not any(record['event'] == 'slotAcquired' for record in records)
-
-            host = subprocess.Popen([executable, '--host', '--home-directory', str(home)], stdout=log, stderr=log)
-            wait_for(lambda:(job/'recovered-offer').exists(), 'An acknowledged offer was lost when the service restarted')
+            wait_for(lambda:any(record['event'] == 'pollSent' and record['capacity'] == 0
+                                for record in timeline_records()), 'Occupied slot was advertised to GitHub')
+            assert not list(pool.glob('waiter-*.lock'))
             assert not (job/'provisioned').exists()
             fcntl.flock(slot, fcntl.LOCK_UN)
             wait_for(lambda:(job/'pid.json').exists(), 'No job started after the slot opened')
-            wait_for(lambda:(job/'poll-recovered').exists(), 'The queue did not resume polling during worker startup')
-            wait_for(lambda:(job/'acknowledged-stale-demand').exists() and (job/'verified-demand').exists(),
-                     'The queue did not acknowledge the stale snapshot and recover current demand')
-            wait_for(lambda:any(record['event'] == 'jobStarted' and record.get('runnerRequestID') == request_id
+            wait_for(lambda:any(record['event'] == 'jobStarted' and record.get('runnerID') == request_id
                                 for record in timeline_records()), 'The timeline did not record the GitHub job start')
-            wait_for(lambda:any(record['event'] == 'pollSent' and record.get('capacityReason') == 'workerRunning'
-                                and record.get('capacity') == 0 for record in timeline_records()),
-                     'A running worker kept advertising its slot for the next assignment')
-            job_records = [record for record in timeline_records() if record.get('runnerRequestID') == request_id]
-            recovered = next(record for record in job_records if record.get('source') == 'availableJobsLookup')
-            assert recovered['listener']['sessionID'] != offer['listener']['sessionID']
-            assert recovered['jobID'] == offer['jobID'] and recovered['workflowRunID'] == 47
-            assert recovered['requestedLabels'] == ['fixture'] and recovered['queueTime'] == offer['queueTime']
-            milestones = ['admissionQueued', 'slotAcquired', 'githubAcquireStarted', 'githubAcquireFinished', 'runnerLaunched', 'jobStarted']
-            events = [record for record in job_records
-                      if record['listener'] == recovered['listener'] and record['event'] in milestones]
-            assert [record['event'] for record in events] == milestones, events
-            assert [record['timestamp'] for record in events] == sorted(record['timestamp'] for record in events)
-            assert events[3]['acquired'] is True and events[4]['runnerID'] == request_id
-            assert events[5]['runnerAssignTime'] == '2026-01-01T12:02:00.000Z'
+            assert (job/'acquired').exists() and (job/'acknowledged').exists()
+            records = [r for r in timeline_records() if r.get('repositoryID') == request_id]
+            offer = next(r for r in records if r['event'] == 'offerReceived')
+            assert offer['listener']['labels'] == ['fixture', 'xcode-runnerkit-simulator']
+            assert offer['requestedLabels'] == ['fixture'] and offer['workflowRunID'] == 47
+            poll = next(r for r in records if r['event'] == 'pollSent' and r['pollID'] == offer['pollID'])
+            assert poll['capacity'] == 1 and poll['workload'] == 'xcode-runnerkit-simulator'
+            milestones = ['slotAcquired', 'runnerDispatched', 'runnerLaunched']
+            events = [r for r in records if r['event'] in milestones]
+            assert [r['event'] for r in events] == milestones, events
+            assert len({r['dispatchID'] for r in events}) == 1
+            assert events[1]['runnerID'] == events[2]['runnerID'] == request_id
             recorded = timeline.read_text()
             assert not any(value in recorded for value in ('fixture job details', 'fixture/Project', str(job), 'renewed-queue'))
-            pid = json.loads((job/'sent-stale-demand').read_text())['pid']
-            assert json.loads((job/'pid.json').read_text())['pid'] == pid and alive(pid) and not (job/'stopping').exists()
+            pid = json.loads((job/'pid.json').read_text())['pid']
             (job/'no-work').touch()
             (home/'disconnected').touch()
             second = fixture(runners, 'next')
             (second/'unused-worker').touch()
-            (second/'assigned').touch()
             try:
                 fcntl.flock(slot, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
@@ -660,14 +625,13 @@ with tempfile.TemporaryDirectory(prefix='RunnerHost admission ') as temporary:
             unavailable = next(record for record in second_records if record['event'] == 'listenerUnavailable')
             assigned = next(record for record in second_records if record['event'] == 'assignmentReceived')
             completed = next(record for record in second_records if record['event'] == 'jobCompleted')
-            queued = next(record for record in second_records if record['event'] == 'admissionQueued')
+            dispatched = next(record for record in second_records if record['event'] == 'runnerDispatched')
             ended = next(record for record in second_records if record['event'] == 'admissionEnded')
             assert unavailable['listener']['name'] == assigned['listener']['name']
             assert assigned['runnerRequestID'] == completed['runnerRequestID'] == 0
-            assert assigned['jobID'] != completed['jobID']
+            assert assigned['jobID'] == completed['jobID'] == dispatched['jobID']
             assert completed['finishTime'] == '2026-01-01T12:03:00.000Z'
-            assert queued['source'] == 'assignment' and queued['jobID'] == ended['jobID'] == assigned['jobID']
-            assert queued['pollID'] == ended['pollID'] == assigned['pollID'] == completed['pollID']
+            assert dispatched['pollID'] == assigned['pollID'] and dispatched['dispatchID'] == ended['dispatchID']
         finally:
             stop_host(host, runners)
 
@@ -840,6 +804,7 @@ with tempfile.TemporaryDirectory(prefix='RunnerHost blocked pool ') as temporary
     runners.mkdir(parents=True)
     pool = host_root/'Pool'
     pool.mkdir(parents=True)
+    subprocess.run([cli, 'pool', 'configure', '--pool-directory', pool, '--maximum-concurrent-jobs', '1'], check=True, capture_output=True)
     ready = root/'pool-held'
     holder = subprocess.Popen([sys.executable, '-c', '''import fcntl, sys, time
 from pathlib import Path
@@ -861,7 +826,7 @@ with open(sys.argv[1], 'a+b') as coordinator:
                 wait_for(lambda:(first/'subscribed').exists(), 'Pool status wait prevented initial runner discovery')
                 second = fixture(runners, 'second')
                 wait_for(lambda:(second/'subscribed').exists(), 'Pool status wait prevented new runner discovery')
-                assert not (first/'acquired').exists() and not (second/'acquired').exists()
+                assert not (first/'provisioned').exists() and not (second/'provisioned').exists()
                 (first/'.xcode-runner-host').unlink()
                 host.send_signal(signal.SIGTERM)
                 assert host.wait(timeout=HANG_LIMIT) == 0
@@ -871,7 +836,7 @@ with open(sys.argv[1], 'a+b') as coordinator:
     finally:
         holder.terminate()
         holder.wait(timeout=HANG_LIMIT)
-    assert not (pool/'capacity').exists(), 'Reading service status configured an unused pool'
+    assert json.loads((pool/'configuration.json').read_text())['maximumConcurrentJobs'] == 1
 
 with tempfile.TemporaryDirectory(prefix='RunnerHost storage change ') as temporary:
     root = Path(temporary)

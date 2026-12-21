@@ -315,7 +315,7 @@ final class HostManagement {
                         } else {
                             try await reply(.activity(await settings.resourceHistory.samples(after: clock)))
                         }
-                    case .runnerAdmission, .retirePublicRunner, .publicRepositories, .publicVMReady, .publicVMReceived, .publicVMFinished, .publicRunnerReport, .fetchPackage, .packageData, .packageEnd, .compilerCache:
+                    case .nativeReport, .nativeReady, .nativePrepared, .nativeFinished, .retirePublicRunner, .publicRepositories, .publicVMReady, .runnerReceived, .publicVMFinished, .publicRunnerReport, .fetchPackage, .packageData, .packageEnd, .compilerCache:
                         try await reply(.refused("Use the manager’s package service."))
                     case .runnerSlots:
                         guard let settings = await self.settings else {

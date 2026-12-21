@@ -3,7 +3,7 @@ import Foundation
 import OSLog
 
 /// The routing label is part of the registration: GitHub must select the queue before sending a job.
-package enum RunnerWorkload: String, CaseIterable, Sendable {
+package enum RunnerWorkload: String, CaseIterable, Codable, Sendable {
     case simulator = "xcode-runnerkit-simulator"
     case macOS = "xcode-runnerkit-macos"
     case checks = "xcode-runnerkit-checks"
@@ -487,7 +487,7 @@ public struct HostExecutionPool: Sendable {
         }
     }
 
-    /// Keeps a request visible between dashboard retries or while a listener waits for GitHub.
+    /// Keeps a request visible between dashboard retries.
     /// Dropping the handle releases ownership. Admission and registration remove abandoned records.
     package struct WaitingJob: Sendable {
         fileprivate let waiter: Waiter
@@ -501,16 +501,6 @@ public struct HostExecutionPool: Sendable {
     package func enqueue(requestedAt: Date) async throws -> WaitingJob {
         let (waiter, ownership) = try await registerWaiter(requestedAt: requestedAt)
         return WaitingJob(waiter: waiter, ownership: ownership)
-    }
-
-    package func eligibleWaitingJobs() async throws -> Set<String> {
-        try await withCoordinator {
-            guard let configuration = try configuration() else { return [] }
-            let entries = try entryNames()
-            let free = try configuration.maximumConcurrentJobs - inspectSlots(in: entries).activeJobCount - (sharedVMJobs(configuration)?.count ?? 0)
-            guard free > 0 else { return [] }
-            return try Set(inspectWaiters(in: entries, removingAbandoned: true).prefix(free).map { $0.url.lastPathComponent })
-        }
     }
 
     package func reserve(_ job: WaitingJob) async throws -> Reservation? {
@@ -620,8 +610,7 @@ public struct HostExecutionPool: Sendable {
         }
     }
 
-    // Prefer keeping the lowest-numbered idle guests. An actual Simulator reservation,
-    // not a speculative GitHub discovery waiter, requests the handoff.
+    // A Simulator reservation requests the handoff. Prefer keeping the lowest-numbered idle guests.
     package func excessVMs() async throws -> [Int] {
         try await withCoordinator {
             guard let configuration = try configuration(), let jobs = try sharedVMJobs(configuration) else { return [] }

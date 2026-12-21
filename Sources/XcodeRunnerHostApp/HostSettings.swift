@@ -44,9 +44,10 @@ struct RunnerSettingsRow: Codable, Equatable, Identifiable, Sendable {
     let name: String
     let state: RunnerServiceState
     let configurationError: String?
-    // The offline bootstrap registration has a different name from the ephemeral job listener.
+    // The offline bootstrap registration has a different name from the ephemeral job runner.
     var jobName: String?
     var jobRepositoryID: Int?
+    var jobWorkload: String?
 
     var id: URL { directory }
 
@@ -289,6 +290,7 @@ struct HostSettingsReport: Codable, Equatable, Sendable {
     let environmentLabels: [String]?
     let runners: [RunnerSettingsRow]
     let runnerScanError: String?
+    let nativeListenerErrors: [String: [Int: String]]?
     let poolStatus: HostExecutionPool.Status?
     let hasLoadedPoolStatus: Bool
     let poolError: String?
@@ -335,6 +337,9 @@ struct HostSettingsReport: Codable, Equatable, Sendable {
         environmentLabels = settings.registeredEnvironmentLabels
         runners = settings.runners
         runnerScanError = settings.runnerScanError
+        var errors: [String: [Int: String]] = [:]
+        for (kind, jobs) in settings.github.native where !jobs.errors.isEmpty { errors[kind.rawValue] = jobs.errors }
+        nativeListenerErrors = errors.isEmpty ? nil : errors
         poolStatus = settings.poolStatus
         hasLoadedPoolStatus = settings.hasLoadedPoolStatus
         poolError = settings.poolError

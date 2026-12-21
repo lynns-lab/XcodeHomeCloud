@@ -351,7 +351,6 @@ final class OverviewModel: PaneSaving {
         if let error = github.errorMessage, error != errors {
             messages.append(!errors.isEmpty && error.hasSuffix("\n" + errors) ? String(error.dropLast(errors.count + 1)) : error)
         }
-        if scope == .privateRunners { messages.append(github.queueAccessWarning) }
         if needsPublicVM { messages.append("No public VMs configured") }
         var seen = Set<String>()
         return messages.compactMap { $0 }.filter { seen.insert($0).inserted }
