@@ -36,9 +36,16 @@ package struct AuditDelivery: Sendable, Codable {
     package let reports: [AuditObservation]
     package let pending: Int
     package let unreadable: Int
+
+    package init(reports: [AuditObservation], pending: Int, unreadable: Int) {
+        self.reports = reports
+        self.pending = pending
+        self.unreadable = unreadable
+    }
 }
 
 extension HostInstallation {
+    package var dashboardAuditQueue: AuditQueue { AuditQueue(hostRoot: hostRoot.appending(path: "DashboardAudit")) }
     package var auditQueue: AuditQueue { AuditQueue(hostRoot: hostRoot) }
 }
 

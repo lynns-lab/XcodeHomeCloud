@@ -33,7 +33,7 @@ package struct RepositoryEnvironmentRequest: Codable, Sendable {
         self.action = action
     }
 
-    static func normalized(_ name: String) throws -> String {
+    package static func normalized(_ name: String) throws -> String {
         guard name.wholeMatch(of: /[A-Za-z_][A-Za-z0-9_]*/) != nil else {
             throw HostSettingsError("Use letters, numbers and underscores. Start with a letter or underscore.")
         }

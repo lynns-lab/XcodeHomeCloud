@@ -6481,6 +6481,16 @@ struct HostPairingTests {
         try host.management.allowKeyAdministration(true, for: shown.id)
         let current = try await host.manageReleaseKeys(.list, from: shown.id)
         #expect(current.sync?.id == recovery.id)
+        guard case .audit(let page) = await host.answerAudit(.list(.init(category: "keys")), from: shown.id) else {
+            throw HostLinkError.unexpectedReply
+        }
+        let failed = try #require(page.events.first { $0.event == "keys.restore" && $0.outcome == "failed" })
+        let steps = page.events.filter { $0.operationID == failed.operationID }
+        #expect(steps.contains { $0.event == "keys.cloudRollback" && $0.outcome == "succeeded" })
+        #expect(steps.contains { $0.event == "keys.approvalRollback" && $0.outcome == "succeeded" })
+        #expect(steps.contains { $0.event == "keys.revokeAdministrator" && $0.details["dashboardID"] == shown.id.uuidString })
+        #expect(page.events.contains { $0.event == "keys.restore" && $0.outcome == "succeeded" })
+        await host.audit.flush()
     }
 
     @Test func dashboardRegistersAReleaseKeyWithoutReceivingPrivateMaterial() async throws {
@@ -6528,7 +6538,21 @@ struct HostPairingTests {
         _ = try await manager.releaseKeys(.edit(id: entry.id, revision: entry.revision, name: "Updated", replacement: nil))
         model.keychain.update(model.manager, visible: true, refresh: true)
         try await waitUntil { model.environmentTitle == "Updated" }
+        guard case .audit(let page) = await host.answerAudit(.list(.init(category: "keys")), from: shown.id) else {
+            throw HostLinkError.unexpectedReply
+        }
+        let added = try #require(page.events.first { $0.event == "keys.add" && $0.outcome == "succeeded" })
+        #expect(added.actor == shown.id.uuidString && added.details["keyID"] == entry.id.uuidString)
+        #expect(page.events.contains { $0.event == "keys.add" && $0.outcome == "refused" })
+        let history = String(decoding: try encoder.encode(page), as: UTF8.self)
+        #expect(!history.contains("TESTKEY") && !history.contains(key.pemRepresentation))
+        #expect(!history.contains(Data(key.pemRepresentation.utf8).base64EncodedString()))
         try host.management.allowKeyAdministration(false, for: shown.id)
+        guard case .audit(let hidden) = await host.answerAudit(.list(.init(operationID: added.operationID)), from: shown.id) else {
+            throw HostLinkError.unexpectedReply
+        }
+        #expect(hidden.events.isEmpty)
+        await host.audit.flush()
         await #expect(throws: (any Error).self) { try await model.manager.releaseKeys(.list) }
         await #expect(throws: (any Error).self) { try await model.manager.releaseKeys(.identities) }
         #expect(model.keychain.changeError != nil)
@@ -6730,6 +6754,23 @@ struct HostPairingTests {
         #expect(try await edit(.secret, .remove("API_KEY")).isEmpty)
         #expect(try await edit(.variable, .remove("REGION")).isEmpty)
         #expect(store.read() == nil)
+        guard case .audit(let audit) = await host.answerAudit(.list(.init(category: "secrets"))) else {
+            throw HostLinkError.unexpectedReply
+        }
+        let changes = audit.events.filter { $0.details["item"] == "API_KEY" }
+        #expect(Set(changes.compactMap { $0.details["action"] }) == ["create", "replace", "remove"])
+        #expect(changes.allSatisfy { $0.actor == granted.id.uuidString && $0.details["store"] == "manager" })
+        let access = audit.events.filter { $0.event == "secrets.values" }
+        #expect(access.contains { $0.outcome == "refused" })
+        let sent = access.filter { $0.outcome == "delivered" }
+        #expect(Set(sent.map(\.mac)) == ["manager", paired.id.uuidString])
+        for delivery in sent {
+            #expect(delivery.details["submissionID"] != nil)
+            #expect(access.contains { $0.operationID == delivery.operationID && $0.outcome == "requested" })
+        }
+        let events = String(decoding: try JSONEncoder().encode(audit), as: UTF8.self)
+        for marker in ["first-id", "last-id", "test-marker-451", "test-region", "shadow"] { #expect(!events.contains(marker)) }
+        await host.audit.flush()
         await worker.management.shutDown()
         await host.managedMacs.shutDown()
         await host.management.shutDown()
@@ -6781,13 +6822,24 @@ struct HostPairingTests {
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: tool.path)
         let repository = GitHubRepository(id: 101, fullName: "Owner/App", isPrivate: true, visibility: "private")
         var api = GitHubActionsEnvironment(repository: repository, environment: "Staging", executable: tool.path)
-        let model = OverviewModel(manager: .local(managedMac(at: directory)), pane: .environments)
+        let (host, _, shown, endpoint, _) = try await hostAndCheckout(at: directory)
+        let pairing = try pairedDashboard(host: shown)
+        let queue = HostInstallation(homeDirectory: directory.appending(path: "Client")).dashboardAuditQueue
+        pairing.dashboardAudit = queue
+        defer { await pairing.shutDown(); await host.management.shutDown() }
+        let model = OverviewModel(manager: .remote(pairing, shown), pane: .environments)
         let secrets = RepositoryEntriesModel(repository: repository, kind: .secret, github: api)
         secrets.refresh(using: model)
         try await waitUntil { secrets.loaded || secrets.error != nil }
         secrets.selection = try #require(secrets.entries.first?.name)
         try await secrets.change(.set("TOKEN", "fake $token\nsecond line", replacing: true), using: model)
         #expect(secrets.entries.first?.name == "TOKEN" && secrets.selection == nil)
+        let pending = try queue.delivery(for: shown.id)
+        #expect(pending.reports.count == 1)
+        #expect(!String(decoding: try JSONEncoder().encode(pending), as: UTF8.self).contains("fake $token"))
+        await pairing.checkStatus(of: shown.id, at: endpoint)
+        #expect(try queue.delivery(for: shown.id).pending == 0)
+        try await host.receiveActionsAudit(pending, from: try #require(host.management.dashboard(shown.id)))
 
         api.environment = nil
         let entries = RepositoryEntriesModel(repository: repository, kind: .variable, github: api)
@@ -6825,6 +6877,15 @@ struct HostPairingTests {
         let stale = GitHubActionsEnvironment(repository: GitHubRepository(id: 202, fullName: "Owner/App",
             isPrivate: true, visibility: "private"), executable: tool.path)
         await #expect(throws: HostSettingsError.self) { try await stale.list(.variable) }
+        guard case .audit(let page) = await host.answerAudit(.list(.init(category: "secrets"))) else {
+            throw HostLinkError.unexpectedReply
+        }
+        #expect(page.events.filter { $0.details["environment"] == "Staging" && $0.details["item"] == "TOKEN" }.count == 1)
+        #expect(page.events.allSatisfy { $0.actor == shown.id.uuidString && $0.source == "dashboard" })
+        let refresh = try #require(page.events.first { $0.event == "secrets.refresh" && $0.outcome == "failed" })
+        #expect(page.events.contains { $0.operationID == refresh.operationID && $0.outcome == "succeeded" })
+        #expect(!String(decoding: try JSONEncoder().encode(page), as: UTF8.self).contains("fake $token"))
+        await host.audit.flush()
     }
 
     @Test func dashboardJobsRunFromTheSelectedCheckoutAndKeepTheirLocalFiles() async throws {

@@ -44,6 +44,7 @@ final class RemoteOperations {
         var dispatching = false
         var firstRunnerIndex: Int?
         var environmentRepositoryID: Int?
+        var valueRequest: UUID?
         var authorizingHold: Hold?
 
         init(key: HostRun.ID) { self.key = key }
@@ -337,6 +338,7 @@ final class RemoteOperations {
         jobStorage: HostInstallation.Storage?, slot: (descriptor: Int32, reservation: HostExecutionPool.Reservation)? = nil,
         labels: [String] = [], workflowXcode: String? = nil, cacheRepositoryID: Int? = nil,
         localValues: RepositoryValues? = nil, activity: RunActivity? = nil,
+        valuesReceived: @MainActor () -> Void = {},
         next: @escaping @Sendable () async throws -> HostLinkRequest,
         reply: @escaping @Sendable (HostLinkReply) async throws -> Void
     ) async throws {
@@ -421,8 +423,10 @@ final class RemoteOperations {
                     throw HostLinkError.unexpectedReply
                 }
                 values = supplied
+                try await reply(.completed)
             } else {
                 values = localValues
+                if localValues != nil { valuesReceived() }
             }
             try await Self.receiveCheckout(into: checkout, archive: archive, storage: storage, next: receive)
         } catch let left as DashboardLeft {
@@ -1466,7 +1470,7 @@ extension HostSettingsModel {
                 send = { answer, _ in try await reply(answer) }
             }
             do {
-                try await dispatch(operation, from: dashboard, pending: request, activity: activity, includingManagedMacs: includingManagedMacs,
+                try await dispatch(operation, from: dashboard, pending: request, submission: run?.id.submission, activity: activity, includingManagedMacs: includingManagedMacs,
                                    estimates: estimates, allowRuntimeDownload: allowRuntimeDownload, next: next, reply: send)
                 if request == nil, let run { operations.history.interrupt(run.id) }
             } catch {
@@ -1485,7 +1489,7 @@ extension HostSettingsModel {
     }
 
     private func dispatch(
-        _ operation: RemoteOperation, from dashboard: HostPairing.ID, pending request: RemoteOperations.Pending?, activity: RunActivity,
+        _ operation: RemoteOperation, from dashboard: HostPairing.ID, pending request: RemoteOperations.Pending?, submission: UUID?, activity: RunActivity,
         includingManagedMacs: Bool, estimates: JobDurations.Estimates, allowRuntimeDownload: Bool,
         next: @escaping @Sendable () async throws -> HostLinkRequest,
         reply send: @escaping RunHistory.DispatchReply
@@ -1496,12 +1500,39 @@ extension HostSettingsModel {
         var busy = false
         var needsDownload = false
         var reasons: [String] = []
-        let operation = includingManagedMacs ? try preparingEnvironment(operation) : operation
-        if includingManagedMacs, let request {
-            if let original = request.environmentRepositoryID, operation.repositoryEnvironment?.id != original {
-                throw HostSettingsError("The selected repository changed while waiting for a runner.")
+        let valueID = request?.valueRequest ?? UUID()
+        let requested = operation.repositoryEnvironment
+        let valuesEvent: @MainActor @Sendable (String, Int?, UUID?, String?) -> Void = { outcome, repository, mac, reason in
+            guard let submission else { return }
+            var event = self.auditEvent("secrets.values", category: "secrets", requester: dashboard, mac: mac, outcome: outcome)
+            event.operationID = valueID.uuidString
+            event.details = ["submissionID": submission.uuidString]
+            event.repository = repository.map(String.init)
+            event.reason = reason
+            event.restricted = true
+            self.submitAudit(event)
+        }
+        let prepared: RemoteOperation
+        do {
+            prepared = includingManagedMacs ? try preparingEnvironment(operation) : operation
+            if includingManagedMacs, let request {
+                if let original = request.environmentRepositoryID, prepared.repositoryEnvironment?.id != original {
+                    throw HostSettingsError("The selected repository changed while waiting for a runner.")
+                }
+                request.environmentRepositoryID = prepared.repositoryEnvironment?.id
             }
-            request.environmentRepositoryID = operation.repositoryEnvironment?.id
+        } catch {
+            if includingManagedMacs, requested != nil || request?.valueRequest != nil {
+                if request?.valueRequest == nil { valuesEvent("requested", requested?.id, nil, nil) }
+                valuesEvent("refused", requested?.id, nil, "selectionUnavailable")
+            }
+            throw error
+        }
+        let operation = prepared
+        let repositoryID = operation.repositoryEnvironment?.id
+        if includingManagedMacs, requested != nil, request?.valueRequest == nil {
+            request?.valueRequest = valueID
+            valuesEvent("requested", repositoryID, nil, nil)
         }
         // Only a manager can supply an ID on the wire. A dashboard supplies the checkout's name.
         let cacheRepositoryID: Int?
@@ -1510,7 +1541,7 @@ extension HostSettingsModel {
         } else {
             cacheRepositoryID = await github.compilationCacheRepositoryID(for: operation.githubRepository)
         }
-        @MainActor @Sendable func loadValues() async throws -> RepositoryValues? {
+        @MainActor @Sendable func loadValues(on mac: UUID?) async throws -> RepositoryValues? {
             guard includingManagedMacs, operation.repositoryEnvironment != nil else { return nil }
             do {
                 let values = try await self.repositoryValues(for: operation)
@@ -1518,7 +1549,10 @@ extension HostSettingsModel {
                     throw HostSettingsError("The dashboard pairing changed.")
                 }
                 return values
-            } catch { throw HostSettingsError(error.localizedDescription) }
+            } catch {
+                valuesEvent("refused", repositoryID, mac, "accessNotVerified")
+                throw HostSettingsError(error.localizedDescription)
+            }
         }
         let peers = includingManagedMacs ? managedMacs.nativeMacs : []
         operations.forgetRemovedPeers(request, keeping: peers)
@@ -1554,7 +1588,7 @@ extension HostSettingsModel {
                         routed, to: mac, at: endpoint, allowRuntimeDownload: allowRuntimeDownload,
                         hold: request?.peers[mac.id], accept: { answer in
                             do {
-                                let values = try await loadValues()
+                                let values = try await loadValues(on: mac.id)
                                 guard values == nil || self.managedMacs.nativeMacs.contains(where: { $0.id == mac.id }) else {
                                     throw HostSettingsError("The selected runner is no longer paired.")
                                 }
@@ -1566,6 +1600,9 @@ extension HostSettingsModel {
                                 self.operations.releaseSubmission(request, on: mac.id)
                                 throw error
                             }
+                        }, delivery: { confirmed in
+                            valuesEvent(confirmed ? "delivered" : "unknown", repositoryID, mac.id,
+                                        confirmed ? nil : "receiptMissing")
                         }, next: next, reply: reply
                     )
                     return
@@ -1649,7 +1686,7 @@ extension HostSettingsModel {
                 defer { if let forwarded { runsFromManager[forwarded] = nil } }
                 do {
                     try await reservation.withDescriptor { descriptor in
-                        let values = try await loadValues()
+                        let values = try await loadValues(on: nil)
                         try await request?.checkWaiting()
                         guard await !self.isPaused else { throw HostAvailability.unavailable("Paused.") }
                         try await self.operations.run(operation, for: dashboard, workload: selected.workload,
@@ -1657,6 +1694,7 @@ extension HostSettingsModel {
                                                        slot: (descriptor, reservation),
                                                        labels: selected.labels, workflowXcode: selected.xcode,
                                                        cacheRepositoryID: cacheRepositoryID, localValues: values, activity: activity,
+                                                       valuesReceived: { valuesEvent("delivered", repositoryID, nil, nil) },
                                                        next: next, reply: { answer in
                             if let forwarded {
                                 switch answer {
@@ -1695,7 +1733,9 @@ extension RemoteOperations {
     nonisolated static func forward(
         _ operation: RemoteOperation, to mac: PairedMac, at endpoint: NWEndpoint, allowRuntimeDownload: Bool,
         hold: RemoteOperationClient.SubmissionHold?,
-        accept: @escaping @MainActor @Sendable (HostLinkReply) async throws -> RepositoryValues?, next: @escaping @Sendable () async throws -> HostLinkRequest,
+        accept: @escaping @MainActor @Sendable (HostLinkReply) async throws -> RepositoryValues?,
+        delivery: @escaping @MainActor @Sendable (Bool) -> Void,
+        next: @escaping @Sendable () async throws -> HostLinkRequest,
         reply: @escaping @Sendable (HostLinkReply) async throws -> Void
     ) async throws {
         let request: RemoteOperationRequest = operation.workflow != nil ? .workflow(operation, dispatch: false)
@@ -1706,7 +1746,16 @@ extension RemoteOperations {
                     try await accept(accepted)
                 }
                 guard let values else { throw HostLinkError.unexpectedReply }
-                try await worker.send(.operation(.repositoryValues(values)))
+                do {
+                    try await HostLink.within(HostLink.requestTimeout) {
+                        try await worker.send(.operation(.repositoryValues(values)))
+                        guard case .completed = try await worker.receive() else { throw HostLinkError.unexpectedReply }
+                    }
+                    await delivery(true)
+                } catch {
+                    await delivery(false)
+                    throw error
+                }
             } else {
                 _ = try await accept(accepted)
             }

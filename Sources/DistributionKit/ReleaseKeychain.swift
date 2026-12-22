@@ -241,6 +241,7 @@ package actor ReleaseKeychain {
                         resolve: @MainActor @Sendable (String) async throws -> SigningUser = { _ in
                             throw HostSettingsError("Connect GitHub on the manager.")
                         },
+                        committed: @Sendable ([ReleaseKey], [ReleaseKey]) -> Void = { _, _ in },
                         authorize: @MainActor @Sendable () throws -> [GitHubRepository]) async throws -> ReleaseKeyReport {
         try Task.checkCancellation()
         if case .identities = request {
@@ -374,6 +375,7 @@ package actor ReleaseKeychain {
         } catch where install != nil {
             throw HostSettingsError("The identity is installed, but registration failed. Select it from the manager’s Keychain to retry. \(error.localizedDescription)")
         }
+        committed(current.entries.map(\.key), entries.map(\.key))
         return ReleaseKeyReport(keys: entries.map(\.key), saved: saved, sync: sync, testedIdentity: testedIdentity)
     }
 

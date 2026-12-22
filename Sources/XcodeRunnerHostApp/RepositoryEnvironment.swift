@@ -1,6 +1,8 @@
 import DistributionKit
 import Foundation
 import SecretsManagerKit
+import Synchronization
+import XcodeRunnerHostSupport
 import XcodeRunnerHostProtocol
 
 extension HostSettingsModel {
@@ -20,13 +22,34 @@ extension HostSettingsModel {
     }
 
     func configureReleaseCloud(_ action: ReleaseCloudAction) async throws -> ReleaseKeyReport {
-        try requireLocalManager()
-        return try await releaseKeys.configureCloud(action, manager: management.name) {
-            try self.requireLocalManager()
-            switch action {
-            case .restore, .startNew: return try self.management.requireKeyReapproval()
-            case .enable, .refresh: return nil
+        try await AuditOperation.$current.withValue(.init()) {
+            let steps = Mutex<[ReleaseKeychain.RecoveryStep]>([])
+            var outcome = "refused"
+            defer {
+                for step in steps.withLock({ $0 }) {
+                    switch step {
+                    case .activated(let keys):
+                        recordChange("keys.activated", details: ["count": String(keys.count)], restricted: true)
+                        for key in keys { recordChange("keys.activatedKey", details: key.auditFields, restricted: true) }
+                    case .rolledBackCloud(let restored):
+                        recordChange("keys.cloudRollback", restored ? "succeeded" : "failed", restricted: true)
+                    }
+                }
+                recordChange(action.auditName, outcome, restricted: true)
             }
+            try requireLocalManager()
+            outcome = "failed"
+            let result = try await releaseKeys.configureCloud(action, manager: management.name, progress: { step in
+                steps.withLock { $0.append(step) }
+            }) {
+                try self.requireLocalManager()
+                switch action {
+                case .restore, .startNew: return try self.management.requireKeyReapproval()
+                case .enable, .refresh: return nil
+                }
+            }
+            outcome = "succeeded"
+            return result
         }
     }
 
@@ -39,22 +62,62 @@ extension HostSettingsModel {
                 throw HostSettingsError("Ask an administrator to allow this dashboard under Manager Keychain on the manager.")
             }
         }
-        try checkAccess()
-        return try await releaseKeys.answer(request, resolve: { login in
-            try await self.github.signingUser(login)
-        }) {
+        return try await AuditOperation.$current.withValue(.init(requester: dashboard)) {
+            let change = request.auditFields()
+            let saved = Mutex<[String: String]>([:])
+            var outcome = "refused"
+            defer {
+                if let change {
+                    var fields = change.fields
+                    fields["keyID"] = change.key?.uuidString
+                    fields.merge(saved.withLock { $0 }) { _, value in value }
+                    recordChange(change.event, outcome, details: fields, repository: change.repository, restricted: true)
+                }
+            }
             try checkAccess()
-            let report = self.github.report
-            guard report.configurationReadError == nil else { return [] }
-            return report.environmentRepositories(in: .privateRunners) + report.environmentRepositories(in: .publicRunners)
+            outcome = "failed"
+            let result = try await releaseKeys.answer(request, resolve: { login in
+                try await self.github.signingUser(login)
+            }, committed: { previous, current in
+                let id = change?.key ?? current.first(where: { key in !previous.contains { $0.id == key.id } })?.id
+                guard let id else { return }
+                let old = previous.first { $0.id == id }
+                let new = current.first { $0.id == id }
+                var fields = new?.auditFields ?? ["keyID": id.uuidString]
+                if let old {
+                    for (key, value) in old.auditFields where fields[key] != value { fields["before." + key] = value }
+                }
+                saved.withLock { $0 = fields }
+            }) {
+                do { try checkAccess() }
+                catch { outcome = "refused"; throw error }
+                let report = self.github.report
+                guard report.configurationReadError == nil else { return [] }
+                return report.environmentRepositories(in: .privateRunners) + report.environmentRepositories(in: .publicRunners)
+            }
+            outcome = "succeeded"
+            return result
         }
     }
 
-    func repositoryEntries(_ request: RepositoryEnvironmentRequest) throws -> [RepositoryEntry] {
+    func repositoryEntries(_ request: RepositoryEnvironmentRequest, from dashboard: UUID? = nil) throws -> [RepositoryEntry] {
+        var outcome = "refused"
+        defer {
+            if let fields = request.action.audit(kind: request.kind, store: "manager") {
+                var event = auditEvent("secrets.change", category: "secrets", requester: dashboard, outcome: outcome)
+                event.repository = String(request.repository.id)
+                event.details = fields
+                event.restricted = true
+                submitAudit(event)
+            }
+        }
         guard management.manager == nil, github.selectedPrivateRepository(request.repository.id) == request.repository else {
             throw HostSettingsError("Select this private repository on the manager first.")
         }
-        return try RepositoryEnvironment(store: repositoryStore(request.repository.id)).entries(of: request.kind, applying: request.action)
+        outcome = "failed"
+        let entries = try RepositoryEnvironment(store: repositoryStore(request.repository.id)).entries(of: request.kind, applying: request.action)
+        outcome = "succeeded"
+        return entries
     }
 
     private func environmentRepository(for operation: RemoteOperation) throws -> GitHubRepository {

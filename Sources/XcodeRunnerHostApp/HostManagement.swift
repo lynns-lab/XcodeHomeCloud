@@ -69,7 +69,15 @@ final class HostManagement {
     /// The Macs that show this Mac in their window. They change its settings and leave its runners to this Mac or
     /// its manager.
     private(set) var dashboards: [HostPairing] = []
-    private var keyAdministrators: [UUID: Data] = [:]
+    private var keyAdministrators: [UUID: Data] = [:] {
+        didSet {
+            guard hasReadPairings else { return }
+            for id in Set(oldValue.keys).union(keyAdministrators.keys) where oldValue[id] != keyAdministrators[id] {
+                settings?.recordKeyAccess(keyAdministrators[id] == nil ? "revokeAdministrator" : "grantAdministrator",
+                                          "succeeded", dashboard: id)
+            }
+        }
+    }
 
     func mayManageKeys(_ dashboard: HostPairing) -> Bool {
         guard let key = dashboard.key, !dashboard.needsPairing else { return false }
@@ -88,6 +96,8 @@ final class HostManagement {
         try store.write(JSONEncoder().encode(record))
         keyAdministrators = [:]
         return { [self] in
+            var outcome = "failed"
+            defer { settings?.recordChange("keys.approvalRollback", outcome, restricted: true) }
             var current = try recordForChange()
             let candidates = availableKeyAdministrators
             let unchanged = previous.filter { id, digest in
@@ -98,11 +108,18 @@ final class HostManagement {
             current.keyAdministrators = restored
             try store.write(JSONEncoder().encode(current))
             keyAdministrators = restored
+            outcome = unchanged.count == previous.count ? "succeeded" : "partial"
         }
     }
 
     // Local UI only. A new pairing or runner dashboard grant has a different ID.
     func allowKeyAdministration(_ allow: Bool, for id: UUID) throws {
+        var saved = false
+        defer {
+            if !saved {
+                settings?.recordKeyAccess(allow ? "grantAdministrator" : "revokeAdministrator", "failed", dashboard: id)
+            }
+        }
         try restorePairingsIfNeeded()
         let candidates = availableKeyAdministrators
         guard manager == nil, let key = candidates.first(where: { $0.id == id })?.key else {
@@ -114,6 +131,7 @@ final class HostManagement {
         record.keyAdministrators = approved
         try store.write(JSONEncoder().encode(record))
         keyAdministrators = approved
+        saved = true
     }
 
     private(set) var pairingWindow: PairingWindow?
@@ -285,6 +303,7 @@ final class HostManagement {
         guard started else { return }
         let current = manager == nil ? settings?.managedMacs.runnerDashboards ?? [] : []
         for (id, pairing) in grantedListeners where !current.contains(pairing) {
+            if mayManageKeys(pairing) { settings?.recordKeyAccess("administratorUnavailable", "succeeded", dashboard: id) }
             stopListening(to: id)
             grantedListeners[id] = nil
             settings?.managedMacsRelay.stopPairing(from: id)
@@ -369,7 +388,10 @@ final class HostManagement {
                         }
                     case .nativeReport, .nativeReady, .nativePrepared, .nativeFinished, .publicRepositories, .publicVMReady, .runnerReceived, .publicVMFinished, .publicRunnerReport, .fetchPackage, .packageData, .packageEnd, .compilerCache, .signingJob, .signingFrame:
                         try await reply(.refused("Use the manager’s package service."))
-                    case .deliverAudit: throw HostLinkError.rejected
+                    case .deliverAudit(let batch):
+                        guard role == .dashboard, let settings = await self.settings else { throw HostLinkError.rejected }
+                        try await settings.receiveActionsAudit(batch, from: pairing)
+                        try await reply(.completed)
                     case .runnerSlots:
                         guard let settings = await self.settings else {
                             try await reply(.refused("\(self.name) cannot report runner slots."))
@@ -505,7 +527,7 @@ final class HostManagement {
                             return
                         }
                         let answer: HostLinkReply
-                        do { answer = .repositoryEntries(try await settings.repositoryEntries(request)) }
+                        do { answer = .repositoryEntries(try await settings.repositoryEntries(request, from: pairing.id)) }
                         catch { answer = .refused(error.localizedDescription) }
                         try await reply(answer)
                     case .distribution(let request):

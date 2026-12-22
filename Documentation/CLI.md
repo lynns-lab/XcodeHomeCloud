@@ -57,6 +57,19 @@ Use `xcode-runner host audit list --category configuration --json` to find an `o
 
 Check each event’s outcome. A saved change can have a lost reply or a pending GitHub registration. The manager records pairing decisions, dashboard grants, runner availability, GitHub account and repository changes and registration results. Configuration events show approved fields under `details`. Path settings show selection state or the Xcode release. Shared settings report counts. Neither includes local paths or the values passed to a build.
 
+### Check repository access and release keys
+
+The manager and dashboards currently approved under Manager Keychain can read these events. Removing approval also hides earlier records from that dashboard.
+
+```sh
+xcode-runner host audit list --category secrets --repository 101 --json
+xcode-runner host audit list --category keys --since 7d --json
+```
+
+A `secrets.change` event identifies the item, operation, repository ID and store. The GitHub Actions editor reports edits made on its Mac and retries queued reports when it reconnects. A `secrets.refresh` failure can follow a successful edit. The `secrets.values` events link a request to the submission and show refusal, confirmed delivery or a missing receipt. They omit secret and variable values.
+
+Use `keys` events to check administrator changes, release key revisions, repository and account grants, recovery and rollback. Key IDs are local registry IDs. The log excludes credentials and key material.
+
 ### Run locally
 
 Add `--local` to use Xcode on the current Mac. To reuse compiled tests, run `build-for-testing` and `test-without-building` locally with the same `--derived-data` directory. A test run removes DerivedData it created and keeps the log and result bundle.
