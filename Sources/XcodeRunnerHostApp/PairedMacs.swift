@@ -1312,6 +1312,7 @@ final class PairedMacs: MacList {
                 showRemovalNotice(for: removed, named: mac.name)
             }
         } catch {
+            managingHost?.recordChange("pairing.runnerRemoved", "failed", mac: id, reason: "saveFailed")
             pairingMessage = ["Could not remove \(mac.name): \(error.localizedDescription)", notice].compactMap { $0 }.joined(separator: " ")
             settings[id]?.removalError = pairingMessage
         }
@@ -1402,7 +1403,9 @@ final class PairedMacs: MacList {
                 guard state.changeCount == changes else { return report }
                 if state.publicVM != nil { state.show(publicVM: nil) }
                 do {
-                    try await grantDashboard(to: current, generation: generation, installed: installed, owner: owner, link: link)
+                    try await AuditOperation.$current.withValue(.init(source: "system")) {
+                        try await grantDashboard(to: current, generation: generation, installed: installed, owner: owner, link: link)
+                    }
                     state.dashboardGrantError = nil
                 } catch {
                     if !Task.isCancelled { state.dashboardGrantError = "Could not grant dashboard access: \(error.localizedDescription)" }
@@ -1461,20 +1464,25 @@ final class PairedMacs: MacList {
 
     /// A save targets a paired Mac. Once discovery moves it, verify at the replacement address once.
     /// An acknowledgment survives a disconnect. Later discoveries retry any outstanding changes.
-    private func deliverJobOptions(to mac: PairedMac, at first: NWEndpoint) async throws {
-        do { _ = try await synchronizedSettings(of: mac, at: first) }
+    private func deliverJobOptions(to mac: PairedMac, at first: NWEndpoint) async throws -> HostSettingsReport {
+        do {
+            let saved = try await synchronizedSettings(of: mac, at: first)
+            if endpoints[mac.id] == first || endpoints[mac.id] == nil { return saved }
+        }
         catch {
             guard let current = endpoints[mac.id], current != first else { throw error }
         }
-        guard let replacement = endpoints[mac.id], replacement != first else { return }
-        _ = try await synchronizedSettings(of: mac, at: replacement)
+        guard let replacement = endpoints[mac.id] else { throw HostLinkError.unreachable("The Mac is offline.") }
+        let confirmed = try await synchronizedSettings(of: mac, at: replacement)
         if let current = endpoints[mac.id], current != replacement {
             throw HostLinkError.unreachable("\(mac.name)'s address changed again before its settings could be confirmed.")
         }
+        return confirmed
     }
 
     /// Disconnected runners receive the current settings when their regular status checks resume.
     func distributeJobOptions() async {
+        let expected = managingHost?.jobOptions?.enabledEntries
         for mac in macs {
             guard let endpoint = endpoints[mac.id] else {
                 if settings[mac.id]?.publicVM == nil {
@@ -1483,11 +1491,13 @@ final class PairedMacs: MacList {
                 continue
             }
             do {
-                try await deliverJobOptions(to: mac, at: endpoint)
-                managingHost?.recordChange("configuration.defaultsApplied", mac: mac.id)
+                let report = try await deliverJobOptions(to: mac, at: endpoint)
+                let outcome = report.jobOptions == expected ? "succeeded" : "superseded"
+                managingHost?.recordChange("configuration.defaultsApplied", outcome, mac: mac.id)
                 settings[mac.id]?.jobOptionsSyncError = nil
             } catch {
-                managingHost?.recordChange("configuration.defaultsApplied", "unknown", mac: mac.id)
+                let refused: Bool = if case .refused = error as? HostLinkError { true } else { false }
+                managingHost?.recordChange("configuration.defaultsApplied", refused ? "refused" : "unknown", mac: mac.id)
                 settings[mac.id]?.jobOptionsSyncError = error.localizedDescription
             }
         }
@@ -1659,6 +1669,9 @@ final class PairedMacs: MacList {
     /// Changes a Mac's settings for a dashboard, and shows the result in this manager's pane for the Mac as well.
     func relay(_ request: HostSettingsRequest, to id: HostPairing.ID) async throws -> HostSettingsReport {
         guard let mac = mac(id), let settings = settings[id] else {
+            if let field = request.auditedField {
+                managingHost?.recordChange("configuration." + field, "refused", mac: id, reason: "unpaired")
+            }
             throw HostLinkError.unreachable("The Mac is no longer paired.")
         }
         settings.beginChange()

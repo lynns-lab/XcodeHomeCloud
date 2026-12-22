@@ -775,9 +775,8 @@ final class GitHubHostSettings {
                     "after.count": String(row.registeredCount)
                 ], repository: row.id)
             }
-            runnerStatuses = statuses.filter { !$0.hasFinishedRemoval }
             let finished = Set(statuses.filter(\.hasFinishedRemoval).map(\.id))
-            for id in finished { management?.settings?.recordChange("github.registrationRemoved", repository: id) }
+            runnerStatuses = statuses.filter { !$0.hasFinishedRemoval }
             if configuration.unlinkedRepositories.contains(where: { finished.contains($0.id) }) {
                 try updateConfiguration { $0.unlinkedRepositories.removeAll { finished.contains($0.id) } }
             }
@@ -791,16 +790,20 @@ final class GitHubHostSettings {
 
     /// Reconciles one Mac's runners. A Mac without a job limit only removes the runners of unlinked repositories.
     private func reconcile(
-        _ provisioner: RunnerProvisioner, capacity: Int?, missingLimit: String,
+        _ provisioner: RunnerProvisioner, mac: UUID? = nil, capacity: Int?, missingLimit: String,
         repositories: [GitHubRepository], unlinked: [GitHubRepository], token: String
     ) async throws -> [RepositoryRunnerStatus] {
+        let removed: @MainActor @Sendable (Int, Int) -> Void = { [weak self] repository, runner in
+            self?.management?.settings?.recordChange("github.registrationRemoved", mac: mac,
+                                                     details: ["runnerID": String(runner)], repository: repository)
+        }
         let retained = savedRepositoryIDs.intersection(unlinked.map(\.id))
         guard let capacity else {
             let removals = unlinked.isEmpty
-                ? [] : try await provisioner.reconcile(repositories: [], unlinked: unlinked, retained: retained, capacity: 0, token: token)
+                ? [] : try await provisioner.reconcile(repositories: [], unlinked: unlinked, retained: retained, capacity: 0, token: token, removed: removed)
             return Self.unreconciled(repositories, unlinked: [], problem: .failed(missingLimit)) + removals
         }
-        return try await provisioner.reconcile(repositories: repositories, unlinked: unlinked, retained: retained, capacity: capacity, token: token)
+        return try await provisioner.reconcile(repositories: repositories, unlinked: unlinked, retained: retained, capacity: capacity, token: token, removed: removed)
     }
 
     /// Reconciles GitHub registrations on a managed runner using its job limit.
@@ -832,7 +835,7 @@ final class GitHubHostSettings {
         let provisioner = pairedProvisioners[mac.id] ?? RunnerProvisioner(mac: PairedRunnerMac(id: mac.id, macs: pairedMacs), client: client)
         pairedProvisioners[mac.id] = provisioner
         return try await reconcile(
-            provisioner, capacity: report.poolStatus?.configuration.maximumConcurrentJobs,
+            provisioner, mac: mac.id, capacity: report.poolStatus?.configuration.maximumConcurrentJobs,
             missingLimit: "Set Maximum concurrent jobs in its pane under Runners and choose Save to register runners.",
             repositories: repositories, unlinked: unlinked, token: token
         )

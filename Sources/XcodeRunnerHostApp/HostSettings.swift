@@ -660,7 +660,7 @@ final class HostSettingsModel {
             throw HostSettingsError("VM setup stopped. Refresh this Mac and try again.")
         }
         vmSetup = VMSetupStatus(step: "Starting setup")
-        if AuditOperation.current == nil { recordChange("configuration.prepareVM", "requested") }
+        if AuditOperation.current == nil { recordChange("configuration.prepareVM", "pending") }
     }
 
     var maximumVMCount = 0

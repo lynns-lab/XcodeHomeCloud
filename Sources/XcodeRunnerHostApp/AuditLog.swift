@@ -421,13 +421,13 @@ final class AuditLog {
 }
 
 extension HostSettingsModel {
-    func auditEvent(_ event: String, category: String, requester: UUID? = nil, source: String = "app",
+    func auditEvent(_ event: String, category: String, requester: UUID? = nil, source: String? = nil,
                     mac: UUID? = nil, outcome: String = "succeeded") -> AuditEvent {
         let context = AuditOperation.current
         let requester = requester ?? context?.requester
         return AuditEvent(operationID: (context?.id ?? UUID()).uuidString, actor: requester?.uuidString ?? "local",
                    actorName: requester.flatMap { management.dashboard($0)?.name },
-                   source: requester == nil ? (context?.source ?? source) : "dashboard", mac: mac?.uuidString ?? "manager",
+                   source: requester == nil ? (source ?? context?.source ?? "app") : "dashboard", mac: mac?.uuidString ?? "manager",
                    macName: mac == nil ? management.name : mac.flatMap { managedMacs.mac($0)?.name },
                    category: category, event: event, outcome: outcome)
     }

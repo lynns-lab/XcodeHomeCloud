@@ -26,7 +26,7 @@ struct AuditTrace: Encodable {
 
     var summary: Summary {
         let results = Set(events.map(\.outcome))
-        let outcome = ["failed", "refused", "unknown", "pending", "cancelled"].first(where: results.contains)
+        let outcome = ["failed", "refused", "unknown", "pending", "cancelled", "superseded"].first(where: results.contains)
             ?? events.last?.outcome ?? "unknown"
         return Summary(outcome: outcome, steps: events.count)
     }
@@ -65,7 +65,8 @@ extension HostSettingsModel {
             diff["before." + key] = previous[key]
             diff["after." + key] = current[key]
         }
-        recordChange("configuration." + field, outcome, mac: mac, details: diff)
+        let status = field == "prepareVM" && outcome == "succeeded" ? "pending" : outcome
+        recordChange("configuration." + field, status, mac: mac, details: diff)
     }
 
     func recordDelivery(_ delivery: Result<Void, any Error>) {
@@ -77,6 +78,11 @@ extension HostSettingsModel {
 }
 
 extension HostSettingsRequest {
+    var isChange: Bool {
+        if case .read = self { return false }
+        return true
+    }
+
     var auditedField: String? {
         switch self {
         case .configureRunner, .configureSharedRunner: "limits"

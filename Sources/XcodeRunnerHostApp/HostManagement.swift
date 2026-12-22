@@ -402,7 +402,7 @@ final class HostManagement {
                             // The change is saved, so what follows it does not depend on the reply arriving.
                             let delivery: Result<Void, any Error>
                             do { delivery = .success(try await reply(answer)) } catch { delivery = .failure(error) }
-                            if request.auditedField != nil { await settings.recordDelivery(delivery) }
+                            if request.isChange { await settings.recordDelivery(delivery) }
                             // The manager updates GitHub registrations after changing a runner’s limit or labels.
                             // For dashboard requests, this Mac handles the update as it would for a local edit.
                             await settings.finish(request, answeredWith: answer, registersRunners: role == .dashboard)
@@ -581,7 +581,9 @@ final class HostManagement {
                         try await reply(.refused("\(self.name) has no operation that this message belongs to."))
                     case .unpair:
                         if role == .dashboard, await !self.dashboards.contains(pairing) {
-                            return try await self.revokeGrant(authenticatedBy: pairing, reply: reply)
+                            return try await AuditOperation.$current.withValue(.init(requester: pairing.id)) {
+                                try await self.revokeGrant(authenticatedBy: pairing, reply: reply)
+                            }
                         }
                         // Replying after the pairing is removed keeps the other Mac from forgetting a Mac that still
                         // accepts it.
@@ -617,6 +619,7 @@ final class HostManagement {
         started = false
         grantedListeners = [:]
         let tasks = [pairingTask?.task].compactMap { $0 } + listeners.values
+        cancelPairing()
         pairingTask = nil
         listeners = [:]
         ports = [:]
@@ -708,6 +711,7 @@ final class HostManagement {
             ? "You did not allow \(request.requesterName) to manage this Mac."
             : "You did not allow \(request.requesterName) to show this Mac."
         pairingOutcome = (window.role, message)
+        settings?.recordChange("pairing.decision", "refused", operation: request.id)
         decide(request.id, .failure(PairingRefusal("\(name) did not allow the pairing.")))
     }
 
@@ -789,7 +793,7 @@ final class HostManagement {
         self.decision = nil
         switch result {
         case .success: settings?.recordChange("pairing.approved", operation: request)
-        case .failure(let error): settings?.recordChange("pairing.decision", error is CancellationError ? "cancelled" : "refused", operation: request)
+        case .failure: break
         }
         decision.continuation.resume(with: result)
     }
@@ -899,8 +903,9 @@ final class HostManagement {
         pairingTask?.task.cancel()
         pairingTask = nil
         guard let open = pairingWindow, open.id == window else { return }
-        if let prompt = open.request, prompt.isAllowed {
-            settings?.recordChange("pairing.incomplete", "failed", operation: prompt.id, reason: "confirmationIncomplete")
+        if let prompt = open.request {
+            settings?.recordChange("pairing.incomplete", prompt.isAllowed ? "failed" : "cancelled",
+                                   operation: prompt.id, reason: "confirmationIncomplete")
         }
         pairingWindow = nil
         endedPairing = EndedPairing(window: window, paired: nil)
