@@ -18,6 +18,7 @@ struct HostInstallationTests {
         let tool = root.appending(component: "xcodebuild")
         try #"""
         #!/bin/bash
+        [[ $name == project && $dir == source && $arg == option ]] || exit 2
         if [[ $XCODE_XCCONFIG_FILE == custom ]]; then
             [[ $# == 1 ]] || exit 1
             echo 'note: 1 hit / 1 cacheable task (100%)'
@@ -28,7 +29,7 @@ struct HostInstallationTests {
             [[ $* != *COMPILATION_CACHE_ENABLE_PLUGIN* && $* != *COMPILATION_CACHE_REMOTE_SERVICE_PATH* ]] || exit 1
             exit 0
         fi
-        if [[ $2 == COMPILATION_CACHE_CAS_PATH=custom ]]; then
+        if [[ $2 == "COMPILATION_CACHE_CAS_PATH = custom" ]]; then
             [[ $# == 2 && $(grep -c ENABLE_PLUGIN "$XCODE_XCCONFIG_FILE") == 0 ]] || exit 1
             exit 0
         fi
@@ -38,7 +39,8 @@ struct HostInstallationTests {
         """#.write(to: tool, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: tool.path)
         let job = try #require(GitHubBuildCache())
-        var environment = ["PATH": root.path + ":/usr/bin:/bin"]
+        var environment = ["PATH": root.path + ":/usr/bin:/bin", "name": "project", "dir": "source", "arg": "option",
+                           "SHELLOPTS": "errexit:nounset:pipefail"]
         job.configure(&environment, cache: root.appending(component: "My Cache"), socket: root.appending(component: "cache.sock"))
         func build(_ settings: [String] = []) throws -> (Int32, String) {
             let child = Process()
@@ -54,7 +56,7 @@ struct HostInstallationTests {
         }
         #expect(try build() == (0, "binary\0data\nnote: 0 hits / 2 cacheable tasks (0%)\n"))
         #expect(try build(["-xcconfig", "Custom.xcconfig"]) == (0, ""))
-        #expect(try build(["COMPILATION_CACHE_CAS_PATH=custom"]) == (0, ""))
+        #expect(try build(["COMPILATION_CACHE_CAS_PATH = custom"]) == (0, ""))
         environment["XCODE_XCCONFIG_FILE"] = "custom"
         #expect(try build() == (65, "note: 1 hit / 1 cacheable task (100%)\n"))
         #expect(job.usage() == CompilationCacheUsage(hits: 1, cacheableTasks: 3))

@@ -347,7 +347,10 @@ final class ActionDetails {
         while !Task.isCancelled, revision == attemptRevision {
             let reply: ActionSummary
             do { reply = try await fetch(requested) }
-            catch { reply = ActionSummary(logsUnavailable: true) }
+            catch let error as HostLinkError where error.isConnectionFailure && summary?.refresh != nil {
+                do { try await sleep(.seconds(30)) } catch { return }
+                continue
+            } catch { reply = ActionSummary(logsUnavailable: true) }
             guard !Task.isCancelled, revision == attemptRevision else { return }
             summary = reply
             guard let refresh = reply.refresh else { return }

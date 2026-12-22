@@ -138,95 +138,100 @@ package final class GitHubBuildCache: Sendable {
     // Use a synchronous pipeline so that even the last build has finished reporting
     // when the listener exits. Keep stdout, stderr and xcodebuild's status separate.
     private static let script = #"""
-    #!/bin/bash
-    dir=${0%/*}
-    name=${0##*/}
+    #!/bin/bash -p
+    # Ignore exported SHELLOPTS and startup files while forwarding the build.
+    xhr_dir=${0%/*}
+    xhr_name=${0##*/}
     # The CLI selects Xcode via DEVELOPER_DIR, even if PATH names another Xcode.
-    if [[ $name == cli-xcodebuild ]]; then
-        tool=/usr/bin/xcodebuild
+    if [[ $xhr_name == cli-xcodebuild ]]; then
+        xhr_tool=/usr/bin/xcodebuild
     else
-        search=:$PATH:
-        search=${search//":$dir:"/:}
-        search=${search#:}
-        tool=$(PATH=${search%:} type -P "$name")
-        if [[ -z $tool || $tool == "$0" ]]; then tool=/usr/bin/$name; fi
+        xhr_search=:$PATH:
+        xhr_search=${xhr_search//":$xhr_dir:"/:}
+        xhr_search=${xhr_search#:}
+        xhr_tool=$(PATH=${xhr_search%:} type -P "$xhr_name")
+        if [[ -z $xhr_tool || $xhr_tool == "$0" ]]; then xhr_tool=/usr/bin/$xhr_name; fi
     fi
-    if [[ $name == xcrun ]]; then
-        skip=false
-        for arg in "$@"; do
-            if $skip; then skip=false; continue; fi
-            case "$arg" in
-                --sdk|-sdk|--toolchain|-toolchain) skip=true ;;
-                --find|-find|-f) exec "$tool" "$@" ;;
+    if [[ $xhr_name == xcrun ]]; then
+        xhr_skip=false
+        for xhr_arg in "$@"; do
+            if $xhr_skip; then xhr_skip=false; continue; fi
+            case "$xhr_arg" in
+                --sdk|-sdk|--toolchain|-toolchain) xhr_skip=true ;;
+                --find|-find|-f) exec "$xhr_tool" "$@" ;;
                 -*) ;;
                 xcodebuild) break ;;
-                *) exec "$tool" "$@" ;;
+                *) exec "$xhr_tool" "$@" ;;
             esac
         done
-        [[ $arg == xcodebuild ]] || exec "$tool" "$@"
+        [[ $xhr_arg == xcodebuild ]] || exec "$xhr_tool" "$@"
     fi
-    prev=
-    bundle=
-    quiet=false
-    customCache=false
-    customPlugin=
-    for arg in "$@"; do
-        if [[ $prev == -resultBundlePath ]]; then bundle=$arg; fi
-        case "$arg" in
+    xhr_prev=
+    xhr_bundle=
+    xhr_quiet=false
+    xhr_customCache=false
+    xhr_customPlugin=
+    for xhr_arg in "$@"; do
+        if [[ $xhr_prev == -resultBundlePath ]]; then xhr_bundle=$xhr_arg; fi
+        case "$xhr_arg" in
             -version|-help|-list|-showBuildSettings|-showBuildSettingsForIndex|-showdestinations|-showTestPlans|-showsdks|\
             -export*|-import*|-resolvePackageDependencies|-create-xcframework|-download*|-checkFirstLaunchStatus|-runFirstLaunch|-license)
-                exec "$tool" "$@" ;;
-            -quiet|-json) quiet=true ;;
-            COMPILATION_CACHE_CAS_PATH=*) customCache=true ;;
+                exec "$xhr_tool" "$@" ;;
+            -quiet|-json) xhr_quiet=true ;;
             # A configuration file can redirect the CAS, including through nested
             # includes. Let it opt in to the plugin for that directory itself.
-            -xcconfig) customPlugin=yes ;;
-            COMPILATION_CACHE_ENABLE_PLUGIN=*|COMPILATION_CACHE_REMOTE_SERVICE_PATH=*|COMPILATION_CACHE_PLUGIN_PATH=*)
-                customPlugin=yes ;;
+            -xcconfig) xhr_customPlugin=yes ;;
+            *=*)
+                xhr_key=${xhr_arg%%=*}
+                case "${xhr_key//[[:blank:]]/}" in
+                    COMPILATION_CACHE_CAS_PATH) xhr_customCache=true ;;
+                    COMPILATION_CACHE_ENABLE_PLUGIN|COMPILATION_CACHE_REMOTE_SERVICE_PATH|COMPILATION_CACHE_PLUGIN_PATH)
+                        xhr_customPlugin=yes ;;
+                esac ;;
         esac
-        prev=$arg
+        xhr_prev=$xhr_arg
     done
     # Xcode supplies its own CAS path even when the project leaves it unset.
     # A workflow's custom configuration or explicit CAS selection takes priority.
-    if ! $customCache && [[ $XCODE_XCCONFIG_FILE == "$dir/Defaults.xcconfig" && -n $XCODE_RUNNER_JOB_CAS ]]; then
+    if ! $xhr_customCache && [[ $XCODE_XCCONFIG_FILE == "$xhr_dir/Defaults.xcconfig" && -n $XCODE_RUNNER_JOB_CAS ]]; then
         set -- "$@" "COMPILATION_CACHE_CAS_PATH=$XCODE_RUNNER_JOB_CAS"
-        if [[ -n $XCODE_RUNNER_CACHE_SOCKET && -z $customPlugin ]]; then
+        if [[ -n $XCODE_RUNNER_CACHE_SOCKET && -z $xhr_customPlugin ]]; then
             set -- "$@" COMPILATION_CACHE_ENABLE_PLUGIN=YES "COMPILATION_CACHE_REMOTE_SERVICE_PATH=$XCODE_RUNNER_CACHE_SOCKET"
         fi
     fi
-    if $quiet && [[ -n $bundle && -e $bundle ]]; then exec "$tool" "$@"; fi
-    scratch=$(/usr/bin/mktemp -d "$dir/build.XXXXXXXX") || exec "$tool" "$@"
-    trap '/bin/rm -rf "$scratch"' EXIT
+    if $xhr_quiet && [[ -n $xhr_bundle && -e $xhr_bundle ]]; then exec "$xhr_tool" "$@"; fi
+    xhr_scratch=$(/usr/bin/mktemp -d "$xhr_dir/build.XXXXXXXX") || exec "$xhr_tool" "$@"
+    trap '/bin/rm -rf "$xhr_scratch"' EXIT
     # Keep the PID of the build itself. Waiting on a foreground pipeline would
     # defer a signal sent only to this script until xcodebuild had already exited.
-    /usr/bin/mkfifo "$scratch/output" || exec "$tool" "$@"
-    if ! $quiet; then
+    /usr/bin/mkfifo "$xhr_scratch/output" || exec "$xhr_tool" "$@"
+    if ! $xhr_quiet; then
         {
-            /usr/bin/tee /dev/fd/3 < "$scratch/output" |
-                LC_ALL=C /usr/bin/grep -aE '^note: [0-9]+ hits? / [0-9]+ cacheable tasks? \([0-9]+%\)$' >> "$dir/notes"
+            /usr/bin/tee /dev/fd/3 < "$xhr_scratch/output" |
+                LC_ALL=C /usr/bin/grep -aE '^note: [0-9]+ hits? / [0-9]+ cacheable tasks? \([0-9]+%\)$' >> "$xhr_dir/notes"
         } 3>&1 &
-    elif [[ -z $bundle ]]; then
-        bundle=$scratch/Build.xcresult
-        set -- "$@" -resultBundlePath "$bundle"
-        /usr/bin/sed '1{/^Writing result bundle at path:$/ {N;N;d;};}' < "$scratch/output" &
+    elif [[ -z $xhr_bundle ]]; then
+        xhr_bundle=$xhr_scratch/Build.xcresult
+        set -- "$@" -resultBundlePath "$xhr_bundle"
+        /usr/bin/sed '1{/^Writing result bundle at path:$/ {N;N;d;};}' < "$xhr_scratch/output" &
     else
-        /bin/cat < "$scratch/output" &
+        /bin/cat < "$xhr_scratch/output" &
     fi
-    reader=$!
-    "$tool" "$@" <&0 > "$scratch/output" &
-    pid=$!
-    cancelled=false
-    trap 'cancelled=true; kill -TERM "$pid" 2>/dev/null' TERM INT HUP
-    wait "$pid"
-    status=$?
-    if $cancelled; then wait "$pid"; fi
+    xhr_reader=$!
+    "$xhr_tool" "$@" <&0 > "$xhr_scratch/output" &
+    xhr_pid=$!
+    xhr_cancelled=false
+    trap 'xhr_cancelled=true; kill -TERM "$xhr_pid" 2>/dev/null' TERM INT HUP
+    wait "$xhr_pid"
+    xhr_status=$?
+    if $xhr_cancelled; then wait "$xhr_pid"; fi
     trap - TERM INT HUP
-    wait "$reader"
-    if $quiet && [[ -d $bundle ]] && ! $cancelled; then
-        /usr/bin/xcrun xcresulttool get log --type build --path "$bundle" |
-            /usr/bin/sed -nE 's/^[[:space:]]*"emittedOutput" : "(note: [0-9]+ hits? \/ [0-9]+ cacheable tasks? \([0-9]+%\))\\n",?$/\1/p' >> "$dir/notes"
+    wait "$xhr_reader"
+    if $xhr_quiet && [[ -d $xhr_bundle ]] && ! $xhr_cancelled; then
+        /usr/bin/xcrun xcresulttool get log --type build --path "$xhr_bundle" |
+            /usr/bin/sed -nE 's/^[[:space:]]*"emittedOutput" : "(note: [0-9]+ hits? \/ [0-9]+ cacheable tasks? \([0-9]+%\))\\n",?$/\1/p' >> "$xhr_dir/notes"
     fi
-    exit "$status"
+    exit "$xhr_status"
     """#
 }
 

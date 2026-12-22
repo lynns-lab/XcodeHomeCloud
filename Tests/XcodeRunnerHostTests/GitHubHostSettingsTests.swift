@@ -789,7 +789,13 @@ struct GitHubHostSettingsTests {
         await details.watch(attempt: 2) { _ in await model.actions(in: 1, attempt: .init(run: 42, number: 2)) }
         let usage = try #require(CompilationCacheUsage(hits: 4, cacheableTasks: 5))
         var checkedLogs = false
+        var disconnected = false
         await details.loadSummary(for: action(42, attempt: 2, conclusion: "success"), sleep: { _ in }) { request in
+            if checkedLogs && !disconnected {
+                disconnected = true
+                throw HostLinkError.timedOut
+            }
+            if disconnected { #expect(details.summary?.artifacts == 0) }
             guard case .actionSummary(let summary) = await model.actionSummary(in: 1, attempt: request) else {
                 throw HostLinkError.unexpectedReply
             }
