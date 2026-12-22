@@ -228,6 +228,7 @@ package final class DistributionManager {
     @ObservationIgnored private var offers: [UUID: (ArchivePlan, Date)] = [:]
     @ObservationIgnored private var starting: [UUID: (plan: UUID, dashboard: UUID)] = [:]
     private let service: any DistributionService
+    private let audit: @MainActor (DistributionEvent) -> Void
 
     /// A start still needs its dashboard while the manager checks the commit and build number.
     package func preparingArchiveCount(for dashboard: UUID? = nil) -> Int {
@@ -243,14 +244,29 @@ package final class DistributionManager {
         return active.dashboard
     }
 
-    package init(root: URL, service: any DistributionService) {
+    package init(root: URL, service: any DistributionService, audit: @escaping @MainActor (DistributionEvent) -> Void = { _ in }) {
+        self.audit = audit
         self.root = root
         self.artifacts = ArtifactStore(directory: root)
         self.service = service
         do {
             var state = try JSONDecoder().decode(DistributionLedger.self, from: Data(contentsOf: file))
-            for index in state.runs.indices { state.runs[index].recover() }
+            var recovered = false
+            for index in state.runs.indices {
+                let original = state.runs[index].stage
+                state.runs[index].recover()
+                if original != state.runs[index].stage {
+                    if original == .preparing { state.runs[index].attempts += 1 }
+                    let run = state.runs[index]
+                    audit(.init("recovery", run.auditOutcome, dashboard: nil, run: run, reason: "managerRestart"))
+                    recovered = true
+                }
+            }
             ledger = state
+            if recovered {
+                do { try save(state) }
+                catch { warning = "Could not save recovered distribution stages. \(error.localizedDescription)" }
+            }
         } catch CocoaError.fileReadNoSuchFile {
         } catch {
             readFailure = "Could not read distribution history. The original file is unchanged. \(error.localizedDescription)"
@@ -266,6 +282,14 @@ package final class DistributionManager {
     }
 
     package func apply(_ proposed: SigningEnvironment, update: SigningUpdate, settings: any DistributionHost, dashboard: UUID? = nil) async throws {
+        var outcome = "failed"
+        defer {
+            var details: [String: String] = [:]
+            if outcome == "succeeded" {
+                details["environmentRevision"] = ledger.environments.first { $0.id == proposed.id }?.revision.uuidString
+            }
+            audit(.init("saveEnvironment", outcome, dashboard: dashboard, repository: proposed.id, details: details))
+        }
         guard settings.canDistribute(proposed) else { throw HostSettingsError("Save a verified private repository first.") }
         let old = ledger.environments.first { $0.id == proposed.id }
         guard old == nil || old?.revision == proposed.revision else { throw HostSettingsError("Reload the updated environment.") }
@@ -284,6 +308,7 @@ package final class DistributionManager {
                 try store.write(JSONEncoder().encode(StoreCredentials(app: entry.appID, key: entry.keyID, issuer: issuer, pem: pem)))
             }
             try configure(entry)
+            outcome = "succeeded"
         } catch {
             let message = "\(error.localizedDescription) Check for imported identities and profiles on the manager."
             if update.apiKey != nil {
@@ -295,12 +320,14 @@ package final class DistributionManager {
         }
     }
 
-    package func remove(_ entry: SigningEnvironment) throws {
+    package func remove(_ entry: SigningEnvironment, dashboard: UUID? = nil) throws {
+        var outcome = "failed"
+        defer { audit(.init("removeEnvironment", outcome, dashboard: dashboard, repository: entry.id)) }
         guard try ledger.environment(entry.id).revision == entry.revision else { throw HostSettingsError("Refresh the environment.") }
         let store = StoreCredentials.store(for: entry.id, root: root.deletingLastPathComponent())
         let backup = try store.read()
         try store.remove()
-        do { try configure(entry, remove: true) }
+        do { try configure(entry, remove: true); outcome = "succeeded" }
         catch {
             let original = error
             if let backup {
@@ -324,11 +351,34 @@ package final class DistributionManager {
         try save(next)
     }
 
-    private func store(_ run: DistributionRun) throws {
+    private func store(_ run: DistributionRun, dashboard: UUID? = nil, runner: UUID? = nil,
+                       checkingStatus: Bool = false) throws {
+        let previous = ledger.runs.first { $0.id == run.id }
+        let actor = dashboard ?? active?.dashboard
         var next = ledger
         if let i = next.runs.firstIndex(where: { $0.id == run.id }) { next.runs[i] = run }
         else { next.runs.insert(run, at: 0) }
-        try save(next)
+        do { try save(next) }
+        catch {
+            audit(.init("saveProgress", "failed", dashboard: actor, run: run, reason: "ledgerWriteFailed"))
+            throw error
+        }
+        guard !checkingStatus else { return }
+        let action: String
+        if run.stage == .building, run.runner != nil { action = "runnerSelected" }
+        else if previous?.stage == run.stage { return }
+        else if run.stage == .building { action = "archive" }
+        else if run.stage == .preparing { action = "prepareUpload" }
+        else if run.stage == .sending { action = "transfer" }
+        else if run.stage == .processing { action = "uploadConfirmed" }
+        else { action = "stage" }
+        let reason: String? = switch run.stage {
+        case .failed: "beforeTransfer"
+        case .unknown: "transferUnconfirmed"
+        case .buildFailed: "archiveFailed"
+        default: nil
+        }
+        audit(.init(action, run.auditOutcome, dashboard: actor, run: run, runner: runner, reason: reason))
     }
 
     private func requireDashboard(_ id: UUID, settings: any DistributionHost) throws {
@@ -356,8 +406,9 @@ package final class DistributionManager {
         case .remove(let repository, let revision):
             let env = try ledger.environment(repository)
             guard env.revision == revision else { throw HostSettingsError("Refresh the environment before removing it.") }
-            try remove(env)
+            try remove(env, dashboard: id)
         case .prepare(let repository):
+            defer { audit(.init("plan", offer == nil ? "failed" : "succeeded", dashboard: id, plan: offer, repository: repository)) }
             let env = try ledger.environment(repository)
             try authorize(env, operatorID: id, settings: settings)
             let commit = try await settings.releaseCommit(env)
@@ -367,7 +418,15 @@ package final class DistributionManager {
             offers[id] = (plan, Date())
             offer = plan
         case .start(let plan):
-            if ledger.runs.contains(where: { $0.id == plan.id && $0.operatorID == id }) { break }
+            var accepted = false
+            defer {
+                if !accepted {
+                    let known = offers[id]?.0
+                    audit(.init("archive", "refused", dashboard: id, plan: known?.id == plan.id ? known : nil,
+                                repository: plan.environment.id, reason: "startRejected"))
+                }
+            }
+            if ledger.runs.contains(where: { $0.id == plan.id && $0.operatorID == id }) { accepted = true; break }
             guard let (proposal, date) = offers[id], Date().timeIntervalSince(date) < 900 else {
                 throw HostSettingsError("Prepare the archive again to confirm the current commit and build number.")
             }
@@ -389,13 +448,21 @@ package final class DistributionManager {
                 }
                 return DistributionRun(plan: plan, operatorID: id, waitingReasons: [])
             }
+            accepted = true
             offers[id] = nil
         case .cancel(let runID):
-            try await cancel(runID, settings: settings)
+            try await cancel(runID, settings: settings, dashboard: id)
             try requireDashboard(id, settings: settings)
         case .output(let runID):
             return DistributionReport(environments: [], runs: [], output: try output(for: runID, settings: settings))
         case .upload(let runID, let mode):
+            var accepted = false
+            defer {
+                if !accepted {
+                    audit(.init("upload", "refused", dashboard: id, run: ledger.runs.first { $0.id == runID },
+                                reason: "uploadRejected", details: ["requestedDelivery": mode.rawValue]))
+                }
+            }
             guard var run = ledger.runs.first(where: { $0.id == runID }), run.canUpload,
                   mode != .archive, run.expires > Date(), run.stage == .archived || mode == run.plan.delivery else {
                 throw HostSettingsError("This archive is no longer eligible for upload. Refresh Runs.")
@@ -407,6 +474,7 @@ package final class DistributionManager {
             run.cancelled = nil
             run.message = nil
             try await begin(settings: settings, dashboard: id) { run }
+            accepted = true
         case .check(let runID):
             guard let run = ledger.runs.first(where: { $0.id == runID }), run.stage.checksApple else {
                 throw HostSettingsError("This build does not need a status check.")
@@ -414,7 +482,7 @@ package final class DistributionManager {
             let current = try ledger.environment(run.plan.environment.id)
             try authorize(current, operatorID: id, settings: settings)
             _ = try run.resumed(with: current, forUpload: false)
-            await check(run)
+            await check(run, dashboard: id)
         }
         let visible = ledger.environments.filter { settings.hasPrivateRepository($0.id) }
         return DistributionReport(environments: visible, runs: ledger.history(for: Set(visible.map(\.id))),
@@ -434,10 +502,16 @@ package final class DistributionManager {
         return text
     }
 
-    package func cancel(_ id: UUID, settings: any DistributionHost) async throws {
+    package func cancel(_ id: UUID, settings: any DistributionHost, dashboard: UUID? = nil) async throws {
+        var accepted = false
+        defer {
+            audit(.init("cancel", accepted ? "succeeded" : "refused", dashboard: dashboard,
+                        run: ledger.runs.first { $0.id == id }))
+        }
         guard let active, active.id == id, let run = history(settings: settings).first(where: { $0.id == id }), run.canCancel else {
             throw HostSettingsError("This archive can no longer be cancelled. Refresh Runs.")
         }
+        accepted = true
         cancelling = true
         active.task.cancel()
         await active.task.value
@@ -452,7 +526,7 @@ package final class DistributionManager {
             guard active == nil, settings.isRunning else {
                 throw HostSettingsError("The release runner is busy or unavailable. Try again when it is ready.")
             }
-            try store(run)
+            try store(run, dashboard: dashboard)
         } catch {
             endActivity()
             throw error
@@ -494,9 +568,10 @@ package final class DistributionManager {
                     case .waiting(let reasons):
                         guard reasons != run.waitingReasons else { return }
                         run.waitingReasons = reasons
-                    case .building(let runner):
+                    case .building(let runner, let id):
                         run.waitingReasons = nil
                         run.runner = runner
+                        return try self.store(run, runner: id)
                     }
                     try self.store(run)
                 }
@@ -559,13 +634,15 @@ package final class DistributionManager {
             run.stage = .unknown
         }
         try store(run)
-        await check(run)
+        await check(run, dashboard: active?.dashboard)
     }
 
-    func check(_ run: DistributionRun) async {
+    func check(_ run: DistributionRun, dashboard: UUID? = nil) async {
         guard checking.insert(run.id).inserted else { return }
         defer { checking.remove(run.id) }
         var next = run
+        var outcome = "pending"
+        var reason: String? = "notVisibleYet"
         do {
             let current = try ledger.environment(run.plan.environment.id)
             let plan = try run.resumed(with: current, forUpload: false)
@@ -576,10 +653,19 @@ package final class DistributionManager {
                 next.appleID = result.id
                 next.stage = result.stage
                 next.message = result.message
+                outcome = next.auditOutcome
+                reason = nil
             }
-        } catch { next.message = "Could not check App Store Connect. \(error.localizedDescription)" }
+        } catch {
+            outcome = "failed"
+            reason = "statusUnavailable"
+            next.message = "Could not check App Store Connect. \(error.localizedDescription)"
+        }
         if let latest = ledger.runs.first(where: { $0.id == run.id }), latest.stage != run.stage { return }
-        do { try store(next) } catch { warning = error.localizedDescription }
+        if dashboard != nil || next.stage != run.stage || next.appleID != run.appleID || next.message != run.message {
+            audit(.init("appleStatus", outcome, dashboard: dashboard, run: next, reason: reason))
+        }
+        do { try store(next, dashboard: dashboard, checkingStatus: true) } catch { warning = error.localizedDescription }
     }
 
     package func shutdown() async {

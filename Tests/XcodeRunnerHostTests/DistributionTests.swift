@@ -279,7 +279,12 @@ struct DistributionTests {
         archived.digest = "digest"
         let ledger = DistributionLedger(environments: [waiting.plan.environment], runs: [waiting, archived])
         try JSONEncoder().encode(ledger).write(to: root.appending(path: "Distribution.json"))
-        let restored = DistributionManager(root: root, service: Service())
+        var changes: [DistributionEvent] = []
+        let restored = DistributionManager(root: root, service: Service()) { changes.append($0) }
+        #expect(changes.count == 1 && changes.first?.outcome == "interrupted")
+        #expect(changes.first?.runID == waiting.id)
+        _ = DistributionManager(root: root, service: Service()) { changes.append($0) }
+        #expect(changes.count == 1)
         #expect(restored.issue == nil)
         #expect(restored.ledger.runs.map(\.status) == ["Archive interrupted", "Archived"])
         #expect(restored.ledger.runs.first?.waitingReasons == nil)
@@ -918,10 +923,15 @@ struct DistributionTests {
         let service = Service()
         let settings = DistributionLedger(environments: [environment()])
         try JSONEncoder().encode(settings).write(to: root.appending(path: "Distribution.json"))
-        let manager = DistributionManager(root: root, service: service)
+        let settingsHost = HostSettingsModel(installation: HostInstallation(homeDirectory: root),
+            management: HostManagement(store: MemorySecretStore(), name: "Manager", advertises: false),
+            managedMacs: PairedMacs(store: MemorySecretStore(), name: "Manager", role: .manager, browses: false), installedXcodes: { [] })
+        defer { await settingsHost.audit.flush() }
+        let manager = DistributionManager(root: root, service: service, audit: settingsHost.recordDistribution)
         let host = Host()
         let dashboard = UUID()
-        host.paired = [dashboard]
+        let uploader = UUID()
+        host.paired = [dashboard, uploader]
         let offer = try await manager.answer(.prepare(17), from: dashboard, settings: host)
         let plan = try #require(offer.plan)
         _ = try await manager.answer(.start(plan), from: dashboard, settings: host)
@@ -934,7 +944,7 @@ struct DistributionTests {
         #expect(try manager.ledger.nextNumber(for: plan.environment, latest: 2) == 4)
         service.refuse = true
         let upload = DistributionRequest.upload(archive.id, .standard)
-        _ = try await manager.answer(upload, from: dashboard, settings: host)
+        _ = try await manager.answer(upload, from: uploader, settings: host)
         try await waitUntil { manager.ledger.runs.first?.stage == .failed }
         let retry = try #require(manager.ledger.runs.first)
         #expect(retry.canUpload && retry.stage == .failed)
@@ -942,15 +952,28 @@ struct DistributionTests {
         service.refuse = false
         service.disconnect = true
         service.pause = .sending
-        _ = try await manager.answer(upload, from: dashboard, settings: host)
+        _ = try await manager.answer(upload, from: uploader, settings: host)
         try await waitUntil { service.paused }
         #expect(host.activities.started == 3 && host.activities.active == 1)
         service.pause = nil
         try await waitUntil { manager.ledger.runs.first?.stage == .unknown }
         #expect(host.activities.active == 0)
-        let restored = DistributionManager(root: root, service: service)
+        let restored = DistributionManager(root: root, service: service, audit: settingsHost.recordDistribution)
         let unknown = try #require(restored.ledger.runs.first)
         #expect(!unknown.canUpload && unknown.stage == .unknown)
+        let filter = AuditQuery(category: "distribution", operationID: archive.id.uuidString)
+        guard case .audit(let pending) = await settingsHost.answerAudit(.list(filter)) else { throw HostLinkError.unexpectedReply }
+        let trace = AuditTrace(events: pending.events.reversed(), gaps: pending.coverage.gaps)
+        #expect(trace.attempts.count == 2 && trace.summary.outcome == "unknown")
+        #expect(trace.events.contains { $0.event == "distribution.runnerSelected" && $0.actor == dashboard.uuidString })
+        #expect(trace.events.contains { $0.reason == "beforeTransfer" && $0.actor == uploader.uuidString })
+        #expect(trace.events.contains { $0.reason == "transferUnconfirmed" && $0.details["attempt"] == "2" })
+        let access = settingsHost.auditEvent("audit.read", category: "audit")
+        let hidden = try await settingsHost.audit.answer(.list(filter), administrator: true, access: access, distributions: []) { true }
+        #expect(hidden.events.isEmpty)
+        let visible = try await settingsHost.audit.answer(.list(filter), administrator: false, access: access, distributions: ["17"]) { true }
+        #expect(visible.events.count == pending.events.count)
+        #expect(!String(decoding: try JSONEncoder().encode(visible), as: UTF8.self).contains("No certificate"))
         service.status = .init(id: "build", processing: "VALID", beta: "MISSING_EXPORT_COMPLIANCE")
         await restored.check(unknown)
         #expect(restored.ledger.runs.first?.stage == .compliance)
@@ -968,6 +991,10 @@ struct DistributionTests {
         #expect(restored.issue == nil)
         #expect(restored.ledger.runs.first?.stage == .ready)
         #expect(service.builds == 1 && service.uploads == 1)
+        guard case .audit(let resolved) = await settingsHost.answerAudit(.list(filter)) else { throw HostLinkError.unexpectedReply }
+        #expect(resolved.events.first?.actor == "system")
+        #expect(resolved.events.first?.details["appleBuildID"] == "build")
+        #expect(AuditTrace(events: resolved.events.reversed(), gaps: []).summary.outcome == "succeeded")
         #expect(host.activities.started == 3 && host.activities.active == 0)
     }
 

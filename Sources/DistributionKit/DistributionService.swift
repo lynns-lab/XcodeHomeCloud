@@ -25,7 +25,7 @@ package struct ArchiveJob: Codable, Sendable {
 
 package enum ArchiveProgress: Sendable {
     case waiting([String])
-    case building(String)
+    case building(String, mac: UUID? = nil)
 }
 
 package struct ArchiveOutput: Codable, Sendable {

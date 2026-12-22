@@ -98,13 +98,18 @@ extension HostControl {
 
         struct Trace: AsyncParsableCommand {
             static let configuration = CommandConfiguration(abstract: "Follow an operation through its recorded steps.")
-            @Option var operation: String
+            @Option var operation: String?
+            @Option(help: "Archive or TestFlight run ID.") var distribution: String?
             @OptionGroup var host: LocalHostOption
             @Flag var json = false
 
             @MainActor func run() async throws {
                 let target = try host.destination()
-                var query = AuditQuery(operationID: UUID(uuidString: operation)?.uuidString ?? operation)
+                guard (operation != nil) != (distribution != nil), let identifier = operation ?? distribution else {
+                    throw ValidationError("Choose --operation ID or --distribution ID.")
+                }
+                var query = AuditQuery(category: distribution != nil ? "distribution" : nil,
+                                       operationID: UUID(uuidString: identifier)?.uuidString ?? identifier)
                 var events: [AuditEvent] = []
                 var gaps = Set<String>()
                 repeat {
