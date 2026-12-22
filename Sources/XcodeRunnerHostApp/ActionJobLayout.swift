@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 
 struct ActionJobLayout {
@@ -62,8 +63,14 @@ struct ActionJobLayout {
         func touches(_ target: Target) -> Bool { from == target || to == target }
     }
 
-    let columns: [[Box]]
+    struct Card: Identifiable {
+        let id: Target
+        var rows: [Box]
+    }
+
+    let columns: [[Card]]
     let edges: [Edge]
+    let connections: [Edge]
     let unmatched: [ActionJob]
 
     init?(graph: ActionJobGraph?, jobs: [ActionJob]) {
@@ -122,14 +129,65 @@ struct ActionJobLayout {
                 edges.append(Edge(from: target(for: need), to: id))
             }
         }
-        self.columns = columns
         self.edges = edges
+        let links = Self.visibleLinks(edges, in: columns)
+        self.columns = columns.map { column in
+            var cards: [Card] = []
+            var indices: [Links: Int] = [:]
+            for box in column {
+                let key = links[box.id, default: Links()]
+                if let index = indices[key] {
+                    cards[index].rows.append(box)
+                } else {
+                    indices[key] = cards.count
+                    cards.append(Card(id: box.id, rows: [box]))
+                }
+            }
+            return cards
+        }
+        // Parallel rows have the same neighbors, so their first rows share one pair of ports.
+        let ports = Set(self.columns.joined().map(\.id))
+        connections = edges.filter {
+            ports.contains($0.from) && ports.contains($0.to) && links[$0.to]?.inputs.contains($0.from) == true
+        }
         unmatched = byID.values.sorted { $0.id < $1.id }
+    }
+
+    private struct Links: Hashable {
+        var inputs: Set<Target> = []
+        var outputs: Set<Target> = []
+    }
+
+    // Omit a line only when another input already depends on its source.
+    // Keyboard navigation and accessibility still use every declared dependency.
+    private static func visibleLinks(_ edges: [Edge], in columns: [[Box]]) -> [Target: Links] {
+        let targets = columns.joined().map(\.id)
+        let outgoing = Dictionary(grouping: edges, by: \.from)
+        var inputs: [Target: [Int]] = [:]
+        var ancestors: [IndexSet] = []
+        var links: [Target: Links] = [:]
+        for (index, target) in targets.enumerated() {
+            // Columns are in dependency order. Visiting the latest inputs first lets us
+            // skip earlier inputs already covered by a path through a later one.
+            var covered = IndexSet()
+            for input in (inputs.removeValue(forKey: target) ?? []).reversed() where !covered.contains(input) {
+                let source = targets[input]
+                links[target, default: Links()].inputs.insert(source)
+                links[source, default: Links()].outputs.insert(target)
+                covered.formUnion(ancestors[input])
+                covered.insert(input)
+            }
+            ancestors.append(covered)
+            for edge in outgoing[target] ?? [] {
+                inputs[edge.to, default: []].append(index)
+            }
+        }
+        return links
     }
 
     func connected(to target: Target) -> Set<Target> {
         var result: Set<Target> = [target]
-        for edge in edges where edge.touches(target) {
+        for edge in connections where edge.touches(target) {
             result.insert(edge.from)
             result.insert(edge.to)
         }
@@ -161,7 +219,10 @@ extension ActionJobLayout {
 
         var scale: CGFloat { max(minimumScale, manualScale ?? minimumScale) }
         var isFitted: Bool { manualScale == nil && offset == .zero }
-        var origin: CGPoint { CGPoint(x: area.minX + offset.width, y: area.minY + offset.height) }
+        var origin: CGPoint {
+            let top = manualScale == nil ? area.midY - content.height * scale / 2 : area.minY
+            return CGPoint(x: area.minX + offset.width, y: top + offset.height)
+        }
 
         private mutating func keepGraphVisible() {
             let bounds = CGRect(origin: origin, size: CGSize(width: content.width * scale, height: content.height * scale))
@@ -180,18 +241,49 @@ extension ActionJobLayout {
             let anchor = point ?? area.origin
             let x = min(content.width, max(0, (anchor.x - origin.x) / scale))
             let y = min(content.height, max(0, (anchor.y - origin.y) / scale))
-            pan(by: CGSize(width: x * (scale - next), height: y * (scale - next)))
-            manualScale = next
-
-            // A sparse workflow can have empty space between branches even inside its bounds.
-            let visible = area.offsetBy(dx: -origin.x, dy: -origin.y)
-                .applying(CGAffineTransform(scaleX: 1 / next, y: 1 / next))
-            if !frames.values.contains(where: visible.intersects) {
-                func distance(_ rect: CGRect) -> CGFloat {
-                    hypot(rect.midX - x, rect.midY - y)
-                }
-                if let nearest = frames.values.min(by: { distance($0) < distance($1) }) { reveal(nearest) }
+            // Keep the current origin when leaving fit mode, even if another job later changes height.
+            offset = CGSize(width: origin.x - area.minX + x * (scale - next),
+                            height: origin.y - area.minY + y * (scale - next))
+            if point == nil, content.height * next <= area.height {
+                offset.height = (area.height - content.height * next) / 2
             }
+            manualScale = next
+            keepJobVisible(near: point == nil ? nil : CGPoint(x: x, y: y))
+        }
+
+        private var visibleArea: CGRect {
+            area.offsetBy(dx: -origin.x, dy: -origin.y)
+                .applying(CGAffineTransform(scaleX: 1 / scale, y: 1 / scale))
+        }
+
+        private mutating func keepJobVisible(near anchor: CGPoint?) {
+            // Keep a job under the pointer anchored. In empty space, a sliver of a card isn't enough.
+            let visible = visibleArea
+            let point = anchor ?? CGPoint(x: visible.midX, y: visible.midY)
+            for frame in frames.values {
+                if visible.contains(CGPoint(x: frame.midX, y: frame.midY)) { return }
+                if frame.contains(point) && visible.intersects(frame) { return }
+            }
+            func distance(_ rect: CGRect) -> CGFloat {
+                hypot(rect.midX - point.x, rect.midY - point.y)
+            }
+            if let nearest = frames.values.min(by: { distance($0) < distance($1) }) { reveal(nearest) }
+        }
+
+        mutating func scroll(by delta: CGSize) {
+            // Bound each axis independently. A flick can cross empty space between branches
+            // without jumping to another row when the finger lifts and momentum begins.
+            guard !frames.isEmpty else { return pan(by: delta) }
+            var centers = CGRect.null
+            for frame in frames.values {
+                centers = centers.union(CGRect(x: frame.midX, y: frame.midY, width: 0, height: 0))
+            }
+            let visible = visibleArea
+            func limit(_ amount: CGFloat, lower: CGFloat, upper: CGFloat) -> CGFloat {
+                amount < 0 ? max(amount, min(0, lower * scale)) : min(amount, max(0, upper * scale))
+            }
+            pan(by: CGSize(width: limit(delta.width, lower: visible.minX - centers.maxX, upper: visible.maxX - centers.minX),
+                           height: limit(delta.height, lower: visible.minY - centers.maxY, upper: visible.maxY - centers.minY)))
         }
 
         mutating func pan(by delta: CGSize) {
