@@ -91,7 +91,7 @@ final class GitHubHostSettings {
         var cached: CachedActions?
         var task: Task<HostLinkReply, Never>?
         var summary: (attempt: Int?, task: Task<ActionSummary, Never>, viewers: Int)?
-        var measurement: (attempt: Int, stored: [Int64: CompilationCacheUsage], summary: ActionSummary)?
+        var measurement: (attempt: Int?, stored: [Int64: CompilationCacheUsage], summary: ActionSummary)?
         var waitingForExit: (attempt: Int?, since: ContinuousClock.Instant)?
         var jobLogs: [Int64: CompilationCacheUsage?] = [:]
         var artifacts: (count: Int, checked: ContinuousClock.Instant)?
@@ -938,8 +938,13 @@ final class GitHubHostSettings {
 
     // Only the selected, completed attempt needs its logs. Keep the result with
     // the jobs, so opening the same run on another dashboard shares the download.
-    func actionSummary(in repository: Int, attempt: ActionAttempt) async -> HostLinkReply {
+    func actionSummary(in repository: Int, attempt: ActionAttempt, refresh: Bool = false) async -> HostLinkReply {
         let key = ActionKey(repository: repository, attempt: attempt)
+        // Other dashboards can evict the jobs while this one waits for the listener.
+        if refresh, actionReads[key]?.cached == nil {
+            let reply = await actions(in: repository, attempt: attempt)
+            if case .refused = reply { return reply }
+        }
         guard management?.manager == nil, !isShuttingDown, let accountID = account?.id,
               configuration.repositories.contains(where: { $0.id == repository }),
               let read = actionReads[key], case .jobs(let jobs, let state, _) = read.cached?.snapshot,
@@ -1002,15 +1007,12 @@ final class GitHubHostSettings {
                 // only fetch individual logs for the jobs still missing a measurement.
                 var values = stored
                 let missing = jobs.filter { $0.conclusion != "skipped" && values[$0.id] == nil }
-                let downloads: [Int64?] = stored.isEmpty ? [nil] : missing.map(\.id)
+                let downloads: [Int64?] = stored.isEmpty && number != nil ? [nil] : missing.map(\.id)
+                if number == nil && jobs.isEmpty { result.logsUnavailable = true }
                 for job in downloads {
                     if let job, let logged = read.jobLogs[job] {
                         values[job] = logged
                         continue
-                    }
-                    guard let number else {
-                        result.logsUnavailable = true
-                        break
                     }
                     do {
                         let usage = try await downloadCacheUsage(repository: repository, run: attempt.run,
@@ -1028,7 +1030,7 @@ final class GitHubHostSettings {
                     result.jobCaches = values
                     result.cache = CompilationCacheUsage.total(Array(values.values))
                 }
-                if let number, !result.logsUnavailable || result.refresh == .showingLogs, !Task.isCancelled {
+                if !result.logsUnavailable || result.refresh == .showingLogs, !Task.isCancelled {
                     read.measurement = (number, stored, result)
                 }
                 return result
@@ -1059,7 +1061,7 @@ final class GitHubHostSettings {
     }
 
     // Only request the short-lived URL after the previous download has finished.
-    private func downloadCacheUsage(repository: Int, run: Int64, attempt: Int, job: Int64?,
+    private func downloadCacheUsage(repository: Int, run: Int64, attempt: Int?, job: Int64?,
                                     quota: GitHubClient.QueueQuota) async throws -> CompilationCacheUsage? {
         try Task.checkCancellation()
         let download = Task { [previous = logDownload] in

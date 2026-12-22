@@ -54,9 +54,11 @@ struct HostInstallationTests {
             child.waitUntilExit()
             return (child.terminationStatus, String(decoding: output, as: UTF8.self))
         }
-        #expect(try build() == (0, "binary\0data\nnote: 0 hits / 2 cacheable tasks (0%)\n"))
         #expect(try build(["-xcconfig", "Custom.xcconfig"]) == (0, ""))
         #expect(try build(["COMPILATION_CACHE_CAS_PATH = custom"]) == (0, ""))
+        #expect(!job.usedManagedCache)
+        #expect(try build() == (0, "binary\0data\nnote: 0 hits / 2 cacheable tasks (0%)\n"))
+        #expect(job.usedManagedCache)
         environment["XCODE_XCCONFIG_FILE"] = "custom"
         #expect(try build() == (65, "note: 1 hit / 1 cacheable task (100%)\n"))
         #expect(job.usage() == CompilationCacheUsage(hits: 1, cacheableTasks: 3))
@@ -410,6 +412,11 @@ struct HostInstallationTests {
             return generation
         }
         let busy = try generation("remote", age: 95_000)
+        let idle = try #require(try maintenance.reserve(root.appending(path: "remote")))
+        let modified = try root.appending(path: "remote").resourceValues(forKeys: [.contentModificationDateKey])
+        let lastUse = try #require(modified.contentModificationDate)
+        #expect(lastUse < now.addingTimeInterval(-86_400))
+        try idle.handle.close()
         let lease = try #require(try maintenance.beginBuild(in: root.appending(path: "remote")))
         let old = try generation("101", age: 94_000)
         let newer = try generation("102", age: 93_000)

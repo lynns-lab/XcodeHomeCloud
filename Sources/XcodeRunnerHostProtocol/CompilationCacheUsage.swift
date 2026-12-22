@@ -124,6 +124,10 @@ package final class GitHubBuildCache: Sendable {
         }
     }
 
+    package var usedManagedCache: Bool {
+        FileManager.default.fileExists(atPath: directory.appending(component: "used").path)
+    }
+
     package func usage() -> CompilationCacheUsage? {
         do {
             return try CompilationCacheNotes.read(directory.appending(component: "notes"))
@@ -180,7 +184,7 @@ package final class GitHubBuildCache: Sendable {
             -quiet|-json) xhr_quiet=true ;;
             # A configuration file can redirect the CAS, including through nested
             # includes. Let it opt in to the plugin for that directory itself.
-            -xcconfig) xhr_customPlugin=yes ;;
+            -xcconfig) xhr_customCache=true ;;
             *=*)
                 xhr_key=${xhr_arg%%=*}
                 case "${xhr_key//[[:blank:]]/}" in
@@ -193,7 +197,9 @@ package final class GitHubBuildCache: Sendable {
     done
     # Xcode supplies its own CAS path even when the project leaves it unset.
     # A workflow's custom configuration or explicit CAS selection takes priority.
+    xhr_managed=false
     if ! $xhr_customCache && [[ $XCODE_XCCONFIG_FILE == "$xhr_dir/Defaults.xcconfig" && -n $XCODE_RUNNER_JOB_CAS ]]; then
+        xhr_managed=true
         set -- "$@" "COMPILATION_CACHE_CAS_PATH=$XCODE_RUNNER_JOB_CAS"
         if [[ -n $XCODE_RUNNER_CACHE_SOCKET && -z $xhr_customPlugin ]]; then
             set -- "$@" COMPILATION_CACHE_ENABLE_PLUGIN=YES "COMPILATION_CACHE_REMOTE_SERVICE_PATH=$XCODE_RUNNER_CACHE_SOCKET"
@@ -205,10 +211,14 @@ package final class GitHubBuildCache: Sendable {
     # Keep the PID of the build itself. Waiting on a foreground pipeline would
     # defer a signal sent only to this script until xcodebuild had already exited.
     /usr/bin/mkfifo "$xhr_scratch/output" || exec "$xhr_tool" "$@"
+    xhr_collect() {
+        if LC_ALL=C /usr/bin/grep -aE '^note: [0-9]+ hits? / [1-9][0-9]* cacheable tasks? \([0-9]+%\)$' >> "$xhr_dir/notes" && $xhr_managed; then
+            : > "$xhr_dir/used"
+        fi
+    }
     if ! $xhr_quiet; then
         {
-            /usr/bin/tee /dev/fd/3 < "$xhr_scratch/output" |
-                LC_ALL=C /usr/bin/grep -aE '^note: [0-9]+ hits? / [0-9]+ cacheable tasks? \([0-9]+%\)$' >> "$xhr_dir/notes"
+            /usr/bin/tee /dev/fd/3 < "$xhr_scratch/output" | xhr_collect
         } 3>&1 &
     elif [[ -z $xhr_bundle ]]; then
         xhr_bundle=$xhr_scratch/Build.xcresult
@@ -229,7 +239,7 @@ package final class GitHubBuildCache: Sendable {
     wait "$xhr_reader"
     if $xhr_quiet && [[ -d $xhr_bundle ]] && ! $xhr_cancelled; then
         /usr/bin/xcrun xcresulttool get log --type build --path "$xhr_bundle" |
-            /usr/bin/sed -nE 's/^[[:space:]]*"emittedOutput" : "(note: [0-9]+ hits? \/ [0-9]+ cacheable tasks? \([0-9]+%\))\\n",?$/\1/p' >> "$xhr_dir/notes"
+            /usr/bin/sed -nE 's/^[[:space:]]*"emittedOutput" : "(note: [0-9]+ hits? \/ [0-9]+ cacheable tasks? \([0-9]+%\))\\n",?$/\1/p' | xhr_collect
     fi
     exit "$xhr_status"
     """#

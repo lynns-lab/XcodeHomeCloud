@@ -1448,14 +1448,14 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
             jobEnvironment["ACTIONS_RUNNER_HOOK_JOB_STARTED"] = cache.startHook.path
         }
         installation.configureGitTransport(in: &jobEnvironment)
-        var lease: (handle: FileHandle, finish: @Sendable () -> Void)?
+        var lease: (handle: FileHandle, recordUse: @Sendable () -> Void)?
         if let measurements, let storage = settings.operations.storage {
             let directory = storage.compilationCacheDirectory.appending(component: String(repository))
             let maintenance = CompilationCacheMaintenance(directory: storage.compilationCacheDirectory, storage: storage)
             do {
                 try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
                 await maintenance.stageBeforeBuild(directory)
-                lease = try maintenance.beginBuild(in: directory)
+                lease = try maintenance.reserve(directory)
             } catch {
                 CompilationCacheMaintenance.log("Could not lease the GitHub compilation cache: \(error.localizedDescription)")
             }
@@ -1463,7 +1463,10 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
             measurements.configure(&jobEnvironment, cache: lease == nil ? nil : directory,
                                    socket: jobEnvironment[CompilerService.variable] == nil ? nil : cache?.socket)
         }
-        defer { lease?.finish() }
+        defer {
+            if measurements?.usedManagedCache == true { lease?.recordUse() }
+            withExtendedLifetime(lease) {}
+        }
         if let pinnedDeveloperDirectory {
             jobEnvironment["DEVELOPER_DIR"] = pinnedDeveloperDirectory
             jobEnvironment["XCODE_RUNNER_GITHUB_XCODE_PINNED"] = "1"

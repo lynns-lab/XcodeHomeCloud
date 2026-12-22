@@ -349,8 +349,11 @@ final class RunBrowser {
             guard !Task.isCancelled else { return }
             // A shared log download can outlive this selection. Let the next jobs read start immediately.
             self?.summary = Task {
+                var refresh = false
                 await current.details.loadSummary(for: current.selection.run) { attempt in
-                    try await manager.actionSummary(in: repository, attempt: attempt)
+                    let summary = try await manager.actionSummary(in: repository, attempt: attempt, refresh: refresh)
+                    refresh = true
+                    return summary
                 }
             }
         }

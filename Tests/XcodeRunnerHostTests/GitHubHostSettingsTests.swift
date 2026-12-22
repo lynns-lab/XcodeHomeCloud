@@ -830,8 +830,8 @@ struct GitHubHostSettingsTests {
         try history.save(#require(CompilationCacheUsage(hits: 0, cacheableTasks: 1)), repository: 1, runner: 9)
         let path = "/repositories/1/actions/runs/42"
         let (model, transport) = try await actionsHost(at: root, replies: [
-            .init(path: path + "/attempts/2", body: #"{"status":"completed","conclusion":"failure","run_attempt":2}"#),
-            .init(path: path + "/attempts/2/jobs", body: #"""
+            .init(path: path, body: #"{"status":"completed","conclusion":"failure"}"#),
+            .init(path: path + "/jobs", body: #"""
             {"jobs":[
               {"id":1,"name":"Build","status":"completed","runner_id":9,"conclusion":"failure"},
               {"id":2,"name":"Build","status":"completed","runner_id":10,"conclusion":"success"},
@@ -841,9 +841,10 @@ struct GitHubHostSettingsTests {
             .init(path: path + "/artifacts", body: #"{"total_count":1}"#),
             .init(path: "/repositories/1/actions/jobs/2/logs", body: "expired", status: 404)
         ])
-        let attempt = ActionAttempt(run: 42, number: 2)
-        guard case .actionJobs(let jobs, _, _, _, _, _) = await model.actions(in: 1, attempt: attempt),
-              case .actionSummary(let partial) = await model.actionSummary(in: 1, attempt: attempt) else {
+        let attempt = ActionAttempt(run: 42, number: nil)
+        // The dashboard can refresh after the manager dropped the job listing.
+        guard case .actionSummary(let partial) = await model.actionSummary(in: 1, attempt: attempt, refresh: true),
+              case .actionJobs(let jobs, _, _, _, _, _) = await model.actions(in: 1, attempt: attempt) else {
             throw HostLinkError.unexpectedReply
         }
         #expect(partial.logsUnavailable)

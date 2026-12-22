@@ -92,7 +92,7 @@ enum HostLinkRequest: Codable, Sendable {
     case packageData(Data)
     case packageEnd
     case actions(repository: Int, attempt: ActionAttempt?)
-    case actionSummary(repository: Int, attempt: ActionAttempt)
+    case actionSummary(repository: Int, attempt: ActionAttempt, refresh: Bool? = nil)
     case runs
     case repositoryEntries(RepositoryEnvironmentRequest)
     case releaseKeys(ReleaseKeyRequest)

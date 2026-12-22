@@ -170,13 +170,13 @@ extension ManagerSource {
         }
     }
 
-    func actionSummary(in repository: Int, attempt: ActionAttempt) async throws -> ActionSummary {
+    func actionSummary(in repository: Int, attempt: ActionAttempt, refresh: Bool = false) async throws -> ActionSummary {
         let answer: HostLinkReply
         switch self {
         case .local(let settings):
-            answer = await settings.github.actionSummary(in: repository, attempt: attempt)
+            answer = await settings.github.actionSummary(in: repository, attempt: attempt, refresh: refresh)
         case .remote(let hosts, let host):
-            answer = try await hosts.dashboardReply(.actionSummary(repository: repository, attempt: attempt), from: host)
+            answer = try await hosts.dashboardReply(.actionSummary(repository: repository, attempt: attempt, refresh: refresh), from: host)
         }
         guard case .actionSummary(let summary) = answer else { throw HostLinkError.unexpectedReply }
         return summary

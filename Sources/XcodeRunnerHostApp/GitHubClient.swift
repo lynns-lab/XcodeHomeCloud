@@ -755,9 +755,12 @@ struct GitHubClient: Sendable {
         return page.contents.totalCount
     }
 
-    func cacheUsage(in repository: Int, run: Int64, attempt: Int, job: Int64? = nil, accessToken: String,
+    func cacheUsage(in repository: Int, run: Int64, attempt: Int?, job: Int64?, accessToken: String,
                     quota: QueueQuota) async throws -> CompilationCacheUsage? {
-        let path = job.map { "jobs/\($0)" } ?? "runs/\(run)/attempts/\(attempt)"
+        let path: String
+        if let job { path = "jobs/\(job)" }
+        else if let attempt { path = "runs/\(run)/attempts/\(attempt)" }
+        else { throw GitHubError.invalidResponse }
         let url = URL(string: "https://api.github.com/repositories/\(repository)/actions/\(path)/logs")!
         let (data, response) = try await quota.read(apiRequest(url: url, accessToken: accessToken),
                                                    repository: repository, transport: logTransport)

@@ -439,14 +439,14 @@ final class HostManagement {
                             return
                         }
                         try await reply(settings.github.actions(in: repository, attempt: attempt))
-                    case .actionSummary(let repository, let attempt):
+                    case .actionSummary(let repository, let attempt, let refresh):
                         guard role == .dashboard, let settings = await self.settings else {
                             try await reply(.refused("You need dashboard access to view GitHub Actions."))
                             return
                         }
                         try await withThrowingTaskGroup(of: Void.self) { group in
                             group.addTask {
-                                let summary = await settings.github.actionSummary(in: repository, attempt: attempt)
+                                let summary = await settings.github.actionSummary(in: repository, attempt: attempt, refresh: refresh == true)
                                 try Task.checkCancellation()
                                 try await reply(summary)
                             }
