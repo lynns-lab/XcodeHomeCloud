@@ -212,8 +212,7 @@ extension ActionJobLayout {
         var width: CGFloat = 0 {
             didSet { keepGraphVisible() }
         }
-        private var manualScale: CGFloat?
-        private(set) var offset: CGSize = .zero
+        private var manual: (origin: CGPoint, scale: CGFloat)?
 
         // Leave the workflow heading and zoom controls outside the fitted graph.
         var height: CGFloat { min(600, max(200, content.height + 75)) }
@@ -224,11 +223,10 @@ extension ActionJobLayout {
             return min(1, area.width / content.width, area.height / content.height)
         }
 
-        var scale: CGFloat { max(minimumScale, manualScale ?? minimumScale) }
-        var isFitted: Bool { manualScale == nil && offset == .zero }
+        var scale: CGFloat { max(minimumScale, manual?.scale ?? minimumScale) }
+        var isFitted: Bool { manual == nil }
         var origin: CGPoint {
-            let top = manualScale == nil ? area.midY - content.height * scale / 2 : area.minY
-            return CGPoint(x: area.minX + offset.width, y: top + offset.height)
+            manual?.origin ?? CGPoint(x: area.minX, y: area.midY - content.height * scale / 2)
         }
 
         private mutating func keepGraphVisible() {
@@ -237,8 +235,7 @@ extension ActionJobLayout {
         }
 
         mutating func fit() {
-            manualScale = nil
-            offset = .zero
+            manual = nil
         }
 
         mutating func zoom(to proposed: CGFloat, at point: CGPoint? = nil) {
@@ -248,13 +245,11 @@ extension ActionJobLayout {
             let anchor = point ?? area.origin
             let x = min(content.width, max(0, (anchor.x - origin.x) / scale))
             let y = min(content.height, max(0, (anchor.y - origin.y) / scale))
-            // Keep the current origin when leaving fit mode, even if another job later changes height.
-            offset = CGSize(width: origin.x - area.minX + x * (scale - next),
-                            height: origin.y - area.minY + y * (scale - next))
+            var position = CGPoint(x: origin.x + x * (scale - next), y: origin.y + y * (scale - next))
             if point == nil, content.height * next <= area.height {
-                offset.height = (area.height - content.height * next) / 2
+                position.y = area.midY - content.height * next / 2
             }
-            manualScale = next
+            manual = (position, next)
             keepJobVisible(near: point == nil ? nil : CGPoint(x: x, y: y))
         }
 
@@ -298,8 +293,8 @@ extension ActionJobLayout {
         }
 
         mutating func pan(by delta: CGSize) {
-            offset.width += delta.width
-            offset.height += delta.height
+            guard delta != .zero else { return }
+            manual = (CGPoint(x: origin.x + delta.width, y: origin.y + delta.height), scale)
         }
 
         mutating func reveal(_ frame: CGRect) {

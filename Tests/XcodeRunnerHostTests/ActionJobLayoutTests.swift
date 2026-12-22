@@ -24,10 +24,11 @@ struct ActionJobLayoutTests {
         viewport.content = CGSize(width: 2000, height: 300)
         let job = CGRect(x: 0, y: 32, width: 260, height: 46)
         viewport.frames[.job(1)] = job
-        let pointer = CGPoint(x: viewport.origin.x + 50, y: viewport.origin.y + 25)
+        let start = viewport.origin
+        let pointer = CGPoint(x: start.x + 50, y: start.y + 25)
         viewport.scroll(with: try scroll(.pixel, x: -6, y: 8), at: pointer)
         #expect(viewport.scale == 0.25)
-        #expect(viewport.offset == CGSize(width: -6, height: 8))
+        #expect(viewport.origin == CGPoint(x: start.x - 6, y: start.y + 8))
         viewport.scroll(with: try scroll(.line, x: 0, y: 1), at: pointer)
         #expect(viewport.scale == 0.5)
         let zoomed = viewport.origin
@@ -115,6 +116,19 @@ struct ActionJobLayoutTests {
         #expect(viewport.scale == 0.25)
     }
 
+    @Test func panningKeepsTheGraphInPlaceAsJobsStartShowingProgress() {
+        var viewport = ActionJobLayout.Viewport()
+        viewport.width = 548
+        viewport.content = CGSize(width: 2000, height: 646)
+        viewport.pan(by: .zero)
+        #expect(viewport.isFitted)
+        viewport.scroll(by: CGSize(width: -50, height: -100))
+        let origin = viewport.origin
+        viewport.content.height = 1046
+        #expect(viewport.origin == origin)
+        #expect(viewport.scale == 0.25)
+    }
+
     @Test func selectingAnOffscreenJobRevealsItWithoutResettingZoom() {
         var viewport = ActionJobLayout.Viewport()
         viewport.content = CGSize(width: 2000, height: 1200)
@@ -126,9 +140,9 @@ struct ActionJobLayoutTests {
         #expect(viewport.scale == 0.5)
         #expect(viewport.origin.x + job.maxX * viewport.scale == 524)
         #expect(viewport.origin.y + job.maxY * viewport.scale == 562)
-        let offset = viewport.offset
+        let origin = viewport.origin
         viewport.reveal(job)
-        #expect(viewport.offset == offset)
+        #expect(viewport.origin == origin)
         viewport.zoom(to: viewport.scale - 0.25)
         let visible = job.applying(CGAffineTransform(scaleX: viewport.scale, y: viewport.scale))
             .offsetBy(dx: viewport.origin.x, dy: viewport.origin.y)
