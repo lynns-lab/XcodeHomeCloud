@@ -113,6 +113,18 @@ final class GitHubJobDispatch {
         }
     }
 
+    private struct PickupRetry: Codable {
+        private var macs: [UUID] = []
+
+        mutating func recordTimeout(on mac: UUID) {
+            macs.removeAll { $0 == mac }
+            macs.append(mac)
+        }
+
+        // Try every eligible Mac before returning to the least recently stalled one.
+        func priority(of mac: UUID) -> Int { macs.firstIndex(of: mac) ?? -1 }
+    }
+
     // The manager can restart while a remote runner still owns the job. Never save the JIT or policy.
     private struct Registration: Codable {
         let id: UUID
@@ -120,6 +132,7 @@ final class GitHubJobDispatch {
         let runner: Int
         let deliveredAt: Date?
         let pickedUp: JobIdentity?
+        let retry: PickupRetry?
         let completed: Bool?
         let service: UUID?
     }
@@ -131,7 +144,7 @@ final class GitHubJobDispatch {
         let demand: Demand
         let service: UUID?
         var runner: Int?
-        var replacingMac: UUID?
+        var retry: PickupRetry?
         var pickedUp: JobIdentity?
         var completed = false
         var deliveredAt: Date?
@@ -152,6 +165,7 @@ final class GitHubJobDispatch {
             repository = saved.repository
             runner = saved.runner
             pickedUp = saved.pickedUp
+            retry = saved.retry
             completed = saved.completed ?? false
             intake = nil
             demand = Demand(event: nil, time: now, pollID: nil)
@@ -194,7 +208,7 @@ final class GitHubJobDispatch {
     private var intakes: [Int: Intake] = [:]
     // GitHub can renew an assignment with a different job ID. Keep one entry per
     // timed-out reservation in the scale set, even when several share a Mac.
-    private var macsToReplace: [Int: [UUID]] = [:]
+    private var retries: [Int: [PickupRetry]] = [:]
     var errors: [Int: String] = [:]
     private var guestErrors: [Slot: (repository: Int, message: String)] = [:]
     weak var durations: JobDurations?
@@ -281,7 +295,7 @@ final class GitHubJobDispatch {
         guard let registrations else { return }
         let running = active.compactMapValues { run in
             run.runner.map { Registration(id: run.id, repository: run.repository, runner: $0, deliveredAt: run.deliveredAt,
-                                          pickedUp: run.pickedUp, completed: run.completed, service: run.service) }
+                                          pickedUp: run.pickedUp, retry: run.retry, completed: run.completed, service: run.service) }
         }
         let registry = Registry(running: running, removals: removals, scaleSets: scaleSets ?? self.scaleSets,
                                 labels: workload == nil ? nil : labels)
@@ -411,13 +425,9 @@ final class GitHubJobDispatch {
             }
             guard let intake = candidates.min(by: { $0.pending[0].time < $1.pending[0].time }) else { return }
             var eligible = waiting.indices.filter { canUse(waiting[$0], for: intake.repository) }
-            let previous = macsToReplace[intake.repository] ?? []
-            if let first = previous.first {
-                let alternatives = eligible.filter { !previous.contains(waiting[$0].slot.mac) }
-                if !alternatives.isEmpty { eligible = alternatives }
-                else if eligible.contains(where: { waiting[$0].slot.mac != first }) {
-                    eligible.removeAll { waiting[$0].slot.mac == first }
-                }
+            if let retry = retries[intake.repository]?.first,
+               let best = eligible.map({ retry.priority(of: waiting[$0].slot.mac) }).min() {
+                eligible.removeAll { retry.priority(of: waiting[$0].slot.mac) != best }
             }
             if let order = runnerOrder?() {
                 eligible.sort {
@@ -432,9 +442,9 @@ final class GitHubJobDispatch {
             }) else { return }
             let offer = waiting.remove(at: index)
             let run = Reservation(intake, intake.pending.removeFirst(), service: offer.service)
-            if let first = previous.first {
-                run.replacingMac = first
-                macsToReplace[intake.repository] = previous.count == 1 ? nil : Array(previous.dropFirst())
+            if var pending = retries[intake.repository] {
+                run.retry = pending.removeFirst()
+                retries[intake.repository] = pending.isEmpty ? nil : pending
             }
             active[offer.slot] = run
             run.record(.slotAcquired, slot: offer.slot)
@@ -523,8 +533,13 @@ final class GitHubJobDispatch {
     private func remove(_ slot: Slot, run: Reservation) async throws {
         if let removal = run.removal { return try await removal.value }
         let repository = run.repository
-        if !run.delivered, let previous = run.replacingMac { macsToReplace[repository, default: []].insert(previous, at: 0) }
-        if run.pickupTimedOut(at: now()) { macsToReplace[repository, default: []].append(slot.mac) }
+        if !run.delivered, let retry = run.retry {
+            retries[repository, default: []].insert(retry, at: 0)
+        } else if run.pickupTimedOut(at: now()) {
+            var retry = run.retry ?? PickupRetry()
+            retry.recordTimeout(on: slot.mac)
+            retries[repository, default: []].append(retry)
+        }
         let removal = Task {
             if let runner = run.runner {
                 do {

@@ -803,7 +803,10 @@ struct GitHubClientTests {
             .init(path: set, body: #"{"statistics":{"totalAssignedJobs":\#(renewedBeforeExit ? 2 : 1)}}"#),
             .init(path: set + "/generatejitconfig", body: #"{"encodedJITConfig":"retry","runner":{"id":11}}"#),
             .init(path: "/_apis/distributedtask/pools/0/agents/11", body: ""),
-            .init(path: set + "/generatejitconfig", body: #"{"encodedJITConfig":"replacement","runner":{"id":12}}"#)
+            .init(path: set + "/generatejitconfig", body: #"{"encodedJITConfig":"replacement","runner":{"id":12}}"#),
+            .init(path: "/_apis/distributedtask/pools/0/agents/12", body: ""),
+            .init(path: set, body: #"{"statistics":{"totalAssignedJobs":2}}"#),
+            .init(path: set + "/generatejitconfig", body: #"{"encodedJITConfig":"next","runner":{"id":13}}"#)
         ])
         let time = Mutex(Date())
         let dispatch = GitHubJobDispatch(workload: native ? .simulator : nil, now: { time.withLock { $0 } })
@@ -853,6 +856,16 @@ struct GitHubClientTests {
         #expect(dispatch.plan([], for: spare.mac).withdrawn.isEmpty)
         #expect(dispatch.capacity(for: 2) == 1)
         #expect(await transport.requests.suffix(5).map(\.httpMethod) == ["DELETE", "GET", "POST", "DELETE", "POST"])
+
+        receiver = nil
+        let last = GitHubJobDispatch.Slot(mac: UUID(), number: 1)
+        let remaining = wait(last)
+        defer { remaining.cancel() }
+        try await waitUntil { dispatch.capacity(for: 2) == 2 }
+        time.withLock { $0.addTimeInterval(300) }
+        try await dispatch.finish(spare, id: job.id, error: nil)
+        try await waitUntil { receiver != nil }
+        #expect(receiver == last.mac)
     }
 
     @MainActor @Test(.timeLimit(.minutes(1)))
