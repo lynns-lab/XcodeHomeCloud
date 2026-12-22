@@ -47,7 +47,9 @@ struct ReleaseSigning: Sendable {
                   digest.allSatisfy({ $0.isASCII && $0.isHexDigit }) else { throw HostLinkError.rejected }
             audit.reason = "keyUnavailable"
             let registry = host.releaseKeys
-            let key = try await registry.signingKey(for: repo, team: team)
+            let decision = try await registry.signingAuthorization(for: repo, team: team)
+            audit.reason = "noAuthorizedKey"
+            let key = try decision.get()
             guard let policy = key.signing else { throw HostLinkError.rejected }
             audit.reason = "challengeFailed"
             let audience = "urn:xcodehomecloud:sign:\(UUID().uuidString):\(team):\(digest)"
@@ -61,8 +63,14 @@ struct ReleaseSigning: Sendable {
             let claims = try ReleaseClaims.verify(token, audience: audience, keys: keys, now: Date())
 
             @MainActor func checkAccess() async throws {
+                let current: Result<ReleaseKey, HostSettingsError>
+                do { current = try await registry.signingAuthorization(for: repo, team: team) }
+                catch {
+                    audit.reason = "keyUnavailable"
+                    throw error
+                }
                 do {
-                    guard try await registry.signingKey(for: repo, team: team) == key,
+                    guard try current.get() == key,
                           try host.github.signingRepository(repository, publicVM: publicVM) == repo else {
                         throw HostLinkError.rejected
                     }
@@ -120,7 +128,13 @@ struct ReleaseSigning: Sendable {
                             try await authorize()
                             audit.stage = "notarize"
                             audit.reason = "notarizationFailed"
-                        } else { try await checkAccess() }
+                        } else {
+                            if step == .repackage {
+                                audit.stage = "repackage"
+                                audit.reason = "packagingFailed"
+                            }
+                            try await checkAccess()
+                        }
                     }
                 }
                 audit.stage = "recheck"

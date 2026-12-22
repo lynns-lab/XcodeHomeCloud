@@ -382,11 +382,18 @@ package actor ReleaseKeychain {
     }
 
     package func signingKey(for repository: GitHubRepository, team: String) throws -> ReleaseKey {
-        guard let entry = try registry().entries.first(where: { $0.key.signing?.teamID == team && $0.key.allows(repository) }),
-              entry.key.signing?.users.isEmpty == false, entry.privateKey != nil else {
-            throw HostSettingsError("Review the team, repository and GitHub accounts in Manager Keychain.")
+        try signingAuthorization(for: repository, team: team).get()
+    }
+
+    /// Read failures throw. A readable registry can still deny access or belong to a different manager.
+    package func signingAuthorization(for repository: GitHubRepository, team: String) throws -> Result<ReleaseKey, HostSettingsError> {
+        try registryAccess().flatMap { registry in
+            guard let entry = registry.entries.first(where: { $0.key.signing?.teamID == team && $0.key.allows(repository) }),
+                  entry.key.signing?.users.isEmpty == false, entry.privateKey != nil else {
+                return .failure(HostSettingsError("Review the team, repository and GitHub accounts in Manager Keychain."))
+            }
+            return .success(entry.key)
         }
-        return entry.key
     }
 
     @concurrent private static func localArchive(_ local: LocalIdentity?, for id: String,

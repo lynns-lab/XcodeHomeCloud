@@ -166,17 +166,23 @@ extension ReleaseKeychain {
         return record
     }
 
-    func registry() throws -> (entries: [Entry], cloud: CloudReleases?) {
+    typealias Registry = (entries: [Entry], cloud: CloudReleases?)
+
+    func registry() throws -> Registry {
+        try registryAccess().get()
+    }
+
+    func registryAccess() throws -> Result<Registry, HostSettingsError> {
         let local = try local()
-        guard let binding = local.binding else { return (local.entries, nil) }
+        guard let binding = local.binding else { return .success((local.entries, nil)) }
         guard try binding.installation == cloud.installationID() else {
-            throw HostSettingsError("To use the migrated release keys, open iCloud Keychain and choose Restore on This Mac.")
+            return .failure(HostSettingsError("To use the migrated release keys, open iCloud Keychain and choose Restore on This Mac."))
         }
         let record = try synchronized(binding.activation.id)
         guard record.activation == binding.activation else {
-            throw HostSettingsError("This release keychain was restored on another manager. Review iCloud Keychain on the manager.")
+            return .failure(HostSettingsError("This release keychain was restored on another manager. Review iCloud Keychain on the manager."))
         }
-        return (record.entries, record)
+        return .success((record.entries, record))
     }
 
     private func write(_ record: CloudReleases, replacing previous: UUID?) throws {

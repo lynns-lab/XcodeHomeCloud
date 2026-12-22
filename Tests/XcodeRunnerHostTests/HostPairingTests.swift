@@ -6487,17 +6487,26 @@ struct HostPairingTests {
         audit.progress(.notarization(notary, accepted: true))
         audit.record("product")
         audit.stage = "receipt"
-        audit.failed(HostLinkError.unreachable("private-path"))
+        audit.failed(NWError.posix(.ECONNRESET))
         guard case .audit(let page) = await host.answerAudit(.list(.init(category: "signing"))) else {
             throw HostLinkError.unexpectedReply
         }
         #expect(Set(page.events.map(\.operationID)).count == 1)
+        #expect(AuditTrace(events: page.events.dropFirst().reversed(), gaps: []).summary.outcome == "pending")
+        #expect(AuditTrace(events: page.events.reversed(), gaps: []).summary.outcome == "unknown")
         let receipt = try #require(page.events.first)
         #expect(receipt.event == "signing.receipt" && receipt.outcome == "unknown")
         #expect(receipt.details["notarizationID"] == notary.uuidString && receipt.details["submissionID"] == nil)
         #expect(receipt.details["certificateSHA1"] == "certificate")
         #expect(page.events.contains { $0.event == "signing.notarize" && $0.outcome == "succeeded" })
-        #expect(!String(decoding: try JSONEncoder().encode(page), as: UTF8.self).contains("private-path"))
+        let failure = SigningAudit(signing, on: host, mac: host.management.hostID, paired: false)
+        failure.stage = "input"
+        failure.failed(HostLinkError.unreachable("private-path"))
+        guard case .audit(let failures) = await host.answerAudit(.list(.init(event: "signing.input"))) else {
+            throw HostLinkError.unexpectedReply
+        }
+        #expect(failures.events.first?.reason == "connectionLost")
+        #expect(!String(decoding: try JSONEncoder().encode(failures), as: UTF8.self).contains("private-path"))
         await host.audit.flush()
     }
 

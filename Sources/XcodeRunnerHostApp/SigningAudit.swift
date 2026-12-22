@@ -1,5 +1,6 @@
 import DistributionKit
 import Foundation
+import Network
 import XcodeRunnerHostProtocol
 
 struct SigningRun: Sendable {
@@ -88,8 +89,11 @@ final class SigningAudit {
             record(stage, "cancelled", reason: "cancelled")
         } else if revoked {
             record(stage, authorized ? "revoked" : "refused", reason: reason)
-        } else if (error as? HostLinkError)?.isConnectionFailure == true {
+        } else if error is NWError || (error as? HostLinkError)?.isConnectionFailure == true ||
+                    stage == "receipt" && reason == "receiptSendFailed" {
             record(stage, "unknown", reason: "connectionLost")
+        } else if reason == "keyUnavailable" {
+            record(stage, "failed", reason: reason)
         } else if stage == "authorization" || stage == "recheck" {
             let denied = error is HostSettingsError || error as? HostLinkError == .rejected
             record(stage, denied ? (authorized ? "revoked" : "refused") : "failed", reason: reason)
