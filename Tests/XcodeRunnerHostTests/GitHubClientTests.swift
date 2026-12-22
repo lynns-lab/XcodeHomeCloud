@@ -677,6 +677,19 @@ struct GitHubClientTests {
         #expect(AuditTrace(events: firstCompletion.events.reversed(), gaps: []).summary.outcome == "completed")
         let separate = try await trace(.init(githubRunID: "306"))
         #expect(AuditTrace(events: separate.events.reversed(), gaps: []).summary.outcome == "running")
+        let attempts = #"""
+        [{"messageType":"JobCompleted","runnerRequestId":92,"workflowRunId":307,"workflowRunAttempt":1},
+         {"messageType":"JobStarted","runnerRequestId":92,"workflowRunId":307,"workflowRunAttempt":2},
+         {"messageType":"JobStarted","runnerId":35,"runnerRequestId":93,"workflowRunId":308},
+         {"messageType":"JobCompleted","runnerId":42,"runnerRequestId":93,"workflowRunId":309},
+         {"messageType":"JobCompleted","runnerId":35,"runnerRequestId":93}]
+        """#
+        try dispatch.receive(JSONDecoder().decode([GitHubRunnerScaleSet.Offer].self, from: Data(attempts.utf8)),
+                             statistics: .init(totalAssignedJobs: 0, totalAvailableJobs: 0), pollID: UUID(), in: a)
+        let rerun = try await trace(.init(githubRunID: "307"))
+        #expect(AuditTrace(events: rerun.events.reversed(), gaps: []).summary.outcome == "running")
+        let earlier = try await trace(.init(githubRunID: "308"))
+        #expect(earlier.events.contains { $0.event == "dispatch.jobCompleted" })
         #expect(result.events.contains { $0.event == "dispatch.reserved" })
         #expect(try await trace(.init(githubRunID: "302", githubAttempt: 1)).events.isEmpty)
     }

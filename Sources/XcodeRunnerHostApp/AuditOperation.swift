@@ -84,12 +84,12 @@ struct AuditTrace: Encodable {
         var aliases: [String: Set<String>] = [:]
         for group in operations.values {
             let scope = (group.first?.repository ?? "") + "/" + (group.first?.details["scaleSetID"] ?? "") + "/"
-            let jobs = group.compactMap { $0.details["scaleSetJobID"] }
-            for request in group.compactMap({ $0.details["runnerRequestID"] }) where request != "0" {
+            let jobs = Set(group.compactMap { $0.details["scaleSetJobID"] })
+            for request in Set(group.compactMap({ $0.details["runnerRequestID"] })) where request != "0" {
                 aliases[scope + request, default: []].formUnion(jobs)
             }
         }
-        let identities = operations.mapValues { group -> (job: String, runner: String?, dispatch: String?) in
+        let identities = operations.mapValues { group -> (job: String, runner: String?, dispatch: String?, run: String?, attempt: String?) in
             func field(_ key: String) -> String? { group.lazy.compactMap { $0.details[key] }.first }
             let scope = (group.first?.repository ?? "") + "/" + (field("scaleSetID") ?? "") + "/"
             let job: String
@@ -99,15 +99,23 @@ struct AuditTrace: Encodable {
                 job = scope + (known.count == 1 ? known.first ?? request : request)
             }
             else { job = group.first?.operationID ?? "" }
-            return (job, field("runnerID"), field("dispatchID"))
+            return (job, field("runnerID"), field("dispatchID"), field("githubRunID"), field("attempt"))
         }
         let matches = Dictionary(grouping: identities.values, by: \.job).mapValues { group in
-            (runners: Set(group.compactMap(\.runner)), dispatches: Set(group.compactMap(\.dispatch)))
+            (runners: Set(group.compactMap(\.runner)), dispatches: Set(group.compactMap(\.dispatch)),
+             runs: Set(group.compactMap(\.run)), attempts: Set(group.compactMap(\.attempt)))
         }
         let jobs = Dictionary(grouping: reports) { event -> String in
             guard let key = identities[event.operationID], let known = matches[key.job] else { return event.operationID }
-            if known.runners.count <= 1 && known.dispatches.count <= 1 { return known.dispatches.first ?? key.job }
-            return key.dispatch ?? key.job + "/" + (key.runner ?? event.operationID)
+            var identifier = key.job
+            if known.runs.count > 1 { identifier += "/run/" + (key.run ?? event.operationID) }
+            if known.attempts.count > 1 { identifier += "/attempt/" + (key.attempt ?? event.operationID) }
+            if known.runners.count > 1 { identifier += "/runner/" + (key.runner ?? event.operationID) }
+            if known.dispatches.count > 1 { identifier += "/dispatch/" + (key.dispatch ?? event.operationID) }
+            if known.runs.count <= 1 && known.attempts.count <= 1 && known.runners.count <= 1 && known.dispatches.count == 1 {
+                return known.dispatches.first ?? identifier
+            }
+            return identifier
         }
         let latest = jobs.values.compactMap { group in
             group.compactMap { $0.details["attempt"].flatMap(Int.init) }.max()
