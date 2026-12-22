@@ -145,7 +145,7 @@ final class GitHubJobDispatch {
         let demand: Demand
         let service: UUID?
         var runner: Int?
-        var retry: PickupRetry?
+        var history: PickupRetry
         var pickedUp: JobIdentity?
         var completed = false
         var deliveredAt: Date?
@@ -156,6 +156,7 @@ final class GitHubJobDispatch {
             self.service = service
             id = UUID()
             repository = intake.repository
+            history = PickupRetry(scaleSetID: intake.set.id)
             self.intake = intake
             self.demand = demand
         }
@@ -166,7 +167,7 @@ final class GitHubJobDispatch {
             repository = saved.repository
             runner = saved.runner
             pickedUp = saved.pickedUp
-            retry = saved.retry
+            history = saved.retry ?? PickupRetry(scaleSetID: nil)
             completed = saved.completed ?? false
             intake = nil
             demand = Demand(event: nil, time: now, pollID: nil)
@@ -301,12 +302,12 @@ final class GitHubJobDispatch {
         guard let registrations else { return }
         let running = active.compactMapValues { run in
             run.runner.map { Registration(id: run.id, repository: run.repository, runner: $0, deliveredAt: run.deliveredAt,
-                                          pickedUp: run.pickedUp, retry: run.retry, completed: run.completed, service: run.service) }
+                                          pickedUp: run.pickedUp, retry: run.history, completed: run.completed, service: run.service) }
         }
         // Until GitHub creates the runner, a reservation has no entry in running.
         var pending = retries
-        for run in active.values where run.runner == nil {
-            if let retry = run.retry { pending[run.repository, default: []].append(retry) }
+        for run in active.values where run.runner == nil && !run.history.macs.isEmpty {
+            pending[run.repository, default: []].append(run.history)
         }
         let registry = Registry(running: running, retries: pending, removals: removals, scaleSets: scaleSets ?? self.scaleSets,
                                 labels: workload == nil ? nil : labels)
@@ -441,7 +442,7 @@ final class GitHubJobDispatch {
             if let pending = retries[intake.repository], let retry = pending.first {
                 var failed = Set(pending.flatMap(\.macs))
                 for (slot, run) in active where run.repository == intake.repository && run.pickedUp == nil && !run.completed {
-                    if let history = run.retry { failed.formUnion(history.macs) }
+                    failed.formUnion(run.history.macs)
                     if run.pickupTimedOut(at: now()) { failed.insert(slot.mac) }
                 }
                 let alternatives = eligible.filter { !failed.contains(waiting[$0].slot.mac) }
@@ -465,7 +466,7 @@ final class GitHubJobDispatch {
             let offer = waiting.remove(at: index)
             let run = Reservation(intake, intake.pending.removeFirst(), service: offer.service)
             if let retry = retries[intake.repository]?.first {
-                run.retry = retry
+                run.history = retry
                 retries[intake.repository]?.removeFirst()
                 if retries[intake.repository]?.isEmpty == true { retries[intake.repository] = nil }
             }
@@ -538,7 +539,7 @@ final class GitHubJobDispatch {
             return job
         } catch {
             let failure = error
-            let cancelled = Task.isCancelled || failure is CancellationError
+            let cancelled = Task.isCancelled || failure is CancellationError || failure is PublicRunnerControls.Paused
             run.record(.admissionEnded, slot: slot, outcome: cancelled ? .cancelled : .failed)
             do { try await remove(slot, run: run, failed: !cancelled && intake.failure == nil) }
             catch { throw HostSettingsError("\(failure.localizedDescription) Cleanup failed: \(error.localizedDescription)") }
@@ -560,9 +561,9 @@ final class GitHubJobDispatch {
         let timedOut = run.pickupTimedOut(at: now())
         func release() {
             active[slot] = nil
-            guard !run.completed, run.pickedUp == nil, run.retry != nil || timedOut else { return }
-            let setID = run.intake?.set.id ?? intakes[repository]?.set.id
-            var retry = run.retry ?? PickupRetry(scaleSetID: setID)
+            guard !run.completed, run.pickedUp == nil, !run.history.macs.isEmpty || timedOut else { return }
+            var retry = run.history
+            if let original = retry.scaleSetID, let current = intakes[repository]?.set.id, current != original { return }
             if timedOut || failed { retry.recordFailure(on: slot.mac) }
             retries[repository, default: []].append(retry)
         }
@@ -597,7 +598,7 @@ final class GitHubJobDispatch {
                 if !run.delivered { intake.pending.insert(run.demand, at: 0) }
                 reconcileDemand(in: intake)
             }
-            if run.runner != nil || run.retry != nil { try saveRegistrations() }
+            if run.runner != nil || !run.history.macs.isEmpty { try saveRegistrations() }
         }
         run.removal = removal
         defer { run.removal = nil }

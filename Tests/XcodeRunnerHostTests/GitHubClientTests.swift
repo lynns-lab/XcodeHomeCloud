@@ -826,6 +826,7 @@ struct GitHubClientTests {
         let interrupted = Task {
             let candidate = GitHubJobDispatch.Slot(mac: renewedBeforeExit ? spare.mac : UUID(), number: 2)
             return try await offer(candidate, to: dispatch) { _ in
+                if renewedBeforeExit && !native { throw PublicRunnerControls.Paused() }
                 if renewedBeforeExit { throw CancellationError() }
                 throw HostLinkError.unexpectedReply
             }
@@ -854,7 +855,9 @@ struct GitHubClientTests {
         if !renewedBeforeExit { try receive(renewal, assigned: 2) }
         try await waitUntil { receiver != nil }
         try #require(receiver == spare.mac)
-        if renewedBeforeExit {
+        if renewedBeforeExit && !native {
+            await #expect(throws: PublicRunnerControls.Paused.self) { _ = try await interrupted.value }
+        } else if renewedBeforeExit {
             await #expect(throws: CancellationError.self) { _ = try await interrupted.value }
         } else {
             await #expect(throws: HostLinkError.self) { _ = try await interrupted.value }
@@ -899,6 +902,7 @@ struct GitHubClientTests {
         let second = GitHubJobDispatch.Slot(mac: sameMac ? mac : UUID(), number: 2)
         let one = try await offer(first, to: dispatch) { _ in }
         let two = try await offer(second, to: dispatch) { _ in }
+        try dispatch.restore(in: root)
         time.withLock { $0.addTimeInterval(300) }
         #expect(dispatch.plan([], for: mac).withdrawn.contains(one.id))
         #expect(dispatch.plan([], for: second.mac).withdrawn.contains(two.id))
