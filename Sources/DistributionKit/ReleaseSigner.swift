@@ -27,6 +27,7 @@ struct ReleaseSigner {
     struct Product {
         let url: URL
         let targets: [URL]
+        var isDiskImage: Bool { url.pathExtension.lowercased() == "dmg" }
     }
 
     private struct Entry: Decodable {
@@ -141,12 +142,7 @@ struct ReleaseSigner {
         guard result.terminationStatus.isSuccess else { throw HostSettingsError("\(step) failed on the manager (\(result.terminationStatus)).") }
     }
 
-    func sign(_ input: URL, before: @MainActor @Sendable (ReleaseSigningStep) async throws -> Void) async throws -> URL {
-        let product = try Self.unpack(input, into: root.appending(path: "product"))
-        try FileManager.default.removeItem(at: input)
-        let image = product.url.pathExtension.lowercased() == "dmg"
-        let app = product.url.pathExtension.lowercased() == "app"
-        try await before(.sign)
+    func signTargets(_ product: Product) async throws {
         for target in product.targets {
             if try target.resourceValues(forKeys: [.isDirectoryKey]).isDirectory == true {
                 let bundle = Bundle(url: target)
@@ -156,10 +152,19 @@ struct ReleaseSigner {
                 }
             }
             var args = ["--force", "--timestamp", "--sign", identity]
-            if !image { args += ["--options", "runtime", "--preserve-metadata=entitlements"] }
+            if !product.isDiskImage { args += ["--options", "runtime", "--preserve-metadata=identifier,entitlements"] }
             try await run("/usr/bin/codesign", args + [target.path], step: "Code signing")
             try await run("/usr/bin/codesign", ["--verify", "--strict", target.path], step: "Signature verification")
         }
+    }
+
+    func sign(_ input: URL, before: @MainActor @Sendable (ReleaseSigningStep) async throws -> Void) async throws -> URL {
+        let product = try Self.unpack(input, into: root.appending(path: "product"))
+        try FileManager.default.removeItem(at: input)
+        let image = product.isDiskImage
+        let app = product.url.pathExtension.lowercased() == "app"
+        try await before(.sign)
+        try await signTargets(product)
 
         let zip = root.appending(path: "release.zip")
         func package() async throws {

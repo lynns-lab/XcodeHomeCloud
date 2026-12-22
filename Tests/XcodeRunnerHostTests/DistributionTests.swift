@@ -1478,6 +1478,37 @@ struct DistributionTests {
         #expect(transfer.chunks == 1)
     }
 
+    @Test func signingRetainsTheCodeIdentifierAndEntitlementsOfAStagedBundle() async throws {
+        let files = FileManager.default
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? files.removeItem(at: root) }
+        let app = root.appending(path: "Host.app")
+        let contents = app.appending(path: "Contents")
+        try files.createDirectory(at: contents.appending(path: "MacOS"), withIntermediateDirectories: true)
+        try files.copyItem(at: URL(filePath: "/usr/bin/true"), to: contents.appending(path: "MacOS/host"))
+        let info = ["CFBundleIdentifier": "org.example.runtime", "CFBundleExecutable": "host", "CFBundlePackageType": "APPL"]
+        try PropertyListEncoder().encode(info).write(to: contents.appending(path: "Info.plist"))
+        let entitlements = root.appending(path: "entitlements.plist")
+        let encoder = PropertyListEncoder()
+        encoder.outputFormat = .xml
+        try encoder.encode(["com.apple.security.cs.allow-dyld-environment-variables": true]).write(to: entitlements)
+        func codesign(_ arguments: [String]) throws {
+            let command = Process()
+            command.executableURL = URL(filePath: "/usr/bin/codesign")
+            command.arguments = arguments + [app.path]
+            try command.run()
+            command.waitUntilExit()
+            try #require(command.terminationStatus == 0)
+        }
+        try codesign(["--force", "--sign", "-", "--identifier", "org.example.signed", "--entitlements", entitlements.path])
+        let lease = try FileHandle(forReadingFrom: entitlements)
+        defer { try? lease.close() }
+        let signer = ReleaseSigner(root: root, lease: lease.fileDescriptor, identity: "-", keyID: "", issuer: UUID(), privateKey: Data())
+        try await signer.signTargets(.init(url: app, targets: [app]))
+        try codesign(["--verify", "--strict", "-R",
+                      #"=identifier "org.example.signed" and entitlement["com.apple.security.cs.allow-dyld-environment-variables"] exists"#])
+    }
+
     @Test func signingPackageKeepsRelativeLinksInsideTheProduct() throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
