@@ -70,6 +70,12 @@ A `secrets.change` event identifies the item, operation, repository ID and store
 
 Use `keys` events to check administrator changes, release key revisions, repository and account grants, recovery and rollback. Key IDs are local registry IDs. The log excludes credentials and key material.
 
+### Trace an archive or TestFlight upload
+
+Find an archive in `host audit list --category distribution --json`. Use `host audit trace --distribution ID --json` with its run ID. The archive, each upload attempt and subsequent App Store Connect checks share that ID. Check the actor on each event. A different dashboard can request an upload or cancellation. Background checks use the system actor.
+
+A failure before transfer can be retried. If a transfer is unconfirmed, check its status before acting. A confirmed upload may still be processing. Dashboard readers see only repositories currently visible in distribution history. The manager retains audit events separately from archive files.
+
 ### Trace a signing request
 
 On the manager or an approved dashboard, run `xcode-runner host audit list --category signing --json` and follow an `operationID` with `host audit trace --operation ID --json`. The actor identifies the requesting Mac. GitHub run checks supply the original and triggering accounts, commit, run ID and attempt. The trace separates authorization checks, input, signing, notarization, product transfer and the manager sending its receipt. Apple’s `notarizationID` remains visible if a later step fails. A sent receipt alone cannot confirm that a job saved the product.

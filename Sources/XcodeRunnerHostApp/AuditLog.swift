@@ -290,7 +290,7 @@ private actor AuditStore {
         }
     }
 
-    func list(_ query: AuditQuery, administrator: Bool) throws -> AuditPage {
+    func list(_ query: AuditQuery, administrator: Bool, distributions: Set<String>?) throws -> AuditPage {
         guard query.limit > 0 else { throw HostSettingsError("Use a positive audit page size.") }
         // Bound memory per HostLink reply. The cursor continues the same search without dropping rows.
         let limit = min(query.limit, 1000)
@@ -308,6 +308,10 @@ private actor AuditStore {
             includeFailures(in: &settings)
             var rows = AuditEvent.order { $0.id.desc() }
             if !administrator { rows = rows.where { !$0.restricted } }
+            if let distributions {
+                let visible = distributions.map(Optional.some)
+                rows = rows.where { !$0.category.eq("distribution") || $0.repository.in(visible) }
+            }
             if let cutoff = settings.cutoff(at: now) {
                 rows = rows.where { $0.occurredAt.gte(cutoff) }
             }
@@ -414,7 +418,7 @@ final class AuditLog {
     }
 
     func answer(_ request: AuditRequest, administrator: Bool, access: AuditEvent,
-                importReports: @MainActor () async -> Void = {},
+                distributions: Set<String>? = nil, importReports: @MainActor () async -> Void = {},
                 authorized: @MainActor () -> Bool) async throws -> AuditPage {
         // XPC handlers outlive their callers. Shutdown also needs the access record queued below.
         activeRequests += 1
@@ -434,7 +438,7 @@ final class AuditLog {
         do {
             switch request {
             case .list(let query):
-                let page = try await store.list(query, administrator: administrator)
+                let page = try await store.list(query, administrator: administrator, distributions: distributions)
                 guard authorized() else {
                     result.outcome = "refused"
                     throw HostSettingsError("Audit access changed. Repeat the request.")
@@ -504,13 +508,18 @@ extension HostSettingsModel {
             access.event = "audit.retentionChanged"
             access.retentionDays = days
         }
+        func visibleDistributions() -> Set<String>? {
+            guard requester != nil else { return nil }
+            return Set(distribution.ledger.environments.compactMap { hasPrivateRepository($0.id) ? String($0.id) : nil })
+        }
+        let distributions = visibleDistributions()
         do {
             var page = try await audit.answer(request, administrator: administrator, access: access,
-                                              importReports: importLocalChanges) {
+                                              distributions: distributions, importReports: importLocalChanges) {
                 guard management.manager == nil else { return false }
                 guard let requester else { return true }
                 guard let pairing = management.dashboard(requester) else { return false }
-                return !administrator || management.mayManageKeys(pairing)
+                return (!administrator || management.mayManageKeys(pairing)) && distributions == visibleDistributions()
             }
             if case .list(let query) = request { includeReportCoverage(in: &page, for: query) }
             return .audit(page)

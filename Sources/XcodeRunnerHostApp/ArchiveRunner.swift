@@ -60,7 +60,7 @@ struct LocalDistributionService: DistributionService {
                         return try await Self.remote(job, source: tar, to: file, mac: mac, endpoint: endpoint) {
                             try requireDispatch()
                             guard peers.mac(mac.id) != nil else { throw HostSettingsError("The runner is no longer paired.") }
-                            try progress(.building(mac.name))
+                            try progress(.building(mac.name, mac: mac.id))
                         }
                     } catch HostAvailability.busy { busy = true }
                     catch HostAvailability.unavailable(let reason) { reasons.append("\(mac.name): \(reason)") }
@@ -192,6 +192,22 @@ struct LocalDistributionService: DistributionService {
 }
 
 extension HostSettingsModel: DistributionHost {
+    func recordDistribution(_ change: DistributionEvent) {
+        let dashboard = change.dashboard == management.hostID ? nil : change.dashboard
+        var event = auditEvent("distribution." + change.action, category: "distribution", requester: dashboard,
+                               mac: change.runner, outcome: change.outcome)
+        if let run = change.runID { event.operationID = run.uuidString }
+        if change.dashboard == nil && ["appleStatus", "recovery", "saveProgress"].contains(change.action) {
+            event.actor = "system"
+            event.actorName = nil
+            event.source = "system"
+        }
+        event.details = change.details
+        event.repository = change.repository.map(String.init)
+        event.reason = change.reason
+        audit.record(event)
+    }
+
     var isRunning: Bool { hostState == .running }
 
     func authorizesDashboard(_ id: UUID) -> Bool {
