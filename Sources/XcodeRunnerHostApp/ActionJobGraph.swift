@@ -18,24 +18,37 @@ struct ActionJobGraph: Codable, Equatable, Sendable {
         Self(jobs: [], reason: reason)
     }
 
-    static func childNames(for call: WorkflowJobDefinition, in definitions: [WorkflowJobDefinition],
-                           jobs: [ActionJob]) -> Set<String> {
+    static func childJobs(for call: WorkflowJobDefinition, in definitions: [WorkflowJobDefinition],
+                          jobs: [ActionJob]) -> [ActionJob] {
         let prefix = call.displayName + " / "
         // A skipped caller can coexist with an independent job whose name contains the same prefix.
         if jobs.contains(where: { $0.name == call.displayName && $0.conclusion == "skipped" }) { return [] }
-        return Set(jobs.compactMap { job in
-            guard job.name.hasPrefix(prefix),
-                  !definitions.contains(where: { $0.qualifiedID != call.qualifiedID && $0.couldProduce(job.name) })
-            else { return nil }
-            return String(job.name.dropFirst(prefix.count))
-        })
+        let candidates = jobs.filter { $0.name.hasPrefix(prefix) }
+        var names = Set(candidates.map(\.name))
+        guard let longest = names.map({ $0.utf8.count }).max() else { return [] }
+        for other in definitions where other.qualifiedID != call.qualifiedID {
+            if let exact = other.names(matching: names, upTo: longest) {
+                names.subtract(exact)
+                if candidates.contains(where: { $0.conclusion == "skipped" && $0.name == other.displayName }) {
+                    names.remove(other.displayName)
+                }
+            } else {
+                names = names.filter { !other.couldProduce($0) }
+            }
+            if names.isEmpty { return [] }
+        }
+        return candidates.compactMap { job in
+            guard names.contains(job.name) else { return nil }
+            return ActionJob(id: job.id, name: String(job.name.dropFirst(prefix.count)), status: job.status,
+                             conclusion: job.conclusion, htmlUrl: nil, steps: nil)
+        }
     }
 
-    static func matches(_ children: [WorkflowJobDefinition], names: Set<String>) -> Bool {
-        let longest = names.map { $0.utf8.count }.max() ?? 0
+    static func matches(_ children: [WorkflowJobDefinition], jobs: [ActionJob]) -> Bool {
+        let graph = resolve(definitions: children, jobs: jobs)
+        if graph.jobs.contains(where: { $0.jobIDs?.isEmpty == false }) { return true }
         return children.contains { child in
-            if child.reusable { return names.contains { $0.hasPrefix(child.displayName + " / ") } }
-            return child.names(matching: names, upTo: longest)?.isEmpty == false
+            child.reusable && jobs.contains { $0.name.hasPrefix(child.displayName + " / ") }
         }
     }
 

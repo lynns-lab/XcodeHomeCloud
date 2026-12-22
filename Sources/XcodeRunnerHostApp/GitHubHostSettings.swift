@@ -1170,17 +1170,20 @@ final class GitHubHostSettings {
             let call = definitions[index]
             guard let path = call.localWorkflow, case .none = call.matrix, !call.displayName.contains("${{"),
                   let child = GitHubClient.WorkflowFile(path: path, sha: file.sha),
-                  expanded.insert(call.displayName).inserted else {
+                  !expanded.contains(call.displayName) else {
                 index += 1
                 continue
             }
-            let names = ActionJobGraph.childNames(for: call, in: definitions, jobs: jobs)
-            guard !names.isEmpty, case .success(let children) = await read(child),
-                  ActionJobGraph.matches(children, names: names) else {
+            let candidates = ActionJobGraph.childJobs(for: call, in: definitions, jobs: jobs)
+            guard !candidates.isEmpty, expanded.insert(call.displayName).inserted,
+                  case .success(let children) = await read(child),
+                  ActionJobGraph.matches(children, jobs: candidates) else {
                 index += 1
                 continue
             }
             WorkflowJobDefinitions.expand(&definitions, at: index, with: children)
+            // Concrete children can rule out a match that was ambiguous with a shorter caller prefix.
+            index = 0
         }
         var graph = ActionJobGraph.resolve(definitions: definitions, jobs: jobs)
         graph.fileName = String(file.path.dropFirst(".github/workflows/".count))

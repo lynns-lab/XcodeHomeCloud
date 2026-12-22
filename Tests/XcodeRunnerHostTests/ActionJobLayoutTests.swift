@@ -52,6 +52,21 @@ struct ActionJobLayoutTests {
         #expect(viewport.origin.y + viewport.content.height * viewport.scale == bottom)
     }
 
+    @Test func zoomingIntoEmptySpaceBetweenBranchesRetainsAVisibleJob() {
+        var viewport = ActionJobLayout.Viewport()
+        viewport.content = CGSize(width: 3104, height: 188)
+        viewport.width = 680
+        viewport.frames = [
+            .job(1): CGRect(x: 0, y: 110, width: 260, height: 46),
+            .job(2): CGRect(x: 1264, y: 32, width: 260, height: 46)
+        ]
+        viewport.zoom(to: 1, at: CGPoint(x: 310, y: 200))
+        let visible = CGRect(origin: .zero, size: CGSize(width: viewport.width, height: viewport.height))
+        #expect(viewport.frames.values.contains {
+            visible.contains($0.offsetBy(dx: viewport.origin.x, dy: viewport.origin.y))
+        })
+    }
+
     @Test func fitFollowsResizesAndMatrixExpansionUntilManualZoom() {
         var viewport = ActionJobLayout.Viewport()
         viewport.content = CGSize(width: 1000, height: 120)

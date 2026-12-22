@@ -97,7 +97,6 @@ private struct JobCanvas: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @FocusState private var focus: Target?
     @State private var hovered: Target?
-    @State private var frames: [Target: CGRect] = [:]
     @GestureState private var translation: CGSize = .zero
     @GestureState private var pinch: MagnifyGesture.Value?
 
@@ -141,7 +140,7 @@ private struct JobCanvas: View {
                     }
                 }
                 .onChange(of: focus) {
-                    if let focus, let frame = frames[focus] { viewport.reveal(frame) }
+                    if let focus, let frame = viewport.frames[focus] { viewport.reveal(frame) }
                 }
         }
     }
@@ -184,7 +183,7 @@ private struct JobCanvas: View {
                 }
                 .accessibilityHidden(true)
                 .allowsHitTesting(false)
-                .onChange(of: bounds, initial: true) { frames = bounds }
+                .onChange(of: bounds, initial: true) { viewport.frames = bounds }
                 .onChange(of: visibleSelection(in: bounds)) { _, selection in
                     if let selection, let frame = bounds[.job(selection.jobID)], !viewport.isFitted {
                         viewport.reveal(frame)
@@ -334,7 +333,7 @@ private struct JobCanvas: View {
             return .handled
         }
         .onMoveCommand { direction in
-            if let next = layout.neighbor(of: id, in: group, moving: direction, frames: frames) { focus = next }
+            if let next = layout.neighbor(of: id, in: group, moving: direction, frames: viewport.frames) { focus = next }
         }
         .accessibilityAddTraits(selected ? .isSelected : [])
         .accessibilityValue(value, isEnabled: !value.isEmpty)

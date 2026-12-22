@@ -1925,6 +1925,30 @@ struct GitHubHostSettingsTests {
         #expect(await transport.requests.last?.url?.path == workflowPath)
     }
 
+    @Test func overlappingCallerNamesResolveAfterReadingTheShorterPrefix() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let path = "/repositories/1/actions/runs/42"
+        let caller = """
+            jobs:
+              ios:
+                name: Test / iOS
+                uses: ./.github/workflows/checks.yml
+              test:
+                name: Test
+                uses: ./.github/workflows/checks.yml
+            """
+        let jobs = #"{"jobs":[{"id":1,"name":"Test / iOS / Build","status":"completed"},{"id":2,"name":"Test / Build","status":"completed"}]}"#
+        let (model, _) = try await actionsHost(at: root, replies: [
+            workflowAttempt(path), .init(path: path + "/jobs", body: jobs), workflowContents(caller),
+            workflowContents(path: "/repositories/1/contents/.github/workflows/checks.yml")
+        ])
+        guard case .actionJobs(_, _, _, _, _, let graph?) = await model.actions(in: 1, attempt: .init(run: 42, number: nil))
+        else { throw HostLinkError.unexpectedReply }
+        #expect(graph.jobs.first { $0.id == "ios/build" }?.jobIDs == [1])
+        #expect(graph.jobs.first { $0.id == "test/build" }?.jobIDs == [2])
+    }
+
     @Test func refreshingALiveGraphKeepsAllCalledWorkflowsInTheCache() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

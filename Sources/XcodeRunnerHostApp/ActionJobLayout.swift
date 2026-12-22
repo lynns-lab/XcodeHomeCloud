@@ -140,6 +140,7 @@ struct ActionJobLayout {
 extension ActionJobLayout {
     /// Card frames stay in graph coordinates. Only the viewport changes while navigating.
     struct Viewport {
+        var frames: [Target: CGRect] = [:]
         var content: CGSize = .zero {
             didSet { keepGraphVisible() }
         }
@@ -181,6 +182,16 @@ extension ActionJobLayout {
             let y = min(content.height, max(0, (anchor.y - origin.y) / scale))
             pan(by: CGSize(width: x * (scale - next), height: y * (scale - next)))
             manualScale = next
+
+            // A sparse workflow can have empty space between branches even inside its bounds.
+            let visible = area.offsetBy(dx: -origin.x, dy: -origin.y)
+                .applying(CGAffineTransform(scaleX: 1 / next, y: 1 / next))
+            if !frames.values.contains(where: visible.intersects) {
+                func distance(_ rect: CGRect) -> CGFloat {
+                    hypot(rect.midX - x, rect.midY - y)
+                }
+                if let nearest = frames.values.min(by: { distance($0) < distance($1) }) { reveal(nearest) }
+            }
         }
 
         mutating func pan(by delta: CGSize) {

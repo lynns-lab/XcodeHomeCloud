@@ -241,10 +241,34 @@ struct ActionJobGraphTests {
             """)
         let call = try #require(definitions.first)
         let docs = job(1, "Tests / Docs")
-        #expect(ActionJobGraph.childNames(for: call, in: definitions, jobs: [docs]).isEmpty)
-        #expect(ActionJobGraph.childNames(for: call, in: [call], jobs: [docs, job(2, "Tests", skipped: true)]).isEmpty)
+        #expect(ActionJobGraph.childJobs(for: call, in: definitions, jobs: [docs]).isEmpty)
+        #expect(ActionJobGraph.childJobs(for: call, in: [call], jobs: [docs, job(2, "Tests", skipped: true)]).isEmpty)
         let children = try WorkflowJobDefinitions.read("jobs:\n  check:\n    name: Check")
-        #expect(!ActionJobGraph.matches(children, names: ["Docs"]))
+        #expect(!ActionJobGraph.matches(children, jobs: [job(1, "Docs")]))
+    }
+
+    @Test func enumeratedMatrixDoesNotHideASkippedMatrixInACalledWorkflow() throws {
+        let definitions = try WorkflowJobDefinitions.read("""
+            jobs:
+              ci:
+                uses: ./.github/workflows/ci.yml
+              platforms:
+                name: ${{ matrix.os }}
+                strategy:
+                  matrix:
+                    os: [macOS, iOS]
+            """)
+        let children = try WorkflowJobDefinitions.read("""
+            jobs:
+              test:
+                strategy:
+                  matrix:
+                    os: [macOS, iOS]
+            """)
+        let call = try #require(definitions.first)
+        let jobs = [job(1, "ci / test", skipped: true), job(2, "iOS")]
+        let candidates = ActionJobGraph.childJobs(for: call, in: definitions, jobs: jobs)
+        #expect(ActionJobGraph.matches(children, jobs: candidates))
     }
 
     @Test func omitsNamesThatCouldComeFromAReusableWorkflowMatrix() throws {
