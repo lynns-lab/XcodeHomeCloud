@@ -28,7 +28,7 @@ extension RepositoryEnvironmentRequest.Action {
 extension HostSettingsModel {
     func receiveActionsAudit(_ batch: AuditDelivery, from pairing: HostPairing) async throws {
         guard management.manager == nil, management.dashboard(pairing.id) == pairing else { throw HostLinkError.rejected }
-        let events = try batch.reports.map { report in
+        var events = try batch.reports.map { report in
             guard report.name == "audit.missing" ||
                     (["secrets.change", "secrets.refresh"].contains(report.name) &&
                      report.details["store"] == "githubActions" &&
@@ -40,6 +40,15 @@ extension HostSettingsModel {
             event.category = report.name == "audit.missing" ? "audit" : "secrets"
             event.restricted = true
             return event
+        }
+        if batch.unreadable > 0 {
+            var loss = auditEvent("audit.missing", category: "audit", requester: pairing.id, mac: pairing.id,
+                                  outcome: "unknown")
+            loss.eventID = pairing.id.uuidString + "/unreadableActions"
+            loss.macName = pairing.name
+            loss.reason = "unreadableActions"
+            loss.restricted = true
+            events.append(loss)
         }
         try await audit.receive(events)
     }
@@ -60,7 +69,7 @@ extension ManagerSource {
         case .remote(let hosts, let host):
             if let queue = hosts.dashboardAudit {
                 try queue.enqueue(event, for: host.id)
-                await hosts.deliverActionsAudit(to: host)
+                hosts.scheduleActionsAudit(to: host)
             } else {
                 let batch = AuditDelivery(reports: [event], pending: 1, unreadable: 0)
                 guard case .completed = try await hosts.dashboardReply(.deliverAudit(batch), from: host) else {
@@ -72,17 +81,24 @@ extension ManagerSource {
 }
 
 extension PairedMacs {
-    func deliverActionsAudit(to host: PairedMac) async {
-        guard let queue = dashboardAudit else { return }
+    func scheduleActionsAudit(to host: PairedMac) {
+        guard let queue = dashboardAudit, sendingAudit[host.id] == nil else { return }
+        sendingAudit[host.id] = Task { [weak self] in
+            defer { self?.sendingAudit[host.id] = nil }
+            await self?.deliverActionsAudit(queue, to: host)
+        }
+    }
+
+    private func deliverActionsAudit(_ queue: AuditQueue, to host: PairedMac) async {
         do {
             while !Task.isCancelled {
                 let batch = try queue.delivery(for: host.id)
-                guard !batch.reports.isEmpty else { return }
+                guard !batch.reports.isEmpty || batch.unreadable > 0 else { return }
                 guard case .completed = try await dashboardReply(.deliverAudit(batch), from: host) else {
                     throw HostLinkError.unexpectedReply
                 }
                 try queue.acknowledge(batch, for: host.id)
-                if batch.pending <= batch.reports.count + batch.unreadable { break }
+                if batch.reports.isEmpty || batch.unreadable > 0 && batch.pending == batch.unreadable + batch.reports.count { break }
             }
         } catch {
             Logger(subsystem: "lynnpd.xcodehomerunner", category: "Audit").error("Waiting to deliver GitHub Actions changes.")

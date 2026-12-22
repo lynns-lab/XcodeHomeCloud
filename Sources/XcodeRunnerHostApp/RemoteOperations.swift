@@ -1502,9 +1502,10 @@ extension HostSettingsModel {
         var reasons: [String] = []
         let valueID = request?.valueRequest ?? UUID()
         let requested = operation.repositoryEnvironment
-        let valuesEvent: @MainActor @Sendable (String, Int?, UUID?, String?) -> Void = { outcome, repository, mac, reason in
+        let valuesEvent: @MainActor @Sendable (String, Int?, UUID?, String?, Bool) -> Void = { outcome, repository, mac, reason, planning in
             guard let submission else { return }
-            var event = self.auditEvent("secrets.values", category: "secrets", requester: dashboard, mac: mac, outcome: outcome)
+            let name = planning ? "secrets.planningVariables" : "secrets.values"
+            var event = self.auditEvent(name, category: "secrets", requester: dashboard, mac: mac, outcome: outcome)
             event.operationID = valueID.uuidString
             event.details = ["submissionID": submission.uuidString]
             event.repository = repository.map(String.init)
@@ -1523,8 +1524,8 @@ extension HostSettingsModel {
             }
         } catch {
             if includingManagedMacs, requested != nil || request?.valueRequest != nil {
-                if request?.valueRequest == nil { valuesEvent("requested", requested?.id, nil, nil) }
-                valuesEvent("refused", requested?.id, nil, "selectionUnavailable")
+                if request?.valueRequest == nil { valuesEvent("requested", requested?.id, nil, nil, false) }
+                valuesEvent("refused", request?.environmentRepositoryID ?? requested?.id, nil, "selectionUnavailable", false)
             }
             throw error
         }
@@ -1532,7 +1533,7 @@ extension HostSettingsModel {
         let repositoryID = operation.repositoryEnvironment?.id
         if includingManagedMacs, requested != nil, request?.valueRequest == nil {
             request?.valueRequest = valueID
-            valuesEvent("requested", repositoryID, nil, nil)
+            valuesEvent("requested", repositoryID, nil, nil, false)
         }
         // Only a manager can supply an ID on the wire. A dashboard supplies the checkout's name.
         let cacheRepositoryID: Int?
@@ -1550,7 +1551,7 @@ extension HostSettingsModel {
                 }
                 return values
             } catch {
-                valuesEvent("refused", repositoryID, mac, "accessNotVerified")
+                valuesEvent("refused", repositoryID, mac, "accessNotVerified", false)
                 throw HostSettingsError(error.localizedDescription)
             }
         }
@@ -1600,9 +1601,9 @@ extension HostSettingsModel {
                                 self.operations.releaseSubmission(request, on: mac.id)
                                 throw error
                             }
-                        }, delivery: { confirmed in
+                        }, delivery: { confirmed, planning in
                             valuesEvent(confirmed ? "delivered" : "unknown", repositoryID, mac.id,
-                                        confirmed ? nil : "receiptMissing")
+                                        confirmed ? nil : "receiptMissing", planning)
                         }, next: next, reply: reply
                     )
                     return
@@ -1641,6 +1642,9 @@ extension HostSettingsModel {
                 switch operation.command {
                 case .workflow(let workflow):
                     workflowXcode = try jobXcode ?? installation.developerDirectory()?.path
+                    if includingManagedMacs, !workflow.planningVariables.isEmpty {
+                        valuesEvent("delivered", repositoryID, nil, nil, true)
+                    }
                     (labels, workload) = try await operations.route(for: workflow, jobXcode: workflowXcode)
                 case .xcode(let build):
                     labels = []
@@ -1694,7 +1698,7 @@ extension HostSettingsModel {
                                                        slot: (descriptor, reservation),
                                                        labels: selected.labels, workflowXcode: selected.xcode,
                                                        cacheRepositoryID: cacheRepositoryID, localValues: values, activity: activity,
-                                                       valuesReceived: { valuesEvent("delivered", repositoryID, nil, nil) },
+                                                       valuesReceived: { valuesEvent("delivered", repositoryID, nil, nil, false) },
                                                        next: next, reply: { answer in
                             if let forwarded {
                                 switch answer {
@@ -1734,13 +1738,15 @@ extension RemoteOperations {
         _ operation: RemoteOperation, to mac: PairedMac, at endpoint: NWEndpoint, allowRuntimeDownload: Bool,
         hold: RemoteOperationClient.SubmissionHold?,
         accept: @escaping @MainActor @Sendable (HostLinkReply) async throws -> RepositoryValues?,
-        delivery: @escaping @MainActor @Sendable (Bool) -> Void,
+        delivery: @escaping @MainActor @Sendable (_ confirmed: Bool, _ planning: Bool) -> Void,
         next: @escaping @Sendable () async throws -> HostLinkRequest,
         reply: @escaping @Sendable (HostLinkReply) async throws -> Void
     ) async throws {
         let request: RemoteOperationRequest = operation.workflow != nil ? .workflow(operation, dispatch: false)
             : .startIfAvailable(operation, allowRuntimeDownload: allowRuntimeDownload)
-        try await RemoteOperationClient.exchange(request, with: mac, at: endpoint, hold: hold) { accepted, worker in
+        try await RemoteOperationClient.exchange(request, with: mac, at: endpoint, hold: hold, admissionReply: { confirmed in
+            if operation.workflow?.planningVariables.isEmpty == false { delivery(confirmed, true) }
+        }) { accepted, worker in
             if operation.repositoryEnvironment != nil {
                 let values = try await RemoteOperationClient.withKeepalive(to: worker) {
                     try await accept(accepted)
@@ -1751,9 +1757,9 @@ extension RemoteOperations {
                         try await worker.send(.operation(.repositoryValues(values)))
                         guard case .completed = try await worker.receive() else { throw HostLinkError.unexpectedReply }
                     }
-                    await delivery(true)
+                    await delivery(true, false)
                 } catch {
-                    await delivery(false)
+                    await delivery(false, false)
                     throw error
                 }
             } else {

@@ -66,7 +66,7 @@ xcode-runner host audit list --category secrets --repository 101 --json
 xcode-runner host audit list --category keys --since 7d --json
 ```
 
-A `secrets.change` event identifies the item, operation, repository ID and store. The GitHub Actions editor reports edits made on its Mac and retries queued reports when it reconnects. A `secrets.refresh` failure can follow a successful edit. The `secrets.values` events link a request to the submission and show refusal, confirmed delivery or a missing receipt. They omit secret and variable values.
+A `secrets.change` event identifies the item, operation, repository ID and store. The GitHub Actions editor reports edits made on its Mac and retries queued reports when it reconnects. A `secrets.refresh` failure can follow a successful edit. The `secrets.planningVariables` events identify candidate Macs that received workflow variables before job admission. The `secrets.values` events link a request to the submission and show refusal, confirmed delivery or a missing receipt. They omit secret and variable values.
 
 Use `keys` events to check administrator changes, release key revisions, repository and account grants, recovery and rollback. Key IDs are local registry IDs. The log excludes credentials and key material.
 

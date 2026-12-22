@@ -65,8 +65,12 @@ extension HostSettingsModel {
         return try await AuditOperation.$current.withValue(.init(requester: dashboard)) {
             let change = request.auditFields()
             let saved = Mutex<[String: String]>([:])
+            let installed = Mutex<String?>(nil)
             var outcome = "refused"
             defer {
+                if let fingerprint = installed.withLock({ $0 }) {
+                    recordChange("keys.certificateInstalled", details: ["fingerprint": fingerprint], restricted: true)
+                }
                 if let change {
                     var fields = change.fields
                     fields["keyID"] = change.key?.uuidString
@@ -78,7 +82,7 @@ extension HostSettingsModel {
             outcome = "failed"
             let result = try await releaseKeys.answer(request, resolve: { login in
                 try await self.github.signingUser(login)
-            }, committed: { previous, current in
+            }, installed: { fingerprint in installed.withLock { $0 = fingerprint } }, committed: { previous, current in
                 let id = change?.key ?? current.first(where: { key in !previous.contains { $0.id == key.id } })?.id
                 guard let id else { return }
                 let old = previous.first { $0.id == id }

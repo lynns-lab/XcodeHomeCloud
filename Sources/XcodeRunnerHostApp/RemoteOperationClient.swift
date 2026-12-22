@@ -571,15 +571,23 @@ enum RemoteOperationClient {
     static func exchange<T: Sendable>(
         _ request: RemoteOperationRequest, with host: PairedMac, at endpoint: NWEndpoint, version: Int = HostLink.version,
         hold: SubmissionHold? = nil, progress: RemoteOperationProgress? = nil,
+        admissionReply: @escaping @MainActor @Sendable (Bool) -> Void = { _ in },
         body: @escaping @Sendable (HostLinkReply, HostLink.Exchange) async throws -> T
     ) async throws -> T {
         let accepted = Mutex(false)
         do {
             return try await HostLink.exchange(with: endpoint, key: host.pairing.symmetricKey, identity: host.id.uuidString,
                                                version: version, forOperation: true) { link in
-                var response = try await HostLink.within(HostLink.requestTimeout) {
-                    try await link.send(.operation(request))
-                    return try await link.receive()
+                var response: HostLinkReply
+                do {
+                    response = try await HostLink.within(HostLink.requestTimeout) {
+                        try await link.send(.operation(request))
+                        return try await link.receive()
+                    }
+                    await admissionReply(true)
+                } catch {
+                    await admissionReply(false)
+                    throw error
                 }
                 // The manager has answered and may now contact several runners, each with its own deadline.
                 if request.dispatches, case .operation(.dispatching) = response {

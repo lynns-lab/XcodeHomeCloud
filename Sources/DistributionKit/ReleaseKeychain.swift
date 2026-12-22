@@ -241,6 +241,7 @@ package actor ReleaseKeychain {
                         resolve: @MainActor @Sendable (String) async throws -> SigningUser = { _ in
                             throw HostSettingsError("Connect GitHub on the manager.")
                         },
+                        installed: @Sendable (String) -> Void = { _ in },
                         committed: @Sendable ([ReleaseKey], [ReleaseKey]) -> Void = { _, _ in },
                         authorize: @MainActor @Sendable () throws -> [GitHubRepository]) async throws -> ReleaseKeyReport {
         try Task.checkCancellation()
@@ -339,6 +340,7 @@ package actor ReleaseKeychain {
         try validate(await authorize())
         if case .certificate(let data, let password) = install {
             _ = try SigningUpdate.importIdentity(data, password: password, install: true, type: "Developer ID Application")
+            if let certificate { installed(certificate.id) }
         }
         let sync: ReleaseSync?
         do {
