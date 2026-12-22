@@ -310,6 +310,9 @@ private actor AuditStore {
 final class AuditLog {
     private let store: AuditStore
     private var pending: Task<Void, Never>?
+    private var activeRequests = 0
+    private var drainWaiters: [CheckedContinuation<Void, Never>] = []
+    var isWaitingForRequests: Bool { !drainWaiters.isEmpty }
 
     init(root: URL, now: @escaping @Sendable () -> Date = { .now }) {
         store = AuditStore(root: root, now: now)
@@ -334,6 +337,9 @@ final class AuditLog {
     }
 
     func flush() async {
+        if activeRequests > 0 {
+            await withCheckedContinuation { drainWaiters.append($0) }
+        }
         await pending?.value
         await store.persistGap()
     }
@@ -348,7 +354,17 @@ final class AuditLog {
 
     func answer(_ request: AuditRequest, administrator: Bool, access: AuditEvent,
                 authorized: @MainActor () -> Bool) async throws -> AuditPage {
-        await flush()
+        // XPC handlers outlive their callers. Shutdown also needs the access record queued below.
+        activeRequests += 1
+        defer {
+            activeRequests -= 1
+            if activeRequests == 0 {
+                for waiter in drainWaiters { waiter.resume() }
+                drainWaiters.removeAll()
+            }
+        }
+        await pending?.value
+        await store.persistGap()
         var result = access
         var recorded = false
         defer { if !recorded { record(result) } }

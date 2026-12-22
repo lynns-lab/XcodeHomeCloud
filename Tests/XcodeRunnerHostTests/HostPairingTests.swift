@@ -1603,6 +1603,31 @@ struct HostPairingTests {
         await host.audit.flush()
     }
 
+    @Test func auditFlushWaitsForRetentionAndItsReceipt() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let host = managedMac(at: root)
+        var entry = host.auditEvent("audit.retentionChanged", category: "audit")
+        entry.retentionDays = 7
+        var shutdown: Task<AuditPage?, Never>?
+        let saved = try await host.audit.answer(.retention(days: 7), administrator: true, access: entry) {
+            // Enter flush synchronously before authorization returns and the write can start.
+            shutdown = Task.immediate { @MainActor in
+                await host.audit.flush()
+                let reopened = managedMac(at: root)
+                let reply = await reopened.answerAudit(.list(.init(category: "audit")))
+                await reopened.audit.flush()
+                guard case .audit(let page) = reply else { return nil }
+                return page
+            }
+            #expect(host.audit.isWaitingForRequests)
+            return true
+        }
+        let page = await shutdown?.value
+        #expect(page?.retentionDays == 7)
+        #expect(page?.events.first?.eventID == saved.events.first?.eventID)
+    }
+
     @Test func idleAuditExpirationSurvivesRemovingRetention() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
