@@ -20,6 +20,7 @@ package struct ReleaseRecovery: Identifiable, Sendable {
 
 package enum ReleaseCloudAction: Sendable {
     case enable
+    case startNew
     case refresh
     case restore(ReleaseSync)
 }
@@ -70,8 +71,11 @@ struct CloudReleases: Codable, Sendable {
         })
     }
 
-    mutating func updateIdentities(replacing previous: Self? = nil, installed: () throws -> [DeveloperIdentity],
-                                   transfer: (String) throws -> ReleaseIdentity) {
+    @concurrent mutating func updateIdentities(
+        replacing previous: Self? = nil,
+        installed: @Sendable () throws -> [DeveloperIdentity],
+        transfer: @Sendable (String) throws -> ReleaseIdentity
+    ) async {
         let teams = teams
         let registered = registered
         automatic = automatic.filter { teams.contains($0.key) }
@@ -167,10 +171,12 @@ extension ReleaseKeychain {
     }
 
     /// Called only by the local manager's recovery sheet. Listing never installs or activates an identity.
-    package func recoveryChoices() throws -> (choices: [ReleaseRecovery], problems: [String]) {
+    package func recoveryChoices() throws -> (choices: [ReleaseRecovery], problems: [String], missing: Bool) {
         var choices: [ReleaseRecovery] = []
         var problems: [String] = []
-        for id in try cloud.accounts() {
+        let accounts = try cloud.accounts()
+        let missing = try local().binding.map { !accounts.contains($0.activation.id) } ?? false
+        for id in accounts {
             do {
                 let record = try synchronized(id)
                 choices.append(ReleaseRecovery(sync: record.summary, keys: record.keys))
@@ -178,7 +184,7 @@ extension ReleaseKeychain {
                 problems.append("Could not load release keychain \(id.uuidString.prefix(8)). \(error.localizedDescription)")
             }
         }
-        return (choices.sorted { $0.sync.updated > $1.sync.updated }, problems)
+        return (choices.sorted { $0.sync.updated > $1.sync.updated }, problems, missing)
     }
 
     package typealias UndoApprovalChange = @MainActor @Sendable () throws -> Void
@@ -193,14 +199,20 @@ extension ReleaseKeychain {
         let previous: CloudReleases?
         var record: CloudReleases
         switch action {
-        case .enable:
-            guard local.binding == nil else { throw HostSettingsError("This manager already uses iCloud Keychain.") }
+        case .enable, .startNew:
+            if case .startNew = action {
+                guard let binding = local.binding, try cloud.read(binding.activation.id) == nil else {
+                    throw HostSettingsError("The release keychain changed. Refresh and review it first.")
+                }
+            } else if local.binding != nil {
+                throw HostSettingsError("This manager already uses iCloud Keychain.")
+            }
             previous = nil
             record = CloudReleases(activation: .init(id: UUID(), owner: UUID()), manager: manager, entries: local.entries)
-            record.updateIdentities(installed: identities, transfer: transfer)
+            await record.updateIdentities(installed: identities, transfer: transfer)
         case .refresh:
             guard var active = try registry().cloud else { throw HostSettingsError("Enable iCloud Keychain first.") }
-            active.updateIdentities(installed: identities, transfer: transfer)
+            await active.updateIdentities(installed: identities, transfer: transfer)
             _ = try await authorize()
             try Task.checkCancellation()
             guard base == generation else { throw HostSettingsError("Release keys changed. Refresh and try again.") }
@@ -235,6 +247,9 @@ extension ReleaseKeychain {
         do {
             guard base == generation else { throw HostSettingsError("Release keys changed. Refresh and try again.") }
             try Task.checkCancellation()
+            if case .startNew = action, let binding = local.binding, try cloud.read(binding.activation.id) != nil {
+                throw HostSettingsError("The previous release keychain arrived. Refresh and review it first.")
+            }
             try activate(record, replacing: previous)
         } catch let failure {
             do { try await undoApprovalChange?() }

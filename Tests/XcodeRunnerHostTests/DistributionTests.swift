@@ -1332,6 +1332,35 @@ struct DistributionTests {
         #expect(restored.sync?.problems == selection.problems)
     }
 
+    @Test func aPendingExportDoesNotDelayRevocationOrOverwriteIt() async throws {
+        let identity = try JSONDecoder().decode(DeveloperIdentity.self, from: Data("""
+        {"id":"one","name":"Test"}
+        """.utf8))
+        let prompt = DispatchSemaphore(value: 0)
+        let exporting = Mutex(false)
+        let registry = ReleaseKeychain(store: MemorySecretStore(), cloud: MemoryReleaseCloud(), identities: { [identity] },
+            transfer: { _ in
+                exporting.withLock { $0 = true }
+                #expect(prompt.wait(timeout: .now() + 10) == .success)
+                return ReleaseIdentity(data: Data([1]), password: "fixture")
+            }, install: { _, _ in Issue.record("Enrollment should not install anything.") })
+        let repo = GitHubRepository(id: 7, fullName: "owner/app", isPrivate: true, visibility: "private")
+        let added = try await registry.answer(.add(name: "Certificate", material: .installed(fingerprint: identity.id)),
+                                              authorize: { [repo] })
+        let key = try #require(added.keys.first)
+        let allowed = try await registry.answer(.access(id: key.id, revision: key.revision, repository: repo, allow: true),
+                                                authorize: { [repo] })
+        let grant = try #require(allowed.keys.first)
+        let enrollment = Task { try await registry.configureCloud(.enable, manager: "Manager") { nil } }
+        try await waitUntil { exporting.withLock { $0 } }
+        _ = try await registry.answer(.access(id: grant.id, revision: grant.revision, repository: repo, allow: false),
+                                      authorize: { [repo] })
+        prompt.signal()
+        await #expect(throws: HostSettingsError.self) { try await enrollment.value }
+        let report = try await registry.answer(.list, authorize: { [repo] })
+        #expect(report.sync == nil && report.keys.first?.repositories.isEmpty == true)
+    }
+
     @Test func renewalKeepsTheRecoverableKeyUntilItsReplacementIsAvailable() async throws {
         let cloud = MemoryReleaseCloud()
         let keys = try JSONDecoder().decode([DeveloperIdentity].self, from: Data("""
@@ -1407,6 +1436,15 @@ struct DistributionTests {
         let selection = try #require(available.sync)
         let recovered = try await reopened.configureCloud(.restore(selection), manager: "Mac") { nil }
         #expect(recovered.sync?.id == selection.id)
+        let active = try #require(recovered.sync)
+        await #expect(throws: HostSettingsError.self) {
+            try await reopened.configureCloud(.startNew, manager: "Mac") { nil }
+        }
+        try cloud.remove(active.id, revision: active.revision)
+        #expect(try await reopened.recoveryChoices().missing)
+        let replacementRegistry = try await reopened.configureCloud(.startNew, manager: "Mac") { nil }
+        #expect(replacementRegistry.keys.isEmpty && replacementRegistry.sync?.id != active.id)
+        #expect(try await !reopened.recoveryChoices().missing)
     }
 
     @Test func losingTheRunnerAssignmentCancelsSigning() async throws {

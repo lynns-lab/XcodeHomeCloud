@@ -323,7 +323,7 @@ package actor ReleaseKeychain {
         do {
             if var record = current.cloud {
                 record.entries = entries
-                record.updateIdentities(replacing: install == nil ? current.cloud : nil, installed: identities, transfer: transfer)
+                await record.updateIdentities(replacing: install == nil ? current.cloud : nil, installed: identities, transfer: transfer)
                 // A Keychain export prompt can outlive the dashboard's approval.
                 try validate(await authorize())
                 sync = try saveChanges(&record)

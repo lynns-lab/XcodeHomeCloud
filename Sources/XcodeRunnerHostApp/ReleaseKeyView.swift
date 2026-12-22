@@ -519,6 +519,8 @@ struct ReleaseCloudView: View {
     @State private var choices: [ReleaseRecovery] = []
     @State private var restoring: ReleaseSync?
     @State private var enabling = false
+    @State private var missing = false
+    @State private var startingNew = false
     @State private var loading = false
     @State private var issue: String?
     @State private var received: Bool?
@@ -544,6 +546,14 @@ struct ReleaseCloudView: View {
                         }
                     } else if let error = keychain.issue {
                         ErrorText(error)
+                        if missing, let settings = model.manager.localSettings {
+                            Button("Start a New Release Keychain…") { startingNew = true }
+                                .confirmationDialog("Start a new release keychain?", isPresented: $startingNew) {
+                                    Button("Start New") { configure(.startNew, on: settings) }
+                                } message: {
+                                    Text("This Mac will use an empty keychain. The previous iCloud record stays untouched. You’ll need to approve dashboards again. If you expect your keys to arrive, wait and refresh first.")
+                                }
+                        }
                     } else if let settings = model.manager.localSettings {
                         Button("Enable iCloud Keychain…") { enabling = true }
                             .confirmationDialog("Save this manager’s release keys in iCloud Keychain?", isPresented: $enabling) {
@@ -614,12 +624,14 @@ struct ReleaseCloudView: View {
         issue = nil
         received = nil
         choices = []
+        missing = false
         await keychain.refresh(model.manager)
         guard !Task.isCancelled else { return }
         do {
             if let settings = model.manager.localSettings {
                 if keychain.keys.isEmpty {
                     let report = try await settings.releaseRecoveryChoices()
+                    missing = report.missing
                     choices = report.choices.filter { $0.id != keychain.sync?.id }
                     if !report.problems.isEmpty { issue = report.problems.joined(separator: "\n") }
                 }

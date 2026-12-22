@@ -12,7 +12,7 @@ extension HostSettingsModel {
         }
     }
 
-    func releaseRecoveryChoices() async throws -> (choices: [ReleaseRecovery], problems: [String]) {
+    func releaseRecoveryChoices() async throws -> (choices: [ReleaseRecovery], problems: [String], missing: Bool) {
         try requireLocalManager()
         let choices = try await releaseKeys.recoveryChoices()
         try requireLocalManager()
@@ -23,8 +23,10 @@ extension HostSettingsModel {
         try requireLocalManager()
         return try await releaseKeys.configureCloud(action, manager: management.name) {
             try self.requireLocalManager()
-            if case .restore = action { return try self.management.requireKeyReapproval() }
-            return nil
+            switch action {
+            case .restore, .startNew: return try self.management.requireKeyReapproval()
+            case .enable, .refresh: return nil
+            }
         }
     }
 
