@@ -149,7 +149,9 @@ package struct DistributionRun: Codable, Identifiable, Sendable {
         case .building:
             waitingReasons = nil
             stage = .interrupted
-        case .preparing: stage = .failed
+        case .preparing:
+            attempts += 1
+            stage = .failed
         case .sending: stage = .unknown
         default: break
         }
@@ -256,7 +258,6 @@ package final class DistributionManager {
                 let original = state.runs[index].stage
                 state.runs[index].recover()
                 if original != state.runs[index].stage {
-                    if original == .preparing { state.runs[index].attempts += 1 }
                     let run = state.runs[index]
                     audit(.init("recovery", run.auditOutcome, dashboard: nil, run: run, reason: "managerRestart"))
                     recovered = true
@@ -354,7 +355,7 @@ package final class DistributionManager {
     private func store(_ run: DistributionRun, dashboard: UUID? = nil, runner: UUID? = nil,
                        checkingStatus: Bool = false) throws {
         let previous = ledger.runs.first { $0.id == run.id }
-        let actor = dashboard ?? active?.dashboard
+        let actor = dashboard ?? (!checkingStatus && active?.id == run.id ? active?.dashboard : nil)
         var next = ledger
         if let i = next.runs.firstIndex(where: { $0.id == run.id }) { next.runs[i] = run }
         else { next.runs.insert(run, at: 0) }
@@ -546,7 +547,12 @@ package final class DistributionManager {
             } catch {
                 // Keep the same retry boundary in memory as on launch if the last write failed.
                 if let index = ledger.runs.firstIndex(where: { $0.id == run.id }) {
+                    let stage = ledger.runs[index].stage
                     ledger.runs[index].recover()
+                    let recovered = ledger.runs[index]
+                    if recovered.stage != stage {
+                        audit(.init("recovery", recovered.auditOutcome, dashboard: nil, run: recovered, reason: "ledgerWriteFailed"))
+                    }
                 }
                 warning = "Could not save distribution progress. Check the archive and Apple’s upload status. \(error.localizedDescription)"
             }
@@ -643,9 +649,11 @@ package final class DistributionManager {
         var next = run
         var outcome = "pending"
         var reason: String? = "notVisibleYet"
+        var checked: ArchivePlan?
         do {
             let current = try ledger.environment(run.plan.environment.id)
             let plan = try run.resumed(with: current, forUpload: false)
+            checked = plan
             if let result = try await service.status(plan) {
                 guard run.appleID == nil || run.appleID == result.id else {
                     throw HostSettingsError("Apple returned a different build. Verify it in App Store Connect.")
@@ -663,7 +671,7 @@ package final class DistributionManager {
         }
         if let latest = ledger.runs.first(where: { $0.id == run.id }), latest.stage != run.stage { return }
         if dashboard != nil || next.stage != run.stage || next.appleID != run.appleID || next.message != run.message {
-            audit(.init("appleStatus", outcome, dashboard: dashboard, run: next, reason: reason))
+            audit(.init("appleStatus", outcome, dashboard: dashboard, run: next, plan: checked, reason: reason))
         }
         do { try store(next, dashboard: dashboard, checkingStatus: true) } catch { warning = error.localizedDescription }
     }

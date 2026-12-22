@@ -277,6 +277,11 @@ struct DistributionTests {
         var archived = run()
         archived.stage = .archived
         archived.digest = "digest"
+        var preparing = run()
+        preparing.stage = .preparing
+        preparing.attempts = 2
+        preparing.recover()
+        #expect(preparing.stage == .failed && preparing.attempts == 3)
         let ledger = DistributionLedger(environments: [waiting.plan.environment], runs: [waiting, archived])
         try JSONEncoder().encode(ledger).write(to: root.appending(path: "Distribution.json"))
         var changes: [DistributionEvent] = []
@@ -961,6 +966,7 @@ struct DistributionTests {
         let restored = DistributionManager(root: root, service: service, audit: settingsHost.recordDistribution)
         let unknown = try #require(restored.ledger.runs.first)
         #expect(!unknown.canUpload && unknown.stage == .unknown)
+        await #expect(throws: HostSettingsError.self) { try await restored.answer(upload, from: dashboard, settings: host) }
         let filter = AuditQuery(category: "distribution", operationID: archive.id.uuidString)
         guard case .audit(let pending) = await settingsHost.answerAudit(.list(filter)) else { throw HostLinkError.unexpectedReply }
         let trace = AuditTrace(events: pending.events.reversed(), gaps: pending.coverage.gaps)
@@ -984,6 +990,8 @@ struct DistributionTests {
         try FileManager.default.createDirectory(at: file, withIntermediateDirectories: false)
         await restored.maintain()
         #expect(restored.issue != nil)
+        guard case .audit(let failed) = await settingsHost.answerAudit(.list(filter)) else { throw HostLinkError.unexpectedReply }
+        #expect(failed.events.first?.event == "distribution.saveProgress" && failed.events.first?.actor == "system")
         #expect(restored.ledger.runs.first?.stage == .compliance)
         try FileManager.default.removeItem(at: file)
         try FileManager.default.moveItem(at: original, to: file)

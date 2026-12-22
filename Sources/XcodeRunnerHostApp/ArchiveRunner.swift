@@ -197,7 +197,7 @@ extension HostSettingsModel: DistributionHost {
         var event = auditEvent("distribution." + change.action, category: "distribution", requester: dashboard,
                                mac: change.runner, outcome: change.outcome)
         if let run = change.runID { event.operationID = run.uuidString }
-        if change.dashboard == nil && ["appleStatus", "recovery"].contains(change.action) {
+        if change.dashboard == nil && ["appleStatus", "recovery", "saveProgress"].contains(change.action) {
             event.actor = "system"
             event.actorName = nil
             event.source = "system"
