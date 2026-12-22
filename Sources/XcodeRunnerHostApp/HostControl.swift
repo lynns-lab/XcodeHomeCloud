@@ -16,7 +16,7 @@ struct HostControl: AsyncParsableCommand {
         commandName: "xcode-runner host",
         abstract: "Configure the paired manager, its runners, and the local XcodeHomeRunner service.",
         subcommands: [
-            Status.self, Runs.self, Runners.self, Runtimes.self, Configure.self, Pause.self, Resume.self, Restart.self, Labels.self, GitHub.self, Repositories.self, Secrets.self, Pairing.self, Macs.self, VMCommand.self,
+            Status.self, Audit.self, Runs.self, Runners.self, Runtimes.self, Configure.self, Pause.self, Resume.self, Restart.self, Labels.self, GitHub.self, Repositories.self, Secrets.self, Pairing.self, Macs.self, VMCommand.self,
         ]
     )
 

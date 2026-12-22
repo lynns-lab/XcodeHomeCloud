@@ -42,11 +42,17 @@ provenance_flags="XCODE_RUNNER_BUILD_PROVENANCE_LDFLAGS=-Xlinker -sectcreate -Xl
 mkdir -p "$output"
 # Limit packages to arm64 because none of the three executables links x86_64 objects.
 if [[ "$team" == "-" ]]; then
+    # Disposable CI guests have no interactive macro approvals. Use the reviewed package revisions.
+    packages=()
+    if [[ "${GITHUB_ACTIONS:-}" == true ]]; then
+        packages=(-onlyUsePackageVersionsFromResolvedFile -skipMacroValidation)
+    fi
     # Only the provisioned app can use the data protection keychain.
     plutil -remove keychain-access-groups -o "$metadata_directory/adhoc.entitlements" \
         "$source_directory/App/XcodeHomeRunner/XcodeHomeRunner.entitlements"
     # Xcode adds a debugging entitlement in plain builds; installed apps do not need it.
     xcodebuild build -quiet -workspace "$workspace" -scheme XcodeHomeRunner \
+        ${packages[@]+"${packages[@]}"} \
         -configuration Release -destination 'generic/platform=macOS' -derivedDataPath "$derived_data" \
         ARCHS=arm64 "$provenance_flags" XCODE_HOME_RUNNER_ENTITLEMENTS="$metadata_directory/adhoc.entitlements" \
         CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY=- CODE_SIGN_INJECT_BASE_ENTITLEMENTS=NO

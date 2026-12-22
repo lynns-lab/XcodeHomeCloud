@@ -1,0 +1,481 @@
+import Foundation
+import OSLog
+import SQLiteData
+import XcodeRunnerHostProtocol
+
+/// Only fields approved for sharing belong here. In particular, an error is a reason code, never its description.
+@Table("auditEvents")
+struct AuditEvent: Codable, Sendable {
+    var id: Int64?
+    var eventID = UUID().uuidString
+    var operationID = UUID().uuidString
+    var occurredAt = Date.now
+    var recordedAt = Date.now
+    var actor: String
+    var actorName: String?
+    var source: String
+    var mac: String
+    var macName: String?
+    var repository: String?
+    var category: String
+    var event: String
+    var outcome: String
+    var reason: String?
+    var restricted = false
+    var retentionDays: Int?
+}
+
+private struct AuditCursor: Codable {
+    let eventID: String
+    let since: Date?
+    let until: Date?
+}
+
+struct AuditQuery: Codable, Sendable {
+    var since: Date?
+    var until: Date?
+    var mac: String?
+    var actor: String?
+    var repository: String?
+    var category: String?
+    var event: String?
+    var outcome: String?
+    var limit = 100
+    var cursor: String?
+}
+
+enum AuditRequest: Codable, Sendable {
+    case list(AuditQuery)
+    case retention(days: Int?)
+}
+
+struct AuditPage: Codable, Sendable {
+    struct Coverage: Codable, Sendable {
+        var scope = "manager"
+        var earliestAvailableAt: Date
+        var complete: Bool
+        var gaps: [String]
+    }
+
+    var schemaVersion = 1
+    var events: [AuditEvent]
+    var nextCursor: String?
+    var coverage: Coverage
+    var warnings: [String]
+    var retentionDays: Int?
+}
+
+@Table("auditState")
+private struct AuditState {
+    var id: Int
+    var since: Date
+    var retentionDays: Int?
+    var expired = false
+    var firstFailure: Date?
+    var lastFailure: Date?
+
+    func cutoff(at now: Date) -> Date? {
+        retentionDays.map { now.addingTimeInterval(-Double($0) * 86400) }
+    }
+
+    mutating func expire(in db: Database, at now: Date) throws {
+        guard let cutoff = cutoff(at: now) else { return }
+        try AuditEvent.where { $0.occurredAt.lt(cutoff) }.delete().execute(db)
+        if db.changesCount > 0 { expired = true }
+        since = Swift.max(since, cutoff)
+        if let firstFailure, firstFailure < cutoff { expired = true }
+        if let lastFailure, lastFailure < cutoff {
+            firstFailure = nil
+            self.lastFailure = nil
+        }
+    }
+
+    mutating func includeFailure(_ date: Date) {
+        firstFailure = Swift.min(firstFailure ?? date, date)
+        lastFailure = Swift.max(lastFailure ?? date, date)
+    }
+
+    func page(_ events: [AuditEvent], cursor: String? = nil, start: Date? = nil, end: Date? = nil, now: Date) -> AuditPage {
+        let earliest = Swift.max(since, cutoff(at: now) ?? since)
+        var gaps: [String] = []
+        if start.map({ $0 < earliest }) ?? (expired || end != nil || cutoff(at: now).map { $0 > since } == true) { gaps.append("beforeAvailableHistory") }
+        if let firstFailure, let lastFailure, lastFailure >= (start ?? .distantPast),
+           firstFailure < (end ?? .distantFuture), lastFailure >= (cutoff(at: now) ?? .distantPast) {
+            gaps.append("writeFailed")
+        }
+        return AuditPage(events: events, nextCursor: cursor,
+                         coverage: .init(earliestAvailableAt: earliest, complete: gaps.isEmpty, gaps: gaps),
+                         warnings: gaps.isEmpty ? [] : ["Some audit events may be unavailable."],
+                         retentionDays: retentionDays)
+    }
+}
+
+/// The manager owns one database. Sequence numbers stay local so a cursor cannot disclose hidden events.
+private actor AuditStore {
+    let root: URL
+    private var database: DatabaseQueue?
+    private var missedWrite: ClosedRange<Date>?
+
+    // A failed database write cannot reliably store its own coverage gap.
+    private var marker: URL { root.appending(path: "Audit.pending-gap") }
+
+    nonisolated let now: @Sendable () -> Date
+
+    init(root: URL, now: @escaping @Sendable () -> Date) {
+        self.root = root
+        self.now = now
+    }
+
+    func open(since start: Date = .now) throws -> DatabaseQueue {
+        if let database { return database }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        do {
+            let gap = try JSONDecoder().decode(ClosedRange<Date>.self, from: Data(contentsOf: marker))
+            includeMissing(gap.lowerBound)
+            includeMissing(gap.upperBound)
+        } catch CocoaError.fileReadNoSuchFile {}
+        let beginning = min(start, missedWrite?.lowerBound ?? start)
+        let queue = try DatabaseQueue(path: root.appending(path: "Audit.sqlite").path(percentEncoded: false))
+        var migrator = DatabaseMigrator()
+        migrator.registerMigration("Create audit log") { db in
+            try #sql("""
+                CREATE TABLE auditEvents (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    eventID TEXT NOT NULL UNIQUE, operationID TEXT NOT NULL,
+                    occurredAt TEXT NOT NULL, recordedAt TEXT NOT NULL,
+                    actor TEXT NOT NULL, actorName TEXT, source TEXT NOT NULL,
+                    mac TEXT NOT NULL, macName TEXT, repository TEXT,
+                    category TEXT NOT NULL, event TEXT NOT NULL, outcome TEXT NOT NULL,
+                    reason TEXT, restricted INTEGER NOT NULL, retentionDays INTEGER
+                ) STRICT
+                """).execute(db)
+            try #sql("CREATE INDEX auditTime ON auditEvents(occurredAt)").execute(db)
+            try #sql("CREATE INDEX auditOperation ON auditEvents(operationID)").execute(db)
+            try #sql("""
+                CREATE TABLE auditState (
+                    id INTEGER PRIMARY KEY, since TEXT NOT NULL, retentionDays INTEGER, expired INTEGER NOT NULL, firstFailure TEXT, lastFailure TEXT
+                ) STRICT
+                """).execute(db)
+            try AuditState.insert { AuditState(id: 1, since: beginning) }.execute(db)
+        }
+        try migrator.migrate(queue)
+        database = queue
+        return queue
+    }
+
+    static func state(_ db: Database) throws -> AuditState {
+        guard let state = try AuditState.all.fetchOne(db) else { throw HostSettingsError("Audit settings are missing.") }
+        return state
+    }
+
+    func append(_ event: AuditEvent) throws {
+        var entry = event
+        entry.recordedAt = now()
+        do {
+            try open(since: min(entry.occurredAt, entry.recordedAt)).write { db in
+                var settings = try Self.state(db)
+                includeFailures(in: &settings)
+                try AuditEvent.insert { entry }.execute(db)
+                try settings.expire(in: db, at: entry.recordedAt)
+                if missedWrite != nil || settings.retentionDays != nil {
+                    try AuditState.update(settings).execute(db)
+                }
+            }
+            clearGap()
+        } catch {
+            markMissing(entry.occurredAt)
+            Logger(subsystem: "lynnpd.xcodehomerunner", category: "Audit").error("Could not save an audit event.")
+            throw HostSettingsError("The manager could not save the audit event. Check disk space and permissions.")
+        }
+    }
+
+    func markMissing(_ date: Date) {
+        includeMissing(date)
+        do { try JSONEncoder().encode(missedWrite).write(to: marker, options: .atomic) }
+        catch {
+            Logger(subsystem: "lynnpd.xcodehomerunner", category: "Audit").error("Could not save the audit gap marker.")
+        }
+    }
+
+    private func clearGap() {
+        guard missedWrite != nil else { return }
+        do { try FileManager.default.removeItem(at: marker) }
+        catch CocoaError.fileNoSuchFile {}
+        catch {
+            Logger(subsystem: "lynnpd.xcodehomerunner", category: "Audit").error("Could not remove the audit gap marker.")
+            return
+        }
+        missedWrite = nil
+    }
+
+    private func includeMissing(_ date: Date) {
+        let first = min(missedWrite?.lowerBound ?? date, date)
+        let last = max(missedWrite?.upperBound ?? date, date)
+        missedWrite = first...last
+    }
+
+    private func includeFailures(in settings: inout AuditState) {
+        guard let missedWrite else { return }
+        settings.includeFailure(missedWrite.lowerBound)
+        settings.includeFailure(missedWrite.upperBound)
+    }
+
+    func maintain() {
+        persistGap()
+        do {
+            let queue = try open()
+            guard try queue.read({ try Self.state($0).retentionDays != nil }) else { return }
+            try queue.write { db in
+                var settings = try Self.state(db)
+                try settings.expire(in: db, at: now())
+                try AuditState.update(settings).execute(db)
+            }
+        } catch {
+            Logger(subsystem: "lynnpd.xcodehomerunner", category: "Audit").error("Audit cleanup failed. Will retry.")
+        }
+    }
+
+    func persistGap() {
+        guard missedWrite != nil else { return }
+        do {
+            try open().write { db in
+                var settings = try Self.state(db)
+                includeFailures(in: &settings)
+                try AuditState.update(settings).execute(db)
+            }
+            clearGap()
+        } catch {
+            Logger(subsystem: "lynnpd.xcodehomerunner", category: "Audit").error("Could not persist the audit gap.")
+        }
+    }
+
+    func list(_ query: AuditQuery, administrator: Bool) throws -> AuditPage {
+        guard query.limit > 0 else { throw HostSettingsError("Use a positive audit page size.") }
+        // Bound memory per HostLink reply. The cursor continues the same search without dropping rows.
+        let limit = min(query.limit, 1000)
+        let now = now()
+        var bounds = AuditCursor(eventID: "", since: query.since, until: query.until)
+        if let cursor = query.cursor {
+            guard let bytes = Data(base64Encoded: cursor),
+                  let decoded = try? JSONDecoder().decode(AuditCursor.self, from: bytes) else {
+                throw HostSettingsError("Invalid audit cursor. Use nextCursor from the previous page.")
+            }
+            bounds = decoded
+        }
+        return try open().read { db in
+            var settings = try Self.state(db)
+            includeFailures(in: &settings)
+            var rows = AuditEvent.order { $0.id.desc() }
+            if !administrator { rows = rows.where { !$0.restricted } }
+            if let cutoff = settings.cutoff(at: now) {
+                rows = rows.where { $0.occurredAt.gte(cutoff) }
+            }
+            if query.cursor != nil {
+                guard let boundary = try rows.where({ $0.eventID.eq(bounds.eventID) }).fetchOne(db)?.id else {
+                    throw HostSettingsError("This audit cursor is no longer available. Start a new search.")
+                }
+                rows = rows.where { $0.id.lt(Optional(boundary)) }
+            }
+            if let since = bounds.since { rows = rows.where { $0.occurredAt.gte(since) } }
+            if let until = bounds.until { rows = rows.where { $0.occurredAt.lt(until) } }
+            if let mac = query.mac {
+                let id = UUID(uuidString: mac)?.uuidString ?? mac
+                rows = rows.where { $0.mac.eq(id) || $0.macName.eq(mac) }
+            }
+            if let actor = query.actor {
+                let id = UUID(uuidString: actor)?.uuidString ?? actor
+                rows = rows.where { $0.actor.eq(id) || $0.actorName.eq(actor) }
+            }
+            if let repository = query.repository { rows = rows.where { $0.repository.eq(repository) } }
+            if let category = query.category { rows = rows.where { $0.category.eq(category) } }
+            if let event = query.event { rows = rows.where { $0.event.eq(event) } }
+            if let outcome = query.outcome { rows = rows.where { $0.outcome.eq(outcome) } }
+
+            var events = try rows.limit(limit + 1).fetchAll(db)
+            var next: String?
+            if events.count > limit {
+                events.removeLast()
+                if let last = events.last {
+                    let cursor = AuditCursor(eventID: last.eventID, since: bounds.since, until: bounds.until)
+                    next = try JSONEncoder().encode(cursor).base64EncodedString()
+                }
+            }
+            for index in events.indices { events[index].id = nil }
+            return settings.page(events, cursor: next, start: bounds.since, end: bounds.until, now: now)
+        }
+    }
+}
+
+@MainActor
+final class AuditLog {
+    private let store: AuditStore
+    private var pending: Task<Void, Never>?
+
+    init(root: URL, now: @escaping @Sendable () -> Date = { .now }) {
+        store = AuditStore(root: root, now: now)
+    }
+
+    /// Synchronous controls enqueue in action order. Reads and shutdown wait for preceding writes.
+    func record(_ event: AuditEvent) {
+        let previous = pending
+        pending = Task { [store] in
+            await previous?.value
+            do { try await store.append(event) }
+            catch { /* The store reports the gap on the next read. */ }
+        }
+    }
+
+    func markMissing(_ time: Date) {
+        let previous = pending
+        pending = Task { [store] in
+            await previous?.value
+            await store.markMissing(time)
+        }
+    }
+
+    func flush() async {
+        await pending?.value
+        await store.persistGap()
+    }
+
+    func maintain() async {
+        while !Task.isCancelled {
+            await store.maintain()
+            do { try await Task.sleep(for: .seconds(3600)) }
+            catch { return }
+        }
+    }
+
+    func answer(_ request: AuditRequest, administrator: Bool, access: AuditEvent,
+                authorized: @MainActor () -> Bool) async throws -> AuditPage {
+        await flush()
+        var result = access
+        var recorded = false
+        defer { if !recorded { record(result) } }
+        do {
+            switch request {
+            case .list(let query):
+                let page = try await store.list(query, administrator: administrator)
+                guard authorized() else {
+                    result.outcome = "refused"
+                    throw HostSettingsError("Audit access changed. Repeat the request.")
+                }
+                return page
+            case .retention(let days):
+                guard administrator, days.map({ $0 > 0 }) ?? true else {
+                    result.outcome = "refused"
+                    throw HostSettingsError("Only an administrator can set a positive retention period or keep all events.")
+                }
+                let queue = try await store.open()
+                // Keep the final grant check and this destructive transaction in one main actor turn.
+                guard authorized() else {
+                    result.outcome = "refused"
+                    throw HostSettingsError("Audit access changed. Repeat the request.")
+                }
+                let page = try Self.changeRetention(access, in: queue, at: store.now())
+                recorded = true
+                return page
+            }
+        } catch {
+            if result.outcome != "refused" { result.outcome = "failed" }
+            throw error
+        }
+    }
+
+    private static func changeRetention(_ access: AuditEvent, in queue: DatabaseQueue, at date: Date) throws -> AuditPage {
+        try queue.write { db in
+            var entry = access
+            entry.recordedAt = date
+            var settings = try AuditStore.state(db)
+            try settings.expire(in: db, at: entry.recordedAt)
+            settings.retentionDays = entry.retentionDays
+            try settings.expire(in: db, at: entry.recordedAt)
+            try AuditState.update(settings).execute(db)
+            try AuditEvent.insert { entry }.execute(db)
+            return settings.page([entry], now: entry.recordedAt)
+        }
+    }
+}
+
+extension HostSettingsModel {
+    func auditEvent(_ event: String, category: String, requester: UUID? = nil, source: String = "app",
+                    mac: UUID? = nil, outcome: String = "succeeded") -> AuditEvent {
+        AuditEvent(actor: requester?.uuidString ?? "local",
+                   actorName: requester.flatMap { management.dashboard($0)?.name },
+                   source: requester == nil ? source : "dashboard", mac: mac?.uuidString ?? "manager",
+                   macName: mac == nil ? management.name : mac.flatMap { managedMacs.mac($0)?.name },
+                   category: category, event: event, outcome: outcome)
+    }
+
+    func answerAudit(_ request: AuditRequest, from requester: UUID? = nil) async -> HostLinkReply {
+        do { try management.restorePairingsIfNeeded() }
+        catch { return .refused("The service could not verify its pairings.") }
+        guard management.manager == nil else { return .refused("Read the audit log on the manager.") }
+        let administrator: Bool
+        if let requester {
+            guard let pairing = management.dashboard(requester) else { return .refused("The dashboard pairing changed.") }
+            administrator = management.mayManageKeys(pairing)
+        } else {
+            administrator = true
+        }
+        var access = auditEvent("audit.read", category: "audit", requester: requester, source: "cli")
+        if case .retention(let days) = request {
+            access.event = "audit.retentionChanged"
+            access.retentionDays = days
+        }
+        do {
+            let page = try await audit.answer(request, administrator: administrator, access: access) {
+                guard management.manager == nil else { return false }
+                guard let requester else { return true }
+                guard let pairing = management.dashboard(requester) else { return false }
+                return !administrator || management.mayManageKeys(pairing)
+            }
+            return .audit(page)
+        } catch let error as HostSettingsError { return .refused(error.message) }
+        catch { return .refused("The manager could not access its audit log. Check storage and permissions.") }
+    }
+
+    func pauseEvent(_ paused: Bool, vm: PublicRunnerChange.Target? = nil, requester: UUID? = nil,
+                    source: String = "app", mac: UUID? = nil) -> AuditEvent {
+        let target = vm == nil ? "runner" : "publicVM"
+        var event = auditEvent(target + (paused ? ".pause" : ".resume"), category: "configuration",
+                               requester: requester, source: source, mac: mac)
+        if let vm, vm.repository != PublicRunnerStatus.poolTarget { event.repository = String(vm.repository) }
+        return event
+    }
+
+    private func recordsOnManager(_ event: AuditEvent) -> Bool {
+        do { try management.restorePairingsIfNeeded() }
+        catch {
+            audit.markMissing(event.occurredAt)
+            return false
+        }
+        return management.manager == nil
+    }
+
+    func recordRemotePause(_ event: AuditEvent?, error: (any Error)? = nil) {
+        guard var event, recordsOnManager(event) else { return }
+        if let error {
+            if case .refused = error as? HostLinkError {
+                event.outcome = "refused"
+                event.reason = "changeRefused"
+            } else if error is HostSettingsError {
+                event.outcome = "refused"
+                event.reason = "changeRefused"
+            } else {
+                event.outcome = "unknown"
+                event.reason = "changeNotConfirmed"
+            }
+        }
+        audit.record(event)
+    }
+
+    func recordPause(_ event: AuditEvent?, succeeded: Bool) {
+        guard var event, recordsOnManager(event) else { return }
+        if !succeeded {
+            event.outcome = "refused"
+            event.reason = "changeRefused"
+        }
+        audit.record(event)
+    }
+}

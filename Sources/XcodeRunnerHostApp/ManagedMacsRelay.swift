@@ -302,7 +302,17 @@ final class ManagedMacsRelay {
     func answer(
         _ request: ManagedMacsRequest, from requester: HostPairing.ID?, on host: HostSettingsModel
     ) async -> (reply: HostLinkReply, registrationsChanged: Bool) {
+        let event: AuditEvent?
+        switch request {
+        case .setPaused(let paused, let mac):
+            event = host.pauseEvent(paused, requester: requester, source: "service", mac: mac)
+        case .changePublic(.setPaused(let paused), let target, let mac), .changeHostedVM(.setPaused(let paused), let target, let mac):
+            event = host.pauseEvent(paused, vm: target, requester: requester, source: "service", mac: mac)
+        default: event = nil
+        }
+        var relayFailure: (any Error)?
         if let requester, host.management.dashboard(requester) == nil {
+            host.recordPause(event, succeeded: false)
             return (.refused("The dashboard pairing changed."), false)
         }
         let dashboard = requester ?? commands
@@ -314,6 +324,7 @@ final class ManagedMacsRelay {
             do {
                 _ = try await macs.relay(request, to: mac)
             } catch {
+                relayFailure = error
                 throw HostLinkError.refused(PairedMacSettings.changeFailure(error, on: macs.mac(mac)?.name ?? "The Mac"))
             }
         }
@@ -400,8 +411,10 @@ final class ManagedMacsRelay {
                 pairing?.cancel()
                 await pairing?.value
             }
+            host.recordRemotePause(event)
             return (.macs(report(for: dashboard, on: host)), registrationsChanged)
         } catch {
+            host.recordRemotePause(event, error: relayFailure ?? error)
             return (.refused(error.localizedDescription), false)
         }
     }

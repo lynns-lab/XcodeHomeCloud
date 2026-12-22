@@ -22,7 +22,7 @@ def build_probe(package, product, *, scheme=None, locked=False):
             *([] if os.environ.get("XCODE_RUNNER_CACHE_CONFIG") else ["--compilation-cache", root / "PackageCAS"]),
             "--map-source-directory", "--cache-diagnostics",
             "--", "-configuration", "Debug", "-jobs", "3",
-            *(["-disableAutomaticPackageResolution"] if locked else []),
+            "-onlyUsePackageVersionsFromResolvedFile", "-skipMacroValidation",
         ], check=True)
         return derived / "Build/Products/Debug" / product
 

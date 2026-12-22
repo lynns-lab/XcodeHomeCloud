@@ -1491,13 +1491,196 @@ struct HostPairingTests {
         #expect(window.runnerSamples?.isEmpty == true)
     }
 
-    @Test func failedPauseStaysWithTheRunnerControl() throws {
+    @Test func auditListsPauseDecisionsAcrossRestarts() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let host = managedMac(at: root)
+        host.setPaused(true)
+        host.hostState = .stopping
+        host.setPaused(false)
+        await host.audit.flush()
+        let restarted = managedMac(at: root)
+        guard case .audit(let first) = await restarted.answerAudit(.list(.init(category: "configuration", limit: 1))) else {
+            Issue.record("Could not read the audit log")
+            return
+        }
+        #expect(first.events.map(\.event) == ["runner.resume"])
+        #expect(first.events.first?.outcome == "refused")
+        let next = try #require(first.nextCursor)
+        guard case .audit(let last) = await restarted.answerAudit(.list(.init(cursor: next))) else {
+            Issue.record("Could not continue from a cursor")
+            return
+        }
+        #expect(last.events.map(\.event) == ["runner.pause"])
+        #expect(last.nextCursor == nil)
+        #expect(last.events.first?.outcome == "succeeded")
+        await restarted.audit.flush()
+    }
+
+    @Test func auditChecksAccessBeforePagingAndKeepsTiedEvents() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = MemorySecretStore()
+        let pairing = HostPairing(id: UUID(), name: "Laptop", key: Data(repeating: 3, count: 32))
+        try store.write(JSONEncoder().encode(HostManagement.Record(hostID: UUID(), dashboards: [pairing])))
+        let host = managedMac(store: store, at: root)
+        let time = Date()
+        for i in 0..<3 {
+            var event = host.pauseEvent(i == 0, requester: pairing.id)
+            event.occurredAt = time
+            event.restricted = i == 2
+            host.audit.record(event)
+        }
+        var query = AuditQuery(mac: "Managed", actor: "Laptop", category: "configuration", limit: 1)
+        guard case .audit(let first) = await host.answerAudit(.list(query), from: pairing.id) else {
+            Issue.record("Dashboard could not read events")
+            return
+        }
+        #expect(first.events.first?.restricted == false)
+        #expect(first.events.first?.actor == pairing.id.uuidString)
+        query.cursor = try #require(first.nextCursor)
+        query.since = .distantFuture
+        guard case .audit(let second) = await host.answerAudit(.list(query), from: pairing.id) else {
+            Issue.record("Dashboard could not continue")
+            return
+        }
+        #expect(second.events.map(\.event) == ["runner.pause"])
+        #expect(second.nextCursor == nil)
+        guard case .refused = await host.answerAudit(.retention(days: 1), from: pairing.id) else {
+            Issue.record("Dashboard without key access changed retention")
+            return
+        }
+        guard case .audit(let all) = await host.answerAudit(.list(.init(category: "configuration"))) else {
+            Issue.record("Manager could not read events")
+            return
+        }
+        #expect(all.events.count == 3)
+        await host.audit.flush()
+    }
+
+    @Test func auditReportsExpiredHistoryAndRecoversAfterAWriteFailure() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let host = managedMac(at: root)
+        let file = host.installation.hostRoot.appending(path: "Audit.sqlite")
+        try FileManager.default.createDirectory(at: file, withIntermediateDirectories: true)
+        host.setPaused(true)
+        await host.audit.flush()
+        #expect(host.isPaused)
+        try FileManager.default.removeItem(at: file)
+        let restoredHost = managedMac(at: root)
+        guard case .audit(let recovered) = await restoredHost.answerAudit(.list(.init())) else {
+            Issue.record("Could not recover after a failed write")
+            return
+        }
+        #expect(recovered.coverage.gaps == ["writeFailed"])
+        await restoredHost.audit.flush()
+        guard case .audit(let recent) = await host.answerAudit(.list(.init(since: .now.addingTimeInterval(1)))) else {
+            Issue.record("Missing recent search")
+            return
+        }
+        #expect(recent.coverage.complete)
+        await host.audit.flush()
+        let reopened = managedMac(at: root)
+        guard case .audit(let restored) = await reopened.answerAudit(.list(.init())) else {
+            Issue.record("Could not reopen audit history")
+            return
+        }
+        #expect(restored.coverage.gaps == ["writeFailed"])
+        await reopened.audit.flush()
+        var old = host.pauseEvent(false)
+        old.occurredAt = Date.now.addingTimeInterval(-2 * 86400)
+        host.audit.record(old)
+        guard case .audit = await host.answerAudit(.retention(days: 1)),
+              case .audit(let page) = await host.answerAudit(.list(.init(since: old.occurredAt))) else {
+            Issue.record("Could not restore audit writes")
+            return
+        }
+        #expect(page.coverage.gaps.contains("writeFailed"))
+        #expect(page.coverage.gaps.contains("beforeAvailableHistory"))
+        #expect(!page.coverage.complete)
+        #expect(page.events.map(\.event) == ["audit.retentionChanged", "audit.read", "audit.read", "audit.read"])
+        await host.audit.flush()
+    }
+
+    @Test func idleAuditExpirationSurvivesRemovingRetention() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let host = managedMac(at: root)
+        let start = Date()
+        let clock = Mutex(start)
+        host.audit = AuditLog(root: host.installation.hostRoot, now: { clock.withLock { $0 } })
+        host.setPaused(true)
+        guard case .audit = await host.answerAudit(.retention(days: 1)) else {
+            Issue.record("Could not set retention")
+            return
+        }
+        clock.withLock { $0 = start.addingTimeInterval(2 * 86400) }
+        guard case .audit = await host.answerAudit(.retention(days: nil)),
+              case .audit(let page) = await host.answerAudit(.list(.init(since: start))) else {
+            Issue.record("Could not read history")
+            return
+        }
+        #expect(page.coverage.gaps == ["beforeAvailableHistory"])
+        #expect(page.events.allSatisfy { $0.event != "runner.pause" })
+        guard case .audit(let past) = await host.answerAudit(.list(.init(until: start))) else {
+            Issue.record("Could not check expired history")
+            return
+        }
+        #expect(past.coverage.complete == false)
+        guard case .audit(let unbounded) = await host.answerAudit(.list(.init())) else {
+            Issue.record("Could not check unbounded history")
+            return
+        }
+        #expect(!unbounded.coverage.complete)
+        await host.audit.flush()
+    }
+
+    @Test func auditUsesInclusiveStartAndExclusiveEndAtStoredPrecision() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let host = managedMac(at: root)
+        let now = Date()
+        let start = try HostControl.Audit.List.bound("2026-12-23T16:33:18.123Z", now: now)
+        let end = try HostControl.Audit.List.bound("2026-12-23T16:33:18.123500Z", now: now)
+        var event = host.pauseEvent(true)
+        event.occurredAt = start
+        host.audit.record(event)
+        guard case .audit(let page) = await host.answerAudit(.list(.init(since: start, until: end))),
+              case .audit(let earlier) = await host.answerAudit(.list(.init(until: start, category: "configuration"))) else {
+            Issue.record("Could not search by time")
+            return
+        }
+        #expect(page.events.map(\.eventID) == [event.eventID])
+        #expect(earlier.events.isEmpty)
+        #expect(throws: (any Error).self) { try HostControl.Audit.List.bound("2026-02-31T00:00:00Z", now: now) }
+        await host.audit.flush()
+    }
+
+    @Test func auditDistinguishesRemoteRefusalFromLostReply() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let host = managedMac(at: root)
+        let id = UUID()
+        host.recordRemotePause(host.pauseEvent(true, mac: id), error: HostLinkError.refused("private detail"))
+        host.recordRemotePause(host.pauseEvent(false, mac: id), error: HostLinkError.timedOut)
+        guard case .audit(let page) = await host.answerAudit(.list(.init(mac: id.uuidString.lowercased()))) else {
+            Issue.record("Could not read history")
+            return
+        }
+        #expect(page.events.map(\.outcome) == ["unknown", "refused"])
+        #expect(!String(decoding: try JSONEncoder().encode(page), as: UTF8.self).contains("private detail"))
+        await host.audit.flush()
+    }
+
+    @Test func failedPauseStaysWithTheRunnerControl() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let manager = managedMac(at: root)
         let window = serviceWindow(manager, pane: .general)
         manager.hostState = .stopping
         manager.setPaused(true)
+        await manager.audit.flush()
         let error = try #require(manager.pauseError)
         #expect(window.issues.isEmpty)
         window.pane = .settings(.mac)
