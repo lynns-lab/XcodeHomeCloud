@@ -9,7 +9,7 @@ package struct DeveloperIdentity: Codable, Equatable, Identifiable, Sendable {
     package let name: String
     package let id: String
     package private(set) var teamID: String?
-    private(set) var expiration: Date?
+    package private(set) var expiration: Date?
     private(set) var selector: String?
 
     init?(_ certificates: [SecCertificate]) {
@@ -55,6 +55,10 @@ package struct DeveloperIdentity: Codable, Equatable, Identifiable, Sendable {
     package static func == (lhs: Self, rhs: Self) -> Bool { lhs.id == rhs.id }
 
     package static func installed() throws -> [Self] {
+        try identityPairs().map(\.0).sorted { $0.id < $1.id }
+    }
+
+    private static func identityPairs() throws -> [(Self, SecIdentity)] {
         let query: [CFString: Any] = [
             kSecClass: kSecClassIdentity, kSecMatchLimit: kSecMatchLimitAll, kSecReturnRef: true
         ]
@@ -64,16 +68,67 @@ package struct DeveloperIdentity: Codable, Equatable, Identifiable, Sendable {
         guard status == errSecSuccess, let identities = result as? [SecIdentity] else {
             throw HostSettingsError("Could not list signing identities on the manager (OSStatus \(status)).")
         }
-        var available: [Self] = []
+        var available: [(Self, SecIdentity)] = []
         for item in identities {
             var certificate: SecCertificate?
             let status = SecIdentityCopyCertificate(item, &certificate)
             guard status == errSecSuccess, let certificate else {
                 throw HostSettingsError("Could not read a signing certificate (OSStatus \(status)).")
             }
-            if let identity = Self([certificate]), !available.contains(identity) { available.append(identity) }
+            if let identity = Self([certificate]), !available.contains(where: { $0.0 == identity }) {
+                available.append((identity, item))
+            }
         }
-        return available.sorted { $0.id < $1.id }
+        return available
+    }
+}
+
+/// A PKCS#12 transfer, held in memory or inside an app-scoped Keychain item.
+/// No user password or filesystem copy is required.
+struct ReleaseIdentity: Codable, Sendable {
+    let data: Data
+    let password: String
+    var expiration: Date? = nil
+
+    static func export(_ identity: SecIdentity, expiration: Date? = nil) throws -> Self {
+        let password = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0).base64EncodedString() }
+        let passphrase = password as CFString
+        var parameters = SecItemImportExportKeyParameters()
+        parameters.version = UInt32(SEC_KEY_IMPORT_EXPORT_PARAMS_VERSION)
+        parameters.passphrase = Unmanaged.passUnretained(passphrase)
+        var result: CFData?
+        let status = withExtendedLifetime(passphrase) {
+            SecItemExport(identity, .formatPKCS12, [], &parameters, &result)
+        }
+        guard status == errSecSuccess, let result else {
+            throw HostSettingsError("Could not export the Developer ID private key (OSStatus \(status)). Check Keychain access and whether the key is exportable.")
+        }
+        return Self(data: result as Data, password: password, expiration: expiration)
+    }
+
+    func install(matching id: String) throws {
+        let type = "Developer ID Application"
+        let certificates = try SigningUpdate.importIdentity(data, password: password, install: false, type: type)
+        guard DeveloperIdentity(certificates)?.id == id else {
+            throw HostSettingsError("The Developer ID certificate is invalid, expired or changed.")
+        }
+        _ = try SigningUpdate.importIdentity(data, password: password, install: true, type: type)
+    }
+}
+
+extension DeveloperIdentity {
+    static func transfer(_ fingerprint: String) throws -> ReleaseIdentity {
+        guard let item = try identityPairs().first(where: { $0.0.id == fingerprint }) else {
+            throw HostSettingsError("This Developer ID identity is no longer installed.")
+        }
+        return try ReleaseIdentity.export(item.1, expiration: item.0.expiration)
+    }
+
+    @concurrent package static func onThisMac() async throws -> [Self] { try installed() }
+
+    @concurrent package static func registration(_ fingerprint: String) async throws -> ReleaseKeyRequest.Material {
+        let identity = try transfer(fingerprint)
+        return .certificate(identity.data, password: identity.password)
     }
 }
 
@@ -135,22 +190,39 @@ package struct ReleaseKeyReport: Codable, Sendable {
     package var keys: [ReleaseKey] = []
     package var identities: [DeveloperIdentity] = []
     package var saved: UUID?
+    package var sync: ReleaseSync?
 }
 
 /// Serialize the read, revision check and write across all windows and paired Macs.
 /// Store grants with their key so a failed edit never leaves a partially updated permission list.
 package actor ReleaseKeychain {
-    private struct Entry: Codable {
+    struct Entry: Codable, Sendable {
         var key: ReleaseKey
         var privateKey: Data?
     }
 
-    private let store: any SecretStore
-    private var generation = UUID()
-    private let identities: @Sendable () throws -> [DeveloperIdentity]
-    package init(store: any SecretStore, identities: @escaping @Sendable () throws -> [DeveloperIdentity] = DeveloperIdentity.installed) {
+    let store: any SecretStore
+    let cloud: any SynchronizedSecrets
+    var generation = UUID()
+    var activating = false
+    let identities: @Sendable () throws -> [DeveloperIdentity]
+    let transfer: @Sendable (String) throws -> ReleaseIdentity
+    let installIdentity: @Sendable (ReleaseIdentity, String) throws -> Void
+
+    package init(store: any SecretStore, cloud: any SynchronizedSecrets = ICloudReleaseStore(),
+                 identities: @escaping @Sendable () throws -> [DeveloperIdentity] = DeveloperIdentity.installed) {
+        self.init(store: store, cloud: cloud, identities: identities, transfer: DeveloperIdentity.transfer,
+                  install: { try $0.install(matching: $1) })
+    }
+
+    init(store: any SecretStore, cloud: any SynchronizedSecrets, identities: @escaping @Sendable () throws -> [DeveloperIdentity],
+         transfer: @escaping @Sendable (String) throws -> ReleaseIdentity,
+         install: @escaping @Sendable (ReleaseIdentity, String) throws -> Void) {
         self.store = store
+        self.cloud = cloud
         self.identities = identities
+        self.transfer = transfer
+        self.installIdentity = install
     }
 
     package func answer(_ request: ReleaseKeyRequest,
@@ -165,7 +237,8 @@ package actor ReleaseKeychain {
             return ReleaseKeyReport(identities: installed)
         }
         let base = generation
-        var entries = try entries()
+        let current = try registry()
+        var entries = current.entries
         var saved: UUID?
         var install: ReleaseKeyRequest.Material?
 
@@ -179,7 +252,7 @@ package actor ReleaseKeychain {
         switch request {
         case .list, .identities:
             _ = try await authorize()
-            return ReleaseKeyReport(keys: entries.map(\.key))
+            return ReleaseKeyReport(keys: entries.map(\.key), sync: current.cloud?.summary)
         case .add(let name, let material):
             let entry = try makeEntry(name, material: material, excluding: nil, entries: entries, install: &install)
             entries.append(entry)
@@ -234,36 +307,44 @@ package actor ReleaseKeychain {
             entries.remove(at: i)
         }
 
-        // Keychain reads and certificate validation may have blocked behind other requests.
-        let repositories = try await authorize()
-        try Task.checkCancellation()
-        guard generation == base else { throw HostSettingsError("Release keys changed. Refresh and try again.") }
-        if case .access(_, _, let repo, true) = request, !repositories.contains(repo) {
-            throw HostSettingsError("The repository changed or is no longer selected on the manager. Refresh and try again.")
+        func validate(_ repositories: [GitHubRepository]) throws {
+            try Task.checkCancellation()
+            guard generation == base else { throw HostSettingsError("Release keys changed. Refresh and try again.") }
+            if case .access(_, _, let repo, true) = request, !repositories.contains(repo) {
+                throw HostSettingsError("The repository changed or is no longer selected on the manager. Refresh and try again.")
+            }
         }
+        // Keychain reads and certificate validation may have blocked behind other requests.
+        try validate(await authorize())
         if case .certificate(let data, let password) = install {
             _ = try SigningUpdate.importIdentity(data, password: password, install: true, type: "Developer ID Application")
         }
+        let sync: ReleaseSync?
         do {
-            if entries.isEmpty { try store.remove() }
-            else { try store.write(JSONEncoder().encode(entries)) }
+            if var record = current.cloud {
+                record.entries = entries
+                record.updateIdentities(replacing: install == nil ? current.cloud : nil, installed: identities, transfer: transfer)
+                // A Keychain export prompt can outlive the dashboard's approval.
+                try validate(await authorize())
+                sync = try saveChanges(&record)
+            } else {
+                if entries.isEmpty { try store.remove() }
+                else { try store.write(JSONEncoder().encode(entries)) }
+                sync = nil
+            }
             generation = UUID()
         } catch where install != nil {
             throw HostSettingsError("The identity is installed, but registration failed. Select it from the manager’s Keychain to retry. \(error.localizedDescription)")
         }
-        return ReleaseKeyReport(keys: entries.map(\.key), saved: saved)
+        return ReleaseKeyReport(keys: entries.map(\.key), saved: saved, sync: sync)
     }
 
     package func signingKey(for repository: GitHubRepository, team: String) throws -> ReleaseKey {
-        guard let entry = try entries().first(where: { $0.key.signing?.teamID == team && $0.key.allows(repository) }),
+        guard let entry = try registry().entries.first(where: { $0.key.signing?.teamID == team && $0.key.allows(repository) }),
               entry.key.signing?.users.isEmpty == false, entry.privateKey != nil else {
             throw HostSettingsError("Review the team, repository and GitHub accounts in Manager Keychain.")
         }
         return entry.key
-    }
-
-    private func entries() throws -> [Entry] {
-        try store.read().map { try JSONDecoder().decode([Entry].self, from: $0) } ?? []
     }
 
     package func sign(_ input: URL, with key: ReleaseKey, in directory: URL, lease: Int32,
@@ -274,7 +355,7 @@ package actor ReleaseKeychain {
             throw HostSettingsError("Install a Developer ID Application identity for this team on the manager.")
         }
         guard case .notarization(let keyID, let issuer) = key.kind,
-              let raw = try entries().first(where: { $0.key == key })?.privateKey else {
+              let raw = try registry().entries.first(where: { $0.key == key })?.privateKey else {
             throw HostSettingsError("Signing permissions changed.")
         }
         return try await ReleaseSigner(root: directory, lease: lease, identity: selector, keyID: keyID, issuer: issuer,

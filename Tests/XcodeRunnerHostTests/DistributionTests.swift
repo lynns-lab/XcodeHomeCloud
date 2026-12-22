@@ -4,11 +4,34 @@ import CryptoKit
 @testable import DistributionKit
 import Foundation
 import Network
+import SecretsManagerKit
+import Security
+import Synchronization
 import Testing
 import XcodeRunnerHostProtocol
 import XcodeRunnerHostSupport
 import XcodeRunnerKit
 @testable import XcodeRunnerHostApp
+
+final class MemoryReleaseCloud: SynchronizedSecrets {
+    private let items = Mutex<[UUID: (UUID, Data)]>([:])
+    let installation = Mutex(UUID())
+    func installationID() -> UUID { installation.withLock { $0 } }
+    func accounts() -> [UUID] { items.withLock { Array($0.keys) } }
+    func read(_ id: UUID) -> Data? { items.withLock { $0[id]?.1 } }
+    func save(_ data: Data, id: UUID, revision: UUID, replacing previous: UUID?) throws {
+        try items.withLock {
+            guard $0[id]?.0 == previous else { throw CocoaError(.fileWriteFileExists) }
+            $0[id] = (revision, data)
+        }
+    }
+    func remove(_ id: UUID, revision: UUID) throws {
+        try items.withLock {
+            guard $0[id]?.0 == revision else { throw CocoaError(.fileNoSuchFile) }
+            $0[id] = nil
+        }
+    }
+}
 
 @MainActor @Suite(.timeLimit(.minutes(2)))
 struct DistributionTests {
@@ -1135,6 +1158,255 @@ struct DistributionTests {
         await #expect(throws: HostSettingsError.self) { try await registry.signingKey(for: renamed, team: "TEAM") }
         _ = try await change(.removeUser(id: key.id, revision: key.revision, user: 7))
         await #expect(throws: HostSettingsError.self) { try await registry.signingKey(for: repository, team: "TEAM") }
+    }
+
+    @Test func restoredIdentityCanSignWithItsOriginalPrivateKey() throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: root) }
+        func openssl(_ arguments: [String]) throws {
+            let command = Process()
+            command.executableURL = URL(filePath: "/usr/bin/openssl")
+            command.arguments = arguments
+            command.currentDirectoryURL = root
+            try command.run()
+            command.waitUntilExit()
+            try #require(command.terminationStatus == 0)
+        }
+        try openssl(["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-subj", "/CN=Fixture",
+                     "-keyout", "key.pem", "-out", "certificate.pem"])
+        try openssl(["pkcs12", "-export", "-in", "certificate.pem", "-inkey", "key.pem", "-out", "fixture.p12",
+                     "-passout", "pass:fixture"])
+        // SecItemExport requires an installed identity. Keep the test key out of the login keychain.
+        let password = UUID().uuidString
+        var temporary: SecKeychain?
+        let created = password.withCString { bytes in
+            SecKeychainCreate(root.appending(path: "fixture.keychain").path, UInt32(password.utf8.count), bytes, false, nil, &temporary)
+        }
+        try #require(created == errSecSuccess)
+        let keychain = try #require(temporary)
+        defer { #expect(SecKeychainDelete(keychain) == errSecSuccess) }
+        func identity(_ data: Data, _ password: String, target: SecKeychain? = nil) throws -> SecIdentity {
+            var imported: CFArray?
+            var options: [CFString: Any] = [kSecImportExportPassphrase: password]
+            if let target { options[kSecImportExportKeychain] = target }
+            else { options[kSecImportToMemoryOnly] = true }
+            let status = SecPKCS12Import(data as CFData, options as CFDictionary, &imported)
+            try #require(status == errSecSuccess)
+            let item = try #require((imported as? [[String: Any]])?.first?[kSecImportItemIdentity as String])
+            try #require(CFGetTypeID(item as CFTypeRef) == SecIdentityGetTypeID())
+            return item as! SecIdentity
+        }
+        let original = try identity(Data(contentsOf: root.appending(path: "fixture.p12")), "fixture", target: keychain)
+        let transfer = try ReleaseIdentity.export(original)
+        let restored = try identity(transfer.data, transfer.password)
+        var privateKey: SecKey?
+        var certificate: SecCertificate?
+        try #require(SecIdentityCopyPrivateKey(restored, &privateKey) == errSecSuccess)
+        try #require(SecIdentityCopyCertificate(original, &certificate) == errSecSuccess)
+        let leaf = try #require(certificate)
+        let publicKey = try #require(SecCertificateCopyKey(leaf))
+        let signingKey = try #require(privateKey)
+        let message = Data("release".utf8) as CFData
+        let signature = try #require(SecKeyCreateSignature(signingKey, .rsaSignatureMessagePKCS1v15SHA256, message, nil))
+        #expect(SecKeyVerifySignature(publicKey, .rsaSignatureMessagePKCS1v15SHA256, message, signature, nil))
+    }
+
+    @Test func iCloudActivationRestoresSigningOnlyAfterManagerConfirmation() async throws {
+        let cloud = MemoryReleaseCloud()
+        let old = MemorySecretStore()
+        let fresh = MemorySecretStore()
+        let repo = GitHubRepository(id: 7, fullName: "owner/release", isPrivate: true, visibility: "private")
+        let certificate = try JSONDecoder().decode(DeveloperIdentity.self, from: Data("""
+        {"id":"one","name":"Test","selector":"a","teamID":"TEAM","expiration":100}
+        """.utf8))
+        let registered = ReleaseKeychain(store: old, identities: { [certificate] })
+        let privateKey = P256.Signing.PrivateKey()
+        let material = ReleaseKeyRequest.Material.notarization(keyID: "TEST", issuerID: UUID(),
+                                                               pem: Data(privateKey.pemRepresentation.utf8))
+        func change(_ request: ReleaseKeyRequest) async throws -> ReleaseKey {
+            let result = try await registered.answer(request, resolve: { SigningUser(id: 42, login: $0, type: "User") },
+                                                     authorize: { [repo] })
+            return try #require(result.keys.first)
+        }
+        var key = try await change(.add(name: "Notary", material: material))
+        key = try await change(.access(id: key.id, revision: key.revision, repository: repo, allow: true))
+        key = try await change(.automatic(id: key.id, revision: key.revision, team: "TEAM"))
+        key = try await change(.addUser(id: key.id, revision: key.revision, login: "owner"))
+        _ = try await change(.add(name: "Developer ID", material: .installed(fingerprint: certificate.id)))
+        let registry = ReleaseKeychain(store: old, cloud: cloud, identities: { [certificate] },
+            transfer: { _ in ReleaseIdentity(data: Data([1, 2]), password: "fixture") },
+            install: { _, _ in Issue.record("Enrollment should use the installed identity.") })
+        let enabled = try await registry.configureCloud(.enable, manager: "Old") { nil }
+        let first = try #require(enabled.sync)
+        #expect(first.identities == 1 && first.problems.isEmpty)
+        #expect(try PropertyListDecoder().decode(ReleaseBinding.self, from: #require(old.read())).activation.id == first.id)
+        let installs = Mutex<[String]>([])
+        let replacement = ReleaseKeychain(store: fresh, cloud: cloud, identities: { [] },
+            transfer: { _ in throw CocoaError(.fileReadNoPermission) },
+            install: { material, id in
+                #expect(material.data == Data([1, 2]) && material.password == "fixture")
+                installs.withLock { $0.append(id) }
+            })
+        try cloud.save(Data([0]), id: UUID(), revision: UUID(), replacing: nil)
+        let report = try await replacement.recoveryChoices()
+        #expect(report.choices.first?.keys == enabled.keys)
+        #expect(report.problems.count == 1)
+        #expect(try await replacement.answer(.list, authorize: { [] }).keys.isEmpty)
+        #expect(installs.withLock { $0.isEmpty })
+        await #expect(throws: HostSettingsError.self) { try await replacement.signingKey(for: repo, team: "TEAM") }
+        let updated = try await registry.answer(.edit(id: key.id, revision: key.revision, name: "Updated", replacement: nil),
+                                                authorize: { [repo] })
+        let latest = try #require(updated.sync)
+        await #expect(throws: HostSettingsError.self) {
+            try await replacement.configureCloud(.restore(first), manager: "New") { nil }
+        }
+        #expect(fresh.read() == nil)
+        try fresh.write(try #require(old.read()))
+        let originalMac = cloud.installationID()
+        cloud.installation.withLock { $0 = UUID() }
+        await #expect(throws: HostSettingsError.self) { try await replacement.signingKey(for: repo, team: "TEAM") }
+        let result = try await replacement.configureCloud(.restore(latest), manager: "New") { nil }
+        #expect(installs.withLock { $0 } == [certificate.id])
+        let restored = try await ReleaseKeychain(store: fresh, cloud: cloud).signingKey(for: repo, team: "TEAM")
+        #expect(restored.name == "Updated" && restored.repositories == [repo] && restored.signing?.users.map(\.id) == [42])
+        let restoredMac = cloud.installationID()
+        cloud.installation.withLock { $0 = originalMac }
+        await #expect(throws: HostSettingsError.self) { try await registry.signingKey(for: repo, team: "TEAM") }
+        cloud.installation.withLock { $0 = restoredMac }
+        let bytes = try JSONEncoder().encode(result)
+        #expect(!String(decoding: bytes, as: UTF8.self).contains("fixture"))
+        let record = try PropertyListDecoder().decode(CloudReleases.self, from: #require(cloud.read(first.id)))
+        #expect(record.entries.first?.privateKey == privateKey.rawRepresentation)
+        let revoked = try await replacement.answer(.remove(id: restored.id, revision: restored.revision), authorize: { [repo] })
+        #expect(revoked.keys.map(\.name) == ["Developer ID"])
+        await #expect(throws: HostSettingsError.self) { try await replacement.signingKey(for: repo, team: "TEAM") }
+    }
+
+    @Test func laterDeliveryCanReplaceAnEmptyRegistryButNotNewKeys() async throws {
+        let cloud = MemoryReleaseCloud()
+        let replacement = ReleaseKeychain(store: MemorySecretStore(), cloud: cloud)
+        let empty = try await replacement.configureCloud(.enable, manager: "Replacement") { nil }
+        let original = ReleaseKeychain(store: MemorySecretStore(), cloud: cloud)
+        let material = ReleaseKeyRequest.Material.notarization(keyID: "KEY", issuerID: UUID(),
+            pem: Data(P256.Signing.PrivateKey().pemRepresentation.utf8))
+        let added = try await original.answer(.add(name: "Key", material: material), authorize: { [] })
+        let arrived = try await original.configureCloud(.enable, manager: "Previous") { nil }
+        let selected = try #require(arrived.sync)
+        let restored = try await replacement.configureCloud(.restore(selected), manager: "Replacement") { nil }
+        #expect(restored.keys == added.keys)
+        let other = try #require(empty.sync)
+        await #expect(throws: HostSettingsError.self) {
+            try await replacement.configureCloud(.restore(other), manager: "Replacement") { nil }
+        }
+        let switched = try await original.configureCloud(.restore(other), manager: "Previous") { nil }
+        #expect(switched.keys.isEmpty && switched.sync?.id == other.id)
+        let key = try #require(restored.keys.first)
+        let repo = GitHubRepository(id: 7, fullName: "owner/app", isPrivate: true, visibility: "private")
+        var selectedRepositories = [repo]
+        await #expect(throws: HostSettingsError.self) {
+            try await replacement.answer(.access(id: key.id, revision: key.revision, repository: repo, allow: true)) {
+                defer { selectedRepositories = [] }
+                return selectedRepositories
+            }
+        }
+        #expect(try await replacement.answer(.list, authorize: { [] }).keys == added.keys)
+    }
+
+    @Test func expiredArchiveIsExcludedFromTheRestorableIdentityCount() async throws {
+        let identity = try JSONDecoder().decode(DeveloperIdentity.self, from: Data("""
+        {"id":"one","name":"Test"}
+        """.utf8))
+        let registry = ReleaseKeychain(store: MemorySecretStore(), cloud: MemoryReleaseCloud(), identities: { [identity] },
+            transfer: { _ in ReleaseIdentity(data: Data([1]), password: "fixture", expiration: .distantPast) },
+            install: { _, _ in Issue.record("Refresh should not install anything.") })
+        let added = try await registry.answer(.add(name: "Certificate", material: .installed(fingerprint: identity.id)),
+                                               authorize: { [] })
+        _ = try await registry.configureCloud(.enable, manager: "Manager") { nil }
+        let refreshed = try await registry.configureCloud(.refresh, manager: "Manager") { nil }
+        #expect(refreshed.keys == added.keys)
+        #expect(refreshed.sync?.identities == 0)
+        #expect(refreshed.sync?.problems.first?.contains("expired") == true)
+        let selection = try #require(refreshed.sync)
+        let restored = try await registry.configureCloud(.restore(selection), manager: "Manager") { nil }
+        #expect(restored.sync?.problems == selection.problems)
+    }
+
+    @Test func renewalKeepsTheRecoverableKeyUntilItsReplacementIsAvailable() async throws {
+        let cloud = MemoryReleaseCloud()
+        let keys = try JSONDecoder().decode([DeveloperIdentity].self, from: Data("""
+        [{"id":"old","name":"Old","selector":"a","teamID":"TEAM","expiration":100},
+         {"id":"new","name":"New","selector":"b","teamID":"TEAM","expiration":200}]
+        """.utf8))
+        let renewed = Mutex(false)
+        let available = Mutex(false)
+        let attempts = Mutex(0)
+        let registry = ReleaseKeychain(store: MemorySecretStore(), cloud: cloud,
+            identities: { renewed.withLock { $0 } ? keys : Array(keys.prefix(1)) },
+            transfer: { id in
+                attempts.withLock { $0 += 1 }
+                if id == "new", !available.withLock({ $0 }) { throw CocoaError(.fileReadNoPermission) }
+                return ReleaseIdentity(data: Data(id.utf8), password: "fixture")
+            }, install: { _, _ in Issue.record("Update should not install anything.") })
+        let material = ReleaseKeyRequest.Material.notarization(keyID: "KEY", issuerID: UUID(),
+            pem: Data(P256.Signing.PrivateKey().pemRepresentation.utf8))
+        let added = try await registry.answer(.add(name: "Test", material: material), authorize: { [] })
+        let key = try #require(added.keys.first)
+        _ = try await registry.answer(.automatic(id: key.id, revision: key.revision, team: "TEAM"), authorize: { [] })
+        let enabled = try await registry.configureCloud(.enable, manager: "Mac") { nil }
+        let sync = try #require(enabled.sync)
+        func savedIDs() throws -> [String] {
+            let record = try PropertyListDecoder().decode(CloudReleases.self, from: #require(cloud.read(sync.id)))
+            return Array(record.certificates.keys)
+        }
+        #expect(try savedIDs() == ["old"])
+        renewed.withLock { $0 = true }
+        let failed = try await registry.configureCloud(.refresh, manager: "Mac") { nil }
+        #expect(failed.sync?.problems.count == 1)
+        #expect(try savedIDs() == ["old"])
+        let prior = try #require(failed.keys.first)
+        let repo = GitHubRepository(id: 7, fullName: "owner/app", isPrivate: true, visibility: "private")
+        let permissions = try await registry.answer(.access(id: prior.id, revision: prior.revision, repository: repo, allow: false),
+                                                    authorize: { [] })
+        #expect(permissions.sync?.problems == failed.sync?.problems)
+        #expect(attempts.withLock { $0 } == 2)
+        available.withLock { $0 = true }
+        let updated = try await registry.configureCloud(.refresh, manager: "Mac") { nil }
+        #expect(updated.sync?.problems.isEmpty == true)
+        #expect(try savedIDs() == ["new"])
+        let current = try #require(updated.keys.first)
+        _ = try await registry.answer(.remove(id: current.id, revision: current.revision), authorize: { [] })
+        #expect(try savedIDs().isEmpty)
+    }
+
+    @Test func failedCloudActivationLeavesTheOriginalRegistryAvailable() async throws {
+        let local = MemorySecretStore()
+        let cloud = MemoryReleaseCloud()
+        let keys = ReleaseKeychain(store: local, cloud: cloud)
+        let material = ReleaseKeyRequest.Material.notarization(keyID: "KEY", issuerID: UUID(),
+            pem: Data(P256.Signing.PrivateKey().pemRepresentation.utf8))
+        let original = try await keys.answer(.add(name: "Key", material: material), authorize: { [] })
+        local.failWrites(with: CocoaError(.fileWriteNoPermission))
+        await #expect(throws: CocoaError.self) { try await keys.configureCloud(.enable, manager: "Mac") { nil } }
+        #expect(cloud.accounts().isEmpty)
+        #expect(try await keys.answer(.list, authorize: { [] }).keys == original.keys)
+        let healthy = MemorySecretStore()
+        try healthy.write(try #require(local.read()))
+        let reopened = ReleaseKeychain(store: healthy, cloud: cloud)
+        let enabled = try await reopened.configureCloud(.enable, manager: "Mac") { nil }
+        let sync = try #require(enabled.sync)
+        let destination = MemorySecretStore()
+        destination.failWrites(with: CocoaError(.fileWriteNoPermission))
+        let replacement = ReleaseKeychain(store: destination, cloud: cloud)
+        await #expect(throws: CocoaError.self) { try await replacement.configureCloud(.restore(sync), manager: "New") { nil } }
+        #expect(try await reopened.answer(.list, authorize: { [] }).sync == sync)
+        try cloud.remove(sync.id, revision: sync.revision)
+        await #expect(throws: HostSettingsError.self) { try await reopened.answer(.list, authorize: { [] }) }
+        let other = ReleaseKeychain(store: MemorySecretStore(), cloud: cloud)
+        let available = try await other.configureCloud(.enable, manager: "Other") { nil }
+        let selection = try #require(available.sync)
+        let recovered = try await reopened.configureCloud(.restore(selection), manager: "Mac") { nil }
+        #expect(recovered.sync?.id == selection.id)
     }
 
     @Test func losingTheRunnerAssignmentCancelsSigning() async throws {

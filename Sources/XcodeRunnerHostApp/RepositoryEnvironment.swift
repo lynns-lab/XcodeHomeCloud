@@ -4,6 +4,30 @@ import SecretsManagerKit
 import XcodeRunnerHostProtocol
 
 extension HostSettingsModel {
+    // Recovery has no HostLink request. It is available only in the manager's own window.
+    private func requireLocalManager() throws {
+        try management.restorePairingsIfNeeded()
+        guard management.manager == nil, hostState != .stopping else {
+            throw HostSettingsError("Open iCloud Keychain on the manager.")
+        }
+    }
+
+    func releaseRecoveryChoices() async throws -> (choices: [ReleaseRecovery], problems: [String]) {
+        try requireLocalManager()
+        let choices = try await releaseKeys.recoveryChoices()
+        try requireLocalManager()
+        return choices
+    }
+
+    func configureReleaseCloud(_ action: ReleaseCloudAction) async throws -> ReleaseKeyReport {
+        try requireLocalManager()
+        return try await releaseKeys.configureCloud(action, manager: management.name) {
+            try self.requireLocalManager()
+            if case .restore = action { return try self.management.requireKeyReapproval() }
+            return nil
+        }
+    }
+
     func manageReleaseKeys(_ request: ReleaseKeyRequest, from dashboard: UUID? = nil) async throws -> ReleaseKeyReport {
         func checkAccess() throws {
             try management.restorePairingsIfNeeded()

@@ -6023,6 +6023,31 @@ struct HostPairingTests {
         #expect(store.writeCount == 0)
     }
 
+    @Test func restoringReleaseKeysRequiresFreshDashboardApproval() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (host, _, shown, _, _) = try await hostAndCheckout(at: root)
+        defer { await host.management.shutDown() }
+        let cloud = MemoryReleaseCloud()
+        let previous = ReleaseKeychain(store: MemorySecretStore(), cloud: cloud)
+        let report = try await previous.configureCloud(.enable, manager: "Old") { nil }
+        let recovery = try #require(report.sync)
+        host.releaseKeys = ReleaseKeychain(store: MemorySecretStore(), cloud: cloud)
+        try host.management.allowKeyAdministration(true, for: shown.id)
+        _ = try await host.manageReleaseKeys(.list, from: shown.id)
+        let unavailable = MemorySecretStore()
+        unavailable.failWrites(with: CocoaError(.fileWriteNoPermission))
+        host.releaseKeys = ReleaseKeychain(store: unavailable, cloud: cloud)
+        await #expect(throws: CocoaError.self) { try await host.configureReleaseCloud(.restore(recovery)) }
+        _ = try await host.manageReleaseKeys(.list, from: shown.id)
+        host.releaseKeys = ReleaseKeychain(store: MemorySecretStore(), cloud: cloud)
+        _ = try await host.configureReleaseCloud(.restore(recovery))
+        await #expect(throws: HostSettingsError.self) { try await host.manageReleaseKeys(.list, from: shown.id) }
+        try host.management.allowKeyAdministration(true, for: shown.id)
+        let current = try await host.manageReleaseKeys(.list, from: shown.id)
+        #expect(current.sync?.id == recovery.id)
+    }
+
     @Test func dashboardRegistersAReleaseKeyWithoutReceivingPrivateMaterial() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
