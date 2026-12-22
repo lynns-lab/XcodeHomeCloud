@@ -1,0 +1,148 @@
+import Foundation
+import ParameterStoreKit
+import XcodeRunnerKit
+
+/// A settings save, its reply and subsequent registration work can run on different tasks.
+struct AuditOperation: Sendable {
+    @TaskLocal static var current: Self?
+    var id = UUID()
+    var requester: UUID?
+    var source = "app"
+}
+
+struct AuditTrace: Encodable {
+    struct Summary: Encodable {
+        var outcome: String
+        var steps: Int
+    }
+
+    let events: [AuditEvent]
+    let gaps: [String]
+
+    var attempts: [String] {
+        var seen = Set<String>()
+        return events.compactMap { $0.details["attemptID"] }.filter { seen.insert($0).inserted }
+    }
+
+    var summary: Summary {
+        let results = Set(events.map(\.outcome))
+        let outcome = ["failed", "refused", "unknown", "pending", "cancelled"].first(where: results.contains)
+            ?? events.last?.outcome ?? "unknown"
+        return Summary(outcome: outcome, steps: events.count)
+    }
+
+    func encode(to encoder: any Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(1, forKey: .schemaVersion)
+        try container.encode(summary, forKey: .summary)
+        try container.encode(attempts, forKey: .attempts)
+        try container.encode(events, forKey: .events)
+        try container.encode(gaps, forKey: .gaps)
+    }
+    private enum CodingKeys: CodingKey { case schemaVersion, summary, attempts, events, gaps }
+}
+
+extension HostSettingsModel {
+    func recordChange(_ name: String, _ outcome: String = "succeeded", mac: UUID? = nil,
+                      details: [String: String] = [:], operation: UUID? = nil,
+                      repository: Int? = nil, reason: String? = nil, restricted: Bool = false) {
+        do { try management.restorePairingsIfNeeded() }
+        catch { audit.markMissing(.now); return }
+        guard management.manager == nil else { return }
+        var event = auditEvent(name, category: String(name.prefix { $0 != "." }), mac: mac, outcome: outcome)
+        if let operation { event.operationID = operation.uuidString }
+        event.details = details
+        event.repository = repository.map(String.init)
+        event.reason = reason
+        event.restricted = restricted
+        audit.record(event)
+    }
+
+    func recordSetting(_ field: String, previous: [String: String], current: [String: String],
+                       mac: UUID? = nil, outcome: String = "succeeded") {
+        var diff = [String: String]()
+        for key in Set(previous.keys).union(current.keys) where previous[key] != current[key] {
+            diff["before." + key] = previous[key]
+            diff["after." + key] = current[key]
+        }
+        recordChange("configuration." + field, outcome, mac: mac, details: diff)
+    }
+
+    func recordDelivery(_ delivery: Result<Void, any Error>) {
+        switch delivery {
+        case .success: recordChange("operation.reply")
+        case .failure: recordChange("operation.reply", "unknown", reason: "replyLost")
+        }
+    }
+}
+
+extension HostSettingsRequest {
+    var auditedField: String? {
+        switch self {
+        case .configureRunner, .configureSharedRunner: "limits"
+        case .saveRunnerLabels: "labels"
+        case .saveStorage: "storage"
+        case .saveXcode: "xcode"
+        case .saveBuildService: "buildService"
+        case .saveJobOptions: "jobDefaults"
+        case .restart, .restartStoppingVMs: "restartRequested"
+        case .prepareVM: "prepareVM"
+        case .changeVM(.saveStorage, _): "vmStorage"
+        case .changeVM(.setVMCount, _): "vmCount"
+        default: nil
+        }
+    }
+}
+
+extension HostSettingsReport {
+    func auditValues(_ field: String) -> [String: String] {
+        switch field {
+        case "limits":
+            guard let pool = poolStatus?.configuration else { return [:] }
+            let retention: String = switch pool.simulatorRetention {
+            case .forever: "forever"
+            case .idleTimeout(let minutes): String(minutes)
+            }
+            return ["simulator": String(pool.maximumConcurrentJobs),
+                    "macOS": pool.macOSJobs.map(String.init) ?? "default",
+                    "checks": pool.checkJobs.map(String.init) ?? "default",
+                    "vmCount": pool.vmCount.map(String.init) ?? "default",
+                    "shareSimulatorSlots": String(pool.shareSimulatorSlots ?? false),
+                    "simulatorRetentionMinutes": retention]
+        case "labels":
+            guard runnerLabelsReadError == nil else { return [:] }
+            return ["labels": runnerLabels.sorted().joined(separator: ",")]
+        case "xcode":
+            guard xcodeError == nil else { return [:] }
+            guard let savedDeveloperDirectory else { return ["xcode": "default"] }
+            return ["xcode": installedXcodes.first { $0.developerDirectory == savedDeveloperDirectory }?.name ?? "custom"]
+        case "storage": return ["configured": String(savedStorageDirectory != nil), "pending": String(storageChangeIsPending)]
+        case "buildService": return ["configured": String(savedBuildService != nil)]
+        case "jobDefaults":
+            guard let jobOptions else { return [:] }
+            return ["buildSettings": String(jobOptions.buildSettings.count), "environment": String(jobOptions.environment.count)]
+        case "vmCount", "vmStorage": return publicVM?.details?.auditValues(field) ?? [:]
+        default: return [:]
+        }
+    }
+}
+
+extension PublicRunnerStatus.Details {
+    func auditValues(_ field: String) -> [String: String] {
+        if field == "vmCount" { return vmCount.map { ["vmCount": String($0)] } ?? [:] }
+        return storage.map { ["pending": String($0.pending != nil)] } ?? [:]
+    }
+}
+
+extension PairedMacs.Status {
+    var auditName: String {
+        switch self {
+        case .notFound: "notFound"
+        case .checking: "checking"
+        case .online: "online"
+        case .rejected: "rejected"
+        case .incompatible: "incompatible"
+        case .unreachable: "unreachable"
+        }
+    }
+}

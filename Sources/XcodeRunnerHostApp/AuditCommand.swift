@@ -5,7 +5,7 @@ import XcodeRunnerHostProtocol
 extension HostControl {
     struct Audit: AsyncParsableCommand {
         static let configuration = CommandConfiguration(
-            abstract: "Read the manager’s audit log.", subcommands: [List.self, Retention.self]
+            abstract: "Read the manager’s audit log.", subcommands: [List.self, Trace.self, Retention.self]
         )
 
         @MainActor static func page(_ request: AuditRequest, on host: LocalHostOption) async throws -> AuditPage {
@@ -86,13 +86,42 @@ extension HostControl {
                     return
                 }
                 for event in report.events {
-                    print(event.occurredAt.ISO8601Format(), event.eventID, event.event, event.actorName ?? event.actor,
+                    print(event.occurredAt.ISO8601Format(), event.eventID, event.operationID, event.event, event.actorName ?? event.actor,
                           "→", event.macName ?? event.mac, event.outcome, event.reason ?? "")
                 }
                 if let cursor = report.nextCursor { print("Next page: --cursor \(cursor)") }
                 for warning in report.warnings {
                     try FileHandle.standardError.write(contentsOf: Data((warning + "\n").utf8))
                 }
+            }
+        }
+
+        struct Trace: AsyncParsableCommand {
+            static let configuration = CommandConfiguration(abstract: "Follow an operation through its recorded steps.")
+            @Option var operation: String
+            @OptionGroup var host: LocalHostOption
+            @Flag var json = false
+
+            @MainActor func run() async throws {
+                let target = try host.destination()
+                var query = AuditQuery(operationID: UUID(uuidString: operation)?.uuidString ?? operation)
+                var events: [AuditEvent] = []
+                var gaps = Set<String>()
+                repeat {
+                    guard case .audit(let page) = try await HostControl.reply(to: .audit(.list(query)), on: target)
+                    else { throw HostControl.unexpectedAnswer }
+                    events += page.events
+                    query.cursor = page.nextCursor
+                    gaps.formUnion(page.coverage.gaps)
+                } while query.cursor != nil
+                let trace = AuditTrace(events: events.reversed(), gaps: gaps.sorted())
+                if json { return try HostControl.write(trace) }
+                for item in trace.events {
+                    print(item.occurredAt.ISO8601Format(), item.eventID, item.event, item.outcome,
+                          item.reason ?? "", item.details.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: " "))
+                }
+                print("Outcome: \(trace.summary.outcome)")
+                for gap in trace.gaps { print("Gap: \(gap)") }
             }
         }
 

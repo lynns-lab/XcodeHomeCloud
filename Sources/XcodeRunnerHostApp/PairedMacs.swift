@@ -159,7 +159,8 @@ final class PairedMacSettings {
         !writes.isEmpty || isSavingJobOptions || isChangingPause || isRestarting || isChangingGitHub
     }
 
-    func show(publicVM: PublicRunnerStatus?, activity: [RunnerMetricSample] = [], expiresAfter lifetime: Duration? = nil) {
+    func show(publicVM: PublicRunnerStatus?, activity: [RunnerMetricSample] = [], expiresAfter lifetime: Duration? = nil,
+              expired: (@MainActor () -> Void)? = nil) {
         publicExpiry?.cancel()
         self.publicVM = publicVM
         if let edit = storageEdit, edit.target != publicVM?.target || edit.path == publicVM?.details?.storage?.directory.path
@@ -181,7 +182,9 @@ final class PairedMacSettings {
             publicExpiry = Task { [weak self] in
                 do { try await Task.sleep(for: lifetime) } catch { return }
                 guard !Task.isCancelled else { return }
-                self?.publicVM?.state = .offline
+                guard let self, self.publicVM?.state != .offline else { return }
+                self.publicVM?.state = .offline
+                expired?()
             }
         }
     }
@@ -460,8 +463,10 @@ final class PairedMacs: MacList {
                     for jobs in managingHost.github.native.values { jobs.unpair(mac.id) }
                 }
             }
-            if packageServiceStarted { updatePackageListeners() }
-            managingHost?.management.updateGrantedListeners()
+            AuditOperation.$current.withValue(nil) {
+                if packageServiceStarted { updatePackageListeners() }
+                managingHost?.management.updateGrantedListeners()
+            }
         }
     }
     private var packageServiceStarted = false
@@ -841,12 +846,17 @@ final class PairedMacs: MacList {
             return try await reply(.refused("This Mac is no longer paired with that manager."))
         }
         func recordVM(_ id: Int?, _ state: RunnerServiceState, details: PublicRunnerStatus.Details? = nil, activity: [RunnerMetricSample] = []) {
+            if settings[pairing.id]?.publicVM?.state != state {
+                owner.recordChange("runner.publicAvailability", mac: pairing.id, details: ["state": state.rawValue], repository: id)
+            }
             let title = id.map { id in owner.github.selectableRepositories.first { $0.id == id }?.fullName }
                 ?? PublicRunnerStatus.poolTitle(details?.repositories ?? [])
             settings[pairing.id]?.show(
                 publicVM: PublicRunnerStatus(repositoryID: id ?? PublicRunnerStatus.poolTarget, repository: title, state: state, details: details),
                 activity: activity, expiresAfter: Self.settingsInterval * 6
-            )
+            ) { [weak owner] in
+                owner?.recordChange("runner.publicAvailability", mac: pairing.id, details: ["state": "offline"], repository: id)
+            }
             // A dedicated service reports on the reverse connection. A native service that runs
             // VMs includes them in its own settings instead.
             if let mac = mac(pairing.id), mac.dashboardGrant != nil {
@@ -1013,8 +1023,12 @@ final class PairedMacs: MacList {
     func pair(at endpoint: NWEndpoint) async throws -> PairedMac {
         guard !isPairing else { throw Self.alreadyPairing }
         try checkDashboardHasNoHost()
+        let request = UUID()
+        managingHost?.recordChange("pairing.runnerRequested", "requested", operation: request)
+        var accepted = false
         isPairing = true
         defer {
+            if !accepted { managingHost?.recordChange("pairing.runnerEnded", Task.isCancelled ? "cancelled" : "failed", operation: request) }
             isPairing = false
             codeConfirmation = nil
         }
@@ -1057,6 +1071,8 @@ final class PairedMacs: MacList {
         }
         pairingMessage = nil
         updatePairings(next)
+        accepted = true
+        managingHost?.recordChange("pairing.runnerAdded", mac: mac.id, operation: request)
         return mac
     }
 
@@ -1146,7 +1162,7 @@ final class PairedMacs: MacList {
             clearRemovalNotices(for: mac.hostID)
         }
         macs = saved
-        updateDiscovery()
+        AuditOperation.$current.withValue(nil) { updateDiscovery() }
     }
 
     private func updateDiscovery() {
@@ -1283,7 +1299,11 @@ final class PairedMacs: MacList {
         do {
             let saved = try readPairings()
             let next = saved.filter { $0.id != id }
-            if saved != next { try save(next) }
+            if saved != next {
+                try save(next)
+                managingHost?.recordChange("pairing.runnerRemoved", mac: id,
+                                           details: ["confirmed": String(notice == nil)])
+            }
             updatePairings(next)
             pairingMessage = nil
             unconfirmedRemoval = notice.map { UnconfirmedRemoval(mac: id, report: $0) }
@@ -1329,6 +1349,12 @@ final class PairedMacs: MacList {
         saved[index].dashboardGrant = grant
         try save(saved)
         updatePairings(saved)
+        if let previous = mac.dashboardGrant {
+            managingHost?.recordChange("pairing.grantRevoked", mac: mac.id, details: ["grantID": previous.id.uuidString])
+        }
+        if let grant {
+            managingHost?.recordChange("pairing.grantIssued", mac: mac.id, details: ["grantID": grant.id.uuidString])
+        }
     }
 
     /// The management connection has already authenticated the native service and returned its settings.
@@ -1346,9 +1372,15 @@ final class PairedMacs: MacList {
                                    key: SymmetricKey(size: .bits256).withUnsafeBytes { Data($0) })
             try replaceGrant(on: mac, with: grant)
         }
+        var outcome = "unknown"
+        defer { owner.recordChange("pairing.grantInstalled", outcome, mac: mac.id, details: ["grantID": grant.id.uuidString]) }
         let result = try await link.request(.installDashboardGrant(grant))
-        if case .refused(let message) = result { throw HostSettingsError(message) }
+        if case .refused(let message) = result {
+            outcome = "refused"
+            throw HostSettingsError(message)
+        }
         guard case .completed = result else { throw HostLinkError.unexpectedReply }
+        outcome = "succeeded"
     }
 
     private func readNativeSettings(of mac: PairedMac, at endpoint: NWEndpoint,
@@ -1444,11 +1476,20 @@ final class PairedMacs: MacList {
     /// Disconnected runners receive the current settings when their regular status checks resume.
     func distributeJobOptions() async {
         for mac in macs {
-            guard let endpoint = endpoints[mac.id] else { continue }
+            guard let endpoint = endpoints[mac.id] else {
+                if settings[mac.id]?.publicVM == nil {
+                    managingHost?.recordChange("configuration.defaultsApplied", "pending", mac: mac.id, reason: "offline")
+                }
+                continue
+            }
             do {
                 try await deliverJobOptions(to: mac, at: endpoint)
+                managingHost?.recordChange("configuration.defaultsApplied", mac: mac.id)
                 settings[mac.id]?.jobOptionsSyncError = nil
-            } catch { settings[mac.id]?.jobOptionsSyncError = error.localizedDescription }
+            } catch {
+                managingHost?.recordChange("configuration.defaultsApplied", "unknown", mac: mac.id)
+                settings[mac.id]?.jobOptionsSyncError = error.localizedDescription
+            }
         }
     }
 
@@ -1503,6 +1544,9 @@ final class PairedMacs: MacList {
         }
         // The pairing or endpoint may have changed while the request was in flight.
         guard !Task.isCancelled, self.mac(id) != nil, endpoints[id] == endpoint else { return }
+        if statuses[id] != status {
+            managingHost?.recordChange("runner.availability", mac: id, details: ["state": status.auditName])
+        }
         statuses[id] = status
         if let report, let settings = settings[id], settings.changeCount == changeCount, !settings.isChanging {
             if settings.publicVM != nil { settings.show(publicVM: nil) }
@@ -1586,7 +1630,18 @@ final class PairedMacs: MacList {
             if settings.report?.publicVM?.target == target, settings.publicVM == nil {
                 _ = try await relay(.changeVM(operation, target: target), to: id)
             } else {
-                try await settings.requestPublicChange(operation, target: target)
+                let previous = settings.publicVM?.details
+                do { try await settings.requestPublicChange(operation, target: target) }
+                catch {
+                    if let field = HostSettingsRequest.changeVM(operation, target: target).auditedField {
+                        managingHost?.recordChange("configuration." + field, error is HostSettingsError ? "refused" : "unknown", mac: id)
+                    }
+                    throw error
+                }
+                if let field = HostSettingsRequest.changeVM(operation, target: target).auditedField {
+                    managingHost?.recordSetting(field, previous: previous?.auditValues(field) ?? [:],
+                                                current: settings.publicVM?.details?.auditValues(field) ?? [:], mac: id)
+                }
             }
             managingHost?.recordRemotePause(event)
         } catch {
@@ -1673,9 +1728,22 @@ final class PairedMacs: MacList {
     private func requestSettings(
         _ request: HostSettingsRequest, from mac: PairedMac, at endpoint: NWEndpoint? = nil
     ) async throws -> HostSettingsReport {
-        guard let endpoint = endpoint ?? endpoints[mac.id] else { throw notFound(mac) }
-        let request = HostLinkRequest.settings(request)
-        return try await send(request, to: mac, at: endpoint, timeout: request.replyTimeout).settingsReport()
+        let field = request.auditedField
+        do {
+            guard let endpoint = endpoint ?? endpoints[mac.id] else { throw notFound(mac) }
+            let request = HostLinkRequest.settings(request)
+            let report = try await send(request, to: mac, at: endpoint, timeout: request.replyTimeout).settingsReport()
+            if let field {
+                managingHost?.recordSetting(field, previous: report.previousAuditValues ?? [:], current: report.auditValues(field), mac: mac.id)
+            }
+            return report
+        } catch {
+            if let field {
+                let refused: Bool = if case .refused = error as? HostLinkError { true } else { false }
+                managingHost?.recordChange("configuration." + field, refused ? "refused" : "unknown", mac: mac.id)
+            }
+            throw error
+        }
     }
 
     /// Starts the manager's GitHub sign-in and, once GitHub issued its code, opens GitHub's page for it in this Mac's
@@ -1866,7 +1934,10 @@ final class PairedMacs: MacList {
         let previous = endpoints
         for id in previous.keys where current[id] == nil {
             setEndpoint(nil, for: id)
-            if browsingError == nil, currentBrowser != nil { statuses[id] = .notFound }
+            if browsingError == nil, currentBrowser != nil {
+                statuses[id] = .notFound
+                managingHost?.recordChange("runner.availability", mac: id, details: ["state": "notFound"])
+            }
         }
         for (id, endpoint) in current where previous[id] != endpoint {
             setEndpoint(endpoint, for: id)

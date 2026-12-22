@@ -290,6 +290,8 @@ struct HostSettingsReport: Codable, Equatable, Sendable {
     let additionalPoolStatus: [String: HostExecutionPool.Status]
     let hostState: HostState
     let isPaused: Bool
+    /// Only a change reply carries the previous safe fields, observed by the Mac that applied the edit.
+    var previousAuditValues: [String: String]?
     let runnerLabels: [String]
     let runnerLabelsReadError: String?
     let environmentLabels: [String]?
@@ -630,7 +632,13 @@ final class HostSettingsModel {
 
     func sampleResources() { resourceHistory.append(resourceSampler.sample()) }
 
-    var hostState = HostState.starting
+    var hostState = HostState.starting {
+        didSet {
+            if hostState != oldValue {
+                recordChange("runner.availability", details: ["state": hostState.rawValue])
+            }
+        }
+    }
     private(set) var isPaused: Bool
     private(set) var pauseError: String?
     var registeredEnvironmentLabels: [String] = []
@@ -652,6 +660,7 @@ final class HostSettingsModel {
             throw HostSettingsError("VM setup stopped. Refresh this Mac and try again.")
         }
         vmSetup = VMSetupStatus(step: "Starting setup")
+        if AuditOperation.current == nil { recordChange("configuration.prepareVM", "requested") }
     }
 
     var maximumVMCount = 0
@@ -673,6 +682,7 @@ final class HostSettingsModel {
         case .setPaused, .saveStorage: break
         default: throw HostSettingsError("Change VM capacity with the other runner limits.")
         }
+        let previous = publicVM?.details
         let edit = PublicRunnerChange(id: UUID(), operation: operation)
         await controls.apply(edit)
         if let message = controls.receipt?.error { throw HostSettingsError(message) }
@@ -680,6 +690,10 @@ final class HostSettingsModel {
         publicVM?.details?.isPaused = controls.isPaused
         let volumes = publicVM?.details?.storage?.volumes
         publicVM?.details?.storage = controls.storage?.status(volumes: volumes)
+        if AuditOperation.current == nil, case .saveStorage = operation {
+            recordSetting("vmStorage", previous: previous?.auditValues("vmStorage") ?? [:],
+                          current: publicVM?.details?.auditValues("vmStorage") ?? [:])
+        }
     }
     /// Writes in progress include requests from other Macs, independent of what this window queued.
     private(set) var writes: Set<RunnerSetting> = []
@@ -861,6 +875,7 @@ final class HostSettingsModel {
     /// Restarts the service, which applies a saved storage folder. Runner services stop until it has started again.
     func restart() {
         guard canRestart else { return }
+        recordChange("configuration.restartRequested")
         restartHost?()
     }
 
@@ -879,14 +894,17 @@ final class HostSettingsModel {
         guard !writes.contains(.runnerLabels) else { return }
         writes.insert(.runnerLabels)
         defer { writes.remove(.runnerLabels) }
+        let before = HostSettingsReport(self).auditValues("labels")
         do {
             let previous = runnerLabels
             let wasUnreadable = runnerLabelsReadError != nil
             try saveRunnerLabels(RunnerLabels.parse(runnerDraft.runnerLabels))
+            recordSetting("labels", previous: before, current: HostSettingsReport(self).auditValues("labels"))
             runnerDraft.errors[.runnerLabels] = nil
             runnerDraft.resetLabels(to: runnerLabels)
             if wasUnreadable || runnerLabels != previous { await github.synchronize() }
         } catch {
+            recordChange("configuration.labels", "failed")
             runnerDraft.errors[.runnerLabels] = error.localizedDescription
         }
     }
@@ -941,11 +959,14 @@ final class HostSettingsModel {
 
     func saveStorageSelection() async {
         guard canEditStorage else { return }
+        let before = HostSettingsReport(self).auditValues("storage")
         do {
             let directory = try await saveStorageDirectory(runnerDraft.storageDirectory)
+            recordSetting("storage", previous: before, current: HostSettingsReport(self).auditValues("storage"))
             runnerDraft.resetStorage(to: directory)
             runnerDraft.errors[.storage] = nil
         } catch {
+            recordChange("configuration.storage", "failed")
             runnerDraft.errors[.storage] = error.localizedDescription
         }
     }
@@ -1094,14 +1115,17 @@ final class HostSettingsModel {
 
     func saveXcodeSelection() async {
         guard !writes.contains(.xcode) else { return }
+        let before = HostSettingsReport(self).auditValues("xcode")
         do {
             let previous = savedDeveloperDirectory
             let wasUnreadable = xcodeError != nil
             try saveDeveloperDirectory(runnerDraft.selectedXcode)
+            recordSetting("xcode", previous: before, current: HostSettingsReport(self).auditValues("xcode"))
             runnerDraft.resetXcode(to: savedDeveloperDirectory)
             runnerDraft.errors[.xcode] = nil
             if wasUnreadable || savedDeveloperDirectory != previous { await github.synchronize() }
         } catch {
+            recordChange("configuration.xcode", "failed")
             runnerDraft.errors[.xcode] = error.localizedDescription
         }
     }
@@ -1135,12 +1159,15 @@ final class HostSettingsModel {
 
     func saveBuildServiceSelection() async {
         guard !writes.contains(.buildService) else { return }
+        let before = HostSettingsReport(self).auditValues("buildService")
         do {
             try saveBuildService(runnerDraft.buildService.isEmpty ? nil : runnerDraft.buildService)
+            recordSetting("buildService", previous: before, current: HostSettingsReport(self).auditValues("buildService"))
             // The saved path is the entered one without its `.` and `..` components.
             runnerDraft.resetBuildService(to: savedBuildService)
             runnerDraft.errors[.buildService] = nil
         } catch {
+            recordChange("configuration.buildService", "failed")
             runnerDraft.errors[.buildService] = error.localizedDescription
         }
     }
@@ -1271,24 +1298,30 @@ final class HostSettingsModel {
         do {
             changes = try runnerDraft.pool.changes(isNewPool: poolStatus == nil && poolError == nil)
         } catch {
+            recordChange("configuration.limits", "failed")
             runnerDraft.errors[.pool] = error.localizedDescription
             return
         }
         writes.insert(.pool)
         defer { writes.remove(.pool) }
+        let before = HostSettingsReport(self).auditValues("limits")
         do {
             let saved = try await savePoolConfiguration(changes)
             runnerDraft.errors[.pool] = nil
             runnerDraft.pool.reset(to: saved)
             await refreshPoolStatus()
+            recordSetting("limits", previous: before, current: HostSettingsReport(self).auditValues("limits"))
             if changes.changesLimits { await github.synchronize() }
         } catch {
+            recordChange("configuration.limits", "failed")
             runnerDraft.errors[.pool] = "Could not save the execution pool settings: \(error.localizedDescription)"
         }
     }
 
     /// Answers a paired Mac's request to read or change this Mac's settings, the way this Mac's window does.
     func answer(_ request: HostSettingsRequest, requester: UUID? = nil) async -> HostLinkReply {
+        let field = request.auditedField
+        let previous = field.map { HostSettingsReport(self).auditValues($0) }
         do {
             switch request {
             case .read: break
@@ -1300,6 +1333,9 @@ final class HostSettingsModel {
             case .saveBuildService(let path): try saveBuildService(path)
             case .saveJobOptions(let options):
                 try saveJobOptions(options)
+                if let previous {
+                    recordSetting("jobDefaults", previous: previous, current: HostSettingsReport(self).auditValues("jobDefaults"))
+                }
                 await managedMacs.distributeJobOptions()
             case .setPaused(let isPaused): try savePaused(isPaused, requester: requester, source: "service")
             case .saveRunnerLabels(let labels): try saveRunnerLabels(labels)
@@ -1310,8 +1346,16 @@ final class HostSettingsModel {
                 try acceptRestart()
             case .restartStoppingVMs: try acceptRestart()
             }
-            return .settings(HostSettingsReport(self))
+            var report = HostSettingsReport(self)
+            if let field, let previous {
+                report.previousAuditValues = previous
+                if field != "jobDefaults" {
+                    recordSetting(field, previous: previous, current: report.auditValues(field))
+                }
+            }
+            return .settings(report)
         } catch {
+            if let field { recordChange("configuration." + field, "refused") }
             return .refused(error.localizedDescription)
         }
     }

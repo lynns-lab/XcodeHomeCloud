@@ -21,6 +21,8 @@ struct AuditEvent: Codable, Sendable {
     var event: String
     var outcome: String
     var reason: String?
+    @Column(as: [String: String].JSONRepresentation.self)
+    var details: [String: String] = [:]
     var restricted = false
     var retentionDays: Int?
 }
@@ -40,6 +42,7 @@ struct AuditQuery: Codable, Sendable {
     var category: String?
     var event: String?
     var outcome: String?
+    var operationID: String?
     var limit = 100
     var cursor: String?
 }
@@ -157,6 +160,9 @@ private actor AuditStore {
                 ) STRICT
                 """).execute(db)
             try AuditState.insert { AuditState(id: 1, since: beginning) }.execute(db)
+        }
+        migrator.registerMigration("Add operation details") { db in
+            try #sql("ALTER TABLE auditEvents ADD COLUMN details TEXT NOT NULL DEFAULT '{}'").execute(db)
         }
         try migrator.migrate(queue)
         database = queue
@@ -289,6 +295,7 @@ private actor AuditStore {
             if let repository = query.repository { rows = rows.where { $0.repository.eq(repository) } }
             if let category = query.category { rows = rows.where { $0.category.eq(category) } }
             if let event = query.event { rows = rows.where { $0.event.eq(event) } }
+            if let operation = query.operationID { rows = rows.where { $0.operationID.eq(operation) } }
             if let outcome = query.outcome { rows = rows.where { $0.outcome.eq(outcome) } }
 
             var events = try rows.limit(limit + 1).fetchAll(db)
@@ -416,9 +423,11 @@ final class AuditLog {
 extension HostSettingsModel {
     func auditEvent(_ event: String, category: String, requester: UUID? = nil, source: String = "app",
                     mac: UUID? = nil, outcome: String = "succeeded") -> AuditEvent {
-        AuditEvent(actor: requester?.uuidString ?? "local",
+        let context = AuditOperation.current
+        let requester = requester ?? context?.requester
+        return AuditEvent(operationID: (context?.id ?? UUID()).uuidString, actor: requester?.uuidString ?? "local",
                    actorName: requester.flatMap { management.dashboard($0)?.name },
-                   source: requester == nil ? source : "dashboard", mac: mac?.uuidString ?? "manager",
+                   source: requester == nil ? (context?.source ?? source) : "dashboard", mac: mac?.uuidString ?? "manager",
                    macName: mac == nil ? management.name : mac.flatMap { managedMacs.mac($0)?.name },
                    category: category, event: event, outcome: outcome)
     }

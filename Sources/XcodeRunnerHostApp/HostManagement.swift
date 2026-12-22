@@ -397,14 +397,17 @@ final class HostManagement {
                             try await reply(self.nativeSettings(settings))
                             return
                         }
-                        let answer = await settings.answer(request, requester: pairing.id)
-                        // The change is saved, so what follows it does not depend on the reply arriving.
-                        let delivery: Result<Void, any Error>
-                        do { delivery = .success(try await reply(answer)) } catch { delivery = .failure(error) }
-                        // The manager updates GitHub registrations after changing a runner’s limit or labels.
-                        // For dashboard requests, this Mac handles the update as it would for a local edit.
-                        await settings.finish(request, answeredWith: answer, registersRunners: role == .dashboard)
-                        try delivery.get()
+                        try await AuditOperation.$current.withValue(.init(requester: pairing.id)) {
+                            let answer = await settings.answer(request, requester: pairing.id)
+                            // The change is saved, so what follows it does not depend on the reply arriving.
+                            let delivery: Result<Void, any Error>
+                            do { delivery = .success(try await reply(answer)) } catch { delivery = .failure(error) }
+                            if request.auditedField != nil { await settings.recordDelivery(delivery) }
+                            // The manager updates GitHub registrations after changing a runner’s limit or labels.
+                            // For dashboard requests, this Mac handles the update as it would for a local edit.
+                            await settings.finish(request, answeredWith: answer, registersRunners: role == .dashboard)
+                            try delivery.get()
+                        }
                     case .github(let request):
                         // A manager registers this Mac's runners from its own sign-in and selection.
                         guard role == .dashboard, let github = await self.settings?.github else {
@@ -413,12 +416,15 @@ final class HostManagement {
                                 : "\(self.name) shares its GitHub settings only with a dashboard."))
                             return
                         }
-                        let answer = await github.answer(request)
-                        // The selection is saved, so registering its runners does not depend on the reply arriving.
-                        let delivery: Result<Void, any Error>
-                        do { delivery = .success(try await reply(answer)) } catch { delivery = .failure(error) }
-                        if request.updatesRunnerRegistrations, case .github = answer { await github.synchronizeSavedSelection() }
-                        try delivery.get()
+                        try await AuditOperation.$current.withValue(.init(requester: pairing.id)) {
+                            let answer = await github.answer(request)
+                            // The selection is saved, so registering its runners does not depend on the reply arriving.
+                            let delivery: Result<Void, any Error>
+                            do { delivery = .success(try await reply(answer)) } catch { delivery = .failure(error) }
+                            if request.updatesRunnerRegistrations { await self.settings?.recordDelivery(delivery) }
+                            if request.updatesRunnerRegistrations, case .github = answer { await github.synchronizeSavedSelection() }
+                            try delivery.get()
+                        }
                     case .macs(let request):
                         // The manager relays dashboard requests to its runners.
                         guard role == .dashboard, let settings = await self.settings else {
@@ -427,12 +433,15 @@ final class HostManagement {
                                 : "You need dashboard access to view the runners on \(self.name)."))
                             return
                         }
-                        let answer = await settings.managedMacsRelay.answer(request, from: pairing.id, on: settings)
-                        // The limit is saved, so registering runners for it does not depend on the reply arriving.
-                        let delivery: Result<Void, any Error>
-                        do { delivery = .success(try await reply(answer.reply)) } catch { delivery = .failure(error) }
-                        if answer.registrationsChanged { await settings.github.synchronize() }
-                        try delivery.get()
+                        try await AuditOperation.$current.withValue(.init(requester: pairing.id)) {
+                            let answer = await settings.managedMacsRelay.answer(request, from: pairing.id, on: settings)
+                            // The limit is saved, so registering runners for it does not depend on the reply arriving.
+                            let delivery: Result<Void, any Error>
+                            do { delivery = .success(try await reply(answer.reply)) } catch { delivery = .failure(error) }
+                            if request.isChange { await settings.recordDelivery(delivery) }
+                            if answer.registrationsChanged { await settings.github.synchronize() }
+                            try delivery.get()
+                        }
                     case .actions(let repository, let attempt):
                         guard role == .dashboard, let settings = await self.settings else {
                             try await reply(.refused("You need dashboard access to view GitHub Actions."))
@@ -576,7 +585,10 @@ final class HostManagement {
                         }
                         // Replying after the pairing is removed keeps the other Mac from forgetting a Mac that still
                         // accepts it.
-                        if case .failure(let error) = await self.forget(pairing.id) {
+                        let removal = await AuditOperation.$current.withValue(.init(requester: pairing.id)) {
+                            await self.forget(pairing.id)
+                        }
+                        if case .failure(let error) = removal {
                             try await reply(.refused("\(self.name) could not remove the pairing: \(error.localizedDescription)"))
                             return
                         }
@@ -757,6 +769,7 @@ final class HostManagement {
         guard pairingWindow?.id == window else { throw PairingRefusal("\(name) is no longer waiting to pair.") }
         guard pairingWindow?.request == nil else { throw PairingRefusal("\(name) is confirming another pairing.") }
         pairingWindow?.request = PairingPrompt(id: request, requesterName: requesterName)
+        settings?.recordChange("pairing.requested", "requested", operation: request)
     }
 
     private func askToAllow(_ request: UUID, code: String) async throws {
@@ -774,6 +787,10 @@ final class HostManagement {
     private func decide(_ request: UUID, _ result: Result<Void, any Error>) {
         guard let decision, decision.request == request else { return }
         self.decision = nil
+        switch result {
+        case .success: settings?.recordChange("pairing.approved", operation: request)
+        case .failure(let error): settings?.recordChange("pairing.decision", error is CancellationError ? "cancelled" : "refused", operation: request)
+        }
         decision.continuation.resume(with: result)
     }
 
@@ -808,6 +825,8 @@ final class HostManagement {
             pairingError = (open.role, "Could not save the pairing: \(error.localizedDescription)")
             throw PairingRefusal("\(name) could not save the pairing.")
         }
+        settings?.recordChange("pairing.saved", details: ["pairingID": pairing.id.uuidString, "role": open.role.rawValue],
+                               operation: open.request?.id)
         pairingWindow = nil
         endedPairing = EndedPairing(window: window, paired: pairing.id)
         for previous in replaced { stopListening(to: previous.id) }
@@ -850,6 +869,7 @@ final class HostManagement {
             pairingError = (id == manager?.id ? .manager : .dashboard, "Could not remove the pairing: \(error.localizedDescription)")
             return .failure(error)
         }
+        settings?.recordChange("pairing.removed", details: ["pairingID": id.uuidString])
         let managerChanged = manager?.id != record.manager?.id
         manager = record.manager
         dashboardGrant = record.dashboardGrant
@@ -879,6 +899,9 @@ final class HostManagement {
         pairingTask?.task.cancel()
         pairingTask = nil
         guard let open = pairingWindow, open.id == window else { return }
+        if let prompt = open.request, prompt.isAllowed {
+            settings?.recordChange("pairing.incomplete", "failed", operation: prompt.id, reason: "confirmationIncomplete")
+        }
         pairingWindow = nil
         endedPairing = EndedPairing(window: window, paired: nil)
         pairingOutcome = message.map { (open.role, $0) }

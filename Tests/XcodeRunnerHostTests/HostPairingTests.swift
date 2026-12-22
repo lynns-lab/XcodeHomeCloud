@@ -1491,6 +1491,72 @@ struct HostPairingTests {
         #expect(window.runnerSamples?.isEmpty == true)
     }
 
+    @Test func auditTracesSavedLabelsEvenWhenTheReplyIsLost() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let host = managedMac(at: root)
+        let context = AuditOperation(source: "service")
+        await AuditOperation.$current.withValue(context) {
+            let request = HostSettingsRequest.saveRunnerLabels(["stable"])
+            let answer = await host.answer(request)
+            host.recordDelivery(.failure(HostLinkError.timedOut))
+            await host.finish(request, answeredWith: answer, registersRunners: true)
+        }
+        host.setPaused(true)
+        guard case .audit(let page) = await host.answerAudit(.list(.init(operationID: context.id.uuidString))) else {
+            Issue.record("Missing operation")
+            return
+        }
+        let trace = AuditTrace(events: page.events.reversed(), gaps: page.coverage.gaps)
+        #expect(trace.events.map(\.event) == ["configuration.labels", "operation.reply", "github.synchronize"])
+        #expect(trace.events.first?.details["after.labels"] == "stable")
+        #expect(trace.events.first?.outcome == "succeeded")
+        #expect(trace.events.first { $0.event == "operation.reply" }?.outcome == "unknown")
+        #expect(trace.events.last?.outcome == "pending")
+        #expect(trace.summary.outcome == "unknown")
+        await host.audit.flush()
+    }
+
+    @Test func auditShowsRejectedSelectionAndSuccessfulReplySeparately() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let host = managedMac(at: root)
+        let context = AuditOperation(source: "service")
+        await AuditOperation.$current.withValue(context) {
+            let answer = await host.github.answer(.selectRepositoriesWithPrivateRunners([123]))
+            guard case .refused = answer else {
+                Issue.record("Unexpected repository selection")
+                return
+            }
+            host.recordDelivery(.success(()))
+        }
+        guard case .audit(let page) = await host.answerAudit(.list(.init(operationID: context.id.uuidString))) else {
+            Issue.record("Missing selection history")
+            return
+        }
+        let trace = AuditTrace(events: page.events.reversed(), gaps: [])
+        #expect(trace.events.map(\.outcome) == ["refused", "succeeded"])
+        #expect(trace.summary.outcome == "refused")
+        await host.audit.flush()
+    }
+
+    @Test func auditOmitsSharedValuesAndLocalPaths() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let host = managedMac(at: root)
+        _ = await host.answer(.saveJobOptions([.environment: [.init(name: "TOKEN", value: "private-default")]]))
+        _ = await host.answer(.saveBuildService(path: "/private/path/to/service"))
+        guard case .audit(let page) = await host.answerAudit(.list(.init(category: "configuration"))) else {
+            Issue.record("No settings changes")
+            return
+        }
+        #expect(page.events.count == 2)
+        let output = String(decoding: try JSONEncoder().encode(page), as: UTF8.self)
+        #expect(!output.contains("private-default"))
+        #expect(!output.contains("private"))
+        await host.audit.flush()
+    }
+
     @Test func auditListsPauseDecisionsAcrossRestarts() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -1507,7 +1573,7 @@ struct HostPairingTests {
         #expect(first.events.map(\.event) == ["runner.resume"])
         #expect(first.events.first?.outcome == "refused")
         let next = try #require(first.nextCursor)
-        guard case .audit(let last) = await restarted.answerAudit(.list(.init(cursor: next))) else {
+        guard case .audit(let last) = await restarted.answerAudit(.list(.init(category: "configuration", cursor: next))) else {
             Issue.record("Could not continue from a cursor")
             return
         }

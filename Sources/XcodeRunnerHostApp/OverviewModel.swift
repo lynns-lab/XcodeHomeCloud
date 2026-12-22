@@ -176,9 +176,17 @@ enum ManagerSource {
     func saveJobOptions(_ edits: HostJobOptions.Edits) async throws {
         switch self {
         case .local(let settings):
-            try settings.saveJobOptions(edits)
-            await settings.managedMacs.distributeJobOptions()
-            if edits[.environment] != nil { await settings.github.synchronize() }
+            try await AuditOperation.$current.withValue(.init()) {
+                let before = HostSettingsReport(settings).auditValues("jobDefaults")
+                do { try settings.saveJobOptions(edits) }
+                catch {
+                    settings.recordChange("configuration.jobDefaults", "failed")
+                    throw error
+                }
+                settings.recordSetting("jobDefaults", previous: before, current: HostSettingsReport(settings).auditValues("jobDefaults"))
+                await settings.managedMacs.distributeJobOptions()
+                if edits[.environment] != nil { await settings.github.synchronize() }
+            }
         case .remote(let hosts, let host):
             try await hosts.saveJobOptions(edits, of: host.id)
         }

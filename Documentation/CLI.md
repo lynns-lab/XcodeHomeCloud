@@ -51,6 +51,12 @@ Use `--actor` for a pairing ID or name and `--mac` for the target. Filter by `--
 
 Coverage applies to operations through the manager (`coverage.scope` is `manager`). Changes made directly on a managed runner are outside this scope. The manager records access to the log. By default it keeps events until you set a retention period. On the manager or a dashboard authorized to manage keys, `host audit retention --days 90` deletes older events and keeps the latest 90 days. The service removes expired rows on writes, at startup and hourly while running. Use `host audit retention --unlimited` to stop expiry. It cannot restore deleted events.
 
+### Trace a settings change
+
+Use `xcode-runner host audit list --category configuration --json` to find an `operationID`. Pass it to `xcode-runner host audit trace --operation ID --json` to read the events in recording order. Use `--local` on the manager when that Mac also has a dashboard pairing.
+
+Check each event’s outcome. A saved change can have a lost reply or a pending GitHub registration. The manager records pairing decisions, dashboard grants, runner availability, GitHub account and repository changes and registration results. Configuration events show approved fields under `details`. Path settings show selection state or the Xcode release. Shared settings report counts. Neither includes local paths or the values passed to a build.
+
 ### Run locally
 
 Add `--local` to use Xcode on the current Mac. To reuse compiled tests, run `build-for-testing` and `test-without-building` locally with the same `--derived-data` directory. A test run removes DerivedData it created and keeps the log and result bundle.
