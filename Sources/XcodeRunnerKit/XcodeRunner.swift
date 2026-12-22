@@ -29,7 +29,7 @@ public struct XcodeRunner: Sendable {
         self.executableURL = URL(filePath: "/usr/bin/xcodebuild")
     }
 
-    init(executableURL: URL, developerDirectory: URL? = nil, simulatorExecutableURL: URL = URL(filePath: "/usr/bin/xcrun")) {
+    package init(executableURL: URL, developerDirectory: URL? = nil, simulatorExecutableURL: URL = URL(filePath: "/usr/bin/xcrun")) {
         self.executableURL = executableURL
         self.developerDirectory = developerDirectory
         self.simulatorExecutableURL = simulatorExecutableURL

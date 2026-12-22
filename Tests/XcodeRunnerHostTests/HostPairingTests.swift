@@ -4844,14 +4844,18 @@ struct HostPairingTests {
             _ = try await pair(other, with: runner.management)
         }
         var attempts = 0
-        try await slot.finish(job, error: nil, on: runner) { request in
+        let usage = try #require(CompilationCacheUsage(hits: 0, cacheableTasks: 12))
+        try await slot.finish(job, error: nil, usage: usage, on: runner) { request in
             attempts += 1
             if pairing == .removedDuringSend && attempts == 1 { await runner.management.stopManagement() }
             if attempts == 1 { throw HostLinkError.timedOut }
             return try await HostLink.send(request, to: endpoint, key: key, identity: "listener")
         }
         switch pairing {
-        case .unchanged: #expect(attempts == 2)
+        case .unchanged:
+            #expect(attempts == 2)
+            let action = ActionJob(id: 37, name: "Test", status: "completed", conclusion: "success", htmlUrl: nil, steps: nil, runnerId: 9)
+            #expect(await ActionCacheHistory(root: root).measurements(repository: 1, jobs: [action])[37] == usage)
         case .removedDuringSend: #expect(attempts == 1)
         case .replacedBeforeFinish: #expect(attempts == 0)
         }
@@ -4923,6 +4927,7 @@ struct HostPairingTests {
         defer { server.cancel() }
         let dispatch = host.github.dispatch
         let (intake, transport) = try await publicIntake(1, at: root, runners: [9, 10])
+        try dispatch.restore(in: root)
         dispatch.open(intake)
         let request = HostLinkRequest.publicVMReady(slot: 1, repositoryID: nil)
         try await HostLink.exchange(with: endpoint, key: key, identity: "listener") { link in
@@ -4948,9 +4953,12 @@ struct HostPairingTests {
         #expect(dispatch.capacity(for: 1) == 1)
         try dispatch.receive([], statistics: .init(totalAssignedJobs: 0, totalAvailableJobs: 0), pollID: UUID(), in: intake)
         let error = "The guest Actions listener ended with status 4."
-        let result = HostLinkRequest.publicVMFinished(slot: 1, id: job.id, error: error)
+        let usage = try #require(CompilationCacheUsage(hits: 5, cacheableTasks: 9))
+        let result = HostLinkRequest.publicVMFinished(slot: 1, id: job.id, error: error, usage: usage)
         guard case .completed = try await HostLink.send(result, to: endpoint, key: key, identity: "listener")
         else { throw HostLinkError.unexpectedReply }
+        let action = ActionJob(id: 37, name: "Test", status: "completed", conclusion: "failure", htmlUrl: nil, steps: nil, runnerId: 10)
+        #expect(await ActionCacheHistory(root: root).measurements(repository: 1, jobs: [action])[37] == usage)
         #expect(dispatch.plan([], for: mac.id).errors[1] == error)
         #expect(dispatch.plan([], for: UUID()).errors[1] == nil)
         #expect(await transport.requests.last?.url?.path.hasSuffix("agents/10") == true)
@@ -4973,6 +4981,7 @@ struct HostPairingTests {
         }
         defer { server.cancel() }
         let dispatch = host.github.dispatch
+        try dispatch.restore(in: root)
         let set = "/_apis/runtime/runnerscalesets/1"
         let (intake, transport) = try await publicIntake(1, at: root, runners: [9], assigned: 1, after: [
             .init(path: set, body: #"{"statistics":{"totalAssignedJobs":1}}"#),
@@ -4987,13 +4996,18 @@ struct HostPairingTests {
         let job = try await dispatch.offer(first, pinned: nil) { _ in }
         let failure = "The guest Actions listener ended with status 4."
         var attempts = 0
+        let usage = try #require(CompilationCacheUsage(hits: 1, cacheableTasks: 3))
         await #expect(throws: HostLinkError.timedOut) {
-            try await slot.reportFinish(id: job.id, error: failure) { request in
+            try await slot.reportFinish(id: job.id, error: failure, usage: usage) { request in
                 attempts += 1
                 if attempts == 1 { throw HostLinkError.timedOut }
                 return try await HostLink.send(request, to: endpoint, key: key, identity: "listener")
             }
         }
+        let reuse = Task {
+            try await slot.runIfAvailable { Issue.record("A new VM would retire the outstanding cache report") }
+        }
+        try await waitUntil { slot.state == .finishing }
         controls.hostedCount = 1
         #expect(slot.draining)
         let body = #"[{"messageType":"JobAssigned","runnerRequestId":78}]"#
@@ -5005,6 +5019,9 @@ struct HostPairingTests {
         try await waitUntil { dispatch.capacity(for: 1) == 2 }
         try await waitUntil { attempts == 2 }
         let next = try await waiting.value
+        try await reuse.value
+        let action = ActionJob(id: 1, name: "Build", status: "completed", conclusion: "failure", htmlUrl: nil, steps: nil, runnerId: 9)
+        #expect(await ActionCacheHistory(root: root).measurements(repository: 1, jobs: [action])[1] == usage)
         #expect(next.repositoryID == 1 && next.runnerID == 10)
         #expect(dispatch.plan([], for: mac.id).errors[1] == failure)
         #expect(dispatch.capacity(for: 1) == 1)

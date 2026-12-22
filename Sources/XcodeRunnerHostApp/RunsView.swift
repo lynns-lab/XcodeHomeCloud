@@ -93,7 +93,7 @@ struct WorkflowOverview<Status: View>: View {
     @ViewBuilder private var cacheAndArtifacts: some View {
         if let artifacts { metric("Artifacts") { Text(artifacts) } }
         metric("Compilation cache hits") { Text(cache) }
-            .help("Hits divided by all cacheable compilation tasks reported by Xcode for this attempt.")
+            .help("Hits divided by cacheable tasks in measured builds. Absolute tool paths bypass runner measurements.")
     }
 
     private func metric(_ label: LocalizedStringKey, @ViewBuilder value: () -> some View) -> some View {

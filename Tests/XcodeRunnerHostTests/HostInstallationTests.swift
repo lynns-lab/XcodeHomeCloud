@@ -5,11 +5,63 @@ import ParameterStoreKit
 import SQLite3
 import Synchronization
 import Testing
+import XcodeRunnerHostProtocol
 import XcodeRunnerKit
 @testable import XcodeRunnerHostApp
 @testable import XcodeRunnerHostSupport
 
 struct HostInstallationTests {
+    @Test func githubBuildsKeepTheWorkflowOutputAndCollectCacheNotesForOneJob() throws {
+        let root = URL.temporaryDirectory.appending(component: UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let tool = root.appending(component: "xcodebuild")
+        try #"""
+        #!/bin/bash
+        if [[ $XCODE_XCCONFIG_FILE == custom ]]; then
+            [[ $# == 1 ]] || exit 1
+            echo 'note: 1 hit / 1 cacheable task (100%)'
+            exit 65
+        fi
+        [[ -f $XCODE_XCCONFIG_FILE ]] || exit 1
+        if [[ $2 == -xcconfig ]]; then
+            [[ $* != *COMPILATION_CACHE_ENABLE_PLUGIN* && $* != *COMPILATION_CACHE_REMOTE_SERVICE_PATH* ]] || exit 1
+            exit 0
+        fi
+        if [[ $2 == COMPILATION_CACHE_CAS_PATH=custom ]]; then
+            [[ $# == 2 && $(grep -c ENABLE_PLUGIN "$XCODE_XCCONFIG_FILE") == 0 ]] || exit 1
+            exit 0
+        fi
+        [[ $2 == "COMPILATION_CACHE_CAS_PATH=$XCODE_RUNNER_JOB_CAS" ]] || exit 1
+        [[ $3 == COMPILATION_CACHE_ENABLE_PLUGIN=YES && $4 == "COMPILATION_CACHE_REMOTE_SERVICE_PATH=$XCODE_RUNNER_CACHE_SOCKET" ]] || exit 1
+        printf 'binary\0data\nnote: 0 hits / 2 cacheable tasks (0%%)\n'
+        """#.write(to: tool, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: tool.path)
+        let job = try #require(GitHubBuildCache())
+        var environment = ["PATH": root.path + ":/usr/bin:/bin"]
+        job.configure(&environment, cache: root.appending(component: "My Cache"), socket: root.appending(component: "cache.sock"))
+        func build(_ settings: [String] = []) throws -> (Int32, String) {
+            let child = Process()
+            let pipe = Pipe()
+            child.executableURL = URL(filePath: "/usr/bin/env")
+            child.arguments = ["xcodebuild", "build"] + settings
+            child.environment = environment
+            child.standardOutput = pipe
+            try child.run()
+            let output = try pipe.fileHandleForReading.readToEnd() ?? Data()
+            child.waitUntilExit()
+            return (child.terminationStatus, String(decoding: output, as: UTF8.self))
+        }
+        #expect(try build() == (0, "binary\0data\nnote: 0 hits / 2 cacheable tasks (0%)\n"))
+        #expect(try build(["-xcconfig", "Custom.xcconfig"]) == (0, ""))
+        #expect(try build(["COMPILATION_CACHE_CAS_PATH=custom"]) == (0, ""))
+        environment["XCODE_XCCONFIG_FILE"] = "custom"
+        #expect(try build() == (65, "note: 1 hit / 1 cacheable task (100%)\n"))
+        #expect(job.usage() == CompilationCacheUsage(hits: 1, cacheableTasks: 3))
+        let next = try #require(GitHubBuildCache())
+        #expect(next.usage() == nil)
+    }
+
     @Test func compilerServiceRecognizesEmbeddedResultsAndRemoteReferences() throws {
         var object = CompilerObject()
         object.blob.data = Data("output".utf8)

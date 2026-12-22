@@ -371,6 +371,11 @@ final class GitHubJobDispatch {
         intakes[intake.repository] = nil
     }
 
+    // GitHub can report completion before the listener has returned its cache counts.
+    func awaitingExit(repository: Int, runner: Int) -> Bool {
+        active.values.contains { $0.repository == repository && $0.runner == runner && $0.delivered && $0.removal == nil }
+    }
+
     func owns(repository: Int, runner: Int, mac: UUID) -> Bool {
         active.contains { slot, job in
             slot.mac == mac && job.repository == repository && job.runner == runner && job.delivered && !job.completed
@@ -568,12 +573,25 @@ final class GitHubJobDispatch {
         }
     }
 
-    func finish(_ slot: Slot, id: UUID, error: String?) async throws {
+    func finish(_ slot: Slot, id: UUID, error: String?, usage: CompilationCacheUsage? = nil) async throws {
         guard let run = active[slot], run.id == id, run.delivered else { return }
         run.record(.admissionEnded, slot: slot, outcome: error == nil ? .finished : .failed,
                    restoredTrace: intakes[run.repository]?.trace)
         if workload == nil, let error { guestErrors[slot] = (run.repository, error) }
-        try await remove(slot, run: run, failed: error != nil)
+        var saveError: (any Error)?
+        if let usage, let runner = run.runner, let registrations {
+            // The manager assigned this one-job registration. Never let a guest select another job.
+            do {
+                try ActionCacheHistory(root: registrations.deletingLastPathComponent())
+                    .save(usage, repository: run.repository, runner: runner)
+            } catch { saveError = error }
+        }
+        do { try await remove(slot, run: run, failed: error != nil) }
+        catch {
+            guard let saveError else { throw error }
+            throw HostSettingsError("Could not save cache usage: \(saveError.localizedDescription) Cleanup failed: \(error.localizedDescription)")
+        }
+        if let saveError { throw HostSettingsError("Could not save cache usage: \(saveError.localizedDescription)") }
     }
 
     private func remove(_ slot: Slot, run: Reservation, failed: Bool = false) async throws {

@@ -867,8 +867,8 @@ final class PairedMacs: MacList {
                 self.mac(pairing.id)?.pairing == pairing && owner.management.manager == nil
             }
             return
-        case .nativeFinished(let kind, let number, let id, let error):
-            do { try await owner.github.finishNative(.init(mac: pairing.id, number: number), workload: kind, id: id, error: error) }
+        case .nativeFinished(let kind, let number, let id, let error, let usage):
+            do { try await owner.github.finishNative(.init(mac: pairing.id, number: number), workload: kind, id: id, error: error, usage: usage) }
             catch { return try await reply(.refused(error.localizedDescription)) }
             return try await reply(.completed)
         case .publicRepositories:
@@ -880,9 +880,9 @@ final class PairedMacs: MacList {
                 self.mac(pairing.id)?.pairing == pairing && owner.management.manager == nil
             }
             return
-        case .publicVMFinished(let number, let id, let error):
+        case .publicVMFinished(let number, let id, let error, let usage):
             do {
-                try await owner.github.dispatch.finish(.init(mac: pairing.id, number: number), id: id, error: error)
+                try await owner.github.dispatch.finish(.init(mac: pairing.id, number: number), id: id, error: error, usage: usage)
             } catch { return try await reply(.refused(error.localizedDescription)) }
             return try await reply(.completed)
         case .publicRunnerReport(let id, let state, let details, let activity):

@@ -92,6 +92,7 @@ enum GitHubError: LocalizedError {
 struct GitHubClient: Sendable {
     typealias Transport = @Sendable (URLRequest) async throws -> (Data, URLResponse)
     let transport: Transport
+    private let logTransport: Transport
 
     /// One account's background pages. Authorization uses the normal transport directly.
     actor QueueQuota {
@@ -162,16 +163,13 @@ struct GitHubClient: Sendable {
     }
 
     init(session: URLSession = URLSession(configuration: .ephemeral)) {
-        transport = { request in
-            if request.url?.path.wholeMatch(of: /\/repositories\/[0-9]+\/actions\/runs\/[0-9]+\/attempts\/[0-9]+\/logs/) != nil {
-                return try await session.data(for: request, delegate: LogRedirect())
-            }
-            return try await session.data(for: request)
-        }
+        transport = { try await session.data(for: $0) }
+        logTransport = { try await session.data(for: $0, delegate: LogRedirect()) }
     }
 
     init(transport: @escaping Transport) {
         self.transport = transport
+        logTransport = transport
     }
 
     // Keep workflow metadata out of saved selections and repository environment comparisons.
@@ -757,11 +755,12 @@ struct GitHubClient: Sendable {
         return page.contents.totalCount
     }
 
-    func cacheUsage(in repository: Int, run: Int64, attempt: Int, accessToken: String,
+    func cacheUsage(in repository: Int, run: Int64, attempt: Int, job: Int64? = nil, accessToken: String,
                     quota: QueueQuota) async throws -> CompilationCacheUsage? {
-        let url = URL(string: "https://api.github.com/repositories/\(repository)/actions/runs/\(run)/attempts/\(attempt)/logs")!
+        let path = job.map { "jobs/\($0)" } ?? "runs/\(run)/attempts/\(attempt)"
+        let url = URL(string: "https://api.github.com/repositories/\(repository)/actions/\(path)/logs")!
         let (data, response) = try await quota.read(apiRequest(url: url, accessToken: accessToken),
-                                                   repository: repository, transport: transport)
+                                                   repository: repository, transport: logTransport)
         guard response.statusCode == 302, let location = response.value(forHTTPHeaderField: "Location"),
               let download = URL(string: location), download.scheme == "https" else {
             try Self.checkStatus(response, data: data)
@@ -772,10 +771,11 @@ struct GitHubClient: Sendable {
         let (file, result) = try await session.download(from: download)
         defer { try? FileManager.default.removeItem(at: file) }
         guard (result as? HTTPURLResponse)?.statusCode == 200 else { throw GitHubError.invalidResponse }
-        return try await Self.cacheUsage(inLogs: file)
+        return try await Self.cacheUsage(inLogs: file, archived: job == nil)
     }
 
-    @concurrent static func cacheUsage(inLogs file: URL) async throws -> CompilationCacheUsage? {
+    @concurrent static func cacheUsage(inLogs file: URL, archived: Bool = true) async throws -> CompilationCacheUsage? {
+        if !archived { return try CompilationCacheNotes.read(file, githubTimestamps: true) }
         // The ZIP repeats job output in per-step subfolders. Stream only top-level
         // job transcripts, keeping credentials and other log content off the dashboard.
         let result = try await Subprocess.run(.path("/usr/bin/tar"),

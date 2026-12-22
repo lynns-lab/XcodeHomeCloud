@@ -91,7 +91,8 @@ final class GitHubHostSettings {
         var cached: CachedActions?
         var task: Task<HostLinkReply, Never>?
         var summary: (attempt: Int?, task: Task<ActionSummary, Never>, viewers: Int)?
-        var measurement: (attempt: Int, cache: CompilationCacheUsage?)?
+        var measurement: (attempt: Int, stored: [Int64: CompilationCacheUsage], summary: ActionSummary)?
+        var waitingForExit: (attempt: Int?, since: ContinuousClock.Instant)?
         var artifacts: (count: Int, checked: ContinuousClock.Instant)?
     }
     @ObservationIgnored private var logDownload: Task<CompilationCacheUsage?, Error>?
@@ -937,7 +938,7 @@ final class GitHubHostSettings {
         let key = ActionKey(repository: repository, attempt: attempt)
         guard management?.manager == nil, !isShuttingDown, let accountID = account?.id,
               configuration.repositories.contains(where: { $0.id == repository }),
-              let read = actionReads[key], case .jobs(_, let state, _) = read.cached?.snapshot,
+              let read = actionReads[key], case .jobs(let jobs, let state, _) = read.cached?.snapshot,
               state.contents.status == "completed" else {
             return .refused("Open a completed run in a selected repository.")
         }
@@ -965,33 +966,55 @@ final class GitHubHostSettings {
                         if await summaryAccessLost(error, key: key, read: read, readingLogs: false) { return result }
                     }
                 }
-                guard let number else {
-                    result.logsUnavailable = true
+                let listeners = [dispatch] + Array(native.values)
+                let pending = jobs.filter { job in
+                    guard let runner = job.runnerId else { return false }
+                    return listeners.contains { $0.awaitingExit(repository: repository, runner: runner) }
+                }
+                let stored = await ActionCacheHistory(root: installation.hostRoot).measurements(repository: repository, jobs: jobs)
+                if pending.contains(where: { stored[$0.id] == nil }) {
+                    // A persisted registration can outlive a disconnected runner. Allow
+                    // two reporting intervals before using the available logs.
+                    if read.waitingForExit?.attempt != number || read.waitingForExit == nil {
+                        read.waitingForExit = (number, queueNow())
+                    }
+                    if let start = read.waitingForExit?.since, start.duration(to: queueNow()) < PairedMacs.settingsInterval * 2 {
+                        result.refresh = .waitingForRunner
+                        result.jobCaches = stored
+                        return result
+                    }
+                    result.refresh = .showingLogs
+                }
+                if let measurement, measurement.attempt == number, measurement.stored == stored {
+                    result.cache = measurement.summary.cache
+                    result.jobCaches = measurement.summary.jobCaches
                     return result
                 }
-                if let measurement, measurement.attempt == number {
-                    result.cache = measurement.cache
-                    return result
-                }
-                // Serialize archive processing separately from status reads. Request
-                // the short-lived URL only after the previous archive has closed.
-                let download = Task { [previous = logDownload] in
-                    _ = await previous?.result
-                    try Task.checkCancellation()
-                    return try await authenticated { token in
-                        try await client.cacheUsage(in: repository, run: attempt.run, attempt: number, accessToken: token, quota: quota)
+                // An attempt archive contains all jobs. Once a runner has reported,
+                // only fetch individual logs for the jobs still missing a measurement.
+                var values = stored
+                let missing = jobs.filter { $0.conclusion != "skipped" && values[$0.id] == nil }
+                let downloads: [Int64?] = stored.isEmpty ? [nil] : missing.map(\.id)
+                for job in downloads {
+                    guard let number else {
+                        result.logsUnavailable = true
+                        break
+                    }
+                    do {
+                        let usage = try await downloadCacheUsage(repository: repository, run: attempt.run,
+                                                                 attempt: number, job: job, quota: quota)
+                        if let job { values[job] = usage }
+                        else { result.cache = usage }
+                    } catch {
+                        result.logsUnavailable = true
+                        if await summaryAccessLost(error, key: key, read: read, readingLogs: true) { break }
                     }
                 }
-                logDownload = download
-                defer { if logDownload == download { logDownload = nil } }
-                do {
-                    result.cache = try await withTaskCancellationHandler {
-                        try await download.value
-                    } onCancel: { download.cancel() }
-                } catch {
-                    _ = await summaryAccessLost(error, key: key, read: read, readingLogs: true)
-                    result.logsUnavailable = true
+                if !values.isEmpty {
+                    result.jobCaches = values
+                    result.cache = CompilationCacheUsage.total(Array(values.values))
                 }
+                if let number, !result.logsUnavailable, !Task.isCancelled { read.measurement = (number, stored, result) }
                 return result
             }
             read.summary = (number, task, 1)
@@ -1014,10 +1037,27 @@ final class GitHubHostSettings {
         }
         if read.summary?.task == task {
             read.summary = nil
-            if let number, !summary.logsUnavailable { read.measurement = (number, summary.cache) }
             trimActionJobs(keeping: key)
         }
         return .actionSummary(summary)
+    }
+
+    // Only request the short-lived URL after the previous download has finished.
+    private func downloadCacheUsage(repository: Int, run: Int64, attempt: Int, job: Int64?,
+                                    quota: GitHubClient.QueueQuota) async throws -> CompilationCacheUsage? {
+        try Task.checkCancellation()
+        let download = Task { [previous = logDownload] in
+            _ = await previous?.result
+            try Task.checkCancellation()
+            return try await authenticated { token in
+                try await client.cacheUsage(in: repository, run: run, attempt: attempt, job: job, accessToken: token, quota: quota)
+            }
+        }
+        logDownload = download
+        defer { if logDownload == download { logDownload = nil } }
+        return try await withTaskCancellationHandler {
+            try await download.value
+        } onCancel: { download.cancel() }
     }
 
     private func summaryAccessLost(_ error: Error, key: ActionKey, read: ActionRead, readingLogs: Bool) async -> Bool {
@@ -1370,10 +1410,10 @@ extension GitHubHostSettings {
         dispatch.plan(selectedPublicRepositories, for: mac)
     }
 
-    func finishNative(_ slot: GitHubJobDispatch.Slot, workload: RunnerWorkload, id: UUID, error: String?) async throws {
+    func finishNative(_ slot: GitHubJobDispatch.Slot, workload: RunnerWorkload, id: UUID, error: String?, usage: CompilationCacheUsage? = nil) async throws {
         let jobs = native[workload]!
         try jobs.restoreIfNeeded(in: installation.hostRoot)
-        try await jobs.finish(slot, id: id, error: error)
+        try await jobs.finish(slot, id: id, error: error, usage: usage)
     }
 
     func nativePlan(_ report: NativeReport, from mac: UUID) async throws -> NativePlan {

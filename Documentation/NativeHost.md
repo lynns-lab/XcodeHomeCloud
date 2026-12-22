@@ -40,7 +40,11 @@ A dashboard pairs with one manager at a time. To switch managers, disconnect the
 
 Open **Runs** to see dashboard and CLI submissions alongside the 30 most recent GitHub Actions runs for each selected repository. Filter by source or status, or search by title, repository, branch, commit, event or duration. A branch symbol marks a GitHub run. Select it to see the workflow, trigger, branch and status. The overview shows the triggering account, linked pull requests and branch. Scheduled runs omit the account. Reruns show the new trigger and attempt number. The list shows the duration of each completed run next to its title. **Total duration** in the details shows the same interval, from the start of the latest attempt to GitHub’s last update. Both views omit the duration for skipped runs or when either time is missing or unreadable.
 
-Open a completed run to see the artifact count for the run and **Compilation cache hits** for the selected attempt. The manager downloads that attempt’s logs and adds up the hits and cacheable tasks Xcode reports across jobs. Only the totals reach the dashboard. **Not measured** means the logs contain no Xcode summary with cacheable tasks. If GitHub cannot provide the artifacts or logs, that field shows **Unavailable**. Choose **Retry Summary** to try again.
+Open a completed run to see its artifact count and **Compilation cache hits** for the selected attempt. Expand a job or select it in the graph to see its counts when available. The attempt’s hit rate divides total hits by total cacheable tasks across measured jobs.
+
+Each runner sends Xcode’s counts to the manager when the job ends. The manager saves them by repository and single-use runner ID, so they survive restarts, VM disposal and log expiration. For jobs without a report, the manager reads GitHub logs. If no runner reported, it reads the attempt archive for a combined total. Only counts reach the dashboard.
+
+**Not measured** means Xcode reported no cacheable tasks in the available records. **Partial** means some logs were unavailable. **Unavailable** means the manager could not retrieve the requested data. Choose **Retry Summary** to check again.
 
 When you open a run, the dashboard selects the first failed job, if any. If another job fails while the run is open, the dashboard keeps your selection. Expand a job to see its steps. In a dependency graph, select a job to see its steps under the job’s name below the graph. The job shows the Mac’s name when the dashboard can identify it. Control-click the job and choose **Copy Runner Name** for the registration name or **View job log** to read the log on GitHub. To open the workflow run, choose **Open run on GitHub** in the detail toolbar.
 
@@ -432,7 +436,9 @@ Restrict the signing environment to the configured branch and any allowed tags a
 
 ### Compiler cache
 
-For public push and pull request jobs, `xcode-runner` automatically uses the VM seed and the [manager’s compiler cache](CLI.md#shared-compilation-cache) when available. Use `--cache-diagnostics` for compiler remarks. For a direct `xcodebuild` invocation, set `XCODE_XCCONFIG_FILE="$XCODE_RUNNER_CACHE_CONFIG"` for that command when the variable is present. The VM has its own local cache and no mount of the manager’s storage. See [source mapping](CLI.md) for how remapping affects tests that use file paths.
+GitHub Actions jobs on native runners and public VMs enable compilation caching by default for `xcodebuild`, `xcrun xcodebuild` and `xcode-runner`. To disable it for a build, pass `COMPILATION_CACHE_ENABLE_CACHING=NO`. You can supply your own `XCODE_XCCONFIG_FILE` or cache path. When you pass `-xcconfig`, configure any remote plugin in that file because it can also change the cache directory. For public push and pull request jobs, the VM uses its seed and the [manager’s compiler cache](CLI.md#shared-compilation-cache) when available. The manager’s storage stays outside the guest. See [source mapping](CLI.md) for how remapping affects tests that use file paths.
+
+Update the app inside the VM template as well as the host. Use the tool names on the job’s `PATH` so the runner can collect Xcode’s counts even when you redirect output. For `-quiet` and `-json`, it reads the build log from your result bundle or creates a temporary bundle. An absolute path such as `/usr/bin/xcodebuild` bypasses the collector and uses Xcode’s cache location. If a job mixes both forms, **Measured builds only** covers the builds the runner captured. The manager reads the GitHub log for a job only when the runner supplied no counts.
 
 ## Manage a runner
 
