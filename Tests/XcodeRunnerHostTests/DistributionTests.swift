@@ -1326,6 +1326,11 @@ struct DistributionTests {
         let originalMac = cloud.installationID()
         cloud.installation.withLock { $0 = UUID() }
         await #expect(throws: HostSettingsError.self) { try await replacement.signingKey(for: repo, team: "TEAM") }
+        guard case .failure(let migration) = try await replacement.signingAuthorization(for: repo, team: "TEAM") else {
+            Issue.record("A migrated keychain was authorized without restoration.")
+            return
+        }
+        #expect(migration.message.contains("Restore on This Mac"))
         let result = try await replacement.configureCloud(.restore(latest), manager: "New") { nil }
         #expect(installs.withLock { $0 } == [certificate.id])
         let restored = try await ReleaseKeychain(store: fresh, cloud: cloud).signingKey(for: repo, team: "TEAM")
@@ -1333,6 +1338,11 @@ struct DistributionTests {
         let restoredMac = cloud.installationID()
         cloud.installation.withLock { $0 = originalMac }
         await #expect(throws: HostSettingsError.self) { try await registry.signingKey(for: repo, team: "TEAM") }
+        guard case .failure(let failure) = try await registry.signingAuthorization(for: repo, team: "TEAM") else {
+            Issue.record("The old manager still has signing access.")
+            return
+        }
+        #expect(failure.message.contains("another manager"))
         cloud.installation.withLock { $0 = restoredMac }
         let bytes = try JSONEncoder().encode(result)
         #expect(!String(decoding: bytes, as: UTF8.self).contains("fixture"))

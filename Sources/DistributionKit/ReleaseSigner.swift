@@ -97,6 +97,12 @@ extension ReleaseIdentity {
     }
 }
 
+package enum ReleaseSigningProgress: Sendable {
+    case identity(String)
+    case signed
+    case notarization(UUID, accepted: Bool)
+}
+
 package enum ReleaseSigningStep: Equatable, Sendable {
     case sign, notarize, repackage
 }
@@ -274,7 +280,9 @@ struct ReleaseSigner {
         }
     }
 
-    func sign(_ input: URL, using archive: ReleaseIdentity, before: @MainActor @Sendable (ReleaseSigningStep) async throws -> Void) async throws -> SignedRelease {
+    func sign(_ input: URL, using archive: ReleaseIdentity,
+              progress: @MainActor @Sendable (ReleaseSigningProgress) -> Void = { _ in },
+              before: @MainActor @Sendable (ReleaseSigningStep) async throws -> Void) async throws -> SignedRelease {
         let product = try Self.unpack(input, into: root.appending(path: "product"))
         try FileManager.default.removeItem(at: input)
         let image = product.isDiskImage
@@ -282,6 +290,7 @@ struct ReleaseSigner {
         try await before(.sign)
         try await archive.withSigningKeychain(in: root) { keychain in
             try await signTargets(product, keychain: keychain)
+            await progress(.signed)
         }
 
         let zip = root.appending(path: "release.zip")
@@ -299,6 +308,7 @@ struct ReleaseSigner {
             let id: UUID
         }
         let result = try JSONDecoder().decode(Submission.self, from: response)
+        await progress(.notarization(result.id, accepted: result.status == "Accepted"))
         guard result.status == "Accepted" else { throw HostSettingsError("Apple did not accept submission \(result.id).") }
         if image {
             // Stapling changes the bytes covered by Apple's submission digest.

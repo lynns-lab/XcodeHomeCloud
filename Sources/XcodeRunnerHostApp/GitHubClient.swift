@@ -387,7 +387,8 @@ struct GitHubClient: Sendable {
     }
 
     func checkSigningRun(_ claims: ReleaseClaims, repository: GitHubRepository, owner: Int, runner: Int,
-                         policy: AutomaticSigning, accessToken: String) async throws {
+                         policy: AutomaticSigning, accessToken: String,
+                         verified: @MainActor @Sendable (SigningRun) -> Void = { _ in }) async throws {
         struct Repository: Decodable {
             struct Owner: Decodable { let id: Int }
             let id: Int
@@ -424,8 +425,9 @@ struct GitHubClient: Sendable {
         let run: Run = try await api(path: path, accessToken: accessToken, cachePolicy: fresh)
         guard run.id == runID, run.run_attempt == attempt, run.status == "in_progress", run.path == workflow,
               run.head_repository?.id == repository.id, run.head_sha == claims.sha, run.event == claims.event_name,
-              claims.actor_id == String(run.actor.id), policy.permits(actor: run.actor, triggeringActor: run.triggering_actor)
-        else { throw denied }
+              claims.actor_id == String(run.actor.id) else { throw denied }
+        await verified(SigningRun(id: runID, attempt: attempt, sha: run.head_sha, actor: run.actor, triggeringActor: run.triggering_actor))
+        guard policy.permits(actor: run.actor, triggeringActor: run.triggering_actor) else { throw denied }
         let branch = "refs/heads/" + current.default_branch
         switch run.event {
         case "workflow_dispatch" where claims.ref.utf8.elementsEqual(branch.utf8): break

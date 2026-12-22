@@ -17,43 +17,80 @@ struct ReleaseSigning: Sendable {
     @MainActor
     func respond(to request: SigningFrame, on host: HostSettingsModel, mac: UUID, paired: Bool,
                  send: @escaping Send, receive: @escaping Receive) async throws {
+        let audit = SigningAudit(self, on: host, mac: mac, paired: paired)
+        audit.record("request", "requested")
         @MainActor func checkJob() throws {
             try Task.checkCancellation()
             guard host.management.manager == nil, host.hostState != .stopping,
-                  !paired || host.managedMacs.mac(mac) != nil else { throw HostLinkError.rejected }
-            let queues = publicVM ? [host.github.dispatch] : Array(host.github.native.values)
-            guard queues.contains(where: { $0.owns(repository: repository, runner: runner, mac: mac) }) else {
+                  !paired || host.managedMacs.mac(mac) != nil else {
+                audit.revoked = true
+                audit.reason = "managerOrPairingChanged"
                 throw HostLinkError.rejected
             }
+            let queues = publicVM ? [host.github.dispatch] : Array(host.github.native.values)
+            for queue in queues {
+                if let job = queue.assignment(repository: repository, runner: runner, mac: mac) {
+                    audit.assignment(job.id, slot: job.slot)
+                    return
+                }
+            }
+            audit.revoked = true
+            audit.reason = "assignmentMissing"
+            throw HostLinkError.rejected
         }
         do {
             try checkJob()
+            audit.reason = "repositoryUnavailable"
             let repo = try host.github.signingRepository(repository, publicVM: publicVM)
+            audit.reason = "invalidRequest"
             guard let team = request.team, let digest = request.digest, digest.count == 64,
                   digest.allSatisfy({ $0.isASCII && $0.isHexDigit }) else { throw HostLinkError.rejected }
+            audit.reason = "keyUnavailable"
             let registry = host.releaseKeys
-            let key = try await registry.signingKey(for: repo, team: team)
+            let decision = try await registry.signingAuthorization(for: repo, team: team)
+            audit.reason = "noAuthorizedKey"
+            let key = try decision.get()
             guard let policy = key.signing else { throw HostLinkError.rejected }
+            audit.reason = "challengeFailed"
             let audience = "urn:xcodehomecloud:sign:\(UUID().uuidString):\(team):\(digest)"
             try await send(SigningFrame(challenge: audience))
             guard let token = try await receive().token else { throw HostLinkError.rejected }
+            audit.reason = "verificationKeysUnavailable"
             let keysURL = URL(string: "https://token.actions.githubusercontent.com/.well-known/jwks")!
             let (keys, response) = try await URLSession.shared.data(from: keysURL)
             guard (response as? HTTPURLResponse)?.statusCode == 200, response.url == keysURL else { throw HostLinkError.rejected }
+            audit.reason = "claimsNotVerified"
             let claims = try ReleaseClaims.verify(token, audience: audience, keys: keys, now: Date())
 
             @MainActor func checkAccess() async throws {
-                guard try await registry.signingKey(for: repo, team: team) == key,
-                      try host.github.signingRepository(repository, publicVM: publicVM) == repo else {
-                    throw HostLinkError.rejected
+                let current: Result<ReleaseKey, HostSettingsError>
+                do { current = try await registry.signingAuthorization(for: repo, team: team) }
+                catch {
+                    audit.reason = "keyUnavailable"
+                    throw error
+                }
+                do {
+                    guard try current.get() == key,
+                          try host.github.signingRepository(repository, publicVM: publicVM) == repo else {
+                        throw HostLinkError.rejected
+                    }
+                } catch {
+                    audit.revoked = true
+                    audit.reason = "keyOrRepositoryAccessChanged"
+                    throw error
                 }
                 try checkJob()
             }
             @MainActor func authorize() async throws {
-                try await host.github.checkSigningRun(claims, repository: repo, runner: runner, policy: policy)
+                audit.reason = "githubAccessNotConfirmed"
+                try await host.github.checkSigningRun(claims, repository: repo, runner: runner, policy: policy,
+                                                      verified: audit.verified)
                 try await checkAccess()
+                audit.allowed(key: key.id)
             }
             try await authorize()
+            audit.stage = "input"
+            audit.reason = "workspaceUnavailable"
             let endActivity = host.beginActivity()
             host.signingRequests += 1
             defer {
@@ -62,8 +99,13 @@ struct ReleaseSigning: Sendable {
             }
             let receipt = try await host.operations.withArchiveWorkspace { root, lease in
                 let input = root.appending(path: "request")
+                audit.reason = "inputTransferFailed"
                 try await Self.upload(input, expected: digest, send: send, receive: receive, checkAccess: checkAccess)
+                audit.record("input")
+                audit.stage = "recheck"
                 try await authorize()
+                audit.stage = "sign"
+                audit.reason = "signingFailed"
                 // Both the periodic liveness check and stage changes can request an
                 // acknowledgement. Share the in-flight round trip on this ordered stream.
                 var pending: Task<Void, any Error>?
@@ -79,19 +121,39 @@ struct ReleaseSigning: Sendable {
                     try await pulse.value
                 }
                 let output = try await Self.whileAssigned(confirm) {
-                    try await registry.sign(input, with: key, in: root, lease: lease) { step in
+                    try await registry.sign(input, with: key, in: root, lease: lease, progress: audit.progress) { step in
                         try await confirm()
-                        if step == .notarize { try await authorize() }
-                        else { try await checkAccess() }
+                        if step == .notarize {
+                            audit.stage = "recheck"
+                            try await authorize()
+                            audit.stage = "notarize"
+                            audit.reason = "notarizationFailed"
+                        } else {
+                            if step == .repackage {
+                                audit.stage = "repackage"
+                                audit.reason = "packagingFailed"
+                            }
+                            try await checkAccess()
+                        }
                     }
                 }
+                audit.stage = "recheck"
                 try await authorize()
+                audit.stage = "product"
+                audit.reason = "productTransferFailed"
                 try await Self.download(output.file, send: send, receive: receive, checkAccess: checkAccess)
+                audit.record("product")
+                audit.stage = "cleanup"
+                audit.reason = "workspaceCleanupFailed"
                 return SigningFrame(done: true, submissionID: output.submissionID, certificateSHA1: output.certificateSHA1)
             }
+            audit.stage = "receipt"
+            audit.reason = "receiptSendFailed"
             try await checkAccess()
             try await send(receipt)
+            audit.record("receipt")
         } catch {
+            audit.failed(error)
             // Never reflect GitHub responses, token contents or local paths into Actions logs.
             try await send(SigningFrame(error: (error as? HostSettingsError)?.message ?? "The manager could not authorize or complete signing.", done: true))
         }

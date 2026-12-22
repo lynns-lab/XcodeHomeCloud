@@ -1456,12 +1456,12 @@ extension GitHubHostSettings {
     }
 
     func checkSigningRun(_ claims: ReleaseClaims, repository: GitHubRepository, runner: Int,
-                         policy: AutomaticSigning) async throws {
+                         policy: AutomaticSigning, verified: @MainActor @Sendable (SigningRun) -> Void) async throws {
         let publicVM = !repository.allowsNativeRunner
         guard let owner = appAccess.repositoryOwnerIDs[repository.id] else { throw GitHubError.authenticationChanged }
         try await authorize(repository.id, scope: publicVM ? .publicRunners : .privateRunners, accepting: false) { token in
             try await client.checkSigningRun(claims, repository: repository, owner: owner, runner: runner,
-                                             policy: policy, accessToken: token)
+                                             policy: policy, accessToken: token, verified: verified)
         }
         guard try signingRepository(repository.id, publicVM: publicVM) == repository,
               appAccess.repositoryOwnerIDs[repository.id] == owner else { throw GitHubError.authenticationChanged }
