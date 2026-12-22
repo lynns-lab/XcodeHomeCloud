@@ -163,11 +163,13 @@ func release() async throws {
     }
     try file.close()
     guard frame.done == true else { throw Failure("Incomplete release.") }
-    try files.moveItem(at: pending, to: output)
-    if let id = frame.submissionID, let certificate = frame.certificateSHA1 {
-        let receipt = ["notary_submission_id": id.uuidString.lowercased(), "signing_certificate_sha1": certificate]
-        print(String(decoding: try JSONEncoder().encode(receipt), as: UTF8.self))
+    guard let id = frame.submissionID, let certificate = frame.certificateSHA1 else {
+        throw Failure("Missing signing receipt. Update the XcodeHomeCloud manager and runners.")
     }
+    let receipt = ["notary_submission_id": id.uuidString.lowercased(), "signing_certificate_sha1": certificate]
+    let json = try JSONEncoder().encode(receipt)
+    try files.moveItem(at: pending, to: output)
+    print(String(decoding: json, as: UTF8.self))
 }
 
 do { try await release() }

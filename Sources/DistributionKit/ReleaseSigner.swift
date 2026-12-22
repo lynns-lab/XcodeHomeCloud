@@ -302,8 +302,9 @@ struct ReleaseSigner {
         guard result.status == "Accepted" else { throw HostSettingsError("Apple did not accept submission \(result.id).") }
         if image {
             // Stapling changes the bytes covered by Apple's submission digest.
-            let log = try await notaryTool(["log", result.id.uuidString.lowercased()])
-            try Self.verifyNotaryLog(log, submissionID: result.id, image: submission)
+            let log = root.appending(path: "notary-log.json")
+            _ = try await notaryTool(["log", result.id.uuidString.lowercased(), log.path])
+            try Self.verifyNotaryLog(Data(contentsOf: log, options: .mappedIfSafe), submissionID: result.id, image: submission)
         }
         if image || app {
             try await run("/usr/bin/xcrun", ["stapler", "staple", product.url.path], step: "Stapling")
