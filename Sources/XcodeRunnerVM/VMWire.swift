@@ -267,17 +267,14 @@ package struct VMWire: Sendable {
         network = policy
         if policy.pypi == true { access = .pypi }
         if supportsPublishing && policy.release != nil { release = (repository, policy) }
-        if supportsReleaseRoutes && policy.permitsNative(.notaryTickets, access: access) {
-            try await installRoutes(policy)
-        }
+        if supportsReleaseRoutes { try await installRoutes(policy.nativeServices(for: access)) }
     }
 
-    private func installRoutes(_ policy: VMNetworkPolicy) async throws {
-        guard services.isEmpty else { return }
+    private func installRoutes(_ routes: [VMEgress.Service]) async throws {
+        guard !routes.isEmpty else { return }
         guard supportsReleaseRoutes, let resumeClock, let device = machine?.socketDevices.first as? VZVirtioSocketDevice else {
             throw HostSettingsError("This VM cannot configure native connections.")
         }
-        let routes = policy.nativeServices
         for index in routes.indices {
             device.setSocketListener(listener, forPort: VMWire.appleBase + UInt32(index))
         }
@@ -308,7 +305,7 @@ package struct VMWire: Sendable {
                 try await wire.send("denied")
                 return
             }
-            if granted == .sign { try await installRoutes(policy) }
+            if granted == .sign { try await installRoutes(policy.nativeServices(for: granted)) }
             access.insert(granted)
             try await wire.send(granted == .sign ? "sign" : "publish")
         } catch {
@@ -371,8 +368,7 @@ package struct VMWire: Sendable {
                 service = nil
             } else {
                 let index = Int(connection.destinationPort) - Int(VMWire.appleBase)
-                guard services.indices.contains(index),
-                      policy?.permitsNative(services[index], access: access) == true else { return false }
+                guard services.indices.contains(index) else { return false }
                 service = services[index]
             }
             let id = UUID()

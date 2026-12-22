@@ -1617,19 +1617,24 @@ struct GitHubClientTests {
         }
         #expect(!permits("uploads.github.com", .publish))
         #expect(!permits("timestamp.apple.com", .sign))
-        #expect(policy.nativeServices.isEmpty)
+        #expect(policy.nativeServices(for: []).isEmpty)
         let validation = try JSONDecoder().decode(VMNetworkPolicy.self, from: Data("""
         {"ownerID":42,"jobs":{"allow":["api.apple-cloudkit.com","cache.example.org"]}}
         """.utf8))
-        #expect(validation.nativeServices == [.notaryTickets])
-        #expect(validation.permitsNative(.notaryTickets, access: []))
+        #expect(validation.nativeServices(for: []) == [.notaryTickets])
         let mixed = try JSONDecoder().decode(VMNetworkPolicy.self, from: Data("""
         {"ownerID":42,"jobs":{"allow":["api.apple-cloudkit.com"]},
          "release":{"workflow":"release.yml","branch":"main","environment":"release-signing"},
-         "signing":{"deny":["api.apple-cloudkit.com"]}}
+         "signing":{"allow":["ticket.example.org"],"deny":["api.apple-cloudkit.com"]}}
         """.utf8))
-        #expect(mixed.nativeServices.filter { mixed.permitsNative($0, access: []) } == [.notaryTickets])
-        #expect(mixed.nativeServices.filter { mixed.permitsNative($0, access: .sign) } == mixed.signingServices)
+        #expect(mixed.nativeServices(for: []).isEmpty)
+        #expect(mixed.nativeServices(for: .publish).isEmpty)
+        #expect(mixed.nativeServices(for: .sign).map(\.host).contains("ticket.example.org"))
+        #expect(!mixed.nativeServices(for: .sign).contains(.notaryTickets))
+        let denied = try JSONDecoder().decode(VMNetworkPolicy.self, from: Data("""
+        {"ownerID":42,"jobs":{"allow":["api.apple-cloudkit.com"],"deny":["api.apple-cloudkit.com"]}}
+        """.utf8))
+        #expect(denied.nativeServices(for: []).isEmpty)
         let hosts = policy.signingServices.map(\.host)
         #expect(!hosts.contains("timestamp.apple.com"))
         #expect(!hosts.contains("blocked.example.org"))

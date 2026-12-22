@@ -52,20 +52,13 @@ package struct VMNetworkPolicy: Codable, Sendable {
         jobs?.deny.contains(host) == true || rules(for: access)?.deny.contains(host) == true
     }
 
-    // The guest accepts its route table once. A job that validates tickets before
-    // release authorization must reserve any later signing routes at the same time.
-    package var nativeServices: [VMEgress.Service] {
-        var services = release == nil ? [] : signingServices
-        if permitsNative(.notaryTickets, access: []), !services.contains(.notaryTickets) {
-            services.append(.notaryTickets)
-        }
-        return services
-    }
-
-    package func permitsNative(_ service: VMEgress.Service, access: VMEgress.Access) -> Bool {
-        guard !denies(service.host, access: access) else { return false }
-        if access.contains(.sign) { return release != nil && signingServices.contains(service) }
-        return service == .notaryTickets && jobs?.allow.contains(service.host) == true
+    // The guest installs a single table in /etc/hosts. A signing configuration
+    // may contain private hostnames, so send its table only after authorization.
+    package func nativeServices(for access: VMEgress.Access) -> [VMEgress.Service] {
+        if release != nil { return access.contains(.sign) ? signingServices : [] }
+        let tickets = VMEgress.Service.notaryTickets
+        guard jobs?.allow.contains(tickets.host) == true, !denies(tickets.host, access: access) else { return [] }
+        return [tickets]
     }
 
     package var signingServices: [VMEgress.Service] {
@@ -111,8 +104,8 @@ package struct VMNetworkPolicy: Codable, Sendable {
         #if arch(arm64)
         _ = try VMWire.encoded(VMTask.networkJob(jit: "", repositoryID: Int.max, policy: policy))
         // The guest has 256 descriptors. Reserve half for the control channel, tools and 32 active tunnels.
-        if policy.nativeServices.count > 128 {
-            throw HostSettingsError("Reduce the native routes in \(file.lastPathComponent) to 128 or fewer, including built-in services.")
+        if policy.release != nil, policy.signingServices.count > 128 {
+            throw HostSettingsError("Reduce the signing routes in \(file.lastPathComponent) to 128 or fewer, including built-in services.")
         }
         #endif
         return policy
@@ -295,7 +288,7 @@ package enum VMEgress {
     static func serve(_ fd: Int32, access: Access, policy: VMNetworkPolicy?, service: Service?) throws {
         try prepare(fd)
         if let service {
-            guard policy?.permitsNative(service, access: access) == true else { return }
+            guard policy?.nativeServices(for: access).contains(service) == true else { return }
             let upstream = try dial(service.host, port: service.port)
             defer { try? upstream.close() }
             try forward(fd, upstream.fileDescriptor)
