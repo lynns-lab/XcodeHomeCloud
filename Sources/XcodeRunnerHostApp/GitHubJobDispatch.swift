@@ -114,9 +114,9 @@ final class GitHubJobDispatch {
     }
 
     private struct PickupRetry: Codable {
-        private var macs: [UUID] = []
+        private(set) var macs: [UUID] = []
 
-        mutating func recordTimeout(on mac: UUID) {
+        mutating func recordFailure(on mac: UUID) {
             macs.removeAll { $0 == mac }
             macs.append(mac)
         }
@@ -215,6 +215,7 @@ final class GitHubJobDispatch {
 
     private struct Registry: Codable {
         let running: [Slot: Registration]
+        let retries: [Int: [PickupRetry]]?
         let removals: [Int: Set<Int>]
         let scaleSets: [Int: String]
         let labels: [UUID: [Int: Set<String>]]?
@@ -276,6 +277,7 @@ final class GitHubJobDispatch {
         do {
             let saved = try JSONDecoder().decode(Registry.self, from: Data(contentsOf: file))
             active = saved.running.mapValues { Reservation($0, now: now()) }
+            retries = saved.retries ?? [:]
             removals = saved.removals
             scaleSets = saved.scaleSets
             labels = saved.labels ?? [:]
@@ -297,7 +299,12 @@ final class GitHubJobDispatch {
             run.runner.map { Registration(id: run.id, repository: run.repository, runner: $0, deliveredAt: run.deliveredAt,
                                           pickedUp: run.pickedUp, retry: run.retry, completed: run.completed, service: run.service) }
         }
-        let registry = Registry(running: running, removals: removals, scaleSets: scaleSets ?? self.scaleSets,
+        // Until GitHub creates the runner, a reservation has no entry in running.
+        var pending = retries
+        for run in active.values where run.runner == nil {
+            if let retry = run.retry { pending[run.repository, default: []].append(retry) }
+        }
+        let registry = Registry(running: running, retries: pending, removals: removals, scaleSets: scaleSets ?? self.scaleSets,
                                 labels: workload == nil ? nil : labels)
         try JSONEncoder().encode(registry).write(to: registrations, options: .atomic)
     }
@@ -425,9 +432,18 @@ final class GitHubJobDispatch {
             }
             guard let intake = candidates.min(by: { $0.pending[0].time < $1.pending[0].time }) else { return }
             var eligible = waiting.indices.filter { canUse(waiting[$0], for: intake.repository) }
-            if let retry = retries[intake.repository]?.first,
-               let best = eligible.map({ retry.priority(of: waiting[$0].slot.mac) }).min() {
-                eligible.removeAll { retry.priority(of: waiting[$0].slot.mac) != best }
+            if let pending = retries[intake.repository], let retry = pending.first {
+                var failed = Set(pending.flatMap(\.macs))
+                for (slot, run) in active where run.repository == intake.repository && run.pickedUp == nil && !run.completed {
+                    if let history = run.retry { failed.formUnion(history.macs) }
+                    if run.pickupTimedOut(at: now()) { failed.insert(slot.mac) }
+                }
+                let alternatives = eligible.filter { !failed.contains(waiting[$0].slot.mac) }
+                if !alternatives.isEmpty {
+                    eligible = alternatives
+                } else if let best = eligible.map({ retry.priority(of: waiting[$0].slot.mac) }).min() {
+                    eligible.removeAll { retry.priority(of: waiting[$0].slot.mac) != best }
+                }
             }
             if let order = runnerOrder?() {
                 eligible.sort {
@@ -442,9 +458,10 @@ final class GitHubJobDispatch {
             }) else { return }
             let offer = waiting.remove(at: index)
             let run = Reservation(intake, intake.pending.removeFirst(), service: offer.service)
-            if var pending = retries[intake.repository] {
-                run.retry = pending.removeFirst()
-                retries[intake.repository] = pending.isEmpty ? nil : pending
+            if let retry = retries[intake.repository]?.first {
+                run.retry = retry
+                retries[intake.repository]?.removeFirst()
+                if retries[intake.repository]?.isEmpty == true { retries[intake.repository] = nil }
             }
             active[offer.slot] = run
             run.record(.slotAcquired, slot: offer.slot)
@@ -530,16 +547,17 @@ final class GitHubJobDispatch {
         try await remove(slot, run: run)
     }
 
+    private func release(_ slot: Slot, run: Reservation) {
+        active[slot] = nil
+        guard !run.completed, run.pickedUp == nil, run.retry != nil || run.pickupTimedOut(at: now()) else { return }
+        var retry = run.retry ?? PickupRetry()
+        retry.recordFailure(on: slot.mac)
+        retries[run.repository, default: []].append(retry)
+    }
+
     private func remove(_ slot: Slot, run: Reservation) async throws {
         if let removal = run.removal { return try await removal.value }
         let repository = run.repository
-        if !run.delivered, let retry = run.retry {
-            retries[repository, default: []].insert(retry, at: 0)
-        } else if run.pickupTimedOut(at: now()) {
-            var retry = run.retry ?? PickupRetry()
-            retry.recordTimeout(on: slot.mac)
-            retries[repository, default: []].append(retry)
-        }
         let removal = Task {
             if let runner = run.runner {
                 do {
@@ -549,7 +567,7 @@ final class GitHubJobDispatch {
                     try await intake.set.removeRunner(runner)
                 } catch {
                     // An unavailable repository must not keep a finished slot from serving another one.
-                    active[slot] = nil
+                    release(slot, run: run)
                     intakes[repository]?.failure = error
                     removals[repository, default: []].insert(runner)
                     let failure = error
@@ -566,12 +584,12 @@ final class GitHubJobDispatch {
                     if intake.lastPoll == poll { intake.statistics = statistics }
                 } catch { intake.failure = error }
             }
-            active[slot] = nil
+            release(slot, run: run)
             if let intake = intakes[repository] {
                 if !run.delivered { intake.pending.insert(run.demand, at: 0) }
                 reconcileDemand(in: intake)
             }
-            if run.runner != nil { try saveRegistrations() }
+            if run.runner != nil || run.retry != nil { try saveRegistrations() }
         }
         run.removal = removal
         defer { run.removal = nil }

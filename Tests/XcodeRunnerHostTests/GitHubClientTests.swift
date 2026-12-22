@@ -862,14 +862,14 @@ struct GitHubClientTests {
         let remaining = wait(last)
         defer { remaining.cancel() }
         try await waitUntil { dispatch.capacity(for: 2) == 2 }
-        time.withLock { $0.addTimeInterval(300) }
-        try await dispatch.finish(spare, id: job.id, error: nil)
+        if renewedBeforeExit { time.withLock { $0.addTimeInterval(300) } }
+        try await dispatch.finish(spare, id: job.id, error: renewedBeforeExit ? nil : "Listener failed to launch")
         try await waitUntil { receiver != nil }
         #expect(receiver == last.mac)
     }
 
-    @MainActor @Test(.timeLimit(.minutes(1)))
-    func managerReplacesBothTimedOutSlotsOnTheSameMac() async throws {
+    @MainActor @Test(.timeLimit(.minutes(1)), arguments: [false, true])
+    func managerReplacesBothTimedOutSlotsAfterRestart(sameMac: Bool) async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let jit = "/_apis/runtime/runnerscalesets/1/generatejitconfig"
@@ -883,28 +883,34 @@ struct GitHubClientTests {
         ])
         let time = Mutex(Date())
         let dispatch = GitHubJobDispatch(now: { time.withLock { $0 } })
+        try dispatch.restore(in: root)
         dispatch.open(intake)
         let mac = UUID()
         let first = GitHubJobDispatch.Slot(mac: mac, number: 1)
-        let second = GitHubJobDispatch.Slot(mac: mac, number: 2)
+        let second = GitHubJobDispatch.Slot(mac: sameMac ? mac : UUID(), number: 2)
         let one = try await offer(first, to: dispatch) { _ in }
         let two = try await offer(second, to: dispatch) { _ in }
         time.withLock { $0.addTimeInterval(300) }
-        #expect(dispatch.plan([], for: mac).withdrawn == [one.id, two.id])
+        #expect(dispatch.plan([], for: mac).withdrawn.contains(one.id))
+        #expect(dispatch.plan([], for: second.mac).withdrawn.contains(two.id))
         try dispatch.receive([], statistics: .init(totalAssignedJobs: 0, totalAvailableJobs: 0), pollID: UUID(), in: intake)
         try await dispatch.finish(first, id: one.id, error: nil)
         try await dispatch.finish(second, id: two.id, error: nil)
 
+        let restarted = GitHubJobDispatch()
+        try restarted.restore(in: root)
+        restarted.open(intake)
+        try restarted.receive([], statistics: .init(totalAssignedJobs: 0, totalAvailableJobs: 0), pollID: UUID(), in: intake)
         let other = UUID()
-        dispatch.runnerOrder = { [mac, other] }
+        restarted.runnerOrder = { [mac, second.mac, other] }
         var receivers: [UUID] = []
-        let offers = [first, .init(mac: other, number: 1), .init(mac: other, number: 2)].map { slot in
-            Task { try await offer(slot, to: dispatch) { _ in receivers.append(slot.mac) } }
+        let offers = [first, second, .init(mac: other, number: 1), .init(mac: other, number: 2)].map { slot in
+            Task { try await offer(slot, to: restarted) { _ in receivers.append(slot.mac) } }
         }
         defer { for task in offers { task.cancel() } }
-        try await waitUntil { dispatch.capacity(for: 2) == 3 }
+        try await waitUntil { restarted.capacity(for: 2) == 4 }
         for count in 1...2 {
-            try dispatch.receive([], statistics: .init(totalAssignedJobs: count, totalAvailableJobs: 0), pollID: UUID(), in: intake)
+            try restarted.receive([], statistics: .init(totalAssignedJobs: count, totalAvailableJobs: 0), pollID: UUID(), in: intake)
             try await waitUntil { receivers.count == count }
         }
         #expect(receivers == [other, other])
