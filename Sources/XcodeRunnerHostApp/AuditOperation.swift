@@ -79,14 +79,35 @@ struct AuditTrace: Encodable {
             ["dispatch.jobStarted", "dispatch.jobCompleted", "dispatch.actionsJob"].contains($0.event)
         }
         let operations = Dictionary(grouping: reports, by: \.operationID)
-        let jobs = Dictionary(grouping: reports) { event in
-            if let dispatch = event.details["dispatchID"] { return dispatch }
-            if (operations[event.operationID]?.count ?? 0) > 1 { return event.operationID }
-            let scope = [event.repository, event.details["scaleSetID"], event.details["runnerID"]]
-                .map { $0 ?? "" }.joined(separator: "/") + "/"
-            if let job = event.details["scaleSetJobID"] { return scope + job }
-            if let request = event.details["runnerRequestID"], request != "0" { return scope + request }
-            return event.operationID
+        // A repeated start can fill in a job UUID or runner ID that an earlier message omitted.
+        // Only join a partial report when every known runner agrees.
+        var aliases: [String: Set<String>] = [:]
+        for group in operations.values {
+            let scope = (group.first?.repository ?? "") + "/" + (group.first?.details["scaleSetID"] ?? "") + "/"
+            let jobs = group.compactMap { $0.details["scaleSetJobID"] }
+            for request in group.compactMap({ $0.details["runnerRequestID"] }) where request != "0" {
+                aliases[scope + request, default: []].formUnion(jobs)
+            }
+        }
+        let identities = operations.mapValues { group -> (job: String, runner: String?, dispatch: String?) in
+            func field(_ key: String) -> String? { group.lazy.compactMap { $0.details[key] }.first }
+            let scope = (group.first?.repository ?? "") + "/" + (field("scaleSetID") ?? "") + "/"
+            let job: String
+            if let id = field("scaleSetJobID") { job = scope + id }
+            else if let request = field("runnerRequestID"), request != "0" {
+                let known = aliases[scope + request] ?? []
+                job = scope + (known.count == 1 ? known.first ?? request : request)
+            }
+            else { job = group.first?.operationID ?? "" }
+            return (job, field("runnerID"), field("dispatchID"))
+        }
+        let matches = Dictionary(grouping: identities.values, by: \.job).mapValues { group in
+            (runners: Set(group.compactMap(\.runner)), dispatches: Set(group.compactMap(\.dispatch)))
+        }
+        let jobs = Dictionary(grouping: reports) { event -> String in
+            guard let key = identities[event.operationID], let known = matches[key.job] else { return event.operationID }
+            if known.runners.count <= 1 && known.dispatches.count <= 1 { return known.dispatches.first ?? key.job }
+            return key.dispatch ?? key.job + "/" + (key.runner ?? event.operationID)
         }
         let latest = jobs.values.compactMap { group in
             group.compactMap { $0.details["attempt"].flatMap(Int.init) }.max()
@@ -98,7 +119,7 @@ struct AuditTrace: Encodable {
                 return confirmed.outcome
             }
             if group.contains(where: { $0.event == "dispatch.jobCompleted" || $0.outcome == "completed" }) { return "completed" }
-            if let dispatch = group.first?.details["dispatchID"],
+            if let dispatch = group.compactMap({ $0.details["dispatchID"] }).first,
                let exit = decisions.last(where: { $0.event == "dispatch.listenerExit" && $0.details["dispatchID"] == dispatch }) {
                 return exit.outcome == "failed" ? "failed" : "unknown"
             }

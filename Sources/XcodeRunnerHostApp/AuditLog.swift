@@ -263,9 +263,9 @@ private actor AuditStore {
                             #sql("json_extract(\($0.details), '$.runnerID')", as: String?.self).eq(runner)
                         }.order { $0.id.desc() }.fetchOne(db)
                     }
-                    if match == nil, let set = entry.details["scaleSetID"], entry.event == "dispatch.jobCompleted" {
+                    if match == nil, let set = entry.details["scaleSetID"] {
                         let starts = AuditEvent.where {
-                            $0.repository.eq(repository) && $0.event.eq("dispatch.jobStarted") &&
+                            $0.repository.eq(repository) && $0.event.in(["dispatch.jobStarted", "dispatch.jobCompleted"]) &&
                             #sql("json_extract(\($0.details), '$.scaleSetID')", as: String?.self).eq(set)
                         }.order { $0.id.desc() }
                         if let uuid = entry.details["scaleSetJobID"] {
@@ -283,9 +283,18 @@ private actor AuditStore {
                             }
                         }
                     }
+                    if let found = match {
+                        let linked = try AuditEvent.where { $0.operationID.eq(found.operationID) }.fetchAll(db)
+                        let keys = ["runnerID", "scaleSetJobID", "githubRunID", "attempt"]
+                        if linked.contains(where: { prior in
+                            guard ["dispatch.jobStarted", "dispatch.jobCompleted", "dispatch.actionsJob"].contains(prior.event) else { return false }
+                            return keys.contains { key in
+                                guard let existing = prior.details[key], let incoming = entry.details[key] else { return false }
+                                return existing != incoming
+                            }
+                        }) { match = nil }
+                    }
                     if let match,
-                       entry.details["runnerID"] == nil || match.details["runnerID"] == nil ||
-                            entry.details["runnerID"] == match.details["runnerID"],
                        settings.cutoff(at: entry.recordedAt).map({ match.occurredAt >= $0 }) ?? true {
                         entry.mac = match.mac
                         entry.macName = match.macName
