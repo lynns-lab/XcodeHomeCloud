@@ -1969,7 +1969,8 @@ extension HostLinkRequest {
     /// it, which can take a download or a call to GitHub.
     @MainActor var replyTimeout: Duration {
         switch self {
-        case .audit, .runs, .settings(.read), .installDashboardGrant, .github(.read):
+        case .audit(.retention): PairedMacs.changeTimeout
+        case .audit(.list), .runs, .settings(.read), .installDashboardGrant, .github(.read):
             HostLink.requestTimeout
         case .releaseKeys, .repositoryEntries, .distribution, .buildArchive, .archiveChunk, .actions, .actionSummary, .settings, .syncJobOptions, .github, .nativeReport, .nativeReady, .nativePrepared, .nativeFinished, .publicRepositories, .publicVMReady, .runnerReceived, .publicVMFinished, .publicRunnerReport, .fetchPackage, .packageData, .packageEnd, .compilerCache, .signingJob, .signingFrame:
             PairedMacs.changeTimeout

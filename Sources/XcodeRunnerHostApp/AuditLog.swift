@@ -367,12 +367,12 @@ final class AuditLog {
                     throw HostSettingsError("Only an administrator can set a positive retention period or keep all events.")
                 }
                 let queue = try await store.open()
-                // Keep the final grant check and this destructive transaction in one main actor turn.
+                // Recheck after opening the store, immediately before submitting the write.
                 guard authorized() else {
                     result.outcome = "refused"
                     throw HostSettingsError("Audit access changed. Repeat the request.")
                 }
-                let page = try Self.changeRetention(access, in: queue, at: store.now())
+                let page = try await Self.changeRetention(access, in: queue, at: store.now())
                 recorded = true
                 return page
             }
@@ -382,8 +382,8 @@ final class AuditLog {
         }
     }
 
-    private static func changeRetention(_ access: AuditEvent, in queue: DatabaseQueue, at date: Date) throws -> AuditPage {
-        try queue.write { db in
+    private static func changeRetention(_ access: AuditEvent, in queue: DatabaseQueue, at date: Date) async throws -> AuditPage {
+        try await queue.write { db in
             var entry = access
             entry.recordedAt = date
             var settings = try AuditStore.state(db)

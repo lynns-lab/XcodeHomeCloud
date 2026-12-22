@@ -1643,6 +1643,8 @@ struct HostPairingTests {
         let now = Date()
         let start = try HostControl.Audit.List.bound("2026-12-23T16:33:18.123Z", now: now)
         let end = try HostControl.Audit.List.bound("2026-12-23T16:33:18.123500Z", now: now)
+        let relative = try HostControl.Audit.List.bound("24h", now: start.addingTimeInterval(86400.0005))
+        #expect(relative == end)
         var event = host.pauseEvent(true)
         event.occurredAt = start
         host.audit.record(event)

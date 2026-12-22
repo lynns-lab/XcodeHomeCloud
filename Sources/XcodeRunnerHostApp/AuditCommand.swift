@@ -49,7 +49,10 @@ extension HostControl {
                 }
                 if let unit = value.last, let seconds = ["s": 1, "m": 60, "h": 3600, "d": 86400][String(unit)],
                    let amount = Int(value.dropLast()), amount >= 0 {
-                    return now.addingTimeInterval(-Double(amount) * Double(seconds))
+                    let time = now.addingTimeInterval(-Double(amount) * Double(seconds))
+                    let millis = (time.timeIntervalSinceReferenceDate * 1000).rounded()
+                    let rounded = Date(timeIntervalSinceReferenceDate: millis / 1000)
+                    return rounded < time ? Date(timeIntervalSinceReferenceDate: (millis + 1) / 1000) : rounded
                 }
                 throw ValidationError("Use an ISO 8601 timestamp or a duration such as 30m, 24h or 7d.")
             }
