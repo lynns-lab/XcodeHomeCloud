@@ -258,18 +258,20 @@ extension ActionJobLayout {
                 .applying(CGAffineTransform(scaleX: 1 / scale, y: 1 / scale))
         }
 
-        var hasVisibleJob: Bool {
-            frames.values.contains(where: visibleArea.intersects)
-        }
-
-        mutating func keepJobVisible(near anchor: CGPoint?) {
+        func hasVisibleJob(near anchor: CGPoint? = nil) -> Bool {
             // Keep a job under the pointer anchored. In empty space, a sliver of a card isn't enough.
             let visible = visibleArea
             let point = anchor ?? CGPoint(x: visible.midX, y: visible.midY)
-            for frame in frames.values {
-                if visible.contains(CGPoint(x: frame.midX, y: frame.midY)) { return }
-                if frame.contains(point) && visible.intersects(frame) { return }
+            return frames.values.contains { frame in
+                visible.contains(CGPoint(x: frame.midX, y: frame.midY)) ||
+                    (frame.contains(point) && visible.intersects(frame))
             }
+        }
+
+        mutating func keepJobVisible(near anchor: CGPoint?) {
+            guard !hasVisibleJob(near: anchor) else { return }
+            let visible = visibleArea
+            let point = anchor ?? CGPoint(x: visible.midX, y: visible.midY)
             func distance(_ rect: CGRect) -> CGFloat {
                 hypot(rect.midX - point.x, rect.midY - point.y)
             }

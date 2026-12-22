@@ -98,6 +98,20 @@ struct ActionJobLayoutTests {
         })
     }
 
+    @Test func scrollingIntoAGapWithOnlyTheEdgeOfAJobVisibleRevealsIt() {
+        var viewport = ActionJobLayout.Viewport()
+        viewport.width = 548
+        viewport.content = CGSize(width: 1524, height: 600)
+        let job = CGRect(x: 0, y: 32, width: 260, height: 46)
+        viewport.frames = [.job(1): job, .job(2): CGRect(x: 1264, y: 500, width: 260, height: 46)]
+        viewport.zoom(to: 1)
+        viewport.scroll(by: CGSize(width: -259, height: 0))
+        #expect(!viewport.hasVisibleJob())
+        viewport.keepJobVisible(near: nil)
+        #expect(viewport.hasVisibleJob())
+        #expect(viewport.origin.x == 24)
+    }
+
     @Test func fitFollowsResizesAndMatrixExpansionUntilManualZoom() {
         var viewport = ActionJobLayout.Viewport()
         viewport.content = CGSize(width: 1000, height: 120)

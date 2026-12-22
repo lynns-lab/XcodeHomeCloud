@@ -83,14 +83,13 @@ private struct GraphSurface: NSViewRepresentable {
             let phase = event.phase.union(event.momentumPhase)
             guard phase.isEmpty || phase.contains(.ended) || phase.contains(.cancelled) else { return }
             let viewport = rootView.viewport
-            guard !viewport.hasVisibleJob else { return }
+            guard !viewport.hasVisibleJob() else { return }
             // AppKit can send the finger lift before the first momentum event.
             let origin = viewport.origin
             let scale = viewport.scale
             pendingReveal = Task { [weak self] in
                 do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
-                guard let self, rootView.viewport.origin == origin, rootView.viewport.scale == scale,
-                      !rootView.viewport.hasVisibleJob else { return }
+                guard let self, rootView.viewport.origin == origin, rootView.viewport.scale == scale else { return }
                 rootView.viewport.keepJobVisible(near: nil)
             }
         }
