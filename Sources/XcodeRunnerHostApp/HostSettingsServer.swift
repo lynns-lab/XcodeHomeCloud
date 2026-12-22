@@ -54,20 +54,22 @@ final class HostSettingsRequestHandler: NSObject, HostSettingsBridgeProtocol {
         // The connection is available only during the synchronous XPC call.
         nonisolated(unsafe) let connection = NSXPCConnection.current()
         Task { @MainActor in
-            var followUp: FollowUp?
-            do {
-                let (response, afterReply) = try await answer(JSONDecoder().decode(Request.self, from: data))
-                followUp = afterReply
-                reply(try JSONEncoder().encode(response), nil)
-            } catch {
-                reply(nil, error.localizedDescription)
+            await AuditOperation.$current.withValue(.init(source: "service")) {
+                var followUp: FollowUp?
+                do {
+                    let (response, afterReply) = try await answer(JSONDecoder().decode(Request.self, from: data))
+                    followUp = afterReply
+                    reply(try JSONEncoder().encode(response), nil)
+                } catch {
+                    reply(nil, error.localizedDescription)
+                }
+                guard let followUp else { return }
+                // Restarting the service can close the connection with the reply still queued.
+                if let connection {
+                    await withCheckedContinuation { sent in connection.scheduleSendBarrierBlock { @Sendable in sent.resume() } }
+                }
+                await followUp()
             }
-            guard let followUp else { return }
-            // Restarting the service can close the connection with the reply still queued.
-            if let connection {
-                await withCheckedContinuation { sent in connection.scheduleSendBarrierBlock { @Sendable in sent.resume() } }
-            }
-            await followUp()
         }
     }
 

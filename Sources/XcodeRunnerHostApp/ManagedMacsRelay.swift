@@ -5,6 +5,13 @@ import XcodeRunnerKit
 
 /// The manager uses its runner pairings to handle dashboard requests, then returns the updated list.
 enum ManagedMacsRequest: Codable, Sendable {
+    var isChange: Bool {
+        switch self {
+        case .read, .listRunners, .discover, .pair, .confirmCode, .cancelPairing: false
+        default: true
+        }
+    }
+
     /// - Parameter refreshing: A Mac whose settings the manager reads again first, because the dashboard shows its pane.
     case read(refreshing: HostPairing.ID?)
     case listRunners
@@ -368,9 +375,16 @@ final class ManagedMacsRelay {
                 try await relay(.changeVM(operation, target: target), to: mac)
             case .changePublic(let operation, let target, let mac):
                 guard let dedicated = macs.settings(of: mac), dedicated.publicVM?.target == target else {
+                    if let field = HostSettingsRequest.changeVM(operation, target: target).auditedField {
+                        host.recordChange("configuration." + field, "refused", mac: mac)
+                    }
                     throw HostSettingsError("The public runner changed. Refresh its settings and try again.")
                 }
-                try await dedicated.requestPublicChange(operation, target: target)
+                if case .setPaused = operation {
+                    try await dedicated.requestPublicChange(operation, target: target)
+                } else {
+                    try await macs.changePublic(operation, target: target, of: mac)
+                }
             case .setPaused(let isPaused, let mac):
                 try await relay(.setPaused(isPaused), to: mac)
             case .restartStoppingVMs(let mac):

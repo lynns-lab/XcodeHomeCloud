@@ -413,33 +413,35 @@ final class MacPaneModel: PaneSaving {
             return
         }
         draft?.save.start(fieldsToSave) { [source, registrationsChanged] field in
-            switch source {
-            case .thisMac(let settings):
-                guard Self.requestedFields(in: HostSettingsReport(settings), draft: settings.runnerDraft).contains(field) else { return }
-                switch field {
-                case .pool: await settings.applyPoolConfiguration()
-                case .runnerLabels: await settings.saveRunnerLabelsInput()
-                case .xcode: await settings.saveXcodeSelection()
-                case .buildService: await settings.saveBuildServiceSelection()
-                case .storage: await settings.saveStorageSelection()
+            await AuditOperation.$current.withValue(.init()) {
+                switch source {
+                case .thisMac(let settings):
+                    guard Self.requestedFields(in: HostSettingsReport(settings), draft: settings.runnerDraft).contains(field) else { return }
+                    switch field {
+                    case .pool: await settings.applyPoolConfiguration()
+                    case .runnerLabels: await settings.saveRunnerLabelsInput()
+                    case .xcode: await settings.saveXcodeSelection()
+                    case .buildService: await settings.saveBuildServiceSelection()
+                    case .storage: await settings.saveStorageSelection()
+                    }
+                case .listed(let macs, let id):
+                    guard let settings = macs.settings(of: id), let report = settings.report,
+                          Self.requestedFields(in: report, draft: settings.runnerDraft).contains(field) else { return }
+                    var updateRegistrations = false
+                    switch field {
+                    case .pool: updateRegistrations = await macs.applyPoolConfiguration(of: id)
+                    case .runnerLabels:
+                        let changed = await macs.saveRunnerLabels(of: id)
+                        updateRegistrations = changed || (report.runnerLabelsReadError != nil && settings.report?.runnerLabelsReadError == nil)
+                    case .xcode:
+                        await macs.saveXcodeSelection(of: id)
+                        updateRegistrations = true
+                    case .buildService: await macs.saveBuildService(of: id)
+                    case .storage: await macs.saveStorageDirectory(of: id)
+                    }
+                    settings.runnerDraft.finishPairedSave(field)
+                    if updateRegistrations { await registrationsChanged() }
                 }
-            case .listed(let macs, let id):
-                guard let settings = macs.settings(of: id), let report = settings.report,
-                      Self.requestedFields(in: report, draft: settings.runnerDraft).contains(field) else { return }
-                var updateRegistrations = false
-                switch field {
-                case .pool: updateRegistrations = await macs.applyPoolConfiguration(of: id)
-                case .runnerLabels:
-                    let changed = await macs.saveRunnerLabels(of: id)
-                    updateRegistrations = changed || (report.runnerLabelsReadError != nil && settings.report?.runnerLabelsReadError == nil)
-                case .xcode:
-                    await macs.saveXcodeSelection(of: id)
-                    updateRegistrations = true
-                case .buildService: await macs.saveBuildService(of: id)
-                case .storage: await macs.saveStorageDirectory(of: id)
-                }
-                settings.runnerDraft.finishPairedSave(field)
-                if updateRegistrations { await registrationsChanged() }
             }
         }
     }

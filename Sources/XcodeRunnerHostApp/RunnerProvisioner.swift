@@ -194,7 +194,8 @@ actor RunnerProvisioner {
     /// - Parameter unlinked: Repositories that left the selection. Only runners that GitHub lists for them are
     ///   removed, and a busy runner is removed at a later call, after its job finishes.
     func reconcile(
-        repositories: [GitHubRepository], unlinked: [GitHubRepository] = [], retained: Set<Int> = [], capacity: Int, token: String
+        repositories: [GitHubRepository], unlinked: [GitHubRepository] = [], retained: Set<Int> = [], capacity: Int, token: String,
+        removed: @MainActor @Sendable (_ repository: Int, _ runner: Int) -> Void = { _, _ in }
     ) async throws -> [RepositoryRunnerStatus] {
         guard !isReconciling else {
             return repositories.map {
@@ -580,6 +581,7 @@ actor RunnerProvisioner {
                         do {
                             if let registered = candidate.registered {
                                 try await client.removeRunner(registered.id, from: repository, accessToken: token)
+                                await removed(repository.id, registered.id)
                             }
                         } catch GitHubError.response(status: 422, message: _) {
                             // GitHub refuses to remove a runner that started a job after the listing.

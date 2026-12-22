@@ -367,6 +367,8 @@ final class GitHubHostSettings {
     /// - Parameter opensBrowser: Whether GitHub's page opens on this Mac. A dashboard opens it on its own Mac.
     func signIn(opensBrowser: Bool = true) {
         guard !isBusy else { return }
+        let operation = AuditOperation.current ?? .init()
+        management?.settings?.recordChange("github.signIn", "requested", operation: operation.id)
         isConnecting = true
         if account == nil { clearSignedOutErrors() }
         else { actionError = nil }
@@ -377,9 +379,13 @@ final class GitHubHostSettings {
                 deviceAuthorization = authorization
                 if opensBrowser { try openBrowser(authorization.verificationURI) }
                 account = try await authentication.finish(authorization)
+                management?.settings?.recordChange("github.signIn", details: ["login": account?.login ?? ""],
+                                                    operation: operation.id)
                 await loadRepositories()
             } catch is CancellationError {
+                management?.settings?.recordChange("github.signIn", "cancelled", operation: operation.id)
             } catch {
+                management?.settings?.recordChange("github.signIn", "failed", operation: operation.id)
                 actionError = "Could not sign in to GitHub: \(error.localizedDescription)"
             }
         }
@@ -424,12 +430,16 @@ final class GitHubHostSettings {
         }
         do {
             try await authentication.signOut(confirmedLogin: confirmedLogin)
+            management?.settings?.recordChange("github.disconnected", details: ["login": account?.login ?? ""])
             account = nil
             await stopLocalPackageAccess()
             appAccess = GitHubAppAccess()
             runnerStatuses = []
             clearSignedOutErrors()
-        } catch { actionError = "Could not disconnect GitHub: \(error.localizedDescription)" }
+        } catch {
+            management?.settings?.recordChange("github.disconnected", "failed")
+            actionError = "Could not disconnect GitHub: \(error.localizedDescription)"
+        }
     }
 
     func reloadRepositories() async {
@@ -506,6 +516,7 @@ final class GitHubHostSettings {
 
     func saveSelection(_ selectedIDs: Set<Int>) throws {
         let previous = report
+        let old = savedRepositoryIDs
         try updateConfiguration { next in
             var available: [Int: GitHubRepository] = [:]
             for repository in configuration.repositories + repositories { available[repository.id] = repository }
@@ -532,14 +543,27 @@ final class GitHubHostSettings {
             }
             next.unlinkedRepositories = unlinked.values.sorted { $0.id < $1.id }
         }
+        let changed = old.symmetricDifference(savedRepositoryIDs)
+        if changed.isEmpty { management?.settings?.recordChange("github.repositories") }
+        for id in changed.sorted() {
+            management?.settings?.recordChange("github.repositories", details: [
+                "before.selected": String(old.contains(id)), "after.selected": String(savedRepositoryIDs.contains(id))
+            ], repository: id)
+        }
         actionError = packageAccessError
         selectedRepositoryIDs = report.updating(selectedRepositoryIDs, from: previous)
     }
 
     /// Saves through the same owner for GUI and local automation, then reconciles registrations.
     func updateRepositorySelection(_ selectedIDs: Set<Int>) async throws -> String? {
-        try beginSelectionUpdate(selectedIDs)
-        return await finishSelectionUpdate()
+        do { try beginSelectionUpdate(selectedIDs) }
+        catch {
+            management?.settings?.recordChange("github.repositories", "refused")
+            throw error
+        }
+        let message = await finishSelectionUpdate()
+        recordSelectionResult(message)
+        return message
     }
 
     /// Reserves registration management. A retry uses the manager's saved selection, including edits from another dashboard.
@@ -590,6 +614,7 @@ final class GitHubHostSettings {
             }
             return .github(report)
         } catch {
+            management?.settings?.recordChange(request.updatesRunnerRegistrations ? "github.repositories" : "github.request", "refused")
             return .refused(error.localizedDescription)
         }
     }
@@ -598,7 +623,16 @@ final class GitHubHostSettings {
     func synchronizeSavedSelection() async {
         guard isSavingSelection else { return }
         let message = await finishSelectionUpdate()
+        recordSelectionResult(message)
         if registrationError == nil { actionError = message }
+    }
+
+    private func recordSelectionResult(_ message: String?) {
+        let awaitingRemoval = runnerStatuses.contains { $0.isUnlinked && !$0.hasFinishedRemoval }
+        let outcome = message == nil ? (awaitingRemoval ? "pending" : "succeeded")
+            : (!storageIsReady || isShuttingDown ? "pending" : "failed")
+        management?.settings?.recordChange("github.selectionApplied", outcome,
+                                          reason: outcome == "pending" ? "registrationDeferred" : nil)
     }
 
     private func applySavedRepositorySelection() async -> String? {
@@ -625,22 +659,33 @@ final class GitHubHostSettings {
     }
 
     func applyRepositorySelection(_ edits: RepositoryEdits?) {
-        do {
-            try beginSelectionUpdate(edits?.applying(to: report))
-            Task { await synchronizeSavedSelection() }
-        } catch { actionError = "Could not save the repository selection: \(error.localizedDescription)" }
+        AuditOperation.$current.withValue(.init()) {
+            do {
+                try beginSelectionUpdate(edits?.applying(to: report))
+                Task { await synchronizeSavedSelection() }
+            } catch {
+                management?.settings?.recordChange("github.repositories", "refused")
+                actionError = "Could not save the repository selection: \(error.localizedDescription)"
+            }
+        }
     }
 
     /// Registers the selected repositories' runners on this Mac and the Macs it manages, and removes the runners of
     /// repositories that left the selection.
     func synchronize() async {
+        let audit = management?.settings
+        var result = "pending"
+        defer {
+            if AuditOperation.current != nil { audit?.recordChange("github.synchronize", result) }
+        }
         guard !isShuttingDown, synchronizationTask == nil, storageIsReady, !isReadingCredentials, !isConnecting else { return }
         guard management?.manager == nil else {
             runnerStatuses = []
             return
         }
-        guard !configuration.repositories.isEmpty || !configuration.unlinkedRepositories.isEmpty else { runnerStatuses = []; return }
+        guard !configuration.repositories.isEmpty || !configuration.unlinkedRepositories.isEmpty else { runnerStatuses = []; result = "succeeded"; return }
         guard account != nil else {
+            result = "failed"
             actionError = "Sign in to manage runners and accept new GitHub jobs. Accepted jobs finish."
             return
         }
@@ -652,6 +697,9 @@ final class GitHubHostSettings {
         let task = Task { await performSynchronization() }
         synchronizationTask = task
         await task.value
+        if task.isCancelled { result = "cancelled" }
+        else if registrationError != nil || runnerStatuses.contains(where: { !$0.problems.isEmpty }) { result = "failed" }
+        else if !runnerStatuses.contains(where: { $0.isUnlinked }) { result = "succeeded" }
     }
 
     private func performSynchronization() async {
@@ -717,8 +765,18 @@ final class GitHubHostSettings {
                 }
                 return RepositoryRunnerStatus.combining(macs) + unknown + inaccessible
             }
-            runnerStatuses = statuses.filter { !$0.hasFinishedRemoval }
+            for row in statuses where !row.hasFinishedRemoval {
+                let previous = runnerStatuses.first { $0.id == row.id }
+                if AuditOperation.current == nil, previous?.registeredCount == row.registeredCount,
+                   previous?.isUnlinked == row.isUnlinked, previous?.problems.isEmpty == row.problems.isEmpty { continue }
+                let outcome = row.problems.isEmpty ? (row.isUnlinked ? "pending" : "succeeded") : "failed"
+                management?.settings?.recordChange("github.registration", outcome, details: [
+                    "before.count": previous.map { String($0.registeredCount) } ?? "unknown",
+                    "after.count": String(row.registeredCount)
+                ], repository: row.id)
+            }
             let finished = Set(statuses.filter(\.hasFinishedRemoval).map(\.id))
+            runnerStatuses = statuses.filter { !$0.hasFinishedRemoval }
             if configuration.unlinkedRepositories.contains(where: { finished.contains($0.id) }) {
                 try updateConfiguration { $0.unlinkedRepositories.removeAll { finished.contains($0.id) } }
             }
@@ -732,16 +790,20 @@ final class GitHubHostSettings {
 
     /// Reconciles one Mac's runners. A Mac without a job limit only removes the runners of unlinked repositories.
     private func reconcile(
-        _ provisioner: RunnerProvisioner, capacity: Int?, missingLimit: String,
+        _ provisioner: RunnerProvisioner, mac: UUID? = nil, capacity: Int?, missingLimit: String,
         repositories: [GitHubRepository], unlinked: [GitHubRepository], token: String
     ) async throws -> [RepositoryRunnerStatus] {
+        let removed: @MainActor @Sendable (Int, Int) -> Void = { [weak self] repository, runner in
+            self?.management?.settings?.recordChange("github.registrationRemoved", mac: mac,
+                                                     details: ["runnerID": String(runner)], repository: repository)
+        }
         let retained = savedRepositoryIDs.intersection(unlinked.map(\.id))
         guard let capacity else {
             let removals = unlinked.isEmpty
-                ? [] : try await provisioner.reconcile(repositories: [], unlinked: unlinked, retained: retained, capacity: 0, token: token)
+                ? [] : try await provisioner.reconcile(repositories: [], unlinked: unlinked, retained: retained, capacity: 0, token: token, removed: removed)
             return Self.unreconciled(repositories, unlinked: [], problem: .failed(missingLimit)) + removals
         }
-        return try await provisioner.reconcile(repositories: repositories, unlinked: unlinked, retained: retained, capacity: capacity, token: token)
+        return try await provisioner.reconcile(repositories: repositories, unlinked: unlinked, retained: retained, capacity: capacity, token: token, removed: removed)
     }
 
     /// Reconciles GitHub registrations on a managed runner using its job limit.
@@ -773,7 +835,7 @@ final class GitHubHostSettings {
         let provisioner = pairedProvisioners[mac.id] ?? RunnerProvisioner(mac: PairedRunnerMac(id: mac.id, macs: pairedMacs), client: client)
         pairedProvisioners[mac.id] = provisioner
         return try await reconcile(
-            provisioner, capacity: report.poolStatus?.configuration.maximumConcurrentJobs,
+            provisioner, mac: mac.id, capacity: report.poolStatus?.configuration.maximumConcurrentJobs,
             missingLimit: "Set Maximum concurrent jobs in its pane under Runners and choose Save to register runners.",
             repositories: repositories, unlinked: unlinked, token: token
         )
