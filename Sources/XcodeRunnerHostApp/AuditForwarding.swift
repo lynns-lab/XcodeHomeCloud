@@ -122,10 +122,15 @@ extension HostSettingsModel {
             guard report.name == "audit.missing" || report.name.hasPrefix("configuration.") || report.name.hasPrefix("runner.") ||
                   report.name.hasPrefix("publicVM.") || report.name.hasPrefix("pairing.") ||
                   report.name.hasPrefix("github.") || report.name.hasPrefix("operation.") ||
-                  report.name.hasPrefix("secrets.") || report.name.hasPrefix("keys.") else {
+                  report.name.hasPrefix("secrets.") || report.name.hasPrefix("keys.") || report.name.hasPrefix("submission.") else {
                 throw HostLinkError.rejected
             }
-            return report.event(from: pairing, localName: management.name)
+            var event = report.event(from: pairing, localName: management.name)
+            if report.name.hasPrefix("submission."), let dashboard = report.details["initiator"],
+               let submission = report.details["submissionID"] {
+                event.operationID = pairing.id.uuidString + "/" + dashboard + "/" + submission
+            }
+            return event
         }
         try await audit.receive(events)
         let remaining = batch.pending - events.count

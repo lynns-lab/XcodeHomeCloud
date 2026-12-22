@@ -1616,6 +1616,20 @@ struct HostPairingTests {
         let pause = try #require(result.events.first { $0.event == "runner.pause" })
         #expect(pause.category == "configuration" && pause.source == "dashboard")
         #expect(pause.details["initiator"] == dashboard.uuidString)
+        let operationOnRunner = RemoteOperation(repository: "App", name: "App", directory: "",
+            command: .xcode(.init(.test, arguments: ["--destination=generic/platform=iOS", "--", "-destination", "platform=macOS"])))
+        let run = HostRun(operation: operationOnRunner, dashboard: HostPairing(id: dashboard, name: "Lab", key: nil))
+        worker.operations.history.begin(run)
+        worker.operations.history.interrupt(run.id)
+        await worker.operations.history.flush()
+        let runs = try restored.auditQueue.delivery(for: id)
+        try await reopened.receiveAudit(runs, from: runner)
+        try restored.auditQueue.acknowledge(runs, for: id)
+        let filter = AuditQuery(submissionID: run.id.submission.uuidString, dashboardID: dashboard.uuidString)
+        guard case .audit(let history) = await reopened.answerAudit(.list(filter)) else { throw HostLinkError.unexpectedReply }
+        #expect(history.events.count == 2)
+        #expect(history.events.last?.details["destination"] == "generic/platform=iOS | platform=macOS")
+        #expect(Set(history.events.map(\.operationID)).count == 1)
         let blocked = restored.hostRoot.appending(path: "PendingAudit/" + id.uuidString)
         try FileManager.default.removeItem(at: blocked)
         try Data().write(to: blocked)
@@ -6814,6 +6828,12 @@ struct HostPairingTests {
         #expect(changes.allSatisfy { $0.actor == granted.id.uuidString && $0.details["store"] == "manager" })
         #expect(audit.events.contains { $0.event == "secrets.planningVariables" && $0.mac == paired.id.uuidString })
         let access = audit.events.filter { $0.event == "secrets.values" }
+        let rejected = try #require(access.first { $0.outcome == "refused" })
+        let rejectedID = try #require(rejected.details["submissionID"])
+        guard case .audit(let refusal) = await host.answerAudit(.list(.init(category: "submission", submissionID: rejectedID))) else {
+            throw HostLinkError.unexpectedReply
+        }
+        #expect(refusal.events.first?.outcome == "failed")
         #expect(access.contains { $0.outcome == "refused" })
         let sent = access.filter { $0.outcome == "delivered" }
         #expect(Set(sent.map(\.mac)) == ["manager", paired.id.uuidString])
@@ -8587,7 +8607,7 @@ struct HostPairingTests {
         let operation = RemoteOperation(repository: "App", name: "App", directory: "", command: .xcode(.init(.build)))
         let run = HostRun(operation: operation, dashboard: dashboard)
         let manager = managedMac(at: root)
-        let history = RunHistory(root: root, audit: SubmissionAudit(log: manager.audit, managerName: "Manager"))
+        let history = RunHistory(root: root, audit: SubmissionAudit(host: manager))
         let send = history.tracking(run) { reply in
             if case .operation(.finished) = reply { throw HostLinkError.timedOut }
         }
@@ -8614,7 +8634,7 @@ struct HostPairingTests {
                                         submission: .init(id: UUID(), requestedAt: submitted))
         let run = HostRun(operation: operation, dashboard: dashboard)
         let manager = managedMac(at: root)
-        let history = RunHistory(root: root, audit: SubmissionAudit(log: manager.audit, managerName: "Manager"))
+        let history = RunHistory(root: root, audit: SubmissionAudit(host: manager))
         let probe = history.trackingDispatch(run, tracksQueue: false) { _ in }
         try await probe(.operation(.busy), nil)
         #expect(await history.report().runs.isEmpty)

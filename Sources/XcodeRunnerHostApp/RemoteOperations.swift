@@ -31,7 +31,7 @@ final class RemoteOperations {
     // The runner creates its settings before acquiring the installation lock.
     weak var host: HostSettingsModel?
     private(set) lazy var history = RunHistory(root: installation.hostRoot, audit: host.map {
-        SubmissionAudit(log: $0.audit, managerName: $0.management.name)
+        SubmissionAudit(host: $0)
     })
     fileprivate struct SubmissionHoldEnded: LocalizedError {
         var errorDescription: String? { "Lost contact while waiting for an execution slot." }
@@ -1476,6 +1476,8 @@ extension HostSettingsModel {
                 try await dispatch(operation, from: dashboard, pending: request, run: run, activity: activity, includingManagedMacs: includingManagedMacs,
                                    estimates: estimates, allowRuntimeDownload: allowRuntimeDownload, next: next, reply: send)
                 if request == nil, let run { operations.history.interrupt(run.id) }
+            } catch let error as HostSettingsError {
+                try await send(.refused(error.localizedDescription), nil)
             } catch {
                 if let run { operations.history.interrupt(run.id, holding: request?.hold != nil, reason: RemoteOperations.stopReason(for: error)) }
                 throw error
@@ -1567,7 +1569,7 @@ extension HostSettingsModel {
         let ranked = order.map { $0?.id.uuidString ?? "manager" }.joined(separator: ",")
         for (rank, runner) in order.enumerated() {
             try request?.checkWaiting()
-            @MainActor func decision(_ result: String, limit: Int? = nil) {
+            let decision: @MainActor @Sendable (String, RunnerWorkload?, Int?) -> Void = { [self] result, workload, limit in
                 guard let run else { return }
                 let report = runner.flatMap { managedMacs.settings(of: $0.id)?.report }
                 let slots = runner == nil ? self.runnerSlots : report?.runnerSlots
@@ -1576,7 +1578,8 @@ extension HostSettingsModel {
                 var fields = estimates.auditFields(for: runner?.id ?? management.hostID, rotation: ids, rank: rank,
                                                    slots: slots, xcode: xcode)
                 fields["order"] = ranked
-                if let limit { fields["limit"] = String(limit) }
+                fields["admissionWorkload"] = workload?.rawValue
+                fields["admissionLimit"] = limit.map(String.init)
                 operations.history.audit?.candidate(run, mac: runner, result: result, fields: fields)
             }
             if let mac = runner {
@@ -1588,7 +1591,7 @@ extension HostSettingsModel {
                     cacheRepositoryID: cacheRepositoryID
                 )
                 guard let endpoint = managedMacs.endpoint(for: mac) else {
-                    decision("offline")
+                    decision("offline", nil, nil)
                     if operations.canRetryDispatch(request, on: mac.id) { busy = true }
                     else {
                         operations.releaseSubmission(request, on: mac.id)
@@ -1609,7 +1612,7 @@ extension HostSettingsModel {
                         routed, to: mac, at: endpoint, allowRuntimeDownload: allowRuntimeDownload,
                         hold: request?.peers[mac.id], accept: { answer in
                             do {
-                                decision("selected")
+                                decision("selected", nil, nil)
                                 let values = try await loadValues(on: mac.id)
                                 guard values == nil || self.managedMacs.nativeMacs.contains(where: { $0.id == mac.id }) else {
                                     throw HostSettingsError("The selected runner is no longer paired.")
@@ -1629,21 +1632,21 @@ extension HostSettingsModel {
                     )
                     return
                 } catch HostAvailability.needsRuntimeDownload {
-                    decision("needsRuntimeDownload")
+                    decision("needsRuntimeDownload", nil, nil)
                     operations.releaseSubmission(request, on: mac.id)
                     needsDownload = true
                 } catch HostAvailability.busy {
-                    decision("busy")
+                    decision("busy", nil, nil)
                     busy = true
                 } catch HostAvailability.retryDispatch(let reason) {
-                    decision("retryableConnection")
+                    decision("retryableConnection", nil, nil)
                     if operations.canRetryDispatch(request, on: mac.id) { busy = true }
                     else {
                         operations.releaseSubmission(request, on: mac.id)
                         reasons.append("\(mac.name): \(reason)")
                     }
                 } catch HostAvailability.unavailable(let reason) {
-                    decision("unavailable")
+                    decision("unavailable", nil, nil)
                     operations.releaseSubmission(request, on: mac.id)
                     reasons.append("\(mac.name): \(reason)")
                 }
@@ -1652,7 +1655,7 @@ extension HostSettingsModel {
             }
 
             var localWithdrawalReason = "runnerUnavailable"
-            let selected: (reservation: HostExecutionPool.Reservation, workload: RunnerWorkload, labels: [String], xcode: String?)?
+            let selected: (reservation: HostExecutionPool.Reservation, workload: RunnerWorkload, labels: [String], xcode: String?, limit: Int?)?
             do {
                 guard !isPaused else {
                     localWithdrawalReason = "runnerPaused"
@@ -1689,12 +1692,11 @@ extension HostSettingsModel {
                 }
                 let admission = configuration == nil ? pool : workloadPool
                 guard let reservation = try await operations.reserve(operation, pending: request, in: admission, workload: workload) else {
-                    decision("busy", limit: configuration?.maximumConcurrentJobs)
+                    decision("busy", workload, configuration?.maximumConcurrentJobs)
                     busy = true
                     continue
                 }
-                decision("selected", limit: configuration?.maximumConcurrentJobs)
-                selected = (reservation, workload, labels, workflowXcode)
+                selected = (reservation, workload, labels, workflowXcode, configuration?.maximumConcurrentJobs)
             } catch HostAvailability.needsRuntimeDownload {
                 needsDownload = true
                 localWithdrawalReason = "needsRuntimeDownload"
@@ -1707,7 +1709,7 @@ extension HostSettingsModel {
                 reasons.append(error.localizedDescription)
                 selected = nil
             }
-            if selected == nil { decision(localWithdrawalReason) }
+            if selected == nil { decision(localWithdrawalReason, nil, nil) }
             operations.clearLocalWaiter(request, reason: localWithdrawalReason)
             if let selected {
                 let reservation = selected.reservation
@@ -1736,6 +1738,7 @@ extension HostSettingsModel {
                                 }
                             }
                             if case .operation(.accepted) = answer {
+                                await decision("selected", selected.workload, selected.limit)
                                 try await self.operations.sendAcceptance(answer, for: request, reply: reply)
                             } else {
                                 try await reply(answer)
@@ -1744,6 +1747,7 @@ extension HostSettingsModel {
                     }
                     return
                 } catch HostAvailability.unavailable(let reason) {
+                    decision("unavailable", selected.workload, selected.limit)
                     expectsRetry = false
                     reasons.append(reason)
                 }
@@ -1846,6 +1850,15 @@ extension XcodeInvocation {
 
     fileprivate var projectArgument: String {
         options.first { $0.hasPrefix("--workspace=") || $0.hasPrefix("--project=") || $0.hasPrefix("--package=") } ?? ""
+    }
+
+    var auditDestination: String? {
+        let primary = destination.map { [$0] } ?? [value("--simulator-runtime="), value("--simulator-device-type=")].compactMap { $0 }
+        let choices = (primary + RunnerWorkload.forwardedDestinations(in: additionalArguments)).filter { choice in
+            let specifier = choice.hasPrefix("generic/") ? choice.dropFirst(8) : choice[...]
+            return !specifier.contains("/")
+        }
+        return choices.isEmpty ? nil : choices.joined(separator: " | ")
     }
 
     private var destination: String? {

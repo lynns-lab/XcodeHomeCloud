@@ -45,6 +45,7 @@ struct AuditQuery: Codable, Sendable {
     var outcome: String?
     var operationID: String?
     var submissionID: String?
+    var dashboardID: String?
     var limit = 100
     var cursor: String?
 }
@@ -339,6 +340,9 @@ private actor AuditStore {
             if let category = query.category { rows = rows.where { $0.category.eq(category) } }
             if let event = query.event { rows = rows.where { $0.event.eq(event) } }
             if let operation = query.operationID { rows = rows.where { $0.operationID.eq(operation) } }
+            if let dashboard = query.dashboardID {
+                rows = rows.where { #sql("coalesce(json_extract(\($0.details), '$.initiator'), \($0.actor))", as: String.self).eq(dashboard) }
+            }
             if let id = query.submissionID {
                 rows = rows.where { #sql("json_extract(\($0.details), '$.submissionID')", as: String?.self).eq(id) }
             }

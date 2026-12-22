@@ -1115,7 +1115,7 @@ struct RunsView: View {
                     status: status.label, cache: run.compilationCache?.summary ?? cacheSummary(for: run.id, active: status.active)
                 )
                 LabeledContent("Submission ID", value: run.id.submission.uuidString)
-                LabeledContent("Dashboard ID", value: run.id.dashboard.uuidString)
+                if !forwarded { LabeledContent("Dashboard ID", value: run.id.dashboard.uuidString) }
                 if let runner = run.runner { LabeledContent("Runner", value: runner) }
                 if let code = status.visibleExitCode { LabeledContent("Exit code", value: String(code)) }
                 if run.cleanupWarning == true {

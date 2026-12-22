@@ -117,7 +117,7 @@ extension HostControl {
                     query.submissionID = id.uuidString
                     if let dashboard {
                         guard let actor = UUID(uuidString: dashboard) else { throw ValidationError("Invalid dashboard ID.") }
-                        query.actor = actor.uuidString
+                        query.dashboardID = actor.uuidString
                     }
                 } else if let identifier = operation ?? distribution {
                     query.category = distribution == nil ? nil : "distribution"
@@ -132,7 +132,7 @@ extension HostControl {
                     query.cursor = page.nextCursor
                     gaps.formUnion(page.coverage.gaps)
                 } while query.cursor != nil
-                if submission != nil, Set(events.map(\.actor)).count > 1 {
+                if submission != nil, Set(events.map { $0.details["initiator"] ?? $0.actor }).count > 1 {
                     throw ValidationError("Multiple dashboards used this submission ID. Add --dashboard ID.")
                 }
                 let trace = AuditTrace(events: events.reversed(), gaps: gaps.sorted())

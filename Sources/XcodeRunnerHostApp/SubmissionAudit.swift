@@ -9,14 +9,12 @@ final class SubmissionAudit {
         var candidates: [String: [String: String]] = [:]
     }
 
-    private let log: AuditLog
-    private let name: String
+    private weak var host: HostSettingsModel?
     private var attempts: [HostRun.ID: Attempt] = [:]
 
-    init(log: AuditLog, managerName: String) {
-        self.log = log
-        self.name = managerName
-    }
+    init(host: HostSettingsModel) { self.host = host }
+
+    private var name: String { host?.management.name ?? "manager" }
 
     private static func project(_ name: String) -> String {
         if name.wholeMatch(of: /[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+/) != nil { return name }
@@ -67,7 +65,7 @@ final class SubmissionAudit {
         var signature = fields
         signature["decision"] = result
         let id = mac?.id.uuidString ?? "manager"
-        guard attempts[run.id]?.candidates[id] != signature else { return }
+        guard let attempt = attempts[run.id], attempt.candidates[id] != signature else { return }
         attempts[run.id]?.candidates[id] = signature
         var target = run
         target.runnerID = mac?.id
@@ -86,7 +84,7 @@ final class SubmissionAudit {
             attempts[run.id]?.since = now
         }
         let project = Self.project(run.project)
-        log.record(AuditEvent(operationID: run.id.dashboard.uuidString + "/" + run.id.submission.uuidString,
+        host?.submitAudit(AuditEvent(operationID: run.id.dashboard.uuidString + "/" + run.id.submission.uuidString,
                               actor: run.id.dashboard.uuidString, actorName: run.dashboard, source: "dashboard",
                               mac: run.runnerID?.uuidString ?? "manager", macName: run.runner ?? name,
                               repository: project.contains("/") ? project : nil, category: "submission",

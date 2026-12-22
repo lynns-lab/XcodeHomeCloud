@@ -87,13 +87,7 @@ struct HostRun: Codable, Identifiable, Sendable {
         switch operation.command {
         case .xcode(let build):
             action = build.action.rawValue
-            let options = build.arguments.prefix { $0 != "--" }
-            let destinations = options.compactMap { value -> String? in
-                guard value.hasPrefix("--destination=") || value.hasPrefix("--simulator-runtime=") ||
-                        value.hasPrefix("--simulator-device-type="), !value.contains("/") else { return nil }
-                return String(value.drop { $0 != "=" }.dropFirst())
-            }
-            destination = destinations.isEmpty ? nil : destinations.joined(separator: " | ")
+            destination = build.auditDestination
             let scheme = build.arguments.prefix { $0 != "--" }.first { $0.hasPrefix("--scheme=") }
             target = scheme.map { String($0.dropFirst("--scheme=".count)) }
         case .workflow(let workflow):
