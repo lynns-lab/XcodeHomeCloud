@@ -9,6 +9,7 @@ package struct VMNetworkPolicy: Codable, Sendable {
         let workflow: String
         let branch: String
         let environment: String
+        let signingTagPrefix: String?
     }
     struct Rules: Codable, Sendable {
         let allow: Set<String>
@@ -77,7 +78,7 @@ package struct VMNetworkPolicy: Codable, Sendable {
         }
         let object = try JSONSerialization.jsonObject(with: data) as? [String: Any]
         try check(object, keys: ["ownerID", "pypi", "release", "jobs", "signing", "publishing"])
-        try check(object?["release"], keys: ["workflow", "branch", "environment"])
+        try check(object?["release"], keys: ["workflow", "branch", "environment", "signingTagPrefix"])
         for role in ["jobs", "signing", "publishing"] {
             try check(object?[role], keys: ["allow", "deny"])
         }
@@ -106,11 +107,17 @@ package struct VMNetworkPolicy: Codable, Sendable {
         let denied = HostSettingsError("GitHub did not attest the configured release workflow for this VM.")
         guard let release else { throw denied }
         let claims = try ReleaseClaims.verify(token, audience: audience, keys: keys, now: now)
-        let ref = "refs/heads/" + release.branch
-        let workflow = "\(claims.repository)/.github/workflows/\(release.workflow)@\(ref)"
+        switch claims.event_name {
+        case "workflow_dispatch":
+            guard claims.ref.utf8.elementsEqual(("refs/heads/" + release.branch).utf8) else { throw denied }
+        case "push" where signing:
+            guard let prefix = release.signingTagPrefix, !prefix.isEmpty,
+                  claims.ref.utf8.starts(with: ("refs/tags/" + prefix).utf8) else { throw denied }
+        default: throw denied
+        }
+        let workflow = "\(claims.repository)/.github/workflows/\(release.workflow)@\(claims.ref)"
         guard claims.repository_id == String(repositoryID), claims.repository_owner_id == String(ownerID),
               claims.repository_visibility == "public", claims.runner_environment == "self-hosted",
-              claims.event_name == "workflow_dispatch", claims.ref.utf8.elementsEqual(ref.utf8),
               claims.workflow_ref.utf8.elementsEqual(workflow.utf8),
               claims.job_workflow_ref?.utf8.elementsEqual(workflow.utf8) != false,
               claims.workflow_sha == claims.sha else { throw denied }

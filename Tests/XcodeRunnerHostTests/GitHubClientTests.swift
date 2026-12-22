@@ -1550,12 +1550,34 @@ struct GitHubClientTests {
             let signature = try key.signature(for: Data(message.utf8), padding: .insecurePKCS1v1_5)
             return message + "." + encoded(signature.rawRepresentation)
         }
-        func access(_ token: String, signing: Bool = false) throws -> VMEgress.Access {
+        func access(_ token: String, signing: Bool = false, using policy: VMNetworkPolicy = policy) throws -> VMEgress.Access {
             try policy.authorize(token, signing: signing, repositoryID: 12, audience: "guest", keys: keys, now: Date(timeIntervalSince1970: 150))
         }
         #expect(try access(token([:])) == .publish)
         let signing = try token(["environment": "release-signing"])
         #expect(try access(signing, signing: true) == .sign)
+        let file = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: file) }
+        try Data("""
+        {"ownerID":42,"release":{"workflow":"release.yml","branch":"main","environment":"release-signing","signingTagPrefix":"v"}}
+        """.utf8).write(to: file)
+        let tagged = try #require(try VMNetworkPolicy.load(at: file))
+        func tagToken(_ ref: String, event: String = "push", environment: String? = "release-signing") throws -> String {
+            var fields = ["event_name": event, "ref": ref, "workflow_ref": "owner/repo/.github/workflows/release.yml@\(ref)"]
+            fields["environment"] = environment
+            return try token(fields)
+        }
+        let tag = try tagToken("refs/tags/v1.2.3-rc.1")
+        #expect(throws: HostSettingsError.self) { try access(tag, signing: true) }
+        #expect(try access(tag, signing: true, using: tagged) == .sign)
+        #expect(try access(signing, signing: true, using: tagged) == .sign)
+        let upload = try tagToken("refs/tags/v1.2.3", environment: nil)
+        #expect(throws: HostSettingsError.self) { try access(upload, using: tagged) }
+        for invalid in try [tagToken("refs/heads/v1.2.3"), tagToken("refs/tags/other"),
+                            tagToken("refs/tags/v1.2.3", event: "workflow_dispatch"),
+                            tagToken("refs/tags/v1.2.3", environment: "preview"), upload] {
+            #expect(throws: HostSettingsError.self) { try access(invalid, signing: true, using: tagged) }
+        }
         #expect(throws: HostSettingsError.self) { try access(signing) }
         let publish = try token([:])
         #expect(throws: HostSettingsError.self) { try access(publish, signing: true) }
