@@ -164,23 +164,25 @@ struct ActionJobLayout {
     // Keyboard navigation and accessibility still use every declared dependency.
     private static func visibleLinks(_ edges: [Edge], in targets: [Target]) -> [Target: Links] {
         let outgoing = Dictionary(grouping: edges, by: \.from)
-        var inputs: [Target: [Int]] = [:]
-        var ancestors: [IndexSet] = []
+        var inputs: [Target: [(index: Int, branches: IndexSet)]] = [:]
         var links: [Target: Links] = [:]
         for (index, target) in targets.enumerated() {
             // Columns are in dependency order. Visiting the latest inputs first lets us
             // skip earlier inputs already covered by a path through a later one.
             var covered = IndexSet()
-            for input in (inputs.removeValue(forKey: target) ?? []).reversed() where !covered.contains(input) {
-                let source = targets[input]
+            let incoming = inputs.removeValue(forKey: target) ?? []
+            for input in incoming.reversed() where !covered.contains(input.index) {
+                let source = targets[input.index]
                 links[target, default: Links()].inputs.insert(source)
                 links[source, default: Links()].outputs.insert(target)
-                covered.formUnion(ancestors[input])
-                covered.insert(input)
+                if covered.isEmpty { covered = input.branches }
+                else { covered.formUnion(input.branches) }
             }
-            ancestors.append(covered)
-            for edge in outgoing[target] ?? [] {
-                inputs[edge.to, default: []].append(index)
+            // Only a job with multiple outgoing edges can also reach a dependent indirectly.
+            guard let dependents = outgoing[target] else { continue }
+            if dependents.count > 1 { covered.insert(index) }
+            for edge in dependents {
+                inputs[edge.to, default: []].append((index, covered))
             }
         }
         return links
