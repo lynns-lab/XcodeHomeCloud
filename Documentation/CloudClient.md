@@ -40,7 +40,9 @@ let request = CloudBuildRequest(
     action: .test
 )
 do {
-    let results = try await cloud.builds.run(request, outputDirectory: .temporaryDirectory) { data in
+    let id = UUID()
+    print("Submission", id)
+    let results = try await cloud.builds.run(request, outputDirectory: .temporaryDirectory, submissionID: id) { data in
         try FileHandle.standardOutput.write(contentsOf: data)
     }
     print(results.path)
@@ -49,6 +51,8 @@ do {
     throw failure
 }
 ```
+
+Use a fresh UUID for each run. Follow it with `xcode-runner host audit trace --submission ID --json`. If you omit `submissionID`, the dashboard generates one and reports it in the output stream.
 
 Capacity is a snapshot. Each submission waits for a suitable native slot. The dashboard sends the checkout, including uncommitted edits, and returns results to a unique subdirectory. A failed test can still produce logs and a result bundle. Cancel the Swift task to interrupt the request.
 

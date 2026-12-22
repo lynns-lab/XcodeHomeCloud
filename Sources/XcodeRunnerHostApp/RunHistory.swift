@@ -55,6 +55,10 @@ struct HostRun: Codable, Identifiable, Sendable {
     let action: String
     let target: String?
     let requestedAt: Date
+    var attemptID: UUID?
+    var attemptNumber: Int?
+    var historyStartedAt: Date?
+    var destination: String?
     var runner: String?
     /// The manager's pairing with the managed runner. Local runs and older records have no pairing ID.
     var runnerID: HostPairing.ID?
@@ -85,6 +89,7 @@ struct HostRun: Codable, Identifiable, Sendable {
         switch operation.command {
         case .xcode(let build):
             action = build.action.rawValue
+            destination = build.auditDestination
             let scheme = build.arguments.prefix { $0 != "--" }.first { $0.hasPrefix("--scheme=") }
             target = scheme.map { String($0.dropFirst("--scheme=".count)) }
         case .workflow(let workflow):
@@ -212,13 +217,16 @@ extension HostSettingsModel {
 final class RunHistory {
     private let file: URL
     let durations: JobDurations
+    let audit: SubmissionAudit?
     private var collecting: [HostRun.ID: JobDurations.Sample] = [:]
+    private var lostAdmissions: Set<HostRun.ID> = []
     private var runs: [HostRun] = []
     var unfinishedRuns: [HostRun] { runs.filter { $0.finishedAt == nil } }
     private var readError: String?
     private var write: Task<String?, Never>?
 
-    init(root: URL) {
+    init(root: URL, audit: SubmissionAudit? = nil) {
+        self.audit = audit
         file = root.appending(path: "RunHistory.json")
         durations = JobDurations(root: root)
         do {
@@ -227,6 +235,7 @@ final class RunHistory {
             for index in unfinished {
                 runs[index].state = .interrupted
                 runs[index].finishedAt = .now
+                audit?.transition(runs[index], reason: "managerRestart")
             }
             if !unfinished.isEmpty { save() }
         } catch CocoaError.fileReadNoSuchFile {
@@ -268,26 +277,36 @@ final class RunHistory {
     }
 
     @discardableResult
-    func begin(_ run: HostRun) -> HostRun.ID {
+    func begin(_ initial: HostRun) -> HostRun.ID {
+        var run = initial
+        run.attemptID = UUID()
+        run.attemptNumber = 1
+        run.historyStartedAt = .now
+        var retry = false
         if let index = runs.firstIndex(where: { $0.id == run.id }) {
             // A dropped admission response can cause another dispatch even after we sent the reply.
-            guard runs[index].state == .interrupted || (runs[index].state == .failed && runs[index].exitCode == nil)
+            guard lostAdmissions.remove(run.id) != nil || runs[index].state == .interrupted || (runs[index].state == .failed && runs[index].exitCode == nil)
             else { return run.id }
+            run.attemptNumber = (runs[index].attemptNumber ?? 1) + 1
+            run.historyStartedAt = runs[index].historyStartedAt ?? run.historyStartedAt
             runs[index] = run
+            retry = true
         } else {
             runs.insert(run, at: runs.firstIndex { $0.requestedAt <= run.requestedAt } ?? runs.endIndex)
         }
+        audit?.begin(run, retry: retry)
         save()
         return run.id
     }
 
-    func interrupt(_ id: HostRun.ID, queuedOnly: Bool = false, holding: Bool = false) {
+    func interrupt(_ id: HostRun.ID, queuedOnly: Bool = false, holding: Bool = false, reason: String = "connectionLost") {
         guard let index = runs.firstIndex(where: { $0.id == id }), runs[index].finishedAt == nil,
               !queuedOnly || runs[index].state == .queued,
               !holding || runs[index].state != .queued else { return }
         runs[index].state = .interrupted
         runs[index].finishedAt = .now
         collecting[id] = nil
+        if lostAdmissions.remove(id) == nil { audit?.transition(runs[index], reason: reason) }
         save()
     }
 
@@ -297,6 +316,7 @@ final class RunHistory {
         var run = runs[index]
         guard run.record(reply, runnerID: runnerID) else { return }
         runs[index] = run
+        audit?.transition(run)
         // Results can take time to transfer, and a lost final reply interrupts an otherwise successful run.
         if case .operation(.exited) = reply, let measuring, let startedAt = run.startedAt {
             collecting[id] = .init(job: measuring.job, mac: run.runnerID ?? measuring.manager, startedAt: startedAt, exitedAt: now)
@@ -305,6 +325,14 @@ final class RunHistory {
             durations.record(sample)
         }
         save()
+    }
+
+    private func lostAdmission(_ id: HostRun.ID, runnerID: UUID?) {
+        guard var run = runs.first(where: { $0.id == id && $0.state == .queued }) else { return }
+        lostAdmissions.insert(id)
+        run.state = .interrupted
+        run.runnerID = runnerID
+        audit?.transition(run, reason: "acceptanceReplyLost")
     }
 
     func tracking(_ run: HostRun, reply: @escaping @Sendable (HostLinkReply) async throws -> Void)
@@ -333,7 +361,11 @@ final class RunHistory {
                 try await reply(answer)
             case .operation(.accepted), .operation(.finished):
                 // A lost acceptance can be retried. A lost final message leaves the transfer incomplete.
-                try await reply(answer)
+                do { try await reply(answer) }
+                catch {
+                    if case .operation(.accepted) = answer { await self.lostAdmission(id, runnerID: runnerID) }
+                    throw error
+                }
                 await self.record(answer, for: id, runnerID: runnerID)
             default:
                 await self.record(answer, for: id, measuring: measuring)

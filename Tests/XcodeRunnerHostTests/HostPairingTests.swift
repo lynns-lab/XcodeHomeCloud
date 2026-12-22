@@ -1616,6 +1616,22 @@ struct HostPairingTests {
         let pause = try #require(result.events.first { $0.event == "runner.pause" })
         #expect(pause.category == "configuration" && pause.source == "dashboard")
         #expect(pause.details["initiator"] == dashboard.uuidString)
+        let operationOnRunner = RemoteOperation(repository: "App", name: "App", directory: "",
+            command: .xcode(.init(.test, arguments: ["--destination=generic/platform=iOS", "--", "-destination", "platform=macOS"])))
+        let run = HostRun(operation: operationOnRunner, dashboard: HostPairing(id: dashboard, name: "Lab", key: nil))
+        worker.operations.history.begin(run)
+        worker.operations.history.interrupt(run.id)
+        await worker.operations.history.flush()
+        let runs = try restored.auditQueue.delivery(for: id)
+        try await reopened.receiveAudit(runs, from: runner)
+        try restored.auditQueue.acknowledge(runs, for: id)
+        let filter = AuditQuery(submissionID: run.id.submission.uuidString, dashboardID: dashboard.uuidString)
+        guard case .audit(let history) = await reopened.answerAudit(.list(filter)) else { throw HostLinkError.unexpectedReply }
+        #expect(history.events.count == 2)
+        #expect(history.events.last?.details["destination"] == "generic/platform=iOS | platform=macOS")
+        #expect(Set(history.events.map(\.operationID)).count == 1)
+        #expect(AuditTrace(events: history.events, gaps: []).summary.outcome == "interrupted")
+        #expect(history.events.allSatisfy { $0.details["target"] == "manager" })
         let blocked = restored.hostRoot.appending(path: "PendingAudit/" + id.uuidString)
         try FileManager.default.removeItem(at: blocked)
         try Data().write(to: blocked)
@@ -6814,6 +6830,12 @@ struct HostPairingTests {
         #expect(changes.allSatisfy { $0.actor == granted.id.uuidString && $0.details["store"] == "manager" })
         #expect(audit.events.contains { $0.event == "secrets.planningVariables" && $0.mac == paired.id.uuidString })
         let access = audit.events.filter { $0.event == "secrets.values" }
+        let rejected = try #require(access.first { $0.outcome == "refused" })
+        let rejectedID = try #require(rejected.details["submissionID"])
+        guard case .audit(let refusal) = await host.answerAudit(.list(.init(category: "submission", submissionID: rejectedID))) else {
+            throw HostLinkError.unexpectedReply
+        }
+        #expect(refusal.events.first?.outcome == "failed")
         #expect(access.contains { $0.outcome == "refused" })
         let sent = access.filter { $0.outcome == "delivered" }
         #expect(Set(sent.map(\.mac)) == ["manager", paired.id.uuidString])
@@ -8586,7 +8608,8 @@ struct HostPairingTests {
         let dashboard = HostPairing(id: UUID(), name: "Laptop", key: Data())
         let operation = RemoteOperation(repository: "App", name: "App", directory: "", command: .xcode(.init(.build)))
         let run = HostRun(operation: operation, dashboard: dashboard)
-        let history = RunHistory(root: root)
+        let manager = managedMac(at: root)
+        let history = RunHistory(root: root, audit: SubmissionAudit(host: manager))
         let send = history.tracking(run) { reply in
             if case .operation(.finished) = reply { throw HostLinkError.timedOut }
         }
@@ -8595,6 +8618,13 @@ struct HostPairingTests {
         history.interrupt(run.id)
         let recorded = try #require(await history.report().runs.first)
         #expect(recorded.state == .interrupted && recorded.exitCode == 0)
+        guard case .audit(let page) = await manager.answerAudit(.list(.init(submissionID: run.id.submission.uuidString))) else {
+            throw HostLinkError.unexpectedReply
+        }
+        #expect(page.events.first?.outcome == "interrupted")
+        #expect(page.events.first?.details["stage"] == "results")
+        #expect(page.events.contains { $0.event == "submission.exit" && $0.details["exitCode"] == "0" })
+        await manager.audit.flush()
     }
 
     @Test func aRetriedSubmissionReplacesTheInterruptedTransferInHistory() async throws {
@@ -8605,7 +8635,8 @@ struct HostPairingTests {
         let operation = RemoteOperation(repository: "Project", name: "Project", directory: "", command: .xcode(.init(.test)),
                                         submission: .init(id: UUID(), requestedAt: submitted))
         let run = HostRun(operation: operation, dashboard: dashboard)
-        let history = RunHistory(root: root)
+        let manager = managedMac(at: root)
+        let history = RunHistory(root: root, audit: SubmissionAudit(host: manager))
         let probe = history.trackingDispatch(run, tracksQueue: false) { _ in }
         try await probe(.operation(.busy), nil)
         #expect(await history.report().runs.isEmpty)
@@ -8629,6 +8660,26 @@ struct HostPairingTests {
         #expect(report.runs.first?.runner == "B")
         #expect(report.runs.first?.runnerID == nil)
         #expect(report.runs.first?.requestedAt == submitted)
+        let query = AuditQuery(actor: dashboard.id.uuidString, submissionID: run.id.submission.uuidString)
+        guard case .audit(let page) = await manager.answerAudit(.list(query)) else { throw HostLinkError.unexpectedReply }
+        let trace = AuditTrace(events: page.events.reversed(), gaps: page.coverage.gaps)
+        #expect(trace.attempts.count == 3 && trace.summary.outcome == "succeeded")
+        var tied = trace.events
+        for index in tied.indices { tied[index].occurredAt = submitted }
+        #expect(AuditTrace(events: tied.reversed(), gaps: []).summary.outcome == "succeeded")
+        var reused = trace.events
+        for index in reused.indices { reused[index].details["attempt"] = "1" }
+        let interruption = try #require(reused.firstIndex { $0.outcome == "interrupted" })
+        reused[interruption].details["sequence"] = nil
+        #expect(AuditTrace(events: reused, gaps: []).summary.outcome == "succeeded")
+        var reset = trace.events.filter { $0.details["attempt"] != "1" }
+        for index in reset.indices where reset[index].details["attempt"] == "3" {
+            reset[index].details["attempt"] = "1"
+            reset[index].details["historyStartedAt"] = String(Date.now.addingTimeInterval(10).timeIntervalSince1970)
+        }
+        #expect(AuditTrace(events: reset.reversed(), gaps: []).summary.outcome == "succeeded")
+        #expect(trace.events.filter { $0.event == "submission.finished" }.map(\.outcome) == ["failed", "interrupted", "succeeded"])
+        await manager.audit.flush()
     }
 
     @Test func aFailedAcceptanceReplyLeavesTheHeldSubmissionRetryable() async throws {
@@ -8947,6 +8998,13 @@ struct HostPairingTests {
         await worker.management.shutDown()
         await host.managedMacs.shutDown()
         await host.management.shutDown()
+        let query = AuditQuery(event: "submission.candidate", submissionID: submission.id.uuidString)
+        guard case .audit(let page) = await host.answerAudit(.list(query)) else { throw HostLinkError.unexpectedReply }
+        let fast = try #require(page.events.first { $0.mac == paired.id.uuidString })
+        #expect(fast.details["rank"] == "0" && fast.details["basis"] == "measured")
+        #expect(fast.reason == (full ? "busy" : "selected"))
+        #expect(page.events.contains { $0.reason == "selected" && $0.mac == (full ? "manager" : paired.id.uuidString) })
+        await host.audit.flush()
     }
 
     @Test func aManagerDispatchesAnUncommittedCheckoutToItsNextAvailableRunner() async throws {

@@ -820,7 +820,7 @@ enum RemoteOperationClient {
     /// - Returns: The process's exit status, which is the command's unless this Mac or the manager could not run it.
     @MainActor static func run(
         _ command: [String], installation: HostInstallation, outputDirectory: URL, includePaths: [String] = [],
-        repositoryEnvironment: String? = nil
+        repositoryEnvironment: String? = nil, submissionID: UUID = UUID()
     ) async -> Int32 {
         let terminal = RemoteOperationTerminalOutput()
         defer { terminal.finish() }
@@ -829,7 +829,9 @@ enum RemoteOperationClient {
                 throw RemoteOperationFailure("Pair with a manager in XcodeHomeRunner to run this checkout, or pass --local.")
             }
             let checkout = try await Checkout.containing(.currentDirectory())
-            let id = HostRun.ID(dashboard: host.id, submission: UUID())
+            let id = HostRun.ID(dashboard: host.id, submission: submissionID)
+            let message = "Submission: \(submissionID.uuidString) (dashboard \(host.id.uuidString))\n"
+            try? FileHandle.standardError.write(contentsOf: Data(message.utf8))
             let file = LocalRun.file(for: id, in: installation)
             return try await run(
                 command, in: checkout, host: host, outputDirectory: outputDirectory, includePaths: includePaths,

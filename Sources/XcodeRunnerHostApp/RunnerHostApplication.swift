@@ -36,6 +36,10 @@ struct HostOptions: ParsableCommand {
 
     /// Sends the checkout through the dashboard's pairing, which belongs to the signed app.
     @Flag(help: .hidden) var runOnHost = false
+    @Option(name: .customLong("submission-id"), help: .hidden, transform: { value in
+        guard let id = UUID(uuidString: value) else { throw ValidationError("Invalid submission ID.") }
+        return id
+    }) var submissionID: UUID?
     /// This Mac's folder for the operation's log and result bundle.
     @Option(help: .hidden) var outputDirectory: String?
     @Option(help: .hidden) var repositoryEnvironment: String?
@@ -191,7 +195,7 @@ public enum RunnerHostApplication {
                     await RemoteOperationClient.run(
                         options.operation, installation: installation,
                         outputDirectory: URL(filePath: outputDirectory), includePaths: options.includePath,
-                        repositoryEnvironment: options.repositoryEnvironment
+                        repositoryEnvironment: options.repositoryEnvironment, submissionID: options.submissionID ?? UUID()
                     )
                 }
                 let signals = [SIGINT, SIGTERM].map { number in

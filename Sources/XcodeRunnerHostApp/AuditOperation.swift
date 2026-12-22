@@ -20,12 +20,40 @@ struct AuditTrace: Encodable {
     let events: [AuditEvent]
     let gaps: [String]
 
+    init(events: [AuditEvent], gaps: [String]) {
+        self.gaps = gaps
+        // A runner may send an earlier step in a later batch. Order only its submission
+        // events by the source sequence, leaving unrelated events in recording order.
+        let indices = events.indices.filter { events[$0].category == "submission" }
+        var ordered = events
+        let groups = Dictionary(grouping: indices) { events[$0].details["attemptID"] ?? events[$0].eventID }
+        // The attempt counter restarts if Runs evicts the submission before the audit log expires.
+        func order(_ indices: [Int]) -> (TimeInterval, Int, Date, Int) {
+            let start = indices.map { events[$0].occurredAt }.min() ?? .distantPast
+            guard let first = indices.first else { return (0, 0, start, 0) }
+            let fields = events[first].details
+            return (fields["historyStartedAt"].flatMap(Double.init) ?? start.timeIntervalSince1970,
+                    fields["attempt"].flatMap(Int.init) ?? 1, start, first)
+        }
+        let attempts = groups.values.sorted { order($0) < order($1) }
+        let steps = attempts.flatMap { group in
+            group.map { events[$0] }.sorted {
+                (Int($0.details["sequence"] ?? "") ?? Int.max) < (Int($1.details["sequence"] ?? "") ?? Int.max)
+            }
+        }
+        for (index, event) in zip(indices, steps) { ordered[index] = event }
+        self.events = ordered
+    }
+
     var attempts: [String] {
         var seen = Set<String>()
         return events.compactMap { $0.details["attemptID"] }.filter { seen.insert($0).inserted }
     }
 
     var summary: Summary {
+        if let latest = events.last(where: { $0.category == "submission" }) {
+            return Summary(outcome: latest.event == "submission.finished" ? latest.outcome : "pending", steps: events.count)
+        }
         if let latest = events.last(where: {
             $0.category == "distribution" && $0.event != "distribution.cancel" && $0.event != "distribution.upload" &&
                 !($0.event == "distribution.appleStatus" && $0.reason != nil)
