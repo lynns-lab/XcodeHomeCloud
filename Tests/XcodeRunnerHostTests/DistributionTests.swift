@@ -1659,6 +1659,45 @@ struct DistributionTests {
                       #"=identifier "org.example.signed" and entitlement["com.apple.security.cs.allow-dyld-environment-variables"] exists"#])
     }
 
+    @Test func signingPreservesTheDiskImageIdentifier() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        let payload = root.appending(path: "payload")
+        let image = root.appending(path: "Release.dmg")
+        try FileManager.default.createDirectory(at: payload, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let file = payload.appending(path: "file")
+        try Data("sample".utf8).write(to: file)
+        func run(_ tool: String, _ arguments: [String]) throws {
+            let command = Process()
+            command.executableURL = URL(filePath: tool)
+            command.arguments = arguments + [image.path]
+            try command.run()
+            command.waitUntilExit()
+            try #require(command.terminationStatus == 0)
+        }
+        try run("/usr/bin/hdiutil", ["create", "-srcfolder", payload.path, "-fs", "HFS+", "-format", "UDZO", "-o"])
+        try run("/usr/bin/codesign", ["--sign", "-", "--identifier", "org.example.signed.dmg"])
+        let lease = try FileHandle(forReadingFrom: file)
+        defer { try? lease.close() }
+        let signer = ReleaseSigner(root: root, lease: lease.fileDescriptor, identity: "-", keyID: "", issuer: UUID(), privateKey: Data())
+        try await signer.signTargets(.init(url: image, targets: [image]), keychain: root.appending(path: "adhoc.keychain-db"))
+        try run("/usr/bin/codesign", ["--verify", "--strict", "-R", #"=identifier "org.example.signed.dmg""#])
+    }
+
+    @Test func notaryLogMatchesTheImageBeforeStapling() throws {
+        let file = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let bytes = Data("signed disk image".utf8)
+        try bytes.write(to: file)
+        let id = UUID()
+        let hash = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+        let log = try JSONEncoder().encode(["jobId": id.uuidString.lowercased(), "status": "Accepted", "sha256": hash])
+        try ReleaseSigner.verifyNotaryLog(log, submissionID: id, image: file)
+        #expect(throws: HostSettingsError.self) { try ReleaseSigner.verifyNotaryLog(log, submissionID: UUID(), image: file) }
+        try Data("other image".utf8).write(to: file)
+        #expect(throws: HostSettingsError.self) { try ReleaseSigner.verifyNotaryLog(log, submissionID: id, image: file) }
+    }
+
     @Test func signingPackageKeepsRelativeLinksInsideTheProduct() throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)

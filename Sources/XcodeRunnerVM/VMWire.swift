@@ -12,11 +12,16 @@ package struct SigningFrame: Codable, Sendable {
     package var bytes: Data?
     package var error: String?
     package var done: Bool?
-    package init(challenge: String? = nil, bytes: Data? = nil, error: String? = nil, done: Bool? = nil) {
+    package var submissionID: UUID?
+    package var certificateSHA1: String?
+    package init(challenge: String? = nil, bytes: Data? = nil, error: String? = nil, done: Bool? = nil,
+                 submissionID: UUID? = nil, certificateSHA1: String? = nil) {
         self.challenge = challenge
         self.bytes = bytes
         self.error = error
         self.done = done
+        self.submissionID = submissionID
+        self.certificateSHA1 = certificateSHA1
     }
 }
 

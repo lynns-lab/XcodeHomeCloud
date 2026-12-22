@@ -399,7 +399,7 @@ package actor ReleaseKeychain {
     }
 
     package func sign(_ input: URL, with key: ReleaseKey, in directory: URL, lease: Int32,
-                      before: @MainActor @Sendable (ReleaseSigningStep) async throws -> Void) async throws -> URL {
+                      before: @MainActor @Sendable (ReleaseSigningStep) async throws -> Void) async throws -> SignedRelease {
         let current = try registry()
         guard let team = key.signing?.teamID, case .notarization(let keyID, let issuer) = key.kind,
               let entry = current.entries.first(where: { $0.key == key }), let raw = entry.privateKey else {

@@ -1465,10 +1465,14 @@ struct GitHubClientTests {
                 let cancelled = try await supervisor.receive(SigningFrame.self, timeout: .seconds(2))
                 #expect(cancelled.done == true)
             }
-            try await supervisor.send(SigningFrame(done: true))
+            let submission = UUID()
+            let certificate = String(repeating: "A", count: 40)
+            try await supervisor.send(SigningFrame(done: true, submissionID: submission, certificateSHA1: certificate))
             if !abandoned {
                 let response = try await guest.receive(SigningFrame.self, timeout: .seconds(2))
                 #expect(response.done == true)
+                #expect(response.submissionID == submission)
+                #expect(response.certificateSHA1 == certificate)
             }
             try await service
         }
