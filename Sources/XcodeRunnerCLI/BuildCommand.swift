@@ -318,7 +318,7 @@ struct BuildOptions: ParsableArguments {
         // The runner's saved Xcode is for operations that name none, in an option or in DEVELOPER_DIR.
         let inheritsXcode = pinsXcode || request.environment["DEVELOPER_DIR"] != nil
             || ProcessInfo.processInfo.environment["DEVELOPER_DIR"] != nil
-        let jobTool = processEnvironment[GitHubBuildCache.binVariable].map { Self.url($0).appending(component: "xcodebuild") }
+        let jobTool = processEnvironment[GitHubBuildCache.binVariable].map { Self.url($0).appending(component: "cli-xcodebuild") }
         var runner = XcodeRunner(
             executableURL: jobTool ?? URL(filePath: "/usr/bin/xcodebuild"),
             developerDirectory: developerDirectory.map(Self.url) ?? (inheritsXcode ? nil : host?.developerDirectory)

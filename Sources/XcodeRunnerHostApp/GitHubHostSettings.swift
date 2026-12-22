@@ -93,6 +93,7 @@ final class GitHubHostSettings {
         var summary: (attempt: Int?, task: Task<ActionSummary, Never>, viewers: Int)?
         var measurement: (attempt: Int, stored: [Int64: CompilationCacheUsage], summary: ActionSummary)?
         var waitingForExit: (attempt: Int?, since: ContinuousClock.Instant)?
+        var jobLogs: [Int64: CompilationCacheUsage?] = [:]
         var artifacts: (count: Int, checked: ContinuousClock.Instant)?
     }
     @ObservationIgnored private var logDownload: Task<CompilationCacheUsage?, Error>?
@@ -912,6 +913,9 @@ final class GitHubHostSettings {
         }
         let key = ActionKey(repository: repository, attempt: attempt)
         let read = actionReads[key] ?? ActionRead()
+        // Reopening the run or choosing Retry Summary starts a fresh check.
+        // Automatic checks for a late report only call actionSummary.
+        if read.measurement?.summary.refresh == .showingLogs { read.measurement = nil }
         actionReads[key] = read
         let generation = accountGeneration
         let task = read.task ?? Task {
@@ -954,7 +958,9 @@ final class GitHubHostSettings {
             let artifacts = read.artifacts
             task = Task {
                 var result = ActionSummary()
-                if let artifacts, artifacts.checked.duration(to: queueNow()) < .seconds(30) {
+                if let measurement, measurement.attempt == number, measurement.summary.refresh == .showingLogs {
+                    result.artifacts = measurement.summary.artifacts
+                } else if let artifacts, artifacts.checked.duration(to: queueNow()) < .seconds(30) {
                     result.artifacts = artifacts.count
                 } else {
                     do {
@@ -988,6 +994,8 @@ final class GitHubHostSettings {
                 if let measurement, measurement.attempt == number, measurement.stored == stored {
                     result.cache = measurement.summary.cache
                     result.jobCaches = measurement.summary.jobCaches
+                    result.logsUnavailable = measurement.summary.logsUnavailable
+                    if result.refresh == nil && result.logsUnavailable { read.measurement = nil }
                     return result
                 }
                 // An attempt archive contains all jobs. Once a runner has reported,
@@ -996,6 +1004,10 @@ final class GitHubHostSettings {
                 let missing = jobs.filter { $0.conclusion != "skipped" && values[$0.id] == nil }
                 let downloads: [Int64?] = stored.isEmpty ? [nil] : missing.map(\.id)
                 for job in downloads {
+                    if let job, let logged = read.jobLogs[job] {
+                        values[job] = logged
+                        continue
+                    }
                     guard let number else {
                         result.logsUnavailable = true
                         break
@@ -1003,8 +1015,10 @@ final class GitHubHostSettings {
                     do {
                         let usage = try await downloadCacheUsage(repository: repository, run: attempt.run,
                                                                  attempt: number, job: job, quota: quota)
-                        if let job { values[job] = usage }
-                        else { result.cache = usage }
+                        if let job {
+                            read.jobLogs[job] = .some(usage)
+                            values[job] = usage
+                        } else { result.cache = usage }
                     } catch {
                         result.logsUnavailable = true
                         if await summaryAccessLost(error, key: key, read: read, readingLogs: true) { break }
@@ -1014,7 +1028,9 @@ final class GitHubHostSettings {
                     result.jobCaches = values
                     result.cache = CompilationCacheUsage.total(Array(values.values))
                 }
-                if let number, !result.logsUnavailable, !Task.isCancelled { read.measurement = (number, stored, result) }
+                if let number, !result.logsUnavailable || result.refresh == .showingLogs, !Task.isCancelled {
+                    read.measurement = (number, stored, result)
+                }
                 return result
             }
             read.summary = (number, task, 1)

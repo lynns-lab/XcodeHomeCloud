@@ -788,6 +788,7 @@ struct GitHubHostSettingsTests {
         let details = ActionDetails()
         await details.watch(attempt: 2) { _ in await model.actions(in: 1, attempt: .init(run: 42, number: 2)) }
         let usage = try #require(CompilationCacheUsage(hits: 4, cacheableTasks: 5))
+        var checkedLogs = false
         await details.loadSummary(for: action(42, attempt: 2, conclusion: "success"), sleep: { _ in }) { request in
             guard case .actionSummary(let summary) = await model.actionSummary(in: 1, attempt: request) else {
                 throw HostLinkError.unexpectedReply
@@ -799,6 +800,12 @@ struct GitHubHostSettingsTests {
                 if !reports {
                     #expect(summary.logsUnavailable && summary.cacheDescription == "Unavailable")
                     #expect(await transport.requests.last?.url?.path == path + "/attempts/2/logs")
+                    if !checkedLogs {
+                        checkedLogs = true
+                        now += .seconds(30)
+                        return summary
+                    }
+                    #expect(await transport.requests.filter { $0.url?.path.hasSuffix("/logs") == true }.count == 1)
                 }
                 try await model.dispatch.finish(slot, id: job.id, error: nil, usage: usage)
             case nil: break

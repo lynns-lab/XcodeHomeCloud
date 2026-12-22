@@ -4910,6 +4910,34 @@ struct HostPairingTests {
         try await direct.withDescriptor { _ in }
     }
 
+    @Test func publicVMCanReportCacheUsageBeforeTheManagerResumesListening() async throws {
+        let root = URL.temporaryDirectory.appending(component: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let host = managedMac(at: root)
+        let runner = managedMac(at: root.appending(component: "Runner"))
+        let mac = try await pair(host.managedMacs, with: runner.management)
+        defer {
+            await host.managedMacs.shutDown()
+            await runner.management.shutDown()
+        }
+        let directory = host.installation.hostRoot
+        let previous = GitHubJobDispatch()
+        let (intake, _) = try await publicIntake(1, at: directory, runners: [9], assigned: 1, after: [
+            .init(path: "/_apis/runtime/runnerscalesets/1", body: #"{"statistics":{"totalAssignedJobs":0}}"#)
+        ])
+        try previous.restore(in: directory)
+        previous.open(intake)
+        let job = try await previous.offer(.init(mac: mac.id, number: 1), pinned: nil) { _ in }
+        host.github.dispatch.open(intake)
+        let usage = try #require(CompilationCacheUsage(hits: 7, cacheableTasks: 8))
+        let message = HostLinkRequest.publicVMFinished(slot: 1, id: job.id, error: nil, usage: usage)
+        try await host.managedMacs.answerPackageRequest(message, from: mac.pairing, reply: { reply in
+            guard case .completed = reply else { throw HostLinkError.unexpectedReply }
+        }, next: { throw HostLinkError.unexpectedReply })
+        let action = ActionJob(id: 17, name: "Test", status: "completed", conclusion: "success", htmlUrl: nil, steps: nil, runnerId: 9)
+        #expect(await ActionCacheHistory(root: directory).measurements(repository: 1, jobs: [action])[17] == usage)
+    }
+
     @Test func publicVMReverseConnectionWithdrawsAndAcknowledgesDelivery() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

@@ -882,6 +882,7 @@ final class PairedMacs: MacList {
             return
         case .publicVMFinished(let number, let id, let error, let usage):
             do {
+                try owner.github.dispatch.restoreIfNeeded(in: owner.installation.hostRoot)
                 try await owner.github.dispatch.finish(.init(mac: pairing.id, number: number), id: id, error: error, usage: usage)
             } catch { return try await reply(.refused(error.localizedDescription)) }
             return try await reply(.completed)

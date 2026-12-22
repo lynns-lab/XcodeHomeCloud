@@ -89,6 +89,7 @@ package final class GitHubBuildCache: Sendable {
             try Self.script.write(to: tool, atomically: true, encoding: .utf8)
             try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: tool.path)
             try FileManager.default.linkItem(at: tool, to: directory.appending(component: "xcrun"))
+            try FileManager.default.linkItem(at: tool, to: directory.appending(component: "cli-xcodebuild"))
         } catch {
             NSLog("Could not prepare GitHub build measurements: %@", error.localizedDescription)
             return nil
@@ -140,12 +141,16 @@ package final class GitHubBuildCache: Sendable {
     #!/bin/bash
     dir=${0%/*}
     name=${0##*/}
-    # Preserve the tool selection from the runner's original search path.
-    search=:$PATH:
-    search=${search//":$dir:"/:}
-    search=${search#:}
-    tool=$(PATH=${search%:} type -P "$name")
-    if [[ -z $tool || $tool == "$0" ]]; then tool=/usr/bin/$name; fi
+    # The CLI selects Xcode via DEVELOPER_DIR, even if PATH names another Xcode.
+    if [[ $name == cli-xcodebuild ]]; then
+        tool=/usr/bin/xcodebuild
+    else
+        search=:$PATH:
+        search=${search//":$dir:"/:}
+        search=${search#:}
+        tool=$(PATH=${search%:} type -P "$name")
+        if [[ -z $tool || $tool == "$0" ]]; then tool=/usr/bin/$name; fi
+    fi
     if [[ $name == xcrun ]]; then
         skip=false
         for arg in "$@"; do
