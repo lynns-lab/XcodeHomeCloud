@@ -403,6 +403,7 @@ package actor ReleaseKeychain {
     }
 
     package func sign(_ input: URL, with key: ReleaseKey, in directory: URL, lease: Int32,
+                      progress: @MainActor @Sendable (ReleaseSigningProgress) -> Void = { _ in },
                       before: @MainActor @Sendable (ReleaseSigningStep) async throws -> Void) async throws -> SignedRelease {
         let current = try registry()
         guard let team = key.signing?.teamID, case .notarization(let keyID, let issuer) = key.kind,
@@ -419,8 +420,9 @@ package actor ReleaseKeychain {
         guard let archive = material else {
             throw HostSettingsError("The current Developer ID is not prepared. Open Manager Keychain and run Prepare and Test Signing.")
         }
+        await progress(.identity(identity.selector))
         return try await ReleaseSigner(root: directory, lease: lease, identity: identity.selector, keyID: keyID, issuer: issuer,
-                                       privateKey: raw).sign(input, using: archive, before: before)
+                                       privateKey: raw).sign(input, using: archive, progress: progress, before: before)
     }
 
     private func checkedName(_ raw: String, excluding id: UUID?, entries: [Entry]) throws -> String {

@@ -70,6 +70,10 @@ A `secrets.change` event identifies the item, operation, repository ID and store
 
 Use `keys` events to check administrator changes, release key revisions, repository and account grants, recovery and rollback. Key IDs are local registry IDs. The log excludes credentials and key material.
 
+### Trace a signing request
+
+On the manager or an approved dashboard, run `xcode-runner host audit list --category signing --json` and follow an `operationID` with `host audit trace --operation ID --json`. The actor identifies the requesting Mac. GitHub run checks supply the original and triggering accounts, commit, run ID and attempt. The trace separates authorization checks, input, signing, notarization, product transfer and the manager sending its receipt. Apple’s `notarizationID` remains visible if a later step fails. A sent receipt alone cannot confirm that a job saved the product.
+
 ### Run locally
 
 Add `--local` to use Xcode on the current Mac. To reuse compiled tests, run `build-for-testing` and `test-without-building` locally with the same `--derived-data` directory. A test run removes DerivedData it created and keeps the log and result bundle.

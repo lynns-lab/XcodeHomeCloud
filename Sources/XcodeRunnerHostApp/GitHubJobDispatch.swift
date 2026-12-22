@@ -377,9 +377,14 @@ final class GitHubJobDispatch {
     }
 
     func owns(repository: Int, runner: Int, mac: UUID) -> Bool {
-        active.contains { slot, job in
+        assignment(repository: repository, runner: runner, mac: mac) != nil
+    }
+
+    func assignment(repository: Int, runner: Int, mac: UUID) -> (id: UUID, slot: Int)? {
+        guard let (slot, job) = active.first(where: { slot, job in
             slot.mac == mac && job.repository == repository && job.runner == runner && job.delivered && !job.completed
-        }
+        }) else { return nil }
+        return (job.id, slot.number)
     }
 
     private func runningCount(for id: Int) -> Int {

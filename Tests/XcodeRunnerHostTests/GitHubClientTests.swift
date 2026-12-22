@@ -1522,7 +1522,10 @@ struct GitHubClientTests {
                       body: #"{"jobs":[{"runner_id":27,"status":"in_progress"}]}"#)
             ])
             try await transport.client.checkSigningRun(claims, repository: repo, owner: 42, runner: runner,
-                policy: AutomaticSigning(teamID: "TEAM", users: users), accessToken: "test")
+                policy: AutomaticSigning(teamID: "TEAM", users: users), accessToken: "test") { run in
+                #expect(run.id == 8 && run.attempt == 2 && run.sha == "abc")
+                #expect(run.actor.login == "renamed" && run.triggeringActor.login == "bob")
+            }
         }
         try await check([actor, rerun])
         await #expect(throws: HostSettingsError.self) { try await check([actor]) }

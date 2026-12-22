@@ -5350,6 +5350,22 @@ struct HostPairingTests {
             return job
         }
         #expect(job.runnerID == 10)
+        var untrusted = SigningFrame(challenge: "private-challenge", bytes: Data("product".utf8))
+        untrusted.token = "unverified-actor"
+        let denied = try await HostLink.send(.signingJob(repository: 1, runner: 10, publicVM: true, request: untrusted),
+                                             to: endpoint, key: key, identity: "listener")
+        guard case .signingFrame(let refusal) = denied else { throw HostLinkError.unexpectedReply }
+        #expect(refusal.error != nil)
+        guard case .audit(let audit) = await host.answerAudit(.list(.init(category: "signing"))) else {
+            throw HostLinkError.unexpectedReply
+        }
+        let event = try #require(audit.events.first)
+        #expect(event.event == "signing.authorization" && event.outcome == "refused")
+        #expect(event.details["dispatchID"] == job.id.uuidString && event.actor == mac.id.uuidString)
+        #expect(event.source == "vm" && event.details["actorLogin"] == nil)
+        let serialized = String(decoding: try JSONEncoder().encode(audit), as: UTF8.self)
+        #expect(!serialized.contains("unverified-actor") && !serialized.contains("private-challenge"))
+        await host.audit.flush()
         #expect(dispatch.capacity(for: 1) == 1)
         try dispatch.receive([], statistics: .init(totalAssignedJobs: 0, totalAvailableJobs: 0), pollID: UUID(), in: intake)
         let error = "The guest Actions listener ended with status 4."
@@ -6456,6 +6472,33 @@ struct HostPairingTests {
         ))
         await #expect(throws: DecodingError.self) { try await ManagerSource.local(host).releaseKeys(request) }
         #expect(store.writeCount == 0)
+    }
+
+    @Test func signingAuditRetainsNotarizationAfterReceiptFailure() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let host = managedMac(at: root)
+        let signing = ReleaseSigning(repository: 101, runner: 24, publicVM: false)
+        let audit = SigningAudit(signing, on: host, mac: host.management.hostID, paired: false)
+        let notary = UUID()
+        audit.allowed(key: UUID())
+        audit.progress(.identity("certificate"))
+        audit.progress(.signed)
+        audit.progress(.notarization(notary, accepted: true))
+        audit.record("product")
+        audit.stage = "receipt"
+        audit.failed(HostLinkError.unreachable("private-path"))
+        guard case .audit(let page) = await host.answerAudit(.list(.init(category: "signing"))) else {
+            throw HostLinkError.unexpectedReply
+        }
+        #expect(Set(page.events.map(\.operationID)).count == 1)
+        let receipt = try #require(page.events.first)
+        #expect(receipt.event == "signing.receipt" && receipt.outcome == "unknown")
+        #expect(receipt.details["notarizationID"] == notary.uuidString && receipt.details["submissionID"] == nil)
+        #expect(receipt.details["certificateSHA1"] == "certificate")
+        #expect(page.events.contains { $0.event == "signing.notarize" && $0.outcome == "succeeded" })
+        #expect(!String(decoding: try JSONEncoder().encode(page), as: UTF8.self).contains("private-path"))
+        await host.audit.flush()
     }
 
     @Test func restoringReleaseKeysRequiresFreshDashboardApproval() async throws {
