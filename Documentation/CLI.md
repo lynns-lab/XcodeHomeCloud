@@ -70,6 +70,18 @@ A `secrets.change` event identifies the item, operation, repository ID and store
 
 Use `keys` events to check administrator changes, release key revisions, repository and account grants, recovery and rollback. Key IDs are local registry IDs. The log excludes credentials and key material.
 
+### Explain a GitHub Actions assignment
+
+```sh
+xcode-runner host audit list --category dispatch --since 24h --json
+xcode-runner host audit trace --dispatch 11111111-1111-1111-1111-111111111111 --json
+xcode-runner host audit trace --github-run 123456 --attempt 2 --json
+```
+
+A reservation records either an assignment or count-only demand. Check candidate slots, labels, relative times, sample counts, fallback and rotation. Follow pickup timeouts through `previousDispatchID`. The job that starts on a one-job runner can differ from the initial demand. Compare `demandRunID` and `demandJobID` with the actual `githubRunID` and `scaleSetJobID`. The numeric `actionsJobID` is a separate identifier.
+
+The manager uses GitHub start messages and its existing Actions reads to resolve attempts. When GitHub has not confirmed the attempt, the filtered trace reports a gap. Omit `--attempt` to inspect all observed attempts. The absence of a match does not establish that no job ran.
+
 ### Explain a dashboard run
 
 Copy the submission ID from the Runs detail or the CLI's standard error. Run `xcode-runner host audit trace --submission ID --json`. If two dashboards used the same ID, add `--dashboard PAIRING_ID`. The summary describes the latest attempt. Earlier refusals, interrupted attempts and cleanup warnings remain in the event list.

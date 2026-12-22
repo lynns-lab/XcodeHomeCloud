@@ -64,6 +64,18 @@ struct AuditTrace: Encodable {
             let complete = last.event == "signing.receipt" || !["requested", "succeeded"].contains(last.outcome)
             return Summary(outcome: complete ? last.outcome : "pending", steps: events.count)
         }
+        if events.contains(where: { $0.category == "dispatch" }) {
+            let actions = events.filter { $0.event == "dispatch.actionsJob" }
+            let result: String
+            if actions.contains(where: { $0.outcome == "failure" }) { result = "failed" }
+            else if let job = actions.last { result = job.outcome }
+            else if events.contains(where: { $0.event == "dispatch.jobCompleted" }) { result = "completed" }
+            else if let last = events.last(where: { ["dispatch.delivery", "dispatch.jobStarted", "dispatch.withdrawn",
+                                                       "dispatch.dispatched", "dispatch.listenerExit"].contains($0.event) }) {
+                result = last.event == "dispatch.listenerExit" && last.outcome == "finished" ? "unknown" : last.outcome
+            } else { result = "pending" }
+            return Summary(outcome: result, steps: events.count)
+        }
         let results = Set(events.map(\.outcome))
         let outcome = ["failed", "refused", "unknown", "pending", "cancelled", "superseded"].first(where: results.contains)
             ?? events.last?.outcome ?? "unknown"

@@ -49,6 +49,8 @@ struct PublicRunnerPlan: Codable, Sendable {
 @MainActor @Observable
 final class GitHubJobDispatch {
     let workload: RunnerWorkload?
+    @ObservationIgnored weak var host: HostSettingsModel?
+    @ObservationIgnored weak var audit: AuditLog?
     var runnerOrder: (() -> [UUID])?
 
     private let now: () -> Date
@@ -75,6 +77,7 @@ final class GitHubJobDispatch {
         fileprivate var assigned: Int? { statistics?.totalAssignedJobs }
         fileprivate var lastPoll: UUID?
         fileprivate var pending: [Demand] = []
+        @ObservationIgnored fileprivate var waitingFor: [String: String]?
         var repository: Int { trace.repositoryID }
 
         init(set: GitHubRunnerScaleSet, trace: GitHubJobTimeline.Context,
@@ -87,6 +90,8 @@ final class GitHubJobDispatch {
     }
 
     fileprivate struct Demand {
+        let id = UUID()
+        let observed = ProcessInfo.processInfo.systemUptime
         let event: GitHubRunnerScaleSet.Offer?
         let time: Date
         let pollID: UUID?
@@ -116,6 +121,7 @@ final class GitHubJobDispatch {
     private struct PickupRetry: Codable {
         let scaleSetID: Int?
         private(set) var macs: [UUID] = []
+        var previousDispatch: UUID?
 
         mutating func recordFailure(on mac: UUID) {
             macs.removeAll { $0 == mac }
@@ -151,6 +157,8 @@ final class GitHubJobDispatch {
         var deliveredAt: Date?
         var delivered: Bool { deliveredAt != nil }
         var removal: Task<Void, any Error>?
+        var withdrawal: String?
+        var previousDispatch: UUID?
 
         init(_ intake: Intake, _ demand: Demand, service: UUID?) {
             self.service = service
@@ -328,6 +336,14 @@ final class GitHubJobDispatch {
         let ready = waiting.filter { $0.slot.mac == mac }.map { $0.slot.number }
         let time = now()
         let withdrawn = runs.filter { shouldWithdraw($0, at: time) }
+        for (slot, run) in active where slot.mac == mac {
+            guard withdrawn.contains(where: { $0 === run }) else { run.withdrawal = nil; continue }
+            let reason = run.pickupTimedOut(at: time) ? "pickupTimeout" : "surplus"
+            if run.withdrawal != reason {
+                run.withdrawal = reason
+                observe("withdrawn", "cancelled", run: run, slot: slot, reason: reason)
+            }
+        }
         var issues = errors
         for (slot, failure) in guestErrors where slot.mac == mac && issues[failure.repository] == nil {
             issues[failure.repository] = failure.message
@@ -426,7 +442,9 @@ final class GitHubJobDispatch {
             guard !intake.pending.contains(where: { $0.matches(event) }),
                   !runs.contains(where: { $0.demand.matches(event) }) else { continue }
             let time = GitHubRunnerScaleSet.serverTime(event.details?.queueTime) ?? now
-            intake.pending.append(Demand(event: event, time: time, pollID: pollID))
+            let demand = Demand(event: event, time: time, pollID: pollID)
+            intake.pending.append(demand)
+            observe("assigned", "pending", intake: intake, demand: demand)
         }
         var registrationsChanged = false
         for event in events where event.messageType == "JobStarted" || event.messageType == "JobCompleted" {
@@ -434,6 +452,20 @@ final class GitHubJobDispatch {
             let run = runs.first {
                 if let runner = event.runnerId, runner != 0 { return $0.runner == runner }
                 return $0.pickedUp?.matches(event) == true
+            }
+            let slot = active.first { $0.value === run }?.key
+            let started = event.messageType == "JobStarted"
+            if run == nil || (started ? run?.pickedUp?.matches(event) != true : run?.completed != true) {
+                var fields = [String: String]()
+                fields["githubRunID"] = event.details?.workflowRunId.map(String.init)
+                fields["scaleSetJobID"] = event.details?.jobId?.uuidString
+                fields["runnerID"] = event.runnerId.flatMap { $0 == 0 ? nil : String($0) }
+                fields["runnerRequestID"] = event.runnerRequestId.flatMap { $0 == 0 ? nil : String($0) }
+                fields["attempt"] = event.details?.workflowRunAttempt.map(String.init)
+                fields["pollID"] = pollID?.uuidString
+                fields["match"] = run == nil ? "unresolved" : "runner"
+                observe(started ? "jobStarted" : "jobCompleted", started ? "running" : "completed",
+                        run: run, slot: slot, intake: intake, details: fields)
             }
             guard let run else { continue }
             if event.messageType == "JobStarted" {
@@ -457,6 +489,7 @@ final class GitHubJobDispatch {
         while intake.pending.count < missing {
             intake.pending.append(Demand(event: nil, time: now, pollID: pollID))
         }
+        recordWait(intake)
         // Compare all responses already queued on the manager before committing the free slot.
         if !waiting.isEmpty && !intake.pending.isEmpty {
             Task { schedule() }
@@ -464,6 +497,7 @@ final class GitHubJobDispatch {
     }
 
     private func schedule() {
+        defer { for intake in intakes.values { recordWait(intake) } }
         while !waiting.isEmpty {
             let candidates = intakes.values.filter { intake in
                 !intake.set.hasStaleRoutingLabels && intake.failure == nil && !intake.pending.isEmpty && available(for: intake.repository) > 0
@@ -489,19 +523,49 @@ final class GitHubJobDispatch {
                     (order.firstIndex(of: waiting[$1].slot.mac) ?? order.count)
                 }
             }
-            let times = eligible.count > 1 ? durations?.estimates(route: workload == nil ? .publicVM : .runner).ratios ?? [:] : [:]
+            let estimates = eligible.count > 1 ? durations?.estimates(route: workload == nil ? .publicVM : .runner) : nil
+            let times = estimates?.ratios ?? [:]
             let fastest = eligible.compactMap { times[waiting[$0].slot.mac] }.min() ?? 0
             guard let index = eligible.min(by: {
                 (times[waiting[$0].slot.mac] ?? fastest) < (times[waiting[$1].slot.mac] ?? fastest)
             }) else { return }
+            let options = waiting
             let offer = waiting.remove(at: index)
             let run = Reservation(intake, intake.pending.removeFirst(), service: offer.service)
             if let retry = retries[intake.repository]?.first {
+                run.previousDispatch = retry.previousDispatch
                 run.history = retry
                 retries[intake.repository]?.removeFirst()
                 if retries[intake.repository]?.isEmpty == true { retries[intake.repository] = nil }
             }
             active[offer.slot] = run
+            if audit != nil {
+                let order = eligible.map { options[$0].slot.mac }
+                for candidate in options.indices {
+                    let slot = options[candidate].slot
+                    let rank = eligible.firstIndex(of: candidate)
+                    var fields = (estimates ?? .init()).auditFields(for: slot.mac, rotation: order, rank: rank ?? -1, slots: nil, xcode: nil)
+                    fields["available"] = String(eligible.count { options[$0].slot.mac == slot.mac })
+                    fields["capacity"] = "offered"
+                    fields["labels"] = labels[slot.mac]?[intake.repository]?.sorted().joined(separator: ",")
+                    fields["tieBreak"] = runnerOrder == nil ? "offerOrder" : "rotation"
+                    let reason: String
+                    if !canUse(options[candidate], for: intake.repository) {
+                        reason = options[candidate].repositories?.contains(intake.repository) == false ? "repository" : "labels"
+                    } else if rank == nil { reason = "previousPickupFailure" }
+                    else if eligible.count == 1 { reason = "onlyEligible" }
+                    else if (times[slot.mac] ?? fastest) > fastest { reason = "slower" }
+                    else if eligible.count(where: { (times[options[$0].slot.mac] ?? fastest) == fastest }) > 1 {
+                        reason = runnerOrder == nil ? "offerOrder" : "rotation"
+                    } else { reason = "fastest" }
+                    observe("candidate", candidate == index ? "selected" : "excluded", run: run, slot: slot,
+                            reason: reason, details: fields)
+                }
+                let elapsed = ProcessInfo.processInfo.systemUptime - run.demand.observed
+                observe("reserved", "pending", run: run, slot: offer.slot,
+                        details: ["queueMS": String(Int(elapsed * 1000)), "eligible": String(eligible.count),
+                                  "assigned": String(intake.assigned ?? 0), "priority": "oldestDemand"])
+            }
             run.record(.slotAcquired, slot: offer.slot)
             offer.ready.yield()
         }
@@ -566,11 +630,14 @@ final class GitHubJobDispatch {
             // without removing the registration saved before delivery.
             do { try saveRegistrations() }
             catch { intake.failure = error }
+            observe("dispatched", "delivered", run: run, slot: slot)
             run.record(.runnerDispatched, slot: slot)
             return job
         } catch {
             let failure = error
             let cancelled = Task.isCancelled || failure is CancellationError || failure is PublicRunnerControls.Paused
+            observe("delivery", cancelled ? "cancelled" : "failed", run: run, slot: slot,
+                    reason: cancelled ? "withdrawn" : run.runner == nil ? "provisioningFailed" : "deliveryFailed")
             run.record(.admissionEnded, slot: slot, outcome: cancelled ? .cancelled : .failed)
             do { try await remove(slot, run: run, failed: !cancelled && intake.failure == nil) }
             catch { throw HostSettingsError("\(failure.localizedDescription) Cleanup failed: \(error.localizedDescription)") }
@@ -580,6 +647,8 @@ final class GitHubJobDispatch {
 
     func finish(_ slot: Slot, id: UUID, error: String?, usage: CompilationCacheUsage? = nil) async throws {
         guard let run = active[slot], run.id == id, run.delivered else { return }
+        observe("listenerExit", error == nil ? "finished" : "failed", run: run, slot: slot,
+                reason: error == nil ? nil : "listenerFailed")
         run.record(.admissionEnded, slot: slot, outcome: error == nil ? .finished : .failed,
                    restoredTrace: intakes[run.repository]?.trace)
         if workload == nil, let error { guestErrors[slot] = (run.repository, error) }
@@ -603,10 +672,14 @@ final class GitHubJobDispatch {
         if let removal = run.removal { return try await removal.value }
         let repository = run.repository
         let timedOut = run.pickupTimedOut(at: now())
+        if timedOut, run.withdrawal != "pickupTimeout" {
+            observe("withdrawn", "cancelled", run: run, slot: slot, reason: "pickupTimeout")
+        }
         func release() {
             active[slot] = nil
             guard !run.completed, run.pickedUp == nil, !run.history.macs.isEmpty || timedOut else { return }
             var retry = run.history
+            retry.previousDispatch = run.id
             guard let original = retry.scaleSetID else { return }
             if let current = intakes[repository]?.set.id, current != original { return }
             if timedOut || failed { retry.recordFailure(on: slot.mac) }
@@ -647,8 +720,11 @@ final class GitHubJobDispatch {
         }
         run.removal = removal
         defer { run.removal = nil }
-        do { try await removal.value }
-        catch {
+        do {
+            try await removal.value
+            observe("released", "succeeded", run: run, slot: slot)
+        } catch {
+            observe("released", "failed", run: run, slot: slot, reason: "cleanupFailed")
             errors[repository] = error.localizedDescription
             throw error
         }
@@ -711,5 +787,62 @@ extension GitHubJobDispatch {
             }
             while let _ = try await group.next() {}
         }
+    }
+}
+
+extension GitHubJobDispatch {
+    private func recordWait(_ intake: Intake) {
+        guard audit != nil, let demand = intake.pending.first else { intake.waitingFor = nil; return }
+        let reason: String
+        if intake.failure != nil { reason = "listenerFailure" }
+        else if intake.set.hasStaleRoutingLabels { reason = "staleLabels" }
+        else if waiting.isEmpty { reason = "noOffers" }
+        else if available(for: intake.repository) == 0 { reason = "noMatchingSlots" }
+        else { intake.waitingFor = nil; return }
+        let snapshot = ["reason": reason, "assigned": String(intake.assigned ?? 0),
+                        "demandID": demand.id.uuidString, "pending": String(intake.pending.count),
+                        "offers": String(waiting.count), "eligible": String(available(for: intake.repository))]
+        guard snapshot != intake.waitingFor else { return }
+        intake.waitingFor = snapshot
+        observe("waiting", "pending", intake: intake, demand: demand, reason: reason, details: snapshot)
+    }
+
+    private func observe(_ name: String, _ outcome: String, run: Reservation? = nil, slot: Slot? = nil,
+                         intake: Intake? = nil, demand: Demand? = nil, reason: String? = nil,
+                         details: [String: String] = [:]) {
+        guard let audit, let repository = run?.repository ?? intake?.repository else { return }
+        let listener = intake ?? run?.intake ?? intakes[repository]
+        let demand = demand ?? run?.demand
+        var fields = details
+        fields["workload"] = workload?.rawValue ?? "publicVM"
+        fields["scaleSetID"] = (listener?.set.id ?? run?.history.scaleSetID).map(String.init)
+        fields["sessionID"] = listener?.set.session.sessionId.uuidString
+        fields["connectionID"] = listener?.trace.connectionID.uuidString
+        fields["advertisedLabels"] = listener?.set.labels.sorted().joined(separator: ",")
+        if let demand, run == nil || run?.intake != nil {
+            fields["demandID"] = demand.id.uuidString
+            fields["source"] = demand.event == nil ? "assignmentCount" : "assignment"
+            fields["requestedLabels"] = demand.event?.details?.requestLabels?.sorted().joined(separator: ",")
+            fields["demandRunID"] = demand.event?.details?.workflowRunId.map(String.init)
+            fields["demandJobID"] = demand.event?.details?.jobId?.uuidString
+            fields["demandRequestID"] = demand.event?.runnerRequestId.flatMap { $0 == 0 ? nil : String($0) }
+            fields["assignmentTime"] = GitHubRunnerScaleSet.serverTime(demand.event?.details?.scaleSetAssignTime)?.ISO8601Format()
+            fields["pollID"] = fields["pollID"] ?? demand.pollID?.uuidString
+        }
+        if let run {
+            fields["dispatchID"] = run.id.uuidString
+            fields["attemptID"] = run.id.uuidString
+            fields["previousDispatchID"] = run.previousDispatch?.uuidString
+            fields["runnerID"] = fields["runnerID"] ?? run.runner.map(String.init)
+            fields["match"] = fields["match"] ?? (run.pickedUp == nil ? "unresolved" : "runner")
+        }
+        fields["slot"] = slot.map { String($0.number) }
+        fields["macID"] = slot?.mac.uuidString
+        let remote = slot.flatMap { $0.mac == host?.management.hostID ? nil : $0.mac }
+        audit.record(AuditEvent(operationID: (run?.id ?? demand?.id ?? UUID()).uuidString,
+                                actor: "manager", source: "github", mac: remote?.uuidString ?? "manager",
+                                macName: remote.flatMap { host?.managedMacs.mac($0)?.name } ?? (remote == nil ? host?.management.name : nil),
+                                repository: String(repository), category: "dispatch", event: "dispatch." + name,
+                                outcome: outcome, reason: reason, details: fields))
     }
 }

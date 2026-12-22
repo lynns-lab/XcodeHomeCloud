@@ -564,6 +564,9 @@ struct GitHubClientTests {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let dispatch = GitHubJobDispatch(workload: native ? .macOS : nil)
+        let audit = AuditLog(root: root)
+        dispatch.audit = audit
+        defer { await audit.flush() }
         let (a, transport) = try await publicIntake(1, at: root, runners: [9])
         let (b, _) = try await publicIntake(2, at: root.appending(path: "B"), runners: [10])
         dispatch.open(a)
@@ -574,7 +577,7 @@ struct GitHubClientTests {
         defer { idle.cancel() }
         try await waitUntil { dispatch.capacity(for: 1) == 1 }
         for (intake, time) in [(a, "09:00"), (b, "08:00")] {
-            let body = #"[{"messageType":"JobAssigned","runnerRequestId":0,"jobId":"\#(UUID())","queueTime":"2026-12-20T\#(time):00Z"}]"#
+            let body = #"[{"messageType":"JobAssigned","workflowRunId":301,"runnerRequestId":0,"jobId":"\#(UUID())","queueTime":"2026-12-20T\#(time):00Z"}]"#
             let events = try JSONDecoder().decode([GitHubRunnerScaleSet.Offer].self, from: Data(body.utf8))
             try dispatch.receive(events, statistics: .init(totalAssignedJobs: 1, totalAvailableJobs: 0), pollID: UUID(), in: intake)
         }
@@ -587,7 +590,8 @@ struct GitHubClientTests {
         let data = try #require(await transport.requests.last?.httpBody)
         let jit = try JSONDecoder().decode([String: String].self, from: data)
         #expect(jit["name"] == (native ? "native-2" : second.name))
-        let started = #"[{"messageType":"JobStarted","runnerId":9,"runnerRequestId":77}]"#
+        let picked = UUID()
+        let started = #"[{"messageType":"JobStarted","workflowRunId":302,"jobId":"\#(picked)","runnerId":9,"runnerRequestId":77}]"#
         try dispatch.receive(JSONDecoder().decode([GitHubRunnerScaleSet.Offer].self, from: Data(started.utf8)),
                          statistics: .init(totalAssignedJobs: 1, totalAvailableJobs: 0), pollID: UUID(), in: a)
         let done = #"[{"messageType":"JobCompleted","runnerRequestId":77}]"#
@@ -604,6 +608,24 @@ struct GitHubClientTests {
         #expect(sent["macID"] as? String == second.mac.uuidString)
         #expect(sent["vmSlot"] as? Int == (native ? nil : 2) && sent["runnerID"] as? Int == 9)
         #expect(sent["dispatchID"] as? String == newer.id.uuidString)
+        let access = AuditEvent(actor: "local", source: "cli", mac: "manager", category: "audit", event: "audit.read", outcome: "succeeded")
+        func trace(_ query: AuditQuery) async throws -> AuditPage {
+            try await audit.answer(.list(query), administrator: false, access: access) { true }
+        }
+        let initial = try await trace(.init(dispatchID: newer.id.uuidString))
+        let actual = try #require(initial.events.first { $0.event == "dispatch.jobStarted" })
+        #expect(actual.details["scaleSetJobID"] == picked.uuidString && actual.details["demandRunID"] == "301")
+        #expect(actual.details["githubRunID"] == "302" && actual.details["demandJobID"] != picked.uuidString)
+        #expect(initial.events.contains { $0.event == "dispatch.candidate" && $0.outcome == "selected" })
+        #expect(!String(decoding: try JSONEncoder().encode(initial), as: UTF8.self).contains("one-job"))
+        let missing = try await trace(.init(githubRunID: "302", githubAttempt: 2))
+        #expect(!missing.coverage.gaps.isEmpty)
+        let job = ActionJob(id: 223, name: "Build", status: "completed", conclusion: "success", htmlUrl: nil, steps: nil, runnerId: 9)
+        for _ in 0..<2 { audit.identify([job], repository: 1, run: 302, attempt: 2) }
+        let result = try await trace(.init(githubRunID: "302", githubAttempt: 2))
+        #expect(result.events.filter { $0.details["actionsJobID"] == "223" }.count == 1)
+        #expect(result.events.contains { $0.event == "dispatch.reserved" })
+        #expect(try await trace(.init(githubRunID: "302", githubAttempt: 1)).events.isEmpty)
     }
 
     @MainActor @Test(.timeLimit(.minutes(1)), arguments: [true, false], [false, true])
