@@ -47,18 +47,18 @@ private func scaleSet(_ id: Int, _ labels: [String]) -> String {
 }
 
 @MainActor
-func publicIntake(_ id: Int, at root: URL, runners: [Int], assigned: Int = 0, labels: [String] = [],
+func publicIntake(_ id: Int, at root: URL, runners: [Int], assigned: Int = 0, labels: [String] = [], setID: Int = 1,
                   after: [GitHubTestTransport.Reply] = [], poll: (@Sendable (URLRequest) async throws -> (Data, URLResponse))? = nil)
 async throws -> (GitHubJobDispatch.Intake, GitHubTestTransport) {
     try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
     let sets = "/_apis/runtime/runnerscalesets"
     let transport = GitHubTestTransport([
         .init(path: "/actions/runner-registration", body: #"{"url":"https://example.com","token":"admin"}"#),
-        .init(path: sets, body: #"{"value":[\#(scaleSet(1, labels))]}"#),
-        .init(path: sets + "/1/sessions",
+        .init(path: sets, body: #"{"value":[\#(scaleSet(setID, labels))]}"#),
+        .init(path: sets + "/\(setID)/sessions",
               body: #"{"sessionId":"\#(UUID())","messageQueueUrl":"https://example.com/queue","messageQueueAccessToken":"queue","statistics":{"totalAssignedJobs":\#(assigned)}}"#),
     ] + runners.flatMap { runner -> [GitHubTestTransport.Reply] in
-        [.init(path: sets + "/1/generatejitconfig", body: #"{"encodedJITConfig":"one-job","runner":{"id":\#(runner)}}"#),
+        [.init(path: sets + "/\(setID)/generatejitconfig", body: #"{"encodedJITConfig":"one-job","runner":{"id":\#(runner)}}"#),
          .init(path: "/_apis/distributedtask/pools/0/agents/\(runner)", body: "")]
     } + after)
     let grant = GitHubRunnerScaleSet.Grant(repository: "owner/Project\(id)", registrationToken: "host-only")
@@ -693,21 +693,31 @@ struct GitHubClientTests {
         _ = await listener.result
     }
 
-    @MainActor @Test(.timeLimit(.minutes(1)))
-    func managerRestoresRunningSlotsAndRefreshesDemandWhenAnExitArrivesFirst() async throws {
+    @MainActor @Test(.timeLimit(.minutes(1)), arguments: [false, true])
+    func managerRestoresRunningSlotsAndRefreshesDemandWhenAnExitArrivesFirst(pickedUp: Bool) async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let (intake, transport) = try await publicIntake(1, at: root, runners: [9], assigned: 1, after: [
             .init(path: "/_apis/runtime/runnerscalesets/1", body: #"{"statistics":{"totalAssignedJobs":0}}"#)
         ])
         let slot = GitHubJobDispatch.Slot(mac: UUID(), number: 1)
-        let dispatch = GitHubJobDispatch()
+        let time = Mutex(Date())
+        let dispatch = GitHubJobDispatch(now: { time.withLock { $0 } })
         try dispatch.restore(in: root)
         dispatch.open(intake)
-        let job = try await dispatch.offer(slot, pinned: nil) { _ in }
-        let restarted = GitHubJobDispatch()
+        let job = try await dispatch.offer(slot, pinned: nil) { _ in time.withLock { $0.addTimeInterval(10) } }
+        if pickedUp {
+            let started = #"[{"messageType":"JobStarted","runnerId":9,"runnerRequestId":0}]"#
+            try dispatch.receive(JSONDecoder().decode([GitHubRunnerScaleSet.Offer].self, from: Data(started.utf8)),
+                                 statistics: .init(totalAssignedJobs: 1, totalAvailableJobs: 0), pollID: UUID(), in: intake)
+        }
+        time.withLock { $0.addTimeInterval(299) }
+        let restarted = GitHubJobDispatch(now: { time.withLock { $0 } })
         try restarted.restore(in: root)
         restarted.open(.init(set: intake.set, trace: intake.trace, authorize: { nil }))
+        #expect(restarted.plan([], for: slot.mac).withdrawn.isEmpty)
+        time.withLock { $0.addTimeInterval(1) }
+        #expect(restarted.plan([], for: slot.mac).withdrawn == (pickedUp ? [] : [job.id]))
         #expect(restarted.capacity(for: 1) == 1)
         let spare = GitHubJobDispatch.Slot(mac: UUID(), number: 2)
         let idle = Task {
@@ -723,6 +733,31 @@ struct GitHubClientTests {
         #expect(empty.capacity(for: 1) == 0)
         idle.cancel()
         _ = await idle.result
+    }
+
+    @MainActor @Test(.timeLimit(.minutes(1)))
+    func managerKeepsTheFirstPickupDeadlineForLegacyRegistrations() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (intake, _) = try await publicIntake(1, at: root, runners: [], assigned: 1)
+        let mac = UUID()
+        let id = UUID()
+        let saved = """
+        {"running":[{"mac":"\(mac)","number":1},{"id":"\(id)","repository":1,"runner":9,"completed":false}],
+         "removals":{},"scaleSets":{"1":"manager"}}
+        """
+        try Data(saved.utf8).write(to: root.appending(path: "PublicVMRunners.json"))
+        let time = Mutex(Date())
+        func restart() throws -> GitHubJobDispatch {
+            let manager = GitHubJobDispatch(now: { time.withLock { $0 } })
+            try manager.restore(in: root)
+            return manager
+        }
+        #expect(try restart().plan([], for: mac).withdrawn.isEmpty)
+        time.withLock { $0.addTimeInterval(240) }
+        try restart().open(intake)
+        time.withLock { $0.addTimeInterval(60) }
+        #expect(try restart().plan([], for: mac).withdrawn == [id])
     }
 
     @MainActor @Test(.timeLimit(.minutes(1)))
@@ -779,6 +814,149 @@ struct GitHubClientTests {
         #expect(dispatch.plan([], for: first.mac).withdrawn == [unused.id])
         #expect(!dispatch.plan([], for: second.mac).withdrawn.contains(busy.id))
         #expect(await transport.requests.filter { $0.url?.lastPathComponent == "generatejitconfig" }.count == 2)
+    }
+
+    @MainActor @Test(.timeLimit(.minutes(1)), arguments: [false, true], [false, true])
+    func managerReassignsAnUnstartedJobAfterGitHubRenewsTheAssignment(native: Bool, renewedBeforeExit: Bool) async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let set = "/_apis/runtime/runnerscalesets/1"
+        let (intake, transport) = try await publicIntake(1, at: root, runners: [], assigned: 2, after: [
+            .init(path: set + "/generatejitconfig", body: #"{"encodedJITConfig":"one","runner":{"id":9}}"#),
+            .init(path: set + "/generatejitconfig", body: #"{"encodedJITConfig":"two","runner":{"id":10}}"#),
+            .init(path: "/_apis/distributedtask/pools/0/agents/9", body: ""),
+            .init(path: set, body: #"{"statistics":{"totalAssignedJobs":\#(renewedBeforeExit ? 2 : 1)}}"#),
+            .init(path: set + "/generatejitconfig", body: #"{"encodedJITConfig":"retry","runner":{"id":11}}"#),
+            .init(path: "/_apis/distributedtask/pools/0/agents/11", body: ""),
+            .init(path: set + "/generatejitconfig", body: #"{"encodedJITConfig":"replacement","runner":{"id":12}}"#),
+            .init(path: "/_apis/distributedtask/pools/0/agents/12", body: ""),
+            .init(path: set, body: #"{"statistics":{"totalAssignedJobs":2}}"#),
+            .init(path: set + "/generatejitconfig", body: #"{"encodedJITConfig":"next","runner":{"id":13}}"#)
+        ])
+        let time = Mutex(Date())
+        let dispatch = GitHubJobDispatch(workload: native ? .simulator : nil, now: { time.withLock { $0 } })
+        dispatch.open(intake)
+        let stalled = GitHubJobDispatch.Slot(mac: UUID(), number: 1)
+        let busy = GitHubJobDispatch.Slot(mac: UUID(), number: 1)
+        let spare = GitHubJobDispatch.Slot(mac: UUID(), number: 1)
+        let first = try await offer(stalled, to: dispatch) { _ in }
+        _ = try await offer(busy, to: dispatch) { _ in }
+        var receiver: UUID?
+        func wait(_ slot: GitHubJobDispatch.Slot) -> Task<GitHubRunnerJob, any Error> {
+            Task { try await offer(slot, to: dispatch) { _ in receiver = slot.mac } }
+        }
+        let sameMac = wait(.init(mac: stalled.mac, number: 2))
+        defer { sameMac.cancel() }
+        try await waitUntil { dispatch.capacity(for: 2) == 1 }
+        let interrupted = Task {
+            let candidate = GitHubJobDispatch.Slot(mac: renewedBeforeExit ? spare.mac : UUID(), number: 2)
+            return try await offer(candidate, to: dispatch) { _ in
+                if renewedBeforeExit && !native { throw PublicRunnerControls.Paused() }
+                if renewedBeforeExit { throw CancellationError() }
+                throw HostLinkError.unexpectedReply
+            }
+        }
+        defer { interrupted.cancel() }
+        try await waitUntil { dispatch.capacity(for: 2) == 2 }
+        let otherMac = wait(spare)
+        defer { otherMac.cancel() }
+        try await waitUntil { dispatch.capacity(for: 2) == 3 }
+
+        func receive(_ body: String, assigned: Int) throws {
+            let events = try JSONDecoder().decode([GitHubRunnerScaleSet.Offer].self, from: Data(body.utf8))
+            try dispatch.receive(events, statistics: .init(totalAssignedJobs: assigned, totalAvailableJobs: 0), pollID: UUID(), in: intake)
+        }
+        try receive(#"[{"messageType":"JobStarted","runnerId":10,"runnerRequestId":0}]"#, assigned: 2)
+        time.withLock { $0.addTimeInterval(299) }
+        #expect(dispatch.plan([], for: stalled.mac).withdrawn.isEmpty)
+        let renewal = #"[{"messageType":"JobAssigned","runnerRequestId":0}]"#
+        try receive(#"[{"messageType":"JobCompleted","runnerId":0,"runnerRequestId":0}]"#, assigned: 1)
+        if renewedBeforeExit { try receive(renewal, assigned: 2) }
+        time.withLock { $0.addTimeInterval(1) }
+        try #require(dispatch.plan([], for: stalled.mac).withdrawn == [first.id])
+        #expect(dispatch.plan([], for: busy.mac).withdrawn.isEmpty)
+        #expect(dispatch.capacity(for: 2) == 3)
+        try await dispatch.finish(stalled, id: first.id, error: nil)
+        if !renewedBeforeExit { try receive(renewal, assigned: 2) }
+        try await waitUntil { receiver != nil }
+        try #require(receiver == spare.mac)
+        if renewedBeforeExit && !native {
+            await #expect(throws: PublicRunnerControls.Paused.self) { _ = try await interrupted.value }
+        } else if renewedBeforeExit {
+            await #expect(throws: CancellationError.self) { _ = try await interrupted.value }
+        } else {
+            await #expect(throws: HostLinkError.self) { _ = try await interrupted.value }
+        }
+        let job = try await otherMac.value
+        #expect(job.runnerID == 12 && job.repositoryID == 1)
+        #expect(dispatch.plan([], for: spare.mac).withdrawn.isEmpty)
+        #expect(dispatch.capacity(for: 2) == 1)
+        #expect(await transport.requests.suffix(5).map(\.httpMethod) == ["DELETE", "GET", "POST", "DELETE", "POST"])
+
+        receiver = nil
+        let last = GitHubJobDispatch.Slot(mac: UUID(), number: 1)
+        let remaining = wait(last)
+        defer { remaining.cancel() }
+        try await waitUntil { dispatch.capacity(for: 2) == 2 }
+        if renewedBeforeExit { time.withLock { $0.addTimeInterval(300) } }
+        try await dispatch.finish(spare, id: job.id, error: renewedBeforeExit ? nil : "Listener failed to launch")
+        try await waitUntil { receiver != nil }
+        #expect(receiver == last.mac)
+    }
+
+    enum ScaleSetChange: CaseIterable { case none, removed, replaced }
+
+    @MainActor @Test(.timeLimit(.minutes(1)), arguments: [false, true], ScaleSetChange.allCases)
+    func managerRestoresPickupRetriesOnlyForTheOriginalScaleSet(sameMac: Bool, change: ScaleSetChange) async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let jit = "/_apis/runtime/runnerscalesets/1/generatejitconfig"
+        let (intake, _) = try await publicIntake(1, at: root, runners: [], assigned: 2, after: [
+            .init(path: jit, body: #"{"encodedJITConfig":"one","runner":{"id":9}}"#),
+            .init(path: jit, body: #"{"encodedJITConfig":"two","runner":{"id":10}}"#),
+            .init(path: "/_apis/distributedtask/pools/0/agents/9", body: ""),
+            .init(path: "/_apis/distributedtask/pools/0/agents/10", body: "")
+        ])
+        let time = Mutex(Date())
+        let dispatch = GitHubJobDispatch(now: { time.withLock { $0 } })
+        try dispatch.restore(in: root)
+        try dispatch.updateScaleSetRegistration(for: 1, name: "manager")
+        dispatch.open(intake)
+        let mac = UUID()
+        let first = GitHubJobDispatch.Slot(mac: mac, number: 1)
+        let second = GitHubJobDispatch.Slot(mac: sameMac ? mac : UUID(), number: 2)
+        let one = try await offer(first, to: dispatch) { _ in }
+        let two = try await offer(second, to: dispatch) { _ in }
+        try dispatch.restore(in: root)
+        time.withLock { $0.addTimeInterval(300) }
+        #expect(dispatch.plan([], for: mac).withdrawn.contains(one.id))
+        #expect(dispatch.plan([], for: second.mac).withdrawn.contains(two.id))
+        try dispatch.receive([], statistics: .init(totalAssignedJobs: 0, totalAvailableJobs: 0), pollID: UUID(), in: intake)
+        try await dispatch.finish(first, id: one.id, error: nil)
+        try await dispatch.finish(second, id: two.id, error: nil)
+        if change == .removed { try dispatch.updateScaleSetRegistration(for: 1, name: nil) }
+
+        let restarted = GitHubJobDispatch()
+        try restarted.restore(in: root)
+        try restarted.updateScaleSetRegistration(for: 1, name: "manager")
+        let setID = change == .replaced ? 2 : 1
+        let (reopened, _) = try await publicIntake(1, at: root, runners: [], setID: setID, after: [11, 12].map { id in
+            .init(path: "/_apis/runtime/runnerscalesets/\(setID)/generatejitconfig", body: #"{"encodedJITConfig":"retry","runner":{"id":\#(id)}}"#)
+        })
+        restarted.open(reopened)
+        let other = UUID()
+        restarted.runnerOrder = { [mac, second.mac, other] }
+        var receivers: [UUID] = []
+        let offers = [first, second, .init(mac: other, number: 1), .init(mac: other, number: 2)].map { slot in
+            Task { try await offer(slot, to: restarted) { _ in receivers.append(slot.mac) } }
+        }
+        defer { for task in offers { task.cancel() } }
+        try await waitUntil { restarted.capacity(for: 2) == 4 }
+        for count in 1...2 {
+            try restarted.receive([], statistics: .init(totalAssignedJobs: count, totalAvailableJobs: 0), pollID: UUID(), in: reopened)
+            try await waitUntil { receivers.count == count }
+        }
+        #expect(receivers == (change == .none ? [other, other] : [mac, second.mac]))
     }
 
     @MainActor @Test(.timeLimit(.minutes(1)))
