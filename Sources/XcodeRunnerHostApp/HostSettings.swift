@@ -581,6 +581,7 @@ final class HostSettingsModel {
     private let listInstalledXcodes: @Sendable () -> [InstalledXcode]
     /// Runs the builds and tests that dashboards send to this Mac.
     let operations: RemoteOperations
+    @ObservationIgnored lazy var audit = AuditLog(root: installation.hostRoot)
     @ObservationIgnored lazy var sharedCompilerCache = SharedCompilerCache(settings: self)
     let beginActivity: RunActivity.Begin
     // Only the manager records the run in history. The submission ID survives forwarding back to this Mac.
@@ -657,7 +658,14 @@ final class HostSettingsModel {
     var vmError: String?
     var vmControls: PublicRunnerControls?
 
-    func changeVM(_ operation: PublicRunnerChange.Operation, target: PublicRunnerChange.Target) async throws {
+    func changeVM(_ operation: PublicRunnerChange.Operation, target: PublicRunnerChange.Target,
+                  requester: UUID? = nil, source: String = "app") async throws {
+        var event: AuditEvent?
+        if case .setPaused(let value) = operation {
+            event = pauseEvent(value, vm: target, requester: requester, source: source)
+        }
+        var saved = false
+        defer { recordPause(event, succeeded: saved) }
         guard publicVM?.target == target, let controls = vmControls else {
             throw HostSettingsError("The VM service changed. Refresh this Mac and try again.")
         }
@@ -668,6 +676,7 @@ final class HostSettingsModel {
         let edit = PublicRunnerChange(id: UUID(), operation: operation)
         await controls.apply(edit)
         if let message = controls.receipt?.error { throw HostSettingsError(message) }
+        saved = true
         publicVM?.details?.isPaused = controls.isPaused
         let volumes = publicVM?.details?.storage?.volumes
         publicVM?.details?.storage = controls.storage?.status(volumes: volumes)
@@ -905,7 +914,7 @@ final class HostSettingsModel {
     /// Pauses or resumes this Mac from its own window.
     func setPaused(_ isPaused: Bool) {
         do {
-            try savePaused(isPaused)
+            try savePaused(isPaused, requester: nil, source: "app")
             pauseError = nil
         } catch {
             pauseError = error.localizedDescription
@@ -914,13 +923,17 @@ final class HostSettingsModel {
 
     /// Saves whether this Mac takes new jobs, from this Mac's window or from a Mac paired with it. The service stops
     /// and starts its runner services at its next scan of them.
-    private func savePaused(_ isPaused: Bool) throws(HostSettingsError) {
+    private func savePaused(_ isPaused: Bool, requester: UUID?, source: String) throws(HostSettingsError) {
+        let event = pauseEvent(isPaused, requester: requester, source: source)
+        var saved = false
+        defer { recordPause(event, succeeded: saved) }
         guard hostState != .stopping, !hasAcceptedRestart else {
             throw HostSettingsError("\(HostPane.macName) cannot \(isPaused ? "pause" : "resume") now. Try again in a moment.")
         }
         do {
             try installation.savePaused(isPaused)
             self.isPaused = isPaused
+            saved = true
         } catch {
             throw HostSettingsError("Could not \(isPaused ? "pause" : "resume") \(HostPane.macName): \(error.localizedDescription)")
         }
@@ -1275,12 +1288,12 @@ final class HostSettingsModel {
     }
 
     /// Answers a paired Mac's request to read or change this Mac's settings, the way this Mac's window does.
-    func answer(_ request: HostSettingsRequest) async -> HostLinkReply {
+    func answer(_ request: HostSettingsRequest, requester: UUID? = nil) async -> HostLinkReply {
         do {
             switch request {
             case .read: break
             case .prepareVM(let setup): try prepareVM(setup)
-            case .changeVM(let operation, let target): try await changeVM(operation, target: target)
+            case .changeVM(let operation, let target): try await changeVM(operation, target: target, requester: requester, source: "service")
             case .configureRunner(let changes), .configureSharedRunner(let changes): try await applyPairedMacChanges(changes)
             case .saveStorage(let directory): try await savePairedMacStorage(directory)
             case .saveXcode(let developerDirectory): try saveDeveloperDirectory(developerDirectory)
@@ -1288,7 +1301,7 @@ final class HostSettingsModel {
             case .saveJobOptions(let options):
                 try saveJobOptions(options)
                 await managedMacs.distributeJobOptions()
-            case .setPaused(let isPaused): try savePaused(isPaused)
+            case .setPaused(let isPaused): try savePaused(isPaused, requester: requester, source: "service")
             case .saveRunnerLabels(let labels): try saveRunnerLabels(labels)
             case .restart:
                 guard vmControls?.activeSlots.isEmpty != false else {

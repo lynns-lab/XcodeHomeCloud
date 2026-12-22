@@ -103,6 +103,9 @@ final class PairedMacSettings {
             guard let answer = await iterator.next() else { throw CancellationError() }
             return answer
         }
+        guard publicVM?.target == target else {
+            throw HostLinkError.unreachable("The public service restarted. Check its settings.")
+        }
         if let error = receipt.error { throw HostSettingsError(error) }
         return receipt
     }
@@ -1560,7 +1563,14 @@ final class PairedMacs: MacList {
     func setPaused(_ isPaused: Bool, of id: HostPairing.ID) async {
         guard let mac = mac(id), let settings = settings[id] else { return }
         await settings.setPaused(isPaused, on: mac.name) { isPaused in
-            settings.show(try await self.requestSettings(.setPaused(isPaused), from: mac))
+            let event = self.managingHost?.pauseEvent(isPaused, mac: id)
+            do {
+                settings.show(try await self.requestSettings(.setPaused(isPaused), from: mac))
+                self.managingHost?.recordRemotePause(event)
+            } catch {
+                self.managingHost?.recordRemotePause(event, error: error)
+                throw error
+            }
         }
     }
 
@@ -1570,10 +1580,18 @@ final class PairedMacs: MacList {
 
     func changePublic(_ operation: PublicRunnerChange.Operation, target: PublicRunnerChange.Target, of id: HostPairing.ID) async throws {
         guard let settings = settings[id] else { throw HostLinkError.unreachable("The Mac is no longer paired.") }
-        if settings.report?.publicVM?.target == target, settings.publicVM == nil {
-            _ = try await relay(.changeVM(operation, target: target), to: id)
-        } else {
-            try await settings.requestPublicChange(operation, target: target)
+        var event: AuditEvent?
+        if case .setPaused(let paused) = operation { event = managingHost?.pauseEvent(paused, vm: target, mac: id) }
+        do {
+            if settings.report?.publicVM?.target == target, settings.publicVM == nil {
+                _ = try await relay(.changeVM(operation, target: target), to: id)
+            } else {
+                try await settings.requestPublicChange(operation, target: target)
+            }
+            managingHost?.recordRemotePause(event)
+        } catch {
+            managingHost?.recordRemotePause(event, error: error)
+            throw error
         }
     }
 
@@ -1952,7 +1970,8 @@ extension HostLinkRequest {
     /// it, which can take a download or a call to GitHub.
     @MainActor var replyTimeout: Duration {
         switch self {
-        case .runs, .settings(.read), .installDashboardGrant, .github(.read):
+        case .audit(.retention): PairedMacs.changeTimeout
+        case .audit(.list), .runs, .settings(.read), .installDashboardGrant, .github(.read):
             HostLink.requestTimeout
         case .releaseKeys, .repositoryEntries, .distribution, .buildArchive, .archiveChunk, .actions, .actionSummary, .settings, .syncJobOptions, .github, .nativeReport, .nativeReady, .nativePrepared, .nativeFinished, .publicRepositories, .publicVMReady, .runnerReceived, .publicVMFinished, .publicRunnerReport, .fetchPackage, .packageData, .packageEnd, .compilerCache, .signingJob, .signingFrame:
             PairedMacs.changeTimeout

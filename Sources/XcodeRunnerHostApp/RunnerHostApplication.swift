@@ -561,6 +561,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
     private var root: URL?
     private var jobImage: XcodeJobImage?
     private let logs: URL
+    private var auditMaintenance: Task<Void, Never>?
     private let githubTimeline: GitHubJobTimeline
     private let lockDescriptor: Int32
     private let executable: URL
@@ -660,6 +661,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
         settingsServer?.start()
         settings.management.start()
         settings.managedMacs.start()
+        auditMaintenance = Task { [settings] in await settings.audit.maintain() }
         jobListeners = Task {
             await settings.github.listenForJobs(timeline: githubTimeline)
         }
@@ -974,6 +976,9 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
             }
             await githubTimeline.flush()
             await settings.operations.history.flush()
+            auditMaintenance?.cancel()
+            await auditMaintenance?.value
+            await settings.audit.flush()
             stopped = true
             if restartsAfterStopping {
                 print("XcodeHomeRunner stopped for a restart.")

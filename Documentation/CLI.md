@@ -36,6 +36,21 @@ Open **Runs** on any dashboard paired to the manager, or run `xcode-runner host 
 
 The manager keeps active runs and the latest 200 completed submissions in its own run history. It records the project, scheme or workflow, submitting Mac, runner, status and timing. Logs, result bundles, environment values and command lines stay out of the shared history. Jobs still in progress when the manager restarts appear as interrupted. Local jobs and GitHub Actions have separate execution paths. When all jobs in a workflow are skipped, updated runners report `workflowSkipped: true` alongside the successful process exit in JSON. The dashboard and text report show **Skipped**.
 
+### Find a pause or resume request
+
+On the manager or a paired dashboard, search the manager's audit log. Commands use the paired manager when available. Pass `--local` to `list` or `retention` to address this Mac’s service. Update the manager, runners and dashboards together because the pairing protocol changed.
+
+```sh
+xcode-runner host audit list --since 24h --category configuration --mac mini --json
+xcode-runner host audit list --outcome refused --fields eventID,occurredAt,actor,event,reason
+```
+
+Use `--actor` for a pairing ID or name and `--mac` for the target. Filter by `--repository`, `--category`, `--event` or `--outcome`. The whole runner uses `runner.pause` and `runner.resume`. Public-only changes use `publicVM.pause` and `publicVM.resume`. A dashboard pairing identifies a Mac. Several people may use the same dashboard.
+
+`--since` includes its start time and `--until` excludes its end. Use ISO 8601 timestamps for fixed bounds or an age in seconds, minutes, hours or days. Events appear newest first in the order the manager recorded them. Repeat the filters with `--cursor` set to `nextCursor` to continue. Pages default to 100 events. Set `--limit` to request up to 1,000 per page. Check `coverage` and `warnings` before interpreting an empty result.
+
+Coverage applies to operations through the manager (`coverage.scope` is `manager`). Changes made directly on a managed runner are outside this scope. The manager records access to the log. By default it keeps events until you set a retention period. On the manager or a dashboard authorized to manage keys, `host audit retention --days 90` deletes older events and keeps the latest 90 days. The service removes expired rows on writes, at startup and hourly while running. Use `host audit retention --unlimited` to stop expiry. It cannot restore deleted events.
+
 ### Run locally
 
 Add `--local` to use Xcode on the current Mac. To reuse compiled tests, run `build-for-testing` and `test-without-building` locally with the same `--derived-data` directory. A test run removes DerivedData it created and keeps the log and result bundle.

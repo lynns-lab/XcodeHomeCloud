@@ -101,6 +101,8 @@ final class HostSettingsRequestHandler: NSObject, HostSettingsBridgeProtocol {
             guard request.updatesRunnerRegistrations, case .github = reply else { return (reply, nil) }
             let followUp: FollowUp = { await settings.github.synchronizeSavedSelection() }
             return (reply, followUp)
+        case .audit(let request):
+            return (await settings.answerAudit(request), nil)
         case .runs:
             return (.runs(await settings.operations.history.report()), nil)
         case .macs(let request):

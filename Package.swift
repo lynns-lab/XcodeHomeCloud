@@ -27,6 +27,7 @@ let package = Package(
         .package(url: "https://github.com/swiftlang/swift-subprocess.git", from: "1.0.1"),
         .package(url: "https://github.com/apple/swift-argument-parser.git", from: "1.8.2"),
         .package(url: "https://github.com/modelcontextprotocol/swift-sdk.git", exact: "0.12.1"),
+        .package(url: "https://github.com/pointfreeco/sqlite-data.git", from: "1.13.0"),
     ],
     targets: [
         .target(
@@ -118,6 +119,7 @@ let package = Package(
                 "XcodeRunnerKit", "XcodeRunnerHostSupport", "XcodeRunnerHostProtocol",
                 .product(name: "NavigationStackController", package: "NavigationStackController"),
                 .product(name: "ObservationBridge", package: "ObservationBridge"),
+                .product(name: "SQLiteData", package: "sqlite-data"),
                 .product(name: "Subprocess", package: "swift-subprocess"),
                 .product(name: "ArgumentParser", package: "swift-argument-parser"),
             ],

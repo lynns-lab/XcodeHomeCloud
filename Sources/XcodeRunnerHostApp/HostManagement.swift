@@ -397,7 +397,7 @@ final class HostManagement {
                             try await reply(self.nativeSettings(settings))
                             return
                         }
-                        let answer = await settings.answer(request)
+                        let answer = await settings.answer(request, requester: pairing.id)
                         // The change is saved, so what follows it does not depend on the reply arriving.
                         let delivery: Result<Void, any Error>
                         do { delivery = .success(try await reply(answer)) } catch { delivery = .failure(error) }
@@ -492,6 +492,11 @@ final class HostManagement {
                         do { answer = .distribution(try await settings.distribution.answer(request, from: pairing.id, settings: settings)) }
                         catch { answer = .refused(error.localizedDescription) }
                         try await reply(answer)
+                    case .audit(let request):
+                        guard role == .dashboard, let settings = await self.settings else {
+                            return try await reply(.refused("Only a dashboard can query the manager’s audit log."))
+                        }
+                        try await reply(settings.answerAudit(request, from: pairing.id))
                     case .runs:
                         guard role == .dashboard, let settings = await self.settings else {
                             try await reply(.refused("You need dashboard access to read run history."))

@@ -36,7 +36,8 @@ wait "$!" || probe_temp=
         --pool-directory "$RUNNER_TEMP/Pool" \
         ${cache[@]+"${cache[@]}"} --map-source-directory --cache-diagnostics \
         --output-directory "$RUNNER_TEMP/XcodeRunnerKit-macos" \
-        -- -parallel-testing-enabled NO -jobs 3 2>&1 | tee "$RUNNER_TEMP/test.log" &
+        -- -onlyUsePackageVersionsFromResolvedFile -skipMacroValidation \
+        -parallel-testing-enabled NO -jobs 3 2>&1 | tee "$RUNNER_TEMP/test.log" &
     wait "$!"
     echo "- macOS library and CLI tests passed in ${SECONDS}s" >> "$GITHUB_STEP_SUMMARY"
     grep -Eo '[0-9]+ hits? / [0-9]+ cacheable tasks? \([0-9]+%\)' "$RUNNER_TEMP/test.log" >> "$GITHUB_STEP_SUMMARY" || true
