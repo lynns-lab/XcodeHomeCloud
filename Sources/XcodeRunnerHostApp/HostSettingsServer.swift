@@ -57,7 +57,10 @@ final class HostSettingsRequestHandler: NSObject, HostSettingsBridgeProtocol {
             let request: Request
             do { request = try JSONDecoder().decode(Request.self, from: data) }
             catch { return reply(nil, error.localizedDescription) }
-            let source = if case .mcp = request as? HostSettingsBridgeRequest { "mcp" } else { "cli" }
+            let source: String
+            if case .mcp = request as? HostSettingsBridgeRequest { source = "mcp" }
+            else if request is HostPairingRequest { source = "service" }
+            else { source = "cli" }
             await AuditOperation.$current.withValue(.init(source: source)) {
                 var followUp: FollowUp?
                 do {

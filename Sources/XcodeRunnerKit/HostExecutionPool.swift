@@ -297,7 +297,7 @@ public struct HostExecutionPool: Sendable {
     }
 
     @discardableResult
-    func configure(
+    package func configure(
         _ update: ConfigurationUpdate, executableURL: URL = URL(filePath: "/usr/bin/xcrun"),
         hosted: Bool = false, defaultMaximum: Int? = nil,
         onSave: (Configuration?, Configuration) -> Void = { _, _ in }

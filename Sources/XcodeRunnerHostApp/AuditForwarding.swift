@@ -134,10 +134,9 @@ extension HostSettingsModel {
                                                    outstanding: remaining, unreadable: batch.unreadable)
     }
 
-    func finishReports(for mac: PairedMac, online: Bool) {
+    func finishReports(for mac: PairedMac) {
+        // Even an online runner can save a change between its last delivery and unpairing.
         let status = auditReports.removeValue(forKey: mac.id)
-        if online, let status, status.outstanding == 0, status.unreadable == 0,
-           Date.now.timeIntervalSince(status.received) < 45 { return }
         var loss = auditEvent("audit.runnerRemovedWithGap", category: "audit", mac: mac.id, outcome: "unknown")
         loss.macName = mac.name
         loss.details["lastCompleteAt"] = status?.lastComplete.map { String($0.timeIntervalSince1970) }

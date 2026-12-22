@@ -348,7 +348,7 @@ private actor AuditStore {
             if let start = bounds.since { losses = losses.where { $0.occurredAt.gte(start) } }
             if let cutoff = settings.cutoff(at: now) { losses = losses.where { $0.occurredAt.gte(cutoff) } }
             for loss in try losses.fetchAll(db) {
-                if let mac = query.mac, mac != loss.macName, UUID(uuidString: mac)?.uuidString != loss.mac { continue }
+                if let mac = query.mac, mac != loss.macName, (UUID(uuidString: mac)?.uuidString ?? mac) != loss.mac { continue }
                 if loss.event == "audit.missing" {
                     if let end = bounds.until, loss.occurredAt >= end { continue }
                     page.coverage.gaps.append("writeFailed/" + loss.mac)

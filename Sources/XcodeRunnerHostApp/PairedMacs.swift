@@ -1162,7 +1162,7 @@ final class PairedMacs: MacList {
         pairingsUnavailable = false
         guard saved != macs else { return }
         for mac in macs where !saved.contains(where: { $0.id == mac.id }) {
-            managingHost?.finishReports(for: mac, online: status(of: mac.id) == .online)
+            managingHost?.finishReports(for: mac)
             setEndpoint(nil, for: mac.id)
             forgetSettings(of: mac.id)
             if role == .dashboard { dashboardJobs.notifications?.removeAll(for: mac.id) }

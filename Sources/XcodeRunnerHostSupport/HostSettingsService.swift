@@ -233,56 +233,23 @@ package struct HostSettingsService: Sendable {
         case .storage: field = "storage"
         default: return try await apply(update, source: source)
         }
-        let destination = Result { try installation.auditDestinationKey() }
-        let start = Date()
-        var before = [String: String]()
-        var committed = [String: String]()
-        func enqueue(outcome: String, after: [String: String]) throws {
-            var details: [String: String] = [:]
-            for key in Set(before.keys).union(after.keys) where before[key] != after[key] {
-                details["before." + key] = before[key]
-                details["after." + key] = after[key]
-            }
-            guard case .success(let key) = destination else {
-                installation.reportAuditLoss(at: start, destination: "unknown")
-                throw HostSettingsError("The audit destination is unavailable.")
-            }
-            try installation.enqueue(AuditObservation(occurredAt: start, name: "configuration." + field,
-                                                      outcome: outcome, source: source, details: details),
-                                     destination: key)
-        }
-
+        var audit = LocalSettingAudit(installation, field: field, source: source)
         let result: HostSettingsUpdateResult
         do {
             result = try await apply(update, source: source) { previous, saved in
-                before = previous
-                committed = saved
+                audit.saved(previous: previous, current: saved)
             }
-        }
-        catch {
-            let failure = error
-            do { try enqueue(outcome: "failed", after: before) }
-            catch { throw HostSettingsError("\(failure.localizedDescription) Could not queue the audit report.") }
-            throw failure
-        }
-        do {
-            try enqueue(outcome: result.state == "saved" ? "succeeded" : "savedWithErrors",
-                        after: committed)
         } catch {
+            audit.failed()
+            if let warning = audit.warning { throw HostSettingsError("\(error.localizedDescription) \(warning)") }
+            throw error
+        }
+        if !result.errors.isEmpty { audit.failed() }
+        if let warning = audit.warning {
             return HostSettingsUpdateResult(scope: result.scope, state: "savedWithErrors", settings: result.settings,
-                                            errors: result.errors + ["Could not queue the audit report."])
+                                            errors: result.errors + [warning])
         }
         return result
-    }
-
-    private static func auditValues(_ pool: HostExecutionPool.Configuration?) -> [String: String] {
-        guard let pool else { return [:] }
-        let retention: String = switch pool.simulatorRetention {
-        case .idleTimeout(let minutes): String(minutes)
-        case .forever: "forever"
-        }
-        return ["maximumConcurrentJobs": String(pool.maximumConcurrentJobs), "macOSJobs": String(pool.macOSJobs ?? 0),
-                "checkJobs": String(pool.checkJobs ?? 0), "simulatorRetention": retention]
     }
 
     private func apply(
@@ -306,7 +273,7 @@ package struct HostSettingsService: Sendable {
         case .pool(let changes):
             do {
                 try await pool.configureHosted(changes) { previous, saved in
-                    onSave(Self.auditValues(previous), Self.auditValues(saved))
+                    onSave(LocalSettingAudit.auditValues(previous), LocalSettingAudit.auditValues(saved))
                 }
             }
             catch let failure as HostExecutionPool.ConfigurationCleanupFailure { errors.append(failure.localizedDescription) }
@@ -498,5 +465,58 @@ package struct HostSettingsService: Sendable {
             defaultValue: .array([]), constraints: ["uniqueItems": .bool(true)],
             choices: settings.choices.map { .init(value: .integer($0.id), label: $0.fullName) }, appliesAt: "repositorySynchronization", editable: editable
         )
+    }
+}
+
+/// Save the observation at commit time. Cleanup and refreshing settings may outlive the CLI process.
+package struct LocalSettingAudit {
+    private let installation: HostInstallation
+    private let destination: Result<String, any Error>
+    private let operation = UUID()
+    private let field: String
+    private let source: AuditObservation.Source
+    private var committed = false
+    package private(set) var warning: String?
+
+    package init(_ installation: HostInstallation, field: String, source: AuditObservation.Source = .cli) {
+        self.installation = installation
+        self.destination = Result { try installation.auditDestinationKey() }
+        self.field = field
+        self.source = source
+    }
+
+    package mutating func saved(previous: [String: String], current: [String: String]) {
+        committed = true
+        var details = [String: String]()
+        for key in Set(previous.keys).union(current.keys) where previous[key] != current[key] {
+            details["before." + key] = previous[key]
+            details["after." + key] = current[key]
+        }
+        record("configuration." + field, outcome: "succeeded", details: details)
+    }
+
+    package mutating func failed() {
+        record(committed ? "operation.afterSave" : "configuration." + field, outcome: "failed", details: [:])
+    }
+
+    private mutating func record(_ name: String, outcome: String, details: [String: String]) {
+        do {
+            guard case .success(let key) = destination else {
+                installation.reportAuditLoss(at: .now, destination: "unknown")
+                throw HostSettingsError("The audit destination is unavailable.")
+            }
+            try installation.enqueue(AuditObservation(operation: operation, name: name, outcome: outcome,
+                                                      source: source, details: details), destination: key)
+        } catch { warning = "Could not queue the audit report." }
+    }
+
+    package static func auditValues(_ pool: HostExecutionPool.Configuration?) -> [String: String] {
+        guard let pool else { return [:] }
+        let retention: String = switch pool.simulatorRetention {
+        case .idleTimeout(let minutes): String(minutes)
+        case .forever: "forever"
+        }
+        return ["maximumConcurrentJobs": String(pool.maximumConcurrentJobs), "macOSJobs": String(pool.macOSJobs ?? 0),
+                "checkJobs": String(pool.checkJobs ?? 0), "simulatorRetention": retention]
     }
 }
