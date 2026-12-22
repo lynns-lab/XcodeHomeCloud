@@ -85,7 +85,6 @@ struct CloudReleases: Codable, Sendable {
         let teams = teams
         let registered = registered
         automatic = automatic.filter { teams.contains($0.key) }
-        problems = problems.filter { teams.contains($0.key) || registered.contains($0.key) || automatic.values.contains($0.key) }
         // Permission edits and removals must not wait for private-key export prompts.
         var required = registered.subtracting(previous?.registered ?? [])
         if let certificate { required.insert(certificate) }
@@ -137,6 +136,9 @@ struct CloudReleases: Codable, Sendable {
         }
         let retained = registered.union(automatic.values)
         certificates = certificates.filter { retained.contains($0.key) }
+        problems = problems.filter { id, _ in
+            teams.contains(id) || automatic.values.contains(id) || (registered.contains(id) && certificates[id] == nil)
+        }
     }
 }
 

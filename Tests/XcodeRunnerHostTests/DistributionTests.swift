@@ -1530,7 +1530,8 @@ struct DistributionTests {
         let registration = ReleaseKey(id: UUID(), revision: UUID(), name: "New", kind: .developerID(identities[1]))
         let previous = CloudReleases(activation: .init(id: UUID(), owner: UUID()), manager: "Old",
             entries: [.init(key: key), .init(key: registration)],
-            certificates: ["old": old, "new": new], automatic: ["TEAM": "old"])
+            certificates: ["old": old, "new": new], automatic: ["TEAM": "old"],
+            problems: ["old": "Previous signing check failed."])
         let id = previous.activation.id
         try cloud.save(PropertyListEncoder().encode(previous), id: id, revision: previous.revision, replacing: nil)
         let allowed = Mutex(false)
@@ -1551,7 +1552,8 @@ struct DistributionTests {
         #expect(failed.preparedIdentity(for: "TEAM", fingerprint: "new") == nil)
         #expect(failed.automatic["TEAM"] == "old")
         allowed.withLock { $0 = true }
-        _ = try await registry.configureCloud(.restore(failed.summary), manager: "New") { nil }
+        let restored = try await registry.configureCloud(.restore(failed.summary), manager: "New") { nil }
+        #expect(restored.sync?.problems.isEmpty == true)
         _ = try await registry.answer(.remove(id: registration.id, revision: registration.revision), authorize: { [] })
         #expect(try received().preparedIdentity(for: "TEAM", fingerprint: "new")?.data == new.data)
     }
