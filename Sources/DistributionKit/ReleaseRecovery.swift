@@ -63,7 +63,7 @@ struct CloudReleases: Codable, Sendable {
 
     var keys: [ReleaseKey] { entries.map(\.key) }
 
-    private var teams: Set<String> { Set(keys.compactMap { $0.signing?.teamID }) }
+    fileprivate var teams: Set<String> { Set(keys.compactMap { $0.signing?.teamID }) }
     private var registered: Set<String> {
         Set(keys.compactMap { key in
             if case .developerID(let certificate) = key.kind { return certificate.id }
@@ -71,28 +71,33 @@ struct CloudReleases: Codable, Sendable {
         })
     }
 
+    func preparedIdentity(for team: String, fingerprint: String) -> ReleaseIdentity? {
+        guard automatic[team] == fingerprint, problems[fingerprint] == nil else { return nil }
+        return certificates[fingerprint]
+    }
+
     @concurrent mutating func updateIdentities(
-        replacing previous: Self? = nil,
+        replacing previous: Self? = nil, team: String? = nil, certificate: String? = nil,
         installed: @Sendable () throws -> [DeveloperIdentity],
-        transfer: @Sendable (String) throws -> ReleaseIdentity
+        transfer: (@Sendable (String) throws -> ReleaseIdentity)? = nil,
+        checkSigning: @Sendable (ReleaseIdentity, String) async throws -> Void
     ) async {
         let teams = teams
         let registered = registered
         automatic = automatic.filter { teams.contains($0.key) }
-        problems = problems.filter { teams.contains($0.key) || registered.contains($0.key) }
         // Permission edits and removals must not wait for private-key export prompts.
-        let changedTeams = teams.subtracting(previous?.teams ?? [])
-        let added = registered.subtracting(previous?.registered ?? [])
-        var required = added
-        var preferred: [String: String] = [:]
-        let refresh = added.isEmpty ? changedTeams : teams
+        var required = registered.subtracting(previous?.registered ?? [])
+        if let certificate { required.insert(certificate) }
+        var preferred: [String: DeveloperIdentity] = [:]
+        var refresh = teams.subtracting(previous?.teams ?? [])
+        if let team, teams.contains(team) { refresh.insert(team) }
         for team in refresh { problems[team] = nil }
         if !refresh.isEmpty {
             do {
                 let available = try installed()
                 for team in refresh.sorted() {
                     if let identity = DeveloperIdentity.preferred(for: team, in: available) {
-                        preferred[team] = identity.id
+                        preferred[team] = identity
                         required.insert(identity.id)
                     } else {
                         problems[team] = "No valid Developer ID identity for team \(team) on the manager."
@@ -103,19 +108,37 @@ struct CloudReleases: Codable, Sendable {
             }
         }
         for id in required.sorted() {
-            problems[id] = nil
             guard certificates[id] == nil else { continue }
-            do { certificates[id] = try transfer(id) }
-            catch {
+            problems[id] = nil
+            do {
+                guard let transfer else {
+                    throw HostSettingsError("Install this identity on the manager, then choose Update Signing Identities in iCloud Keychain.")
+                }
+                certificates[id] = try transfer(id)
+            } catch {
                 let message = "Identity \(id.suffix(12)) is missing from iCloud Keychain. \(error.localizedDescription)"
                 if registered.contains(id) { problems[id] = message }
-                for (team, fingerprint) in preferred where fingerprint == id { problems[team] = message }
+                for (team, identity) in preferred where identity.id == id { problems[team] = message }
             }
         }
-        // Do not discard the last recoverable identity when a renewal cannot be exported.
-        for (team, id) in preferred where certificates[id] != nil { automatic[team] = id }
+        // Keep the last working archive until its replacement signs successfully.
+        for (team, identity) in preferred {
+            guard let material = certificates[identity.id], let selector = identity.selector else { continue }
+            do {
+                try await checkSigning(material, selector)
+                automatic[team] = identity.id
+                problems[identity.id] = nil
+            } catch {
+                // A failed renewal does not invalidate a different, working certificate.
+                if automatic[team] == identity.id { problems[identity.id] = error.localizedDescription }
+                problems[team] = error.localizedDescription
+            }
+        }
         let retained = registered.union(automatic.values)
         certificates = certificates.filter { retained.contains($0.key) }
+        problems = problems.filter { id, _ in
+            teams.contains(id) || automatic.values.contains(id) || (registered.contains(id) && certificates[id] == nil)
+        }
     }
 }
 
@@ -209,10 +232,17 @@ extension ReleaseKeychain {
             }
             previous = nil
             record = CloudReleases(activation: .init(id: UUID(), owner: UUID()), manager: manager, entries: local.entries)
-            await record.updateIdentities(installed: identities, transfer: transfer)
+            for i in record.entries.indices {
+                if let item = record.entries[i].localIdentity, let team = record.entries[i].key.signing?.teamID {
+                    record.certificates[item.fingerprint] = item.archive
+                    record.automatic[team] = item.fingerprint
+                }
+                record.entries[i].localIdentity = nil
+            }
+            await record.updateIdentities(installed: identities, transfer: transfer, checkSigning: checkSigning)
         case .refresh:
             guard var active = try registry().cloud else { throw HostSettingsError("Enable iCloud Keychain first.") }
-            await active.updateIdentities(installed: identities, transfer: transfer)
+            await active.updateIdentities(installed: identities, transfer: transfer, checkSigning: checkSigning)
             _ = try await authorize()
             try Task.checkCancellation()
             guard base == generation else { throw HostSettingsError("Release keys changed. Refresh and try again.") }
@@ -259,7 +289,30 @@ extension ReleaseKeychain {
             throw failure
         }
         generation = UUID()
-        if previous != nil { try restoreIdentities(record) }
+        if previous != nil {
+            try restoreIdentities(record)
+            let restored = generation
+            let previousProblems = record.problems
+            let previousIdentities = record.automatic
+            // A restore may select a newer registered certificate. Only use received
+            // archives here. Export from the login keychain requires explicit setup.
+            await record.updateIdentities(installed: identities, checkSigning: checkSigning)
+            guard restored == generation else {
+                throw HostSettingsError("Release keys changed during the signing test. Refresh the manager’s signing identities.")
+            }
+            if record.problems != previousProblems || record.automatic != previousIdentities {
+                do {
+                    _ = try saveChanges(&record)
+                    generation = UUID()
+                } catch {
+                    throw HostSettingsError("Restored the release keychain, but could not save the signing test results. \(error.localizedDescription)")
+                }
+            }
+            let issues = record.problems.filter { record.teams.contains($0.key) }
+            if !issues.isEmpty {
+                throw HostSettingsError("Restored the release keychain. " + issues.values.sorted().joined(separator: "\n"))
+            }
+        }
         return ReleaseKeyReport(keys: record.keys, sync: record.summary)
     }
 

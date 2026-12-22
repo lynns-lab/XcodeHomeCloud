@@ -1,8 +1,100 @@
 import CryptoKit
 import Foundation
+import Security
 import Subprocess
 import XcodeRunnerHostProtocol
 import XcodeRunnerHostSupport
+
+extension ReleaseIdentity {
+    // codesign --keychain requires a file-based keychain. macOS exposes its per-tool
+    // access list through the legacy Security APIs, not the data protection keychain.
+    @concurrent func withSigningKeychain(in directory: URL, perform: @Sendable (URL) async throws -> Void) async throws {
+        func check(_ status: OSStatus, _ operation: String) throws {
+            guard status == errSecSuccess else {
+                throw HostSettingsError("Could not \(operation) the temporary signing keychain (OSStatus \(status)).")
+            }
+        }
+        try Task.checkCancellation()
+        let path = directory.appending(path: UUID().uuidString + ".keychain-db")
+        let secret = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0).base64EncodedString() }
+        var created: SecKeychain?
+        try check(secret.withCString { SecKeychainCreate(path.path, UInt32(secret.utf8.count), $0, false, nil, &created) }, "create")
+        guard let keychain = created else { throw HostSettingsError("Missing temporary signing keychain.") }
+        var failure: (any Error)?
+        do {
+            var tool: SecTrustedApplication?
+            try check(SecTrustedApplicationCreateFromPath("/usr/bin/codesign", &tool), "configure")
+            guard let tool else { throw HostSettingsError("Could not identify codesign.") }
+            var access: SecAccess?
+            try check(SecAccessCreate("XcodeHomeCloud release" as CFString, [tool] as CFArray, &access), "configure")
+            guard let access else { throw HostSettingsError("Could not restrict access to codesign.") }
+            let options: [CFString: Any] = [kSecImportExportKeychain: keychain, kSecImportExportAccess: access,
+                                            kSecImportExportPassphrase: password]
+            var items: CFArray?
+            try check(SecPKCS12Import(data as CFData, options as CFDictionary, &items), "populate")
+            try Task.checkCancellation()
+            try await perform(path)
+        } catch { failure = error }
+        // Security calls remain synchronous even after cancellation. Delete before
+        // submission and let the workspace owner clean up any remaining files.
+        let lock = SecKeychainLock(keychain)
+        do { try check(SecKeychainDelete(keychain), "delete") }
+        catch {
+            let original = failure.map { "\($0.localizedDescription) " } ?? ""
+            let extra = lock == errSecSuccess ? "" : " Lock failed (OSStatus \(lock))."
+            throw HostSettingsError(original + error.localizedDescription + extra)
+        }
+        if let failure { throw failure }
+    }
+
+    @concurrent func checkSigning(selector: String) async throws {
+        let files = FileManager.default
+        let directory = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        try files.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        var failure: (any Error)?
+        do {
+            let sample = directory.appending(path: "check")
+            try files.copyItem(at: URL(filePath: "/usr/bin/true"), to: sample)
+            try files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: sample.path)
+            try await withSigningKeychain(in: directory) { keychain in
+                try await Self.codesign(sample, selector: selector, keychain: keychain, dryRun: true)
+            }
+        } catch { failure = error }
+        do { try files.removeItem(at: directory) }
+        catch {
+            let original = failure.map { "\($0.localizedDescription) " } ?? ""
+            throw HostSettingsError(original + "Could not clean up the signing check. \(error.localizedDescription)")
+        }
+        if let failure { throw failure }
+    }
+
+    static func codesign(_ target: URL, selector: String, keychain: URL, image: Bool = false,
+                         dryRun: Bool = false, lease: Int32? = nil) async throws {
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            group.addTask {
+                try Task.checkCancellation()
+                var args = ["--force", "--keychain", keychain.path, "--sign", selector]
+                args += dryRun ? ["--dryrun", "--timestamp=none"] : ["--timestamp"]
+                if !image { args += ["--options", "runtime", "--preserve-metadata=identifier,entitlements"] }
+                var options = PlatformOptions()
+                if let lease { options.inheritRemoteOperation(lease) }
+                let result = try await Subprocess.run(.path("/usr/bin/codesign"), arguments: .init(args + [target.path]),
+                    environment: .custom(["HOME": NSHomeDirectory(), "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"]),
+                    workingDirectory: .init(keychain.deletingLastPathComponent().path), platformOptions: options,
+                    output: .discarded, error: .discarded)
+                guard result.terminationStatus.isSuccess else {
+                    throw HostSettingsError("Code signing failed on the manager (\(result.terminationStatus)). Check the Developer ID certificate chain and run Prepare and Test Signing.")
+                }
+            }
+            group.addTask {
+                try await Task.sleep(for: .seconds(90))
+                throw HostSettingsError("Code signing timed out. Run Prepare and Test Signing on the manager and check the timestamp service.")
+            }
+            defer { group.cancelAll() }
+            try await group.next()
+        }
+    }
+}
 
 package enum ReleaseSigningStep: Equatable, Sendable {
     case sign, notarize, repackage
@@ -142,7 +234,7 @@ struct ReleaseSigner {
         guard result.terminationStatus.isSuccess else { throw HostSettingsError("\(step) failed on the manager (\(result.terminationStatus)).") }
     }
 
-    func signTargets(_ product: Product) async throws {
+    func signTargets(_ product: Product, keychain: URL) async throws {
         for target in product.targets {
             if try target.resourceValues(forKeys: [.isDirectoryKey]).isDirectory == true {
                 let bundle = Bundle(url: target)
@@ -151,20 +243,20 @@ struct ReleaseSigner {
                     throw HostSettingsError("Invalid executable in the release bundle.")
                 }
             }
-            var args = ["--force", "--timestamp", "--sign", identity]
-            if !product.isDiskImage { args += ["--options", "runtime", "--preserve-metadata=identifier,entitlements"] }
-            try await run("/usr/bin/codesign", args + [target.path], step: "Code signing")
+            try await ReleaseIdentity.codesign(target, selector: identity, keychain: keychain, image: product.isDiskImage, lease: lease)
             try await run("/usr/bin/codesign", ["--verify", "--strict", target.path], step: "Signature verification")
         }
     }
 
-    func sign(_ input: URL, before: @MainActor @Sendable (ReleaseSigningStep) async throws -> Void) async throws -> URL {
+    func sign(_ input: URL, using archive: ReleaseIdentity, before: @MainActor @Sendable (ReleaseSigningStep) async throws -> Void) async throws -> URL {
         let product = try Self.unpack(input, into: root.appending(path: "product"))
         try FileManager.default.removeItem(at: input)
         let image = product.isDiskImage
         let app = product.url.pathExtension.lowercased() == "app"
         try await before(.sign)
-        try await signTargets(product)
+        try await archive.withSigningKeychain(in: root) { keychain in
+            try await signTargets(product, keychain: keychain)
+        }
 
         let zip = root.appending(path: "release.zip")
         func package() async throws {
