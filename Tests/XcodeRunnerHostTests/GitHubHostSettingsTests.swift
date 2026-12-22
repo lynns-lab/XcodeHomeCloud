@@ -1805,9 +1805,170 @@ struct GitHubHostSettingsTests {
               headers: ["ETag": "attempt"])
     }
 
-    private func workflowContents() -> GitHubTestTransport.Reply {
-        let content = Data("jobs:\n  build:\n    name: Build\n  test:\n    needs: build\n".utf8).base64EncodedString()
-        return .init(path: workflowPath, body: #"{"type":"file","encoding":"base64","content":"\#(content)"}"#)
+    private func workflowContents(_ yaml: String = "jobs:\n  build:\n    name: Build\n  test:\n    needs: build\n",
+                                  path: String? = nil) -> GitHubTestTransport.Reply {
+        let content = Data(yaml.utf8).base64EncodedString()
+        return .init(path: path ?? workflowPath, body: #"{"type":"file","encoding":"base64","content":"\#(content)"}"#)
+    }
+
+    @Test func graphConnectsTheJobsInALocalWorkflowToTheDeployment() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let run = "/repositories/1/actions/runs/42"
+        let child = "/repositories/1/contents/.github/workflows/checks.yml"
+        let workflow = """
+            jobs:
+              build:
+                name: Build
+              tests:
+                name: Tests
+                needs: build
+                uses: ./.github/workflows/checks.yml
+              sign:
+                name: Sign
+                needs: tests
+                environment: release-signing
+              publish:
+                name: Publish release
+                needs: sign
+            """
+        let checks = """
+            jobs:
+              build:
+                name: Scripts
+              checks:
+                name: Package
+                needs: build
+              lint:
+                name: Lint
+            """
+        let jobs = """
+            {"jobs":[{"id":1,"name":"Build","status":"completed"},
+                     {"id":2,"name":"Tests / Scripts","status":"completed"},
+                     {"id":3,"name":"Tests / Package","status":"completed"},
+                     {"id":4,"name":"Tests / Lint","status":"completed"},
+                     {"id":5,"name":"Sign","status":"in_progress"}]}
+            """
+        let now = ContinuousClock.now
+        let (model, transport) = try await actionsHost(at: root, refreshToken: "refresh", replies: [
+            workflowAttempt(run), .init(path: run + "/jobs", body: jobs),
+            .init(path: workflowPath, body: "", status: 401),
+            .init(path: "/login/oauth/access_token", body: #"{"access_token":"fresh"}"#),
+            workflowContents(workflow), workflowContents(checks, path: child)
+        ], now: { now })
+        guard case .actionJobs(let list, _, _, _, _, let graph?) = await model.actions(in: 1, attempt: .init(run: 42, number: nil))
+        else { throw HostLinkError.unexpectedReply }
+        #expect(graph.fileName == "ci.yml")
+        #expect(graph.reason == nil)
+        #expect(await transport.requests.last?.value(forHTTPHeaderField: "Authorization") == "Bearer fresh")
+        #expect(await transport.requests.last?.url?.query == "ref=" + String(repeating: "a", count: 40))
+        let layout = try #require(ActionJobLayout(graph: graph, jobs: list))
+        #expect(layout.columns.map { $0.map(\.id) } == [
+            [.job(1)], [.job(2), .job(4)], [.job(3)], [.job(5)], [.placeholder("publish", .notStarted)]
+        ])
+        #expect(layout.connected(to: .job(1)) == [.job(1), .job(2), .job(4)])
+        #expect(layout.connected(to: .job(3)) == [.job(2), .job(3), .job(5)])
+        let sign = try #require(layout.columns.flatMap { $0 }.first { $0.id == .job(5) })
+        #expect(sign.environment == "release-signing")
+        #expect(sign.needs == ["Tests / Package", "Tests / Lint"])
+        #expect(layout.columns.last?.first?.name == "Publish release")
+    }
+
+    @Test func reopeningAPartialGraphRetriesOnlyTheMissingCalledWorkflow() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let path = "/repositories/1/actions/runs/42/attempts/1"
+        let attempt = ActionAttempt(run: 42, number: 1)
+        let sha = String(repeating: "a", count: 40)
+        let release = ".github/workflows/release.yml"
+        let workflow = "jobs:\n  ci:\n    uses: ./.github/workflows/ci.yml\n  sign:\n    needs: ci\n"
+        var now = ContinuousClock.now
+        let (model, transport) = try await actionsHost(at: root, replies: [
+            .init(path: path, body: #"{"status":"completed","path":"\#(release)","head_sha":"\#(sha)"}"#),
+            .init(path: path + "/jobs", body: #"{"jobs":[{"id":1,"name":"ci / Build","status":"completed"},{"id":2,"name":"sign","status":"completed"}]}"#),
+            workflowContents(workflow, path: "/repositories/1/contents/" + release),
+            .init(path: workflowPath, body: "", status: 503), workflowContents()
+        ], now: { now })
+        guard case .actionJobs(let jobs, _, _, _, let stamp?, let partial?) = await model.actions(in: 1, attempt: attempt)
+        else { throw HostLinkError.unexpectedReply }
+        #expect(ActionJobLayout(graph: partial, jobs: jobs)?.unmatched.map(\.id) == [1])
+        now = now.advanced(by: .seconds(90))
+        guard case .actionJobs(_, _, _, _, stamp, let recovered?) = await model.actions(in: 1, attempt: attempt)
+        else { throw HostLinkError.unexpectedReply }
+        #expect(recovered.reason == nil)
+        #expect(recovered.jobs.first { $0.id == "ci/build" }?.jobIDs == [1])
+        #expect(await transport.requests.filter { $0.url?.path == workflowPath }.count == 2)
+    }
+
+    @Test func identicalCallerNamesLeaveTheChildUnmatched() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let path = "/repositories/1/actions/runs/42"
+        let caller = """
+            jobs:
+              first:
+                name: Tests
+                uses: ./.github/workflows/a.yml
+              second:
+                name: Tests
+                uses: ./.github/workflows/b.yml
+            """
+        let (model, transport) = try await actionsHost(at: root, replies: [
+            workflowAttempt(path),
+            .init(path: path + "/jobs", body: #"{"jobs":[{"id":1,"name":"Tests / Build","status":"completed"}]}"#),
+            workflowContents(caller)
+        ])
+        guard case .actionJobs(let jobs, _, _, _, _, let graph?) = await model.actions(in: 1, attempt: .init(run: 42, number: nil))
+        else { throw HostLinkError.unexpectedReply }
+        #expect(jobs.map(\.id) == [1])
+        #expect(graph.jobs.map(\.jobIDs) == [nil, nil])
+        #expect(await transport.requests.last?.url?.path == workflowPath)
+    }
+
+    @Test func overlappingCallerNamesResolveAfterReadingTheShorterPrefix() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let path = "/repositories/1/actions/runs/42"
+        let caller = """
+            jobs:
+              ios:
+                name: Test / iOS
+                uses: ./.github/workflows/checks.yml
+              test:
+                name: Test
+                uses: ./.github/workflows/checks.yml
+            """
+        let jobs = #"{"jobs":[{"id":1,"name":"Test / iOS / Build","status":"completed"},{"id":2,"name":"Test / Build","status":"completed"}]}"#
+        let (model, _) = try await actionsHost(at: root, replies: [
+            workflowAttempt(path), .init(path: path + "/jobs", body: jobs), workflowContents(caller),
+            workflowContents(path: "/repositories/1/contents/.github/workflows/checks.yml")
+        ])
+        guard case .actionJobs(_, _, _, _, _, let graph?) = await model.actions(in: 1, attempt: .init(run: 42, number: nil))
+        else { throw HostLinkError.unexpectedReply }
+        #expect(graph.jobs.first { $0.id == "ios/build" }?.jobIDs == [1])
+        #expect(graph.jobs.first { $0.id == "test/build" }?.jobIDs == [2])
+    }
+
+    @Test func refreshingALiveGraphKeepsAllCalledWorkflowsInTheCache() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let run = "/repositories/1/actions/runs/42"
+        let calls = 1...32
+        let workflow = "jobs:\n" + calls.map { "  test\($0):\n    uses: ./.github/workflows/test\($0).yml\n" }.joined()
+        let files = calls.map { workflowContents(path: "/repositories/1/contents/.github/workflows/test\($0).yml") }
+        let rows = calls.map { #"{"id":\#($0),"name":"test\#($0) / Build","status":"in_progress"}"# }
+        let jobs = GitHubTestTransport.Reply(path: run + "/jobs", body: #"{"jobs":[\#(rows.joined(separator: ","))]}"#)
+        var now = ContinuousClock.now
+        let (model, transport) = try await actionsHost(at: root, replies: [
+            workflowAttempt(run), jobs, workflowContents(workflow)
+        ] + files + [workflowAttempt(run), jobs], now: { now })
+        for _ in 0..<2 {
+            guard case .actionJobs(_, _, _, _, _, let graph?) = await model.actions(in: 1, attempt: .init(run: 42, number: nil))
+            else { throw HostLinkError.unexpectedReply }
+            #expect(graph.reason == nil)
+            now = now.advanced(by: .seconds(10))
+        }
+        #expect(await transport.requests.filter { $0.url?.path.contains("/contents/") == true }.count == 1 + calls.count)
     }
 
     @Test func dashboardsReadOneWorkflowPerCommitAndMatchTheLatestJobs() async throws {
@@ -2047,8 +2208,18 @@ struct GitHubHostSettingsTests {
         var file = workflowContents()
         file.beforeReply = { for await _ in pending { break } }
         let jobs = GitHubTestTransport.Reply(path: path + "/jobs", body: #"{"jobs":[]}"#)
+        let caller = """
+            jobs:
+              first:
+                uses: ./.github/workflows/ci.yml
+              second:
+                uses: ./.github/workflows/next.yml
+            """
+        let children = #"{"jobs":[{"id":1,"name":"first / Build","status":"completed"},{"id":2,"name":"second / Build","status":"queued"}]}"#
         let (model, transport) = try await actionsHost(at: root, replies: [
-            workflowAttempt(path), jobs, file, workflowAttempt(path), jobs, workflowContents()
+            workflowAttempt(path, file: ".github/workflows/caller.yml"), .init(path: path + "/jobs", body: children),
+            workflowContents(caller, path: "/repositories/1/contents/.github/workflows/caller.yml"), file,
+            workflowAttempt(path), jobs, workflowContents()
         ])
         let read = Task { await model.actions(in: 1, attempt: attempt) }
         let expected = workflowPath
@@ -2059,6 +2230,7 @@ struct GitHubHostSettingsTests {
         guard case .refused = await read.value,
               case .actionJobs(_, _, _, _, _, let graph?) = await model.actions(in: 1, attempt: attempt)
         else { throw HostLinkError.unexpectedReply }
+        #expect(await !transport.requests.contains { $0.url?.path.hasSuffix("/next.yml") == true })
         #expect(graph.jobs.map(\.id) == ["build", "test"])
         #expect(await transport.requests.filter { $0.url?.path == workflowPath }.count == 2)
     }

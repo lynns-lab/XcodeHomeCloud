@@ -230,6 +230,54 @@ struct ActionJobGraphTests {
         #expect(graph.reason != nil)
     }
 
+    @Test func anIndependentJobCannotExpandASkippedWorkflow() throws {
+        let definitions = try WorkflowJobDefinitions.read("""
+            jobs:
+              tests:
+                name: Tests
+                uses: ./.github/workflows/tests.yml
+              docs:
+                name: Tests / Docs
+            """)
+        let call = try #require(definitions.first)
+        let docs = job(1, "Tests / Docs")
+        #expect(ActionJobGraph.childJobs(for: call, in: definitions, jobs: [docs]).isEmpty)
+        #expect(ActionJobGraph.childJobs(for: call, in: [call], jobs: [docs, job(2, "Tests", skipped: true)]).isEmpty)
+        let children = try WorkflowJobDefinitions.read("jobs:\n  check:\n    name: Check")
+        #expect(!ActionJobGraph.matches(children, jobs: [job(1, "Docs")]))
+    }
+
+    @Test func duplicateNamesIdentifyTheWorkflowButNotIndividualJobs() throws {
+        let children = try WorkflowJobDefinitions.read("jobs:\n  one:\n    name: Build\n  two:\n    name: Build")
+        let jobs = [job(1, "Build"), job(2, "Build")]
+        #expect(ActionJobGraph.matches(children, jobs: jobs))
+        #expect(ActionJobGraph.resolve(definitions: children, jobs: jobs).jobs.map(\.jobIDs) == [nil, nil])
+    }
+
+    @Test func enumeratedMatrixDoesNotHideASkippedMatrixInACalledWorkflow() throws {
+        let definitions = try WorkflowJobDefinitions.read("""
+            jobs:
+              ci:
+                uses: ./.github/workflows/ci.yml
+              platforms:
+                name: ${{ matrix.os }}
+                strategy:
+                  matrix:
+                    os: [macOS, iOS]
+            """)
+        let children = try WorkflowJobDefinitions.read("""
+            jobs:
+              test:
+                strategy:
+                  matrix:
+                    os: [macOS, iOS]
+            """)
+        let call = try #require(definitions.first)
+        let jobs = [job(1, "ci / test", skipped: true), job(2, "iOS")]
+        let candidates = ActionJobGraph.childJobs(for: call, in: definitions, jobs: jobs)
+        #expect(ActionJobGraph.matches(children, jobs: candidates))
+    }
+
     @Test func omitsNamesThatCouldComeFromAReusableWorkflowMatrix() throws {
         let definitions = try WorkflowJobDefinitions.read("""
             jobs:

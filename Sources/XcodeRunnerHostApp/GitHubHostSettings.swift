@@ -52,11 +52,13 @@ final class GitHubHostSettings {
         let attempt: ActionAttempt?
     }
 
+    private typealias GraphRead = (graph: ActionJobGraph, retry: Bool)
+
     private struct CachedActions {
         let snapshot: GitHubClient.ActionSnapshot
         let checked: ContinuousClock.Instant
         let readAt = Date()
-        var dependencies: ActionJobGraph?
+        var dependencies: GraphRead?
 
         func remaining(at now: ContinuousClock.Instant, repositories: Int, attemptNumber: Int?) -> TimeInterval? {
             let interval: Int
@@ -80,7 +82,7 @@ final class GitHubHostSettings {
                 let state = attempt.contents
                 return .actionJobs(jobs, status: state.status, conclusion: state.conclusion,
                                    refreshAfter: state.status == "completed" ? nil : refreshAfter, readAt: readAt,
-                                   dependencies: dependencies)
+                                   dependencies: dependencies?.graph)
             }
         }
     }
@@ -1075,10 +1077,13 @@ final class GitHubHostSettings {
             return .refused(error.localizedDescription)
         }
         // A completed attempt stays cached indefinitely. Its workflow read can recover independently.
-        if case .jobs(let jobs, let attempt, _) = result.snapshot, result.dependencies?.jobs.isEmpty ?? true {
+        if case .jobs(let jobs, let attempt, _) = result.snapshot, result.dependencies?.retry ?? true {
             guard current() else { return .refused(GitHubError.authenticationChanged.localizedDescription) }
-            result.dependencies = await dependencies(for: jobs, attempt: attempt.contents, in: key.repository,
-                                                       accessToken: accessToken, quota: quota)
+            let update = await dependencies(for: jobs, attempt: attempt.contents, in: key.repository,
+                                            accessToken: accessToken, quota: quota)
+            if !update.graph.jobs.isEmpty || (result.dependencies?.graph.jobs.isEmpty ?? true) {
+                result.dependencies = update
+            }
             guard current() else { return .refused(GitHubError.authenticationChanged.localizedDescription) }
         }
         read.cached = result
@@ -1088,11 +1093,24 @@ final class GitHubHostSettings {
     }
 
     private func dependencies(for jobs: [ActionJob], attempt: GitHubClient.AttemptState, in repositoryID: Int,
-                              accessToken: String?, quota: GitHubClient.QueueQuota) async -> ActionJobGraph {
+                              accessToken: String?, quota: GitHubClient.QueueQuota) async -> GraphRead {
         guard let account, let file = GitHubClient.WorkflowFile(attempt: attempt) else {
-            return .unavailable("The manager couldn’t identify a workflow file in this repository at the run’s commit.")
+            return (.unavailable("The manager couldn’t identify a workflow file in this repository at the run’s commit."), false)
         }
-        let key = WorkflowKey(account: account.id, repository: repositoryID, file: file)
+        let generation = accountGeneration
+        var retry = false
+        let graph = await Self.match(jobs, file: file) { target in
+            guard !Task.isCancelled, self.accountGeneration == generation else { return .failure(.unavailable) }
+            let key = WorkflowKey(account: account.id, repository: repositoryID, file: target)
+            let result = await self.workflow(key, accessToken: target == file ? accessToken : nil, quota: quota)
+            if self.workflowReads[key]?.retryAt != nil { retry = true }
+            return result
+        }
+        return (graph, retry)
+    }
+
+    private func workflow(_ key: WorkflowKey, accessToken: String?, quota: GitHubClient.QueueQuota) async
+        -> Result<[WorkflowJobDefinition], GitHubClient.WorkflowFailure> {
         let started = queueNow()
         let read: WorkflowRead
         if let cached = workflowReads[key], cached.retryAt.map({ $0 > started }) ?? true {
@@ -1104,7 +1122,7 @@ final class GitHubHostSettings {
                     try await quota.check()
                     let definitions = try await self.authenticated(using: accessToken) { token in
                         guard self.accountGeneration == generation else { throw GitHubError.authenticationChanged }
-                        return try await self.client.workflowJobs(in: repositoryID, file: file, accessToken: token, quota: quota)
+                        return try await self.client.workflowJobs(in: key.repository, file: key.file, accessToken: token, quota: quota)
                     }
                     return .success(definitions)
                 } catch let failure as GitHubClient.WorkflowFailure {
@@ -1130,20 +1148,46 @@ final class GitHubHostSettings {
             case .success, .failure(.unsupported), .failure(.tooLarge):
                 break
             }
-            let completed = workflowReads.compactMapValues(\.lastUsed)
-            if completed.count >= 32, let oldest = completed.min(by: { $0.value < $1.value }) {
-                workflowReads[oldest.key] = nil
-            }
         }
         if workflowReads[key]?.task == read.task { workflowReads[key]?.lastUsed = queueNow() }
-        switch result {
-        case .success(let definitions): return await Self.match(definitions, to: jobs)
-        case .failure(let failure): return .unavailable(failure.rawValue)
-        }
+        return result
     }
 
-    @concurrent private static func match(_ definitions: [WorkflowJobDefinition], to jobs: [ActionJob]) async -> ActionJobGraph {
-        ActionJobGraph.resolve(definitions: definitions, jobs: jobs)
+    @concurrent private static func match(
+        _ jobs: [ActionJob], file: GitHubClient.WorkflowFile,
+        read: @MainActor @Sendable (GitHubClient.WorkflowFile) async -> Result<[WorkflowJobDefinition], GitHubClient.WorkflowFailure>
+    ) async -> ActionJobGraph {
+        var definitions: [WorkflowJobDefinition]
+        switch await read(file) {
+        case .success(let root): definitions = root
+        case .failure(let failure): return .unavailable(failure.rawValue)
+        }
+
+        // Each expansion consumes a unique caller prefix from a reported job.
+        var expanded = Set<String>()
+        var index = 0
+        while index < definitions.count {
+            let call = definitions[index]
+            guard let path = call.localWorkflow, case .none = call.matrix, !call.displayName.contains("${{"),
+                  let child = GitHubClient.WorkflowFile(path: path, sha: file.sha),
+                  !expanded.contains(call.displayName) else {
+                index += 1
+                continue
+            }
+            let candidates = ActionJobGraph.childJobs(for: call, in: definitions, jobs: jobs)
+            guard !candidates.isEmpty, expanded.insert(call.displayName).inserted,
+                  case .success(let children) = await read(child),
+                  ActionJobGraph.matches(children, jobs: candidates) else {
+                index += 1
+                continue
+            }
+            WorkflowJobDefinitions.expand(&definitions, at: index, with: children)
+            // Concrete children can rule out a match that was ambiguous with a shorter caller prefix.
+            index = 0
+        }
+        var graph = ActionJobGraph.resolve(definitions: definitions, jobs: jobs)
+        graph.fileName = String(file.path.dropFirst(".github/workflows/".count))
+        return graph
     }
 
     private func clearActionReads(where matches: (Int) -> Bool = { _ in true }) {
@@ -1164,11 +1208,24 @@ final class GitHubHostSettings {
     private func trimActionJobs(keeping current: ActionKey) {
         // Keep one run list per selected repository and at most 30 recently checked attempts across all dashboards.
         let jobs = actionReads.filter { $0.key.attempt != nil && $0.value.cached != nil }
-        guard jobs.count > 30 else { return }
-        let idle = jobs.filter { $0.key != current && $0.value.task == nil && $0.value.summary == nil }
-            .compactMapValues { $0.cached?.checked }
-        for entry in idle.sorted(by: { $0.value < $1.value }).prefix(jobs.count - 30) {
-            actionReads[entry.key] = nil
+        if jobs.count > 30 {
+            let idle = jobs.filter { $0.key != current && $0.value.task == nil && $0.value.summary == nil }
+                .compactMapValues { $0.cached?.checked }
+            for entry in idle.sorted(by: { $0.value < $1.value }).prefix(jobs.count - 30) {
+                actionReads[entry.key] = nil
+            }
+        }
+
+        // A single live graph can span more files than the idle cache holds.
+        guard workflowReads.count > 32 else { return }
+        let liveCommits = Set(actionReads.values.compactMap { read -> String? in
+            guard let cached = read.cached, case .jobs(_, let attempt, _) = cached.snapshot,
+                  attempt.contents.status != "completed" || cached.dependencies?.retry == true else { return nil }
+            return attempt.contents.headSha
+        })
+        let idle = workflowReads.filter { !liveCommits.contains($0.key.file.sha) }.compactMapValues(\.lastUsed)
+        for entry in idle.sorted(by: { $0.value < $1.value }).prefix(max(0, idle.count - 32)) {
+            workflowReads[entry.key] = nil
         }
     }
 

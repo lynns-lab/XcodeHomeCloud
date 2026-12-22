@@ -23,26 +23,125 @@ struct ActionJobGraphView: View {
     let layout: ActionJobLayout
     let details: ActionDetails
     let macs: [ActionRunner]
+    let workflow: String?
+    let event: String
+    @State private var viewport = ActionJobLayout.Viewport()
+
+    var body: some View {
+        GraphSurface(canvas: JobCanvas(layout: layout, details: details, macs: macs, viewport: $viewport))
+            .frame(maxWidth: .infinity)
+            .frame(height: viewport.height)
+            .onGeometryChange(for: CGFloat.self, of: { $0.size.width }) { viewport.width = $0 }
+            .overlay(alignment: .topLeading) {
+                VStack(alignment: .leading, spacing: 2) {
+                    if let workflow { Text(workflow).font(.headline) }
+                    Text("on: \(event)").font(.caption).foregroundStyle(.secondary)
+                }
+                .lineLimit(1)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2)
+                .background(.background, in: .rect(cornerRadius: 6))
+                .allowsHitTesting(false)
+            }
+            .overlay(alignment: .bottomTrailing) {
+                HStack(spacing: 8) {
+                    Button("Fit to Window", systemImage: "viewfinder") { viewport.fit() }
+                        .help("Fit to Window")
+                        .disabled(viewport.isFitted)
+                    ControlGroup {
+                        Button("Zoom Out", systemImage: "minus") { viewport.zoom(to: viewport.scale - 0.25) }
+                            .help("Zoom Out")
+                            .disabled(viewport.scale == viewport.minimumScale)
+                        Button("Zoom In", systemImage: "plus") { viewport.zoom(to: viewport.scale + 0.25) }
+                            .help("Zoom In")
+                            .disabled(viewport.scale == 1)
+                    }
+                    .fixedSize()
+                }
+                .buttonStyle(.bordered)
+                .labelStyle(.iconOnly)
+                .padding(6)
+            }
+    }
+}
+
+/// Keep wheel events local to the diagram, including events over a job button.
+private struct GraphSurface: NSViewRepresentable {
+    let canvas: JobCanvas
+
+    final class Host: NSHostingView<JobCanvas> {
+        override func scrollWheel(with event: NSEvent) {
+            let point = convert(event.locationInWindow, from: nil)
+            let delta = event.scrollingDeltaY * (event.hasPreciseScrollingDeltas ? 1 : 25)
+            rootView.viewport.zoom(to: rootView.viewport.scale + delta / 100, at: point)
+        }
+    }
+
+    func makeNSView(context: Context) -> Host {
+        let host = Host(rootView: canvas)
+        host.sizingOptions = []
+        host.clipsToBounds = true
+        return host
+    }
+
+    func updateNSView(_ host: Host, context: Context) {
+        host.rootView = canvas
+    }
+}
+
+private struct JobCanvas: View {
+    let layout: ActionJobLayout
+    let details: ActionDetails
+    let macs: [ActionRunner]
+    @Binding var viewport: ActionJobLayout.Viewport
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @FocusState private var focus: Target?
     @State private var hovered: Target?
-    @State private var frames: [Target: CGRect] = [:]
+    @GestureState private var translation: CGSize = .zero
+    @GestureState private var pinch: MagnifyGesture.Value?
 
-    private let width: CGFloat = 204
-    private let gap: CGFloat = 48
+    private let width: CGFloat = 260
+    private let gap: CGFloat = 56
+    private let portY: CGFloat = 23
+
+    private var display: ActionJobLayout.Viewport {
+        var result = viewport
+        if let pinch { result.zoom(to: result.scale * pinch.magnification, at: pinch.startLocation) }
+        result.pan(by: translation)
+        return result
+    }
 
     var body: some View {
-        ScrollViewReader { proxy in
-            ScrollView(.horizontal) {
-                graph.padding(.bottom)
-            }
-            .defaultScrollAnchor(.topLeading, for: .alignment)
-            .onChange(of: details.graphSelection, initial: true) { _, selection in
-                if let selection { proxy.scrollTo(Target.job(selection.jobID)) }
-            }
-            .onChange(of: focus) {
-                if let focus { proxy.scrollTo(focus) }
-            }
+        let transform = display
+        GeometryReader { geometry in
+            graph
+                .fixedSize()
+                .onGeometryChange(for: CGSize.self, of: { $0.size }) { viewport.content = $0 }
+                .scaleEffect(transform.scale, anchor: .topLeading)
+                .offset(x: transform.origin.x, y: transform.origin.y)
+                .frame(width: geometry.size.width, height: geometry.size.height, alignment: .topLeading)
+                .contentShape(.rect)
+                .clipped()
+                .pointerStyle(translation == .zero ? .grabIdle : .grabActive)
+                .highPriorityGesture(DragGesture(minimumDistance: 5)
+                    .updating($translation) { value, state, _ in state = value.translation }
+                    .onEnded { viewport.pan(by: $0.translation) })
+                .simultaneousGesture(MagnifyGesture()
+                    .updating($pinch) { value, state, _ in state = value }
+                    .onEnded { viewport.zoom(to: viewport.scale * $0.magnification, at: $0.startLocation) })
+                .focusable()
+                .onMoveCommand { direction in
+                    switch direction {
+                    case .left: viewport.pan(by: CGSize(width: 100, height: 0))
+                    case .right: viewport.pan(by: CGSize(width: -100, height: 0))
+                    case .up: viewport.pan(by: CGSize(width: 0, height: 30))
+                    case .down: viewport.pan(by: CGSize(width: 0, height: -30))
+                    @unknown default: break
+                    }
+                }
+                .onChange(of: focus) {
+                    if let focus, let frame = viewport.frames[focus] { viewport.reveal(frame) }
+                }
         }
     }
 
@@ -51,12 +150,12 @@ struct ActionJobGraphView: View {
         return VStack(alignment: .leading, spacing: 18) {
             HStack(alignment: .top, spacing: gap) {
                 ForEach(layout.columns.enumerated(), id: \.offset) { _, column in
-                    VStack(spacing: 12) {
+                    VStack(spacing: 32) {
                         ForEach(column) { box in
                             group(box)
                                 .onHover { hover(box.id, inside: $0) }
                                 .onDisappear { hover(box.id, inside: false) }
-                                .opacity(highlighted?.contains(box.id) == false ? 0.4 : 1)
+                                .opacity(highlighted?.contains(box.id) == false ? 0.5 : 1)
                         }
                     }
                     .frame(width: width)
@@ -64,34 +163,41 @@ struct ActionJobGraphView: View {
             }
             if !layout.unmatched.isEmpty {
                 Text("Other").font(.headline).foregroundStyle(.secondary)
-                VStack(spacing: 12) {
+                VStack(spacing: 32) {
                     ForEach(layout.unmatched) { job in
                         let id = Target.job(job.id)
                         jobButton(job, in: id, needs: [])
                             .onHover { hover(id, inside: $0) }
-                            .opacity(highlighted?.contains(id) == false ? 0.4 : 1)
+                            .onDisappear { hover(id, inside: false) }
+                            .opacity(highlighted?.contains(id) == false ? 0.5 : 1)
                     }
                 }
             }
         }
-        .padding(.top, 24)
-        .backgroundPreferenceValue(JobAnchors.self) { anchors in
+        .padding(.vertical, 32)
+        .overlayPreferenceValue(JobAnchors.self) { anchors in
             GeometryReader { geometry in
                 let bounds = anchors.mapValues { geometry[$0] }
                 Canvas { context, _ in
-                    for (index, edge) in layout.edges.enumerated() {
-                        guard let from = bounds[edge.from], let to = bounds[edge.to] else { continue }
-                        let active = hovered.map(edge.touches) ?? false
-                        let color = active ? Color.accentColor : Color.secondary.opacity(hovered == nil ? 0.75 : 0.2)
-                        draw(in: &context, from: from, to: to, lane: CGFloat(index % 3) * 5 + 5,
-                             color: color, lineWidth: active ? 2.5 : 1.5)
-                    }
+                    drawConnections(in: &context, frames: bounds)
                 }
                 .accessibilityHidden(true)
                 .allowsHitTesting(false)
-                .onChange(of: bounds, initial: true) { frames = bounds }
+                .onChange(of: bounds, initial: true) { viewport.frames = bounds }
+                .onChange(of: visibleSelection(in: bounds)) { _, selection in
+                    if let selection, let frame = bounds[.job(selection.jobID)], !viewport.isFitted {
+                        viewport.reveal(frame)
+                    }
+                }
             }
         }
+    }
+
+    // Wait for the selected row in its current group. Reflowing another group must not pan the graph.
+    private func visibleSelection(in bounds: [Target: CGRect]) -> ActionDetails.GraphSelection? {
+        guard let selection = details.graphSelection, bounds[.job(selection.jobID)] != nil else { return nil }
+        if let matrix = selection.matrixID, bounds[.matrix(matrix)] == nil { return nil }
+        return selection
     }
 
     private func hover(_ id: Target, inside: Bool) {
@@ -101,18 +207,13 @@ struct ActionJobGraphView: View {
 
     @ViewBuilder private func group(_ box: ActionJobLayout.Box) -> some View {
         switch box.id {
-        case .placeholder(let name, let state):
+        case .placeholder(let id, let state):
+            let name = box.name ?? id
             jobBox(box.id, in: box.id, selected: false, needs: box.needs) {
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack(spacing: 6) {
-                        Image(systemName: state == .notStarted ? "circle.dashed" : "questionmark.diamond")
-                            .accessibilityHidden(true)
-                        Text(name).font(.headline).truncationMode(.middle)
-                    }
-                    if state == .notStarted { Text("Not started").font(.caption) }
-                }
-                .lineLimit(1)
-                .foregroundStyle(.secondary)
+                Label(name, systemImage: state == .notStarted ? "circle" : "questionmark.diamond")
+                    .font(.headline).lineLimit(1)
+                    .foregroundStyle(.secondary)
+                    .accessibilityLabel(state == .notStarted ? "\(name), not started" : name)
             }
             .help(name)
         case .matrix(let name):
@@ -127,7 +228,7 @@ struct ActionJobGraphView: View {
                 } label: {
                     VStack(alignment: .leading, spacing: 4) {
                         HStack(spacing: 6) {
-                            box.statusJob?.actionStatus.labelStyle(.iconOnly)
+                            if let job = box.statusJob { status(job) }
                             Text(name).font(.headline).lineLimit(1).truncationMode(.middle)
                             Text("(\(box.jobs.count))").foregroundStyle(.secondary).fixedSize()
                             Spacer(minLength: 0)
@@ -142,32 +243,51 @@ struct ActionJobGraphView: View {
                 .accessibilityHint(expanded ? "Collapse jobs." : "Expand jobs.")
                 if expanded {
                     ForEach(box.jobs) { job in
-                        jobButton(job, in: box.id, needs: box.needs)
+                        jobButton(job, in: box.id, needs: box.needs, environment: box.environment)
                     }
                 }
             }
         case .job:
             if let job = box.jobs.first {
-                jobButton(job, in: box.id, needs: box.needs)
+                jobButton(job, in: box.id, needs: box.needs, environment: box.environment)
             }
         }
     }
 
-    private func jobButton(_ job: ActionJob, in group: Target, needs: [String]) -> some View {
+    @ViewBuilder private func status(_ job: ActionJob) -> some View {
+        if job.state == .running {
+            Label(job.actionStatus.title, systemImage: "record.circle")
+                .labelStyle(.iconOnly).foregroundStyle(.orange)
+        } else {
+            job.actionStatus.labelStyle(.iconOnly)
+        }
+    }
+
+    private func jobButton(_ job: ActionJob, in group: Target, needs: [String], environment: String? = nil) -> some View {
         jobBox(.job(job.id), in: group, selected: job.id == details.selectedJobID, needs: needs) {
             details.activate(.job(job.id))
         } label: {
-            VStack(alignment: .leading, spacing: 4) {
+            VStack(alignment: .leading, spacing: 7) {
                 HStack(spacing: 6) {
-                    job.actionStatus.labelStyle(.iconOnly).accessibilityHidden(true)
-                    Text(job.name).font(.headline).truncationMode(.middle)
+                    status(job).accessibilityHidden(true)
+                    Text(job.name).font(.headline).truncationMode(job.name.contains(" / ") ? .middle : .tail)
                         .accessibilityLabel("\(job.name), \(job.actionStatus.title)")
+                    Spacer(minLength: 0)
+                    ActionDuration(progress: job).font(.callout).foregroundStyle(.secondary).fixedSize()
                 }
-                HStack(spacing: 8) {
-                    ActionDuration(progress: job).layoutPriority(1)
-                    if let runner = job.runnerName, let mac = ActionRunner.mac(for: runner, in: macs) {
-                        Text(mac).foregroundStyle(.secondary).font(.caption).truncationMode(.middle)
-                            .accessibilityLabel("Runner \(mac)")
+                .frame(minHeight: 20)
+                if let runner = job.runnerName, let mac = ActionRunner.mac(for: runner, in: macs) {
+                    Text(mac).foregroundStyle(.secondary).font(.caption).truncationMode(.middle)
+                        .accessibilityLabel("Runner \(mac)")
+                }
+                if job.state == .running {
+                    if let environment {
+                        Text("Deploying to \(environment)").font(.callout).foregroundStyle(.secondary)
+                    } else if let step = job.steps?.first(where: { $0.state == .running }) {
+                        Text(step.name).font(.callout).foregroundStyle(.secondary)
+                    }
+                    if let steps = job.steps, !steps.isEmpty {
+                        JobStepProgress(steps: steps)
                     }
                 }
             }
@@ -179,26 +299,28 @@ struct ActionJobGraphView: View {
 
     private func jobBox<Label: View>(_ id: Target, in group: Target, selected: Bool, needs: [String],
                                      action: (() -> Void)? = nil, @ViewBuilder label: () -> Label) -> some View {
-        let shape = RoundedRectangle(cornerRadius: 9)
+        let shape = RoundedRectangle(cornerRadius: 6)
         let value = id.accessibilityValue(needs: needs)
         let content = label()
-            .padding(.horizontal, 10)
-            .padding(.vertical, 8)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 13)
             .frame(width: width, alignment: .leading)
-            .frame(minHeight: 54)
+            .frame(minHeight: portY * 2)
             .background {
-                shape.fill(.background)
+                shape.fill(Color(nsColor: .controlBackgroundColor))
                 if selected { shape.fill(Color.accentColor.opacity(0.12)) }
             }
             .overlay {
-                shape.strokeBorder(selected || hovered == group ? Color.accentColor : .secondary.opacity(0.45),
-                                   style: StrokeStyle(lineWidth: selected ? 2 : 1, dash: action == nil ? [5, 3] : []))
+                shape.strokeBorder(selected ? Color.accentColor : .secondary.opacity(hovered == group ? 0.7 : 0.35),
+                                   lineWidth: selected ? 2 : 1)
             }
             .contentShape(shape)
             .accessibilityElement(children: .combine)
         return Group {
             if let action {
-                Button(action: action) { content }.buttonStyle(.plain)
+                Button(action: action) { content }
+                    .buttonStyle(.plain)
+                    .pointerStyle(translation == .zero ? .link : .grabActive)
             } else {
                 content
             }
@@ -211,7 +333,7 @@ struct ActionJobGraphView: View {
             return .handled
         }
         .onMoveCommand { direction in
-            if let next = layout.neighbor(of: id, in: group, moving: direction, frames: frames) { focus = next }
+            if let next = layout.neighbor(of: id, in: group, moving: direction, frames: viewport.frames) { focus = next }
         }
         .accessibilityAddTraits(selected ? .isSelected : [])
         .accessibilityValue(value, isEnabled: !value.isEmpty)
@@ -219,33 +341,89 @@ struct ActionJobGraphView: View {
         .id(id)
     }
 
-    private func draw(in context: inout GraphicsContext, from: CGRect, to: CGRect, lane: CGFloat,
-                      color: Color, lineWidth: CGFloat) {
-        let start = CGPoint(x: from.maxX, y: from.midY)
-        let end = CGPoint(x: to.minX, y: to.midY)
-        var path = Path()
-        path.move(to: start)
-        if end.x - start.x > width {
-            // Leave and enter through the gutters. Only the horizontal segment crosses other columns.
-            let left = start.x + gap / 2
-            let right = end.x - gap / 2
-            path.addCurve(to: CGPoint(x: left, y: lane + 12),
-                          control1: CGPoint(x: left, y: start.y), control2: CGPoint(x: left, y: start.y))
-            path.addQuadCurve(to: CGPoint(x: left + 12, y: lane), control: CGPoint(x: left, y: lane))
-            path.addLine(to: CGPoint(x: right - 12, y: lane))
-            path.addQuadCurve(to: CGPoint(x: right, y: lane + 12), control: CGPoint(x: right, y: lane))
-            path.addCurve(to: end, control1: CGPoint(x: right, y: end.y), control2: CGPoint(x: right, y: end.y))
-        } else {
-            path.addCurve(to: end, control1: CGPoint(x: start.x + gap / 2, y: start.y),
-                          control2: CGPoint(x: end.x - gap / 2, y: end.y))
+    private func drawConnections(in context: inout GraphicsContext, frames: [Target: CGRect]) {
+        // Clip the strokes at card borders while keeping the ports centered on them.
+        var cards = Path()
+        cards.addRects(Array(frames.values))
+        var background = context
+        background.clip(to: cards, options: .inverse)
+        // Keep branches from different rows separate when their vertical segments overlap.
+        var lanes: [Target: CGFloat] = [:]
+        for column in layout.columns {
+            let spacing = min(8, (gap - 24) / CGFloat(column.count))
+            for (row, box) in column.enumerated() {
+                lanes[box.id] = (CGFloat(row) - CGFloat(column.count - 1) / 2) * spacing
+            }
         }
-        context.stroke(path, with: .color(color), lineWidth: lineWidth)
-        var arrow = Path()
-        arrow.move(to: end)
-        arrow.addLine(to: CGPoint(x: end.x - 7, y: end.y - 4))
-        arrow.addLine(to: CGPoint(x: end.x - 7, y: end.y + 4))
-        arrow.closeSubpath()
-        context.fill(arrow, with: .color(color))
+        var routes: [Target: Int] = [:]
+        for edge in layout.edges where routes[edge.from] == nil {
+            if let from = frames[edge.from], let to = frames[edge.to], to.minX - from.maxX > width {
+                routes[edge.from] = routes.count
+            }
+        }
+        let spacing = min(6, 20 / CGFloat(max(1, routes.count)))
+        for active in [false, true] {
+            var lines = Path()
+            var ports = Path()
+            var dots = Path()
+            for edge in layout.edges where (hovered.map(edge.touches) ?? false) == active {
+                guard let from = frames[edge.from], let to = frames[edge.to] else { continue }
+                let start = CGPoint(x: from.maxX, y: from.minY + portY)
+                let end = CGPoint(x: to.minX, y: to.minY + portY)
+                let route = routes[edge.from].map { 6 + CGFloat($0) * spacing }
+                connect(from: start, to: end, lane: lanes[edge.from] ?? 0, route: route, in: &lines)
+                for point in [start, end] {
+                    let rect = CGRect(x: point.x - 7, y: point.y - 7, width: 14, height: 14)
+                    ports.addEllipse(in: rect)
+                    dots.addEllipse(in: rect.insetBy(dx: 3, dy: 3))
+                }
+            }
+            let color = active ? Color.accentColor : Color.secondary.opacity(hovered == nil ? 0.6 : 0.35)
+            background.stroke(lines, with: .color(color), lineWidth: active ? 3 : 2)
+            context.fill(ports, with: .color(Color(nsColor: .controlBackgroundColor)))
+            context.fill(dots, with: .color(color))
+        }
+    }
+
+    private func connect(from start: CGPoint, to end: CGPoint, lane: CGFloat, route: CGFloat?, in path: inout Path) {
+        path.move(to: start)
+        if let route, end.x - start.x > width {
+            // Separate a direct dependency from a chain through the intervening cards.
+            let left = CGPoint(x: start.x + gap / 2, y: route)
+            let right = CGPoint(x: end.x - gap / 2, y: route)
+            let exit = CGPoint(x: right.x, y: end.y)
+            path.addArc(tangent1End: CGPoint(x: left.x, y: start.y), tangent2End: left, radius: 14)
+            path.addArc(tangent1End: left, tangent2End: right, radius: 14)
+            path.addArc(tangent1End: right, tangent2End: exit, radius: 14)
+            path.addArc(tangent1End: exit, tangent2End: end, radius: 14)
+        } else if start.y != end.y {
+            let radius = min(24, gap / 2 - abs(lane), abs(end.y - start.y) / 2)
+            let bend = CGPoint(x: end.x - gap / 2 + lane, y: end.y)
+            path.addArc(tangent1End: CGPoint(x: bend.x, y: start.y), tangent2End: bend, radius: radius)
+            path.addArc(tangent1End: bend, tangent2End: end, radius: radius)
+        }
+        path.addLine(to: end)
+    }
+}
+
+private struct JobStepProgress: View {
+    let steps: [ActionJob.Step]
+
+    var body: some View {
+        let completed = steps.count { $0.status == "completed" }
+        Canvas { context, size in
+            let stride = size.width / CGFloat(steps.count)
+            for (index, step) in steps.enumerated() {
+                let rect = CGRect(x: CGFloat(index) * stride, y: 0, width: stride, height: size.height)
+                    .insetBy(dx: min(1, stride / 8), dy: 0)
+                let color = step.status == "completed" ? Color.accentColor : Color.secondary.opacity(0.2)
+                context.fill(Path(rect), with: .color(color))
+            }
+        }
+        .frame(height: 5)
+        .clipShape(.capsule)
+        .accessibilityLabel("Step progress")
+        .accessibilityValue("\(completed) of \(steps.count) steps complete")
     }
 }
 

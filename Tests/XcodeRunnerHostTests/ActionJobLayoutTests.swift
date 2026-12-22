@@ -12,6 +12,98 @@ struct ActionJobLayoutTests {
         ActionJobGraph(jobs: jobs, reason: nil)
     }
 
+    @Test func zoomKeepsThePointUnderThePointerEvenAtTheLimits() {
+        var viewport = ActionJobLayout.Viewport()
+        viewport.width = 548
+        viewport.content = CGSize(width: 2000, height: 300)
+        #expect(viewport.scale == 0.25)
+        let fitted = viewport.origin
+        viewport.pan(by: CGSize(width: -25, height: 10))
+        let pointer = CGPoint(x: viewport.origin.x + 200, y: viewport.origin.y + 50)
+        viewport.zoom(to: 1.5, at: pointer)
+        #expect(viewport.scale == 1)
+        #expect(viewport.origin == CGPoint(x: pointer.x - 800, y: pointer.y - 200))
+        viewport.zoom(to: 0, at: pointer)
+        #expect(viewport.scale == 0.25)
+        #expect(viewport.origin == CGPoint(x: pointer.x - 200, y: pointer.y - 50))
+        #expect(!viewport.isFitted)
+        viewport.fit()
+        #expect(viewport.origin == fitted)
+        #expect(viewport.isFitted)
+    }
+
+    @Test func fittingRecoveredDependenciesBringsAPannedGraphBackIntoView() {
+        var viewport = ActionJobLayout.Viewport()
+        viewport.content = CGSize(width: 600, height: 2000)
+        viewport.width = 548
+        viewport.zoom(to: 1)
+        viewport.pan(by: CGSize(width: 0, height: -1200))
+        viewport.content = CGSize(width: 2000, height: 160)
+        #expect(viewport.isFitted)
+        #expect(viewport.scale == 0.25)
+    }
+
+    @Test func zoomingBelowAWideWorkflowKeepsItsBottomEdgeInView() {
+        var viewport = ActionJobLayout.Viewport()
+        viewport.content = CGSize(width: 3000, height: 160)
+        viewport.width = 798
+        let bottom = viewport.origin.y + viewport.content.height * viewport.scale
+        viewport.zoom(to: 1, at: CGPoint(x: 350, y: 200))
+        #expect(viewport.origin.y + viewport.content.height * viewport.scale == bottom)
+    }
+
+    @Test func zoomingIntoEmptySpaceBetweenBranchesRetainsAVisibleJob() {
+        var viewport = ActionJobLayout.Viewport()
+        viewport.content = CGSize(width: 3104, height: 188)
+        viewport.width = 680
+        viewport.frames = [
+            .job(1): CGRect(x: 0, y: 110, width: 260, height: 46),
+            .job(2): CGRect(x: 1264, y: 32, width: 260, height: 46)
+        ]
+        viewport.zoom(to: 1, at: CGPoint(x: 310, y: 200))
+        let visible = CGRect(origin: .zero, size: CGSize(width: viewport.width, height: viewport.height))
+        #expect(viewport.frames.values.contains {
+            visible.contains($0.offsetBy(dx: viewport.origin.x, dy: viewport.origin.y))
+        })
+    }
+
+    @Test func fitFollowsResizesAndMatrixExpansionUntilManualZoom() {
+        var viewport = ActionJobLayout.Viewport()
+        viewport.content = CGSize(width: 1000, height: 120)
+        viewport.width = 1200
+        #expect(viewport.scale == 1)
+        viewport.width = 548
+        #expect(viewport.scale == 0.5)
+        viewport.zoom(to: viewport.scale + 0.25)
+        viewport.content.height = 2100
+        #expect(viewport.scale == 0.75)
+        #expect(viewport.offset == .zero)
+        viewport.fit()
+        #expect(viewport.height == 600)
+        #expect(viewport.scale == 0.25)
+    }
+
+    @Test func selectingAnOffscreenJobRevealsItWithoutResettingZoom() {
+        var viewport = ActionJobLayout.Viewport()
+        viewport.content = CGSize(width: 2000, height: 1200)
+        viewport.width = 548
+        viewport.zoom(to: 0.5)
+        let job = CGRect(x: 1700, y: 1100, width: 260, height: 46)
+        viewport.reveal(job)
+        #expect(viewport.scale == 0.5)
+        #expect(viewport.origin.x + job.maxX * viewport.scale == 524)
+        #expect(viewport.origin.y + job.maxY * viewport.scale == 562)
+        let offset = viewport.offset
+        viewport.reveal(job)
+        #expect(viewport.offset == offset)
+        viewport.zoom(to: viewport.scale - 0.25)
+        let visible = job.applying(CGAffineTransform(scaleX: viewport.scale, y: viewport.scale))
+            .offsetBy(dx: viewport.origin.x, dy: viewport.origin.y)
+        #expect(CGRect(x: 0, y: 0, width: viewport.width, height: viewport.height).contains(visible))
+        viewport.reveal(CGRect(x: 0, y: 0, width: 260, height: 46))
+        #expect(viewport.offset == .zero)
+    }
+
     @Test func keepsTheListUnlessThereIsADependencyAndAMatchedJob() {
         let build = ActionJobGraph.Job(id: "build", jobIDs: [1], needs: [])
         let jobs = [job(1, "Build"), job(2, "Test")]

@@ -15,6 +15,8 @@ struct ActionJobLayout {
         let id: Target
         let jobs: [ActionJob]
         let needs: [String]
+        var name: String?
+        var environment: String?
 
         func contains(_ selection: ActionJob.ID?) -> Bool {
             jobs.contains { $0.id == selection }
@@ -114,7 +116,8 @@ struct ActionJobLayout {
                 guard let jobs = matched[id], !jobs.isEmpty else { return [id] }
                 return jobs.map(\.name)
             }
-            columns[column].append(Box(id: id, jobs: matched[definition.id] ?? [], needs: names))
+            columns[column].append(Box(id: id, jobs: matched[definition.id] ?? [], needs: names,
+                                       name: definition.name, environment: definition.environment))
             for need in definition.needs {
                 edges.append(Edge(from: target(for: need), to: id))
             }
@@ -131,5 +134,82 @@ struct ActionJobLayout {
             result.insert(edge.to)
         }
         return result
+    }
+}
+
+extension ActionJobLayout {
+    /// Card frames stay in graph coordinates. Only the viewport changes while navigating.
+    struct Viewport {
+        var frames: [Target: CGRect] = [:]
+        var content: CGSize = .zero {
+            didSet { keepGraphVisible() }
+        }
+        var width: CGFloat = 0 {
+            didSet { keepGraphVisible() }
+        }
+        private var manualScale: CGFloat?
+        private(set) var offset: CGSize = .zero
+
+        // Leave the workflow heading and zoom controls outside the fitted graph.
+        var height: CGFloat { min(600, max(200, content.height + 75)) }
+        private var area: CGRect { CGRect(x: 24, y: 37, width: max(1, width - 48), height: height - 75) }
+
+        var minimumScale: CGFloat {
+            guard content.width > 0, content.height > 0 else { return 1 }
+            return min(1, area.width / content.width, area.height / content.height)
+        }
+
+        var scale: CGFloat { max(minimumScale, manualScale ?? minimumScale) }
+        var isFitted: Bool { manualScale == nil && offset == .zero }
+        var origin: CGPoint { CGPoint(x: area.minX + offset.width, y: area.minY + offset.height) }
+
+        private mutating func keepGraphVisible() {
+            let bounds = CGRect(origin: origin, size: CGSize(width: content.width * scale, height: content.height * scale))
+            if !area.intersects(bounds) { fit() }
+        }
+
+        mutating func fit() {
+            manualScale = nil
+            offset = .zero
+        }
+
+        mutating func zoom(to proposed: CGFloat, at point: CGPoint? = nil) {
+            let next = min(1, max(minimumScale, proposed))
+            guard next != scale else { return }
+            // The pointer can be in the empty space below a fitted, wide workflow.
+            let anchor = point ?? area.origin
+            let x = min(content.width, max(0, (anchor.x - origin.x) / scale))
+            let y = min(content.height, max(0, (anchor.y - origin.y) / scale))
+            pan(by: CGSize(width: x * (scale - next), height: y * (scale - next)))
+            manualScale = next
+
+            // A sparse workflow can have empty space between branches even inside its bounds.
+            let visible = area.offsetBy(dx: -origin.x, dy: -origin.y)
+                .applying(CGAffineTransform(scaleX: 1 / next, y: 1 / next))
+            if !frames.values.contains(where: visible.intersects) {
+                func distance(_ rect: CGRect) -> CGFloat {
+                    hypot(rect.midX - x, rect.midY - y)
+                }
+                if let nearest = frames.values.min(by: { distance($0) < distance($1) }) { reveal(nearest) }
+            }
+        }
+
+        mutating func pan(by delta: CGSize) {
+            offset.width += delta.width
+            offset.height += delta.height
+        }
+
+        mutating func reveal(_ frame: CGRect) {
+            let rect = frame.applying(CGAffineTransform(scaleX: scale, y: scale))
+                .offsetBy(dx: origin.x, dy: origin.y)
+            func adjustment(_ lower: CGFloat, _ upper: CGFloat, in visible: ClosedRange<CGFloat>) -> CGFloat {
+                if upper - lower > visible.upperBound - visible.lowerBound {
+                    return (visible.lowerBound + visible.upperBound - lower - upper) / 2
+                }
+                return max(0, visible.lowerBound - lower) + min(0, visible.upperBound - upper)
+            }
+            pan(by: CGSize(width: adjustment(rect.minX, rect.maxX, in: area.minX...area.maxX),
+                           height: adjustment(rect.minY, rect.maxY, in: area.minY...area.maxY)))
+        }
     }
 }
