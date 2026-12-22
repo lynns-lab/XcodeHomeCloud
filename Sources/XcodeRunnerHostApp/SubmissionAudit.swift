@@ -6,12 +6,14 @@ final class SubmissionAudit {
     private struct Attempt {
         let id: String
         let number: Int
+        let historyStartedAt: Date?
         var sequence = 0
         var since = ProcessInfo.processInfo.systemUptime
         var candidates: [String: [String: String]] = [:]
     }
 
     private struct Candidate {
+        let time = Date()
         let mac: UUID?
         let name: String
         let result: String
@@ -32,7 +34,8 @@ final class SubmissionAudit {
     }
 
     func begin(_ run: HostRun, retry: Bool) {
-        attempts[run.id] = Attempt(id: run.attemptID?.uuidString ?? UUID().uuidString, number: run.attemptNumber ?? 1)
+        attempts[run.id] = Attempt(id: run.attemptID?.uuidString ?? UUID().uuidString, number: run.attemptNumber ?? 1,
+                                      historyStartedAt: run.historyStartedAt)
         var details = ["action": run.action, "project": Self.project(run.project)]
         details[run.action == "workflow" ? "workflow" : "scheme"] = run.target
         details["destination"] = run.destination
@@ -93,15 +96,17 @@ final class SubmissionAudit {
         target.runnerID = candidate.mac
         target.runner = candidate.name
         emit(target, "candidate", candidate.result == "selected" ? "selected" : "excluded",
-             reason: candidate.result, fields: candidate.fields)
+             reason: candidate.result, fields: candidate.fields, time: candidate.time)
     }
 
     private func emit(_ run: HostRun, _ step: String, _ outcome: String, reason: String? = nil,
-                      fields: [String: String] = [:], duration: String? = nil) {
+                      fields: [String: String] = [:], duration: String? = nil, time: Date = .now) {
         var details = fields
         details["submissionID"] = run.id.submission.uuidString
         details["attemptID"] = attempts[run.id]?.id ?? run.attemptID?.uuidString
         details["attempt"] = String(attempts[run.id]?.number ?? run.attemptNumber ?? 1)
+        let start = attempts[run.id]?.historyStartedAt ?? run.historyStartedAt
+        details["historyStartedAt"] = start.map { String($0.timeIntervalSince1970) }
         attempts[run.id]?.sequence += 1
         details["sequence"] = attempts[run.id].map { String($0.sequence) }
         if let duration, let start = attempts[run.id]?.since {
@@ -111,7 +116,7 @@ final class SubmissionAudit {
         }
         let project = Self.project(run.project)
         host?.submitAudit(AuditEvent(operationID: run.id.dashboard.uuidString + "/" + run.id.submission.uuidString,
-                              actor: run.id.dashboard.uuidString, actorName: run.dashboard, source: "dashboard",
+                              occurredAt: time, actor: run.id.dashboard.uuidString, actorName: run.dashboard, source: "dashboard",
                               mac: run.runnerID?.uuidString ?? "manager", macName: run.runner ?? name,
                               repository: project.contains("/") ? project : nil, category: "submission",
                               event: "submission." + step, outcome: outcome, reason: reason, details: details))

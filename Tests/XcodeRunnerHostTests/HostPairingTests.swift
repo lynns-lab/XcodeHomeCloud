@@ -8672,6 +8672,12 @@ struct HostPairingTests {
         let interruption = try #require(reused.firstIndex { $0.outcome == "interrupted" })
         reused[interruption].details["sequence"] = nil
         #expect(AuditTrace(events: reused, gaps: []).summary.outcome == "succeeded")
+        var reset = trace.events.filter { $0.details["attempt"] != "1" }
+        for index in reset.indices where reset[index].details["attempt"] == "3" {
+            reset[index].details["attempt"] = "1"
+            reset[index].details["historyStartedAt"] = String(Date.now.addingTimeInterval(10).timeIntervalSince1970)
+        }
+        #expect(AuditTrace(events: reset.reversed(), gaps: []).summary.outcome == "succeeded")
         #expect(trace.events.filter { $0.event == "submission.finished" }.map(\.outcome) == ["failed", "interrupted", "succeeded"])
         await manager.audit.flush()
     }

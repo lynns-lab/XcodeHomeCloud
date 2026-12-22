@@ -27,20 +27,15 @@ struct AuditTrace: Encodable {
         let indices = events.indices.filter { events[$0].category == "submission" }
         var ordered = events
         let groups = Dictionary(grouping: indices) { events[$0].details["attemptID"] ?? events[$0].eventID }
-        let numbers = groups.values.compactMap { group in
-            group.first.flatMap { events[$0].details["attempt"].flatMap(Int.init) }
+        // The attempt counter restarts if Runs evicts the submission before the audit log expires.
+        func order(_ indices: [Int]) -> (TimeInterval, Int, Date, Int) {
+            let start = indices.map { events[$0].occurredAt }.min() ?? .distantPast
+            guard let first = indices.first else { return (0, 0, start, 0) }
+            let fields = events[first].details
+            return (fields["historyStartedAt"].flatMap(Double.init) ?? start.timeIntervalSince1970,
+                    fields["attempt"].flatMap(Int.init) ?? 1, start, first)
         }
-        let unambiguous = Set(numbers).count == groups.count
-        let attempts = groups.values.sorted { left, right in
-            if unambiguous, let a = left.first, let b = right.first,
-               let lhs = events[a].details["attempt"].flatMap(Int.init),
-               let rhs = events[b].details["attempt"].flatMap(Int.init) { return lhs < rhs }
-            func order(_ indices: [Int]) -> (Date, Int) {
-                let start = indices.map { events[$0].occurredAt }.min() ?? .distantPast
-                return (start, indices.first ?? 0)
-            }
-            return order(left) < order(right)
-        }
+        let attempts = groups.values.sorted { order($0) < order($1) }
         let steps = attempts.flatMap { group in
             group.map { events[$0] }.sorted {
                 (Int($0.details["sequence"] ?? "") ?? Int.max) < (Int($1.details["sequence"] ?? "") ?? Int.max)
