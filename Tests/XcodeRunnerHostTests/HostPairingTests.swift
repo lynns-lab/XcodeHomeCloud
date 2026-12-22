@@ -6880,8 +6880,15 @@ struct HostPairingTests {
             isPrivate: true, visibility: "private"), executable: tool.path)
         await #expect(throws: HostSettingsError.self) { try await stale.list(.variable) }
         await pairing.sendingAudit[shown.id]?.value
-        try await host.receiveActionsAudit(.init(reports: [], pending: 1, unreadable: 1),
-                                           from: try #require(host.management.dashboard(shown.id)))
+        let dashboard = try #require(host.management.dashboard(shown.id))
+        let first = UUID()
+        for id in [first, first, UUID()] {
+            try await host.receiveActionsAudit(.init(reports: [], pending: 1, unreadableIDs: [id]), from: dashboard)
+        }
+        guard case .audit(let losses) = await host.answerAudit(.list(.init(event: "audit.missing"))) else {
+            throw HostLinkError.unexpectedReply
+        }
+        #expect(losses.events.count == 2)
         guard case .audit(let page) = await host.answerAudit(.list(.init(category: "secrets"))) else {
             throw HostLinkError.unexpectedReply
         }

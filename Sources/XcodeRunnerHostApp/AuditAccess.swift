@@ -41,10 +41,10 @@ extension HostSettingsModel {
             event.restricted = true
             return event
         }
-        if batch.unreadable > 0 {
+        for id in batch.unreadableIDs {
             var loss = auditEvent("audit.missing", category: "audit", requester: pairing.id, mac: pairing.id,
                                   outcome: "unknown")
-            loss.eventID = pairing.id.uuidString + "/unreadableActions"
+            loss.eventID = pairing.id.uuidString + "/unreadableActions/" + id.uuidString
             loss.macName = pairing.name
             loss.reason = "unreadableActions"
             loss.restricted = true
@@ -71,7 +71,7 @@ extension ManagerSource {
                 try queue.enqueue(event, for: host.id)
                 hosts.scheduleActionsAudit(to: host)
             } else {
-                let batch = AuditDelivery(reports: [event], pending: 1, unreadable: 0)
+                let batch = AuditDelivery(reports: [event], pending: 1)
                 guard case .completed = try await hosts.dashboardReply(.deliverAudit(batch), from: host) else {
                     throw HostLinkError.unexpectedReply
                 }
@@ -91,14 +91,15 @@ extension PairedMacs {
 
     private func deliverActionsAudit(_ queue: AuditQueue, to host: PairedMac) async {
         do {
+            var reportedLosses = Set<UUID>()
             while !Task.isCancelled {
                 let batch = try queue.delivery(for: host.id)
-                guard !batch.reports.isEmpty || batch.unreadable > 0 else { return }
+                guard !batch.reports.isEmpty || !Set(batch.unreadableIDs).isSubset(of: reportedLosses) else { return }
                 guard case .completed = try await dashboardReply(.deliverAudit(batch), from: host) else {
                     throw HostLinkError.unexpectedReply
                 }
                 try queue.acknowledge(batch, for: host.id)
-                if batch.reports.isEmpty || batch.unreadable > 0 && batch.pending == batch.unreadable + batch.reports.count { break }
+                reportedLosses.formUnion(batch.unreadableIDs)
             }
         } catch {
             Logger(subsystem: "lynnpd.xcodehomerunner", category: "Audit").error("Waiting to deliver GitHub Actions changes.")

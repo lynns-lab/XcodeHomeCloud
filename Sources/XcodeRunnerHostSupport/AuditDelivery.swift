@@ -35,12 +35,13 @@ package struct AuditObservation: Sendable, Codable, Equatable {
 package struct AuditDelivery: Sendable, Codable {
     package let reports: [AuditObservation]
     package let pending: Int
-    package let unreadable: Int
+    package let unreadableIDs: [UUID]
+    package var unreadable: Int { unreadableIDs.count }
 
-    package init(reports: [AuditObservation], pending: Int, unreadable: Int) {
+    package init(reports: [AuditObservation], pending: Int, unreadableIDs: [UUID] = []) {
         self.reports = reports
         self.pending = pending
-        self.unreadable = unreadable
+        self.unreadableIDs = unreadableIDs
     }
 }
 
@@ -115,9 +116,21 @@ package struct AuditQueue: Sendable {
         return keys.flatMap { [hostRoot.appending(component: "Audit.loss-" + $0), reportsDirectory.appending(component: $0)] }
     }
 
+    // A damaged record still has its original UUID in the file name. A directory-level failure
+    // has no record ID, so give it one until this process can enumerate the directory again.
+    private static let failuresByURL = Mutex<[URL: UUID]>([:])
+
+    private static func incident(at url: URL) -> UUID {
+        failuresByURL.withLock { failures in
+            let id = failures[url] ?? UUID()
+            failures[url] = id
+            return id
+        }
+    }
+
     package func delivery(for pairing: UUID?) throws -> AuditDelivery {
         var events: [AuditObservation] = []
-        var unreadable = 0
+        var unreadable: [UUID] = []
         var count = 0
         for folder in try folders(for: pairing) {
             let lost = Self.unsaved.withLock { $0[folder] ?? [] }
@@ -125,22 +138,28 @@ package struct AuditQueue: Sendable {
             events.append(contentsOf: lost.prefix(100 - events.count))
             let files: [URL]
             do { files = try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil) }
-            catch CocoaError.fileReadNoSuchFile { continue }
-            catch { unreadable += 1; continue }
+            catch CocoaError.fileReadNoSuchFile { files = [] }
+            catch {
+                unreadable.append(Self.incident(at: folder))
+                continue
+            }
+            Self.failuresByURL.withLock { $0[folder] = nil }
             for file in files where file.pathExtension == "json" {
                 count += 1
                 guard events.count < 100 else { continue }
                 do {
                     let event = try JSONDecoder().decode(AuditObservation.self, from: Data(contentsOf: file))
                     guard event.id.uuidString == file.deletingPathExtension().lastPathComponent else {
-                        unreadable += 1
+                        unreadable.append(UUID(uuidString: file.deletingPathExtension().lastPathComponent) ?? event.id)
                         continue
                     }
                     events.append(event)
-                } catch { unreadable += 1 }
+                } catch {
+                    unreadable.append(UUID(uuidString: file.deletingPathExtension().lastPathComponent) ?? Self.incident(at: file))
+                }
             }
         }
-        return AuditDelivery(reports: events.sorted { $0.occurredAt < $1.occurredAt }, pending: count, unreadable: unreadable)
+        return AuditDelivery(reports: events.sorted { $0.occurredAt < $1.occurredAt }, pending: count, unreadableIDs: unreadable)
     }
 
     package func acknowledge(_ delivery: AuditDelivery, for pairing: UUID?) throws {
