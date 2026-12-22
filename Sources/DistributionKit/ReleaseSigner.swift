@@ -75,7 +75,8 @@ extension ReleaseIdentity {
                 try Task.checkCancellation()
                 var args = ["--force", "--keychain", keychain.path, "--sign", selector]
                 args += dryRun ? ["--dryrun", "--timestamp=none"] : ["--timestamp"]
-                if !image { args += ["--options", "runtime", "--preserve-metadata=identifier,entitlements"] }
+                if image { args.append("--preserve-metadata=identifier") }
+                else { args += ["--options", "runtime", "--preserve-metadata=identifier,entitlements"] }
                 var options = PlatformOptions()
                 if let lease { options.inheritRemoteOperation(lease) }
                 let result = try await Subprocess.run(.path("/usr/bin/codesign"), arguments: .init(args + [target.path]),
@@ -98,6 +99,12 @@ extension ReleaseIdentity {
 
 package enum ReleaseSigningStep: Equatable, Sendable {
     case sign, notarize, repackage
+}
+
+package struct SignedRelease: Sendable {
+    package let file: URL
+    package let submissionID: UUID
+    package let certificateSHA1: String
 }
 
 /// Only file contents and relative names cross the job boundary. The manager never
@@ -205,7 +212,7 @@ struct ReleaseSigner {
 
     // notarytool requires a file. Unlink it before writing any PEM bytes. The descriptor
     // belongs to this submission only and closes even if the manager is terminated.
-    private func notarize(_ submission: URL) async throws -> Data {
+    private func notaryTool(_ arguments: [String]) async throws -> Data {
         let file = root.appending(path: "notary")
         let fd = open(file.path, O_EXCL | O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
         guard fd >= 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
@@ -217,13 +224,32 @@ struct ReleaseSigner {
         try handle.seek(toOffset: 0)
         try Task.checkCancellation()
         let result = try await Subprocess.run(.path("/usr/bin/xcrun"),
-            arguments: ["notarytool", "submit", submission.path, "--key", "/dev/fd/0", "--key-id", keyID,
-                        "--issuer", issuer.uuidString, "--wait", "--output-format", "json"],
+            arguments: .init(["notarytool"] + arguments + ["--key", "/dev/fd/0", "--key-id", keyID,
+                                                           "--issuer", issuer.uuidString]),
             environment: .custom(["HOME": NSHomeDirectory(), "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"]),
             workingDirectory: .init(root.path), platformOptions: options, input: .fileDescriptor(.init(rawValue: fd), closeAfterSpawningProcess: false),
             output: .bytes(limit: 1024 * 1024), error: .discarded)
         guard result.terminationStatus.isSuccess else { throw HostSettingsError("Notarization failed on the manager.") }
         return Data(result.standardOutput)
+    }
+
+    static func verifyNotaryLog(_ data: Data, submissionID: UUID, image: URL) throws {
+        struct Log: Decodable {
+            let jobId: UUID
+            let status, sha256: String
+        }
+        let log = try JSONDecoder().decode(Log.self, from: data)
+        let file = try FileHandle(forReadingFrom: image)
+        defer { try? file.close() }
+        var digest = SHA256()
+        while let chunk = try file.read(upToCount: 1024 * 1024), !chunk.isEmpty {
+            try Task.checkCancellation()
+            digest.update(data: chunk)
+        }
+        let sha256 = digest.finalize().map { String(format: "%02x", $0) }.joined()
+        guard log.jobId == submissionID, log.status == "Accepted", log.sha256.lowercased() == sha256 else {
+            throw HostSettingsError("The notarization log does not match the submitted disk image (\(submissionID)).")
+        }
     }
 
     private func run(_ executable: String, _ args: [String], step: String) async throws {
@@ -248,7 +274,7 @@ struct ReleaseSigner {
         }
     }
 
-    func sign(_ input: URL, using archive: ReleaseIdentity, before: @MainActor @Sendable (ReleaseSigningStep) async throws -> Void) async throws -> URL {
+    func sign(_ input: URL, using archive: ReleaseIdentity, before: @MainActor @Sendable (ReleaseSigningStep) async throws -> Void) async throws -> SignedRelease {
         let product = try Self.unpack(input, into: root.appending(path: "product"))
         try FileManager.default.removeItem(at: input)
         let image = product.isDiskImage
@@ -267,10 +293,18 @@ struct ReleaseSigner {
         if !image { try await package() }
         let submission = image ? product.url : zip
         try await before(.notarize)
-        let response = try await notarize(submission)
-        struct Submission: Decodable { let status, id: String }
+        let response = try await notaryTool(["submit", submission.path, "--wait", "--output-format", "json"])
+        struct Submission: Decodable {
+            let status: String
+            let id: UUID
+        }
         let result = try JSONDecoder().decode(Submission.self, from: response)
         guard result.status == "Accepted" else { throw HostSettingsError("Apple did not accept submission \(result.id).") }
+        if image {
+            // Stapling changes the bytes covered by Apple's submission digest.
+            let log = try await notaryTool(["log", result.id.uuidString.lowercased()])
+            try Self.verifyNotaryLog(log, submissionID: result.id, image: submission)
+        }
         if image || app {
             try await run("/usr/bin/xcrun", ["stapler", "staple", product.url.path], step: "Stapling")
             if app {
@@ -279,6 +313,6 @@ struct ReleaseSigner {
                 try await package()
             }
         }
-        return submission
+        return SignedRelease(file: submission, submissionID: result.id, certificateSHA1: identity)
     }
 }

@@ -96,6 +96,8 @@ struct Frame: Codable {
     var bytes: Data?
     var error: String?
     var done: Bool?
+    var submissionID: UUID?
+    var certificateSHA1: String?
 }
 
 func release() async throws {
@@ -162,6 +164,10 @@ func release() async throws {
     try file.close()
     guard frame.done == true else { throw Failure("Incomplete release.") }
     try files.moveItem(at: pending, to: output)
+    if let id = frame.submissionID, let certificate = frame.certificateSHA1 {
+        let receipt = ["notary_submission_id": id.uuidString.lowercased(), "signing_certificate_sha1": certificate]
+        print(String(decoding: try JSONEncoder().encode(receipt), as: UTF8.self))
+    }
 }
 
 do { try await release() }

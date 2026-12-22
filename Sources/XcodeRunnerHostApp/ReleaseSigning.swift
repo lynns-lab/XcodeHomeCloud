@@ -60,7 +60,7 @@ struct ReleaseSigning: Sendable {
                 host.signingRequests -= 1
                 endActivity()
             }
-            try await host.operations.withArchiveWorkspace { root, lease in
+            let receipt = try await host.operations.withArchiveWorkspace { root, lease in
                 let input = root.appending(path: "request")
                 try await Self.upload(input, expected: digest, send: send, receive: receive, checkAccess: checkAccess)
                 try await authorize()
@@ -86,19 +86,20 @@ struct ReleaseSigning: Sendable {
                     }
                 }
                 try await authorize()
-                try await Self.download(output, send: send, receive: receive, checkAccess: checkAccess)
+                try await Self.download(output.file, send: send, receive: receive, checkAccess: checkAccess)
+                return SigningFrame(done: true, submissionID: output.submissionID, certificateSHA1: output.certificateSHA1)
             }
             try await checkAccess()
-            try await send(SigningFrame(done: true))
+            try await send(receipt)
         } catch {
             // Never reflect GitHub responses, token contents or local paths into Actions logs.
             try await send(SigningFrame(error: (error as? HostSettingsError)?.message ?? "The manager could not authorize or complete signing.", done: true))
         }
     }
 
-    static func whileAssigned(_ check: @escaping @MainActor @Sendable () async throws -> Void,
-                              perform: @escaping @MainActor @Sendable () async throws -> URL) async throws -> URL {
-        try await withThrowingTaskGroup(of: URL.self) { group in
+    static func whileAssigned<Value: Sendable>(_ check: @escaping @MainActor @Sendable () async throws -> Void,
+                              perform: @escaping @MainActor @Sendable () async throws -> Value) async throws -> Value {
+        try await withThrowingTaskGroup(of: Value.self) { group in
             group.addTask { try await perform() }
             group.addTask {
                 while true {
