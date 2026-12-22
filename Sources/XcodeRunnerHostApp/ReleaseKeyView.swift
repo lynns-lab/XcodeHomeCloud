@@ -81,7 +81,7 @@ final class ReleaseKeychainModel {
         }
     }
 
-    func save(_ request: ReleaseKeyRequest, using model: OverviewModel) async throws {
+    @discardableResult func save(_ request: ReleaseKeyRequest, using model: OverviewModel) async throws -> ReleaseKeyReport {
         guard !saving else { throw HostSettingsError("Wait for the current change to finish.") }
         saving = true
         defer { saving = false }
@@ -94,6 +94,7 @@ final class ReleaseKeychainModel {
         if case .releaseKey(let id) = model.selectedEnvironment, !keys.contains(where: { $0.id == id }) {
             model.selectedEnvironment = nil
         }
+        return report
     }
 
     func change(_ request: ReleaseKeyRequest, using model: OverviewModel) {
@@ -223,6 +224,7 @@ private struct SigningAccess: View {
     @State private var issue: String?
     @State private var loading = true
     @State private var disabling = false
+    @State private var tested: (revision: UUID, identity: String, syncRevision: UUID?)?
 
     var body: some View {
         Section {
@@ -232,6 +234,11 @@ private struct SigningAccess: View {
                     LabeledContent("Developer ID", value: "\(identity.name) · \(identity.id.suffix(12))")
                 } else if !loading {
                     Text("Install a valid Developer ID Application identity for this team on the manager.")
+                }
+                Button("Prepare and Test Signing") { prepare(signing.teamID) }
+                if let tested, tested.revision == key.revision, tested.syncRevision == model.keychain.sync?.revision,
+                   tested.identity == DeveloperIdentity.preferred(for: signing.teamID, in: identities)?.id {
+                    Label("Signing test passed on the manager", systemImage: "checkmark.circle")
                 }
                 Button("Disable Automatic Signing…", role: .destructive) { disabling = true }
                     .confirmationDialog("Disable signing and remove the allowed accounts?", isPresented: $disabling) {
@@ -243,9 +250,7 @@ private struct SigningAccess: View {
                 Text("Install a Developer ID Application identity on the manager to enable automatic signing.")
             } else {
                 ForEach(Set(identities.compactMap(\.teamID)).sorted(), id: \.self) { team in
-                    Button("Enable for Team \(team)") {
-                        model.keychain.change(.automatic(id: key.id, revision: key.revision, team: team), using: model)
-                    }
+                    Button("Enable for Team \(team)") { prepare(team) }
                 }
             }
             if loading { ProgressView().controlSize(.small) }
@@ -254,7 +259,7 @@ private struct SigningAccess: View {
         } header: {
             Text("Automatic Signing")
         } footer: {
-            Text("Choose the team that owns this API key. The manager uses its valid Developer ID Application certificate with the latest expiration date.")
+            Text("Setup tests the team’s latest valid Developer ID identity. Allow key export on the manager if asked. Each approved job signs in a temporary keychain. After renewing a certificate, prepare signing again.")
         }.task { await refresh() }
         if let signing = key.signing {
             Section {
@@ -282,6 +287,22 @@ private struct SigningAccess: View {
             } footer: {
                 Text("Both the original actor and anyone who reruns release.yml must be allowed. An empty list blocks all signing requests.")
             }
+        }
+    }
+
+    private func prepare(_ team: String) {
+        Task {
+            tested = nil
+            do {
+                let request = ReleaseKeyRequest.automatic(id: key.id, revision: key.revision, team: team)
+                let report = try await model.keychain.save(request, using: model)
+                await refresh()
+                guard let fingerprint = report.testedIdentity, let saved = report.keys.first(where: { $0.id == key.id }) else {
+                    issue = "The manager did not confirm a signing test. Update XcodeHomeRunner on the manager and retry."
+                    return
+                }
+                tested = (saved.revision, fingerprint, report.sync?.revision)
+            } catch { model.keychain.changeError = error.localizedDescription }
         }
     }
 
