@@ -524,7 +524,9 @@ private struct ActionRunDetails: View {
             }
             if let layout = ActionJobLayout(graph: details.dependencies, jobs: jobs) {
                 Section("Jobs") {
-                    ActionJobGraphView(layout: layout, details: details, macs: macs)
+                    ActionJobGraphView(layout: layout, details: details, macs: macs,
+                                       workflow: details.dependencies?.fileName ?? run.name, event: run.event)
+                        .id(run.runAttempt)
                 }
                 if let job = details.selectedJob, let steps = job.steps, !steps.isEmpty {
                     Section(job.name) { ActionSteps(steps: steps) }

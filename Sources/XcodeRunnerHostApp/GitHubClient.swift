@@ -690,12 +690,16 @@ struct GitHubClient: Sendable {
         let sha: String
 
         init?(attempt: AttemptState) {
-            guard let path = attempt.path, path.hasPrefix(".github/workflows/"),
+            self.init(path: attempt.path, sha: attempt.headSha)
+        }
+
+        init?(path: String?, sha: String?) {
+            guard let path, path.hasPrefix(".github/workflows/"),
                   path.hasSuffix(".yml") || path.hasSuffix(".yaml"),
                   path.dropFirst(".github/workflows/".count).unicodeScalars.allSatisfy({
                       !"/@\\?#%".unicodeScalars.contains($0) && !CharacterSet.controlCharacters.contains($0)
                   }),
-                  let sha = attempt.headSha, sha.count == 40, sha.allSatisfy(\.isHexDigit) else { return nil }
+                  let sha, sha.count == 40, sha.allSatisfy(\.isHexDigit) else { return nil }
             self.path = path
             self.sha = sha
         }

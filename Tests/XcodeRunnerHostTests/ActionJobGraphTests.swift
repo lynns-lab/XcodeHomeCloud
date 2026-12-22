@@ -230,6 +230,23 @@ struct ActionJobGraphTests {
         #expect(graph.reason != nil)
     }
 
+    @Test func anIndependentJobCannotExpandASkippedWorkflow() throws {
+        let definitions = try WorkflowJobDefinitions.read("""
+            jobs:
+              tests:
+                name: Tests
+                uses: ./.github/workflows/tests.yml
+              docs:
+                name: Tests / Docs
+            """)
+        let call = try #require(definitions.first)
+        let docs = job(1, "Tests / Docs")
+        #expect(ActionJobGraph.childNames(for: call, in: definitions, jobs: [docs]).isEmpty)
+        #expect(ActionJobGraph.childNames(for: call, in: [call], jobs: [docs, job(2, "Tests", skipped: true)]).isEmpty)
+        let children = try WorkflowJobDefinitions.read("jobs:\n  check:\n    name: Check")
+        #expect(!ActionJobGraph.matches(children, names: ["Docs"]))
+    }
+
     @Test func omitsNamesThatCouldComeFromAReusableWorkflowMatrix() throws {
         let definitions = try WorkflowJobDefinitions.read("""
             jobs:

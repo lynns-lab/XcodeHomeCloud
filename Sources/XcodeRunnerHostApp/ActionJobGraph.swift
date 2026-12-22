@@ -6,13 +6,37 @@ struct ActionJobGraph: Codable, Equatable, Sendable {
         /// An empty list means no run job yet. A missing list means the match is uncertain.
         let jobIDs: [ActionJob.ID]?
         let needs: [String]
+        var name: String?
+        var environment: String?
     }
 
     let jobs: [Job]
     let reason: String?
+    var fileName: String?
 
     static func unavailable(_ reason: String) -> Self {
         Self(jobs: [], reason: reason)
+    }
+
+    static func childNames(for call: WorkflowJobDefinition, in definitions: [WorkflowJobDefinition],
+                           jobs: [ActionJob]) -> Set<String> {
+        let prefix = call.displayName + " / "
+        // A skipped caller can coexist with an independent job whose name contains the same prefix.
+        if jobs.contains(where: { $0.name == call.displayName && $0.conclusion == "skipped" }) { return [] }
+        return Set(jobs.compactMap { job in
+            guard job.name.hasPrefix(prefix),
+                  !definitions.contains(where: { $0.qualifiedID != call.qualifiedID && $0.couldProduce(job.name) })
+            else { return nil }
+            return String(job.name.dropFirst(prefix.count))
+        })
+    }
+
+    static func matches(_ children: [WorkflowJobDefinition], names: Set<String>) -> Bool {
+        let longest = names.map { $0.utf8.count }.max() ?? 0
+        return children.contains { child in
+            if child.reusable { return names.contains { $0.hasPrefix(child.displayName + " / ") } }
+            return child.names(matching: names, upTo: longest)?.isEmpty == false
+        }
     }
 
     static func resolve(definitions: [WorkflowJobDefinition], jobs: [ActionJob]) -> Self {
@@ -23,8 +47,8 @@ struct ActionJobGraph: Codable, Equatable, Sendable {
         var ambiguous: Set<String> = []
         var uncertain: Set<String> = []
         for definition in definitions {
-            let id = definition.id
-            let name = definition.name ?? id
+            let id = definition.qualifiedID
+            let name = definition.displayName
             // GitHub can skip a job before expanding its name or adding the default matrix suffix.
             let skipped = definition.canMatch && byName[name]?.first?.conclusion == "skipped"
             var names: Set<String>
@@ -58,7 +82,9 @@ struct ActionJobGraph: Codable, Equatable, Sendable {
             }
         }
         let nodes = definitions.map {
-            Job(id: $0.id, jobIDs: matches[$0.id] ?? (uncertain.contains($0.id) ? nil : []), needs: $0.needs)
+            let id = $0.qualifiedID
+            return Job(id: id, jobIDs: matches[id] ?? (uncertain.contains(id) ? nil : []), needs: $0.needs,
+                       name: $0.displayName == id ? nil : $0.displayName, environment: $0.environment)
         }
         let partial = nodes.contains { $0.jobIDs == nil } || matches.values.reduce(0) { $0 + $1.count } != jobs.count
         return Self(jobs: nodes, reason: partial ? "The manager couldn’t match every job name uniquely." : nil)
@@ -72,7 +98,7 @@ private extension WorkflowJobDefinition {
     }
 
     func couldProduce(_ other: String) -> Bool {
-        let template = name ?? id
+        let template = displayName
         if let expression = template.range(of: "${{") {
             guard other.hasPrefix(template[..<expression.lowerBound]) else { return false }
             guard !reusable, let end = template.range(of: "}}", options: .backwards) else { return true }
@@ -84,7 +110,7 @@ private extension WorkflowJobDefinition {
     func names(matching observed: Set<String>, upTo limit: Int) -> Set<String>? {
         guard canMatch else { return nil }
         guard case .axes(let axes) = matrix else {
-            let literal = name ?? id
+            let literal = displayName
             return literal.contains("${{") ? nil : observed.intersection([literal])
         }
 
@@ -107,9 +133,9 @@ private extension WorkflowJobDefinition {
                 defer { position /= axis.values.count }
                 return axis.values[position % axis.values.count]
             }
-            var expanded = ""
+            var expanded = namePrefix
             if name == nil {
-                expanded = "\(id) (\(values.joined(separator: ", ")))"
+                expanded += "\(id) (\(values.joined(separator: ", ")))"
             } else {
                 for part in parts {
                     expanded += part.literal

@@ -3,9 +3,16 @@ import Foundation
 struct WorkflowJobDefinition: Sendable {
     let id: String
     let name: String?
-    let needs: [String]
+    var needs: [String]
     let matrix: Matrix
     let reusable: Bool
+    let localWorkflow: String?
+    let environment: String?
+    var idPrefix = ""
+    var namePrefix = ""
+
+    var qualifiedID: String { idPrefix + id }
+    var displayName: String { namePrefix + (name ?? id) }
 
     enum Matrix: Sendable {
         struct Axis: Sendable {
@@ -18,7 +25,7 @@ struct WorkflowJobDefinition: Sendable {
     }
 }
 
-/// Reads only the block mappings that determine job identity and dependencies.
+/// Reads job metadata and dependencies without interpreting steps or expressions.
 enum WorkflowJobDefinitions {
     struct Unsupported: Error {}
 
@@ -36,6 +43,8 @@ enum WorkflowJobDefinitions {
             var needs: [String] = []
             var matrix = WorkflowJobDefinition.Matrix.none
             var reusable = false
+            var localWorkflow: String?
+            var environment: String?
             for field in properties {
                 switch field.key.lowercased() {
                 case "name":
@@ -48,14 +57,46 @@ enum WorkflowJobDefinitions {
                     matrix = try readMatrix(field)
                 case "uses":
                     reusable = true
+                    if let path = try? scalar(field.value), path.hasPrefix("./") {
+                        localWorkflow = String(path.dropFirst(2))
+                    }
+                case "environment":
+                    let value = field.value.isEmpty
+                        ? try? fields(field.children).first(where: { $0.key == "name" })?.value
+                        : field.value
+                    if let value, let literal = try? scalar(value, stringOnly: true), !literal.contains("${{") {
+                        environment = literal
+                    }
                 default:
                     break
                 }
             }
-            return WorkflowJobDefinition(id: job.key, name: name, needs: needs, matrix: matrix, reusable: reusable)
+            return WorkflowJobDefinition(id: job.key, name: name, needs: needs, matrix: matrix, reusable: reusable,
+                                         localWorkflow: localWorkflow, environment: environment)
         }
         try validate(definitions)
         return definitions
+    }
+
+    /// A call starts at every root of the called workflow and finishes after all its leaves.
+    static func expand(_ definitions: inout [WorkflowJobDefinition], at index: Int, with children: [WorkflowJobDefinition]) {
+        let call = definitions[index]
+        let prefix = call.qualifiedID + "/"
+        let parents = Set(children.flatMap(\.needs))
+        let leaves = children.filter { !parents.contains($0.id) }.map { prefix + $0.id }
+        for i in definitions.indices where definitions[i].needs.contains(call.qualifiedID) {
+            definitions[i].needs = definitions[i].needs.flatMap { $0 == call.qualifiedID ? leaves : [$0] }
+        }
+        let nested = children.map { child in
+            var job = child
+            job.idPrefix = prefix
+            job.namePrefix = call.displayName + " / "
+            job.needs = child.needs.isEmpty ? call.needs : child.needs.map { prefix + $0 }
+            return job
+        }
+        // Keep the calling workflow on the first row when it runs alongside a called workflow.
+        definitions.remove(at: index)
+        definitions.append(contentsOf: nested)
     }
 
     private static func validID(_ id: String) -> Bool {
