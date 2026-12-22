@@ -51,8 +51,11 @@ final class GitHubJobDispatch {
     let workload: RunnerWorkload?
     var runnerOrder: (() -> [UUID])?
 
-    init(workload: RunnerWorkload? = nil) {
+    private let now: () -> Date
+
+    init(workload: RunnerWorkload? = nil, now: @escaping () -> Date = { .now }) {
         self.workload = workload
+        self.now = now
     }
 
     struct Slot: Codable, Hashable, Sendable {
@@ -89,9 +92,24 @@ final class GitHubJobDispatch {
         let pollID: UUID?
 
         func matches(_ other: GitHubRunnerScaleSet.Offer) -> Bool {
-            if let id = event?.details?.jobId, let job = other.details?.jobId { return id == job }
-            guard let request = event?.runnerRequestId, request != 0 else { return false }
-            return request == other.runnerRequestId
+            guard let event else { return false }
+            return JobIdentity(event).matches(other)
+        }
+    }
+
+    private struct JobIdentity: Codable {
+        let jobID: UUID?
+        let requestID: Int64?
+
+        init(_ event: GitHubRunnerScaleSet.Offer) {
+            jobID = event.details?.jobId
+            requestID = event.runnerRequestId
+        }
+
+        func matches(_ other: GitHubRunnerScaleSet.Offer) -> Bool {
+            if let jobID, let job = other.details?.jobId { return jobID == job }
+            guard let requestID, requestID != 0 else { return false }
+            return requestID == other.runnerRequestId
         }
     }
 
@@ -100,6 +118,8 @@ final class GitHubJobDispatch {
         let id: UUID
         let repository: Int
         let runner: Int
+        let deliveredAt: Date?
+        let pickedUp: JobIdentity?
         let completed: Bool?
         let service: UUID?
     }
@@ -111,9 +131,11 @@ final class GitHubJobDispatch {
         let demand: Demand
         let service: UUID?
         var runner: Int?
-        var pickedUp: Demand?
+        var replacingMac: UUID?
+        var pickedUp: JobIdentity?
         var completed = false
-        var delivered = false
+        var deliveredAt: Date?
+        var delivered: Bool { deliveredAt != nil }
         var removal: Task<Void, any Error>?
 
         init(_ intake: Intake, _ demand: Demand, service: UUID?) {
@@ -124,15 +146,23 @@ final class GitHubJobDispatch {
             self.demand = demand
         }
 
-        init(_ saved: Registration) {
+        init(_ saved: Registration, now: Date) {
             service = saved.service
             id = saved.id
             repository = saved.repository
             runner = saved.runner
+            pickedUp = saved.pickedUp
             completed = saved.completed ?? false
             intake = nil
-            demand = Demand(event: nil, time: .now, pollID: nil)
-            delivered = true
+            demand = Demand(event: nil, time: now, pollID: nil)
+            deliveredAt = saved.deliveredAt ?? now
+        }
+
+        // GitHub can renew an unclaimed assignment between two runner reports. Measure
+        // one five-minute pickup window from delivery, independent of the queue age.
+        func pickupTimedOut(at now: Date) -> Bool {
+            guard let deliveredAt, pickedUp == nil, !completed else { return false }
+            return now.timeIntervalSince(deliveredAt) >= 5 * 60
         }
 
         func record(_ event: GitHubJobTimeline.Event, slot: Slot, outcome: GitHubJobTimeline.Outcome? = nil,
@@ -162,6 +192,9 @@ final class GitHubJobDispatch {
     private var waiting: [Waiting] = []
     private var active: [Slot: Reservation] = [:]
     private var intakes: [Int: Intake] = [:]
+    // GitHub can renew an assignment with a different job ID. Keep one entry per
+    // timed-out reservation in the scale set, even when several share a Mac.
+    private var macsToReplace: [Int: [UUID]] = [:]
     var errors: [Int: String] = [:]
     private var guestErrors: [Slot: (repository: Int, message: String)] = [:]
     weak var durations: JobDurations?
@@ -228,7 +261,7 @@ final class GitHubJobDispatch {
         let file = root.appending(path: workload.map { "\($0.rawValue)-runners.json" } ?? "PublicVMRunners.json")
         do {
             let saved = try JSONDecoder().decode(Registry.self, from: Data(contentsOf: file))
-            active = saved.running.mapValues(Reservation.init)
+            active = saved.running.mapValues { Reservation($0, now: now()) }
             removals = saved.removals
             scaleSets = saved.scaleSets
             labels = saved.labels ?? [:]
@@ -247,7 +280,8 @@ final class GitHubJobDispatch {
     private func saveRegistrations(scaleSets: [Int: String]? = nil) throws {
         guard let registrations else { return }
         let running = active.compactMapValues { run in
-            run.runner.map { Registration(id: run.id, repository: run.repository, runner: $0, completed: run.completed, service: run.service) }
+            run.runner.map { Registration(id: run.id, repository: run.repository, runner: $0, deliveredAt: run.deliveredAt,
+                                          pickedUp: run.pickedUp, completed: run.completed, service: run.service) }
         }
         let registry = Registry(running: running, removals: removals, scaleSets: scaleSets ?? self.scaleSets,
                                 labels: workload == nil ? nil : labels)
@@ -257,10 +291,8 @@ final class GitHubJobDispatch {
     func plan(_ repositories: [GitHubRepository], for mac: UUID) -> PublicRunnerPlan {
         let runs = active.filter { $0.key.mac == mac }.values
         let ready = waiting.filter { $0.slot.mac == mac }.map { $0.slot.number }
-        let withdrawn = runs.filter { run in
-            guard let intake = intakes[run.repository] else { return false }
-            return isSurplus(run, in: intake)
-        }
+        let time = now()
+        let withdrawn = runs.filter { shouldWithdraw($0, at: time) }
         var issues = errors
         for (slot, failure) in guestErrors where slot.mac == mac && issues[failure.repository] == nil {
             issues[failure.repository] = failure.message
@@ -315,10 +347,11 @@ final class GitHubJobDispatch {
         runningCount(for: id) + (intakes[id]?.set.hasStaleRoutingLabels == true ? 0 : available(for: id))
     }
 
-    // A withdrawal can leave other jobs running in the same set. Retain the oldest unused runners.
-    private func isSurplus(_ run: Reservation, in intake: Intake) -> Bool {
-        guard let assigned = intake.assigned, run.pickedUp == nil, !run.completed else { return false }
-        let live = active.values.filter { $0.repository == intake.repository && !$0.completed }
+    private func shouldWithdraw(_ run: Reservation, at time: Date) -> Bool {
+        if run.pickupTimedOut(at: time) { return true }
+        guard let assigned = intakes[run.repository]?.assigned, run.pickedUp == nil, !run.completed else { return false }
+        // Discount runners already being withdrawn before choosing any other surplus runners.
+        let live = active.values.filter { $0.repository == run.repository && !$0.completed && !$0.pickupTimedOut(at: time) }
         let unused = live.filter { $0.pickedUp == nil }.sorted {
             ($0.demand.time, $0.id.uuidString) > ($1.demand.time, $1.id.uuidString)
         }
@@ -328,7 +361,7 @@ final class GitHubJobDispatch {
     func receive(_ events: [GitHubRunnerScaleSet.Offer], statistics: GitHubRunnerScaleSet.Statistics,
                  pollID: UUID?, in intake: Intake) throws {
         let runs = active.values.filter { $0.repository == intake.repository }
-        let now = Date()
+        let now = self.now()
         // Message bodies can be truncated or repeated. Use their identities only for priority and tracking.
         for event in events where event.messageType == "JobAssigned" {
             guard !intake.pending.contains(where: { $0.matches(event) }),
@@ -336,28 +369,29 @@ final class GitHubJobDispatch {
             let time = GitHubRunnerScaleSet.serverTime(event.details?.queueTime) ?? now
             intake.pending.append(Demand(event: event, time: time, pollID: pollID))
         }
-        var hasCompletion = false
+        var registrationsChanged = false
         for event in events where event.messageType == "JobStarted" || event.messageType == "JobCompleted" {
             intake.pending.removeAll { $0.matches(event) }
             let run = runs.first {
                 if let runner = event.runnerId, runner != 0 { return $0.runner == runner }
                 return $0.pickedUp?.matches(event) == true
             }
+            guard let run else { continue }
             if event.messageType == "JobStarted" {
-                run?.pickedUp = Demand(event: event, time: now, pollID: pollID)
-            } else if let run {
+                run.pickedUp = JobIdentity(event)
+            } else {
                 run.completed = true
-                hasCompletion = true
             }
+            registrationsChanged = true
         }
-        if hasCompletion { try saveRegistrations() }
+        if registrationsChanged { try saveRegistrations() }
         intake.statistics = statistics
         intake.lastPoll = pollID
         reconcileDemand(in: intake, pollID: pollID)
     }
 
     private func reconcileDemand(in intake: Intake, pollID: UUID? = nil) {
-        let now = Date()
+        let now = self.now()
         let missing = max(0, (intake.assigned ?? 0) - runningCount(for: intake.repository))
         intake.pending.sort { $0.time < $1.time }
         intake.pending = Array(intake.pending.prefix(missing))
@@ -377,6 +411,14 @@ final class GitHubJobDispatch {
             }
             guard let intake = candidates.min(by: { $0.pending[0].time < $1.pending[0].time }) else { return }
             var eligible = waiting.indices.filter { canUse(waiting[$0], for: intake.repository) }
+            let previous = macsToReplace[intake.repository] ?? []
+            if let first = previous.first {
+                let alternatives = eligible.filter { !previous.contains(waiting[$0].slot.mac) }
+                if !alternatives.isEmpty { eligible = alternatives }
+                else if eligible.contains(where: { waiting[$0].slot.mac != first }) {
+                    eligible.removeAll { waiting[$0].slot.mac == first }
+                }
+            }
             if let order = runnerOrder?() {
                 eligible.sort {
                     (order.firstIndex(of: waiting[$0].slot.mac) ?? order.count) <
@@ -390,6 +432,10 @@ final class GitHubJobDispatch {
             }) else { return }
             let offer = waiting.remove(at: index)
             let run = Reservation(intake, intake.pending.removeFirst(), service: offer.service)
+            if let first = previous.first {
+                run.replacingMac = first
+                macsToReplace[intake.repository] = previous.count == 1 ? nil : Array(previous.dropFirst())
+            }
             active[offer.slot] = run
             run.record(.slotAcquired, slot: offer.slot)
             offer.ready.yield()
@@ -441,7 +487,7 @@ final class GitHubJobDispatch {
                 throw error
             }
             try Task.checkCancellation()
-            guard intakes[intake.repository] === intake, !isSurplus(run, in: intake) else {
+            guard intakes[intake.repository] === intake, !shouldWithdraw(run, at: now()) else {
                 throw CancellationError()
             }
             do { try saveRegistrations() }
@@ -450,7 +496,11 @@ final class GitHubJobDispatch {
                 throw error
             }
             try await deliver(job)
-            run.delivered = true
+            run.deliveredAt = now()
+            // The runner already owns the job. Report a failed write through the listener
+            // without removing the registration saved before delivery.
+            do { try saveRegistrations() }
+            catch { intake.failure = error }
             run.record(.runnerDispatched, slot: slot)
             return job
         } catch {
@@ -473,6 +523,8 @@ final class GitHubJobDispatch {
     private func remove(_ slot: Slot, run: Reservation) async throws {
         if let removal = run.removal { return try await removal.value }
         let repository = run.repository
+        if !run.delivered, let previous = run.replacingMac { macsToReplace[repository, default: []].insert(previous, at: 0) }
+        if run.pickupTimedOut(at: now()) { macsToReplace[repository, default: []].append(slot.mac) }
         let removal = Task {
             if let runner = run.runner {
                 do {
