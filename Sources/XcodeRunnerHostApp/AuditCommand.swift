@@ -99,17 +99,30 @@ extension HostControl {
         struct Trace: AsyncParsableCommand {
             static let configuration = CommandConfiguration(abstract: "Follow an operation through its recorded steps.")
             @Option var operation: String?
+            @Option var submission: String?
+            @Option(help: "Submitting dashboard pairing ID.") var dashboard: String?
             @Option(help: "Archive or TestFlight run ID.") var distribution: String?
             @OptionGroup var host: LocalHostOption
             @Flag var json = false
 
             @MainActor func run() async throws {
                 let target = try host.destination()
-                guard (operation != nil) != (distribution != nil), let identifier = operation ?? distribution else {
-                    throw ValidationError("Choose --operation ID or --distribution ID.")
+                guard [operation, distribution, submission].compactMap({ $0 }).count == 1,
+                      dashboard == nil || submission != nil else {
+                    throw ValidationError("Choose --operation ID, --distribution ID or --submission ID [--dashboard ID].")
                 }
-                var query = AuditQuery(category: distribution != nil ? "distribution" : nil,
-                                       operationID: UUID(uuidString: identifier)?.uuidString ?? identifier)
+                var query = AuditQuery()
+                if let submission {
+                    guard let id = UUID(uuidString: submission) else { throw ValidationError("Invalid submission ID.") }
+                    query.submissionID = id.uuidString
+                    if let dashboard {
+                        guard let actor = UUID(uuidString: dashboard) else { throw ValidationError("Invalid dashboard ID.") }
+                        query.actor = actor.uuidString
+                    }
+                } else if let identifier = operation ?? distribution {
+                    query.category = distribution == nil ? nil : "distribution"
+                    query.operationID = UUID(uuidString: identifier)?.uuidString ?? identifier
+                }
                 var events: [AuditEvent] = []
                 var gaps = Set<String>()
                 repeat {
@@ -119,6 +132,9 @@ extension HostControl {
                     query.cursor = page.nextCursor
                     gaps.formUnion(page.coverage.gaps)
                 } while query.cursor != nil
+                if submission != nil, Set(events.map(\.actor)).count > 1 {
+                    throw ValidationError("Multiple dashboards used this submission ID. Add --dashboard ID.")
+                }
                 let trace = AuditTrace(events: events.reversed(), gaps: gaps.sorted())
                 if json { return try HostControl.write(trace) }
                 for item in trace.events {

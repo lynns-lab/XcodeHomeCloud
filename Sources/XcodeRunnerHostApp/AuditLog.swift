@@ -44,6 +44,7 @@ struct AuditQuery: Codable, Sendable {
     var event: String?
     var outcome: String?
     var operationID: String?
+    var submissionID: String?
     var limit = 100
     var cursor: String?
 }
@@ -178,6 +179,9 @@ private actor AuditStore {
             if try AuditEvent.all.fetchCount(db) > 0 {
                 try #sql("UPDATE auditState SET runnerSince = \(bind: upgrade)").execute(db)
             }
+        }
+        migrator.registerMigration("Index audit submissions") { db in
+            try #sql("CREATE INDEX auditSubmission ON auditEvents(json_extract(details, '$.submissionID'))").execute(db)
         }
         try migrator.migrate(queue)
         database = queue
@@ -335,6 +339,9 @@ private actor AuditStore {
             if let category = query.category { rows = rows.where { $0.category.eq(category) } }
             if let event = query.event { rows = rows.where { $0.event.eq(event) } }
             if let operation = query.operationID { rows = rows.where { $0.operationID.eq(operation) } }
+            if let id = query.submissionID {
+                rows = rows.where { #sql("json_extract(\($0.details), '$.submissionID')", as: String?.self).eq(id) }
+            }
             if let outcome = query.outcome { rows = rows.where { $0.outcome.eq(outcome) } }
 
             var events = try rows.limit(limit + 1).fetchAll(db)

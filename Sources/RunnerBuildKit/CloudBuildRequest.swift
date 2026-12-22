@@ -50,8 +50,9 @@ public struct CloudBuildRequest: Sendable {
 
 /// Arguments understood by the signed dashboard, including the explicit opt-in to a repository environment.
 package enum DashboardCommand {
-    package static func run(_ command: [String], outputDirectory: URL, repositoryEnvironment: String?, includePaths: [String] = []) -> [String] {
+    package static func run(_ command: [String], outputDirectory: URL, repositoryEnvironment: String?, includePaths: [String] = [], submissionID: UUID? = nil) -> [String] {
         var arguments = ["--run-on-host", "--output-directory", outputDirectory.path(percentEncoded: false)]
+        if let submissionID { arguments.append("--submission-id=" + submissionID.uuidString) }
         if let repositoryEnvironment { arguments.append("--repository-environment=" + repositoryEnvironment) }
         arguments += includePaths.map { "--include-path=\($0)" }
         return arguments + ["--"] + command

@@ -834,6 +834,7 @@ final class HostSettingsModel {
         refreshBuildService()
         refreshRunnerLabels()
         // The Macs paired with this Mac read and change its settings through the owner of this Mac's window.
+        self.operations.host = self
         self.management.settings = self
         self.managedMacs.managingHost = self
         self.github.pairedMacs = self.managedMacs

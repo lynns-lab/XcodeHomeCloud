@@ -70,6 +70,12 @@ A `secrets.change` event identifies the item, operation, repository ID and store
 
 Use `keys` events to check administrator changes, release key revisions, repository and account grants, recovery and rollback. Key IDs are local registry IDs. The log excludes credentials and key material.
 
+### Explain a dashboard run
+
+Copy the submission ID from the Runs detail or the CLI's standard error. Run `xcode-runner host audit trace --submission ID --json`. If two dashboards used the same ID, add `--dashboard PAIRING_ID`. The summary describes the latest attempt. Earlier refusals, interrupted attempts and cleanup warnings remain in the event list.
+
+Check `submission.candidate` for ranking, capacity and the reason for each exclusion or selection. Estimates use recent successful runs or relative speeds. Macs without an estimate share the best candidate time, or zero when no estimates exist. Rotation breaks ties. Compare `submission.exit` with `submission.finished` before concluding that a successful process also returned its results.
+
 ### Trace an archive or TestFlight upload
 
 Find an archive in `host audit list --category distribution --json`. Use `host audit trace --distribution ID --json` with its run ID. The archive, each upload attempt and subsequent App Store Connect checks share that ID. Check the actor on each event. A different dashboard can request an upload or cancellation. Background checks use the system actor.

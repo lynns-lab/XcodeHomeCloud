@@ -22,6 +22,8 @@ final class JobDurations {
     struct Estimates {
         var seconds: [UUID: TimeInterval] = [:]
         var ratios: [UUID: Double] = [:]
+        var sampleCounts: [UUID: Int] = [:]
+        var comparisons: [UUID: Int] = [:]
 
         func ordered(_ runners: [PairedMac?], manager: UUID) -> [PairedMac?] {
             let times = seconds.isEmpty ? ratios : seconds
@@ -129,6 +131,9 @@ final class JobDurations {
             for id in times.keys { comparisons[id, default: 0] += 1 }
         }
         var estimates = Estimates(seconds: job.flatMap { durations[$0] } ?? [:])
+        if let job {
+            estimates.sampleCounts = samples[job]?.mapValues { $0.count { $0.exitedAt > $0.startedAt } } ?? [:]
+        }
         // Break ties independently of the runner rotation so retries use the same reference Mac.
         guard let reference = comparisons.max(by: {
             ($0.value, $0.key.uuidString) < ($1.value, $1.key.uuidString)
@@ -139,6 +144,7 @@ final class JobDurations {
             for (id, duration) in times { ratios[id, default: []].append(duration / base) }
         }
         estimates.ratios = ratios.compactMapValues(Self.median)
+        estimates.comparisons = ratios.mapValues(\.count)
         let normalized = estimates.seconds.compactMap { id, seconds in
             estimates.ratios[id].map { seconds / $0 }
         }
