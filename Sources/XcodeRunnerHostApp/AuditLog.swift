@@ -190,6 +190,9 @@ private actor AuditStore {
         migrator.registerMigration("Index dispatch observations") { db in
             try #sql("CREATE INDEX auditRunner ON auditEvents(repository, json_extract(details, '$.runnerID'))").execute(db)
             try #sql("CREATE INDEX auditDispatch ON auditEvents(json_extract(details, '$.dispatchID'))").execute(db)
+            try #sql("CREATE INDEX auditPreviousDispatch ON auditEvents(json_extract(details, '$.previousDispatchID'))").execute(db)
+            try #sql("CREATE INDEX auditJobIdentity ON auditEvents(repository, json_extract(details, '$.scaleSetJobID'))").execute(db)
+            try #sql("CREATE INDEX auditRequestIdentity ON auditEvents(repository, json_extract(details, '$.runnerRequestID'))").execute(db)
             try #sql("CREATE INDEX auditGitHubRun ON auditEvents(json_extract(details, '$.githubRunID'))").execute(db)
         }
         try migrator.migrate(queue)
@@ -215,10 +218,11 @@ private actor AuditStore {
                     let key = String(runner)
                     let id = "actions/\(repo)/\(run)/\(attempt)/\(job.id)/\(job.conclusion ?? job.status)"
                     let matches = AuditEvent.where {
-                        $0.repository.eq(repo) && $0.event.eq("dispatch.jobStarted") &&
+                        $0.repository.eq(repo) && $0.event.in(["dispatch.jobStarted", "dispatch.jobCompleted", "dispatch.dispatched"]) &&
                         #sql("json_extract(\($0.details), '$.runnerID')", as: String?.self).eq(key)
                     }
-                    guard var entry = try matches.order { $0.id.desc() }.fetchOne(db),
+                    let candidates = try matches.order { $0.id.desc() }.fetchAll(db)
+                    guard var entry = candidates.first(where: { $0.event == "dispatch.jobStarted" }) ?? candidates.first,
                           cutoff.map({ entry.occurredAt >= $0 }) ?? true,
                           entry.details["githubRunID"].map({ $0 == String(run) }) ?? true,
                           try AuditEvent.where({ $0.eventID.eq(id) }).fetchOne(db) == nil else { continue }
@@ -230,6 +234,7 @@ private actor AuditStore {
                     entry.details["githubRunID"] = String(run)
                     entry.details["attempt"] = String(attempt)
                     entry.details["actionsJobID"] = String(job.id)
+                    entry.details["match"] = "actionsRunner"
                     entry.details["conclusion"] = job.conclusion
                     if let start = job.startedAt, let end = job.completedAt, end >= start {
                         entry.details["executionMS"] = String(Int(end.timeIntervalSince(start) * 1000))
@@ -250,17 +255,37 @@ private actor AuditStore {
                 includeFailures(in: &settings)
                 if entry.category == "dispatch", entry.details["dispatchID"] == nil,
                    ["dispatch.jobStarted", "dispatch.jobCompleted"].contains(entry.event),
-                   let runner = entry.details["runnerID"], let repository = entry.repository {
-                    let last = AuditEvent.where {
-                        $0.repository.eq(repository) && $0.event.eq("dispatch.dispatched") &&
-                        #sql("json_extract(\($0.details), '$.runnerID')", as: String?.self).eq(runner)
-                    }.order { $0.id.desc() }
-                    if let match = try last.fetchOne(db),
+                   let repository = entry.repository {
+                    let match: AuditEvent?
+                    if let runner = entry.details["runnerID"] {
+                        match = try AuditEvent.where {
+                            $0.repository.eq(repository) && $0.event.eq("dispatch.dispatched") &&
+                            #sql("json_extract(\($0.details), '$.runnerID')", as: String?.self).eq(runner)
+                        }.order { $0.id.desc() }.fetchOne(db)
+                    } else if let set = entry.details["scaleSetID"], entry.event == "dispatch.jobCompleted" {
+                        let starts = AuditEvent.where {
+                            $0.repository.eq(repository) && $0.event.eq("dispatch.jobStarted") &&
+                            #sql("json_extract(\($0.details), '$.scaleSetID')", as: String?.self).eq(set)
+                        }.order { $0.id.desc() }
+                        if let uuid = entry.details["scaleSetJobID"] {
+                            match = try starts.where {
+                                #sql("json_extract(\($0.details), '$.scaleSetJobID')", as: String?.self).eq(uuid)
+                            }.fetchOne(db)
+                        } else if let request = entry.details["runnerRequestID"], request != "0" {
+                            match = try starts.where {
+                                #sql("json_extract(\($0.details), '$.runnerRequestID')", as: String?.self).eq(request)
+                            }.fetchOne(db)
+                        } else { match = nil }
+                    } else { match = nil }
+                    if let match, match.details["dispatchID"] != nil,
                        settings.cutoff(at: entry.recordedAt).map({ match.occurredAt >= $0 }) ?? true {
                         entry.mac = match.mac
                         entry.macName = match.macName
                         entry.operationID = match.operationID
                         for key in ["dispatchID", "attemptID", "macID", "slot", "demandID", "demandRunID", "demandJobID"] {
+                            entry.details[key] = match.details[key]
+                        }
+                        for key in ["runnerID", "githubRunID", "scaleSetJobID", "attempt"] where entry.details[key] == nil {
                             entry.details[key] = match.details[key]
                         }
                         entry.details["match"] = "runner"

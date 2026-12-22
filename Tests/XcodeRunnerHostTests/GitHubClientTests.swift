@@ -608,9 +608,9 @@ struct GitHubClientTests {
         #expect(sent["macID"] as? String == second.mac.uuidString)
         #expect(sent["vmSlot"] as? Int == (native ? nil : 2) && sent["runnerID"] as? Int == 9)
         #expect(sent["dispatchID"] as? String == newer.id.uuidString)
-        let access = AuditEvent(actor: "local", source: "cli", mac: "manager", category: "audit", event: "audit.read", outcome: "succeeded")
         func trace(_ query: AuditQuery) async throws -> AuditPage {
-            try await audit.answer(.list(query), administrator: false, access: access) { true }
+            let access = AuditEvent(actor: "local", source: "cli", mac: "manager", category: "audit", event: "audit.read", outcome: "succeeded")
+            return try await audit.answer(.list(query), administrator: false, access: access) { true }
         }
         let initial = try await trace(.init(dispatchID: newer.id.uuidString))
         let actual = try #require(initial.events.first { $0.event == "dispatch.jobStarted" })
@@ -619,11 +619,20 @@ struct GitHubClientTests {
         #expect(initial.events.contains { $0.event == "dispatch.candidate" && $0.outcome == "selected" })
         #expect(!String(decoding: try JSONEncoder().encode(initial), as: UTF8.self).contains("one-job"))
         let missing = try await trace(.init(githubRunID: "302", githubAttempt: 2))
-        #expect(!missing.coverage.gaps.isEmpty)
+        #expect(missing.coverage.gaps == ["unresolvedAttempt/" + newer.id.uuidString])
         let job = ActionJob(id: 223, name: "Build", status: "completed", conclusion: "success", htmlUrl: nil, steps: nil, runnerId: 9)
         for _ in 0..<2 { audit.identify([job], repository: 1, run: 302, attempt: 2) }
         let result = try await trace(.init(githubRunID: "302", githubAttempt: 2))
+        #expect(result.coverage.gaps.isEmpty)
         #expect(result.events.filter { $0.details["actionsJobID"] == "223" }.count == 1)
+        let open = ActionJob(id: 224, name: "Other", status: "in_progress", conclusion: nil, htmlUrl: nil, steps: nil, runnerId: 10)
+        audit.identify([open], repository: 2, run: 303, attempt: 1)
+        let other = try await trace(.init(githubRunID: "303", githubAttempt: 1))
+        #expect(other.events.contains { $0.details["actionsJobID"] == "224" })
+        try dispatch.receive(JSONDecoder().decode([GitHubRunnerScaleSet.Offer].self, from: Data(done.utf8)),
+                             statistics: .init(totalAssignedJobs: 0, totalAvailableJobs: 0), pollID: UUID(), in: a)
+        let late = try await trace(.init(dispatchID: newer.id.uuidString))
+        #expect(late.events.first?.event == "dispatch.jobCompleted" && late.events.first?.details["runnerID"] == "9")
         #expect(result.events.contains { $0.event == "dispatch.reserved" })
         #expect(try await trace(.init(githubRunID: "302", githubAttempt: 1)).events.isEmpty)
     }

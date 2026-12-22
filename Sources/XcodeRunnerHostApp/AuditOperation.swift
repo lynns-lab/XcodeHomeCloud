@@ -60,26 +60,46 @@ struct AuditTrace: Encodable {
         }) {
             return Summary(outcome: latest.outcome, steps: events.count)
         }
-        if let last = events.last, last.category == "signing" {
+        if let last = events.last, last.category == "signing", !events.contains(where: { $0.category == "dispatch" }) {
             let complete = last.event == "signing.receipt" || !["requested", "succeeded"].contains(last.outcome)
             return Summary(outcome: complete ? last.outcome : "pending", steps: events.count)
         }
         if events.contains(where: { $0.category == "dispatch" }) {
-            let actions = events.filter { $0.event == "dispatch.actionsJob" }
-            let result: String
-            if actions.contains(where: { $0.outcome == "failure" }) { result = "failed" }
-            else if let job = actions.last { result = job.outcome }
-            else if events.contains(where: { $0.event == "dispatch.jobCompleted" }) { result = "completed" }
-            else if let last = events.last(where: { ["dispatch.delivery", "dispatch.jobStarted", "dispatch.withdrawn",
-                                                       "dispatch.dispatched", "dispatch.listenerExit"].contains($0.event) }) {
-                result = last.event == "dispatch.listenerExit" && last.outcome == "finished" ? "unknown" : last.outcome
-            } else { result = "pending" }
-            return Summary(outcome: result, steps: events.count)
+            return Summary(outcome: dispatchOutcome, steps: events.count)
         }
         let results = Set(events.map(\.outcome))
         let outcome = ["failed", "refused", "unknown", "pending", "cancelled", "superseded"].first(where: results.contains)
             ?? events.last?.outcome ?? "unknown"
         return Summary(outcome: outcome, steps: events.count)
+    }
+
+    private var dispatchOutcome: String {
+        let decisions = events.filter { $0.category == "dispatch" }
+        let jobs = Dictionary(grouping: decisions.filter {
+            ["dispatch.jobStarted", "dispatch.jobCompleted", "dispatch.actionsJob"].contains($0.event)
+        }) { $0.details["dispatchID"] ?? $0.operationID }
+        let latest = jobs.values.compactMap { group in
+            group.compactMap { $0.details["attempt"].flatMap(Int.init) }.max()
+        }.max()
+        let outcomes = jobs.values.compactMap { group -> String? in
+            if let latest, let number = group.compactMap({ $0.details["attempt"].flatMap(Int.init) }).max(),
+               number < latest { return nil }
+            if let confirmed = group.last(where: { $0.event == "dispatch.actionsJob" && $0.details["conclusion"] != nil }) {
+                return confirmed.outcome
+            }
+            if group.contains(where: { $0.event == "dispatch.jobCompleted" || $0.outcome == "completed" }) { return "completed" }
+            return "running"
+        }
+        if outcomes.contains("running") { return "running" }
+        if outcomes.contains("failure") { return "failed" }
+        if let outcome = outcomes.first { return outcomes.allSatisfy { $0 == outcome } ? outcome : "completed" }
+        if let last = decisions.last(where: { ["dispatch.delivery", "dispatch.withdrawn", "dispatch.dispatched"].contains($0.event) }) {
+            if last.event == "dispatch.dispatched", decisions.contains(where: {
+                $0.event == "dispatch.listenerExit" && $0.operationID == last.operationID
+            }) { return "unknown" }
+            return last.outcome
+        }
+        return "pending"
     }
 
     func encode(to encoder: any Encoder) throws {
