@@ -59,7 +59,7 @@ package struct KeychainSecretStore: SecretStore {
         var result: CFTypeRef?
         let status = SecItemCopyMatching(query as CFDictionary, &result)
         if status == errSecItemNotFound { return nil }
-        try check(status)
+        try Self.check(status)
         guard let data = result as? Data else {
             throw CocoaError(.fileReadCorruptFile, userInfo: [NSLocalizedDescriptionKey: "The Keychain item has no data."])
         }
@@ -72,9 +72,9 @@ package struct KeychainSecretStore: SecretStore {
         if status == errSecItemNotFound {
             var item = baseQuery
             item[kSecValueData] = data
-            try check(SecItemAdd(item as CFDictionary, nil))
+            try Self.check(SecItemAdd(item as CFDictionary, nil))
         } else {
-            try check(status)
+            try Self.check(status)
         }
     }
 
@@ -82,23 +82,124 @@ package struct KeychainSecretStore: SecretStore {
     package func insert(_ data: Data) throws {
         var item = baseQuery
         item[kSecValueData] = data
-        try check(SecItemAdd(item as CFDictionary, nil))
+        try Self.check(SecItemAdd(item as CFDictionary, nil))
     }
 
     package func remove() throws {
         let status = SecItemDelete(baseQuery as CFDictionary)
-        if status != errSecItemNotFound { try check(status) }
+        if status != errSecItemNotFound { try Self.check(status) }
     }
 
     private var baseQuery: [CFString: Any] {
-        // The app ships without a provisioning profile for data-protection keychain access groups.
+        // Pairings, credentials and local release settings stay in the login keychain.
         [kSecClass: kSecClassGenericPassword, kSecAttrService: service, kSecAttrAccount: account]
     }
 
-    private func check(_ status: OSStatus) throws {
+    fileprivate static func check(_ status: OSStatus) throws {
         guard status == errSecSuccess else {
             let message = SecCopyErrorMessageString(status, nil) as String? ?? "Unknown Keychain error"
             throw NSError(domain: NSOSStatusErrorDomain, code: Int(status), userInfo: [NSLocalizedDescriptionKey: message])
         }
+    }
+}
+
+/// A whole release registry is one synchronizable item. The revision participates in
+/// the update query so a locally delivered change cannot be overwritten by a stale edit.
+package protocol SynchronizedSecrets: Sendable {
+    func installationID() throws -> UUID
+    func accounts() throws -> [UUID]
+    func read(_ id: UUID) throws -> Data?
+    func save(_ data: Data, id: UUID, revision: UUID, replacing previous: UUID?) throws
+    func remove(_ id: UUID, revision: UUID) throws
+}
+
+package struct ICloudReleaseStore: SynchronizedSecrets {
+    package init() {}
+
+    private var query: [CFString: Any] {
+        [kSecClass: kSecClassGenericPassword, kSecAttrService: "lynnpd.xcodehomerunner.icloud-release-keys",
+         kSecUseDataProtectionKeychain: true, kSecAttrSynchronizable: true]
+    }
+
+    private func match(_ search: [CFString: Any]) throws -> CFTypeRef? {
+        var result: CFTypeRef?
+        let status = SecItemCopyMatching(search as CFDictionary, &result)
+        if status == errSecItemNotFound { return nil }
+        try KeychainSecretStore.check(status)
+        return result
+    }
+
+    /// A login keychain copied to another Mac must not activate the manager there.
+    package func installationID() throws -> UUID {
+        var item: [CFString: Any] = [
+            kSecClass: kSecClassGenericPassword, kSecUseDataProtectionKeychain: true,
+            kSecAttrService: "lynnpd.xcodehomerunner.release-installation", kSecAttrAccount: "manager"
+        ]
+        var search = item
+        search[kSecReturnData] = true
+        if let result = try match(search) {
+            guard let data = result as? Data, let id = UUID(uuidString: String(decoding: data, as: UTF8.self)) else {
+                throw CocoaError(.coderInvalidValue)
+            }
+            return id
+        }
+        let id = UUID()
+        item[kSecAttrAccessible] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        item[kSecValueData] = Data(id.uuidString.utf8)
+        try KeychainSecretStore.check(SecItemAdd(item as CFDictionary, nil))
+        return id
+    }
+
+    package func accounts() throws -> [UUID] {
+        var search = query
+        search[kSecMatchLimit] = kSecMatchLimitAll
+        search[kSecReturnAttributes] = true
+        guard let result = try match(search) else { return [] }
+        guard let rows = result as? [[String: Any]] else { throw CocoaError(.coderInvalidValue) }
+        return try rows.map { row in
+            guard let name = row[kSecAttrAccount as String] as? String, let id = UUID(uuidString: name) else {
+                throw CocoaError(.coderInvalidValue)
+            }
+            return id
+        }
+    }
+
+    package func read(_ id: UUID) throws -> Data? {
+        var search = query
+        search[kSecAttrAccount] = id.uuidString
+        search[kSecReturnData] = true
+        guard let result = try match(search) else { return nil }
+        guard let data = result as? Data else { throw CocoaError(.coderInvalidValue) }
+        return data
+    }
+
+    /// A dashboard can check delivery of a particular revision without reading private data.
+    package func received(_ id: UUID, revision: UUID) throws -> Bool {
+        var search = query
+        search[kSecAttrAccount] = id.uuidString
+        search[kSecAttrGeneric] = Data(revision.uuidString.utf8)
+        search[kSecReturnAttributes] = true
+        return try match(search) != nil
+    }
+
+    package func save(_ data: Data, id: UUID, revision: UUID, replacing previous: UUID?) throws {
+        var item = query
+        item[kSecAttrAccount] = id.uuidString
+        let updates: [CFString: Any] = [kSecValueData: data, kSecAttrGeneric: Data(revision.uuidString.utf8)]
+        if let previous {
+            item[kSecAttrGeneric] = Data(previous.uuidString.utf8)
+            try KeychainSecretStore.check(SecItemUpdate(item as CFDictionary, updates as CFDictionary))
+        } else {
+            item[kSecAttrAccessible] = kSecAttrAccessibleAfterFirstUnlock
+            item.merge(updates) { _, value in value }
+            try KeychainSecretStore.check(SecItemAdd(item as CFDictionary, nil))
+        }
+    }
+
+    package func remove(_ id: UUID, revision: UUID) throws {
+        var item = query
+        item[kSecAttrAccount] = id.uuidString
+        item[kSecAttrGeneric] = Data(revision.uuidString.utf8)
+        try KeychainSecretStore.check(SecItemDelete(item as CFDictionary))
     }
 }

@@ -292,6 +292,13 @@ struct EnvironmentsList: View {
                             }
                         }
                     }
+                    if model.manager.localSettings != nil || model.keychain.sync != nil {
+                        Button("iCloud Keychain…", systemImage: "icloud") { model.keychain.showingCloud = true }
+                            .disabled(model.connection != nil || model.keychain.saving)
+                    }
+                    if let problems = model.keychain.sync?.problems, !problems.isEmpty {
+                        ErrorText("Some signing identities need attention. Open iCloud Keychain for details.")
+                    }
                     ForEach(model.keychain.keys) { key in
                         Label {
                             Text(key.name)
@@ -348,6 +355,9 @@ struct EnvironmentsView: View {
             }
         }
         .disabled(model.connection != nil)
+        .sheet(isPresented: $keychain.showingCloud) {
+            ReleaseCloudView(model: model)
+        }
         .sheet(item: $keychain.editor) { draft in
             ReleaseKeyEditor(model: model, draft: draft)
         }

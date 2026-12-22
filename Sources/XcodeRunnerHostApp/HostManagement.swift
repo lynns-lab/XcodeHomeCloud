@@ -80,6 +80,27 @@ final class HostManagement {
         (dashboards + (settings?.managedMacs.runnerDashboards ?? [])).filter { !$0.needsPairing }
     }
 
+    func requireKeyReapproval() throws -> (@MainActor @Sendable () throws -> Void)? {
+        guard !keyAdministrators.isEmpty else { return nil }
+        let previous = keyAdministrators
+        var record = try recordForChange()
+        record.keyAdministrators = nil
+        try store.write(JSONEncoder().encode(record))
+        keyAdministrators = [:]
+        return { [self] in
+            var current = try recordForChange()
+            let candidates = availableKeyAdministrators
+            let unchanged = previous.filter { id, digest in
+                guard let key = candidates.first(where: { $0.id == id })?.key else { return false }
+                return digest == Data(SHA256.hash(data: key))
+            }
+            let restored = unchanged.merging(keyAdministrators) { _, new in new }
+            current.keyAdministrators = restored
+            try store.write(JSONEncoder().encode(current))
+            keyAdministrators = restored
+        }
+    }
+
     // Local UI only. A new pairing or runner dashboard grant has a different ID.
     func allowKeyAdministration(_ allow: Bool, for id: UUID) throws {
         try restorePairingsIfNeeded()

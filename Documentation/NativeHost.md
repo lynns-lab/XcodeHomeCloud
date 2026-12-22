@@ -113,14 +113,36 @@ Open **Environments → Manager Keychain** on the manager. Under **Key Administr
 On the manager or an approved dashboard, click **Add Key…**. Give the key a name and choose a source.
 
 - **Manager Keychain** lists Developer ID Application identities already on the manager. Use the fingerprint to distinguish certificates with the same name.
+- **Developer ID on This Mac** lets an approved dashboard send a selected identity to the manager over its paired connection. You do not need to export a file. macOS may ask you to allow access to the private key.
 - **Developer ID Application (.p12)** installs a signing identity on the manager. Select the file and enter its password.
 - **App Store Connect (.p8)** saves a team API key for notarization. Select the private key file, then enter the issuer ID and key ID.
 
 New keys have no repository permissions. Select a key and check the saved private or public repositories under **Allowed Repositories**. Each change takes effect in the registry immediately. To see the keys assigned to a repository, select the repository and expand **Manager Keychain**. You can revoke a permission even after the repository leaves the selection.
 
-Use **Edit Key…** to replace a key for all its repositories. **Remove Key…** clears its permissions and deletes a saved notarization key. Keep a backup of your .p8 file. Signing identities stay installed because other apps may use them.
+Use **Edit Key…** to replace a key for all its repositories. **Remove Key…** clears its permissions and deletes a saved notarization key. Signing identities stay installed because other apps may use them. Keep the original .p8 safe until you verify recovery.
 
 The manager returns only key details and permissions. Registration leaves GitHub secrets, release workflows and TestFlight settings unchanged.
+
+### Recover release keys with iCloud Keychain
+
+On the manager, open **Environments → Manager Keychain → iCloud Keychain…**. Choose **Enable iCloud Keychain** to move the release registry to the manager's iCloud Keychain. Existing installations stay local until you enable this. Use the signed, provisioned build and turn on **Passwords & Keychain** in iCloud settings.
+
+This includes notarization keys, key and issuer IDs, repository grants, automatic signing settings and allowed GitHub accounts. For each registered or automatically selected Developer ID Application identity, XcodeHomeRunner saves the certificate and exportable private key in the same app-only Keychain item. macOS can ask for permission. If an identity is missing or does not allow export, its registration alone cannot restore a signing key. Check the warnings and use **Update Signing Identities** after changing certificates in Keychain Access.
+
+Changes and removals sync to other devices using the same Apple Account. Delivery can take time. Before erasing the manager, open **iCloud Keychain…** on an approved dashboard using that Apple Account and confirm it has received the latest change. A successful save on the manager alone does not confirm delivery.
+
+To restore after a clean install:
+
+1. Stop the old manager, if available. Start the service on the replacement manager, sign in to the same Apple Account and turn on iCloud Keychain.
+2. Open **iCloud Keychain…** on the replacement manager. Refresh, expand the previous manager's entry and check the date, keys and grants. Choose **Restore on This Mac**. This installs the identities in the login keychain for codesign. Other Macs do not install keys automatically.
+3. Reconnect GitHub and select the matching repositories. Review the restored grants before running a release. Pair dashboards again as needed and approve each one under **Key Administrators**.
+
+If the previous registry has not arrived, check your Apple Account and refresh. To start over, choose the option shown on this Mac. You can still restore a registry that arrives later while the new registry is empty.
+
+- On a clean installation, **Enable iCloud Keychain** creates a registry from the current local settings.
+- If this Mac was already enrolled and its iCloud item is missing, **Start a New Release Keychain** creates an empty registry and clears dashboard approvals. It leaves the previous iCloud item intact.
+
+Restoring changes which manager owns the registry. The previous manager loses access through XcodeHomeRunner once it receives the change. iCloud cannot invalidate an offline copy immediately. Restoring does not remove installed identities from the old Mac. Dashboard approvals, pairing credentials, GitHub credentials, repository secrets and TestFlight settings stay local.
 
 ### Automatically sign and notarize macOS releases
 
