@@ -289,6 +289,8 @@ struct GitHubClientTests {
         archive.waitUntilExit()
         try #require(archive.terminationStatus == 0)
         #expect(try await GitHubClient.cacheUsage(inLogs: zip) == CompilationCacheUsage(hits: 9, cacheableTasks: 10))
+        #expect(try await GitHubClient.cacheUsage(inLogs: root.appending(path: "1_Tests.txt"), archived: false)
+            == CompilationCacheUsage(hits: 1, cacheableTasks: 2))
     }
 
     @Test func actionRunsRemainCompatibleWithPeersWithoutTimingsOrActors() throws {
@@ -1370,7 +1372,7 @@ struct GitHubClientTests {
 
     @available(macOS 27, *)
     @MainActor @Test(arguments: [
-        (VMReport(exitStatus: 0), nil),
+        (VMReport(usage: .init(hits: 3, cacheableTasks: 5), exitStatus: 0), nil),
         (VMReport(exitStatus: 4), "The guest Actions listener ended with status 4."),
         (VMReport(error: "Proxy unavailable"), "The guest Actions listener could not start. Proxy unavailable")
     ])
@@ -1410,6 +1412,7 @@ struct GitHubClientTests {
         }
         defer { agent.cancel() }
         var retired = false
+        var measured: CompilationCacheUsage?
         let controls = PublicRunnerControls(installation: .init(homeDirectory: .temporaryDirectory), pinnedRepositoryID: 1)
         controls.updateRepositories([.init(id: 1, fullName: job.repository, isPrivate: false, visibility: "public")])
         let slot = PublicVMSlot(1, controls: controls, beginActivity: activities.begin)
@@ -1425,7 +1428,7 @@ struct GitHubClientTests {
                         #expect(run == 18)
                         return CompilerSession(read: { $0 == key ? output : nil }, submit: nil)
                     }
-                }, launched: {
+                }, measured: { measured = $0 }, launched: {
                     #expect(activities.active == 1)
                 }, monitor: {
                     try await slot.monitor(job, started: { false }, observed: {})
@@ -1439,6 +1442,7 @@ struct GitHubClientTests {
             #expect(error.message == expectedError)
         }
         try await agent.value
+        #expect(measured == report.usage)
         #expect(retired)
         #expect(activities.started == 1 && activities.active == 0)
     }

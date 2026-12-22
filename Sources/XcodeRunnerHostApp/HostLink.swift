@@ -83,16 +83,16 @@ enum HostLinkRequest: Codable, Sendable {
     case nativeReport(NativeReport)
     case nativeReady(NativeOffer)
     case nativePrepared(RunnerTarget)
-    case nativeFinished(workload: RunnerWorkload, slot: Int, id: UUID, error: String?)
+    case nativeFinished(workload: RunnerWorkload, slot: Int, id: UUID, error: String?, usage: CompilationCacheUsage? = nil)
     case publicVMReady(slot: Int, repositoryID: Int?)
     case runnerReceived(UUID)
-    case publicVMFinished(slot: Int, id: UUID, error: String?)
+    case publicVMFinished(slot: Int, id: UUID, error: String?, usage: CompilationCacheUsage? = nil)
     case publicRepositories
     case publicRunnerReport(repositoryID: Int?, state: RunnerServiceState, details: PublicRunnerStatus.Details, activity: [RunnerMetricSample])
     case packageData(Data)
     case packageEnd
     case actions(repository: Int, attempt: ActionAttempt?)
-    case actionSummary(repository: Int, attempt: ActionAttempt)
+    case actionSummary(repository: Int, attempt: ActionAttempt, refresh: Bool? = nil)
     case runs
     case repositoryEntries(RepositoryEnvironmentRequest)
     case releaseKeys(ReleaseKeyRequest)

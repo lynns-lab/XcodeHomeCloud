@@ -72,6 +72,7 @@ struct ActionJob: Codable, Identifiable, ActionProgress {
     var startedAt: Date?
     var completedAt: Date?
     var runnerName: String?
+    var runnerId: Int?
 }
 
 extension ActionJob {
@@ -85,6 +86,7 @@ extension ActionJob {
         steps = try values.decodeIfPresent([Step].self, forKey: .steps)
         startedAt = try? values.decode(Date.self, forKey: .startedAt)
         completedAt = try? values.decode(Date.self, forKey: .completedAt)
+        runnerId = try values.decodeIfPresent(Int.self, forKey: .runnerId)
         let runner = try values.decodeIfPresent(String.self, forKey: .runnerName)
         runnerName = runner?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == true ? nil : runner
     }
@@ -130,7 +132,17 @@ extension ActionProgress {
 struct ActionSummary: Codable, Equatable, Sendable {
     var artifacts: Int?
     var cache: CompilationCacheUsage?
+    var jobCaches: [Int64: CompilationCacheUsage]?
     var logsUnavailable = false
+    enum Refresh: String, Codable { case waitingForRunner, showingLogs }
+    var refresh: Refresh?
+
+    var cacheDescription: String {
+        if refresh == .waitingForRunner { return "Pending" }
+        guard let cache else { return logsUnavailable ? "Unavailable" : "Not measured" }
+        if logsUnavailable { return "\(cache.summary) · Partial" }
+        return jobCaches == nil ? cache.summary : "\(cache.summary) · Measured builds only"
+    }
 }
 
 struct ActionAttempt: Codable, Hashable, Sendable {
@@ -327,15 +339,24 @@ final class ActionDetails {
     private(set) var failure: String?
     private(set) var summary: ActionSummary?
 
-    func loadSummary(for run: ActionRun, fetch: (ActionAttempt) async throws -> ActionSummary) async {
+    func loadSummary(for run: ActionRun, sleep: (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
+                     fetch: (ActionAttempt) async throws -> ActionSummary) async {
         guard failure == nil, (attemptStatus?.status ?? run.status) == "completed" else { return }
         let requested = ActionAttempt(run: run.id, number: attempt, startedAt: run.runStartedAt)
         let revision = attemptRevision
-        let reply: ActionSummary
-        do { reply = try await fetch(requested) }
-        catch { reply = ActionSummary(logsUnavailable: true) }
-        guard !Task.isCancelled, requested.number == attempt, revision == attemptRevision else { return }
-        summary = reply
+        while !Task.isCancelled, revision == attemptRevision {
+            let reply: ActionSummary
+            do { reply = try await fetch(requested) }
+            catch let error as HostLinkError where error.isConnectionFailure && summary?.refresh != nil {
+                do { try await sleep(.seconds(30)) } catch { return }
+                continue
+            } catch { reply = ActionSummary(logsUnavailable: true) }
+            guard !Task.isCancelled, revision == attemptRevision else { return }
+            summary = reply
+            guard let refresh = reply.refresh else { return }
+            do { try await sleep(refresh == .waitingForRunner ? .seconds(2) : .seconds(30)) }
+            catch { return }
+        }
     }
 
     private var attemptRevision = UUID()
@@ -516,7 +537,7 @@ private struct ActionRunDetails: View {
                     duration: complete ? run.duration : nil,
                     live: status.state == .running && run.status == "in_progress" && run.runStartedAt != nil, status: status,
                     artifacts: summary.map { $0.artifacts.map(String.init) ?? "Unavailable" } ?? pending,
-                    cache: summary.map { $0.logsUnavailable ? "Unavailable" : $0.cache?.summary ?? "Not measured" } ?? pending
+                    cache: summary?.cacheDescription ?? pending
                 )
                 if let summary, summary.logsUnavailable || summary.artifacts == nil {
                     Button("Retry Summary", action: retry).controlSize(.small)
@@ -528,8 +549,8 @@ private struct ActionRunDetails: View {
                                        workflow: details.dependencies?.fileName ?? run.name, event: run.event)
                         .id(run.runAttempt)
                 }
-                if let job = details.selectedJob, let steps = job.steps, !steps.isEmpty {
-                    Section(job.name) { ActionSteps(steps: steps) }
+                if let job = details.selectedJob, job.steps?.isEmpty == false || details.summary?.jobCaches?[job.id] != nil {
+                    Section(job.name) { ActionSteps(job: job, cache: details.summary?.jobCaches?[job.id]) }
                 }
             } else if !jobs.isEmpty {
                 Section("Jobs") {
@@ -585,12 +606,13 @@ private struct ActionJobRow: View {
     let macs: [ActionRunner]
 
     var body: some View {
-        if let steps = job.steps, !steps.isEmpty {
+        let cache = details.summary?.jobCaches?[job.id]
+        if job.steps?.isEmpty == false || cache != nil {
             DisclosureGroup(isExpanded: Binding(
                 get: { details.selectedJobID == job.id },
                 set: { details.selectedJobID = $0 ? job.id : nil }
             )) {
-                ActionSteps(steps: steps).padding(.leading, 24)
+                ActionSteps(job: job, cache: cache).padding(.leading, 24)
             } label: {
                 row
             }
@@ -617,10 +639,15 @@ private struct ActionJobRow: View {
 }
 
 private struct ActionSteps: View {
-    let steps: [ActionJob.Step]
+    let job: ActionJob
+    let cache: CompilationCacheUsage?
 
     var body: some View {
-        ForEach(steps, id: \.number) { step in
+        if let cache {
+            LabeledContent("Compilation cache hits", value: cache.summary)
+                .help("Only measured builds are included. Absolute tool paths bypass runner measurements.")
+        }
+        ForEach(job.steps ?? [], id: \.number) { step in
             LabeledContent {
                 ActionDuration(progress: step)
             } label: {

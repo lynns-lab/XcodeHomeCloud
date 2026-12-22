@@ -91,7 +91,9 @@ final class GitHubHostSettings {
         var cached: CachedActions?
         var task: Task<HostLinkReply, Never>?
         var summary: (attempt: Int?, task: Task<ActionSummary, Never>, viewers: Int)?
-        var measurement: (attempt: Int, cache: CompilationCacheUsage?)?
+        var measurement: (attempt: Int?, stored: [Int64: CompilationCacheUsage], summary: ActionSummary)?
+        var waitingForExit: (attempt: Int?, since: ContinuousClock.Instant)?
+        var jobLogs: [Int64: CompilationCacheUsage?] = [:]
         var artifacts: (count: Int, checked: ContinuousClock.Instant)?
     }
     @ObservationIgnored private var logDownload: Task<CompilationCacheUsage?, Error>?
@@ -911,6 +913,9 @@ final class GitHubHostSettings {
         }
         let key = ActionKey(repository: repository, attempt: attempt)
         let read = actionReads[key] ?? ActionRead()
+        // Reopening the run or choosing Retry Summary starts a fresh check.
+        // Automatic checks for a late report only call actionSummary.
+        if read.measurement?.summary.refresh == .showingLogs { read.measurement = nil }
         actionReads[key] = read
         let generation = accountGeneration
         let task = read.task ?? Task {
@@ -933,11 +938,16 @@ final class GitHubHostSettings {
 
     // Only the selected, completed attempt needs its logs. Keep the result with
     // the jobs, so opening the same run on another dashboard shares the download.
-    func actionSummary(in repository: Int, attempt: ActionAttempt) async -> HostLinkReply {
+    func actionSummary(in repository: Int, attempt: ActionAttempt, refresh: Bool = false) async -> HostLinkReply {
         let key = ActionKey(repository: repository, attempt: attempt)
+        // Other dashboards can evict the jobs while this one waits for the listener.
+        if refresh, actionReads[key]?.cached == nil {
+            let reply = await actions(in: repository, attempt: attempt)
+            if case .refused = reply { return reply }
+        }
         guard management?.manager == nil, !isShuttingDown, let accountID = account?.id,
               configuration.repositories.contains(where: { $0.id == repository }),
-              let read = actionReads[key], case .jobs(_, let state, _) = read.cached?.snapshot,
+              let read = actionReads[key], case .jobs(let jobs, let state, _) = read.cached?.snapshot,
               state.contents.status == "completed" else {
             return .refused("Open a completed run in a selected repository.")
         }
@@ -953,7 +963,9 @@ final class GitHubHostSettings {
             let artifacts = read.artifacts
             task = Task {
                 var result = ActionSummary()
-                if let artifacts, artifacts.checked.duration(to: queueNow()) < .seconds(30) {
+                if let measurement, measurement.attempt == number, measurement.summary.refresh == .showingLogs {
+                    result.artifacts = measurement.summary.artifacts
+                } else if let artifacts, artifacts.checked.duration(to: queueNow()) < .seconds(30) {
                     result.artifacts = artifacts.count
                 } else {
                     do {
@@ -965,32 +977,64 @@ final class GitHubHostSettings {
                         if await summaryAccessLost(error, key: key, read: read, readingLogs: false) { return result }
                     }
                 }
-                guard let number else {
-                    result.logsUnavailable = true
+                let listeners = [dispatch] + Array(native.values)
+                let pending = jobs.filter { job in
+                    guard let runner = job.runnerId else { return false }
+                    return listeners.contains { $0.awaitingExit(repository: repository, runner: runner) }
+                }
+                let stored = await ActionCacheHistory(root: installation.hostRoot).measurements(repository: repository, jobs: jobs)
+                guard !Task.isCancelled else { return result }
+                if pending.contains(where: { stored[$0.id] == nil }) {
+                    // A persisted registration can outlive a disconnected runner. Allow
+                    // two reporting intervals before using the available logs.
+                    if read.waitingForExit?.attempt != number || read.waitingForExit == nil {
+                        read.waitingForExit = (number, queueNow())
+                    }
+                    if let start = read.waitingForExit?.since, start.duration(to: queueNow()) < PairedMacs.settingsInterval * 2 {
+                        result.refresh = .waitingForRunner
+                        result.jobCaches = stored
+                        return result
+                    }
+                    result.refresh = .showingLogs
+                }
+                if let measurement, measurement.attempt == number, measurement.stored == stored {
+                    result.cache = measurement.summary.cache
+                    result.jobCaches = measurement.summary.jobCaches
+                    result.logsUnavailable = measurement.summary.logsUnavailable
+                    if result.refresh == nil && result.logsUnavailable { read.measurement = nil }
                     return result
                 }
-                if let measurement, measurement.attempt == number {
-                    result.cache = measurement.cache
-                    return result
-                }
-                // Serialize archive processing separately from status reads. Request
-                // the short-lived URL only after the previous archive has closed.
-                let download = Task { [previous = logDownload] in
-                    _ = await previous?.result
-                    try Task.checkCancellation()
-                    return try await authenticated { token in
-                        try await client.cacheUsage(in: repository, run: attempt.run, attempt: number, accessToken: token, quota: quota)
+                // An attempt archive contains all jobs. Once a runner has reported,
+                // only fetch individual logs for the jobs still missing a measurement.
+                var values = stored
+                let missing = jobs.filter { $0.conclusion != "skipped" && values[$0.id] == nil }
+                let useArchive = stored.isEmpty && read.jobLogs.isEmpty && number != nil
+                let downloads: [Int64?] = useArchive ? [nil] : missing.map(\.id)
+                if number == nil && jobs.isEmpty { result.logsUnavailable = true }
+                for job in downloads {
+                    if let job, let logged = read.jobLogs[job] {
+                        values[job] = logged
+                        continue
+                    }
+                    do {
+                        let usage = try await downloadCacheUsage(repository: repository, run: attempt.run,
+                                                                 attempt: number, job: job, quota: quota)
+                        try Task.checkCancellation()
+                        if let job {
+                            read.jobLogs[job] = .some(usage)
+                            values[job] = usage
+                        } else { result.cache = usage }
+                    } catch {
+                        result.logsUnavailable = true
+                        if await summaryAccessLost(error, key: key, read: read, readingLogs: true) { break }
                     }
                 }
-                logDownload = download
-                defer { if logDownload == download { logDownload = nil } }
-                do {
-                    result.cache = try await withTaskCancellationHandler {
-                        try await download.value
-                    } onCancel: { download.cancel() }
-                } catch {
-                    _ = await summaryAccessLost(error, key: key, read: read, readingLogs: true)
-                    result.logsUnavailable = true
+                if !values.isEmpty {
+                    result.jobCaches = values
+                    result.cache = CompilationCacheUsage.total(Array(values.values))
+                }
+                if !result.logsUnavailable || result.refresh == .showingLogs, !Task.isCancelled {
+                    read.measurement = (number, stored, result)
                 }
                 return result
             }
@@ -1014,10 +1058,27 @@ final class GitHubHostSettings {
         }
         if read.summary?.task == task {
             read.summary = nil
-            if let number, !summary.logsUnavailable { read.measurement = (number, summary.cache) }
             trimActionJobs(keeping: key)
         }
         return .actionSummary(summary)
+    }
+
+    // Only request the short-lived URL after the previous download has finished.
+    private func downloadCacheUsage(repository: Int, run: Int64, attempt: Int?, job: Int64?,
+                                    quota: GitHubClient.QueueQuota) async throws -> CompilationCacheUsage? {
+        try Task.checkCancellation()
+        let download = Task { [previous = logDownload] in
+            _ = await previous?.result
+            try Task.checkCancellation()
+            return try await authenticated { token in
+                try await client.cacheUsage(in: repository, run: run, attempt: attempt, job: job, accessToken: token, quota: quota)
+            }
+        }
+        logDownload = download
+        defer { if logDownload == download { logDownload = nil } }
+        return try await withTaskCancellationHandler {
+            try await download.value
+        } onCancel: { download.cancel() }
     }
 
     private func summaryAccessLost(_ error: Error, key: ActionKey, read: ActionRead, readingLogs: Bool) async -> Bool {
@@ -1085,6 +1146,19 @@ final class GitHubHostSettings {
                 result.dependencies = update
             }
             guard current() else { return .refused(GitHubError.authenticationChanged.localizedDescription) }
+        }
+        // A rerun may have neither a run_attempt nor a new start time. Its jobs
+        // still have new IDs, so an earlier total or in-flight download cannot apply.
+        if case .jobs(let previous, _, _) = read.cached?.snapshot, case .jobs(let jobs, _, _) = result.snapshot {
+            let ids = Set(jobs.map(\.id))
+            if ids != Set(previous.map(\.id)) {
+                read.summary?.task.cancel()
+                read.summary = nil
+                read.measurement = nil
+                read.waitingForExit = nil
+                read.jobLogs = read.jobLogs.filter { ids.contains($0.key) }
+                read.artifacts = nil
+            }
         }
         read.cached = result
         guard let delay = remaining(result) else { return result.reply(refreshAfter: nil) }
@@ -1370,10 +1444,10 @@ extension GitHubHostSettings {
         dispatch.plan(selectedPublicRepositories, for: mac)
     }
 
-    func finishNative(_ slot: GitHubJobDispatch.Slot, workload: RunnerWorkload, id: UUID, error: String?) async throws {
+    func finishNative(_ slot: GitHubJobDispatch.Slot, workload: RunnerWorkload, id: UUID, error: String?, usage: CompilationCacheUsage? = nil) async throws {
         let jobs = native[workload]!
         try jobs.restoreIfNeeded(in: installation.hostRoot)
-        try await jobs.finish(slot, id: id, error: error)
+        try await jobs.finish(slot, id: id, error: error, usage: usage)
     }
 
     func nativePlan(_ report: NativeReport, from mac: UUID) async throws -> NativePlan {

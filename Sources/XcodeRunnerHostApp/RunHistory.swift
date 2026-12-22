@@ -2,6 +2,42 @@ import DistributionKit
 import Foundation
 import XcodeRunnerHostProtocol
 
+/// GitHub allocates a fresh runner ID for every JIT registration, including reruns.
+/// Keep measurements independent of the lifetime of the compiler entries and job logs.
+struct ActionCacheHistory: Sendable {
+    let root: URL
+
+    private func file(repository: Int, runner: Int) -> URL {
+        root.appending(path: "GitHubJobCache/\(repository)/\(runner).json")
+    }
+
+    func save(_ usage: CompilationCacheUsage, repository: Int, runner: Int) throws {
+        guard CompilationCacheUsage(hits: usage.hits, cacheableTasks: usage.cacheableTasks) != nil else {
+            throw HostSettingsError("Invalid compilation cache counts.")
+        }
+        let url = file(repository: repository, runner: runner)
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try JSONEncoder().encode(usage).write(to: url, options: .atomic)
+    }
+
+    @concurrent func measurements(repository: Int, jobs: [ActionJob]) async -> [Int64: CompilationCacheUsage] {
+        var values: [Int64: CompilationCacheUsage] = [:]
+        for job in jobs {
+            guard let runner = job.runnerId, runner > 0 else { continue }
+            do {
+                let data = try Data(contentsOf: file(repository: repository, runner: runner))
+                let usage = try JSONDecoder().decode(CompilationCacheUsage.self, from: data)
+                values[job.id] = CompilationCacheUsage(hits: usage.hits, cacheableTasks: usage.cacheableTasks)
+            } catch CocoaError.fileReadNoSuchFile {
+                continue
+            } catch {
+                NSLog("Could not read GitHub cache usage for job %lld: %@", job.id, error.localizedDescription)
+            }
+        }
+        return values
+    }
+}
+
 /// Metadata that every paired dashboard can read. Command arguments, output and local paths stay on the submitting Mac.
 struct HostRun: Codable, Identifiable, Sendable {
     struct ID: Codable, Hashable, Sendable {

@@ -90,6 +90,13 @@ package struct CompilationCacheMaintenance: Sendable {
 
     /// Keep the namespace leased through xcodebuild, including builds that hit every cached task.
     package func beginBuild(in cache: URL) throws -> (handle: FileHandle, finish: @Sendable () -> Void)? {
+        let lease = try reserve(cache)
+        lease?.recordUse()
+        return lease.map { ($0.handle, $0.recordUse) }
+    }
+
+    /// A GitHub listener can run a job that never compiles or selects a different cache.
+    package func reserve(_ cache: URL) throws -> (handle: FileHandle, recordUse: @Sendable () -> Void)? {
         guard Self.isManagedNamespace(cache.lastPathComponent),
               Self.physicalDirectory(cache.deletingLastPathComponent()).path == resolvedDirectory.path,
               let location = try Directory.open(cache.path, allowNonDirectory: false) else { return nil }
@@ -102,7 +109,6 @@ package struct CompilationCacheMaintenance: Sendable {
                 report("Could not record compiler cache use: \(fileError(cache.lastPathComponent)).")
             }
         }
-        recordUse()
         return (handle, recordUse)
     }
 

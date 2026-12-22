@@ -166,9 +166,10 @@ package enum VMGuest {
                 let proxy = try VMEgress.startProxy()
                 defer { proxy.cancel() }
                 let compiler = access == true ? await GuestCompilerCache.start() : nil
-                let status = try runListener(jit: jit, service: compiler?.service)
+                let measurements = GitHubBuildCache()
+                let status = try runListener(jit: jit, service: compiler?.service, measurements: measurements)
                 if status == 0 { await compiler?.bridge.finish() }
-                try await wire.send(VMReport(exitStatus: status))
+                try await wire.send(VMReport(usage: measurements?.usage(), exitStatus: status))
             case .writeMarkers, .checkIsolation:
                 let proxy = try VMEgress.startProxy()
                 defer { proxy.cancel() }
@@ -254,7 +255,7 @@ package enum VMGuest {
         try execute(home.appending(path: "actions-runner/bin/Runner.Listener").path, ["--version"])
     }
 
-    private static func runListener(jit: String, service: CompilerService?) throws -> Int32 {
+    private static func runListener(jit: String, service: CompilerService?, measurements: GitHubBuildCache?) throws -> Int32 {
         let process = Process()
         let directory = home.appending(path: "actions-runner")
         process.currentDirectoryURL = directory
@@ -288,6 +289,10 @@ package enum VMGuest {
                 NSLog("Cannot prepare the optional compiler configuration: %@", error.localizedDescription)
             }
             process.environment?[CompilerService.variable] = service.socket.path
+        }
+        if var environment = process.environment {
+            measurements?.configure(&environment, cache: cache.appending(path: "CAS"), socket: service?.socket)
+            process.environment = environment
         }
         defer { withExtendedLifetime(service) {} }
         try process.run()

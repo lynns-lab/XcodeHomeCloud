@@ -514,14 +514,14 @@ extension NativeReport {
         }
     }
 
-    func finish(_ job: GitHubRunnerJob, error: String?, on host: HostSettingsModel,
+    func finish(_ job: GitHubRunnerJob, error: String?, usage: CompilationCacheUsage? = nil, on host: HostSettingsModel,
                 send: @escaping @MainActor (HostLinkRequest) async throws -> HostLinkReply) async throws {
         guard manager != nil else {
             try await host.github.finishNative(.init(mac: host.management.hostID, number: offer.number),
-                                               workload: offer.workload, id: job.id, error: error)
+                                               workload: offer.workload, id: job.id, error: error, usage: usage)
             return
         }
-        let message = HostLinkRequest.nativeFinished(workload: offer.workload, slot: offer.number, id: job.id, error: error)
+        let message = HostLinkRequest.nativeFinished(workload: offer.workload, slot: offer.number, id: job.id, error: error, usage: usage)
         while host.management.manager == manager {
             let reply: HostLinkReply
             do { reply = try await send(message) }
@@ -1199,6 +1199,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
         failures[directory.url] = nil
         let endActivity = RunActivity.begin()
         var failure: NativeRunnerFolder.Failure?
+        let measurements = GitHubBuildCache()
         do {
             try await slot.run(withdrawn: { self.plan.withdrawn.contains(job.id) }, worker: {
                 guard let group = self.serviceGroups[directory.name] else { return false }
@@ -1206,7 +1207,8 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
             }, observed: { record(.workerObserved) }) { descriptor in
                 let pinned = folder.pinnedDeveloperDirectory
                 try await self.requireJobStorage()
-                let runtime = try await Self.jobRuntime(in: directory.url, pinsXcode: pinned != nil, installation: self.installation)
+                let runtime = try await Self.jobRuntime(in: directory.url, pinsXcode: pinned != nil, installation: self.installation,
+                                                        jobBin: measurements?.path)
                 if pinned != nil { try await self.validate(folder) }
                 let cache = self.settings.sharedCompilerCache
                 let session = CompilerJobSession { run in
@@ -1222,6 +1224,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
                 async let _: Void = signing?.serve(job: job, manager: slot.manager, settings: self.settings) ?? ()
                 try await self.launchJob(runtime, name: directory.name, configuration: job.jit, jobStorage: slot.jobStorage,
                                          slot: descriptor, cache: service, signing: signing?.path, pinnedDeveloperDirectory: pinned,
+                                         measurements: measurements, repository: job.repositoryID,
                                          launched: { record(.runnerLaunched) })
             }
             record(.admissionEnded, .finished)
@@ -1233,7 +1236,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
         slot.release(on: settings)
         endActivity()
         do {
-            try await slot.finish(job, error: failure?.message, on: settings) { request in
+            try await slot.finish(job, error: failure?.message, usage: measurements?.usage(), on: settings) { request in
                 guard let manager = slot.manager else { throw HostLinkError.unexpectedReply }
                 return try await manager.sendToManager(request, timeout: PairedMacs.changeTimeout)
             }
@@ -1333,7 +1336,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
 
     /// The official run script keeps its self-updates here. JIT credentials must never replace the registration
     /// that the manager uses to identify this work directory.
-    @concurrent private static func jobRuntime(in directory: URL, pinsXcode: Bool, installation: HostInstallation) async throws -> URL {
+    @concurrent private static func jobRuntime(in directory: URL, pinsXcode: Bool, installation: HostInstallation, jobBin: String?) async throws -> URL {
         let files = FileManager.default
         let runtime = directory.appending(path: ".xcode-home-runner-job")
         if !files.fileExists(atPath: runtime.path) {
@@ -1362,6 +1365,9 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
                 if name == ".path", FileManager.default.fileExists(atPath: installation.packageGitConfiguration.path) {
                     let front = installation.hostRoot.appending(path: "package-git-bin").path(percentEncoded: false)
                     data.insert(contentsOf: (front + ":").utf8, at: data.startIndex)
+                }
+                if name == ".path", let jobBin {
+                    data.insert(contentsOf: (jobBin + ":").utf8, at: data.startIndex)
                 }
                 if pinsXcode, name == ".env" {
                     // Runner.Listener loads .env after inheriting the service's environment.
@@ -1415,6 +1421,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
 
     private func launchJob(_ directory: URL, name: String, configuration: String, jobStorage: HostInstallation.Storage?,
                            slot: Int32, cache: CompilerService?, signing: String?, pinnedDeveloperDirectory: String?,
+                           measurements: GitHubBuildCache?, repository: Int,
                            launched: @MainActor @Sendable () -> Void) async throws {
         try await requireJobStorage()
         let log = logs.appending(path: name + ".log")
@@ -1441,6 +1448,25 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
             jobEnvironment["ACTIONS_RUNNER_HOOK_JOB_STARTED"] = cache.startHook.path
         }
         installation.configureGitTransport(in: &jobEnvironment)
+        var lease: (handle: FileHandle, recordUse: @Sendable () -> Void)?
+        if let measurements, let storage = settings.operations.storage {
+            let directory = storage.compilationCacheDirectory.appending(component: String(repository))
+            let maintenance = CompilationCacheMaintenance(directory: storage.compilationCacheDirectory, storage: storage)
+            do {
+                try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+                await maintenance.stageBeforeBuild(directory)
+                lease = try maintenance.reserve(directory)
+            } catch {
+                CompilationCacheMaintenance.log("Could not lease the GitHub compilation cache: \(error.localizedDescription)")
+            }
+            jobEnvironment["XCODE_XCCONFIG_FILE"] = ProcessInfo.processInfo.environment["XCODE_XCCONFIG_FILE"]
+            measurements.configure(&jobEnvironment, cache: lease == nil ? nil : directory,
+                                   socket: jobEnvironment[CompilerService.variable] == nil ? nil : cache?.socket)
+        }
+        defer {
+            if measurements?.usedManagedCache == true { lease?.recordUse() }
+            withExtendedLifetime(lease) {}
+        }
         if let pinnedDeveloperDirectory {
             jobEnvironment["DEVELOPER_DIR"] = pinnedDeveloperDirectory
             jobEnvironment["XCODE_RUNNER_GITHUB_XCODE_PINNED"] = "1"

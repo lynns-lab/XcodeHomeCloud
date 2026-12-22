@@ -764,6 +764,125 @@ struct GitHubHostSettingsTests {
         await #expect(throws: HostSettingsError.self) { _ = try await accepted() }
     }
 
+    @Test(arguments: [true, false])
+    func completedActionRefreshesWhenTheListenerReportsAfterGitHub(reports: Bool) async throws {
+        let root = URL.temporaryDirectory.appending(component: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let path = "/repositories/1/actions/runs/42"
+        var now = ContinuousClock.now
+        let (model, transport) = try await actionsHost(at: root, replies: [
+            .init(path: path + "/attempts/2", body: #"{"status":"completed","conclusion":"success","run_attempt":2}"#),
+            .init(path: path + "/attempts/2/jobs", body: #"{"jobs":[{"id":1,"name":"Build","status":"completed","runner_id":9,"conclusion":"success"}]}"#),
+            .init(path: path + "/artifacts", body: #"{"total_count":0}"#),
+            .init(path: path + "/attempts/2/logs", body: "expired", status: 404)
+        ], now: { now })
+        let slot = GitHubJobDispatch.Slot(mac: UUID(), number: 1)
+        let (intake, _) = try await publicIntake(1, at: root, runners: [9], assigned: 1)
+        try model.dispatch.restore(in: HostInstallation(homeDirectory: root).hostRoot)
+        model.dispatch.open(intake)
+        let job = try await model.dispatch.offer(slot, pinned: nil) { _ in }
+        let completed = #"[{"messageType":"JobCompleted","runnerId":9}]"#
+        try model.dispatch.receive(JSONDecoder().decode([GitHubRunnerScaleSet.Offer].self, from: Data(completed.utf8)),
+                                   statistics: .init(totalAssignedJobs: 0, totalAvailableJobs: 0), pollID: nil, in: intake)
+
+        let details = ActionDetails()
+        await details.watch(attempt: 2) { _ in await model.actions(in: 1, attempt: .init(run: 42, number: 2)) }
+        let usage = try #require(CompilationCacheUsage(hits: 4, cacheableTasks: 5))
+        var checkedLogs = false
+        var disconnected = false
+        await details.loadSummary(for: action(42, attempt: 2, conclusion: "success"), sleep: { _ in }) { request in
+            if checkedLogs && !disconnected {
+                disconnected = true
+                throw HostLinkError.timedOut
+            }
+            if disconnected { #expect(details.summary?.artifacts == 0) }
+            guard case .actionSummary(let summary) = await model.actionSummary(in: 1, attempt: request) else {
+                throw HostLinkError.unexpectedReply
+            }
+            switch summary.refresh {
+            case .waitingForRunner where !reports:
+                now += .seconds(20)
+            case .waitingForRunner, .showingLogs:
+                if !reports {
+                    #expect(summary.logsUnavailable && summary.cacheDescription == "Unavailable")
+                    #expect(await transport.requests.last?.url?.path == path + "/attempts/2/logs")
+                    if !checkedLogs {
+                        checkedLogs = true
+                        now += .seconds(30)
+                        return summary
+                    }
+                    #expect(await transport.requests.filter { $0.url?.path.hasSuffix("/logs") == true }.count == 1)
+                }
+                try await model.dispatch.finish(slot, id: job.id, error: nil, usage: usage)
+            case nil: break
+            }
+            return summary
+        }
+        #expect(details.summary?.cache == usage)
+        #expect(details.summary?.jobCaches?[1] == usage)
+    }
+
+    @Test func actionsUseRunnerMeasurementsAfterRestartWithoutDownloadingTheSameJobs() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let directory = HostInstallation(homeDirectory: root).hostRoot
+        let history = ActionCacheHistory(root: directory)
+        try history.save(#require(CompilationCacheUsage(hits: 0, cacheableTasks: 1)), repository: 1, runner: 9)
+        let path = "/repositories/1/actions/runs/42"
+        var now = ContinuousClock.now
+        let (model, transport) = try await actionsHost(at: root, replies: [
+            .init(path: path, body: #"{"status":"completed","conclusion":"failure"}"#),
+            .init(path: path + "/jobs", body: #"""
+            {"jobs":[
+              {"id":1,"name":"Build","status":"completed","runner_id":9,"conclusion":"failure"},
+              {"id":2,"name":"Build","status":"completed","runner_id":10,"conclusion":"success"},
+              {"id":3,"name":"Skip","status":"completed","conclusion":"skipped"}
+            ]}
+            """#),
+            .init(path: path + "/artifacts", body: #"{"total_count":1}"#),
+            .init(path: "/repositories/1/actions/jobs/2/logs", body: "expired", status: 404),
+            .init(path: path, body: #"{"status":"completed","conclusion":"failure"}"#),
+            .init(path: path + "/jobs", body: #"""
+            {"jobs":[
+              {"id":1,"name":"Build","status":"completed","runner_id":9,"conclusion":"failure"},
+              {"id":2,"name":"Build","status":"completed","runner_id":10,"conclusion":"success"},
+              {"id":4,"name":"Retry","status":"completed","conclusion":"failure"}
+            ]}
+            """#),
+            .init(path: path + "/artifacts", body: #"{"total_count":1}"#),
+            .init(path: "/repositories/1/actions/jobs/4/logs", body: "expired", status: 404)
+        ], now: { now })
+        let attempt = ActionAttempt(run: 42, number: nil)
+        // The dashboard can refresh after the manager dropped the job listing.
+        guard case .actionSummary(let partial) = await model.actionSummary(in: 1, attempt: attempt, refresh: true),
+              case .actionJobs(let jobs, _, _, _, _, _) = await model.actions(in: 1, attempt: attempt) else {
+            throw HostLinkError.unexpectedReply
+        }
+        #expect(partial.logsUnavailable)
+        #expect(partial.cache == CompilationCacheUsage(hits: 0, cacheableTasks: 1))
+        #expect(await transport.requests.last?.url?.path == "/repositories/1/actions/jobs/2/logs")
+        let count = await transport.requests.count
+        // The second listener can finish after GitHub marks the attempt complete.
+        try history.save(#require(CompilationCacheUsage(hits: 8, cacheableTasks: 9)), repository: 1, runner: 10)
+        guard case .actionSummary(let summary) = await model.actionSummary(in: 1, attempt: attempt) else {
+            throw HostLinkError.unexpectedReply
+        }
+        #expect(summary.cache == CompilationCacheUsage(hits: 8, cacheableTasks: 10))
+        #expect(summary.jobCaches?[1] == CompilationCacheUsage(hits: 0, cacheableTasks: 1))
+        #expect(summary.jobCaches?[2] == CompilationCacheUsage(hits: 8, cacheableTasks: 9))
+        #expect(summary.artifacts == 1 && !summary.logsUnavailable)
+        #expect(await transport.requests.count == count)
+        #expect(await ActionCacheHistory(root: directory).measurements(repository: 2, jobs: jobs).isEmpty)
+
+        now += .seconds(31)
+        guard case .actionJobs = await model.actions(in: 1, attempt: attempt),
+              case .actionSummary(let rerun) = await model.actionSummary(in: 1, attempt: attempt) else {
+            throw HostLinkError.unexpectedReply
+        }
+        #expect(rerun.logsUnavailable)
+        #expect(await transport.requests.last?.url?.path == "/repositories/1/actions/jobs/4/logs")
+    }
+
     @Test func workflowSummaryKeepsArtifactCountWhenAttemptLogsAreUnavailable() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

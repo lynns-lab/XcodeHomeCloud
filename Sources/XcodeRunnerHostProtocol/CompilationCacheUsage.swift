@@ -73,3 +73,184 @@ package struct CompilationCacheNotes {
         observations.append(usage)
     }
 }
+
+/// Lives for one GitHub listener. Concurrent builds append only complete Xcode notes.
+/// The host reads them after the listener exits, before removing the job directory.
+package final class GitHubBuildCache: Sendable {
+    package static let binVariable = "XCODE_RUNNER_JOB_BIN"
+    private let directory = URL.temporaryDirectory.appending(component: UUID().uuidString)
+    package var path: String { directory.path(percentEncoded: false) }
+
+    package init?() {
+        do {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,
+                                                    attributes: [.posixPermissions: 0o700])
+            let tool = directory.appending(component: "xcodebuild")
+            try Self.script.write(to: tool, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: tool.path)
+            try FileManager.default.linkItem(at: tool, to: directory.appending(component: "xcrun"))
+            try FileManager.default.linkItem(at: tool, to: directory.appending(component: "cli-xcodebuild"))
+        } catch {
+            NSLog("Could not prepare GitHub build measurements: %@", error.localizedDescription)
+            return nil
+        }
+    }
+
+    deinit {
+        do { try FileManager.default.removeItem(at: directory) }
+        catch { NSLog("Could not remove the GitHub build measurement directory: %@", error.localizedDescription) }
+    }
+
+    package func configure(_ environment: inout [String: String], cache: URL?, socket: URL?) {
+        let search = environment["PATH"] ?? ProcessInfo.processInfo.environment["PATH"] ?? "/usr/bin:/bin"
+        environment["PATH"] = path + ":" + search
+        environment[Self.binVariable] = path
+        guard let cache, environment["XCODE_XCCONFIG_FILE"] == nil else { return }
+
+        // The environment xcconfig outranks even command-line assignments. Inherit
+        // explicit settings, including NO. Only the wrapper can tell whether a
+        // command selected a custom CAS and must stay off the manager's socket.
+        let config = directory.appending(component: "Defaults.xcconfig")
+        let defaults = """
+        COMPILATION_CACHE_ENABLE_CACHING = $(inherited:default=YES)
+        """
+        if let socket { environment["XCODE_RUNNER_CACHE_SOCKET"] = socket.path(percentEncoded: false) }
+        do {
+            try defaults.write(to: config, atomically: true, encoding: .utf8)
+            environment["XCODE_RUNNER_JOB_CAS"] = cache.path(percentEncoded: false)
+            environment["XCODE_XCCONFIG_FILE"] = config.path(percentEncoded: false)
+        } catch {
+            NSLog("Could not configure the GitHub compilation cache: %@", error.localizedDescription)
+        }
+    }
+
+    package var usedManagedCache: Bool {
+        FileManager.default.fileExists(atPath: directory.appending(component: "used").path)
+    }
+
+    package func usage() -> CompilationCacheUsage? {
+        do {
+            return try CompilationCacheNotes.read(directory.appending(component: "notes"))
+        } catch CocoaError.fileReadNoSuchFile {
+            return nil
+        } catch {
+            NSLog("Could not read GitHub build measurements: %@", error.localizedDescription)
+            return nil
+        }
+    }
+
+    // Use a synchronous pipeline so that even the last build has finished reporting
+    // when the listener exits. Keep stdout, stderr and xcodebuild's status separate.
+    private static let script = #"""
+    #!/bin/bash -p
+    # Ignore exported SHELLOPTS and startup files while forwarding the build.
+    xhr_dir=${0%/*}
+    xhr_name=${0##*/}
+    # The CLI selects Xcode via DEVELOPER_DIR, even if PATH names another Xcode.
+    if [[ $xhr_name == cli-xcodebuild ]]; then
+        xhr_tool=/usr/bin/xcodebuild
+    else
+        xhr_search=:$PATH:
+        xhr_search=${xhr_search//":$xhr_dir:"/:}
+        xhr_search=${xhr_search#:}
+        xhr_tool=$(PATH=${xhr_search%:} type -P "$xhr_name")
+        if [[ -z $xhr_tool || $xhr_tool == "$0" ]]; then xhr_tool=/usr/bin/$xhr_name; fi
+    fi
+    if [[ $xhr_name == xcrun ]]; then
+        xhr_skip=false
+        for xhr_arg in "$@"; do
+            if $xhr_skip; then xhr_skip=false; continue; fi
+            case "$xhr_arg" in
+                --sdk|-sdk|--toolchain|-toolchain) xhr_skip=true ;;
+                --find|-find|-f) exec "$xhr_tool" "$@" ;;
+                -*) ;;
+                xcodebuild) break ;;
+                *) exec "$xhr_tool" "$@" ;;
+            esac
+        done
+        [[ $xhr_arg == xcodebuild ]] || exec "$xhr_tool" "$@"
+    fi
+    xhr_prev=
+    xhr_bundle=
+    xhr_quiet=false
+    xhr_customCache=false
+    xhr_customPlugin=
+    for xhr_arg in "$@"; do
+        if [[ $xhr_prev == -resultBundlePath ]]; then xhr_bundle=$xhr_arg; fi
+        case "$xhr_arg" in
+            -version|-help|-list|-showBuildSettings|-showBuildSettingsForIndex|-showdestinations|-showTestPlans|-showsdks|\
+            -export*|-import*|-resolvePackageDependencies|-create-xcframework|-download*|-checkFirstLaunchStatus|-runFirstLaunch|-license)
+                exec "$xhr_tool" "$@" ;;
+            -quiet|-json) xhr_quiet=true ;;
+            # A configuration file can redirect the CAS, including through nested
+            # includes. Let it opt in to the plugin for that directory itself.
+            -xcconfig) xhr_customCache=true ;;
+            *=*)
+                xhr_key=${xhr_arg%%=*}
+                case "${xhr_key//[[:blank:]]/}" in
+                    COMPILATION_CACHE_CAS_PATH) xhr_customCache=true ;;
+                    COMPILATION_CACHE_ENABLE_PLUGIN|COMPILATION_CACHE_REMOTE_SERVICE_PATH|COMPILATION_CACHE_PLUGIN_PATH)
+                        xhr_customPlugin=yes ;;
+                esac ;;
+        esac
+        xhr_prev=$xhr_arg
+    done
+    # Xcode supplies its own CAS path even when the project leaves it unset.
+    # A workflow's custom configuration or explicit CAS selection takes priority.
+    xhr_managed=false
+    if ! $xhr_customCache && [[ $XCODE_XCCONFIG_FILE == "$xhr_dir/Defaults.xcconfig" && -n $XCODE_RUNNER_JOB_CAS ]]; then
+        xhr_managed=true
+        set -- "$@" "COMPILATION_CACHE_CAS_PATH=$XCODE_RUNNER_JOB_CAS"
+        if [[ -n $XCODE_RUNNER_CACHE_SOCKET && -z $xhr_customPlugin ]]; then
+            set -- "$@" COMPILATION_CACHE_ENABLE_PLUGIN=YES "COMPILATION_CACHE_REMOTE_SERVICE_PATH=$XCODE_RUNNER_CACHE_SOCKET"
+        fi
+    fi
+    if $xhr_quiet && [[ -n $xhr_bundle && -e $xhr_bundle ]]; then exec "$xhr_tool" "$@"; fi
+    xhr_scratch=$(/usr/bin/mktemp -d "$xhr_dir/build.XXXXXXXX") || exec "$xhr_tool" "$@"
+    trap '/bin/rm -rf "$xhr_scratch"' EXIT
+    # Keep the PID of the build itself. Waiting on a foreground pipeline would
+    # defer a signal sent only to this script until xcodebuild had already exited.
+    /usr/bin/mkfifo "$xhr_scratch/output" || exec "$xhr_tool" "$@"
+    xhr_collect() {
+        if LC_ALL=C /usr/bin/grep -aE '^note: [0-9]+ hits? / [1-9][0-9]* cacheable tasks? \([0-9]+%\)$' >> "$xhr_dir/notes" && $xhr_managed; then
+            : > "$xhr_dir/used"
+        fi
+    }
+    if ! $xhr_quiet; then
+        {
+            /usr/bin/tee /dev/fd/3 < "$xhr_scratch/output" | xhr_collect
+        } 3>&1 &
+    elif [[ -z $xhr_bundle ]]; then
+        xhr_bundle=$xhr_scratch/Build.xcresult
+        set -- "$@" -resultBundlePath "$xhr_bundle"
+        /usr/bin/sed '1{/^Writing result bundle at path:$/ {N;N;d;};}' < "$xhr_scratch/output" &
+    else
+        /bin/cat < "$xhr_scratch/output" &
+    fi
+    xhr_reader=$!
+    "$xhr_tool" "$@" <&0 > "$xhr_scratch/output" &
+    xhr_pid=$!
+    xhr_cancelled=false
+    trap 'xhr_cancelled=true; kill -TERM "$xhr_pid" 2>/dev/null' TERM INT HUP
+    wait "$xhr_pid"
+    xhr_status=$?
+    if $xhr_cancelled; then wait "$xhr_pid"; fi
+    trap - TERM INT HUP
+    wait "$xhr_reader"
+    if $xhr_quiet && [[ -d $xhr_bundle ]] && ! $xhr_cancelled; then
+        /usr/bin/xcrun xcresulttool get log --type build --path "$xhr_bundle" |
+            /usr/bin/sed -nE 's/^[[:space:]]*"emittedOutput" : "(note: [0-9]+ hits? \/ [0-9]+ cacheable tasks? \([0-9]+%\))\\n",?$/\1/p' | xhr_collect
+    fi
+    exit "$xhr_status"
+    """#
+}
+
+extension CompilationCacheNotes {
+    package static func read(_ file: URL, githubTimestamps: Bool = false) throws -> CompilationCacheUsage? {
+        let input = try FileHandle(forReadingFrom: file)
+        defer { try? input.close() }
+        var notes = Self(githubTimestamps: githubTimestamps)
+        while let bytes = try input.read(upToCount: 65536) { notes.append(bytes) }
+        return notes.finish()
+    }
+}

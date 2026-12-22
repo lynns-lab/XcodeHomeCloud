@@ -169,22 +169,26 @@ final class PublicRunnerControls {
         await finishRetry?.value
     }
 
-    func reportFinish(id: UUID, error: String?, send: @escaping @MainActor (HostLinkRequest) async throws -> HostLinkReply) async throws {
-        // A new job on this slot means the manager already released its previous reservation.
-        finishRetry?.cancel()
-        let request = HostLinkRequest.publicVMFinished(slot: number, id: id, error: error)
+    func reportFinish(id: UUID, error: String?, usage: CompilationCacheUsage? = nil, send: @escaping @MainActor (HostLinkRequest) async throws -> HostLinkReply) async throws {
+        let request = HostLinkRequest.publicVMFinished(slot: number, id: id, error: error, usage: usage)
         func notify() async throws {
             let reply = try await send(request)
             if case .refused(let reason) = reply { throw HostSettingsError(reason) }
             guard case .completed = reply else { throw HostLinkError.unexpectedReply }
         }
         do { try await notify() }
+        catch let refusal as HostSettingsError { throw refusal }
         catch {
             // The slot can be paused or disabled before it ever offers another guest.
-            finishRetry = Task {
+            finishRetry = Task { [weak self] in
+                defer { self?.finishRetry = nil }
                 while !Task.isCancelled {
                     do { try await Task.sleep(for: PairedMacs.settingsInterval) } catch { return }
-                    if (try? await notify()) != nil { return }
+                    do { try await notify(); return }
+                    catch let refusal as HostSettingsError {
+                        self?.failure = refusal.localizedDescription
+                        return
+                    } catch { continue }
                 }
             }
             throw error
@@ -320,6 +324,13 @@ final class PublicRunnerControls {
 
     /// Hold the guest reservation until the worker has stopped, including a cancelled preflight.
     func runIfAvailable(_ operation: @escaping @MainActor @Sendable () async throws -> Void) async throws {
+        // A new offer retires the previous registration. Keep the slot free of
+        // new offers until the manager has received that registration's report.
+        if finishRetry != nil {
+            state = .finishing
+            try await Task.sleep(for: PairedMacs.settingsInterval)
+            return
+        }
         guard let pool = controls.host?.pool else { return try await withFreshGuest(operation) }
         guard let guest = try await pool.reserveVM(number, forJob: false) else {
             state = .waitingForSlot
@@ -568,6 +579,7 @@ extension VMImage {
                                     $0.outcome = outcome
                                 }
                             }
+                            var usage: CompilationCacheUsage?
                             let result: (any Error)?
                             do {
                                 try await listener.resumeForJob()
@@ -585,7 +597,7 @@ extension VMImage {
                                         let identity = CompilerJobID(run: run, runner: runner, name: location.name)
                                         return await cache.open(repository: job.repositoryID, isPublic: true, job: identity)
                                     }
-                                }, launched: { record(.runnerLaunched) }, monitor: {
+                                }, measured: { usage = $0 }, launched: { record(.runnerLaunched) }, monitor: {
                                     try await slot.monitor(job, started: { listener.workerStarted }) { record(.workerObserved) }
                                 }, retire: { try await listener.retire() })
                                 result = nil
@@ -595,11 +607,11 @@ extension VMImage {
                                 if let result { throw result }
                             } cleanup: {
                                 if let manager {
-                                    try await slot.reportFinish(id: job.id, error: result?.localizedDescription) {
+                                    try await slot.reportFinish(id: job.id, error: result?.localizedDescription, usage: usage) {
                                         try await manager.sendToManager($0, timeout: PairedMacs.changeTimeout)
                                     }
                                 } else if let settings {
-                                    try await settings.github.dispatch.finish(location, id: job.id, error: result?.localizedDescription)
+                                    try await settings.github.dispatch.finish(location, id: job.id, error: result?.localizedDescription, usage: usage)
                                 }
                             }
                         }
@@ -674,7 +686,7 @@ extension VMImage {
     static func dispatchJob(
         on wire: VMWire, job: GitHubRunnerJob,
         cacheWire: VMWire? = nil, openCache: @MainActor (Int) async -> CompilerJobSession? = { _ in nil },
-        launched: () -> Void, monitor: @escaping @MainActor @Sendable () async throws -> Void,
+        measured: (CompilationCacheUsage) -> Void = { _ in }, launched: () -> Void, monitor: @escaping @MainActor @Sendable () async throws -> Void,
         retire: @escaping @MainActor @Sendable () async throws -> Void
     ) async throws {
         try await withCleanup {
@@ -700,6 +712,7 @@ extension VMImage {
                 let description = String(message.unicodeScalars.prefix(512).filter { !CharacterSet.controlCharacters.contains($0) })
                 throw HostSettingsError("The guest Actions listener could not start. \(description)")
             }
+            if let usage = outcome.usage { measured(usage) }
             guard let status = outcome.exitStatus else {
                 throw HostSettingsError("The guest Actions listener failed.")
             }
