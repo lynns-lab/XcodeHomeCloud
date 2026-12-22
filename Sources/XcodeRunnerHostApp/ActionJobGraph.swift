@@ -45,10 +45,15 @@ struct ActionJobGraph: Codable, Equatable, Sendable {
     }
 
     static func matches(_ children: [WorkflowJobDefinition], jobs: [ActionJob]) -> Bool {
-        let graph = resolve(definitions: children, jobs: jobs)
-        if graph.jobs.contains(where: { $0.jobIDs?.isEmpty == false }) { return true }
+        // A name can confirm which workflow ran even when several of its jobs share that name.
+        let names = Set(jobs.map(\.name))
+        let longest = names.map { $0.utf8.count }.max() ?? 0
         return children.contains { child in
-            child.reusable && jobs.contains { $0.name.hasPrefix(child.displayName + " / ") }
+            if child.reusable { return names.contains { $0.hasPrefix(child.displayName + " / ") } }
+            if child.canMatch, jobs.contains(where: { $0.conclusion == "skipped" && $0.name == child.displayName }) {
+                return true
+            }
+            return child.names(matching: names, upTo: longest)?.isEmpty == false
         }
     }
 

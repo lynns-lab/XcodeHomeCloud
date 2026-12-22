@@ -247,6 +247,13 @@ struct ActionJobGraphTests {
         #expect(!ActionJobGraph.matches(children, jobs: [job(1, "Docs")]))
     }
 
+    @Test func duplicateNamesIdentifyTheWorkflowButNotIndividualJobs() throws {
+        let children = try WorkflowJobDefinitions.read("jobs:\n  one:\n    name: Build\n  two:\n    name: Build")
+        let jobs = [job(1, "Build"), job(2, "Build")]
+        #expect(ActionJobGraph.matches(children, jobs: jobs))
+        #expect(ActionJobGraph.resolve(definitions: children, jobs: jobs).jobs.map(\.jobIDs) == [nil, nil])
+    }
+
     @Test func enumeratedMatrixDoesNotHideASkippedMatrixInACalledWorkflow() throws {
         let definitions = try WorkflowJobDefinitions.read("""
             jobs:
