@@ -1617,6 +1617,19 @@ struct GitHubClientTests {
         }
         #expect(!permits("uploads.github.com", .publish))
         #expect(!permits("timestamp.apple.com", .sign))
+        #expect(policy.nativeServices.isEmpty)
+        let validation = try JSONDecoder().decode(VMNetworkPolicy.self, from: Data("""
+        {"ownerID":42,"jobs":{"allow":["api.apple-cloudkit.com","cache.example.org"]}}
+        """.utf8))
+        #expect(validation.nativeServices == [.notaryTickets])
+        #expect(validation.permitsNative(.notaryTickets, access: []))
+        let mixed = try JSONDecoder().decode(VMNetworkPolicy.self, from: Data("""
+        {"ownerID":42,"jobs":{"allow":["api.apple-cloudkit.com"]},
+         "release":{"workflow":"release.yml","branch":"main","environment":"release-signing"},
+         "signing":{"deny":["api.apple-cloudkit.com"]}}
+        """.utf8))
+        #expect(mixed.nativeServices.filter { mixed.permitsNative($0, access: []) } == [.notaryTickets])
+        #expect(mixed.nativeServices.filter { mixed.permitsNative($0, access: .sign) } == mixed.signingServices)
         let hosts = policy.signingServices.map(\.host)
         #expect(!hosts.contains("timestamp.apple.com"))
         #expect(!hosts.contains("blocked.example.org"))

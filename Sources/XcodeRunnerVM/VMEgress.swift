@@ -52,6 +52,22 @@ package struct VMNetworkPolicy: Codable, Sendable {
         jobs?.deny.contains(host) == true || rules(for: access)?.deny.contains(host) == true
     }
 
+    // The guest accepts its route table once. A job that validates tickets before
+    // release authorization must reserve any later signing routes at the same time.
+    package var nativeServices: [VMEgress.Service] {
+        var services = release == nil ? [] : signingServices
+        if permitsNative(.notaryTickets, access: []), !services.contains(.notaryTickets) {
+            services.append(.notaryTickets)
+        }
+        return services
+    }
+
+    package func permitsNative(_ service: VMEgress.Service, access: VMEgress.Access) -> Bool {
+        guard !denies(service.host, access: access) else { return false }
+        if access.contains(.sign) { return release != nil && signingServices.contains(service) }
+        return service == .notaryTickets && jobs?.allow.contains(service.host) == true
+    }
+
     package var signingServices: [VMEgress.Service] {
         var services = VMEgress.appleServices.filter { !denies($0.host, access: .sign) }
         let extra = (jobs?.allow ?? []).union(signing?.allow ?? [])
@@ -95,8 +111,8 @@ package struct VMNetworkPolicy: Codable, Sendable {
         #if arch(arm64)
         _ = try VMWire.encoded(VMTask.networkJob(jit: "", repositoryID: Int.max, policy: policy))
         // The guest has 256 descriptors. Reserve half for the control channel, tools and 32 active tunnels.
-        if policy.release != nil, policy.signingServices.count > 128 {
-            throw HostSettingsError("Reduce the signing routes in \(file.lastPathComponent) to 128 or fewer, including built-in services.")
+        if policy.nativeServices.count > 128 {
+            throw HostSettingsError("Reduce the native routes in \(file.lastPathComponent) to 128 or fewer, including built-in services.")
         }
         #endif
         return policy
@@ -178,7 +194,9 @@ package enum VMEgress {
         package static let publish = Access(rawValue: 4)
     }
 
-    package struct Service: Codable, Sendable {
+    package struct Service: Codable, Sendable, Equatable {
+        package static let notaryTickets = Service("api.apple-cloudkit.com", 443)
+
         package let host: String
         package let port: UInt16
 
@@ -191,7 +209,7 @@ package enum VMEgress {
     // Apple tools can ignore the shell proxy, so the guest also needs loopback routes.
     static let appleServices: [Service] = [
         .init("timestamp.apple.com", 80), .init("timestamp.apple.com", 443),
-        .init("appstoreconnect.apple.com", 443), .init("api.apple-cloudkit.com", 443),
+        .init("appstoreconnect.apple.com", 443), .notaryTickets,
         .init("notary-submissions-prod.s3.us-west-2.amazonaws.com", 443),
         .init("notary-submissions-prod.s3-accelerate.amazonaws.com", 443),
         .init("notary-submissions-prod.s3.amazonaws.com", 443),
@@ -277,7 +295,7 @@ package enum VMEgress {
     static func serve(_ fd: Int32, access: Access, policy: VMNetworkPolicy?, service: Service?) throws {
         try prepare(fd)
         if let service {
-            guard access.contains(.sign) else { return }
+            guard policy?.permitsNative(service, access: access) == true else { return }
             let upstream = try dial(service.host, port: service.port)
             defer { try? upstream.close() }
             try forward(fd, upstream.fileDescriptor)

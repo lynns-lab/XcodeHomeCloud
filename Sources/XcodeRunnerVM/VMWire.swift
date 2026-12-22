@@ -263,15 +263,34 @@ package struct VMWire: Sendable {
     private var supportsPublishing = false
     private var supportsReleaseRoutes = false
 
-    func configure(repository: Int, policy: VMNetworkPolicy) {
+    func configure(repository: Int, policy: VMNetworkPolicy) async throws {
         network = policy
         if policy.pypi == true { access = .pypi }
         if supportsPublishing && policy.release != nil { release = (repository, policy) }
+        if supportsReleaseRoutes && policy.permitsNative(.notaryTickets, access: access) {
+            try await installRoutes(policy)
+        }
+    }
+
+    private func installRoutes(_ policy: VMNetworkPolicy) async throws {
+        guard services.isEmpty else { return }
+        guard supportsReleaseRoutes, let resumeClock, let device = machine?.socketDevices.first as? VZVirtioSocketDevice else {
+            throw HostSettingsError("This VM cannot configure native connections.")
+        }
+        let routes = policy.nativeServices
+        for index in routes.indices {
+            device.setSocketListener(listener, forPort: VMWire.appleBase + UInt32(index))
+        }
+        try await resumeClock.send(routes)
+        guard try await resumeClock.receive(Bool.self, timeout: .seconds(15)) else {
+            throw HostSettingsError("The guest did not confirm its native connections.")
+        }
+        services = routes
     }
 
     // A GitHub label routes a job but grants no release access. Each disposable
     // worker challenges the running job once, using its own unpredictable audience.
-    private func authorize(_ connection: VZVirtioSocketConnection, device: VZVirtioSocketDevice, repository: Int, policy: VMNetworkPolicy) async {
+    private func authorize(_ connection: VZVirtioSocketConnection, repository: Int, policy: VMNetworkPolicy) async {
         defer { connection.close() }
         guard let wire = try? VMWire(connection.fileDescriptor) else { return }
         do {
@@ -289,18 +308,7 @@ package struct VMWire: Sendable {
                 try await wire.send("denied")
                 return
             }
-            if granted == .sign {
-                guard supportsReleaseRoutes, let resumeClock else {
-                    try await wire.send("denied")
-                    return
-                }
-                services = policy.signingServices
-                for index in services.indices {
-                    device.setSocketListener(listener, forPort: VMWire.appleBase + UInt32(index))
-                }
-                try await resumeClock.send(services)
-                guard try await resumeClock.receive(Bool.self, timeout: .seconds(15)) else { return }
-            }
+            if granted == .sign { try await installRoutes(policy) }
             access.insert(granted)
             try await wire.send(granted == .sign ? "sign" : "publish")
         } catch {
@@ -353,7 +361,7 @@ package struct VMWire: Sendable {
         case VMWire.authorization:
             guard let release else { return false }
             self.release = nil
-            Task { await authorize(connection, device: device, repository: release.repository, policy: release.policy) }
+            Task { await authorize(connection, repository: release.repository, policy: release.policy) }
         default:
             guard tunnels.count < 32 else { return false }
             let access = self.access
@@ -363,7 +371,8 @@ package struct VMWire: Sendable {
                 service = nil
             } else {
                 let index = Int(connection.destinationPort) - Int(VMWire.appleBase)
-                guard access.contains(.sign), services.indices.contains(index) else { return false }
+                guard services.indices.contains(index),
+                      policy?.permitsNative(services[index], access: access) == true else { return false }
                 service = services[index]
             }
             let id = UUID()
