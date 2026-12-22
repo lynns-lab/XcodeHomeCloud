@@ -276,15 +276,24 @@ final class GitHubJobDispatch {
 
     func restore(in root: URL) throws {
         let file = root.appending(path: workload.map { "\($0.rawValue)-runners.json" } ?? "PublicVMRunners.json")
+        let saved: Registry
         do {
-            let saved = try JSONDecoder().decode(Registry.self, from: Data(contentsOf: file))
-            active = saved.running.mapValues { Reservation($0, now: now()) }
-            retries = saved.retries ?? [:]
-            removals = saved.removals
-            scaleSets = saved.scaleSets
-            labels = saved.labels ?? [:]
-        } catch CocoaError.fileReadNoSuchFile {}
+            saved = try JSONDecoder().decode(Registry.self, from: Data(contentsOf: file))
+        } catch CocoaError.fileReadNoSuchFile {
+            registrations = file
+            return
+        }
+        active = saved.running.mapValues { Reservation($0, now: now()) }
+        retries = saved.retries ?? [:]
+        removals = saved.removals
+        scaleSets = saved.scaleSets
+        labels = saved.labels ?? [:]
         registrations = file
+        // Anchor the fallback deadline even if the manager restarts before opening the queue.
+        if saved.running.values.contains(where: { $0.deliveredAt == nil }) {
+            do { try saveRegistrations() }
+            catch { registrations = nil; throw error }
+        }
     }
 
     func updateScaleSetRegistration(for id: Int, name: String?) throws {
@@ -342,8 +351,15 @@ final class GitHubJobDispatch {
         retries[intake.repository]?.removeAll { $0.scaleSetID != intake.set.id }
         // Older registrations have no queue ID. Bind them to the first queue we
         // observe while they are still active, before a later label change replaces it.
-        for run in active.values where run.repository == intake.repository && run.history.scaleSetID == nil {
-            run.history = PickupRetry(scaleSetID: intake.set.id)
+        let legacy = active.values.filter { $0.repository == intake.repository && $0.history.scaleSetID == nil }
+        if !legacy.isEmpty {
+            for run in legacy { run.history = PickupRetry(scaleSetID: intake.set.id) }
+            do { try saveRegistrations() }
+            catch {
+                for run in legacy { run.history = PickupRetry(scaleSetID: nil) }
+                intake.failure = error
+                return
+            }
         }
         intakes[intake.repository] = intake
         errors[intake.repository] = nil

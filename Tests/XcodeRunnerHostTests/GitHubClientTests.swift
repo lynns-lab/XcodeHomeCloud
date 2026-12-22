@@ -736,6 +736,31 @@ struct GitHubClientTests {
     }
 
     @MainActor @Test(.timeLimit(.minutes(1)))
+    func managerKeepsTheFirstPickupDeadlineForLegacyRegistrations() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (intake, _) = try await publicIntake(1, at: root, runners: [], assigned: 1)
+        let mac = UUID()
+        let id = UUID()
+        let saved = """
+        {"running":[{"mac":"\(mac)","number":1},{"id":"\(id)","repository":1,"runner":9,"completed":false}],
+         "removals":{},"scaleSets":{"1":"manager"}}
+        """
+        try Data(saved.utf8).write(to: root.appending(path: "PublicVMRunners.json"))
+        let time = Mutex(Date())
+        func restart() throws -> GitHubJobDispatch {
+            let manager = GitHubJobDispatch(now: { time.withLock { $0 } })
+            try manager.restore(in: root)
+            return manager
+        }
+        #expect(try restart().plan([], for: mac).withdrawn.isEmpty)
+        time.withLock { $0.addTimeInterval(240) }
+        try restart().open(intake)
+        time.withLock { $0.addTimeInterval(60) }
+        #expect(try restart().plan([], for: mac).withdrawn == [id])
+    }
+
+    @MainActor @Test(.timeLimit(.minutes(1)))
     func managerRemovesTheRunnerWhenThePairingEnds() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
