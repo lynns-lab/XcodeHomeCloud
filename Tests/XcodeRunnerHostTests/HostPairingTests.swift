@@ -1581,7 +1581,7 @@ struct HostPairingTests {
         let worker = managedMac(named: "Mini", store: workerStore, at: root.appending(path: "runner"))
         let service = HostSettingsService(installation: worker.installation)
         _ = try await service.update(.xcode(developerDirectory: "/private/Xcode.app/Contents/Developer"), source: .mcp)
-        try worker.installation.bindAudit(to: id)
+        try worker.installation.auditQueue.bindAudit(to: id)
         let dashboard = UUID()
         AuditOperation.$current.withValue(.init(requester: dashboard, requesterName: "Lab")) { worker.setPaused(true) }
         let operation = UUID()
@@ -1590,9 +1590,9 @@ struct HostPairingTests {
             worker.queueAcknowledgment(operation, outcome: "acknowledged", to: manager)
         }
         let restored = HostInstallation(homeDirectory: worker.installation.homeDirectory)
-        let batch = try restored.delivery(for: id)
+        let batch = try restored.auditQueue.delivery(for: id)
         #expect(batch.reports.count == 3)
-        #expect(try restored.delivery(for: UUID()).reports.isEmpty)
+        #expect(try restored.auditQueue.delivery(for: UUID()).reports.isEmpty)
         #expect(!String(decoding: try JSONEncoder().encode(batch), as: UTF8.self).contains("private"))
         let host = managedMac(at: root, managedStore: peers)
         guard case .audit(let before) = await host.answerAudit(.list(.init())) else {
@@ -1604,8 +1604,8 @@ struct HostPairingTests {
         await host.audit.flush()
         let reopened = managedMac(at: root, managedStore: peers)
         try await reopened.receiveAudit(batch, from: runner)
-        try restored.acknowledge(batch, for: id)
-        #expect(try restored.delivery(for: id).reports.isEmpty)
+        try restored.auditQueue.acknowledge(batch, for: id)
+        #expect(try restored.auditQueue.delivery(for: id).reports.isEmpty)
         guard case .audit(let result) = await reopened.answerAudit(.list(.init(mac: id.uuidString))) else {
             Issue.record("Missing runner observations")
             return
@@ -1621,9 +1621,9 @@ struct HostPairingTests {
         try Data().write(to: blocked)
         worker.queueAcknowledgment(UUID(), outcome: "acknowledged", to: manager)
         try FileManager.default.removeItem(at: blocked)
-        let loss = try restored.delivery(for: id)
+        let loss = try restored.auditQueue.delivery(for: id)
         try await reopened.receiveAudit(loss, from: runner)
-        try restored.acknowledge(loss, for: id)
+        try restored.auditQueue.acknowledge(loss, for: id)
         guard case .audit(let incomplete) = await reopened.answerAudit(.list(.init())) else {
             throw HostLinkError.unexpectedReply
         }

@@ -48,7 +48,7 @@ extension HostSettingsModel {
                       details: [String: String] = [:], operation: UUID? = nil,
                       repository: Int? = nil, reason: String? = nil, restricted: Bool = false) {
         do { try management.restorePairingsIfNeeded() }
-        catch { installation.reportAuditLoss(at: .now, destination: "unknown"); return }
+        catch { installation.auditQueue.reportAuditLoss(at: .now, destination: "unknown"); return }
         var event = auditEvent(name, category: String(name.prefix { $0 != "." }), mac: mac, outcome: outcome)
         if let operation { event.operationID = operation.uuidString }
         event.details = details

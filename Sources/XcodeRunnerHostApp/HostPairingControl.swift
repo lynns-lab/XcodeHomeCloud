@@ -4,6 +4,7 @@ import XcodeRunnerHostSupport
 
 /// What a command asks of this Mac's pairings, as the Management and Dashboards sections of its window do.
 enum HostPairingRequest: Codable, Sendable {
+    indirect case app(HostPairingRequest)
     case read
     /// Waits five minutes for a Mac to pair in this role.
     case allow(PairingRole)
@@ -92,6 +93,7 @@ extension HostSettingsModel {
     /// Does what a command asks of this Mac's pairings, under the conditions of the window's buttons.
     func answer(pairing request: HostPairingRequest) async throws(HostSettingsError) -> HostPairingReport {
         switch request {
+        case .app(let edit): return try await answer(pairing: edit)
         case .read:
             break
         case .allow(let role):

@@ -470,7 +470,7 @@ package struct HostSettingsService: Sendable {
 
 /// Save the observation at commit time. Cleanup and refreshing settings may outlive the CLI process.
 package struct LocalSettingAudit {
-    private let installation: HostInstallation
+    private let queue: AuditQueue
     private let destination: Result<String, any Error>
     private let operation = UUID()
     private let field: String
@@ -479,8 +479,25 @@ package struct LocalSettingAudit {
     package private(set) var warning: String?
 
     package init(_ installation: HostInstallation, field: String, source: AuditObservation.Source = .cli) {
-        self.installation = installation
-        self.destination = Result { try installation.auditDestinationKey() }
+        self.init(queue: installation.auditQueue, field: field, source: source)
+    }
+
+    package init?(pool: HostExecutionPool) {
+        let local = HostInstallation()
+        let selected = pool.directory.resolvingSymlinksInPath().standardizedFileURL.path
+        let queue: AuditQueue
+        if selected == local.poolDirectory.resolvingSymlinksInPath().standardizedFileURL.path {
+            queue = local.auditQueue
+        } else if let path = ProcessInfo.processInfo.environment["XCODE_RUNNER_HOST_ROOT"], !path.isEmpty,
+                  selected == HostInstallation.poolDirectory(hostRoot: URL(filePath: path)).resolvingSymlinksInPath().standardizedFileURL.path {
+            queue = AuditQueue(hostRoot: URL(filePath: path))
+        } else { return nil }
+        self.init(queue: queue, field: "limits", source: .cli)
+    }
+
+    private init(queue: AuditQueue, field: String, source: AuditObservation.Source) {
+        self.queue = queue
+        self.destination = Result { try queue.auditDestinationKey() }
         self.field = field
         self.source = source
     }
@@ -502,10 +519,10 @@ package struct LocalSettingAudit {
     private mutating func record(_ name: String, outcome: String, details: [String: String]) {
         do {
             guard case .success(let key) = destination else {
-                installation.reportAuditLoss(at: .now, destination: "unknown")
+                queue.reportAuditLoss(at: .now, destination: "unknown")
                 throw HostSettingsError("The audit destination is unavailable.")
             }
-            try installation.enqueue(AuditObservation(operation: operation, name: name, outcome: outcome,
+            try queue.enqueue(AuditObservation(operation: operation, name: name, outcome: outcome,
                                                       source: source, details: details), destination: key)
         } catch { warning = "Could not queue the audit report." }
     }

@@ -35,7 +35,7 @@ extension AuditObservation {
     }
 }
 
-extension HostInstallation {
+extension AuditQueue {
     /// The only acknowledgement is sent after commit. A lost reply retries the same event IDs.
     @concurrent func forwardAudit(to manager: HostPairing) async {
         while !Task.isCancelled {
@@ -64,11 +64,11 @@ extension HostSettingsModel {
             try management.restorePairingsIfNeeded()
             let manager = management.manager
             auditDelivery?.cancel()
-            try installation.bindAudit(to: manager?.id)
+            try installation.auditQueue.bindAudit(to: manager?.id)
             auditDeliveryError = false
             auditDelivery = Task { [weak self, installation] in
                 if let manager {
-                    await installation.forwardAudit(to: manager)
+                    await installation.auditQueue.forwardAudit(to: manager)
                 } else {
                     while !Task.isCancelled, self != nil {
                         await self?.importLocalChanges()
@@ -79,7 +79,7 @@ extension HostSettingsModel {
             }
         } catch {
             auditDeliveryError = true
-            installation.reportAuditLoss(at: .now, destination: "unknown")
+            installation.auditQueue.reportAuditLoss(at: .now, destination: "unknown")
             auditDelivery = Task { [weak self] in
                 do { try await Task.sleep(for: .seconds(15)) }
                 catch { return }
@@ -91,16 +91,16 @@ extension HostSettingsModel {
     func importLocalChanges() async {
         guard management.manager == nil else { return }
         do {
-            let batch = try installation.delivery(for: nil)
+            let batch = try installation.auditQueue.delivery(for: nil)
             try await audit.receive(batch.reports.map { $0.event(from: nil, localName: management.name) })
-            try installation.acknowledge(batch, for: nil)
+            try installation.auditQueue.acknowledge(batch, for: nil)
             auditDeliveryError = batch.unreadable > 0 || batch.pending > batch.reports.count
         } catch { auditDeliveryError = true }
     }
 
     func queueAcknowledgment(_ operation: UUID, outcome: String, to pairing: HostPairing) {
         let report = AuditObservation(operation: operation, name: "runner.settingsAcknowledged", outcome: outcome, source: .runner)
-        do { try installation.enqueue(report, for: pairing.id) }
+        do { try installation.auditQueue.enqueue(report, for: pairing.id) }
         catch { auditDeliveryError = true }
     }
 
@@ -108,7 +108,7 @@ extension HostSettingsModel {
         guard let manager = management.manager else { audit.record(event); return }
         // A forwarded change already has a manager-side operation and result.
         guard AuditOperation.current?.requester != manager.id, event.actor != manager.id.uuidString else { return }
-        do { try installation.enqueue(AuditObservation(event: event), for: manager.id) }
+        do { try installation.auditQueue.enqueue(AuditObservation(event: event), for: manager.id) }
         catch {
             auditDeliveryError = true
             Logger(subsystem: "lynnpd.xcodehomerunner", category: "Audit").error("Could not queue a local audit event.")
@@ -138,6 +138,7 @@ extension HostSettingsModel {
         // Even an online runner can save a change between its last delivery and unpairing.
         let status = auditReports.removeValue(forKey: mac.id)
         var loss = auditEvent("audit.runnerRemovedWithGap", category: "audit", mac: mac.id, outcome: "unknown")
+        loss.operationID = UUID().uuidString
         loss.macName = mac.name
         loss.details["lastCompleteAt"] = status?.lastComplete.map { String($0.timeIntervalSince1970) }
         audit.record(loss)

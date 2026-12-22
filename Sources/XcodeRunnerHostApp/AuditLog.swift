@@ -529,7 +529,7 @@ extension HostSettingsModel {
     private func canAttribute(_ event: AuditEvent) -> Bool {
         do { try management.restorePairingsIfNeeded() }
         catch {
-            installation.reportAuditLoss(at: event.occurredAt, destination: "unknown")
+            installation.auditQueue.reportAuditLoss(at: event.occurredAt, destination: "unknown")
             return false
         }
         return true

@@ -54,11 +54,7 @@ struct Pool: AsyncParsableCommand {
             default: throw ValidationError("Expected forever or idleTimeout for --simulator-retention.")
             }
             guard maximumConcurrentJobs != nil || retention != nil else { throw ValidationError("Specify a pool setting to configure.") }
-            let installation = HostInstallation()
-            var audit: LocalSettingAudit?
-            if pool.directory.resolvingSymlinksInPath().path == installation.poolDirectory.resolvingSymlinksInPath().path {
-                audit = LocalSettingAudit(installation, field: "limits")
-            }
+            var audit = LocalSettingAudit(pool: pool)
             do {
                 try await pool.configure(.init(maximumConcurrentJobs: maximumConcurrentJobs, simulatorRetention: retention)) { previous, saved in
                     audit?.saved(previous: LocalSettingAudit.auditValues(previous), current: LocalSettingAudit.auditValues(saved))

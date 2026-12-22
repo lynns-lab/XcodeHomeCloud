@@ -406,8 +406,8 @@ extension VMImage {
         let delivery = Task {
             while !Task.isCancelled {
                 do {
-                    try installation.bindAudit(to: manager.id)
-                    await installation.forwardAudit(to: manager)
+                    try installation.auditQueue.bindAudit(to: manager.id)
+                    await installation.auditQueue.forwardAudit(to: manager)
                     return
                 } catch {
                     do { try await Task.sleep(for: .seconds(15)) }
@@ -517,7 +517,7 @@ extension VMImage {
                         if case .checkNativeRunners = change.operation { continue }
                         let receipt = AuditObservation(id: change.id, operation: change.id, name: "runner.settingsAcknowledged",
                                                        outcome: controls.receipt?.error == nil ? "acknowledged" : "refused", source: .vm)
-                        do { try installation.enqueue(receipt, for: manager.id) }
+                        do { try installation.auditQueue.enqueue(receipt, for: manager.id) }
                         catch {
                             Logger(subsystem: "lynnpd.xcodehomerunner", category: "Audit").error("Could not queue a VM receipt.")
                         }

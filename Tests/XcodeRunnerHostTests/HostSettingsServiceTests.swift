@@ -40,8 +40,8 @@ struct HostSettingsServiceTests {
         #expect(saved.maximumConcurrentJobs == 3 && saved.simulatorRetention == .forever)
         #expect(saved.macOSJobs == 1 && saved.checkJobs == 0)
         let installation = HostInstallation(homeDirectory: root)
-        try installation.bindAudit(to: nil)
-        let batch = try installation.delivery(for: nil)
+        try installation.auditQueue.bindAudit(to: nil)
+        let batch = try installation.auditQueue.delivery(for: nil)
         #expect(batch.reports.count == 2)
         #expect(batch.reports.contains { $0.details == ["before.maximumConcurrentJobs": "4", "after.maximumConcurrentJobs": "3",
                                                        "before.checkJobs": "3", "after.checkJobs": "0"] })

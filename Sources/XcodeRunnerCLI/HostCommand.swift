@@ -185,11 +185,11 @@ struct Host: AsyncParsableCommand {
                 var audit = LocalSettingAudit(installation, field: "storage")
                 let storage: HostInstallation.Storage
                 do {
-                    let configured = try installation.storage() != nil
                     storage = try installation.initializeStorage(at: directory.map {
                         URL(filePath: $0, relativeTo: .currentDirectory())
-                    })
-                    if !configured { audit.saved(previous: ["configured": "false"], current: ["configured": "true"]) }
+                    }) {
+                        audit.saved(previous: ["configured": "false"], current: ["configured": "true"])
+                    }
                 } catch {
                     audit.failed()
                     if let warning = audit.warning { throw ValidationError(error.localizedDescription + " " + warning) }

@@ -39,6 +39,11 @@ package struct AuditDelivery: Sendable, Codable {
 }
 
 extension HostInstallation {
+    package var auditQueue: AuditQueue { AuditQueue(hostRoot: hostRoot) }
+}
+
+package struct AuditQueue: Sendable {
+    let hostRoot: URL
     private var reportsDirectory: URL { hostRoot.appending(path: "PendingAudit") }
     private var auditDestination: URL { hostRoot.appending(path: "Audit.destination") }
 

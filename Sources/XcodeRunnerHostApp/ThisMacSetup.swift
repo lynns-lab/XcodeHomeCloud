@@ -53,7 +53,7 @@ final class ThisMacSetup {
     ///   - hasHost: Whether the service is installed, including installations made while the sheet was open.
     init(
         install: @escaping @MainActor (RunnerDisk?) async throws -> Void = ThisMacSetup.runInstaller,
-        pairing: @escaping @MainActor (HostPairingRequest) async throws -> HostPairingReport = { try await HostControl.pairing($0) },
+        pairing: @escaping @MainActor (HostPairingRequest) async throws -> HostPairingReport = { try await HostControl.pairing(.app($0)) },
         hasHost: @escaping @MainActor () -> Bool = { HostControl.runsHost }
     ) {
         self.install = install
