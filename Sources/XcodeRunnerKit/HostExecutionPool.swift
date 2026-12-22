@@ -289,14 +289,18 @@ public struct HostExecutionPool: Sendable {
     }
 
     @discardableResult
-    package func configureHosted(_ update: ConfigurationUpdate = .init(), defaultMaximum: Int? = nil) async throws -> Configuration {
-        try await configure(update, hosted: true, defaultMaximum: defaultMaximum)
+    package func configureHosted(
+        _ update: ConfigurationUpdate = .init(), defaultMaximum: Int? = nil,
+        onSave: (Configuration?, Configuration) -> Void = { _, _ in }
+    ) async throws -> Configuration {
+        try await configure(update, hosted: true, defaultMaximum: defaultMaximum, onSave: onSave)
     }
 
     @discardableResult
     func configure(
         _ update: ConfigurationUpdate, executableURL: URL = URL(filePath: "/usr/bin/xcrun"),
-        hosted: Bool = false, defaultMaximum: Int? = nil
+        hosted: Bool = false, defaultMaximum: Int? = nil,
+        onSave: (Configuration?, Configuration) -> Void = { _, _ in }
     ) async throws -> Configuration {
         try Task.checkCancellation()
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -321,6 +325,7 @@ public struct HostExecutionPool: Sendable {
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.sortedKeys]
             try encoder.encode(saved).write(to: directory.appending(path: "configuration.json"), options: .atomic)
+            onSave(current, saved)
         } catch {
             return try Self.withHandle(coordinator) { throw error }
         }

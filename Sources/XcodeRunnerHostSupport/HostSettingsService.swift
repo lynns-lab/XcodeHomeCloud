@@ -223,26 +223,107 @@ package struct HostSettingsService: Sendable {
         return HostSettingsSnapshot(settings: settings)
     }
 
-    package func update(_ update: HostSettingsUpdate) async throws -> HostSettingsUpdateResult {
+    package func update(_ update: HostSettingsUpdate, source: AuditObservation.Source = .cli) async throws -> HostSettingsUpdateResult {
         try update.validate()
+        let field: String
+        switch update {
+        case .pool(let patch) where patch.vmCount == nil && patch.shareSimulatorSlots == nil: field = "limits"
+        case .xcode: field = "xcode"
+        case .buildService: field = "buildService"
+        case .storage: field = "storage"
+        default: return try await apply(update, source: source)
+        }
+        let destination = Result { try installation.auditDestinationKey() }
+        let start = Date()
+        var before = [String: String]()
+        var committed = [String: String]()
+        func enqueue(outcome: String, after: [String: String]) throws {
+            var details: [String: String] = [:]
+            for key in Set(before.keys).union(after.keys) where before[key] != after[key] {
+                details["before." + key] = before[key]
+                details["after." + key] = after[key]
+            }
+            guard case .success(let key) = destination else {
+                installation.reportAuditLoss(at: start, destination: "unknown")
+                throw HostSettingsError("The audit destination is unavailable.")
+            }
+            try installation.enqueue(AuditObservation(occurredAt: start, name: "configuration." + field,
+                                                      outcome: outcome, source: source, details: details),
+                                     destination: key)
+        }
+
+        let result: HostSettingsUpdateResult
+        do {
+            result = try await apply(update, source: source) { previous, saved in
+                before = previous
+                committed = saved
+            }
+        }
+        catch {
+            let failure = error
+            do { try enqueue(outcome: "failed", after: before) }
+            catch { throw HostSettingsError("\(failure.localizedDescription) Could not queue the audit report.") }
+            throw failure
+        }
+        do {
+            try enqueue(outcome: result.state == "saved" ? "succeeded" : "savedWithErrors",
+                        after: committed)
+        } catch {
+            return HostSettingsUpdateResult(scope: result.scope, state: "savedWithErrors", settings: result.settings,
+                                            errors: result.errors + ["Could not queue the audit report."])
+        }
+        return result
+    }
+
+    private static func auditValues(_ pool: HostExecutionPool.Configuration?) -> [String: String] {
+        guard let pool else { return [:] }
+        let retention: String = switch pool.simulatorRetention {
+        case .idleTimeout(let minutes): String(minutes)
+        case .forever: "forever"
+        }
+        return ["maximumConcurrentJobs": String(pool.maximumConcurrentJobs), "macOSJobs": String(pool.macOSJobs ?? 0),
+                "checkJobs": String(pool.checkJobs ?? 0), "simulatorRetention": retention]
+    }
+
+    private func apply(
+        _ update: HostSettingsUpdate, source: AuditObservation.Source,
+        onSave: ([String: String], [String: String]) -> Void = { _, _ in }
+    ) async throws -> HostSettingsUpdateResult {
+        func configuration(_ getter: () throws -> URL?) -> [String: String] {
+            do { return ["configured": String(try getter() != nil)] }
+            catch { return [:] }
+        }
+        func send(_ request: HostSettingsBridgeRequest) async throws -> HostSettingsBridgeResponse {
+            try await hostRequest(source == .mcp ? .mcp(request) : request)
+        }
         var errors: [String] = []
         switch update {
         case .pool(let changes) where changes.vmCount != nil || changes.shareSimulatorSlots != nil:
             let request: HostSettingsBridgeRequest = changes.shareSimulatorSlots == nil
                 ? .updateRunnerLimits(changes, root: installation.hostRoot)
                 : .updateSharedRunnerLimits(changes, root: installation.hostRoot)
-            if case .cleanupFailed(let error) = try await hostRequest(request) { errors.append(error) }
+            if case .cleanupFailed(let error) = try await send(request) { errors.append(error) }
         case .pool(let changes):
-            do { try await pool.configureHosted(changes) }
+            do {
+                try await pool.configureHosted(changes) { previous, saved in
+                    onSave(Self.auditValues(previous), Self.auditValues(saved))
+                }
+            }
             catch let failure as HostExecutionPool.ConfigurationCleanupFailure { errors.append(failure.localizedDescription) }
         case .buildService(let path):
-            try installation.saveBuildServiceExecutableURL(path.map { URL(filePath: $0) })
+            let previous = configuration(installation.buildServiceExecutableURL)
+            let saved = try installation.saveBuildServiceExecutableURL(path.map { URL(filePath: $0) })
+            onSave(previous, configuration { saved })
         case .xcode(let developerDirectory):
-            try installation.saveDeveloperDirectory(developerDirectory.map { URL(filePath: $0) })
+            let previous = configuration(installation.developerDirectory)
+            let saved = try installation.saveDeveloperDirectory(developerDirectory.map { URL(filePath: $0) })
+            onSave(previous, configuration { saved })
         case .storage(let directory):
-            _ = try await installation.requestStorageDirectory(URL(filePath: directory))
+            let previous = configuration { try installation.requestedStorageDirectory() ?? installation.storage()?.directory }
+            let saved = try await installation.requestStorageDirectory(URL(filePath: directory))
+            onSave(previous, configuration { saved })
         case .githubRepositories(let ids):
-            switch try await hostRequest(.selectRepositoriesWithPrivateRunners(ids)) {
+            switch try await send(.selectRepositoriesWithPrivateRunners(ids)) {
             case .repositories(let saved, let synchronizationError):
                 if let synchronizationError { errors.append(synchronizationError) }
                 return HostSettingsUpdateResult(
@@ -253,9 +334,9 @@ package struct HostSettingsService: Sendable {
             case .saved, .cleanupFailed, .vmCapacity: throw HostSettingsError("The service did not return the saved repository selection.")
             }
         case .runnerLabels(let labels):
-            _ = try await hostRequest(.updateRunnerLabels(labels))
+            _ = try await send(.updateRunnerLabels(labels))
         case .paused(let isPaused):
-            _ = try await hostRequest(.setPaused(isPaused))
+            _ = try await send(.setPaused(isPaused))
         }
         let snapshot = await getSettings(scope: update.scope)
         errors += snapshot.settings.compactMap(\.readError)

@@ -48,15 +48,14 @@ extension HostSettingsModel {
                       details: [String: String] = [:], operation: UUID? = nil,
                       repository: Int? = nil, reason: String? = nil, restricted: Bool = false) {
         do { try management.restorePairingsIfNeeded() }
-        catch { audit.markMissing(.now); return }
-        guard management.manager == nil else { return }
+        catch { installation.reportAuditLoss(at: .now, destination: "unknown"); return }
         var event = auditEvent(name, category: String(name.prefix { $0 != "." }), mac: mac, outcome: outcome)
         if let operation { event.operationID = operation.uuidString }
         event.details = details
         event.repository = repository.map(String.init)
         event.reason = reason
         event.restricted = restricted
-        audit.record(event)
+        submitAudit(event)
     }
 
     func recordSetting(_ field: String, previous: [String: String], current: [String: String],

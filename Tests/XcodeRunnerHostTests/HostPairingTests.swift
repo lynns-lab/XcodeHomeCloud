@@ -1566,6 +1566,83 @@ struct HostPairingTests {
         await host.audit.flush()
     }
 
+    @Test func localAuditRetriesStayWithTheirPairingAndCommitOnce() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let workerStore = MemorySecretStore()
+        let peers = MemorySecretStore()
+        let mac = UUID()
+        let id = UUID()
+        let key = Data(repeating: 7, count: 32)
+        let manager = HostPairing(id: id, name: "Manager", key: key)
+        let runner = HostPairing(id: id, name: "Mini", key: key)
+        try workerStore.write(JSONEncoder().encode(HostManagement.Record(hostID: mac, manager: manager)))
+        try peers.write(JSONEncoder().encode([PairedMac(pairing: runner, hostID: mac)]))
+        let worker = managedMac(named: "Mini", store: workerStore, at: root.appending(path: "runner"))
+        let service = HostSettingsService(installation: worker.installation)
+        _ = try await service.update(.xcode(developerDirectory: "/private/Xcode.app/Contents/Developer"), source: .mcp)
+        try worker.installation.bindAudit(to: id)
+        let dashboard = UUID()
+        AuditOperation.$current.withValue(.init(requester: dashboard, requesterName: "Lab")) { worker.setPaused(true) }
+        let operation = UUID()
+        await AuditOperation.$current.withValue(.init(id: operation, requester: id)) {
+            _ = await worker.answer(.setPaused(false), requester: id)
+            worker.queueAcknowledgment(operation, outcome: "acknowledged", to: manager)
+        }
+        let restored = HostInstallation(homeDirectory: worker.installation.homeDirectory)
+        let batch = try restored.delivery(for: id)
+        #expect(batch.reports.count == 3)
+        #expect(try restored.delivery(for: UUID()).reports.isEmpty)
+        #expect(!String(decoding: try JSONEncoder().encode(batch), as: UTF8.self).contains("private"))
+        let host = managedMac(at: root, managedStore: peers)
+        guard case .audit(let before) = await host.answerAudit(.list(.init())) else {
+            Issue.record("Missing audit report")
+            return
+        }
+        #expect(!before.coverage.complete)
+        try await host.receiveAudit(batch, from: runner)
+        await host.audit.flush()
+        let reopened = managedMac(at: root, managedStore: peers)
+        try await reopened.receiveAudit(batch, from: runner)
+        try restored.acknowledge(batch, for: id)
+        #expect(try restored.delivery(for: id).reports.isEmpty)
+        guard case .audit(let result) = await reopened.answerAudit(.list(.init(mac: id.uuidString))) else {
+            Issue.record("Missing runner observations")
+            return
+        }
+        #expect(result.events.count == 3)
+        #expect(result.events.allSatisfy { $0.actor == id.uuidString && $0.macName == "Mini" })
+        #expect(result.events.contains { $0.source == "mcp" })
+        let pause = try #require(result.events.first { $0.event == "runner.pause" })
+        #expect(pause.category == "configuration" && pause.source == "dashboard")
+        #expect(pause.details["initiator"] == dashboard.uuidString)
+        let blocked = restored.hostRoot.appending(path: "PendingAudit/" + id.uuidString)
+        try FileManager.default.removeItem(at: blocked)
+        try Data().write(to: blocked)
+        worker.queueAcknowledgment(UUID(), outcome: "acknowledged", to: manager)
+        try FileManager.default.removeItem(at: blocked)
+        let loss = try restored.delivery(for: id)
+        try await reopened.receiveAudit(loss, from: runner)
+        try restored.acknowledge(loss, for: id)
+        guard case .audit(let incomplete) = await reopened.answerAudit(.list(.init())) else {
+            throw HostLinkError.unexpectedReply
+        }
+        #expect(incomplete.coverage.gaps.contains("writeFailed/" + id.uuidString))
+        guard case .audit(let local) = await reopened.answerAudit(.list(.init(mac: "manager"))) else {
+            throw HostLinkError.unexpectedReply
+        }
+        #expect(local.coverage.complete)
+        try peers.write(JSONEncoder().encode([PairedMac]()))
+        reopened.managedMacs.reload()
+        await reopened.audit.flush()
+        let removed = managedMac(at: root, managedStore: peers)
+        guard case .audit(let gaps) = await removed.answerAudit(.list(.init())) else { throw HostLinkError.unexpectedReply }
+        #expect(gaps.coverage.gaps.contains("runnerRemoved/" + id.uuidString))
+        await removed.audit.flush()
+        #expect(result.events.filter { $0.operationID == operation.uuidString }.map(\.event) == ["runner.settingsAcknowledged"])
+        await reopened.audit.flush()
+    }
+
     @Test func auditListsPauseDecisionsAcrossRestarts() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -1675,6 +1752,12 @@ struct HostPairingTests {
         #expect(page.coverage.gaps.contains("beforeAvailableHistory"))
         #expect(!page.coverage.complete)
         #expect(page.events.map(\.event) == ["audit.retentionChanged", "audit.read", "audit.read", "audit.read"])
+        _ = await host.answerAudit(.retention(days: nil))
+        try await host.audit.receive([old])
+        guard case .audit(let replay) = await host.answerAudit(.list(.init(operationID: old.operationID))) else {
+            throw HostLinkError.unexpectedReply
+        }
+        #expect(replay.events.isEmpty)
         await host.audit.flush()
     }
 
@@ -1967,7 +2050,11 @@ struct HostPairingTests {
         let captured = AsyncStream<Void>.makeStream()
         let resume = AsyncStream<Void>.makeStream()
         let runner = try await listener(key: mac.pairing.symmetricKey, identity: mac.id.uuidString) { request, reply, _ in
-            guard case .settings(let action) = request else { throw HostLinkError.unexpectedReply }
+            let action: HostSettingsRequest
+            switch request {
+            case .settings(let edit), .applySettings(let edit, _): action = edit
+            default: throw HostLinkError.unexpectedReply
+            }
             let snapshot = await worker.answer(action)
             if case .read = action, case .settings(let report) = snapshot, hold.withLock({ $0 }) {
                 captured.continuation.yield(())

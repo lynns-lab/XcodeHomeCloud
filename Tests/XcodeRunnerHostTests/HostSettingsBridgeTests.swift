@@ -9,6 +9,23 @@ import XcodeRunnerKit
 
 @MainActor @Suite(.timeLimit(.minutes(1)))
 struct HostSettingsBridgeTests {
+    @Test func auditPreservesTheSettingsClientAcrossXPC() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let installation = HostInstallation(homeDirectory: root)
+        let manager = host(installation)
+        let (server, bridge) = serve(manager)
+        defer { server.stop() }
+        let service = HostSettingsService(installation: installation, hostRequest: bridge.request)
+        _ = try await service.update(.paused(true), source: .mcp)
+        _ = try await service.update(.paused(false))
+        guard case .audit(let page) = await manager.answerAudit(.list(.init(category: "configuration"))) else {
+            throw HostLinkError.unexpectedReply
+        }
+        #expect(page.events.map(\.source) == ["cli", "mcp"])
+        await manager.audit.flush()
+    }
+
     @Test func repositoryRequestsUseSavedSelectionAndPreserveTheGUIDraft() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

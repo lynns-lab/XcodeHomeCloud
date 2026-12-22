@@ -47,17 +47,21 @@ final class HostSettingsRequestHandler: NSObject, HostSettingsBridgeProtocol {
         respond(to: request, with: reply) { try await self.handle($0) }
     }
 
-    nonisolated private func respond<Request: Decodable, Response: Encodable>(
+    nonisolated private func respond<Request: Decodable & Sendable, Response: Encodable>(
         to data: Data, with reply: @escaping HostServiceReply,
         answer: @escaping @MainActor (Request) async throws -> (Response, FollowUp?)
     ) {
         // The connection is available only during the synchronous XPC call.
         nonisolated(unsafe) let connection = NSXPCConnection.current()
         Task { @MainActor in
-            await AuditOperation.$current.withValue(.init(source: "service")) {
+            let request: Request
+            do { request = try JSONDecoder().decode(Request.self, from: data) }
+            catch { return reply(nil, error.localizedDescription) }
+            let source = if case .mcp = request as? HostSettingsBridgeRequest { "mcp" } else { "cli" }
+            await AuditOperation.$current.withValue(.init(source: source)) {
                 var followUp: FollowUp?
                 do {
-                    let (response, afterReply) = try await answer(JSONDecoder().decode(Request.self, from: data))
+                    let (response, afterReply) = try await answer(request)
                     followUp = afterReply
                     reply(try JSONEncoder().encode(response), nil)
                 } catch {
@@ -120,6 +124,7 @@ final class HostSettingsRequestHandler: NSObject, HostSettingsBridgeProtocol {
 
     private func handle(_ request: HostSettingsBridgeRequest) async throws -> (HostSettingsBridgeResponse, FollowUp?) {
         switch request {
+        case .mcp(let edit): return try await handle(edit)
         case .updateRunnerLabels(let labels):
             return try await change(.saveRunnerLabels(labels))
         case .setPaused(let isPaused):

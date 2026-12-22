@@ -660,6 +660,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
         installStatusItem()
         settingsServer?.start()
         settings.management.start()
+        settings.bindAuditDestination()
         settings.managedMacs.start()
         auditMaintenance = Task { [settings] in await settings.audit.maintain() }
         jobListeners = Task {

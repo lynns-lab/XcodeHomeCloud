@@ -584,6 +584,9 @@ final class HostSettingsModel {
     /// Runs the builds and tests that dashboards send to this Mac.
     let operations: RemoteOperations
     @ObservationIgnored lazy var audit = AuditLog(root: installation.hostRoot)
+    @ObservationIgnored var auditReports: [UUID: AuditReportState] = [:]
+    @ObservationIgnored var auditDelivery: Task<Void, Never>?
+    @ObservationIgnored var auditDeliveryError = false
     @ObservationIgnored lazy var sharedCompilerCache = SharedCompilerCache(settings: self)
     let beginActivity: RunActivity.Begin
     // Only the manager records the run in history. The submission ID survives forwarding back to this Mac.

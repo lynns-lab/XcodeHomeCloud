@@ -2,6 +2,7 @@ import Foundation
 import OSLog
 import SQLiteData
 import XcodeRunnerHostProtocol
+import XcodeRunnerHostSupport
 
 /// Only fields approved for sharing belong here. In particular, an error is a reason code, never its description.
 @Table("auditEvents")
@@ -54,7 +55,7 @@ enum AuditRequest: Codable, Sendable {
 
 struct AuditPage: Codable, Sendable {
     struct Coverage: Codable, Sendable {
-        var scope = "manager"
+        var scope = "managerAndRunners"
         var earliestAvailableAt: Date
         var complete: Bool
         var gaps: [String]
@@ -74,6 +75,8 @@ private struct AuditState {
     var since: Date
     var retentionDays: Int?
     var expired = false
+    var runnerSince: Date?
+    var expiredBefore: Date?
     var firstFailure: Date?
     var lastFailure: Date?
 
@@ -86,6 +89,7 @@ private struct AuditState {
         try AuditEvent.where { $0.occurredAt.lt(cutoff) }.delete().execute(db)
         if db.changesCount > 0 { expired = true }
         since = Swift.max(since, cutoff)
+        expiredBefore = Swift.max(expiredBefore ?? cutoff, cutoff)
         if let firstFailure, firstFailure < cutoff { expired = true }
         if let lastFailure, lastFailure < cutoff {
             firstFailure = nil
@@ -102,6 +106,9 @@ private struct AuditState {
         let earliest = Swift.max(since, cutoff(at: now) ?? since)
         var gaps: [String] = []
         if start.map({ $0 < earliest }) ?? (expired || end != nil || cutoff(at: now).map { $0 > since } == true) { gaps.append("beforeAvailableHistory") }
+        if let runnerSince, runnerSince > earliest, (start ?? earliest) < runnerSince {
+            gaps.append("beforeRunnerCollection")
+        }
         if let firstFailure, let lastFailure, lastFailure >= (start ?? .distantPast),
            firstFailure < (end ?? .distantFuture), lastFailure >= (cutoff(at: now) ?? .distantPast) {
             gaps.append("writeFailed")
@@ -159,10 +166,18 @@ private actor AuditStore {
                     id INTEGER PRIMARY KEY, since TEXT NOT NULL, retentionDays INTEGER, expired INTEGER NOT NULL, firstFailure TEXT, lastFailure TEXT
                 ) STRICT
                 """).execute(db)
-            try AuditState.insert { AuditState(id: 1, since: beginning) }.execute(db)
+            try #sql("INSERT INTO auditState (id, since, expired) VALUES (1, \(bind: beginning), 0)").execute(db)
         }
         migrator.registerMigration("Add operation details") { db in
             try #sql("ALTER TABLE auditEvents ADD COLUMN details TEXT NOT NULL DEFAULT '{}'").execute(db)
+        }
+        let upgrade = now()
+        migrator.registerMigration("Track runner coverage") { db in
+            try #sql("ALTER TABLE auditState ADD COLUMN runnerSince TEXT").execute(db)
+            try #sql("ALTER TABLE auditState ADD COLUMN expiredBefore TEXT").execute(db)
+            if try AuditEvent.all.fetchCount(db) > 0 {
+                try #sql("UPDATE auditState SET runnerSince = \(bind: upgrade)").execute(db)
+            }
         }
         try migrator.migrate(queue)
         database = queue
@@ -218,6 +233,26 @@ private actor AuditStore {
         let first = min(missedWrite?.lowerBound ?? date, date)
         let last = max(missedWrite?.upperBound ?? date, date)
         missedWrite = first...last
+    }
+
+    func receive(_ reports: [AuditEvent]) throws {
+        guard !reports.isEmpty else { return }
+        let time = now()
+        try open(since: reports.map(\.occurredAt).min() ?? time).write { db in
+            var state = try Self.state(db)
+            try state.expire(in: db, at: time)
+            for var event in reports {
+                if let cutoff = state.expiredBefore, event.occurredAt < cutoff {
+                    state.expired = true
+                    continue
+                }
+                let id = event.eventID
+                guard try AuditEvent.where({ $0.eventID.eq(id) }).fetchOne(db) == nil else { continue }
+                event.recordedAt = time
+                try AuditEvent.insert { event }.execute(db)
+            }
+            try AuditState.update(state).execute(db)
+        }
     }
 
     private func includeFailures(in settings: inout AuditState) {
@@ -308,7 +343,24 @@ private actor AuditStore {
                 }
             }
             for index in events.indices { events[index].id = nil }
-            return settings.page(events, cursor: next, start: bounds.since, end: bounds.until, now: now)
+            var page = settings.page(events, cursor: next, start: bounds.since, end: bounds.until, now: now)
+            var losses = AuditEvent.where { $0.event.eq("audit.runnerRemovedWithGap") || $0.event.eq("audit.missing") }
+            if let start = bounds.since { losses = losses.where { $0.occurredAt.gte(start) } }
+            if let cutoff = settings.cutoff(at: now) { losses = losses.where { $0.occurredAt.gte(cutoff) } }
+            for loss in try losses.fetchAll(db) {
+                if let mac = query.mac, mac != loss.macName, UUID(uuidString: mac)?.uuidString != loss.mac { continue }
+                if loss.event == "audit.missing" {
+                    if let end = bounds.until, loss.occurredAt >= end { continue }
+                    page.coverage.gaps.append("writeFailed/" + loss.mac)
+                    page.coverage.complete = false
+                    continue
+                }
+                if let end = bounds.until, let from = loss.details["lastCompleteAt"].flatMap(Double.init),
+                   end.timeIntervalSince1970 <= from { continue }
+                page.coverage.gaps.append("runnerRemoved/" + loss.mac)
+                page.coverage.complete = false
+            }
+            return page
         }
     }
 }
@@ -317,6 +369,7 @@ private actor AuditStore {
 final class AuditLog {
     private let store: AuditStore
     private var pending: Task<Void, Never>?
+    func receive(_ events: [AuditEvent]) async throws { try await store.receive(events) }
     private var activeRequests = 0
     private var drainWaiters: [CheckedContinuation<Void, Never>] = []
     var isWaitingForRequests: Bool { !drainWaiters.isEmpty }
@@ -360,6 +413,7 @@ final class AuditLog {
     }
 
     func answer(_ request: AuditRequest, administrator: Bool, access: AuditEvent,
+                importReports: @MainActor () async -> Void = {},
                 authorized: @MainActor () -> Bool) async throws -> AuditPage {
         // XPC handlers outlive their callers. Shutdown also needs the access record queued below.
         activeRequests += 1
@@ -370,6 +424,7 @@ final class AuditLog {
                 drainWaiters.removeAll()
             }
         }
+        await importReports()
         await pending?.value
         await store.persistGap()
         var result = access
@@ -427,7 +482,7 @@ extension HostSettingsModel {
         let requester = requester ?? context?.requester
         return AuditEvent(operationID: (context?.id ?? UUID()).uuidString, actor: requester?.uuidString ?? "local",
                    actorName: requester.flatMap { management.dashboard($0)?.name } ?? context?.requesterName,
-                   source: requester == nil ? (source ?? context?.source ?? "app") : "dashboard", mac: mac?.uuidString ?? "manager",
+                   source: requester == nil ? (context?.source ?? source ?? "app") : "dashboard", mac: mac?.uuidString ?? "manager",
                    macName: mac == nil ? management.name : mac.flatMap { managedMacs.mac($0)?.name },
                    category: category, event: event, outcome: outcome)
     }
@@ -449,12 +504,14 @@ extension HostSettingsModel {
             access.retentionDays = days
         }
         do {
-            let page = try await audit.answer(request, administrator: administrator, access: access) {
+            var page = try await audit.answer(request, administrator: administrator, access: access,
+                                              importReports: importLocalChanges) {
                 guard management.manager == nil else { return false }
                 guard let requester else { return true }
                 guard let pairing = management.dashboard(requester) else { return false }
                 return !administrator || management.mayManageKeys(pairing)
             }
+            if case .list(let query) = request { includeReportCoverage(in: &page, for: query) }
             return .audit(page)
         } catch let error as HostSettingsError { return .refused(error.message) }
         catch { return .refused("The manager could not access its audit log. Check storage and permissions.") }
@@ -469,17 +526,17 @@ extension HostSettingsModel {
         return event
     }
 
-    private func recordsOnManager(_ event: AuditEvent) -> Bool {
+    private func canAttribute(_ event: AuditEvent) -> Bool {
         do { try management.restorePairingsIfNeeded() }
         catch {
-            audit.markMissing(event.occurredAt)
+            installation.reportAuditLoss(at: event.occurredAt, destination: "unknown")
             return false
         }
-        return management.manager == nil
+        return true
     }
 
     func recordRemotePause(_ event: AuditEvent?, error: (any Error)? = nil) {
-        guard var event, recordsOnManager(event) else { return }
+        guard var event, canAttribute(event) else { return }
         if let error {
             if case .refused = error as? HostLinkError {
                 event.outcome = "refused"
@@ -492,15 +549,15 @@ extension HostSettingsModel {
                 event.reason = "changeNotConfirmed"
             }
         }
-        audit.record(event)
+        submitAudit(event)
     }
 
     func recordPause(_ event: AuditEvent?, succeeded: Bool) {
-        guard var event, recordsOnManager(event) else { return }
+        guard var event, canAttribute(event) else { return }
         if !succeeded {
             event.outcome = "refused"
             event.reason = "changeRefused"
         }
-        audit.record(event)
+        submitAudit(event)
     }
 }

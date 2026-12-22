@@ -271,6 +271,7 @@ final class HostManagement {
 
     /// Accepts the connections of the Macs paired with this Mac.
     private func managementChanged() {
+        if settings?.auditDelivery != nil { settings?.bindAuditDestination() }
         dashboardClient?.useGrant(grantedHost)
         settings?.refreshJobOptions()
         settings?.github.managementChanged()
@@ -368,6 +369,7 @@ final class HostManagement {
                         }
                     case .nativeReport, .nativeReady, .nativePrepared, .nativeFinished, .publicRepositories, .publicVMReady, .runnerReceived, .publicVMFinished, .publicRunnerReport, .fetchPackage, .packageData, .packageEnd, .compilerCache, .signingJob, .signingFrame:
                         try await reply(.refused("Use the manager’s package service."))
+                    case .deliverAudit: throw HostLinkError.rejected
                     case .runnerSlots:
                         guard let settings = await self.settings else {
                             try await reply(.refused("\(self.name) cannot report runner slots."))
@@ -384,6 +386,20 @@ final class HostManagement {
                             try await settings.applyJobOptions(options, from: pairing.id)
                             try await reply(.settings(await HostSettingsReport(settings)))
                         } catch { try await reply(.refused(error.localizedDescription)) }
+                    case .applySettings(let request, let operation):
+                        guard role == .manager, let settings = await self.settings, request.isChange else {
+                            return try await reply(.refused("Only the manager can forward an edit."))
+                        }
+                        if case .saveJobOptions = request { return try await reply(.refused("Edit job defaults on the manager.")) }
+                        try await AuditOperation.$current.withValue(.init(id: operation, requester: pairing.id, requesterName: pairing.name)) {
+                            let answer = await settings.answer(request, requester: pairing.id)
+                            let status = if case .refused = answer { "refused" } else { "acknowledged" }
+                            await settings.queueAcknowledgment(operation, outcome: status, to: pairing)
+                            let delivery: Result<Void, any Error>
+                            do { try await reply(answer); delivery = .success(()) } catch { delivery = .failure(error) }
+                            await settings.finish(request, answeredWith: answer, registersRunners: false)
+                            try delivery.get()
+                        }
                     case .settings(let request):
                         guard let settings = await self.settings else {
                             try await reply(.refused("\(self.name) cannot share its settings."))
@@ -617,6 +633,9 @@ final class HostManagement {
 
     func shutDown() async {
         started = false
+        let auditDelivery = settings?.auditDelivery
+        settings?.auditDelivery = nil
+        auditDelivery?.cancel()
         grantedListeners = [:]
         let tasks = [pairingTask?.task].compactMap { $0 } + listeners.values
         cancelPairing()
@@ -626,6 +645,7 @@ final class HostManagement {
         listeningErrors = [:]
         for task in tasks { task.cancel() }
         for task in tasks { await task.value }
+        await auditDelivery?.value
     }
 
     /// Waits for a manager to ask to pair.
