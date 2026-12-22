@@ -52,6 +52,15 @@ package struct VMNetworkPolicy: Codable, Sendable {
         jobs?.deny.contains(host) == true || rules(for: access)?.deny.contains(host) == true
     }
 
+    // The guest installs a single table in /etc/hosts. A signing configuration
+    // may contain private hostnames, so send its table only after authorization.
+    package func nativeServices(for access: VMEgress.Access) -> [VMEgress.Service] {
+        if release != nil { return access.contains(.sign) ? signingServices : [] }
+        let tickets = VMEgress.Service.notaryTickets
+        guard jobs?.allow.contains(tickets.host) == true, !denies(tickets.host, access: access) else { return [] }
+        return [tickets]
+    }
+
     package var signingServices: [VMEgress.Service] {
         var services = VMEgress.appleServices.filter { !denies($0.host, access: .sign) }
         let extra = (jobs?.allow ?? []).union(signing?.allow ?? [])
@@ -178,7 +187,9 @@ package enum VMEgress {
         package static let publish = Access(rawValue: 4)
     }
 
-    package struct Service: Codable, Sendable {
+    package struct Service: Codable, Sendable, Equatable {
+        package static let notaryTickets = Service("api.apple-cloudkit.com", 443)
+
         package let host: String
         package let port: UInt16
 
@@ -191,7 +202,7 @@ package enum VMEgress {
     // Apple tools can ignore the shell proxy, so the guest also needs loopback routes.
     static let appleServices: [Service] = [
         .init("timestamp.apple.com", 80), .init("timestamp.apple.com", 443),
-        .init("appstoreconnect.apple.com", 443), .init("api.apple-cloudkit.com", 443),
+        .init("appstoreconnect.apple.com", 443), .notaryTickets,
         .init("notary-submissions-prod.s3.us-west-2.amazonaws.com", 443),
         .init("notary-submissions-prod.s3-accelerate.amazonaws.com", 443),
         .init("notary-submissions-prod.s3.amazonaws.com", 443),
@@ -277,7 +288,7 @@ package enum VMEgress {
     static func serve(_ fd: Int32, access: Access, policy: VMNetworkPolicy?, service: Service?) throws {
         try prepare(fd)
         if let service {
-            guard access.contains(.sign) else { return }
+            guard policy?.nativeServices(for: access).contains(service) == true else { return }
             let upstream = try dial(service.host, port: service.port)
             defer { try? upstream.close() }
             try forward(fd, upstream.fileDescriptor)

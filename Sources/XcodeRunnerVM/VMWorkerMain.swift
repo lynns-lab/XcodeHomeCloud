@@ -52,7 +52,7 @@ import XcodeRunnerHostProtocol
                         throw HostSettingsError("Cache authoring is unavailable in a worker.")
                     case .networkJob(let jit, _, _, let cache), .run(let jit, let cache):
                         if case .networkJob(_, let repository, let policy, _) = task {
-                            listener.configure(repository: repository, policy: policy)
+                            try await listener.configure(repository: repository, policy: policy)
                         }
                         relay = cache == true ? cacheWire : nil
                         try await wire.send(VMTask.run(jit: jit, cache: relay != nil))
