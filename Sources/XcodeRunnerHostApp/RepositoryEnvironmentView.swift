@@ -3,6 +3,7 @@ import DistributionKit
 import SecretsManagerKit
 import SwiftUI
 import XcodeRunnerHostProtocol
+import XcodeRunnerHostSupport
 
 extension RepositoryKeyKind {
     var title: String { self == .secret ? "Secrets" : "Variables" }
@@ -150,8 +151,26 @@ final class RepositoryEntriesModel {
         defer { saving = false }
         await read.stopAndWait()
         if let github {
-            try await github.change(kind, action)
+            let manager = model.manager
+            let operation = UUID()
+            var auditWarning: String?
+            func report(_ name: String, _ outcome: String) async {
+                guard let details = action.audit(kind: kind, store: "githubActions", environment: github.environment) else { return }
+                do {
+                    try await manager.reportActionsEdit(.init(operation: operation, name: name, outcome: outcome,
+                                                               source: .app, details: details, repository: String(repository.id)))
+                } catch { auditWarning = "Could not record the GitHub Actions change." }
+            }
+            do { try await github.change(kind, action) }
+            catch {
+                await report("secrets.change", error is CancellationError ? "unknown" : "failed")
+                if let auditWarning { throw HostSettingsError(error.localizedDescription + " " + auditWarning) }
+                throw error
+            }
+            await report("secrets.change", "succeeded")
             await reload(using: model, afterChange: true)
+            if error != nil { await report("secrets.refresh", "failed") }
+            if let auditWarning { error = (error ?? "Saved.") + " " + auditWarning }
         } else {
             entries = try await model.manager.repositoryEntries(.init(repository: repository, kind: kind, action: action))
             loaded = true

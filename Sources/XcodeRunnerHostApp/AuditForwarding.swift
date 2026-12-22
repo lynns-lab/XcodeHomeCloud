@@ -31,7 +31,7 @@ extension AuditObservation {
                           occurredAt: occurredAt, actor: identity ?? "local", actorName: pairing?.name,
                           source: source.rawValue, mac: identity ?? "manager", macName: pairing?.name ?? localName,
                           repository: repository, category: category, event: name, outcome: outcome, reason: reason,
-                          details: details, restricted: category == "signing" || category == "keys")
+                          details: details, restricted: ["signing", "keys", "secrets"].contains(String(name.prefix { $0 != "." })))
     }
 }
 
@@ -121,7 +121,8 @@ extension HostSettingsModel {
         let events = try batch.reports.map { report in
             guard report.name == "audit.missing" || report.name.hasPrefix("configuration.") || report.name.hasPrefix("runner.") ||
                   report.name.hasPrefix("publicVM.") || report.name.hasPrefix("pairing.") ||
-                  report.name.hasPrefix("github.") || report.name.hasPrefix("operation.") else {
+                  report.name.hasPrefix("github.") || report.name.hasPrefix("operation.") ||
+                  report.name.hasPrefix("secrets.") || report.name.hasPrefix("keys.") else {
                 throw HostLinkError.rejected
             }
             return report.event(from: pairing, localName: management.name)

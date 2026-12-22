@@ -212,7 +212,13 @@ extension ReleaseKeychain {
 
     package typealias UndoApprovalChange = @MainActor @Sendable () throws -> Void
 
+    package enum RecoveryStep: Sendable {
+        case activated([ReleaseKey])
+        case rolledBackCloud(Bool)
+    }
+
     package func configureCloud(_ action: ReleaseCloudAction, manager: String,
+                                progress: @Sendable (RecoveryStep) -> Void = { _ in },
                                 authorize: @MainActor @Sendable () throws -> UndoApprovalChange?) async throws -> ReleaseKeyReport {
         guard !activating else { throw HostSettingsError("Wait for the current iCloud Keychain change to finish.") }
         activating = true
@@ -280,7 +286,8 @@ extension ReleaseKeychain {
             if case .startNew = action, let binding = local.binding, try cloud.read(binding.activation.id) != nil {
                 throw HostSettingsError("The previous release keychain arrived. Refresh and review it first.")
             }
-            try activate(record, replacing: previous)
+            try activate(record, replacing: previous, progress: progress)
+            progress(.activated(record.keys))
         } catch let failure {
             do { try await undoApprovalChange?() }
             catch {
@@ -316,7 +323,7 @@ extension ReleaseKeychain {
         return ReleaseKeyReport(keys: record.keys, sync: record.summary)
     }
 
-    private func activate(_ record: CloudReleases, replacing previous: CloudReleases?) throws {
+    private func activate(_ record: CloudReleases, replacing previous: CloudReleases?, progress: (RecoveryStep) -> Void) throws {
         let encoder = PropertyListEncoder()
         encoder.outputFormat = .binary
         let binding = try encoder.encode(ReleaseBinding(activation: record.activation, installation: cloud.installationID()))
@@ -328,7 +335,9 @@ extension ReleaseKeychain {
             do {
                 if let previous { try write(previous, replacing: record.revision) }
                 else { try cloud.remove(record.activation.id, revision: record.revision) }
+                progress(.rolledBackCloud(true))
             } catch {
+                progress(.rolledBackCloud(false))
                 throw HostSettingsError("Could not activate this Mac. \(failure.localizedDescription) Could not undo the iCloud change. \(error.localizedDescription)")
             }
             throw failure

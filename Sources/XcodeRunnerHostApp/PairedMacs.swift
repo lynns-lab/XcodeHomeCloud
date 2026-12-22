@@ -453,6 +453,8 @@ final class PairedMacs: MacList {
     @ObservationIgnored private(set) lazy var dashboardJobs = DashboardJobs()
     private let browses: Bool
     private let version: Int
+    @ObservationIgnored var dashboardAudit: AuditQueue?
+    @ObservationIgnored var sendingAudit: [UUID: Task<Void, Never>] = [:]
     private let dashboardID: UUID?
     private let openURL: @MainActor (URL) -> Bool
     private(set) var pairingsUnavailable = false
@@ -594,6 +596,7 @@ final class PairedMacs: MacList {
             store: KeychainSecretStore.dashboardHost(hostRoot: installation.hostRoot), name: HostPane.macName, role: .dashboard,
             browses: browses, dashboardID: installation.dashboardID
         )
+        dashboardAudit = installation.dashboardAuditQueue
     }
 
     var dashboardHost: PairedMac? { role == .dashboard ? macs.first : nil }
@@ -953,7 +956,8 @@ final class PairedMacs: MacList {
         dashboardUpdates?.stop()
         historyRead?.task.cancel()
         packageServiceStarted = false
-        let tasks = [browsing, pairableBrowsing].compactMap { $0 } + statusChecks.values + packageListeners.values
+        let tasks = [browsing, pairableBrowsing].compactMap { $0 } + statusChecks.values + packageListeners.values + sendingAudit.values
+        sendingAudit.removeAll()
         packageListeners.removeAll()
         let slots = slotReads.values
         slotReads.removeAll()
@@ -1593,6 +1597,7 @@ final class PairedMacs: MacList {
             if let github { settings.show(github) }
         }
         if let managed { macsManaged(by: id).show(managed) }
+        if role == .dashboard, status == .online { scheduleActionsAudit(to: mac) }
     }
 
     /// Applies the job limit and Simulator retention edited for a Mac, after the checks that the Mac's own window

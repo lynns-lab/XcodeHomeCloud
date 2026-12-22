@@ -345,6 +345,7 @@ private actor AuditStore {
             for index in events.indices { events[index].id = nil }
             var page = settings.page(events, cursor: next, start: bounds.since, end: bounds.until, now: now)
             var losses = AuditEvent.where { $0.event.eq("audit.runnerRemovedWithGap") || $0.event.eq("audit.missing") }
+            if !administrator { losses = losses.where { !$0.restricted } }
             if let start = bounds.since { losses = losses.where { $0.occurredAt.gte(start) } }
             if let cutoff = settings.cutoff(at: now) { losses = losses.where { $0.occurredAt.gte(cutoff) } }
             for loss in try losses.fetchAll(db) {
