@@ -983,6 +983,7 @@ final class GitHubHostSettings {
                     return listeners.contains { $0.awaitingExit(repository: repository, runner: runner) }
                 }
                 let stored = await ActionCacheHistory(root: installation.hostRoot).measurements(repository: repository, jobs: jobs)
+                guard !Task.isCancelled else { return result }
                 if pending.contains(where: { stored[$0.id] == nil }) {
                     // A persisted registration can outlive a disconnected runner. Allow
                     // two reporting intervals before using the available logs.
@@ -1007,7 +1008,8 @@ final class GitHubHostSettings {
                 // only fetch individual logs for the jobs still missing a measurement.
                 var values = stored
                 let missing = jobs.filter { $0.conclusion != "skipped" && values[$0.id] == nil }
-                let downloads: [Int64?] = stored.isEmpty && number != nil ? [nil] : missing.map(\.id)
+                let useArchive = stored.isEmpty && read.jobLogs.isEmpty && number != nil
+                let downloads: [Int64?] = useArchive ? [nil] : missing.map(\.id)
                 if number == nil && jobs.isEmpty { result.logsUnavailable = true }
                 for job in downloads {
                     if let job, let logged = read.jobLogs[job] {
@@ -1017,6 +1019,7 @@ final class GitHubHostSettings {
                     do {
                         let usage = try await downloadCacheUsage(repository: repository, run: attempt.run,
                                                                  attempt: number, job: job, quota: quota)
+                        try Task.checkCancellation()
                         if let job {
                             read.jobLogs[job] = .some(usage)
                             values[job] = usage
@@ -1143,6 +1146,19 @@ final class GitHubHostSettings {
                 result.dependencies = update
             }
             guard current() else { return .refused(GitHubError.authenticationChanged.localizedDescription) }
+        }
+        // A rerun may have neither a run_attempt nor a new start time. Its jobs
+        // still have new IDs, so an earlier total or in-flight download cannot apply.
+        if case .jobs(let previous, _, _) = read.cached?.snapshot, case .jobs(let jobs, _, _) = result.snapshot {
+            let ids = Set(jobs.map(\.id))
+            if ids != Set(previous.map(\.id)) {
+                read.summary?.task.cancel()
+                read.summary = nil
+                read.measurement = nil
+                read.waitingForExit = nil
+                read.jobLogs = read.jobLogs.filter { ids.contains($0.key) }
+                read.artifacts = nil
+            }
         }
         read.cached = result
         guard let delay = remaining(result) else { return result.reply(refreshAfter: nil) }

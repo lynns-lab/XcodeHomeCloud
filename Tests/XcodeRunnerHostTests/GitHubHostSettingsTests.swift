@@ -829,6 +829,7 @@ struct GitHubHostSettingsTests {
         let history = ActionCacheHistory(root: directory)
         try history.save(#require(CompilationCacheUsage(hits: 0, cacheableTasks: 1)), repository: 1, runner: 9)
         let path = "/repositories/1/actions/runs/42"
+        var now = ContinuousClock.now
         let (model, transport) = try await actionsHost(at: root, replies: [
             .init(path: path, body: #"{"status":"completed","conclusion":"failure"}"#),
             .init(path: path + "/jobs", body: #"""
@@ -839,8 +840,18 @@ struct GitHubHostSettingsTests {
             ]}
             """#),
             .init(path: path + "/artifacts", body: #"{"total_count":1}"#),
-            .init(path: "/repositories/1/actions/jobs/2/logs", body: "expired", status: 404)
-        ])
+            .init(path: "/repositories/1/actions/jobs/2/logs", body: "expired", status: 404),
+            .init(path: path, body: #"{"status":"completed","conclusion":"failure"}"#),
+            .init(path: path + "/jobs", body: #"""
+            {"jobs":[
+              {"id":1,"name":"Build","status":"completed","runner_id":9,"conclusion":"failure"},
+              {"id":2,"name":"Build","status":"completed","runner_id":10,"conclusion":"success"},
+              {"id":4,"name":"Retry","status":"completed","conclusion":"failure"}
+            ]}
+            """#),
+            .init(path: path + "/artifacts", body: #"{"total_count":1}"#),
+            .init(path: "/repositories/1/actions/jobs/4/logs", body: "expired", status: 404)
+        ], now: { now })
         let attempt = ActionAttempt(run: 42, number: nil)
         // The dashboard can refresh after the manager dropped the job listing.
         guard case .actionSummary(let partial) = await model.actionSummary(in: 1, attempt: attempt, refresh: true),
@@ -862,6 +873,14 @@ struct GitHubHostSettingsTests {
         #expect(summary.artifacts == 1 && !summary.logsUnavailable)
         #expect(await transport.requests.count == count)
         #expect(await ActionCacheHistory(root: directory).measurements(repository: 2, jobs: jobs).isEmpty)
+
+        now += .seconds(31)
+        guard case .actionJobs = await model.actions(in: 1, attempt: attempt),
+              case .actionSummary(let rerun) = await model.actionSummary(in: 1, attempt: attempt) else {
+            throw HostLinkError.unexpectedReply
+        }
+        #expect(rerun.logsUnavailable)
+        #expect(await transport.requests.last?.url?.path == "/repositories/1/actions/jobs/4/logs")
     }
 
     @Test func workflowSummaryKeepsArtifactCountWhenAttemptLogsAreUnavailable() async throws {
