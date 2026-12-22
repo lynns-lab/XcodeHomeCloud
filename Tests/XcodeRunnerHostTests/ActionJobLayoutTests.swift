@@ -162,7 +162,7 @@ struct ActionJobLayoutTests {
         let layout = try #require(ActionJobLayout(graph: graph, jobs: [job(1, "Build")]))
         let test = ActionJobLayout.Target.placeholder("test", .notStarted)
         let publish = ActionJobLayout.Target.placeholder("publish", .notStarted)
-        try #require(layout.columns.map { $0.map(\.id) } == [[.job(1)], [test], [publish]])
+        try #require(layout.columns.map { $0.map(\.port) } == [[.job(1)], [test], [publish]])
         #expect(layout.edges == [.init(from: .job(1), to: test), .init(from: test, to: publish)])
         #expect(layout.columns[1].first?.rows.first?.needs == ["Build"])
         #expect(test.accessibilityValue(needs: ["Build"]) == "Needs Build.")
@@ -179,11 +179,11 @@ struct ActionJobLayoutTests {
                   .init(id: "publish", jobIDs: [4], needs: ["report"]))
         }
         let full = try #require(ActionJobLayout(graph: chain(report: [3]), jobs: jobs))
-        #expect(full.columns.map { $0.map(\.id) } == [[.job(1)], [.job(2)], [.job(3)], [.job(4)]])
+        #expect(full.columns.map { $0.map(\.port) } == [[.job(1)], [.job(2)], [.job(3)], [.job(4)]])
         #expect(full.connected(to: .job(2)) == [.job(1), .job(2), .job(3)])
         let partial = try #require(ActionJobLayout(graph: chain(report: nil), jobs: jobs))
         let report = ActionJobLayout.Target.placeholder("report", .unmatched)
-        #expect(partial.columns.map { $0.map(\.id) } == [[.job(1)], [.job(2)], [report], [.job(4)]])
+        #expect(partial.columns.map { $0.map(\.port) } == [[.job(1)], [.job(2)], [report], [.job(4)]])
         #expect(partial.unmatched.map(\.id) == [3])
         #expect(partial.edges == [.init(from: .job(1), to: .job(2)), .init(from: .job(2), to: report),
                                   .init(from: report, to: .job(4))])
@@ -205,8 +205,12 @@ struct ActionJobLayoutTests {
         let jobs = [job(1, "Build"), job(2, "Test"), job(3, "Lint"), job(4, "Package")]
         let layout = try #require(ActionJobLayout(graph: graph, jobs: jobs))
         let publish = ActionJobLayout.Target.placeholder("publish", .notStarted)
-        #expect(layout.columns.map { $0.map(\.id) } == [[.job(1)], [.job(3)], [.job(4)], [publish]])
+        #expect(layout.columns.map { $0.map(\.port) } == [[.job(1)], [.job(3)], [.job(4)], [publish]])
         #expect(layout.columns[1].first?.rows.map(\.id) == [.job(3), .job(2)])
+        #expect(layout.port(for: .job(2)) == .job(3))
+        let waiting = try #require(ActionJobLayout(graph: graph, jobs: jobs.filter { $0.id != 3 }))
+        #expect(waiting.columns[1].first?.id == layout.columns[1].first?.id)
+        #expect(waiting.port(for: .job(2)) == .placeholder("left", .notStarted))
         #expect(layout.connections == [.init(from: .job(3), to: .job(4)), .init(from: .job(4), to: publish),
                                        .init(from: .job(1), to: .job(3))])
         #expect(layout.edges == [.init(from: .job(3), to: .job(4)), .init(from: .job(2), to: .job(4)),
@@ -230,16 +234,16 @@ struct ActionJobLayoutTests {
         let jobs = [job(1, "Build"), job(3, "Test"), job(4, "Report")]
         let initial = try layout(late: [], jobs: jobs)
         let lint = ActionJobLayout.Target.placeholder("lint", .notStarted)
-        #expect(initial.columns.map { $0.map(\.id) } == [[.job(1)], [lint, .job(3)], [.job(4)]])
+        #expect(initial.columns.map { $0.map(\.port) } == [[.job(1)], [lint, .job(3)], [.job(4)]])
         #expect(initial.edges == [.init(from: .job(1), to: lint), .init(from: .job(1), to: .job(3)),
                                   .init(from: lint, to: .job(4))])
         #expect(initial.columns.last?.first?.rows.first?.needs == ["lint"])
         let first = job(2, "Lint (Swift)")
         let updated = try layout(late: [2], jobs: jobs + [first])
-        #expect(updated.columns.map { $0.map(\.id) } == [[.job(1)], [.job(2), .job(3)], [.job(4)]])
+        #expect(updated.columns.map { $0.map(\.port) } == [[.job(1)], [.job(2), .job(3)], [.job(4)]])
         #expect(updated.edges.last == .init(from: .job(2), to: .job(4)))
         let matrix = try layout(late: [5, 2], jobs: [job(5, "Lint (YAML)"), first] + jobs)
-        #expect(matrix.columns.map { $0.map(\.id) } == [[.job(1)], [.matrix("lint"), .job(3)], [.job(4)]])
+        #expect(matrix.columns.map { $0.map(\.port) } == [[.job(1)], [.matrix("lint"), .job(3)], [.job(4)]])
         #expect(matrix.edges.last == .init(from: .matrix("lint"), to: .job(4)))
     }
 
@@ -277,7 +281,7 @@ struct ActionJobLayoutTests {
             let graph = ActionJobGraph.resolve(definitions: definitions, jobs: list)
             let layout = try #require(ActionJobLayout(graph: graph, jobs: list))
             let deploy = ActionJobLayout.Target.placeholder("deploy", .unmatched)
-            try #require(layout.columns.map { $0.map(\.id) } == [[.job(1)], [.matrix("test"), .job(4)], [.job(5)], [deploy]])
+            try #require(layout.columns.map { $0.map(\.port) } == [[.job(1)], [.matrix("test"), .job(4)], [.job(5)], [deploy]])
             #expect(layout.unmatched.map(\.id) == [6, 7])
             #expect(layout.edges == [.init(from: .job(1), to: .matrix("test")), .init(from: .job(1), to: .job(4)),
                                      .init(from: .matrix("test"), to: .job(5)), .init(from: .job(5), to: deploy)])

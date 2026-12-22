@@ -64,8 +64,9 @@ struct ActionJobLayout {
     }
 
     struct Card: Identifiable {
-        let id: Target
+        let id: String
         var rows: [Box]
+        var port: Target { rows[0].id }
     }
 
     let columns: [[Card]]
@@ -114,7 +115,7 @@ struct ActionJobLayout {
             return group.count == 1 ? .job(first.id) : .matrix(id)
         }
 
-        var columns = Array(repeating: [Box](), count: level)
+        var columns = Array(repeating: [(definition: String, box: Box)](), count: level)
         var edges: [Edge] = []
         for definition in graph.jobs {
             guard let column = depth[definition.id] else { return nil }
@@ -123,30 +124,31 @@ struct ActionJobLayout {
                 guard let jobs = matched[id], !jobs.isEmpty else { return [id] }
                 return jobs.map(\.name)
             }
-            columns[column].append(Box(id: id, jobs: matched[definition.id] ?? [], needs: names,
-                                       name: definition.name, environment: definition.environment))
+            let box = Box(id: id, jobs: matched[definition.id] ?? [], needs: names,
+                          name: definition.name, environment: definition.environment)
+            columns[column].append((definition.id, box))
             for need in definition.needs {
                 edges.append(Edge(from: target(for: need), to: id))
             }
         }
         self.edges = edges
-        let links = Self.visibleLinks(edges, in: columns)
+        let links = Self.visibleLinks(edges, in: columns.joined().map(\.box.id))
         self.columns = columns.map { column in
             var cards: [Card] = []
             var indices: [Links: Int] = [:]
-            for box in column {
+            for (definition, box) in column {
                 let key = links[box.id, default: Links()]
                 if let index = indices[key] {
                     cards[index].rows.append(box)
                 } else {
                     indices[key] = cards.count
-                    cards.append(Card(id: box.id, rows: [box]))
+                    cards.append(Card(id: definition, rows: [box]))
                 }
             }
             return cards
         }
         // Parallel rows have the same neighbors, so their first rows share one pair of ports.
-        let ports = Set(self.columns.joined().map(\.id))
+        let ports = Set(self.columns.joined().map(\.port))
         connections = edges.filter {
             ports.contains($0.from) && ports.contains($0.to) && links[$0.to]?.inputs.contains($0.from) == true
         }
@@ -160,8 +162,7 @@ struct ActionJobLayout {
 
     // Omit a line only when another input already depends on its source.
     // Keyboard navigation and accessibility still use every declared dependency.
-    private static func visibleLinks(_ edges: [Edge], in columns: [[Box]]) -> [Target: Links] {
-        let targets = columns.joined().map(\.id)
+    private static func visibleLinks(_ edges: [Edge], in targets: [Target]) -> [Target: Links] {
         let outgoing = Dictionary(grouping: edges, by: \.from)
         var inputs: [Target: [Int]] = [:]
         var ancestors: [IndexSet] = []
@@ -183,6 +184,10 @@ struct ActionJobLayout {
             }
         }
         return links
+    }
+
+    func port(for row: Target) -> Target {
+        columns.joined().first { card in card.rows.contains { $0.id == row } }?.port ?? row
     }
 
     func connected(to target: Target) -> Set<Target> {
@@ -256,7 +261,11 @@ extension ActionJobLayout {
                 .applying(CGAffineTransform(scaleX: 1 / scale, y: 1 / scale))
         }
 
-        private mutating func keepJobVisible(near anchor: CGPoint?) {
+        var hasVisibleJob: Bool {
+            frames.values.contains(where: visibleArea.intersects)
+        }
+
+        mutating func keepJobVisible(near anchor: CGPoint?) {
             // Keep a job under the pointer anchored. In empty space, a sliver of a card isn't enough.
             let visible = visibleArea
             let point = anchor ?? CGPoint(x: visible.midX, y: visible.midY)

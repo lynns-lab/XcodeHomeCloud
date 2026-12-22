@@ -74,8 +74,25 @@ private struct GraphSurface: NSViewRepresentable {
     let canvas: JobCanvas
 
     final class Host: NSHostingView<JobCanvas> {
+        private var pendingReveal: Task<Void, Never>?
+
         override func scrollWheel(with event: NSEvent) {
+            pendingReveal?.cancel()
             rootView.viewport.scroll(with: event, at: convert(event.locationInWindow, from: nil))
+            guard event.hasPreciseScrollingDeltas else { return }
+            let phase = event.phase.union(event.momentumPhase)
+            guard phase.isEmpty || phase.contains(.ended) || phase.contains(.cancelled) else { return }
+            let viewport = rootView.viewport
+            guard !viewport.hasVisibleJob else { return }
+            // AppKit can send the finger lift before the first momentum event.
+            let origin = viewport.origin
+            let scale = viewport.scale
+            pendingReveal = Task { [weak self] in
+                do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
+                guard let self, rootView.viewport.origin == origin, rootView.viewport.scale == scale,
+                      !rootView.viewport.hasVisibleJob else { return }
+                rootView.viewport.keepJobVisible(near: nil)
+            }
         }
     }
 
@@ -108,7 +125,7 @@ private struct JobCanvas: View {
     @Binding var viewport: ActionJobLayout.Viewport
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @FocusState private var focus: Target?
-    @State private var hovered: (row: Target, card: Target)?
+    @State private var hovered: Target?
     @GestureState private var translation: CGSize = .zero
     @GestureState private var pinch: MagnifyGesture.Value?
 
@@ -163,14 +180,15 @@ private struct JobCanvas: View {
     }
 
     private var graph: some View {
-        let highlighted = hovered.map { layout.connected(to: $0.card) }
+        let port = hovered.map { layout.port(for: $0) }
+        let highlighted = port.map { layout.connected(to: $0) }
         return VStack(alignment: .leading, spacing: 18) {
             HStack(alignment: .top, spacing: gap) {
                 ForEach(layout.columns.enumerated(), id: \.offset) { _, column in
                     VStack(spacing: 32) {
                         ForEach(column) { card in
-                            jobCard(card)
-                                .opacity(highlighted?.contains(card.id) == false ? 0.5 : 1)
+                            jobCard(card, active: port == card.port)
+                                .opacity(highlighted?.contains(card.port) == false ? 0.5 : 1)
                         }
                     }
                     .frame(width: columnWidth(column))
@@ -183,8 +201,8 @@ private struct JobCanvas: View {
                     ForEach(layout.unmatched) { job in
                         let id = Target.job(job.id)
                         jobButton(job, in: id, needs: [])
-                            .onHover { hover(id, in: id, inside: $0) }
-                            .onDisappear { hover(id, in: id, inside: false) }
+                            .onHover { hover(id, inside: $0) }
+                            .onDisappear { hover(id, inside: false) }
                             .opacity(highlighted?.contains(id) == false ? 0.5 : 1)
                     }
                 }
@@ -197,7 +215,7 @@ private struct JobCanvas: View {
             GeometryReader { geometry in
                 let bounds = anchors.mapValues { geometry[$0] }
                 Canvas { context, _ in
-                    drawConnections(in: &context, frames: bounds)
+                    drawConnections(in: &context, frames: bounds, hoveredPort: port)
                 }
                 .accessibilityHidden(true)
                 .allowsHitTesting(false)
@@ -218,17 +236,17 @@ private struct JobCanvas: View {
         return selection
     }
 
-    private func hover(_ id: Target, in card: Target, inside: Bool) {
-        if inside { hovered = (id, card) }
-        else if hovered?.row == id { hovered = nil }
+    private func hover(_ id: Target, inside: Bool) {
+        if inside { hovered = id }
+        else if hovered == id { hovered = nil }
     }
 
-    private func jobCard(_ card: ActionJobLayout.Card) -> some View {
+    private func jobCard(_ card: ActionJobLayout.Card, active: Bool) -> some View {
         VStack(spacing: 10) {
             ForEach(card.rows) { box in
                 group(box)
-                    .onHover { hover(box.id, in: card.id, inside: $0) }
-                    .onDisappear { hover(box.id, in: card.id, inside: false) }
+                    .onHover { hover(box.id, inside: $0) }
+                    .onDisappear { hover(box.id, inside: false) }
             }
         }
         .padding(card.inset)
@@ -236,7 +254,7 @@ private struct JobCanvas: View {
             if card.rows.count > 1 {
                 let shape = RoundedRectangle(cornerRadius: 10)
                 shape.fill(.quaternary.opacity(0.5))
-                shape.strokeBorder(.secondary.opacity(hovered?.card == card.id ? 0.7 : 0.35))
+                shape.strokeBorder(.secondary.opacity(active ? 0.7 : 0.35))
             }
         }
     }
@@ -361,7 +379,7 @@ private struct JobCanvas: View {
                 if selected { shape.fill(Color.accentColor.opacity(0.12)) }
             }
             .overlay {
-                shape.strokeBorder(selected ? Color.accentColor : .secondary.opacity(hovered?.row == group ? 0.7 : 0.35),
+                shape.strokeBorder(selected ? Color.accentColor : .secondary.opacity(hovered == group ? 0.7 : 0.35),
                                    lineWidth: selected ? 2 : 1)
             }
             .contentShape(shape)
@@ -391,15 +409,15 @@ private struct JobCanvas: View {
         .id(id)
     }
 
-    private func drawConnections(in context: inout GraphicsContext, frames: [Target: CGRect]) {
+    private func drawConnections(in context: inout GraphicsContext, frames: [Target: CGRect], hoveredPort: Target?) {
         // Connect at the height of the first row, on the outer border of a parallel group.
         var portFrames: [Target: CGRect] = [:]
         var lanes: [Target: CGFloat] = [:]
         for column in layout.columns {
             let spacing = min(8, (gap - 24) / CGFloat(column.count))
             for (row, card) in column.enumerated() {
-                portFrames[card.id] = frames[card.id]?.insetBy(dx: -card.inset, dy: 0)
-                lanes[card.id] = (CGFloat(row) - CGFloat(column.count - 1) / 2) * spacing
+                portFrames[card.port] = frames[card.port]?.insetBy(dx: -card.inset, dy: 0)
+                lanes[card.port] = (CGFloat(row) - CGFloat(column.count - 1) / 2) * spacing
             }
         }
         var cards = Path()
@@ -417,7 +435,7 @@ private struct JobCanvas: View {
             var lines = Path()
             var ports = Path()
             var dots = Path()
-            for edge in layout.connections where (hovered.map { edge.touches($0.card) } ?? false) == active {
+            for edge in layout.connections where (hoveredPort.map(edge.touches) ?? false) == active {
                 guard let from = portFrames[edge.from], let to = portFrames[edge.to] else { continue }
                 let start = CGPoint(x: from.maxX, y: from.minY + portY)
                 let end = CGPoint(x: to.minX, y: to.minY + portY)

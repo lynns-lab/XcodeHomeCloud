@@ -1982,7 +1982,7 @@ struct GitHubHostSettingsTests {
         #expect(await transport.requests.last?.value(forHTTPHeaderField: "Authorization") == "Bearer fresh")
         #expect(await transport.requests.last?.url?.query == "ref=" + String(repeating: "a", count: 40))
         let layout = try #require(ActionJobLayout(graph: graph, jobs: list))
-        #expect(layout.columns.map { $0.map(\.id) } == [
+        #expect(layout.columns.map { $0.map(\.port) } == [
             [.job(1)], [.job(2), .job(4)], [.job(3)], [.job(5)], [.placeholder("publish", .notStarted)]
         ])
         #expect(layout.connected(to: .job(1)) == [.job(1), .job(2), .job(4)])
