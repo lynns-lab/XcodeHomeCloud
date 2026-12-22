@@ -137,6 +137,11 @@ To restore after a clean install:
 2. Open **iCloud Keychain…** on the replacement manager. Refresh, expand the previous manager's entry and check the date, keys and grants. Choose **Restore on This Mac**. This installs the identities in the login keychain for codesign. Other Macs do not install keys automatically.
 3. Reconnect GitHub and select the matching repositories. Review the restored grants before running a release. Pair dashboards again as needed and approve each one under **Key Administrators**.
 
+If the previous registry has not arrived, check your Apple Account and refresh. To start over, choose the option shown on this Mac. You can still restore a registry that arrives later while the new registry is empty.
+
+- On a clean installation, **Enable iCloud Keychain** creates a registry from the current local settings.
+- If this Mac was already enrolled and its iCloud item is missing, **Start a New Release Keychain** creates an empty registry and clears dashboard approvals. It leaves the previous iCloud item intact.
+
 Restoring changes which manager owns the registry. The previous manager loses access through XcodeHomeRunner once it receives the change. iCloud cannot invalidate an offline copy immediately. Restoring does not remove installed identities from the old Mac. Dashboard approvals, pairing credentials, GitHub credentials, repository secrets and TestFlight settings stay local.
 
 ### Automatically sign and notarize macOS releases
