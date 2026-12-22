@@ -823,10 +823,14 @@ struct GitHubClientTests {
         let sameMac = wait(.init(mac: stalled.mac, number: 2))
         defer { sameMac.cancel() }
         try await waitUntil { dispatch.capacity(for: 2) == 1 }
-        let disconnected = Task {
-            try await offer(.init(mac: UUID(), number: 1), to: dispatch) { _ in throw HostLinkError.unexpectedReply }
+        let interrupted = Task {
+            let candidate = GitHubJobDispatch.Slot(mac: renewedBeforeExit ? spare.mac : UUID(), number: 2)
+            return try await offer(candidate, to: dispatch) { _ in
+                if renewedBeforeExit { throw CancellationError() }
+                throw HostLinkError.unexpectedReply
+            }
         }
-        defer { disconnected.cancel() }
+        defer { interrupted.cancel() }
         try await waitUntil { dispatch.capacity(for: 2) == 2 }
         let otherMac = wait(spare)
         defer { otherMac.cancel() }
@@ -850,7 +854,11 @@ struct GitHubClientTests {
         if !renewedBeforeExit { try receive(renewal, assigned: 2) }
         try await waitUntil { receiver != nil }
         try #require(receiver == spare.mac)
-        await #expect(throws: HostLinkError.self) { _ = try await disconnected.value }
+        if renewedBeforeExit {
+            await #expect(throws: CancellationError.self) { _ = try await interrupted.value }
+        } else {
+            await #expect(throws: HostLinkError.self) { _ = try await interrupted.value }
+        }
         let job = try await otherMac.value
         #expect(job.runnerID == 12 && job.repositoryID == 1)
         #expect(dispatch.plan([], for: spare.mac).withdrawn.isEmpty)
@@ -868,8 +876,8 @@ struct GitHubClientTests {
         #expect(receiver == last.mac)
     }
 
-    @MainActor @Test(.timeLimit(.minutes(1)), arguments: [false, true])
-    func managerReplacesBothTimedOutSlotsAfterRestart(sameMac: Bool) async throws {
+    @MainActor @Test(.timeLimit(.minutes(1)), arguments: [false, true], [false, true])
+    func managerRestoresPickupRetriesOnlyForTheOriginalScaleSet(sameMac: Bool, removed: Bool) async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let jit = "/_apis/runtime/runnerscalesets/1/generatejitconfig"
@@ -884,6 +892,7 @@ struct GitHubClientTests {
         let time = Mutex(Date())
         let dispatch = GitHubJobDispatch(now: { time.withLock { $0 } })
         try dispatch.restore(in: root)
+        try dispatch.updateScaleSetRegistration(for: 1, name: "manager")
         dispatch.open(intake)
         let mac = UUID()
         let first = GitHubJobDispatch.Slot(mac: mac, number: 1)
@@ -896,9 +905,11 @@ struct GitHubClientTests {
         try dispatch.receive([], statistics: .init(totalAssignedJobs: 0, totalAvailableJobs: 0), pollID: UUID(), in: intake)
         try await dispatch.finish(first, id: one.id, error: nil)
         try await dispatch.finish(second, id: two.id, error: nil)
+        if removed { try dispatch.updateScaleSetRegistration(for: 1, name: nil) }
 
         let restarted = GitHubJobDispatch()
         try restarted.restore(in: root)
+        try restarted.updateScaleSetRegistration(for: 1, name: "manager")
         restarted.open(intake)
         try restarted.receive([], statistics: .init(totalAssignedJobs: 0, totalAvailableJobs: 0), pollID: UUID(), in: intake)
         let other = UUID()
@@ -913,7 +924,7 @@ struct GitHubClientTests {
             try restarted.receive([], statistics: .init(totalAssignedJobs: count, totalAvailableJobs: 0), pollID: UUID(), in: intake)
             try await waitUntil { receivers.count == count }
         }
-        #expect(receivers == [other, other])
+        #expect(receivers == (removed ? [mac, second.mac] : [other, other]))
     }
 
     @MainActor @Test(.timeLimit(.minutes(1)))

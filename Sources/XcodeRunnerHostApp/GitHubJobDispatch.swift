@@ -289,7 +289,10 @@ final class GitHubJobDispatch {
         guard scaleSets[id] != name else { return }
         var updated = scaleSets
         updated[id] = name
-        try saveRegistrations(scaleSets: updated)
+        let previous = retries[id]
+        if name == nil { retries[id] = nil }
+        do { try saveRegistrations(scaleSets: updated) }
+        catch { retries[id] = previous; throw error }
         scaleSets = updated
     }
 
@@ -532,8 +535,9 @@ final class GitHubJobDispatch {
             return job
         } catch {
             let failure = error
-            run.record(.admissionEnded, slot: slot, outcome: Task.isCancelled ? .cancelled : .failed)
-            do { try await remove(slot, run: run) }
+            let cancelled = Task.isCancelled || failure is CancellationError
+            run.record(.admissionEnded, slot: slot, outcome: cancelled ? .cancelled : .failed)
+            do { try await remove(slot, run: run, failed: !cancelled) }
             catch { throw HostSettingsError("\(failure.localizedDescription) Cleanup failed: \(error.localizedDescription)") }
             throw failure
         }
@@ -544,18 +548,20 @@ final class GitHubJobDispatch {
         run.record(.admissionEnded, slot: slot, outcome: error == nil ? .finished : .failed,
                    restoredTrace: intakes[run.repository]?.trace)
         if workload == nil, let error { guestErrors[slot] = (run.repository, error) }
-        try await remove(slot, run: run)
+        try await remove(slot, run: run, failed: error != nil)
     }
 
-    private func release(_ slot: Slot, run: Reservation) {
+    private func release(_ slot: Slot, run: Reservation, failed: Bool) {
         active[slot] = nil
-        guard !run.completed, run.pickedUp == nil, run.retry != nil || run.pickupTimedOut(at: now()) else { return }
+        guard !run.completed, run.pickedUp == nil else { return }
+        let timedOut = run.pickupTimedOut(at: now())
+        guard run.retry != nil || timedOut else { return }
         var retry = run.retry ?? PickupRetry()
-        retry.recordFailure(on: slot.mac)
+        if timedOut || failed { retry.recordFailure(on: slot.mac) }
         retries[run.repository, default: []].append(retry)
     }
 
-    private func remove(_ slot: Slot, run: Reservation) async throws {
+    private func remove(_ slot: Slot, run: Reservation, failed: Bool = false) async throws {
         if let removal = run.removal { return try await removal.value }
         let repository = run.repository
         let removal = Task {
@@ -567,7 +573,7 @@ final class GitHubJobDispatch {
                     try await intake.set.removeRunner(runner)
                 } catch {
                     // An unavailable repository must not keep a finished slot from serving another one.
-                    release(slot, run: run)
+                    release(slot, run: run, failed: failed)
                     intakes[repository]?.failure = error
                     removals[repository, default: []].insert(runner)
                     let failure = error
@@ -584,7 +590,7 @@ final class GitHubJobDispatch {
                     if intake.lastPoll == poll { intake.statistics = statistics }
                 } catch { intake.failure = error }
             }
-            release(slot, run: run)
+            release(slot, run: run, failed: failed)
             if let intake = intakes[repository] {
                 if !run.delivered { intake.pending.insert(run.demand, at: 0) }
                 reconcileDemand(in: intake)
