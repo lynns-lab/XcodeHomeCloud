@@ -339,7 +339,12 @@ final class GitHubJobDispatch {
 
     func open(_ intake: Intake) {
         // GitHub can replace the queue under the same name when routing labels change.
-        retries[intake.repository]?.removeAll { $0.scaleSetID != nil && $0.scaleSetID != intake.set.id }
+        retries[intake.repository]?.removeAll { $0.scaleSetID != intake.set.id }
+        // Older registrations have no queue ID. Bind them to the first queue we
+        // observe while they are still active, before a later label change replaces it.
+        for run in active.values where run.repository == intake.repository && run.history.scaleSetID == nil {
+            run.history = PickupRetry(scaleSetID: intake.set.id)
+        }
         intakes[intake.repository] = intake
         errors[intake.repository] = nil
         intake.statistics = intake.set.session.statistics
@@ -563,7 +568,8 @@ final class GitHubJobDispatch {
             active[slot] = nil
             guard !run.completed, run.pickedUp == nil, !run.history.macs.isEmpty || timedOut else { return }
             var retry = run.history
-            if let original = retry.scaleSetID, let current = intakes[repository]?.set.id, current != original { return }
+            guard let original = retry.scaleSetID else { return }
+            if let current = intakes[repository]?.set.id, current != original { return }
             if timedOut || failed { retry.recordFailure(on: slot.mac) }
             retries[repository, default: []].append(retry)
         }
