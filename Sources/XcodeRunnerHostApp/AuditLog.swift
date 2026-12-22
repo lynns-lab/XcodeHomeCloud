@@ -426,7 +426,7 @@ extension HostSettingsModel {
         let context = AuditOperation.current
         let requester = requester ?? context?.requester
         return AuditEvent(operationID: (context?.id ?? UUID()).uuidString, actor: requester?.uuidString ?? "local",
-                   actorName: requester.flatMap { management.dashboard($0)?.name },
+                   actorName: requester.flatMap { management.dashboard($0)?.name } ?? context?.requesterName,
                    source: requester == nil ? (source ?? context?.source ?? "app") : "dashboard", mac: mac?.uuidString ?? "manager",
                    macName: mac == nil ? management.name : mac.flatMap { managedMacs.mac($0)?.name },
                    category: category, event: event, outcome: outcome)

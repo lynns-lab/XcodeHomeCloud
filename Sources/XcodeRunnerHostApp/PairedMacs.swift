@@ -543,7 +543,7 @@ final class PairedMacs: MacList {
     static let alreadyPairing = HostLinkError.refused("\(HostPane.macName) is already pairing with a Mac.")
     @ObservationIgnored weak var managingHost: HostSettingsModel?
     // A failed write still leaves a usable status report. Dispatch must also see the write error.
-    private typealias SettingsUpdate = (report: HostSettingsReport, syncError: (any Error)?)
+    private typealias SettingsUpdate = (report: HostSettingsReport, syncError: (any Error)?, attempted: HostJobOptions?)
     private var updates: [UUID: (endpoint: NWEndpoint, changeCount: Int?, task: Task<SettingsUpdate, any Error>)] = [:]
     private var endpoints: [HostPairing.ID: NWEndpoint] = [:]
     func endpoint(for mac: PairedMac) -> NWEndpoint? { endpoints[mac.id] }
@@ -1417,7 +1417,7 @@ final class PairedMacs: MacList {
 
     private func updateSettings(of mac: PairedMac, at endpoint: NWEndpoint) async throws -> SettingsUpdate {
         guard let owner = managingHost else {
-            return (try await requestSettings(.read, from: mac, at: endpoint), nil)
+            return (try await requestSettings(.read, from: mac, at: endpoint), nil, nil)
         }
         while let update = updates[mac.id] {
             if update.endpoint == endpoint, update.changeCount == settings[mac.id]?.changeCount {
@@ -1430,6 +1430,7 @@ final class PairedMacs: MacList {
         let update = Task<SettingsUpdate, any Error> {
             defer { updates[mac.id] = nil }
             var current = try await readNativeSettings(of: mac, at: endpoint, owner: owner)
+            var attempted: HostJobOptions?
             do {
                 while true {
                     guard endpoints[mac.id] == endpoint else { throw HostLinkError.unreachable("\(mac.name)'s address changed.") }
@@ -1437,17 +1438,18 @@ final class PairedMacs: MacList {
                         throw HostSettingsError(owner.jobOptionsReadError ?? "Could not read the manager's job defaults.")
                     }
                     if let error = current.jobOptionsReadError { throw HostSettingsError(error) }
-                    if current.jobOptions == desired { return (current, nil) }
+                    if current.jobOptions == desired { return (current, nil, attempted) }
                     guard current.jobOptions != nil else {
                         throw HostSettingsError("Could not read job defaults on \(mac.name).")
                     }
+                    attempted = desired
                     let reply = try await send(.syncJobOptions(desired), to: mac, at: endpoint)
                     if case .refused(let reason) = reply { throw HostLinkError.refused(reason) }
                     guard case .settings(let saved) = reply, saved.jobOptions == desired else { throw HostLinkError.unexpectedReply }
                     current = saved
                 }
             } catch {
-                return (current, error)
+                return (current, error, attempted)
             }
         }
         updates[mac.id] = (endpoint, settings[mac.id]?.changeCount, update)
@@ -1464,20 +1466,34 @@ final class PairedMacs: MacList {
 
     /// A save targets a paired Mac. Once discovery moves it, verify at the replacement address once.
     /// An acknowledgment survives a disconnect. Later discoveries retry any outstanding changes.
-    private func deliverJobOptions(to mac: PairedMac, at first: NWEndpoint) async throws -> HostSettingsReport {
+    private func deliverJobOptions(to mac: PairedMac, at first: NWEndpoint, attempted: inout HostJobOptions?) async throws -> HostSettingsReport {
+        func deliver(at endpoint: NWEndpoint) async throws -> HostSettingsReport {
+            attempted = nil
+            let update = try await updateSettings(of: mac, at: endpoint)
+            attempted = update.attempted
+            if let error = update.syncError { throw error }
+            return update.report
+        }
         do {
-            let saved = try await synchronizedSettings(of: mac, at: first)
+            let saved = try await deliver(at: first)
             if endpoints[mac.id] == first || endpoints[mac.id] == nil { return saved }
         }
         catch {
             guard let current = endpoints[mac.id], current != first else { throw error }
         }
         guard let replacement = endpoints[mac.id] else { throw HostLinkError.unreachable("The Mac is offline.") }
-        let confirmed = try await synchronizedSettings(of: mac, at: replacement)
+        let confirmed = try await deliver(at: replacement)
         if let current = endpoints[mac.id], current != replacement {
             throw HostLinkError.unreachable("\(mac.name)'s address changed again before its settings could be confirmed.")
         }
         return confirmed
+    }
+
+    // Overlapping saves can share one read. Only the values actually sent can have been refused.
+    static func deliveryFailure(expected: HostJobOptions?, attempted: HostJobOptions?,
+                                current: HostJobOptions?, refused: Bool) -> String {
+        guard let attempted, attempted != expected else { return refused ? "refused" : "unknown" }
+        return current == expected ? "pending" : "superseded"
     }
 
     /// Disconnected runners receive the current settings when their regular status checks resume.
@@ -1490,14 +1506,17 @@ final class PairedMacs: MacList {
                 }
                 continue
             }
+            var attempted: HostJobOptions?
             do {
-                let report = try await deliverJobOptions(to: mac, at: endpoint)
+                let report = try await deliverJobOptions(to: mac, at: endpoint, attempted: &attempted)
                 let outcome = report.jobOptions == expected ? "succeeded" : "superseded"
                 managingHost?.recordChange("configuration.defaultsApplied", outcome, mac: mac.id)
                 settings[mac.id]?.jobOptionsSyncError = nil
             } catch {
                 let refused: Bool = if case .refused = error as? HostLinkError { true } else { false }
-                managingHost?.recordChange("configuration.defaultsApplied", refused ? "refused" : "unknown", mac: mac.id)
+                let outcome = Self.deliveryFailure(expected: expected, attempted: attempted,
+                                                   current: managingHost?.jobOptions?.enabledEntries, refused: refused)
+                managingHost?.recordChange("configuration.defaultsApplied", outcome, mac: mac.id)
                 settings[mac.id]?.jobOptionsSyncError = error.localizedDescription
             }
         }

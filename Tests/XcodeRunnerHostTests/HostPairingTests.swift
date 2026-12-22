@@ -1540,6 +1540,15 @@ struct HostPairingTests {
         await host.audit.flush()
     }
 
+    @Test func sharedDefaultsRefusalBelongsToTheAttemptedSave() {
+        let first = HostJobOptions()
+        var second = first
+        second.buildSettings = [.init(name: "FEATURE", value: "YES")]
+        #expect(PairedMacs.deliveryFailure(expected: first, attempted: first, current: second, refused: true) == "refused")
+        #expect(PairedMacs.deliveryFailure(expected: second, attempted: first, current: second, refused: true) == "pending")
+        #expect(PairedMacs.deliveryFailure(expected: first, attempted: second, current: second, refused: true) == "superseded")
+    }
+
     @Test func auditOmitsSharedValuesAndLocalPaths() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

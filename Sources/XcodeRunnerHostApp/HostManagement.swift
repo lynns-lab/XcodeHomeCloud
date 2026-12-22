@@ -397,7 +397,7 @@ final class HostManagement {
                             try await reply(self.nativeSettings(settings))
                             return
                         }
-                        try await AuditOperation.$current.withValue(.init(requester: pairing.id)) {
+                        try await AuditOperation.$current.withValue(.init(requester: pairing.id, requesterName: pairing.name)) {
                             let answer = await settings.answer(request, requester: pairing.id)
                             // The change is saved, so what follows it does not depend on the reply arriving.
                             let delivery: Result<Void, any Error>
@@ -416,7 +416,7 @@ final class HostManagement {
                                 : "\(self.name) shares its GitHub settings only with a dashboard."))
                             return
                         }
-                        try await AuditOperation.$current.withValue(.init(requester: pairing.id)) {
+                        try await AuditOperation.$current.withValue(.init(requester: pairing.id, requesterName: pairing.name)) {
                             let answer = await github.answer(request)
                             // The selection is saved, so registering its runners does not depend on the reply arriving.
                             let delivery: Result<Void, any Error>
@@ -433,7 +433,7 @@ final class HostManagement {
                                 : "You need dashboard access to view the runners on \(self.name)."))
                             return
                         }
-                        try await AuditOperation.$current.withValue(.init(requester: pairing.id)) {
+                        try await AuditOperation.$current.withValue(.init(requester: pairing.id, requesterName: pairing.name)) {
                             let answer = await settings.managedMacsRelay.answer(request, from: pairing.id, on: settings)
                             // The limit is saved, so registering runners for it does not depend on the reply arriving.
                             let delivery: Result<Void, any Error>
@@ -581,13 +581,13 @@ final class HostManagement {
                         try await reply(.refused("\(self.name) has no operation that this message belongs to."))
                     case .unpair:
                         if role == .dashboard, await !self.dashboards.contains(pairing) {
-                            return try await AuditOperation.$current.withValue(.init(requester: pairing.id)) {
+                            return try await AuditOperation.$current.withValue(.init(requester: pairing.id, requesterName: pairing.name)) {
                                 try await self.revokeGrant(authenticatedBy: pairing, reply: reply)
                             }
                         }
                         // Replying after the pairing is removed keeps the other Mac from forgetting a Mac that still
                         // accepts it.
-                        let removal = await AuditOperation.$current.withValue(.init(requester: pairing.id)) {
+                        let removal = await AuditOperation.$current.withValue(.init(requester: pairing.id, requesterName: pairing.name)) {
                             await self.forget(pairing.id)
                         }
                         if case .failure(let error) = removal {

@@ -7,6 +7,7 @@ struct AuditOperation: Sendable {
     @TaskLocal static var current: Self?
     var id = UUID()
     var requester: UUID?
+    var requesterName: String?
     var source = "app"
 }
 
