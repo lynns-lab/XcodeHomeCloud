@@ -5,10 +5,20 @@ import Foundation
 final class SubmissionAudit {
     private struct Attempt {
         let id: String
+        let number: Int
+        var sequence = 0
         var since = ProcessInfo.processInfo.systemUptime
         var candidates: [String: [String: String]] = [:]
     }
 
+    private struct Candidate {
+        let mac: UUID?
+        let name: String
+        let result: String
+        let fields: [String: String]
+    }
+
+    private var probes: [HostRun.ID: [Candidate]] = [:]
     private weak var host: HostSettingsModel?
     private var attempts: [HostRun.ID: Attempt] = [:]
 
@@ -22,12 +32,17 @@ final class SubmissionAudit {
     }
 
     func begin(_ run: HostRun, retry: Bool) {
-        attempts[run.id] = Attempt(id: run.attemptID?.uuidString ?? UUID().uuidString)
+        attempts[run.id] = Attempt(id: run.attemptID?.uuidString ?? UUID().uuidString, number: run.attemptNumber ?? 1)
         var details = ["action": run.action, "project": Self.project(run.project)]
         details[run.action == "workflow" ? "workflow" : "scheme"] = run.target
         details["destination"] = run.destination
         details["retry"] = String(retry)
         emit(run, "queued", "pending", fields: details)
+        for candidate in probes.removeValue(forKey: run.id) ?? [] { record(candidate, for: run) }
+    }
+
+    func discardProbe(_ id: HostRun.ID) {
+        probes[id] = nil
     }
 
     func transition(_ run: HostRun, reason: String? = nil) {
@@ -62,15 +77,23 @@ final class SubmissionAudit {
     }
 
     func candidate(_ run: HostRun, mac: PairedMac?, result: String, fields: [String: String]) {
-        var signature = fields
-        signature["decision"] = result
-        let id = mac?.id.uuidString ?? "manager"
-        guard let attempt = attempts[run.id], attempt.candidates[id] != signature else { return }
+        let candidate = Candidate(mac: mac?.id, name: mac?.name ?? name, result: result, fields: fields)
+        if attempts[run.id] == nil {
+            probes[run.id, default: []].append(candidate)
+        } else { record(candidate, for: run) }
+    }
+
+    private func record(_ candidate: Candidate, for run: HostRun) {
+        var signature = candidate.fields
+        signature["decision"] = candidate.result
+        let id = candidate.mac?.uuidString ?? "manager"
+        guard attempts[run.id]?.candidates[id] != signature else { return }
         attempts[run.id]?.candidates[id] = signature
         var target = run
-        target.runnerID = mac?.id
-        target.runner = mac?.name ?? name
-        emit(target, "candidate", result == "selected" ? "selected" : "excluded", reason: result, fields: fields)
+        target.runnerID = candidate.mac
+        target.runner = candidate.name
+        emit(target, "candidate", candidate.result == "selected" ? "selected" : "excluded",
+             reason: candidate.result, fields: candidate.fields)
     }
 
     private func emit(_ run: HostRun, _ step: String, _ outcome: String, reason: String? = nil,
@@ -78,6 +101,9 @@ final class SubmissionAudit {
         var details = fields
         details["submissionID"] = run.id.submission.uuidString
         details["attemptID"] = attempts[run.id]?.id ?? run.attemptID?.uuidString
+        details["attempt"] = String(attempts[run.id]?.number ?? run.attemptNumber ?? 1)
+        attempts[run.id]?.sequence += 1
+        details["sequence"] = attempts[run.id].map { String($0.sequence) }
         if let duration, let start = attempts[run.id]?.since {
             let now = ProcessInfo.processInfo.systemUptime
             details[duration] = String(Int((now - start) * 1000))

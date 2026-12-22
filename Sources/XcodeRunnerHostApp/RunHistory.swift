@@ -56,6 +56,7 @@ struct HostRun: Codable, Identifiable, Sendable {
     let target: String?
     let requestedAt: Date
     var attemptID: UUID?
+    var attemptNumber: Int?
     var destination: String?
     var runner: String?
     /// The manager's pairing with the managed runner. Local runs and older records have no pairing ID.
@@ -278,11 +279,13 @@ final class RunHistory {
     func begin(_ initial: HostRun) -> HostRun.ID {
         var run = initial
         run.attemptID = UUID()
+        run.attemptNumber = 1
         var retry = false
         if let index = runs.firstIndex(where: { $0.id == run.id }) {
             // A dropped admission response can cause another dispatch even after we sent the reply.
             guard lostAdmissions.remove(run.id) != nil || runs[index].state == .interrupted || (runs[index].state == .failed && runs[index].exitCode == nil)
             else { return run.id }
+            run.attemptNumber = (runs[index].attemptNumber ?? 1) + 1
             runs[index] = run
             retry = true
         } else {

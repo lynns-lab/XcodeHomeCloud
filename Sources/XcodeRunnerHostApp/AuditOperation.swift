@@ -20,6 +20,36 @@ struct AuditTrace: Encodable {
     let events: [AuditEvent]
     let gaps: [String]
 
+    init(events: [AuditEvent], gaps: [String]) {
+        self.gaps = gaps
+        // A runner may send an earlier step in a later batch. Order only its submission
+        // events by the source sequence, leaving unrelated events in recording order.
+        let indices = events.indices.filter { events[$0].category == "submission" }
+        var ordered = events
+        let groups = Dictionary(grouping: indices) { events[$0].details["attemptID"] ?? events[$0].eventID }
+        let numbers = groups.values.compactMap { group in
+            group.first.flatMap { events[$0].details["attempt"].flatMap(Int.init) }
+        }
+        let unambiguous = Set(numbers).count == groups.count
+        let attempts = groups.values.sorted { left, right in
+            if unambiguous, let a = left.first, let b = right.first,
+               let lhs = events[a].details["attempt"].flatMap(Int.init),
+               let rhs = events[b].details["attempt"].flatMap(Int.init) { return lhs < rhs }
+            func order(_ indices: [Int]) -> (Date, Int) {
+                let start = indices.map { events[$0].occurredAt }.min() ?? .distantPast
+                return (start, indices.first ?? 0)
+            }
+            return order(left) < order(right)
+        }
+        let steps = attempts.flatMap { group in
+            group.map { events[$0] }.sorted {
+                (Int($0.details["sequence"] ?? "") ?? Int.max) < (Int($1.details["sequence"] ?? "") ?? Int.max)
+            }
+        }
+        for (index, event) in zip(indices, steps) { ordered[index] = event }
+        self.events = ordered
+    }
+
     var attempts: [String] {
         var seen = Set<String>()
         return events.compactMap { $0.details["attemptID"] }.filter { seen.insert($0).inserted }

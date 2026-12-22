@@ -1630,6 +1630,8 @@ struct HostPairingTests {
         #expect(history.events.count == 2)
         #expect(history.events.last?.details["destination"] == "generic/platform=iOS | platform=macOS")
         #expect(Set(history.events.map(\.operationID)).count == 1)
+        #expect(AuditTrace(events: history.events, gaps: []).summary.outcome == "interrupted")
+        #expect(history.events.allSatisfy { $0.details["target"] == "manager" })
         let blocked = restored.hostRoot.appending(path: "PendingAudit/" + id.uuidString)
         try FileManager.default.removeItem(at: blocked)
         try Data().write(to: blocked)
@@ -8662,6 +8664,14 @@ struct HostPairingTests {
         guard case .audit(let page) = await manager.answerAudit(.list(query)) else { throw HostLinkError.unexpectedReply }
         let trace = AuditTrace(events: page.events.reversed(), gaps: page.coverage.gaps)
         #expect(trace.attempts.count == 3 && trace.summary.outcome == "succeeded")
+        var tied = trace.events
+        for index in tied.indices { tied[index].occurredAt = submitted }
+        #expect(AuditTrace(events: tied.reversed(), gaps: []).summary.outcome == "succeeded")
+        var reused = trace.events
+        for index in reused.indices { reused[index].details["attempt"] = "1" }
+        let interruption = try #require(reused.firstIndex { $0.outcome == "interrupted" })
+        reused[interruption].details["sequence"] = nil
+        #expect(AuditTrace(events: reused, gaps: []).summary.outcome == "succeeded")
         #expect(trace.events.filter { $0.event == "submission.finished" }.map(\.outcome) == ["failed", "interrupted", "succeeded"])
         await manager.audit.flush()
     }

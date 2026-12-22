@@ -13,6 +13,10 @@ struct AuditReportState {
 extension AuditObservation {
     init(event: AuditEvent) {
         var details = event.details
+        if event.category == "submission" {
+            details["target"] = event.mac
+            details["targetName"] = event.macName
+        }
         if event.source == "dashboard" {
             details["initiator"] = event.actor
             details["initiatorName"] = event.actorName
@@ -27,11 +31,21 @@ extension AuditObservation {
         let identity = pairing?.id.uuidString
         let prefix = identity.map { $0 + "/" } ?? ""
         let category = self.category ?? String(name.prefix { $0 != "." })
-        return AuditEvent(eventID: prefix + id.uuidString, operationID: (name == "runner.settingsAcknowledged" ? "" : prefix) + operation.uuidString,
+        var event = AuditEvent(eventID: prefix + id.uuidString, operationID: (name == "runner.settingsAcknowledged" ? "" : prefix) + operation.uuidString,
                           occurredAt: occurredAt, actor: identity ?? "local", actorName: pairing?.name,
                           source: source.rawValue, mac: identity ?? "manager", macName: pairing?.name ?? localName,
                           repository: repository, category: category, event: name, outcome: outcome, reason: reason,
                           details: details, restricted: ["signing", "keys", "secrets"].contains(String(name.prefix { $0 != "." })))
+        if name.hasPrefix("submission."), let dashboard = details["initiator"], let submission = details["submissionID"] {
+            event.operationID = prefix + dashboard + "/" + submission
+            if pairing == nil {
+                event.actor = dashboard
+                event.actorName = details["initiatorName"]
+                event.mac = details["target"] ?? "manager"
+                event.macName = details["targetName"]
+            }
+        }
+        return event
     }
 }
 
@@ -105,6 +119,12 @@ extension HostSettingsModel {
     }
 
     func submitAudit(_ event: AuditEvent) {
+        do { try management.restorePairingsIfNeeded() }
+        catch {
+            do { try installation.auditQueue.enqueueForCurrentInstallation(AuditObservation(event: event)) }
+            catch { auditDeliveryError = true }
+            return
+        }
         guard let manager = management.manager else { audit.record(event); return }
         // A forwarded change already has a manager-side operation and result.
         guard AuditOperation.current?.requester != manager.id, event.actor != manager.id.uuidString else { return }
@@ -125,12 +145,7 @@ extension HostSettingsModel {
                   report.name.hasPrefix("secrets.") || report.name.hasPrefix("keys.") || report.name.hasPrefix("submission.") else {
                 throw HostLinkError.rejected
             }
-            var event = report.event(from: pairing, localName: management.name)
-            if report.name.hasPrefix("submission."), let dashboard = report.details["initiator"],
-               let submission = report.details["submissionID"] {
-                event.operationID = pairing.id.uuidString + "/" + dashboard + "/" + submission
-            }
-            return event
+            return report.event(from: pairing, localName: management.name)
         }
         try await audit.receive(events)
         let remaining = batch.pending - events.count

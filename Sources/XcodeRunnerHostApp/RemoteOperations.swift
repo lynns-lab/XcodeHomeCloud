@@ -1461,6 +1461,7 @@ extension HostSettingsModel {
             let run = includingManagedMacs ? management.dashboard(dashboard).map {
                 HostRun(operation: operation, dashboard: $0)
             } : nil
+            defer { if let run { operations.history.audit?.discardProbe(run.id) } }
             let send: RunHistory.DispatchReply
             let estimates: JobDurations.Estimates
             if let run {

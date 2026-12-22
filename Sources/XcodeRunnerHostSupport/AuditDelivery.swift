@@ -77,6 +77,16 @@ package struct AuditQueue: Sendable {
 
     func auditDestinationKey() throws -> String { try binding()?.current ?? "initial" }
 
+    package func enqueueForCurrentInstallation(_ event: AuditObservation) throws {
+        let destination: String
+        do { destination = try auditDestinationKey() }
+        catch {
+            reportAuditLoss(at: event.occurredAt, destination: "unknown")
+            throw error
+        }
+        try enqueue(event, destination: destination)
+    }
+
     package func enqueue(_ event: AuditObservation, for pairing: UUID?) throws {
         try enqueue(event, destination: pairing?.uuidString ?? "local")
     }
