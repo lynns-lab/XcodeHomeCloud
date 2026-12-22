@@ -126,7 +126,7 @@ package struct GitHubRunnerScaleSet: Sendable {
         let runner: Reference
         struct Reference: Decodable { let id: Int }
     }
-    private let id: Int
+    let id: Int
     let repository: String
     let labels: [String]
     let needsLabelRefresh: Bool

@@ -114,6 +114,7 @@ final class GitHubJobDispatch {
     }
 
     private struct PickupRetry: Codable {
+        let scaleSetID: Int?
         private(set) var macs: [UUID] = []
 
         mutating func recordFailure(on mac: UUID) {
@@ -336,6 +337,8 @@ final class GitHubJobDispatch {
     }
 
     func open(_ intake: Intake) {
+        // GitHub can replace the queue under the same name when routing labels change.
+        retries[intake.repository]?.removeAll { $0.scaleSetID != nil && $0.scaleSetID != intake.set.id }
         intakes[intake.repository] = intake
         errors[intake.repository] = nil
         intake.statistics = intake.set.session.statistics
@@ -537,7 +540,7 @@ final class GitHubJobDispatch {
             let failure = error
             let cancelled = Task.isCancelled || failure is CancellationError
             run.record(.admissionEnded, slot: slot, outcome: cancelled ? .cancelled : .failed)
-            do { try await remove(slot, run: run, failed: !cancelled) }
+            do { try await remove(slot, run: run, failed: !cancelled && intake.failure == nil) }
             catch { throw HostSettingsError("\(failure.localizedDescription) Cleanup failed: \(error.localizedDescription)") }
             throw failure
         }
@@ -551,19 +554,18 @@ final class GitHubJobDispatch {
         try await remove(slot, run: run, failed: error != nil)
     }
 
-    private func release(_ slot: Slot, run: Reservation, failed: Bool) {
-        active[slot] = nil
-        guard !run.completed, run.pickedUp == nil else { return }
-        let timedOut = run.pickupTimedOut(at: now())
-        guard run.retry != nil || timedOut else { return }
-        var retry = run.retry ?? PickupRetry()
-        if timedOut || failed { retry.recordFailure(on: slot.mac) }
-        retries[run.repository, default: []].append(retry)
-    }
-
     private func remove(_ slot: Slot, run: Reservation, failed: Bool = false) async throws {
         if let removal = run.removal { return try await removal.value }
         let repository = run.repository
+        let timedOut = run.pickupTimedOut(at: now())
+        func release() {
+            active[slot] = nil
+            guard !run.completed, run.pickedUp == nil, run.retry != nil || timedOut else { return }
+            let setID = run.intake?.set.id ?? intakes[repository]?.set.id
+            var retry = run.retry ?? PickupRetry(scaleSetID: setID)
+            if timedOut || failed { retry.recordFailure(on: slot.mac) }
+            retries[repository, default: []].append(retry)
+        }
         let removal = Task {
             if let runner = run.runner {
                 do {
@@ -573,7 +575,7 @@ final class GitHubJobDispatch {
                     try await intake.set.removeRunner(runner)
                 } catch {
                     // An unavailable repository must not keep a finished slot from serving another one.
-                    release(slot, run: run, failed: failed)
+                    release()
                     intakes[repository]?.failure = error
                     removals[repository, default: []].insert(runner)
                     let failure = error
@@ -590,7 +592,7 @@ final class GitHubJobDispatch {
                     if intake.lastPoll == poll { intake.statistics = statistics }
                 } catch { intake.failure = error }
             }
-            release(slot, run: run, failed: failed)
+            release()
             if let intake = intakes[repository] {
                 if !run.delivered { intake.pending.insert(run.demand, at: 0) }
                 reconcileDemand(in: intake)
