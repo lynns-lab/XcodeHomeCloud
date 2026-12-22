@@ -84,7 +84,7 @@ final class PairedMacSettings {
         if case .saveStorage = operation, publicVM?.details?.storage == nil {
             throw HostSettingsError("Update the public runner before changing its storage.")
         }
-        let change = PublicRunnerChange(id: UUID(), operation: operation)
+        let change = PublicRunnerChange(id: AuditOperation.current?.id ?? UUID(), operation: operation)
         let (answers, reply) = AsyncStream<PublicRunnerChange.Receipt>.makeStream()
         if case .checkNativeRunners = operation {
             guard pendingCheck == nil else { throw HostSettingsError("A registration check is already in progress.") }
@@ -455,6 +455,7 @@ final class PairedMacs: MacList {
     private let version: Int
     private let dashboardID: UUID?
     private let openURL: @MainActor (URL) -> Bool
+    private(set) var pairingsUnavailable = false
     private(set) var macs: [PairedMac] = [] {
         didSet {
             for mac in oldValue where !macs.contains(where: { $0.id == mac.id }) {
@@ -582,6 +583,7 @@ final class PairedMacs: MacList {
             macs = try readPairings()
             for mac in macs { settings[mac.id] = PairedMacSettings() }
         } catch {
+            pairingsUnavailable = true
             pairingMessage = "Could not read the paired Macs: \(error.localizedDescription)"
         }
     }
@@ -844,6 +846,11 @@ final class PairedMacs: MacList {
         }
         guard let owner = managingHost, owner.management.manager == nil, mac(pairing.id)?.pairing == pairing else {
             return try await reply(.refused("This Mac is no longer paired with that manager."))
+        }
+        if case .deliverAudit(let batch) = request {
+            try await owner.receiveAudit(batch, from: pairing)
+            try await reply(.completed)
+            return
         }
         func recordVM(_ id: Int?, _ state: RunnerServiceState, details: PublicRunnerStatus.Details? = nil, activity: [RunnerMetricSample] = []) {
             if settings[pairing.id]?.publicVM?.state != state {
@@ -1144,6 +1151,7 @@ final class PairedMacs: MacList {
         do {
             saved = try readPairings()
         } catch {
+            pairingsUnavailable = true
             pairingMessage = "Could not read the paired Macs: \(error.localizedDescription)"
             return
         }
@@ -1151,8 +1159,10 @@ final class PairedMacs: MacList {
     }
 
     private func updatePairings(_ saved: [PairedMac]) {
+        pairingsUnavailable = false
         guard saved != macs else { return }
         for mac in macs where !saved.contains(where: { $0.id == mac.id }) {
+            managingHost?.finishReports(for: mac)
             setEndpoint(nil, for: mac.id)
             forgetSettings(of: mac.id)
             if role == .dashboard { dashboardJobs.notifications?.removeAll(for: mac.id) }
@@ -1636,13 +1646,15 @@ final class PairedMacs: MacList {
     func setPaused(_ isPaused: Bool, of id: HostPairing.ID) async {
         guard let mac = mac(id), let settings = settings[id] else { return }
         await settings.setPaused(isPaused, on: mac.name) { isPaused in
-            let event = self.managingHost?.pauseEvent(isPaused, mac: id)
-            do {
-                settings.show(try await self.requestSettings(.setPaused(isPaused), from: mac))
-                self.managingHost?.recordRemotePause(event)
-            } catch {
-                self.managingHost?.recordRemotePause(event, error: error)
-                throw error
+            try await AuditOperation.$current.withValue(AuditOperation.current ?? .init()) {
+                let event = self.managingHost?.pauseEvent(isPaused, mac: id)
+                do {
+                    settings.show(try await self.requestSettings(.setPaused(isPaused), from: mac))
+                    self.managingHost?.recordRemotePause(event)
+                } catch {
+                    self.managingHost?.recordRemotePause(event, error: error)
+                    throw error
+                }
             }
         }
     }
@@ -1653,29 +1665,31 @@ final class PairedMacs: MacList {
 
     func changePublic(_ operation: PublicRunnerChange.Operation, target: PublicRunnerChange.Target, of id: HostPairing.ID) async throws {
         guard let settings = settings[id] else { throw HostLinkError.unreachable("The Mac is no longer paired.") }
-        var event: AuditEvent?
-        if case .setPaused(let paused) = operation { event = managingHost?.pauseEvent(paused, vm: target, mac: id) }
-        do {
-            if settings.report?.publicVM?.target == target, settings.publicVM == nil {
-                _ = try await relay(.changeVM(operation, target: target), to: id)
-            } else {
-                let previous = settings.publicVM?.details
-                do { try await settings.requestPublicChange(operation, target: target) }
-                catch {
-                    if let field = HostSettingsRequest.changeVM(operation, target: target).auditedField {
-                        managingHost?.recordChange("configuration." + field, error is HostSettingsError ? "refused" : "unknown", mac: id)
+        try await AuditOperation.$current.withValue(AuditOperation.current ?? .init()) {
+            var event: AuditEvent?
+            if case .setPaused(let paused) = operation { event = managingHost?.pauseEvent(paused, vm: target, mac: id) }
+            do {
+                if settings.report?.publicVM?.target == target, settings.publicVM == nil {
+                    _ = try await relay(.changeVM(operation, target: target), to: id)
+                } else {
+                    let previous = settings.publicVM?.details
+                    do { try await settings.requestPublicChange(operation, target: target) }
+                    catch {
+                        if let field = HostSettingsRequest.changeVM(operation, target: target).auditedField {
+                            managingHost?.recordChange("configuration." + field, error is HostSettingsError ? "refused" : "unknown", mac: id)
+                        }
+                        throw error
                     }
-                    throw error
+                    if let field = HostSettingsRequest.changeVM(operation, target: target).auditedField {
+                        managingHost?.recordSetting(field, previous: previous?.auditValues(field) ?? [:],
+                                                    current: settings.publicVM?.details?.auditValues(field) ?? [:], mac: id)
+                    }
                 }
-                if let field = HostSettingsRequest.changeVM(operation, target: target).auditedField {
-                    managingHost?.recordSetting(field, previous: previous?.auditValues(field) ?? [:],
-                                                current: settings.publicVM?.details?.auditValues(field) ?? [:], mac: id)
-                }
+                managingHost?.recordRemotePause(event)
+            } catch {
+                managingHost?.recordRemotePause(event, error: error)
+                throw error
             }
-            managingHost?.recordRemotePause(event)
-        } catch {
-            managingHost?.recordRemotePause(event, error: error)
-            throw error
         }
     }
 
@@ -1761,10 +1775,17 @@ final class PairedMacs: MacList {
         _ request: HostSettingsRequest, from mac: PairedMac, at endpoint: NWEndpoint? = nil
     ) async throws -> HostSettingsReport {
         let field = request.auditedField
+        if managingHost != nil, request.isChange, AuditOperation.current == nil {
+            return try await AuditOperation.$current.withValue(.init()) {
+                try await requestSettings(request, from: mac, at: endpoint)
+            }
+        }
         do {
             guard let endpoint = endpoint ?? endpoints[mac.id] else { throw notFound(mac) }
-            let request = HostLinkRequest.settings(request)
-            let report = try await send(request, to: mac, at: endpoint, timeout: request.replyTimeout).settingsReport()
+            let command: HostLinkRequest = managingHost != nil && request.isChange
+                ? .applySettings(request, operation: AuditOperation.current?.id ?? UUID())
+                : .settings(request)
+            let report = try await send(command, to: mac, at: endpoint, timeout: command.replyTimeout).settingsReport()
             if let field {
                 managingHost?.recordSetting(field, previous: report.previousAuditValues ?? [:], current: report.auditValues(field), mac: mac.id)
             }
@@ -2073,7 +2094,7 @@ extension HostLinkRequest {
     /// it, which can take a download or a call to GitHub.
     @MainActor var replyTimeout: Duration {
         switch self {
-        case .audit(.retention): PairedMacs.changeTimeout
+        case .applySettings, .deliverAudit, .audit(.retention): PairedMacs.changeTimeout
         case .audit(.list), .runs, .settings(.read), .installDashboardGrant, .github(.read):
             HostLink.requestTimeout
         case .releaseKeys, .repositoryEntries, .distribution, .buildArchive, .archiveChunk, .actions, .actionSummary, .settings, .syncJobOptions, .github, .nativeReport, .nativeReady, .nativePrepared, .nativeFinished, .publicRepositories, .publicVMReady, .runnerReceived, .publicVMFinished, .publicRunnerReport, .fetchPackage, .packageData, .packageEnd, .compilerCache, .signingJob, .signingFrame:

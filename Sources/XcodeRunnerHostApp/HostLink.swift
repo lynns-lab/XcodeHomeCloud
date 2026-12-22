@@ -95,6 +95,7 @@ enum HostLinkRequest: Codable, Sendable {
     case actionSummary(repository: Int, attempt: ActionAttempt, refresh: Bool? = nil)
     case runs
     case audit(AuditRequest)
+    case deliverAudit(AuditDelivery)
     case repositoryEntries(RepositoryEnvironmentRequest)
     case releaseKeys(ReleaseKeyRequest)
     case distribution(DistributionRequest)
@@ -105,6 +106,7 @@ enum HostLinkRequest: Codable, Sendable {
     case activity(mac: HostPairing.ID?, after: RunnerMetricSample.SampleClock?)
     case simulatorRuntimes(SimulatorRuntimeRequest, mac: HostPairing.ID?)
     case settings(HostSettingsRequest)
+    case applySettings(HostSettingsRequest, operation: UUID)
     case syncJobOptions(HostJobOptions)
     case installDashboardGrant(DashboardGrant)
     case github(GitHubRequest)
@@ -542,7 +544,7 @@ enum HostLink {
     /// The TXT record key of both services holding `version`, so a Mac can tell before it connects.
     static let versionKeyName = "version"
     /// Increment whenever the protocol changes. Each connection requires an exact match.
-    static let version = 63
+    static let version = 64
 
     private struct Greeting: Codable, Sendable {
         let version: Int

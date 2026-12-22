@@ -403,18 +403,20 @@ package struct HostInstallation: Sendable {
         return Storage(directory: URL(filePath: path))
     }
 
-    package func initializeStorage(at directory: URL? = nil) throws -> Storage {
-        try withStorageLock { try prepareStorageDirectory(at: directory, creatingParent: true) }
+    package func initializeStorage(at directory: URL? = nil, onCreate: () -> Void = {}) throws -> Storage {
+        try withStorageLock { try prepareStorageDirectory(at: directory, creatingParent: true, onCreate: onCreate) }
     }
 
     // Call while holding storage.lock, including throughout startup migration.
-    package func prepareStorageDirectory(at directory: URL?, creatingParent: Bool) throws -> Storage {
+    package func prepareStorageDirectory(at directory: URL?, creatingParent: Bool, onCreate: () -> Void = {}) throws -> Storage {
         if let existing = try storage() {
             if let directory { try existing.requireMatchingDirectory(directory) }
             try existing.prepare(creatingParent: false)
             return existing
         }
-        return try commitStorageDirectory(directory ?? defaultStorageDirectory, creatingParent: creatingParent)
+        let created = try commitStorageDirectory(directory ?? defaultStorageDirectory, creatingParent: creatingParent)
+        onCreate()
+        return created
     }
 
     // The service commits this active location only after its startup migration succeeds.
@@ -547,7 +549,7 @@ package struct HostInstallation: Sendable {
         return (storage.directory, hostRoot, poolDirectory(hostRoot: hostRoot), false)
     }
 
-    private static func poolDirectory(hostRoot: URL) -> URL { hostRoot.appending(path: "Pool") }
+    static func poolDirectory(hostRoot: URL) -> URL { hostRoot.appending(path: "Pool") }
 
     package enum ConfigurationError: LocalizedError {
         case invalidStorageRecord(URL)

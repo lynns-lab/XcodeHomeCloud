@@ -140,9 +140,10 @@ struct Host: AsyncParsableCommand {
 
             mutating func run() async throws {
                 let installation = HostInstallation()
-                let executable = try installation.saveBuildServiceExecutableURL(path.map {
-                    URL(filePath: $0, relativeTo: .currentDirectory())
-                })
+                let executable = path.map { URL(filePath: $0, relativeTo: .currentDirectory()).standardizedFileURL }
+                let result = try await HostSettingsService(installation: installation)
+                    .update(.buildService(path: executable?.path(percentEncoded: false)))
+                if !result.errors.isEmpty { throw ValidationError("Build service saved. " + result.errors.joined(separator: " ")) }
                 try reportBuildService(installation, executable: executable, json: json)
             }
         }
@@ -181,9 +182,20 @@ struct Host: AsyncParsableCommand {
 
             mutating func run() async throws {
                 let installation = HostInstallation()
-                let storage = try installation.initializeStorage(at: directory.map {
-                    URL(filePath: $0, relativeTo: .currentDirectory())
-                })
+                var audit = LocalSettingAudit(installation, field: "storage")
+                let storage: HostInstallation.Storage
+                do {
+                    storage = try installation.initializeStorage(at: directory.map {
+                        URL(filePath: $0, relativeTo: .currentDirectory())
+                    }) {
+                        audit.saved(previous: ["configured": "false"], current: ["configured": "true"])
+                    }
+                } catch {
+                    audit.failed()
+                    if let warning = audit.warning { throw ValidationError(error.localizedDescription + " " + warning) }
+                    throw error
+                }
+                if let warning = audit.warning { throw ValidationError("Storage saved. " + warning) }
                 try report(installation, storage: storage, json: json)
             }
         }

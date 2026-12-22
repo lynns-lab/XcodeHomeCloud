@@ -29,7 +29,7 @@ struct SettingsMCP: AsyncParsableCommand {
                 case "update_settings":
                     let data = try JSONEncoder().encode(request.arguments ?? [:])
                     let update = try JSONDecoder().decode(HostSettingsUpdate.self, from: data)
-                    return try Self.result(await service.update(update))
+                    return try Self.result(await service.update(update, source: .mcp))
                 default:
                     throw HostSettingsError("Unknown tool: \(request.name)")
                 }

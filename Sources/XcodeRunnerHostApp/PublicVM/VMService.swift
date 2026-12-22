@@ -2,6 +2,7 @@ import CompilerCacheKit
 import Darwin
 import Foundation
 import Observation
+import OSLog
 import SecretsManagerKit
 import XcodeRunnerGitHub
 import XcodeRunnerHostProtocol
@@ -402,6 +403,22 @@ extension VMImage {
         }
         let store = KeychainSecretStore.managingHost(hostRoot: installation.hostRoot)
         let manager = try HostManagement.dedicatedManager(in: store)
+        let delivery = Task {
+            while !Task.isCancelled {
+                do {
+                    try installation.auditQueue.bindAudit(to: manager.id)
+                    await installation.auditQueue.forwardAudit(to: manager)
+                    return
+                } catch {
+                    do { try await Task.sleep(for: .seconds(15)) }
+                    catch { return }
+                }
+            }
+        }
+        defer {
+            delivery.cancel()
+            await delivery.value
+        }
         let path = VMDeployment.storageRecord(initial, repositoryID: repositoryID, pairing: manager.id, installation: installation)
         let storage = try VMStorage(initial: initial, record: path)
         try await serve(storage: storage, repositoryID: repositoryID, manager: manager, pairing: manager.id, settings: nil)
@@ -494,7 +511,16 @@ extension VMImage {
                     controls.update(plan)
                     delivered = sample.clock
                     if let change {
+                        let repeated = controls.receipt?.id == change.id
                         await controls.apply(change)
+                        if repeated { continue }
+                        if case .checkNativeRunners = change.operation { continue }
+                        let receipt = AuditObservation(id: change.id, operation: change.id, name: "runner.settingsAcknowledged",
+                                                       outcome: controls.receipt?.error == nil ? "acknowledged" : "refused", source: .vm)
+                        do { try installation.auditQueue.enqueue(receipt, for: manager.id) }
+                        catch {
+                            Logger(subsystem: "lynnpd.xcodehomerunner", category: "Audit").error("Could not queue a VM receipt.")
+                        }
                         continue
                     }
                 } catch HostLinkError.incompatible(.older) {
