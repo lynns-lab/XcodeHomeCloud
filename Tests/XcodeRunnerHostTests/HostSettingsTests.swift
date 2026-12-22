@@ -58,6 +58,7 @@ struct HostSettingsTests {
         #expect(settings.poolStatus?.waitingJobCount == 0)
         #expect(settings.poolStatus?.usage == "0 in use")
         #expect(settings.pool.directory == settings.installation.poolDirectory)
+        await settings.audit.flush()
         try FileManager.default.removeItem(at: root)
     }
 
@@ -208,6 +209,7 @@ struct HostSettingsTests {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let settings = model(at: root)
+        defer { await settings.audit.flush() }
         let pool = settings.pool
         // A pre-VM pool record, with an explicit zero for one workload.
         try FileManager.default.createDirectory(at: pool.directory, withIntermediateDirectories: true)
@@ -364,6 +366,7 @@ struct HostSettingsTests {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let settings = model(at: root)
+        defer { await settings.audit.flush() }
         settings.hostState = .running
         try await settings.pool.configureHosted(.init(maximumConcurrentJobs: 1, vmCount: 2))
         await settings.refreshPoolStatus()
@@ -1141,6 +1144,7 @@ struct HostSettingsTests {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let settings = model(at: root)
+        defer { await settings.audit.flush() }
         try await settings.pool.configure(maximumConcurrentJobs: 2, simulatorRetention: .idleTimeout(minutes: 30))
         settings.runnerDraft.pool.simulatorIdleRetentionInput = "5"
         await settings.refreshPoolStatus()
@@ -1168,6 +1172,7 @@ struct HostSettingsTests {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let settings = model(at: root)
+        defer { await settings.audit.flush() }
         try await settings.pool.configure(maximumConcurrentJobs: 4)
         await settings.refreshPoolStatus()
         settings.runnerDraft.pool.simulatorIdleRetentionInput = "30"
@@ -1185,6 +1190,7 @@ struct HostSettingsTests {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let settings = model(at: root)
+        defer { await settings.audit.flush() }
         try await settings.pool.configure(maximumConcurrentJobs: 2, simulatorRetention: .idleTimeout(minutes: 15))
         await settings.refreshPoolStatus()
         settings.runnerDraft.pool.capacityInput = "3"
@@ -1221,6 +1227,7 @@ struct HostSettingsTests {
         try await settings.pool.configure(maximumConcurrentJobs: 2)
         await settings.refreshPoolStatus()
         #expect(settings.runnerDraft.pool.capacityInput == "2")
+        await settings.audit.flush()
         try FileManager.default.removeItem(at: root)
     }
 
@@ -1236,6 +1243,7 @@ struct HostSettingsTests {
         #expect(settings.runnerDraft.pool.capacityInput == "3")
         await settings.applyPoolConfiguration()
         #expect(settings.poolStatus?.configuration.maximumConcurrentJobs == 3)
+        await settings.audit.flush()
         try FileManager.default.removeItem(at: root)
     }
 
@@ -1255,6 +1263,7 @@ struct HostSettingsTests {
         await settings.applyPoolConfiguration()
         #expect(settings.runnerDraft.errors[.pool] == nil)
         #expect(settings.poolStatus?.configuration.maximumConcurrentJobs == 2)
+        await settings.audit.flush()
         try FileManager.default.removeItem(at: root)
     }
 
@@ -1266,6 +1275,7 @@ struct HostSettingsTests {
         let repository = GitHubRepository(id: 1, fullName: "owner/Project")
         try GitHubHostConfiguration(repositories: [repository]).save(to: record)
         let settings = model(at: root)
+        defer { await settings.audit.flush() }
         try await settings.pool.configure(maximumConcurrentJobs: 4)
         await settings.refreshPoolStatus()
         let lock = settings.pool.directory.appending(path: "pool.lock")
@@ -1294,6 +1304,7 @@ struct HostSettingsTests {
         let repository = GitHubRepository(id: 1, fullName: "owner/Project")
         try GitHubHostConfiguration(repositories: [repository]).save(to: record)
         let settings = model(at: root)
+        defer { await settings.audit.flush() }
         try await settings.pool.configure(maximumConcurrentJobs: 4)
         await settings.refreshPoolStatus()
         settings.github.selectedRepositoryIDs = []
@@ -1341,6 +1352,7 @@ struct HostSettingsTests {
             await settings.refreshPoolStatus()
             return settings.poolStatus?.activeJobCount == 0
         }
+        await settings.audit.flush()
         try FileManager.default.removeItem(at: root)
     }
 
@@ -1394,6 +1406,7 @@ struct HostSettingsTests {
             return settings.poolStatus?.activeJobCount == 0
         }
         #expect(settings.poolStatus?.waitingJobCount == 0)
+        await settings.audit.flush()
         try FileManager.default.removeItem(at: root)
     }
 
@@ -1439,6 +1452,7 @@ struct HostSettingsTests {
         let failed = RunnerActivity(sample: nil, report: unavailable)
         #expect(failed.sidebarStatus?.symbol == "exclamationmark.triangle.fill")
         #expect(failed.sidebarStatus?.warning == unavailable.poolError)
+        await settings.audit.flush()
         try FileManager.default.removeItem(at: root)
     }
 
@@ -1639,6 +1653,7 @@ struct HostSettingsTests {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let settings = model(at: root)
+        defer { await settings.audit.flush() }
         let active = try settings.installation.initializeStorage(at: root.appending(path: "Active"))
         settings.storageDidBecomeAvailable(active)
         let alias = root.appending(path: "Current")
@@ -1727,6 +1742,7 @@ struct HostSettingsTests {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let settings = model(at: root)
+        defer { await settings.audit.flush() }
         settings.storagePreparationFailed(CocoaError(.fileWriteNoPermission))
         #expect(settings.hostState == .needsAttention)
         #expect(settings.storageError != nil)
