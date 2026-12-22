@@ -256,13 +256,14 @@ private actor AuditStore {
                 if entry.category == "dispatch", entry.details["dispatchID"] == nil,
                    ["dispatch.jobStarted", "dispatch.jobCompleted"].contains(entry.event),
                    let repository = entry.repository {
-                    let match: AuditEvent?
+                    var match: AuditEvent?
                     if let runner = entry.details["runnerID"] {
                         match = try AuditEvent.where {
                             $0.repository.eq(repository) && $0.event.eq("dispatch.dispatched") &&
                             #sql("json_extract(\($0.details), '$.runnerID')", as: String?.self).eq(runner)
                         }.order { $0.id.desc() }.fetchOne(db)
-                    } else if let set = entry.details["scaleSetID"], entry.event == "dispatch.jobCompleted" {
+                    }
+                    if match == nil, let set = entry.details["scaleSetID"], entry.event == "dispatch.jobCompleted" {
                         let starts = AuditEvent.where {
                             $0.repository.eq(repository) && $0.event.eq("dispatch.jobStarted") &&
                             #sql("json_extract(\($0.details), '$.scaleSetID')", as: String?.self).eq(set)
@@ -271,13 +272,20 @@ private actor AuditStore {
                             match = try starts.where {
                                 #sql("json_extract(\($0.details), '$.scaleSetJobID')", as: String?.self).eq(uuid)
                             }.fetchOne(db)
-                        } else if let request = entry.details["runnerRequestID"], request != "0" {
+                        }
+                        if match == nil, let request = entry.details["runnerRequestID"], request != "0" {
                             match = try starts.where {
                                 #sql("json_extract(\($0.details), '$.runnerRequestID')", as: String?.self).eq(request)
-                            }.fetchOne(db)
-                        } else { match = nil }
-                    } else { match = nil }
-                    if let match, match.details["dispatchID"] != nil,
+                            }.fetchAll(db).first { start in
+                                guard let known = start.details["scaleSetJobID"], let current = entry.details["scaleSetJobID"]
+                                else { return true }
+                                return known == current
+                            }
+                        }
+                    }
+                    if let match,
+                       entry.details["runnerID"] == nil || match.details["runnerID"] == nil ||
+                            entry.details["runnerID"] == match.details["runnerID"],
                        settings.cutoff(at: entry.recordedAt).map({ match.occurredAt >= $0 }) ?? true {
                         entry.mac = match.mac
                         entry.macName = match.macName
@@ -288,7 +296,7 @@ private actor AuditStore {
                         for key in ["runnerID", "githubRunID", "scaleSetJobID", "attempt"] where entry.details[key] == nil {
                             entry.details[key] = match.details[key]
                         }
-                        entry.details["match"] = "runner"
+                        entry.details["match"] = match.details["dispatchID"] == nil ? "unresolved" : "runner"
                     }
                 }
                 try AuditEvent.insert { entry }.execute(db)

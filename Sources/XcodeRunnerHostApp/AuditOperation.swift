@@ -75,9 +75,19 @@ struct AuditTrace: Encodable {
 
     private var dispatchOutcome: String {
         let decisions = events.filter { $0.category == "dispatch" }
-        let jobs = Dictionary(grouping: decisions.filter {
+        let reports = decisions.filter {
             ["dispatch.jobStarted", "dispatch.jobCompleted", "dispatch.actionsJob"].contains($0.event)
-        }) { $0.details["dispatchID"] ?? $0.operationID }
+        }
+        let operations = Dictionary(grouping: reports, by: \.operationID)
+        let jobs = Dictionary(grouping: reports) { event in
+            if let dispatch = event.details["dispatchID"] { return dispatch }
+            if (operations[event.operationID]?.count ?? 0) > 1 { return event.operationID }
+            let scope = [event.repository, event.details["scaleSetID"], event.details["runnerID"]]
+                .map { $0 ?? "" }.joined(separator: "/") + "/"
+            if let job = event.details["scaleSetJobID"] { return scope + job }
+            if let request = event.details["runnerRequestID"], request != "0" { return scope + request }
+            return event.operationID
+        }
         let latest = jobs.values.compactMap { group in
             group.compactMap { $0.details["attempt"].flatMap(Int.init) }.max()
         }.max()
@@ -88,15 +98,20 @@ struct AuditTrace: Encodable {
                 return confirmed.outcome
             }
             if group.contains(where: { $0.event == "dispatch.jobCompleted" || $0.outcome == "completed" }) { return "completed" }
+            if let dispatch = group.first?.details["dispatchID"],
+               let exit = decisions.last(where: { $0.event == "dispatch.listenerExit" && $0.details["dispatchID"] == dispatch }) {
+                return exit.outcome == "failed" ? "failed" : "unknown"
+            }
             return "running"
         }
         if outcomes.contains("running") { return "running" }
-        if outcomes.contains("failure") { return "failed" }
+        if outcomes.contains("failure") || outcomes.contains("failed") { return "failed" }
+        if outcomes.contains("unknown") { return "unknown" }
         if let outcome = outcomes.first { return outcomes.allSatisfy { $0 == outcome } ? outcome : "completed" }
         if let last = decisions.last(where: { ["dispatch.delivery", "dispatch.withdrawn", "dispatch.dispatched"].contains($0.event) }) {
-            if last.event == "dispatch.dispatched", decisions.contains(where: {
+            if last.event == "dispatch.dispatched", let exit = decisions.last(where: {
                 $0.event == "dispatch.listenerExit" && $0.operationID == last.operationID
-            }) { return "unknown" }
+            }) { return exit.outcome == "failed" ? "failed" : "unknown" }
             return last.outcome
         }
         return "pending"

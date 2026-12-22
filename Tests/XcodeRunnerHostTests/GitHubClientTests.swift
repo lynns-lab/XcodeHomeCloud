@@ -633,6 +633,24 @@ struct GitHubClientTests {
                              statistics: .init(totalAssignedJobs: 0, totalAvailableJobs: 0), pollID: UUID(), in: a)
         let late = try await trace(.init(dispatchID: newer.id.uuidString))
         #expect(late.events.first?.event == "dispatch.jobCompleted" && late.events.first?.details["runnerID"] == "9")
+        var failed = actual
+        failed.event = "dispatch.listenerExit"
+        failed.outcome = "failed"
+        #expect(AuditTrace(events: [actual, failed], gaps: []).summary.outcome == "failed")
+        var orphan = actual
+        orphan.details["dispatchID"] = nil
+        var completion = orphan
+        completion.operationID = UUID().uuidString
+        completion.event = "dispatch.jobCompleted"
+        #expect(AuditTrace(events: [orphan, completion], gaps: []).summary.outcome == "completed")
+        orphan.details["scaleSetJobID"] = nil
+        completion.operationID = orphan.operationID
+        #expect(AuditTrace(events: [orphan, completion], gaps: []).summary.outcome == "completed")
+        let conflict = #"[{"messageType":"JobCompleted","runnerRequestId":77,"runnerId":42}]"#
+        try dispatch.receive(JSONDecoder().decode([GitHubRunnerScaleSet.Offer].self, from: Data(conflict.utf8)),
+                             statistics: .init(totalAssignedJobs: 0, totalAvailableJobs: 0), pollID: UUID(), in: a)
+        let filtered = try await trace(.init(dispatchID: newer.id.uuidString))
+        #expect(!filtered.events.contains { $0.details["runnerID"] == "42" })
         #expect(result.events.contains { $0.event == "dispatch.reserved" })
         #expect(try await trace(.init(githubRunID: "302", githubAttempt: 1)).events.isEmpty)
     }
