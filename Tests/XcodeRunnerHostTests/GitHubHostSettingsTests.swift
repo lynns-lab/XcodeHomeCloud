@@ -1982,15 +1982,16 @@ struct GitHubHostSettingsTests {
         #expect(await transport.requests.last?.value(forHTTPHeaderField: "Authorization") == "Bearer fresh")
         #expect(await transport.requests.last?.url?.query == "ref=" + String(repeating: "a", count: 40))
         let layout = try #require(ActionJobLayout(graph: graph, jobs: list))
-        #expect(layout.columns.map { $0.map(\.id) } == [
+        #expect(layout.columns.map { $0.map(\.port) } == [
             [.job(1)], [.job(2), .job(4)], [.job(3)], [.job(5)], [.placeholder("publish", .notStarted)]
         ])
         #expect(layout.connected(to: .job(1)) == [.job(1), .job(2), .job(4)])
         #expect(layout.connected(to: .job(3)) == [.job(2), .job(3), .job(5)])
-        let sign = try #require(layout.columns.flatMap { $0 }.first { $0.id == .job(5) })
+        #expect(layout.connected(to: .job(5)) == [.job(3), .job(4), .job(5), .placeholder("publish", .notStarted)])
+        let sign = try #require(layout.columns.joined().flatMap(\.rows).first { $0.id == .job(5) })
         #expect(sign.environment == "release-signing")
         #expect(sign.needs == ["Tests / Package", "Tests / Lint"])
-        #expect(layout.columns.last?.first?.name == "Publish release")
+        #expect(layout.columns.last?.first?.rows.first?.name == "Publish release")
     }
 
     @Test func reopeningAPartialGraphRetriesOnlyTheMissingCalledWorkflow() async throws {

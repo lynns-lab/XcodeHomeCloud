@@ -2,6 +2,10 @@ import SwiftUI
 
 private typealias Target = ActionJobLayout.Target
 
+private extension ActionJobLayout.Card {
+    var inset: CGFloat { rows.count > 1 ? 16 : 0 }
+}
+
 extension ActionJobLayout.Target {
     func accessibilityValue(needs: [String]) -> String {
         var parts: [String] = []
@@ -70,10 +74,24 @@ private struct GraphSurface: NSViewRepresentable {
     let canvas: JobCanvas
 
     final class Host: NSHostingView<JobCanvas> {
+        private var pendingReveal: Task<Void, Never>?
+
         override func scrollWheel(with event: NSEvent) {
-            let point = convert(event.locationInWindow, from: nil)
-            let delta = event.scrollingDeltaY * (event.hasPreciseScrollingDeltas ? 1 : 25)
-            rootView.viewport.zoom(to: rootView.viewport.scale + delta / 100, at: point)
+            pendingReveal?.cancel()
+            rootView.viewport.scroll(with: event, at: convert(event.locationInWindow, from: nil))
+            guard event.hasPreciseScrollingDeltas else { return }
+            let phase = event.phase.union(event.momentumPhase)
+            guard phase.isEmpty || phase.contains(.ended) || phase.contains(.cancelled) else { return }
+            let viewport = rootView.viewport
+            guard !viewport.hasVisibleJob() else { return }
+            // AppKit can send the finger lift before the first momentum event.
+            let origin = viewport.origin
+            let scale = viewport.scale
+            pendingReveal = Task { [weak self] in
+                do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
+                guard let self, rootView.viewport.origin == origin, rootView.viewport.scale == scale else { return }
+                rootView.viewport.keepJobVisible(near: nil)
+            }
         }
     }
 
@@ -86,6 +104,16 @@ private struct GraphSurface: NSViewRepresentable {
 
     func updateNSView(_ host: Host, context: Context) {
         host.rootView = canvas
+    }
+}
+
+extension ActionJobLayout.Viewport {
+    mutating func scroll(with event: NSEvent, at point: CGPoint) {
+        if event.hasPreciseScrollingDeltas {
+            scroll(by: CGSize(width: event.scrollingDeltaX, height: event.scrollingDeltaY))
+        } else {
+            zoom(to: scale + event.scrollingDeltaY * 0.25, at: point)
+        }
     }
 }
 
@@ -145,20 +173,25 @@ private struct JobCanvas: View {
         }
     }
 
+    // Keep every port on the column boundary, including single jobs next to parallel groups.
+    private func columnWidth(_ column: [ActionJobLayout.Card]) -> CGFloat {
+        width + 2 * (column.map(\.inset).max() ?? 0)
+    }
+
     private var graph: some View {
-        let highlighted = hovered.map { layout.connected(to: $0) }
+        let port = hovered.map { layout.port(for: $0) }
+        let highlighted = port.map { layout.connected(to: $0) }
         return VStack(alignment: .leading, spacing: 18) {
             HStack(alignment: .top, spacing: gap) {
                 ForEach(layout.columns.enumerated(), id: \.offset) { _, column in
                     VStack(spacing: 32) {
-                        ForEach(column) { box in
-                            group(box)
-                                .onHover { hover(box.id, inside: $0) }
-                                .onDisappear { hover(box.id, inside: false) }
-                                .opacity(highlighted?.contains(box.id) == false ? 0.5 : 1)
+                        ForEach(column) { card in
+                            jobCard(card, active: port == card.port)
+                                .opacity(highlighted?.contains(card.port) == false ? 0.5 : 1)
                         }
                     }
-                    .frame(width: width)
+                    .frame(width: columnWidth(column))
+                    .alignmentGuide(.top) { _ in column.first?.inset ?? 0 }
                 }
             }
             if !layout.unmatched.isEmpty {
@@ -172,6 +205,8 @@ private struct JobCanvas: View {
                             .opacity(highlighted?.contains(id) == false ? 0.5 : 1)
                     }
                 }
+                // Vertical arrow keys follow the centers of the first column's rows.
+                .frame(width: columnWidth(layout.columns.first ?? []))
             }
         }
         .padding(.vertical, 32)
@@ -179,7 +214,7 @@ private struct JobCanvas: View {
             GeometryReader { geometry in
                 let bounds = anchors.mapValues { geometry[$0] }
                 Canvas { context, _ in
-                    drawConnections(in: &context, frames: bounds)
+                    drawConnections(in: &context, frames: bounds, hoveredPort: port)
                 }
                 .accessibilityHidden(true)
                 .allowsHitTesting(false)
@@ -203,6 +238,24 @@ private struct JobCanvas: View {
     private func hover(_ id: Target, inside: Bool) {
         if inside { hovered = id }
         else if hovered == id { hovered = nil }
+    }
+
+    private func jobCard(_ card: ActionJobLayout.Card, active: Bool) -> some View {
+        VStack(spacing: 10) {
+            ForEach(card.rows) { box in
+                group(box)
+                    .onHover { hover(box.id, inside: $0) }
+                    .onDisappear { hover(box.id, inside: false) }
+            }
+        }
+        .padding(card.inset)
+        .background {
+            if card.rows.count > 1 {
+                let shape = RoundedRectangle(cornerRadius: 10)
+                shape.fill(.quaternary.opacity(0.5))
+                shape.strokeBorder(.secondary.opacity(active ? 0.7 : 0.35))
+            }
+        }
     }
 
     @ViewBuilder private func group(_ box: ActionJobLayout.Box) -> some View {
@@ -270,9 +323,9 @@ private struct JobCanvas: View {
             VStack(alignment: .leading, spacing: 7) {
                 HStack(spacing: 6) {
                     status(job).accessibilityHidden(true)
-                    Text(job.name).font(.headline).truncationMode(job.name.contains(" / ") ? .middle : .tail)
+                    jobName(job.name).font(.headline)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                         .accessibilityLabel("\(job.name), \(job.actionStatus.title)")
-                    Spacer(minLength: 0)
                     ActionDuration(progress: job).font(.callout).foregroundStyle(.secondary).fixedSize()
                 }
                 .frame(minHeight: 20)
@@ -297,6 +350,20 @@ private struct JobCanvas: View {
         .contextMenu { ActionJobCommands(job: job, details: details) }
     }
 
+    @ViewBuilder private func jobName(_ name: String) -> some View {
+        if let separator = name.range(of: " / ", options: .backwards) {
+            ViewThatFits(in: .horizontal) {
+                Text(name)
+                HStack(spacing: 0) {
+                    Text(name[..<separator.lowerBound]).frame(minWidth: 22, alignment: .leading)
+                    Text(verbatim: "/ \(name[separator.upperBound...])").truncationMode(.middle).layoutPriority(1)
+                }
+            }
+        } else {
+            Text(name)
+        }
+    }
+
     private func jobBox<Label: View>(_ id: Target, in group: Target, selected: Bool, needs: [String],
                                      action: (() -> Void)? = nil, @ViewBuilder label: () -> Label) -> some View {
         let shape = RoundedRectangle(cornerRadius: 6)
@@ -304,7 +371,7 @@ private struct JobCanvas: View {
         let content = label()
             .padding(.horizontal, 14)
             .padding(.vertical, 13)
-            .frame(width: width, alignment: .leading)
+            .frame(maxWidth: .infinity, alignment: .leading)
             .frame(minHeight: portY * 2)
             .background {
                 shape.fill(Color(nsColor: .controlBackgroundColor))
@@ -341,23 +408,24 @@ private struct JobCanvas: View {
         .id(id)
     }
 
-    private func drawConnections(in context: inout GraphicsContext, frames: [Target: CGRect]) {
-        // Clip the strokes at card borders while keeping the ports centered on them.
-        var cards = Path()
-        cards.addRects(Array(frames.values))
-        var background = context
-        background.clip(to: cards, options: .inverse)
-        // Keep branches from different rows separate when their vertical segments overlap.
+    private func drawConnections(in context: inout GraphicsContext, frames: [Target: CGRect], hoveredPort: Target?) {
+        // Connect at the height of the first row, on the outer border of a parallel group.
+        var portFrames: [Target: CGRect] = [:]
         var lanes: [Target: CGFloat] = [:]
         for column in layout.columns {
             let spacing = min(8, (gap - 24) / CGFloat(column.count))
-            for (row, box) in column.enumerated() {
-                lanes[box.id] = (CGFloat(row) - CGFloat(column.count - 1) / 2) * spacing
+            for (row, card) in column.enumerated() {
+                portFrames[card.port] = frames[card.port]?.insetBy(dx: -card.inset, dy: 0)
+                lanes[card.port] = (CGFloat(row) - CGFloat(column.count - 1) / 2) * spacing
             }
         }
+        var cards = Path()
+        cards.addRects(Array(portFrames.values))
+        var background = context
+        background.clip(to: cards, options: .inverse)
         var routes: [Target: Int] = [:]
-        for edge in layout.edges where routes[edge.from] == nil {
-            if let from = frames[edge.from], let to = frames[edge.to], to.minX - from.maxX > width {
+        for edge in layout.connections where routes[edge.from] == nil {
+            if let from = portFrames[edge.from], let to = portFrames[edge.to], to.minX - from.maxX > width {
                 routes[edge.from] = routes.count
             }
         }
@@ -366,8 +434,8 @@ private struct JobCanvas: View {
             var lines = Path()
             var ports = Path()
             var dots = Path()
-            for edge in layout.edges where (hovered.map(edge.touches) ?? false) == active {
-                guard let from = frames[edge.from], let to = frames[edge.to] else { continue }
+            for edge in layout.connections where (hoveredPort.map(edge.touches) ?? false) == active {
+                guard let from = portFrames[edge.from], let to = portFrames[edge.to] else { continue }
                 let start = CGPoint(x: from.maxX, y: from.minY + portY)
                 let end = CGPoint(x: to.minX, y: to.minY + portY)
                 let route = routes[edge.from].map { 6 + CGFloat($0) * spacing }
@@ -435,7 +503,7 @@ extension ActionJobLayout {
         switch direction {
         case .up, .down:
             candidates = frames.compactMap { id, frame in
-                guard frame.midX == origin.midX else { return nil }
+                guard (frame.minX...frame.maxX).contains(origin.midX) else { return nil }
                 return (direction == .up ? frame.midY < origin.midY : frame.midY > origin.midY) ? id : nil
             }
         case .left: candidates = edges.compactMap { $0.to == group ? $0.from : nil }
