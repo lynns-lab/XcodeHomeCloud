@@ -416,8 +416,21 @@ private actor AuditStore {
             try Self.resolve(&orphan, in: db, cutoff: cutoff)
             guard orphan.operationID == entry.operationID || orphan.details["dispatchID"] != nil else { continue }
             for var report in group {
+                let previousMac = report.mac
+                let previousName = report.macName
                 Self.attach(&report, to: orphan)
                 try AuditEvent.update(report).execute(db)
+                guard previousMac != report.mac || previousName != report.macName else { continue }
+                // A Mac-filtered reader may already have passed the original row.
+                // Give the attribution its own recording position and stable ID.
+                var change = AuditEvent(operationID: report.operationID, occurredAt: report.occurredAt,
+                                        recordedAt: entry.recordedAt, actor: report.actor, source: report.source,
+                                        mac: report.mac, macName: report.macName, repository: report.repository,
+                                        category: "dispatch", event: "dispatch.attributed", outcome: report.outcome,
+                                        details: ["originalEvent": report.event, "originalEventID": report.eventID],
+                                        restricted: report.restricted)
+                change.details["dispatchID"] = report.details["dispatchID"]
+                try AuditEvent.insert { change }.execute(db)
             }
         }
     }
@@ -621,7 +634,7 @@ private actor AuditStore {
                     #sql("json_extract(\($0.details), '$.dispatchID')", as: String?.self).in(dispatches) || $0.operationID.in(other)
                 }
             }
-            let liveOnly = following && query.cursor == nil && bounds.since == nil && bounds.until == nil
+            let liveOnly = following && query.cursor == nil && bounds.since == nil
             if query.cursor != nil || liveOnly {
                 let anchor = following ? head : bounds.eventID
                 if !anchor.isEmpty || !following {
@@ -633,8 +646,20 @@ private actor AuditStore {
                 }
             }
             if let receipt { rows = rows.where { $0.eventID.neq(receipt) } }
-            if let since = bounds.since { rows = rows.where { $0.occurredAt.gte(since) } }
-            if let until = bounds.until { rows = rows.where { $0.occurredAt.lt(until) } }
+            if following {
+                // A bounded time range can make SQLite scan the time index and sort
+                // the entire range per poll. Unary + keeps the rowid seek available
+                // and excludes the time index for these forward reads.
+                if let since = bounds.since {
+                    rows = rows.where { #sql("+\($0.occurredAt)", as: Date.self).gte(since) }
+                }
+                if let until = bounds.until {
+                    rows = rows.where { #sql("+\($0.occurredAt)", as: Date.self).lt(until) }
+                }
+            } else {
+                if let since = bounds.since { rows = rows.where { $0.occurredAt.gte(since) } }
+                if let until = bounds.until { rows = rows.where { $0.occurredAt.lt(until) } }
+            }
             if let mac = query.mac {
                 let id = UUID(uuidString: mac)?.uuidString ?? mac
                 rows = rows.where { $0.mac.eq(id) || $0.macName.eq(mac) }
@@ -645,7 +670,14 @@ private actor AuditStore {
             }
             if let repository = query.repository { rows = rows.where { $0.repository.eq(repository) } }
             if let category = query.category { rows = rows.where { $0.category.eq(category) } }
-            if let event = query.event { rows = rows.where { $0.event.eq(event) } }
+            if let event = query.event {
+                if following && query.mac != nil && Self.pickupEvents.contains(event) {
+                    rows = rows.where {
+                        $0.event.eq(event) || ($0.event.eq("dispatch.attributed") &&
+                            #sql("json_extract(\($0.details), '$.originalEvent')", as: String?.self).eq(event))
+                    }
+                } else { rows = rows.where { $0.event.eq(event) } }
+            }
             if let operation = query.operationID { rows = rows.where { $0.operationID.eq(operation) } }
             if let dashboard = query.dashboardID {
                 rows = rows.where { #sql("coalesce(json_extract(\($0.details), '$.initiator'), \($0.actor))", as: String.self).eq(dashboard) }

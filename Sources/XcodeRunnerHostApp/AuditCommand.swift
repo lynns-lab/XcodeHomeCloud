@@ -109,7 +109,7 @@ extension HostControl {
                           "→", event.macName ?? event.mac, event.outcome, event.reason ?? "")
                 }
                 if let cursor = report.nextCursor { print("Next page: --cursor \(cursor)") }
-                if let cursor = report.resumeCursor { print("Follow: host audit tail --cursor \(cursor)") }
+                if let cursor = report.resumeCursor { print("Repeat the same filters and destination with audit tail --cursor \(cursor)") }
                 for warning in report.warnings {
                     try FileHandle.standardError.write(contentsOf: Data((warning + "\n").utf8))
                 }

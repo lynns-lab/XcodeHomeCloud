@@ -1786,6 +1786,8 @@ struct HostPairingTests {
         }
         let old = emit(0)
         let current = emit(0)
+        let deadline = AuditQuery(until: time.addingTimeInterval(3600), streamID: UUID())
+        #expect(try await page(deadline).events.isEmpty)
         var list = AuditQuery(category: "configuration", limit: 1)
         let first = try await page(list)
         #expect(first.events.map(\.eventID) == [current])
@@ -1822,6 +1824,24 @@ struct HostPairingTests {
             replay.cursor = chunk.nextCursor
         } while replay.cursor != nil
         #expect(ids == [old, current, next, late, newest])
+
+        let mac = UUID().uuidString
+        let completion = AuditEvent(actor: "manager", source: "github", mac: "manager", repository: "42",
+                                    category: "dispatch", event: "dispatch.jobCompleted", outcome: "completed",
+                                    details: ["scaleSetID": "7", "runnerRequestID": "1"])
+        host.audit.record(completion)
+        var filtered = AuditQuery(mac: mac, event: "dispatch.jobCompleted", streamID: UUID())
+        let initial = try await page(filtered)
+        filtered.cursor = initial.resumeCursor
+        let dispatch = UUID().uuidString
+        host.audit.record(AuditEvent(operationID: dispatch, actor: "manager", source: "github", mac: mac,
+                                    repository: "42", category: "dispatch", event: "dispatch.jobStarted", outcome: "running",
+                                    details: ["dispatchID": dispatch, "scaleSetID": "7", "runnerRequestID": "1", "runnerID": "8"]))
+        let correction = try await page(filtered)
+        #expect(correction.events.map(\.event) == ["dispatch.attributed"])
+        #expect(correction.events.first?.details["originalEventID"] == completion.eventID)
+        filtered.cursor = correction.resumeCursor
+        #expect(try await page(filtered).events.isEmpty)
     }
 
     @Test func auditTailStartsLiveWithoutAnAccessLoopAndRechecksPermissions() async throws {

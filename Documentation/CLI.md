@@ -61,6 +61,8 @@ xcode-runner host audit tail --category runner --fields event,occurredAt,details
 
 By default, `tail` starts with new records. Pass `--since` to replay matching history and keep following. The manager orders records by arrival, so an older observation can arrive after a new one. Time filters still apply to the observation time. With `--until`, the command exits once the manager has reached that time and the matching backlog has been delivered.
 
+If the manager identifies the Mac for an earlier GitHub start or completion, it records a separate `dispatch.attributed` event with `details.originalEventID` and `details.originalEvent`. A Mac-filtered stream also returns that correction when filtering for the original start or completion. Follow the link to update the original observation without counting another job.
+
 Save the last complete JSON line before interrupting with Control-C. Each line includes `schemaVersion`, `eventID` and `resumeCursor`, even with `--fields`. Keep standard error separate for gap diagnostics. Continue with the same filters and `--cursor`. The cursor retains the original time bounds. Use `eventID` to recognize a replay if the consumer stopped before saving its cursor.
 
 ```sh
