@@ -53,8 +53,8 @@ import XcodeRunnerHostSupport
         record("workerObserved", "running", details: ["startupMS": milliseconds(received, now)])
     }
 
-    func listenerStopped() {
-        exitedAt = ProcessInfo.processInfo.systemUptime
+    func listenerStopped(at time: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        exitedAt = time
     }
 
     func ended(failed: Bool, withdrawn: Bool, cancelled: Bool) {
@@ -62,7 +62,7 @@ import XcodeRunnerHostSupport
         exitedAt = now
         var details = ["elapsedMS": milliseconds(received, now), "workerObserved": String(workerAt != nil)]
         details["listenerMS"] = launchedAt.map { milliseconds($0, now) }
-        details["executionMS"] = workerAt.map { milliseconds($0, now) }
+        if let workerAt, workerAt <= now { details["executionMS"] = milliseconds(workerAt, now) }
         details["exitStatus"] = exitStatus.map(String.init)
         details["signal"] = signal.map(String.init)
         details["guestStatus"] = guestStatus.map(String.init)
@@ -79,7 +79,8 @@ import XcodeRunnerHostSupport
         } else if workerAt == nil { result = ("unknown", "workerNotObserved") }
         else if exitStatus == nil && guestStatus == nil { result = ("unknown", "listenerStatusMissing") }
         else { result = ("finished", nil) }
-        record("listenerExit", result.0, reason: result.1, details: details)
+        let occurredAt = Date.now.addingTimeInterval(now - ProcessInfo.processInfo.systemUptime)
+        record("listenerExit", result.0, reason: result.1, details: details, occurredAt: occurredAt)
     }
 
     func cleanedUp() {
@@ -90,12 +91,13 @@ import XcodeRunnerHostSupport
                reason: cleanupFailed ? "cleanupFailed" : nil, details: details)
     }
 
-    private func record(_ stage: String, _ outcome: String, reason: String? = nil, details: [String: String] = [:]) {
+    private func record(_ stage: String, _ outcome: String, reason: String? = nil, details: [String: String] = [:],
+                        occurredAt: Date = .now) {
         sequence += 1
         var values = fields.merging(details) { _, new in new }
         values["stage"] = stage
         values["sequence"] = String(sequence)
-        let observation = AuditObservation(operation: dispatch, name: "runner." + stage, outcome: outcome, source: source,
+        let observation = AuditObservation(operation: dispatch, occurredAt: occurredAt, name: "runner." + stage, outcome: outcome, source: source,
                                            details: values, reason: reason, repository: repository)
         if let manager {
             do { try installation.auditQueue.enqueue(observation, for: manager) }

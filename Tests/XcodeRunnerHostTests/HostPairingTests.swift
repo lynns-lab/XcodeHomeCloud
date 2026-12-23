@@ -1639,7 +1639,9 @@ struct HostPairingTests {
         var channel: [Int32] = [-1, -1]
         try #require(socketpair(AF_UNIX, SOCK_DGRAM, 0, &channel) == 0)
         defer { for fd in channel { close(fd) } }
-        ListenerReport.signaled(9).send(to: channel[1])
+        let stopped = ProcessInfo.processInfo.systemUptime
+        ListenerReport.signaled(9).send(to: channel[1], at: stopped)
+        try await Task.sleep(for: .milliseconds(20))
         ListenerReport.cleanupFailed.send(to: channel[1])
         ListenerReport.read(from: channel[0], into: audit)
         audit.ended(failed: true, withdrawn: false, cancelled: false)
@@ -1656,6 +1658,10 @@ struct HostPairingTests {
         #expect(trace.events.first { $0.event == "runner.listenerExit" }?.details["signal"] == "9")
         #expect(trace.events.allSatisfy { $0.mac == id.uuidString })
         #expect(trace.events.suffix(2).map(\.reason) == ["startupFailed", "cleanupFailed"])
+        let exit = try #require(trace.events.first { $0.event == "runner.listenerExit" })
+        #expect(exit.occurredAt <= (trace.events.last?.occurredAt ?? .distantPast))
+        let cleanup = try #require(trace.events.last?.details["cleanupMS"].flatMap(Int.init))
+        #expect(cleanup >= 19)
         let blocked = restored.hostRoot.appending(path: "PendingAudit/" + id.uuidString)
         try FileManager.default.removeItem(at: blocked)
         try Data().write(to: blocked)

@@ -271,20 +271,30 @@ enum ListenerReport: Equatable {
     case signaled(Int32)
     case cleanupFailed
 
-    func send(to descriptor: Int32) {
-        var value: Int32 = switch self {
+    // Both processes read uptime on the same Mac. The parent can drain this
+    // datagram after cleanup without charging time spent releasing locks to the job.
+    private struct Message {
+        var uptime: TimeInterval
+        var value: Int64
+    }
+
+    func send(to descriptor: Int32, at time: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        let value: Int32 = switch self {
         case .exited(let code): code
         case .signaled(let signal): -signal
         case .cleanupFailed: .max
         }
-        _ = Darwin.send(descriptor, &value, MemoryLayout<Int32>.size, MSG_DONTWAIT)
+        var message = Message(uptime: time, value: Int64(value))
+        _ = Darwin.send(descriptor, &message, MemoryLayout<Message>.size, MSG_DONTWAIT)
     }
 
     @MainActor static func read(from descriptor: Int32, into audit: RunnerAudit) {
-        var value: Int32 = 0
-        while recv(descriptor, &value, MemoryLayout<Int32>.size, MSG_DONTWAIT) == MemoryLayout<Int32>.size {
-            if value == .max { audit.cleanupFailed = true }
-            else if value < 0, value != .min { audit.signal = -value }
+        var message = Message(uptime: 0, value: 0)
+        while recv(descriptor, &message, MemoryLayout<Message>.size, MSG_DONTWAIT) == MemoryLayout<Message>.size {
+            guard let value = Int32(exactly: message.value) else { continue }
+            if value == .max { audit.cleanupFailed = true; continue }
+            audit.listenerStopped(at: message.uptime)
+            if value < 0, value != .min { audit.signal = -value }
             else { audit.exitStatus = value }
         }
     }
