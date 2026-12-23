@@ -51,11 +51,7 @@ struct ReleaseSigning: Sendable {
             if let alias = request.secret {
                 let claims = try await Self.proof(for: alias, send: send, receive: receive)
                 let options = try await host.releaseKeys.shared(repo, alias: alias)
-                guard let access = options.first(where: {
-                    $0.grant.user.map { String($0.id) } == claims.actor_id && $0.grant.environment == claims.environment
-                        && "refs/heads/" + $0.grant.branch == claims.ref
-                        && "\(repo.fullName)/.github/workflows/\($0.grant.workflow)@\(claims.ref)" == claims.workflow_ref
-                }) else { throw HostLinkError.rejected }
+                guard let access = options.first(where: { $0.grant.matchesJob(claims) }) else { throw HostLinkError.rejected }
                 try await host.github.checkSigningRun(claims, repository: repo, runner: runner, policy: access.policy,
                                                       grant: access.grant, verified: audit.verified)
                 let value = try await host.releaseKeys.value(for: access)

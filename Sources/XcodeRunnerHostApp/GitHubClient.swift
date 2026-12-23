@@ -6,6 +6,16 @@ import XcodeRunnerHostProtocol
 import XcodeRunnerHostSupport
 import XcodeRunnerVM
 
+extension KeyGrant {
+    func matchesJob(_ claims: ReleaseClaims) -> Bool {
+        let workflowRef = "\(repository.fullName)/.github/workflows/\(workflow)@\(claims.ref)"
+        return user.map { String($0.id) } == claims.actor_id
+            && claims.environment?.utf8.elementsEqual(environment.utf8) == true
+            && claims.ref.utf8.elementsEqual("refs/heads/\(branch)".utf8)
+            && claims.workflow_ref.utf8.elementsEqual(workflowRef.utf8)
+    }
+}
+
 /// An installation of the GitHub App that the signed-in person can reach.
 ///
 /// GitHub sends the account and the page with every installation. They are read where present, so that a listing
@@ -398,7 +408,14 @@ struct GitHubClient: Sendable {
         return repo.default_branch
     }
 
-    func dispatch(_ grant: KeyGrant, requestID: UUID, accessToken: String) async throws -> AuthorizationRun {
+    func dispatch(_ grant: KeyGrant, owner: Int, requestID: UUID, accessToken: String) async throws -> AuthorizationRun {
+        struct Repository: Decodable {
+            struct Owner: Decodable { let id: Int }
+            let owner: Owner
+            let id: Int
+            let full_name, default_branch, visibility: String
+            let `private`: Bool
+        }
         struct Branch: Decodable {
             struct Commit: Decodable { let sha: String }
             let name: String
@@ -408,11 +425,16 @@ struct GitHubClient: Sendable {
         struct Receipt: Decodable { let workflow_run_id: Int64 }
         let root = "repositories/\(grant.repository.id)"
         let fresh = URLRequest.CachePolicy.reloadIgnoringLocalAndRemoteCacheData
-        guard try await workflowBranch(repository: grant.repository.id, accessToken: accessToken) == grant.branch else {
+        let repo: Repository = try await api(path: root, accessToken: accessToken, cachePolicy: fresh)
+        guard repo.id == grant.repository.id, repo.owner.id == owner, repo.full_name == grant.repository.fullName,
+              repo.private == grant.repository.isPrivate, repo.visibility == grant.repository.visibility else {
+            throw HostSettingsError("The repository owner, name or visibility changed. Refresh your GitHub repositories.")
+        }
+        guard repo.default_branch.utf8.elementsEqual(grant.branch.utf8) else {
             throw HostSettingsError("Choose the default branch for the authorization workflow.")
         }
         let branch: Branch = try await api(path: "\(root)/branches/\(grant.branch)", accessToken: accessToken, cachePolicy: fresh)
-        guard branch.name == grant.branch, branch.protected else {
+        guard branch.name.utf8.elementsEqual(grant.branch.utf8), branch.protected else {
             throw HostSettingsError("Protect the default branch before authorizing this key.")
         }
         let url = URL(string: "https://api.github.com/")!.appending(path: "\(root)/actions/workflows/\(grant.workflow)/dispatches")
@@ -473,20 +495,20 @@ struct GitHubClient: Sendable {
         let reference = "\(repository.fullName)/\(workflow)@\(claims.ref)"
         guard claims.repository_id == String(repository.id), claims.repository == repository.fullName,
               claims.repository_owner_id == String(owner), claims.repository_visibility == repository.visibility,
-              claims.runner_environment == "self-hosted", claims.environment == (grant?.environment ?? "release-signing"),
-              claims.workflow_ref.utf8.elementsEqual(reference.utf8),
+              claims.runner_environment == "self-hosted",
               claims.job_workflow_ref?.utf8.elementsEqual(reference.utf8) != false,
               claims.sha == claims.workflow_sha,
               let runID = claims.run_id.flatMap(Int64.init), let attempt = claims.run_attempt.flatMap(Int.init) else { throw denied }
         if let grant {
-            guard grant.repository == repository, claims.ref.utf8.elementsEqual("refs/heads/\(grant.branch)".utf8),
-                  claims.actor_id == grant.user.map({ String($0.id) }) else { throw denied }
+            guard grant.repository == repository, grant.matchesJob(claims) else { throw denied }
             if let expected {
                 guard expected.id == runID, expected.sha == claims.sha, attempt == 1, claims.event_name == "workflow_dispatch"
                 else { throw denied }
             } else {
                 guard grant.operation == .secret, ["workflow_dispatch", "push"].contains(claims.event_name) else { throw denied }
             }
+        } else {
+            guard claims.environment == "release-signing", claims.workflow_ref.utf8.elementsEqual(reference.utf8) else { throw denied }
         }
         let root = "repositories/\(repository.id)"
         let path = "\(root)/actions/runs/\(runID)"
@@ -747,7 +769,7 @@ struct GitHubClient: Sendable {
         let path = "repositories/\(env.id)"
         let branch: Branch = try await api(path: path + "/branches/" + env.branch, accessToken: accessToken,
                                            cachePolicy: .reloadIgnoringLocalCacheData)
-        guard branch.name == env.branch, branch.commit.sha.count == 40, branch.commit.sha.allSatisfy(\.isHexDigit) else {
+        guard branch.name.utf8.elementsEqual(env.branch.utf8), branch.commit.sha.count == 40, branch.commit.sha.allSatisfy(\.isHexDigit) else {
             throw HostSettingsError("GitHub returned a different release branch or commit.")
         }
         return branch.commit.sha

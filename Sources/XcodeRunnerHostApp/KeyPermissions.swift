@@ -166,14 +166,19 @@ private struct GrantEditor: View {
             }
         }
         .padding().frame(width: 480, height: 470).disabled(model.keychain.saving)
-        .onChange(of: repositoryID) { operation = operations.first }
-        .onChange(of: operation) {
-            guard let operation, let repo else { return }
-            let rule = KeyGrant(operation, repository: repo)
-            workflow = rule.workflow
-            environment = rule.environment
-            branch = rule.branch
+        .onChange(of: repositoryID) {
+            if !operations.contains(where: { $0 == operation }) { operation = operations.first }
+            loadDefaults()
         }
+        .onChange(of: operation) { loadDefaults() }
+    }
+
+    private func loadDefaults() {
+        guard let operation, let repo else { return }
+        let rule = KeyGrant(operation, repository: repo)
+        workflow = rule.workflow
+        environment = rule.environment
+        branch = rule.branch
     }
 
     private func save() {

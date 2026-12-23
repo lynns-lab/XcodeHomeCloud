@@ -34,11 +34,14 @@ struct LocalDistributionService: DistributionService {
         _ = try await current()
         let branch = try await host.github.workflowBranch(repository: env.id)
         let access = try await current(branch)
-        let job = try await host.keyJobs.begin(access, on: host, dashboard: dashboard)
+        @MainActor @Sendable func validate() async throws {
+            guard try await current(branch) == access else { throw HostSettingsError("Key permissions changed.") }
+        }
+        let job = try await host.keyJobs.begin(access, on: host, dashboard: dashboard, validate: validate)
         defer { host.keyJobs.finish(job, on: host) }
         let store = try await host.releaseKeys.store(for: env, access: access) {
             try await host.keyJobs.check(job)
-            guard try await current(branch) == access else { throw HostSettingsError("Key permissions changed.") }
+            try await validate()
         }
         let result = try await perform(store)
         job.success = succeeded(result)

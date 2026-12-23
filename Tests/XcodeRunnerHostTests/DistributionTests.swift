@@ -77,7 +77,11 @@ struct DistributionTests {
         var refuse = false
         var observeProgress: (() -> Void)?
         var archive: ((ArchivePlan, URL) async throws -> String)?
-        func latest(_ environment: SigningEnvironment, dashboard: UUID) async throws -> Int { 2 }
+        var onRead: (() -> Void)?
+        func latest(_ environment: SigningEnvironment, dashboard: UUID) async throws -> Int {
+            onRead?()
+            return 2
+        }
         func build(_ plan: ArchivePlan, to file: URL,
                    progress: @escaping @MainActor @Sendable (ArchiveProgress) throws -> Void) async throws -> String {
             builds += 1
@@ -526,12 +530,13 @@ struct DistributionTests {
         let plan = try #require(offer.plan)
         #expect(activities.started == 0 && host.activities.started == 0)
 
-        host.commit = "changed"
+        service.onRead = { host.commit = "changed" }
         await #expect(throws: HostSettingsError.self) {
             try await dashboard.distribution(.start(plan), on: mac, beginActivity: activities.begin)
         }
         #expect(activities.started == 1 && activities.active == 0)
         #expect(host.activities.started == 1 && host.activities.active == 0)
+        service.onRead = nil
         host.commit = plan.commit
         _ = try await dashboard.distribution(.start(plan), on: mac, beginActivity: activities.begin)
         let settings = try #require(dashboard.settings(of: mac.id))
@@ -1296,6 +1301,11 @@ struct DistributionTests {
         try await allow(.export)
         let allowed = try await keys.access(target, upload: true, repository: repo, actor: 42)
         #expect(allowed.keys.count == 2)
+        var upload = allowed.grant
+        var export = try #require(allowed.keys.last?.permissions.last)
+        upload.workflow = "caf\u{e9}.yml"
+        export.workflow = "cafe\u{301}.yml"
+        #expect(!upload.sameJob(as: export))
         await #expect(throws: CancellationError.self) {
             try await keys.store(for: target, access: allowed) { throw CancellationError() }
         }

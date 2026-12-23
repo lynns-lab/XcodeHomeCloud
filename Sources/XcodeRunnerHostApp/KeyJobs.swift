@@ -97,7 +97,8 @@ final class KeyJobs {
         job.failure = CancellationError()
     }
 
-    func begin(_ access: KeyAccess, on host: HostSettingsModel, dashboard: UUID?) async throws -> Job {
+    func begin(_ access: KeyAccess, on host: HostSettingsModel, dashboard: UUID?,
+               validate: @MainActor () async throws -> Void) async throws -> Job {
         let job = Job(access, dashboard: dashboard)
         let id = job.status.id
         jobs[id] = job
@@ -118,6 +119,7 @@ final class KeyJobs {
                     throw HostSettingsError("Authorization timed out or the manager stopped. Retry the request.")
                 }
                 if !job.claimed && nextPoll <= Date() {
+                    try await validate()
                     let state = try await host.github.authorizationState(receipt, repository: grant.repository)
                     if state == "completed" { throw HostSettingsError("The authorization workflow ended. Check its run on GitHub.") }
                     if state == "waiting" { job.status.state = "Waiting for approval on GitHub" }
@@ -125,6 +127,7 @@ final class KeyJobs {
                 }
                 try await Task.sleep(for: .milliseconds(250))
             }
+            try await validate()
             return job
         } catch let failure {
             finish(job, on: host)

@@ -471,6 +471,14 @@ package final class DistributionManager {
         }
     }
 
+    private func verifySource(_ plan: ArchivePlan, dashboard: UUID, settings: any DistributionHost) async throws {
+        guard try await settings.releaseCommit(plan.environment) == plan.commit else {
+            throw HostSettingsError("The branch moved. Refresh the commit and review it again.")
+        }
+        try Task.checkCancellation()
+        try authorize(plan.environment, operatorID: dashboard, settings: settings)
+    }
+
     package func answer(_ request: DistributionRequest, from id: UUID, settings: any DistributionHost) async throws -> DistributionReport {
         if let readFailure { throw HostSettingsError(readFailure) }
         try requireDashboard(id, settings: settings)
@@ -491,6 +499,8 @@ package final class DistributionManager {
             let env = try ledger.environment(repository)
             try authorize(env, operatorID: id, settings: settings)
             let commit = try await settings.releaseCommit(env)
+            try Task.checkCancellation()
+            try authorize(env, operatorID: id, settings: settings)
             let latest = try await service.latest(env, dashboard: id)
             try Task.checkCancellation()
             try authorize(env, operatorID: id, settings: settings)
@@ -518,11 +528,9 @@ package final class DistributionManager {
             starting[requestID] = (plan.id, id)
             defer { starting[requestID] = nil }
             try await begin(settings: settings, dashboard: id) {
-                guard try await settings.releaseCommit(plan.environment) == plan.commit else {
-                    throw HostSettingsError("The branch moved. Refresh the commit and review it again.")
-                }
+                try await verifySource(plan, dashboard: id, settings: settings)
                 let latest = try await service.latest(plan.environment, dashboard: id)
-                try authorize(plan.environment, operatorID: id, settings: settings)
+                try await verifySource(plan, dashboard: id, settings: settings)
                 guard try ledger.nextNumber(for: plan.environment, latest: latest) == plan.number else {
                     throw HostSettingsError("The build number changed. Refresh the archive plan.")
                 }

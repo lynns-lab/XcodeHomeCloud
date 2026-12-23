@@ -78,12 +78,12 @@ package struct KeyGrant: Codable, Equatable, Identifiable, Sendable {
 
     package func matches(_ target: SigningEnvironment) -> Bool {
         repository.id == target.id && repository.fullName == target.repository && app == target.appID
-            && team == target.teamID && bundle == target.bundleID && source == target.branch
+            && team == target.teamID && bundle == target.bundleID && source?.utf8.elementsEqual(target.branch.utf8) == true
     }
 
     func sameJob(as other: Self) -> Bool {
-        repository == other.repository && user?.id == other.user?.id && workflow == other.workflow
-            && environment == other.environment && branch == other.branch
+        repository == other.repository && user?.id == other.user?.id && workflow.utf8.elementsEqual(other.workflow.utf8)
+            && environment.utf8.elementsEqual(other.environment.utf8) && branch.utf8.elementsEqual(other.branch.utf8)
     }
 }
 
@@ -116,7 +116,7 @@ package struct KeyAccess: Equatable, Sendable {
         }
         return key.permissions.compactMap { grant in
             guard grant.operation == operation, grant.matches(environment), grant.repository == repository,
-                  grant.user?.id == actor, workflowBranch == nil || workflowBranch == grant.branch else { return nil }
+                  grant.user?.id == actor, workflowBranch?.utf8.elementsEqual(grant.branch.utf8) != false else { return nil }
             return KeyAccess(keys: [key], grant: grant)
         }
     }
@@ -164,8 +164,8 @@ extension ReleaseKeychain {
         guard let localStore else { throw HostSettingsError("Local Manager Keychain is unavailable.") }
         let data = try JSONEncoder().encode(entries)
         try localStore.write(data)
-        guard try localStore.read() == data else { throw HostSettingsError("Could not verify local keys. Refresh and retry.") }
         generation = UUID()
+        guard try localStore.read() == data else { throw HostSettingsError("Could not verify local keys. Refresh and retry.") }
     }
 
     private func allEntries() throws -> [Entry] { try registry().entries + localKeys() }

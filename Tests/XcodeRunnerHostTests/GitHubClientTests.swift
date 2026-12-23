@@ -1764,7 +1764,8 @@ struct GitHubClientTests {
         grant.user = user
         let id = UUID()
         let transport = GitHubTestTransport([
-            .init(path: "/repositories/12", body: #"{"default_branch":"main"}"#),
+            .init(path: "/repositories/12", body: #"{"id":12,"owner":{"id":42},"full_name":"owner/repo","default_branch":"main","private":false,"visibility":"public"}"#),
+            .init(path: "/repositories/12", body: #"{"id":12,"owner":{"id":42},"full_name":"owner/repo","default_branch":"main","private":true,"visibility":"private"}"#),
             .init(path: "/repositories/12/branches/main", body: #"{"name":"main","protected":true,"commit":{"sha":"abc"}}"#),
             .init(path: "/repositories/12/actions/workflows/testflight-read.yml/dispatches", body: #"{"workflow_run_id":8}"#),
             .init(path: "/repositories/12", body: #"{"id":12,"owner":{"id":42},"full_name":"owner/repo","default_branch":"main","visibility":"private"}"#),
@@ -1776,7 +1777,11 @@ struct GitHubClientTests {
             .init(path: "/repositories/12/actions/runs/8/attempts/1/jobs", body: #"{"jobs":[{"runner_id":27,"status":"in_progress"}]}"#)
         ])
         let client = await transport.client
-        let receipt = try await client.dispatch(grant, requestID: id, accessToken: "test")
+        await #expect(throws: HostSettingsError.self) {
+            try await client.dispatch(grant, owner: 42, requestID: id, accessToken: "test")
+        }
+        #expect(await transport.requests.map(\.httpMethod) == ["GET"])
+        let receipt = try await client.dispatch(grant, owner: 42, requestID: id, accessToken: "test")
         let post = try #require(await transport.requests.last)
         #expect(post.httpMethod == "POST")
         let body = try JSONSerialization.jsonObject(with: #require(post.httpBody)) as? [String: Any]

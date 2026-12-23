@@ -103,7 +103,10 @@ extension HostSettingsModel {
                         throw HostSettingsError("Allow Test Signing for the connected account.")
                     }
                     let job = try await keyJobs.begin(KeyAccess(key: key, test: grant), on: self,
-                                                      dashboard: dashboard ?? management.hostID)
+                                                      dashboard: dashboard ?? management.hostID) {
+                        let current = try await self.releaseKeys.answer(.list) { try checkAccess(); return [] }
+                        guard self.github.account?.id == actor, current.keys.contains(key) else { throw HostLinkError.rejected }
+                    }
                     defer { keyJobs.finish(job, on: self) }
                     tested = try await releaseKeys.testIdentity(key, grant: grant) {
                         try await self.keyJobs.check(job)

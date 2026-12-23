@@ -1467,11 +1467,12 @@ extension GitHubHostSettings {
 
     func dispatch(_ grant: KeyGrant, requestID: UUID) async throws -> GitHubClient.AuthorizationRun {
         let repo = grant.repository
-        guard grant.user?.id == account?.id, try signingRepository(repo.id, publicVM: !repo.allowsNativeRunner) == repo else {
+        guard grant.user?.id == account?.id, let owner = appAccess.repositoryOwnerIDs[repo.id],
+              try signingRepository(repo.id, publicVM: !repo.allowsNativeRunner) == repo else {
             throw GitHubError.authenticationChanged
         }
         return try await authorize(repo.id, scope: repo.allowsNativeRunner ? .privateRunners : .publicRunners, accepting: false) { token in
-            try await client.dispatch(grant, requestID: requestID, accessToken: token)
+            try await client.dispatch(grant, owner: owner, requestID: requestID, accessToken: token)
         }
     }
 
