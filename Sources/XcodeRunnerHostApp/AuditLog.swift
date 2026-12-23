@@ -416,11 +416,10 @@ private actor AuditStore {
             try Self.resolve(&orphan, in: db, cutoff: cutoff)
             guard orphan.operationID == entry.operationID || orphan.details["dispatchID"] != nil else { continue }
             for var report in group {
-                let previousMac = report.mac
-                let previousName = report.macName
+                let previousDispatch = report.details["dispatchID"]
                 Self.attach(&report, to: orphan)
                 try AuditEvent.update(report).execute(db)
-                guard previousMac != report.mac || previousName != report.macName else { continue }
+                guard previousDispatch == nil, report.details["dispatchID"] != nil else { continue }
                 // A Mac-filtered reader may already have passed the original row.
                 // Give the attribution its own recording position and stable ID.
                 var change = AuditEvent(operationID: report.operationID, occurredAt: report.occurredAt,
@@ -646,7 +645,7 @@ private actor AuditStore {
                 }
             }
             if let receipt { rows = rows.where { $0.eventID.neq(receipt) } }
-            if following {
+            if following && !(bounds.resumeID ?? "").isEmpty {
                 // A bounded time range can make SQLite scan the time index and sort
                 // the entire range per poll. Unary + keeps the rowid seek available
                 // and excludes the time index for these forward reads.
@@ -673,8 +672,10 @@ private actor AuditStore {
             if let event = query.event {
                 if following && query.mac != nil && Self.pickupEvents.contains(event) {
                     rows = rows.where {
-                        $0.event.eq(event) || ($0.event.eq("dispatch.attributed") &&
-                            #sql("json_extract(\($0.details), '$.originalEvent')", as: String?.self).eq(event))
+                        #sql("""
+                            CASE WHEN \($0.event) = 'dispatch.attributed'
+                            THEN json_extract(\($0.details), '$.originalEvent') ELSE \($0.event) END
+                            """, as: String.self).eq(event)
                     }
                 } else { rows = rows.where { $0.event.eq(event) } }
             }
