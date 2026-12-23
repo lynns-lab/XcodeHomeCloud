@@ -206,7 +206,7 @@ private struct GrantEditor: View {
         .padding().frame(width: 480, height: 470).disabled(model.keychain.saving)
         .onChange(of: repositoryID) {
             operation = operations.count == 1 ? operations.first : nil
-            login = model.github?.accountLogin ?? ""
+            login = ""
             loadDefaults()
         }
         .onChange(of: operation) { loadDefaults() }

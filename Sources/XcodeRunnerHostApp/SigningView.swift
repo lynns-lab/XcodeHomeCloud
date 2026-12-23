@@ -305,6 +305,9 @@ struct DistributionReview: View {
                 }
             } else if case .testFlight(let target, let branch, _, _) = access.destination {
                 LabeledContent("App", value: target.bundleID)
+                LabeledContent("App Store Connect ID", value: target.appID)
+                LabeledContent("Team ID", value: target.teamID)
+                LabeledContent("Release source branch", value: target.branch)
                 LabeledContent("Workflow branch", value: branch)
                 Text("Protect this branch on GitHub before running the workflows.")
             }

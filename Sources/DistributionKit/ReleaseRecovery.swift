@@ -132,27 +132,26 @@ struct CloudReleases: Codable, Sendable {
             }
         }
         for id in required.sorted() {
-            guard certificates[id] == nil else { continue }
-            problems[id] = nil
+            guard certificates[id] == nil || problems[id] != nil else { continue }
             do {
                 guard let transfer else {
                     throw HostSettingsError("Install this identity on the coordinator, then choose Update Signing Identities in iCloud Keychain.")
                 }
                 certificates[id] = try transfer(id)
+                problems[id] = nil
             } catch {
-                let message = "Identity \(id.suffix(12)) is missing from iCloud Keychain. \(error.localizedDescription)"
-                if registered.contains(id) { problems[id] = message }
+                let message = "Could not prepare identity \(id.suffix(12)) in iCloud Keychain. \(error.localizedDescription)"
+                problems[id] = message
                 for (team, identity) in preferred where identity.id == id { problems[team] = message }
             }
         }
-        for (team, identity) in preferred where certificates[identity.id] != nil {
+        for (team, identity) in preferred where certificates[identity.id] != nil && problems[identity.id] == nil {
             automatic[team] = identity.id
-            problems[identity.id] = nil
         }
         let retained = registered.union(automatic.values)
         certificates = certificates.filter { retained.contains($0.key) }
         problems = problems.filter { id, _ in
-            teams.contains(id) || automatic.values.contains(id) || (registered.contains(id) && certificates[id] == nil)
+            teams.contains(id) || retained.contains(id)
         }
     }
 }

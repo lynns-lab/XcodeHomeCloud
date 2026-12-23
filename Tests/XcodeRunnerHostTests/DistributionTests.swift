@@ -2007,9 +2007,23 @@ struct DistributionTests {
         let restored = try received()
         #expect(restored.certificates["new"] != nil)
         #expect(restored.automatic["TEAM"] == "old")
+        let entry = try #require(restored.entries.first)
+        #expect(entry.preparedIdentity(team: "TEAM", fingerprint: "old", cloud: restored) == nil)
         #expect(restored.preparedIdentity(for: "TEAM", fingerprint: "new") == nil)
         #expect(restored.entries.first?.key.signing?.identity == restored.entries.last?.key.id)
         #expect(restored.problems["old"] != nil)
+        let repo = GitHubRepository(id: 1, fullName: "owner/App", isPrivate: false, visibility: "public")
+        let user = SigningUser(id: 7, login: "owner", type: "User")
+        let savedIdentity = try #require(restored.entries.last?.key)
+        let access = DistributionAccess(repository: repo, account: user, destination: .release(
+            identity: .existing(id: savedIdentity.id, revision: savedIdentity.revision),
+            api: .existing(id: entry.key.id, revision: entry.key.revision)))
+        await #expect(throws: HostSettingsError.self) {
+            try await registry.answer(.allowDistribution(access), resolve: { _ in user }) { [repo] }
+        }
+        let after = try received()
+        #expect(after.problems["old"] != nil)
+        #expect(after.entries.allSatisfy { $0.key.permissions.isEmpty })
     }
 
     @Test func failedCloudActivationLeavesTheOriginalRegistryAvailable() async throws {

@@ -184,7 +184,6 @@ private struct RepositoryDistributionView: View {
                     }
                 }
                 Section("GitHub Actions") {
-                    LabeledContent("Connected account", value: "@\(environment.login)")
                     WorkflowCheck(coordinator: model.coordinator, repository: repository,
                                   files: [KeyGrant(.sign, repository: repository).workflow], branch: nil)
                 }
@@ -192,7 +191,7 @@ private struct RepositoryDistributionView: View {
         }
         .formStyle(.grouped)
         .sheet(isPresented: $setup, onDismiss: { environment.preferredKey = nil }) {
-            ReleaseSetup(model: model, repository: repository, login: environment.login, keys: keys, preferred: preferred)
+            ReleaseSetup(model: model, repository: repository, keys: keys, preferred: preferred)
         }
         .onChange(of: model.coordinator.canAdminister) { if !model.coordinator.canAdminister { setup = false } }
     }
@@ -254,7 +253,8 @@ private struct ReleaseSelection: Identifiable {
 private struct ReleaseSetup: View {
     let model: OverviewModel
     let repository: GitHubRepository
-    @State var login: String
+    @State private var useConnectedAccount = true
+    @State private var login = ""
     let keys: [ReleaseKey]
     let preferred: ReleaseKey?
     @State private var identity: ReleaseSelection?
@@ -283,7 +283,13 @@ private struct ReleaseSetup: View {
                                        identityName: identity?.name, apiName: api?.name)
                 } else if accountStep {
                     Section("Who can run this release?") {
-                        TextField("GitHub username", text: $login, prompt: Text("username"))
+                        Picker("GitHub account", selection: $useConnectedAccount) {
+                            Text("Coordinator’s connected account").tag(true)
+                            Text("Another account").tag(false)
+                        }
+                        if !useConnectedAccount {
+                            TextField("GitHub username", text: $login, prompt: Text("username"))
+                        }
                         Text("Choose a personal account. GitHub verifies who started the workflow and who reruns it.")
                     }
                     Section("Release") {
@@ -316,7 +322,7 @@ private struct ReleaseSetup: View {
                     Button("Allow Distribution") { save(review) }.keyboardShortcut(.defaultAction)
                 } else if accountStep {
                     Button("Review Permissions") { prepare() }.keyboardShortcut(.defaultAction)
-                        .disabled(login.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        .disabled(!useConnectedAccount && login.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 } else {
                     Button("Choose Account") { accountStep = true }.keyboardShortcut(.defaultAction)
                         .disabled(identity == nil || api == nil || conflictingIdentity)
@@ -349,7 +355,7 @@ private struct ReleaseSetup: View {
         Task {
             defer { loading = false }
             do {
-                let report = try await model.coordinator.releaseKeys(.lookupAccount(login))
+                let report = try await model.coordinator.releaseKeys(useConnectedAccount ? .connectedAccount : .lookupAccount(login))
                 guard let account = report.account else { throw HostSettingsError("Could not verify the GitHub account.") }
                 review = DistributionAccess(repository: repository, account: account,
                                             destination: .release(identity: identity.selection, api: api.selection))

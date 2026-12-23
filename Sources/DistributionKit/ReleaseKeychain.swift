@@ -206,6 +206,7 @@ package enum ReleaseKeyRequest: Codable, Sendable {
     case list
     case workflowBranch(GitHubRepository, includeAccount: Bool = false)
     case lookupAccount(String)
+    case connectedAccount
     case checkWorkflows(GitHubRepository, files: [String], branch: String?)
     case allowDistribution(DistributionAccess)
     case grant(UUID, UUID, KeyGrant, login: String)
@@ -252,6 +253,13 @@ package actor ReleaseKeychain {
         // Only local registries store this here. Cloud enrollment moves it
         // into the existing shared certificate collection.
         var localIdentity: LocalIdentity?
+
+        func preparedIdentity(team: String, fingerprint: String, cloud: CloudReleases?) -> ReleaseIdentity? {
+            if let cloud, key.localOnly != true {
+                return cloud.preparedIdentity(for: team, fingerprint: fingerprint)
+            }
+            return localIdentity?.fingerprint == fingerprint ? localIdentity?.archive : nil
+        }
 
         init(key: ReleaseKey, privateKey: Data? = nil, localIdentity: LocalIdentity? = nil) {
             self.key = key
@@ -342,7 +350,7 @@ package actor ReleaseKeychain {
         }
 
         switch request {
-        case .list, .workflowBranch, .identities, .checkWorkflows:
+        case .list, .workflowBranch, .identities, .checkWorkflows, .connectedAccount:
             _ = try await authorize()
             return ReleaseKeyReport(keys: entries.map(\.key), sync: current.cloud?.summary)
         case .lookupAccount(let login):
@@ -385,8 +393,8 @@ package actor ReleaseKeychain {
                 if pin == nil {
                     entries[api].key.signing = AutomaticSigning(teamID: team, identity: entries[identity].key.id)
                 }
-                let prepared = entries[api].localIdentity?.fingerprint ?? current.cloud?.automatic[team]
-                if pin == nil || prepared != selected.id {
+                let prepared = entries[api].preparedIdentity(team: team, fingerprint: selected.id, cloud: current.cloud)
+                if pin == nil || prepared == nil {
                     entries[api].key.revision = UUID()
                     prepareTeam = team
                 }
@@ -660,13 +668,7 @@ package actor ReleaseKeychain {
             throw HostSettingsError("Signing permissions changed.")
         }
         let identity = try signingIdentity(for: key, in: entries)
-        let material: ReleaseIdentity?
-        if let cloud = current.cloud, key.localOnly != true {
-            material = cloud.preparedIdentity(for: team, fingerprint: identity.id)
-        } else {
-            material = entry.localIdentity?.fingerprint == identity.id ? entry.localIdentity?.archive : nil
-        }
-        guard let archive = material else {
+        guard let archive = entry.preparedIdentity(team: team, fingerprint: identity.id, cloud: current.cloud) else {
             throw HostSettingsError("The current Developer ID is not prepared. Open Coordinator Keychain and select the identity again.")
         }
         await progress(.identity(identity.selector))

@@ -98,6 +98,8 @@ extension HostSettingsModel {
             var branchIssue: String?
             var environment: RepositoryEnvironment?
             switch request {
+            case .connectedAccount:
+                connected = try await github.connectedSigningUser()
             case .checkWorkflows(let repository, let files, let branch):
                 workflowBranch = try await github.checkWorkflows(repository: repository, files: files, branch: branch)
             case .allowDistribution(let access):

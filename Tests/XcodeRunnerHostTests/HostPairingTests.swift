@@ -6968,6 +6968,7 @@ struct HostPairingTests {
             .init(path: "/user/installations", body: #"{"installations":[{"id":10}]}"#),
             .init(path: "/user/installations/10/repositories", body: "{\"repositories\":[\(record)]}"),
             .init(path: "/user", body: #"{"id":1,"login":"RenamedOwner"}"#),
+            .init(path: "/user", body: #"{"id":1,"login":"RenamedOwner"}"#),
             .init(path: "/repositories/101", body: #"{"default_branch":"develop"}"#),
             .init(path: "/repositories/101", body: #"{"default_branch":"develop"}"#),
             .init(path: "/repositories/101", body: record),
@@ -6993,6 +6994,8 @@ struct HostPairingTests {
             })
         await host.github.restore()
         host.releaseKeys = ReleaseKeychain(store: MemorySecretStore(), localStore: MemorySecretStore())
+        let connected = try await host.manageReleaseKeys(.connectedAccount)
+        #expect(connected.account?.login == "RenamedOwner" && connected.account?.id == 1)
         let info = try await host.manageReleaseKeys(.workflowBranch(repository, includeAccount: true))
         #expect(info.account?.login == "RenamedOwner" && info.account?.id == 1)
         #expect(info.workflowBranch == "develop")

@@ -156,7 +156,7 @@ extension PairedMacs {
 extension ReleaseKeyRequest {
     func auditFields() -> (event: String, key: UUID?, repository: Int?, fields: [String: String])? {
         switch self {
-        case .list, .workflowBranch, .identities, .lookupAccount, .checkWorkflows: nil
+        case .list, .workflowBranch, .identities, .lookupAccount, .connectedAccount, .checkWorkflows: nil
         case .allowDistribution(let access):
             ("keys.allowDistribution", nil, access.repository.id, ["userID": String(access.account.id)])
         case .pin(let key, _, let identity): ("keys.selectIdentity", key, nil, ["identity": identity.uuidString])
