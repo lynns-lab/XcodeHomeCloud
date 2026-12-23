@@ -6,6 +6,9 @@ import XcodeRunnerHostProtocol
 /// A private socket inherited at launch carries one job. The helper has no service endpoint.
 @available(macOS 27, *)
 @MainActor public enum VMWorkerMain {
+    package static let cleanupFailure: Int32 = 2
+    package static let jobFailureAfterCleanup: Int32 = 3
+
     public static func run() async {
         do {
             let parent = getppid()
@@ -22,12 +25,15 @@ import XcodeRunnerHostProtocol
             if null >= 0 { close(null) }
             let cacheWire = cacheFD >= 0 && redirected ? try? VMWire(cacheFD) : nil
             let control = try VMWire(STDIN_FILENO)
+            var awaitingGuestReport = false
+            var sentResult = false
+            var cleanupFailed = false
             do {
                 let folder = try await control.receive(VMFiles.GuestFolder.self, timeout: .seconds(30))
                 let root = try folder.resolve()
                 defer { root.stopAccessingSecurityScopedResource() }
                 let image = try VMImage(root: root)
-                try await image.withGuest { wire, listener in
+                try await image.withGuest(cleanupFailed: { cleanupFailed = true }) { wire, listener in
                     guard let guest = listener.guest else { throw HostSettingsError("Missing VM preflight.") }
                     let signing = try VMWire(STDOUT_FILENO)
                     listener.onStart = {
@@ -56,6 +62,13 @@ import XcodeRunnerHostProtocol
                         }
                         relay = cache == true ? cacheWire : nil
                         try await wire.send(VMTask.run(jit: jit, cache: relay != nil))
+                        awaitingGuestReport = true
+                        // The control stream expects one response per request. Wait for
+                        // the receipt before writing a potentially immediate exit report.
+                        var forwarded = VMReport()
+                        forwarded.forwarded = true
+                        try await control.send(forwarded)
+                        guard try await control.receive(Bool.self, timeout: nil) else { return }
                     case .writeMarkers, .checkIsolation:
                         relay = nil
                         try await wire.send(task)
@@ -66,10 +79,18 @@ import XcodeRunnerHostProtocol
 
                     let result = try await wire.receive(VMReport.self, timeout: .seconds(6 * 24 * 3600))
                     try await control.send(result)
+                    sentResult = true
                 }
             } catch {
-                try await control.send(VMReport(error: String(error.localizedDescription.prefix(512))))
-                exit(1)
+                if sentResult { exit(cleanupFailure) }
+                var report = VMReport(error: String(error.localizedDescription.prefix(512)))
+                report.lostGuestReport = awaitingGuestReport
+                if cleanupFailed {
+                    try? await control.send(report)
+                    exit(cleanupFailure)
+                }
+                try? await control.send(report)
+                exit(jobFailureAfterCleanup)
             }
         } catch { exit(1) }
     }

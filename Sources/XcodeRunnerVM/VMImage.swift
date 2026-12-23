@@ -200,9 +200,12 @@ extension VZMacOSRestoreImage {
         }
     }
 
-    private func cleanup(_ directory: URL, after failure: any Error) throws -> Never {
+    private func cleanup(_ directory: URL, after failure: any Error, cleanupFailed: () -> Void = {}) throws -> Never {
         do { try files.removeItem(at: directory) }
-        catch { throw HostSettingsError("\(failure.localizedDescription) Cleanup of \(directory.path) failed: \(error.localizedDescription)") }
+        catch {
+            cleanupFailed()
+            throw HostSettingsError("\(failure.localizedDescription) Cleanup of \(directory.path) failed: \(error.localizedDescription)")
+        }
         throw failure
     }
 
@@ -219,7 +222,7 @@ extension VZMacOSRestoreImage {
     }
 
     func withGuest(
-        slot: Int = 1, cacheSource: CacheSource = .published,
+        slot: Int = 1, cacheSource: CacheSource = .published, cleanupFailed: () -> Void = {},
         perform: @MainActor (VMWire, VMListener) async throws -> Void
     ) async throws {
         let current = root.appending(path: VMGuestInfo.directoryName(slot))
@@ -257,12 +260,17 @@ extension VZMacOSRestoreImage {
                 try await perform(wire, listener)
             } catch {
                 do { if machine.canStop { try await machine.stop() } }
-                catch let stop { throw HostSettingsError("\(error.localizedDescription) Failed to stop guest: \(stop.localizedDescription)") }
+                catch let stop {
+                    cleanupFailed()
+                    throw HostSettingsError("\(error.localizedDescription) Failed to stop guest: \(stop.localizedDescription)")
+                }
                 throw error
             }
-            if machine.canStop { try await machine.stop() }
-        } catch { try cleanup(current, after: error) }
-        try files.removeItem(at: current)
+            do { if machine.canStop { try await machine.stop() } }
+            catch { cleanupFailed(); throw error }
+        } catch { try cleanup(current, after: error, cleanupFailed: cleanupFailed) }
+        do { try files.removeItem(at: current) }
+        catch { cleanupFailed(); throw error }
     }
 
     private func overlay(_ base: URL, in current: URL) throws -> DiskImage {

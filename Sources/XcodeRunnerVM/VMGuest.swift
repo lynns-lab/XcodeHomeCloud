@@ -168,8 +168,10 @@ package enum VMGuest {
                 let compiler = access == true ? await GuestCompilerCache.start() : nil
                 let measurements = GitHubBuildCache()
                 let status = try runListener(jit: jit, service: compiler?.service, measurements: measurements)
-                if status == 0 { await compiler?.bridge.finish() }
-                try await wire.send(VMReport(usage: measurements?.usage(), exitStatus: status))
+                if status.code == 0 { await compiler?.bridge.finish() }
+                var result = VMReport(usage: measurements?.usage(), exitStatus: status.code)
+                result.signaled = status.signaled
+                try await wire.send(result)
             case .writeMarkers, .checkIsolation:
                 let proxy = try VMEgress.startProxy()
                 defer { proxy.cancel() }
@@ -255,7 +257,7 @@ package enum VMGuest {
         try execute(home.appending(path: "actions-runner/bin/Runner.Listener").path, ["--version"])
     }
 
-    private static func runListener(jit: String, service: CompilerService?, measurements: GitHubBuildCache?) throws -> Int32 {
+    private static func runListener(jit: String, service: CompilerService?, measurements: GitHubBuildCache?) throws -> (code: Int32, signaled: Bool) {
         let process = Process()
         let directory = home.appending(path: "actions-runner")
         process.currentDirectoryURL = directory
@@ -297,7 +299,7 @@ package enum VMGuest {
         defer { withExtendedLifetime(service) {} }
         try process.run()
         process.waitUntilExit()
-        return process.terminationStatus
+        return (process.terminationStatus, process.terminationReason == .uncaughtSignal)
     }
 
     private static func probeCache(changed: Bool) async throws -> CompilationCacheUsage {

@@ -33,6 +33,7 @@ struct HostOptions: ParsableCommand {
     @Option(help: .hidden) var parentProcessID: Int32?
     @Option(help: .hidden) var ownershipDescriptor: Int32?
     @Option(help: .hidden) var jobSlotDescriptor: Int32?
+    @Option(help: .hidden) var listenerStatusDescriptor: Int32?
 
     /// Sends the checkout through the dashboard's pairing, which belongs to the signed app.
     @Flag(help: .hidden) var runOnHost = false
@@ -165,7 +166,7 @@ public enum RunnerHostApplication {
                     throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
                 }
                 let service = RunnerService(directory: URL(filePath: directory), parent: parent, ownership: ownership, slot: slot)
-                service.start()
+                service.start(reportingTo: options.listenerStatusDescriptor)
                 withExtendedLifetime(service) { dispatchMain() }
             }
             if options.control {
@@ -263,6 +264,45 @@ private extension Subprocess.PlatformOptions {
     }
 }
 
+// The helper exits with EXIT_FAILURE for both signals and marker release errors.
+// Preserve each observation independently on its private datagram socket.
+enum ListenerReport {
+    case launched
+    case exited(Int32)
+    case signaled(Int32)
+    case cleanupFailed
+
+    // Both processes read uptime on the same Mac. The parent can drain this
+    // datagram after cleanup without charging time spent releasing locks to the job.
+    private struct Message {
+        var uptime: TimeInterval
+        var value: Int64
+    }
+
+    func send(to descriptor: Int32, at time: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        let value: Int32 = switch self {
+        case .exited(let code): code
+        case .signaled(let signal): -signal
+        case .cleanupFailed: .max
+        case .launched: .min
+        }
+        var message = Message(uptime: time, value: Int64(value))
+        _ = Darwin.send(descriptor, &message, MemoryLayout<Message>.size, MSG_DONTWAIT)
+    }
+
+    @MainActor static func read(from descriptor: Int32, into audit: RunnerAudit) {
+        var message = Message(uptime: 0, value: 0)
+        while recv(descriptor, &message, MemoryLayout<Message>.size, MSG_DONTWAIT) == MemoryLayout<Message>.size {
+            guard let value = Int32(exactly: message.value) else { continue }
+            if value == .max { audit.cleanupFailed = true; continue }
+            if value == .min { audit.launched(at: message.uptime); continue }
+            audit.listenerStopped(at: message.uptime)
+            if value < 0 { audit.signal = -value }
+            else { audit.exitStatus = value }
+        }
+    }
+}
+
 @MainActor
 private final class RunnerService {
     private let directory: URL
@@ -280,7 +320,7 @@ private final class RunnerService {
         self.slot = slot
     }
 
-    func start() {
+    func start(reportingTo descriptor: Int32?) {
         for number in [SIGTERM, SIGINT] {
             signal(number, SIG_IGN)
             let source = DispatchSource.makeSignalSource(signal: number, queue: .main)
@@ -302,19 +342,32 @@ private final class RunnerService {
                 let serviceOptions = options
                 let directory = self.directory
                 let result = try await HostExecutionPool.withGitHubJob(slot: slot) { job in
-                    try await Subprocess.run(
+                    let result = try await Subprocess.run(
                         .path("/bin/bash"),
                         arguments: .init([directory.appending(path: "runsvc.sh").path]),
                         environment: .inherit.updating(["ACTIONS_RUNNER_SVC": "1", "XCODE_RUNNER_GITHUB_JOB": .init(job)]),
                         workingDirectory: .init(directory.path(percentEncoded: false)),
                         platformOptions: serviceOptions,
+                        input: .none,
                         output: .currentStandardOutput,
                         error: .currentStandardError
-                    ).terminationStatus
+                    ) { _ in
+                        if let descriptor { ListenerReport.launched.send(to: descriptor) }
+                    }.terminationStatus
+                    if let descriptor {
+                        switch result {
+                        case .exited(let code): ListenerReport.exited(code).send(to: descriptor)
+                        case .signaled(let signal): ListenerReport.signaled(signal).send(to: descriptor)
+                        }
+                    }
+                    return result
                 }
                 if case .exited(let code) = result { status = code }
                 print("Official runner service ended with \(result).")
             } catch {
+                if let descriptor, error is HostExecutionCleanupFailure {
+                    ListenerReport.cleanupFailed.send(to: descriptor)
+                }
                 print("Official runner service ended: \(error)")
             }
             // The service reaps this helper and cleans its group. If the service died, this helper owns cleanup.
@@ -478,15 +531,39 @@ extension NativeReport {
         }
     }
 
-    func run(withdrawn: @escaping @MainActor () -> Bool,
+    func run(audit: RunnerAudit? = nil, withdrawn: @escaping @MainActor () -> Bool,
              worker: @escaping @MainActor () throws -> Bool, observed: @escaping @MainActor () -> Void,
              launch: @escaping @MainActor @Sendable (Int32) async throws -> Void) async throws {
-        guard let reservation else { throw CancellationError() }
-        try await reservation.withDescriptor { slot in
-            try await reservation.waitUntilReady()
-            try await Self.monitor(withdrawn: withdrawn, worker: worker, observed: observed) {
-                try await launch(slot)
+        do {
+            guard let reservation else { throw CancellationError() }
+            try await reservation.withDescriptor { slot in
+                try await reservation.waitUntilReady()
+                try await Self.monitor(withdrawn: {
+                    let decision = withdrawn()
+                    if decision { audit?.withdrew() }
+                    return decision
+                }, worker: {
+                    if let audit, let descriptor = audit.statusDescriptor {
+                        ListenerReport.read(from: descriptor, into: audit)
+                    }
+                    return try worker()
+                }, observed: {
+                    audit?.workerObserved()
+                    observed()
+                }) {
+                    try await launch(slot)
+                }
             }
+            audit?.ended(failed: false, withdrawn: withdrawn(), cancelled: Task.isCancelled)
+        } catch {
+            let failure: (any Error)?
+            if let cleanup = error as? HostExecutionCleanupFailure {
+                audit?.cleanupFailed = true
+                failure = cleanup.operationError
+            } else { failure = error }
+            audit?.ended(failed: failure != nil, withdrawn: withdrawn(),
+                         cancelled: Task.isCancelled || failure is CancellationError)
+            throw error
         }
     }
 
@@ -1197,6 +1274,8 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
         let name = folder.registration.name
         let trace = GitHubJobTimeline.Context(timeline: githubTimeline, repositoryID: job.repositoryID,
                                              workload: folder.workload, listener: .init(name: name))
+        let audit = RunnerAudit(job: job, slot: slot.offer.number, workload: folder.workload.rawValue,
+                                manager: slot.manager?.id, installation: installation, settings: settings)
         let location = slot.manager?.id ?? settings.management.hostID
         @MainActor func record(_ event: GitHubJobTimeline.Event, _ outcome: GitHubJobTimeline.Outcome? = nil) {
             trace.record(event) {
@@ -1211,7 +1290,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
         var failure: NativeRunnerFolder.Failure?
         let measurements = GitHubBuildCache()
         do {
-            try await slot.run(withdrawn: { self.plan.withdrawn.contains(job.id) }, worker: {
+            try await slot.run(audit: audit, withdrawn: { self.plan.withdrawn.contains(job.id) }, worker: {
                 guard let group = self.serviceGroups[directory.name] else { return false }
                 return try Self.jobWorker(inGroup: group) != nil
             }, observed: { record(.workerObserved) }) { descriptor in
@@ -1235,7 +1314,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
                 try await self.launchJob(runtime, name: directory.name, configuration: job.jit, jobStorage: slot.jobStorage,
                                          slot: descriptor, cache: service, signing: signing?.path, pinnedDeveloperDirectory: pinned,
                                          measurements: measurements, repository: job.repositoryID,
-                                         launched: { record(.runnerLaunched) })
+                                         audit: audit, launched: { record(.runnerLaunched) })
             }
             record(.admissionEnded, .finished)
         } catch {
@@ -1245,6 +1324,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
         slot.finishing = true
         slot.release(on: settings)
         endActivity()
+        audit.cleanedUp()
         do {
             try await slot.finish(job, error: failure?.message, usage: measurements?.usage(), on: settings) { request in
                 guard let manager = slot.manager else { throw HostLinkError.unexpectedReply }
@@ -1431,7 +1511,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
 
     private func launchJob(_ directory: URL, name: String, configuration: String, jobStorage: HostInstallation.Storage?,
                            slot: Int32, cache: CompilerService?, signing: String?, pinnedDeveloperDirectory: String?,
-                           measurements: GitHubBuildCache?, repository: Int,
+                           measurements: GitHubBuildCache?, repository: Int, audit: RunnerAudit,
                            launched: @MainActor @Sendable () -> Void) async throws {
         try await requireJobStorage()
         let log = logs.appending(path: name + ".log")
@@ -1445,7 +1525,21 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
         // The official updater searches for its Node process by the service's process group.
         options.processGroupID = 0
         // Helpers retain this same open-file lock until their services finish shutting down.
-        options.inheritOwnership(lockDescriptor, slot)
+        var sockets: [Int32] = [-1, -1]
+        let reporting = socketpair(AF_UNIX, SOCK_DGRAM, 0, &sockets) == 0
+        defer {
+            if reporting {
+                audit.statusDescriptor = nil
+                ListenerReport.read(from: sockets[0], into: audit)
+                for socket in sockets { close(socket) }
+            }
+        }
+        if reporting {
+            audit.statusDescriptor = sockets[0]
+            options.inheritOwnership(lockDescriptor, slot, sockets[1])
+        } else {
+            options.inheritOwnership(lockDescriptor, slot)
+        }
         options.teardownSequence = [.gracefulShutDown(allowedDurationToNextStep: .seconds(50))]
         var jobEnvironment = environment
         if let jobStorage {
@@ -1495,7 +1589,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
                 "--parent-process-id", String(getpid()),
                 "--ownership-descriptor", String(lockDescriptor),
                 "--job-slot-descriptor", String(slot),
-            ]),
+            ] + (reporting ? ["--listener-status-descriptor", String(sockets[1])] : [])),
             environment: .inherit.updating(Dictionary(uniqueKeysWithValues: jobEnvironment.map {
                 (Subprocess.Environment.Key(stringLiteral: $0.key), Optional($0.value))
             })),
@@ -1508,7 +1602,12 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
             let group = execution.processIdentifier.value
             self.serviceGroups[name] = group
             launched()
-            try await Self.cleanUpServiceGroupAfterExit(group)
+            do { try await Self.cleanUpServiceGroupAfterExit(group) }
+            catch { audit.cleanupFailed = true; throw error }
+        }
+        switch result.terminationStatus {
+        case .exited(let status): audit.helperStatus = status
+        case .signaled(let signal): audit.helperSignal = signal
         }
         guard result.terminationStatus == .exited(0) else {
             throw HostSettingsError("GitHub runner \(name) ended with \(result.terminationStatus). See \(log.path).")

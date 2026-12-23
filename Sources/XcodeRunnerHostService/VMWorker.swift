@@ -10,7 +10,7 @@ import XcodeRunnerVM
     private let process = Process()
     private let started: FileHandle
     package let signingWire: VMWire
-    private var observedStart = false
+    package private(set) var workerStartedAt: TimeInterval?
     private let socket: FileHandle
     private let cacheSocket: FileHandle?
     package let cacheWire: VMWire?
@@ -19,11 +19,13 @@ import XcodeRunnerVM
     private var waiting = false
 
     package var workerStarted: Bool {
-        if !observedStart {
+        if workerStartedAt == nil {
             var marker: UInt8 = 0
-            observedStart = recv(signingWire.fd, &marker, 1, MSG_DONTWAIT) == 1 && marker == 1
+            if recv(signingWire.fd, &marker, 1, MSG_DONTWAIT) == 1 && marker == 1 {
+                workerStartedAt = ProcessInfo.processInfo.systemUptime
+            }
         }
-        return observedStart
+        return workerStartedAt != nil
     }
 
     package static func executable() throws -> URL {
@@ -126,11 +128,13 @@ import XcodeRunnerVM
 
     /// The bookmark grants access only to disposable APFS clones. No credential or template directory is shared.
     package static func withGuest(
-        image: VMImage, slot: Int, perform: @MainActor (VMWire, VMWorker) async throws -> Void
+        image: VMImage, slot: Int, cleanedUp: @escaping @MainActor (Bool?) -> Void = { _ in },
+        perform: @MainActor (VMWire, VMWorker) async throws -> Void
     ) async throws {
         let folder = image.root.appending(path: VMGuestInfo.directoryName(slot), directoryHint: .isDirectory)
         try image.discardInterruptedGuest(slot: slot)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        var retired: Bool? = false
         try await VMImage.withCleanup {
             for source in try VMFiles.guestSources(in: image.root) {
                 let name = source.lastPathComponent
@@ -142,8 +146,21 @@ import XcodeRunnerVM
             try await VMImage.withCleanup {
                 try await worker.preflight(in: folder)
                 try await perform(worker.wire, worker)
-            } cleanup: { try await worker.retire() }
-        } cleanup: { try VMFiles.discardGuest(at: folder) }
+            } cleanup: {
+                try await worker.retire()
+                if worker.process.terminationReason == .exit {
+                    switch worker.process.terminationStatus {
+                    case 0, VMWorkerMain.jobFailureAfterCleanup: retired = true
+                    case VMWorkerMain.cleanupFailure: retired = false
+                    default: retired = nil
+                    }
+                } else { retired = nil }
+            }
+        } cleanup: {
+            do { try VMFiles.discardGuest(at: folder) }
+            catch { cleanedUp(false); throw error }
+            cleanedUp(retired)
+        }
     }
 
     package static func verify(_ image: VMImage) async throws {
