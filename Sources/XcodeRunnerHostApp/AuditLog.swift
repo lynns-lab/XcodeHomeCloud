@@ -229,7 +229,7 @@ private actor AuditStore {
                     let number = attempt.map(String.init)
                     let id = "actions/\(repo)/\(run)/\(number ?? "unknown")/\(job.id)/\(job.conclusion ?? job.status)"
                     let matches = AuditEvent.where {
-                        $0.repository.eq(repo) && $0.occurredAt.gte(cutoff) && $0.event.in(["dispatch.jobStarted", "dispatch.jobCompleted", "dispatch.dispatched", "dispatch.actionsJob"]) &&
+                        $0.repository.eq(repo) && $0.occurredAt.gte(cutoff) && $0.category.eq("dispatch") &&
                         #sql("json_extract(\($0.details), '$.runnerID')", as: String?.self).eq(key)
                     }
                     let candidates = try matches.order { $0.id.desc() }.fetchAll(db).filter { candidate in
@@ -268,7 +268,7 @@ private actor AuditStore {
         if let runner = entry.details["runnerID"] {
             candidates += try AuditEvent.where {
                 $0.repository.eq(repository) && $0.occurredAt.gte(cutoff) &&
-                $0.event.in(pickupEvents + ["dispatch.dispatched", "dispatch.actionsJob"]) &&
+                $0.category.eq("dispatch") &&
                 #sql("json_extract(\($0.details), '$.runnerID')", as: String?.self).eq(runner)
             }.fetchAll(db)
         }
@@ -525,7 +525,9 @@ private actor AuditStore {
                     }.fetchAll(db)
                     let evidence = matches.filter(\.identifiesWorkflowJob)
                     let operations = Array(Set(evidence.map { $0.details["dispatchID"] ?? $0.operationID }))
-                    let reports = try rows.where { $0.operationID.in(operations) && $0.category.eq("dispatch") }.fetchAll(db)
+                    let reports = try rows.where {
+                        $0.operationID.in(operations) && $0.event.in(Self.pickupEvents + ["dispatch.actionsJob"])
+                    }.fetchAll(db)
                     let verified = evidence.filter { $0.category == "signing" }
                     for (id, group) in Dictionary(grouping: reports + verified, by: { $0.details["dispatchID"] ?? $0.operationID }) {
                         let confirmed = group.filter { $0.event == "dispatch.actionsJob" || $0.category == "signing" }
@@ -547,8 +549,9 @@ private actor AuditStore {
                     let batch = remaining.map(Optional.some)
                     remaining.removeAll()
                     let matches = try rows.where {
+                        $0.event.neq("dispatch.candidate") && (
                         #sql("json_extract(\($0.details), '$.dispatchID')", as: String?.self).in(batch) ||
-                        #sql("json_extract(\($0.details), '$.previousDispatchID')", as: String?.self).in(batch)
+                        #sql("json_extract(\($0.details), '$.previousDispatchID')", as: String?.self).in(batch))
                     }.fetchAll(db)
                     for match in matches {
                         if match.identifiesWorkflowJob, let id = match.details["dispatchID"] { pickedUp.insert(id) }

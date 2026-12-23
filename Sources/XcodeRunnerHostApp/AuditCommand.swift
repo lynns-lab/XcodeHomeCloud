@@ -149,7 +149,7 @@ extension HostControl {
                     throw ValidationError("Multiple dashboards used this submission ID. Add --dashboard ID.")
                 }
                 let trace = AuditTrace(events: events.reversed(), gaps: gaps.sorted(),
-                                       workflow: dispatch != nil || githubRun != nil)
+                                       workflow: githubRun != nil, dispatchID: query.dispatchID)
                 if json { return try HostControl.write(trace) }
                 for item in trace.events {
                     print(item.occurredAt.ISO8601Format(), item.eventID, item.event, item.outcome,

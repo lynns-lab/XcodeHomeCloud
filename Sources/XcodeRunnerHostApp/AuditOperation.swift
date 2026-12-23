@@ -21,9 +21,11 @@ struct AuditTrace: Encodable {
     let gaps: [String]
 
     private let workflow: Bool
+    private let dispatchID: String?
 
-    init(events: [AuditEvent], gaps: [String], workflow: Bool = false) {
-        self.workflow = workflow
+    init(events: [AuditEvent], gaps: [String], workflow: Bool = false, dispatchID: String? = nil) {
+        self.workflow = workflow || dispatchID != nil
+        self.dispatchID = dispatchID
         self.gaps = gaps
         // A runner may send an earlier step in a later batch. Order only its submission
         // events by the source sequence, leaving unrelated events in recording order.
@@ -88,6 +90,13 @@ struct AuditTrace: Encodable {
             var evidence = event
             evidence.operationID = id
             return evidence
+        }
+        // A retry can be waiting for delivery even after the old runner reports
+        // completion. For a dispatch query, describe the last reservation in its chain.
+        if dispatchID != nil, let latest = decisions.last(where: { $0.event == "dispatch.reserved" }),
+           latest.details["previousDispatchID"] != nil,
+           !reports.contains(where: { $0.operationID == latest.operationID }) {
+            return deliveryOutcome(decisions.filter { $0.operationID == latest.operationID })
         }
         let operations = Dictionary(grouping: reports, by: \.operationID)
         // A repeated start can fill in a job UUID or runner ID that an earlier message omitted.
@@ -188,6 +197,10 @@ struct AuditTrace: Encodable {
         if outcomes.contains("failure") || outcomes.contains("failed") { return "failed" }
         if outcomes.contains("unknown") { return "unknown" }
         if let outcome = outcomes.first { return outcomes.allSatisfy { $0 == outcome } ? outcome : "completed" }
+        return deliveryOutcome(decisions)
+    }
+
+    private func deliveryOutcome(_ decisions: [AuditEvent]) -> String {
         if let last = decisions.last(where: { ["dispatch.reserved", "dispatch.delivery", "dispatch.withdrawn", "dispatch.dispatched"].contains($0.event) }) {
             if last.event == "dispatch.dispatched", let exit = decisions.last(where: {
                 $0.event == "dispatch.listenerExit" && $0.operationID == last.operationID
