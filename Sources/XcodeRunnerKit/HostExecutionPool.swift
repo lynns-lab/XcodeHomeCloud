@@ -472,7 +472,7 @@ public struct HostExecutionPool: Sendable {
         }
     }
 
-    /// Keeps a request visible between dashboard retries.
+    /// Keeps a request visible between client retries.
     /// Dropping the handle releases ownership. Admission and registration remove abandoned records.
     package struct WaitingJob: Sendable {
         fileprivate let waiter: Waiter

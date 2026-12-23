@@ -23,10 +23,10 @@ import XcodeRunnerVM
 
 @MainActor @Suite(.timeLimit(.minutes(1)))
 struct HostPairingTests {
-    private func waitToPair(_ management: HostManagement, as role: PairingRole = .manager) async throws -> NWEndpoint {
+    private func waitToPair(_ management: HostManagement, as role: PairingRole = .coordinator) async throws -> NWEndpoint {
         switch role {
-        case .manager: management.allowManagement()
-        case .dashboard: management.allowDashboard()
+        case .coordinator: management.allowManagement()
+        case .client: management.allowClient()
         }
         try await waitUntil { management.pairingWindow?.port != nil }
         return try local(management.pairingWindow?.port)
@@ -51,17 +51,18 @@ struct HostPairingTests {
     }
 
     /// Pairs the Macs as a person does after seeing the same code on both.
-    private func pair(_ macs: PairedMacs, with management: HostManagement) async throws -> PairedMac {
+    private func pair(_ macs: PairedMacs, with management: HostManagement, access: MacAccess = .developer) async throws -> PairedMac {
         let endpoint = try await waitToPair(management, as: macs.role)
-        let pairing = Task { try await macs.pair(at: endpoint) }
+        let pairing = Task { try await macs.pair(at: endpoint, access: access) }
         try await waitUntil { macs.codeConfirmation != nil && management.pairingWindow?.request?.code != nil }
+        #expect(management.pairingWindow?.request?.access == access)
         #expect(macs.codeConfirmation?.code == management.pairingWindow?.request?.code)
         macs.confirmCode()
         management.allowPairing()
         return try await pairing.value
     }
 
-    /// A connection that sends pairing messages without the manager's checks.
+    /// A connection that sends pairing messages without the coordinator's checks.
     private func pairingConnection(to endpoint: NWEndpoint) -> HostLink.Messages<PairingRequest, PairingReply> {
         .init(connection: NetworkConnection(to: endpoint) { HostLink.clientTLS() }, limit: HostLink.pairingMessageLimit)
     }
@@ -70,11 +71,11 @@ struct HostPairingTests {
         .begin(
             publicKey: try XWingMLKEM768X25519.PrivateKey().publicKey.rawRepresentation,
             commitment: Data(SHA256.hash(data: Data(repeating: 1, count: 32))), pairingID: UUID(),
-            requesterName: requester, role: .manager, version: HostLink.version
+            requesterName: requester, role: .coordinator, version: HostLink.version
         )
     }
 
-    /// A Mac whose settings and runners answer the manager, as in the app.
+    /// A Mac whose settings and runners answer the coordinator, as in the app.
     /// The Xcode that the Macs in these tests list, in place of the ones on the Mac that runs the tests. Its folder
     /// exists wherever Xcode is installed.
     private let xcode = InstalledXcode(
@@ -93,40 +94,40 @@ struct HostPairingTests {
         return HostSettingsModel(
             installation: installation, github: github?(installation),
             management: HostManagement(store: store, name: name, advertises: false),
-            managedMacs: PairedMacs(store: managedStore, name: name, role: .manager, browses: false),
+            managedMacs: PairedMacs(store: managedStore, name: name, role: .coordinator, browses: false),
             installedXcodes: { [xcode] in [xcode] }, operationTool: operationTool, operationKeepaliveTimeout: operationKeepaliveTimeout,
             beginActivity: activities.begin, repositoryStore: repositoryStore
         )
     }
 
-    @Test func anExistingNativeRunnerGetsOneDashboardGrantAcrossRetriesAndRestarts() async throws {
+    @Test func anExistingNativeRunnerGetsOneClientGrantAcrossRetriesAndRestarts() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
-        let managerStore = MemorySecretStore()
+        let coordinatorStore = MemorySecretStore()
         let peers = MemorySecretStore()
         let workerStore = MemorySecretStore()
         let runnerID = UUID()
         let id = UUID()
         let key = Data(repeating: 7, count: 32)
         try workerStore.write(JSONEncoder().encode(HostManagement.Record(
-            hostID: runnerID, manager: HostPairing(id: id, name: "Studio", key: key)
+            hostID: runnerID, coordinator: HostPairing(id: id, name: "Studio", key: key)
         )))
         try peers.write(JSONEncoder().encode([PairedMac(pairing: HostPairing(id: id, name: "Mini", key: key), hostID: runnerID)]))
-        func manager() -> HostSettingsModel {
-            managedMac(named: "Studio", store: managerStore, at: root, managedStore: peers)
+        func coordinator() -> HostSettingsModel {
+            managedMac(named: "Studio", store: coordinatorStore, at: root, managedStore: peers)
         }
-        let host = manager()
+        let host = coordinator()
         let worker = managedMac(store: workerStore, at: root.appending(path: "Mini"))
         host.management.start()
         worker.management.start()
         defer { await host.management.shutDown(); await worker.management.shutDown() }
         try await waitUntil { worker.management.managementPort != nil }
         let endpoint = try local(worker.management.managementPort)
-        #expect(host.managedMacs.runnerDashboards.isEmpty)
+        #expect(host.managedMacs.runnerClients.isEmpty)
         let original = try #require(workerStore.read())
         workerStore.failWrites(with: CocoaError(.fileWriteNoPermission))
         await host.managedMacs.checkStatus(of: id, at: endpoint)
-        let granted = try #require(host.managedMacs.mac(id)?.dashboardGrant)
+        let granted = try #require(host.managedMacs.mac(id)?.clientGrant)
         #expect(granted.id != id && granted.key != key)
         #expect(workerStore.read() == original && worker.management.grantedHost == nil)
         #expect(!host.managedMacs.settingsSyncErrors().isEmpty)
@@ -138,59 +139,59 @@ struct HostPairingTests {
         defer { await retry.management.shutDown() }
         try await waitUntil { retry.management.managementPort != nil }
         await host.managedMacs.checkStatus(of: id, at: try local(retry.management.managementPort))
-        #expect(retry.management.dashboardGrant == granted)
+        #expect(retry.management.clientGrant == granted)
         #expect(host.managedMacs.settingsSyncErrors().isEmpty)
         await host.managedMacs.refresh(id)
         #expect(writable.writeCount == 2 && peers.writeCount == 2)
-        let laptop = PairedMacs(store: MemorySecretStore(), name: "Laptop", role: .dashboard, browses: false)
+        let laptop = PairedMacs(store: MemorySecretStore(), name: "Laptop", role: .client, browses: false)
         let separate = try await pair(laptop, with: retry.management)
         let updated = try JSONDecoder().decode(HostManagement.Record.self, from: #require(writable.read()))
-        #expect(updated.dashboardGrant == granted && updated.dashboards.first?.id == separate.id)
-        retry.management.removeDashboard(separate.id)
+        #expect(updated.clientGrant == granted && updated.clients.first?.id == separate.id)
+        retry.management.removeClient(separate.id)
         let removed = try JSONDecoder().decode(HostManagement.Record.self, from: #require(writable.read()))
-        #expect(removed.dashboardGrant == granted && removed.dashboards.isEmpty)
+        #expect(removed.clientGrant == granted && removed.clients.isEmpty)
         await host.management.shutDown()
         await retry.management.shutDown()
 
-        let restarted = manager()
+        let restarted = coordinator()
         restarted.management.start()
         defer { await restarted.management.shutDown() }
         let runner = managedMac(store: writable, at: root.appending(path: "Mini"))
-        let dashboard = try #require(runner.management.grantedHost)
-        try await waitUntil { restarted.management.ports[dashboard.id] != nil }
-        let address = try local(restarted.management.ports[dashboard.id])
-        let reply = try await HostLink.send(.runs, to: address, key: dashboard.pairing.symmetricKey, identity: dashboard.id.uuidString)
+        let client = try #require(runner.management.grantedHost)
+        try await waitUntil { restarted.management.ports[client.id] != nil }
+        let address = try local(restarted.management.ports[client.id])
+        let reply = try await HostLink.send(.runs, to: address, key: client.pairing.symmetricKey, identity: client.id.uuidString)
         guard case .runs = reply else { throw HostLinkError.unexpectedReply }
-        #expect(restarted.management.dashboards.isEmpty)
-        #expect(restarted.authorizesDashboard(granted.id))
+        #expect(restarted.management.clients.isEmpty)
+        #expect(restarted.authorizesClient(granted.id))
         // The runner has not advertised its native service again. Its copy survives offline removal.
         await restarted.managedMacs.remove(id)
-        #expect(peers.read() == nil && runner.management.dashboardGrant == granted)
-        #expect(!restarted.authorizesDashboard(granted.id) && restarted.management.ports[granted.id] == nil)
+        #expect(peers.read() == nil && runner.management.clientGrant == granted)
+        #expect(!restarted.authorizesClient(granted.id) && restarted.management.ports[granted.id] == nil)
         await #expect(throws: (any Error).self) {
-            try await HostLink.send(.runs, to: address, key: dashboard.pairing.symmetricKey, identity: dashboard.id.uuidString)
+            try await HostLink.send(.runs, to: address, key: client.pairing.symmetricKey, identity: client.id.uuidString)
         }
         await runner.management.stopManagement()
         let stopped = try JSONDecoder().decode(HostManagement.Record.self, from: #require(writable.read()))
-        #expect(stopped.manager == nil && stopped.dashboardGrant == nil && stopped.hostID == runnerID)
+        #expect(stopped.coordinator == nil && stopped.clientGrant == nil && stopped.hostID == runnerID)
     }
 
     @Test(arguments: [true, false])
-    func stoppingManagementEndsOnlyThisRunnersDashboardAccess(reachable: Bool) async throws {
+    func stoppingManagementEndsOnlyThisRunnersClientAccess(reachable: Bool) async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let peers = MemorySecretStore()
         let host = managedMac(named: "Studio", at: root, managedStore: peers)
         let worker = managedMac(named: "Mini", at: root.appending(path: "Worker"))
         let other = managedMac(named: "Mini", at: root.appending(path: "Other"))
-        let dashboard = PairedMacs(store: MemorySecretStore(), name: "Mini", role: .dashboard, browses: false)
-        worker.management.attachDashboard(dashboard)
-        let explicit = try await pair(dashboard, with: host.management)
+        let client = PairedMacs(store: MemorySecretStore(), name: "Mini", role: .client, browses: false)
+        worker.management.attachClient(client)
+        let explicit = try await pair(client, with: host.management)
         let first = try await pair(host.managedMacs, with: worker.management)
         let second = try await pair(host.managedMacs, with: other.management)
         host.management.start()
         defer {
-            await dashboard.shutDown()
+            await client.shutDown()
             await host.management.shutDown()
             await host.managedMacs.shutDown()
             await worker.management.shutDown()
@@ -205,55 +206,55 @@ struct HostPairingTests {
         try await waitUntil { host.management.ports[grant.id] != nil && host.management.ports[sibling.id] != nil }
         let address = try local(host.management.ports[grant.id])
         let otherAddress = try local(host.management.ports[sibling.id])
-        await dashboard.checkStatus(of: grant.id, at: address)
+        await client.checkStatus(of: grant.id, at: address)
         await #expect(throws: HostLinkError.rejected) {
             try await HostLink.send(.unpair, to: otherAddress, key: grant.pairing.symmetricKey, identity: sibling.id.uuidString)
         }
-        if !reachable { dashboard.browsingStateChanged(.waiting(.posix(.ENETDOWN))) }
+        if !reachable { client.browsingStateChanged(.waiting(.posix(.ENETDOWN))) }
         let report = try await worker.answer(pairing: .stopManagement)
-        #expect(report.manager == nil && worker.management.dashboardGrant == nil && dashboard.grantedHost == nil)
+        #expect(report.coordinator == nil && worker.management.clientGrant == nil && client.grantedHost == nil)
         #expect((report.message == nil) == reachable)
-        #expect(worker.management.pairingMessage(for: .manager) == report.message)
-        #expect(worker.management.pairingMessage(for: .dashboard) == nil)
-        #expect(dashboard.dashboardHost == explicit && host.authorizesDashboard(explicit.id))
+        #expect(worker.management.pairingMessage(for: .coordinator) == report.message)
+        #expect(worker.management.pairingMessage(for: .client) == nil)
+        #expect(client.clientHost == explicit && host.authorizesClient(explicit.id))
         let saved = try JSONDecoder().decode([PairedMac].self, from: #require(peers.read()))
         #expect(saved.map(\.pairing) == [first.pairing, second.pairing])
-        #expect(saved.last?.dashboardGrant?.id == sibling.id && host.authorizesDashboard(sibling.id))
+        #expect(saved.last?.clientGrant?.id == sibling.id && host.authorizesClient(sibling.id))
         if reachable {
-            #expect(saved.first?.dashboardGrant == nil && !host.authorizesDashboard(grant.id))
+            #expect(saved.first?.clientGrant == nil && !host.authorizesClient(grant.id))
             await #expect(throws: (any Error).self) {
                 try await HostLink.send(.runs, to: address, key: grant.pairing.symmetricKey, identity: grant.id.uuidString)
             }
         } else {
-            #expect(saved.first?.dashboardGrant?.id == grant.id && host.authorizesDashboard(grant.id))
+            #expect(saved.first?.clientGrant?.id == grant.id && host.authorizesClient(grant.id))
             await host.managedMacs.remove(first.id)
-            #expect(!host.authorizesDashboard(grant.id))
+            #expect(!host.authorizesClient(grant.id))
         }
     }
 
-    @Test func onlyTheGrantAuthenticatesARunnerAsADashboard() async throws {
+    @Test func onlyTheGrantAuthenticatesARunnerAsAClient() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let host = managedMac(named: "Studio", at: root)
         let runner = managedMac(named: "Mini", at: root.appending(path: "Mini"))
-        let dashboard = PairedMacs(store: MemorySecretStore(), name: "Laptop", role: .dashboard, browses: false)
-        let regular = try await pair(dashboard, with: host.management)
+        let client = PairedMacs(store: MemorySecretStore(), name: "Laptop", role: .client, browses: false)
+        let regular = try await pair(client, with: host.management)
         let mac = try await pair(host.managedMacs, with: runner.management)
         host.management.start()
         defer {
             await host.management.shutDown()
             await host.managedMacs.shutDown()
             await runner.management.shutDown()
-            await dashboard.shutDown()
+            await client.shutDown()
         }
         try await waitUntil { runner.management.managementPort != nil }
         let management = try local(runner.management.managementPort)
         await host.managedMacs.checkStatus(of: mac.id, at: management)
-        let grant = try #require(runner.management.dashboardGrant)
+        let grant = try #require(runner.management.clientGrant)
         let credential = try #require(runner.management.grantedHost)
         try await waitUntil { host.management.ports[grant.id] != nil && host.management.ports[regular.id] != nil }
         let address = try local(host.management.ports[grant.id])
-        let (server, reverse) = try await listener(key: mac.pairing.managerKey, identity: mac.id.uuidString) { request, reply, next in
+        let (server, reverse) = try await listener(key: mac.pairing.coordinatorKey, identity: mac.id.uuidString) { request, reply, next in
             try await host.managedMacs.answerPackageRequest(request, from: mac.pairing, reply: reply, next: next)
         }
         defer { server.cancel() }
@@ -263,7 +264,7 @@ struct HostPairingTests {
         var workflow = build
         workflow.command = .workflow(.init(file: "ci.yml", event: "push", repository: "owner/app", sha: "abc",
                                             ref: "main", base: "", definition: "", localWorkflows: [:], routingLabels: []))
-        let dashboardOnly: [HostLinkRequest] = [
+        let clientOnly: [HostLinkRequest] = [
             .github(.read), .github(.selectRepositoriesWithPrivateRunners([])), .actions(repository: 17, attempt: nil),
             .repositoryEntries(.init(repository: repository, kind: .secret, action: .set("TOKEN", "value", replacing: false))),
             .repositoryEntries(.init(repository: repository, kind: .variable, action: .list)),
@@ -273,7 +274,7 @@ struct HostPairingTests {
             .operation(.workflow(workflow, dispatch: true)), .distribution(.list)
         ]
         let managementOnly: [HostLinkRequest] = [
-            .installDashboardGrant(grant), .syncJobOptions(.init()), .runners(.inventory),
+            .installClientGrant(grant), .syncJobOptions(.init()), .runners(.inventory),
             .operation(.startIfAvailable(build, allowRuntimeDownload: false)), .operation(.workflow(workflow, dispatch: false))
         ]
         func refused(_ requests: [HostLinkRequest], on endpoint: NWEndpoint, key: SymmetricKey, id: UUID) async throws {
@@ -287,12 +288,12 @@ struct HostPairingTests {
                 }
             }
         }
-        try await refused(dashboardOnly, on: management, key: mac.pairing.symmetricKey, id: mac.id)
+        try await refused(clientOnly, on: management, key: mac.pairing.symmetricKey, id: mac.id)
         // Package fetches, admission and dedicated VM reports share this one reverse listener.
-        try await refused(dashboardOnly + managementOnly + [.unpair], on: reverse, key: mac.pairing.managerKey, id: mac.id)
+        try await refused(clientOnly + managementOnly + [.unpair], on: reverse, key: mac.pairing.coordinatorKey, id: mac.id)
         try await refused(managementOnly, on: local(host.management.ports[regular.id]), key: regular.pairing.symmetricKey, id: regular.id)
         try await refused(managementOnly, on: address, key: credential.pairing.symmetricKey, id: grant.id)
-        for key in try [mac.pairing.symmetricKey, mac.pairing.managerKey] {
+        for key in try [mac.pairing.symmetricKey, mac.pairing.coordinatorKey] {
             await #expect(throws: HostLinkError.rejected) {
                 try await HostLink.send(.runs, to: address, key: key, identity: grant.id.uuidString)
             }
@@ -308,11 +309,11 @@ struct HostPairingTests {
               case .macs(let inventory) = try await request(.macs(.read(refreshing: nil))) else {
             throw HostLinkError.unexpectedReply
         }
-        #expect(host.management.dashboards.map(\.id) == [regular.id])
-        #expect(host.authorizesDashboard(grant.id) && !host.authorizesDashboard(mac.id))
-        let laptop = try #require(host.management.dashboards.first)
+        #expect(host.management.clients.map(\.id) == [regular.id])
+        #expect(host.authorizesClient(grant.id) && !host.authorizesClient(mac.id))
+        let laptop = try #require(host.management.clients.first)
         #expect(host.management.removalConsequence(of: laptop) ==
-            "This dashboard pairing will stop working. Pair the Macs again to show this Mac on Laptop. If Laptop is also a runner managed by this Mac, it can still show this group until you remove the runner.")
+            "This Mac pairing will stop working. Pair the Macs again to show this Mac on Laptop. If Laptop is also a runner managed by this Mac, it can still show this group until you remove the runner.")
 
         let storage = try runner.installation.initializeStorage()
         let encoder = JSONEncoder()
@@ -332,7 +333,7 @@ struct HostPairingTests {
             guard case .completed = try await link.receive() else { throw HostLinkError.unexpectedReply }
             host.managedMacs.browsingStateChanged(.waiting(.posix(.ENETDOWN)))
             await host.managedMacs.remove(mac.id)
-            #expect(!host.authorizesDashboard(grant.id) && host.authorizesDashboard(regular.id))
+            #expect(!host.authorizesClient(grant.id) && host.authorizesClient(regular.id))
             #expect(host.management.removalConsequence(of: laptop).hasPrefix("Laptop can no longer connect"))
             do {
                 _ = try await HostLink.within(HostLink.requestTimeout, link.receive)
@@ -350,7 +351,7 @@ struct HostPairingTests {
     }
 
     @Test(arguments: [true, false])
-    func dedicatedServiceDropsNativeAccessAndTheNextNativeRunnerGetsANewKey(reportsToManager: Bool) async throws {
+    func dedicatedServiceDropsNativeAccessAndTheNextNativeRunnerGetsANewKey(reportsToCoordinator: Bool) async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let peers = MemorySecretStore()
@@ -375,75 +376,75 @@ struct HostPairingTests {
         let privateRead = CompilerRequest.read(.init(repository: 7, owner: 1, isPublic: false),
                                                CacheKey(.action, hashing: Data("task".utf8)))
         try await reportDedicated()
-        #expect(host.managedMacs.mac(mac.id)?.dashboardGrant == nil)
+        #expect(host.managedMacs.mac(mac.id)?.clientGrant == nil)
         #expect(!host.managedMacs.allowsCompilerCache(privateRead, from: mac.pairing))
         #expect(!host.managedMacs.allowsCompilerCache(.open(repository: 7, isPublic: nil, job: nil), from: mac.pairing))
         #expect(host.managedMacs.allowsCompilerCache(.open(repository: 7, isPublic: true, job: nil), from: mac.pairing))
         worker.publicVM = .init(repositoryID: 7, repository: nil, state: .waitingForJob)
         try await waitUntil { worker.management.managementPort != nil }
         await host.managedMacs.checkStatus(of: mac.id, at: try local(worker.management.managementPort))
-        let first = try #require(worker.management.dashboardGrant)
-        #expect(host.authorizesDashboard(first.id))
+        let first = try #require(worker.management.clientGrant)
+        #expect(host.authorizesClient(first.id))
         #expect(host.managedMacs.allowsCompilerCache(privateRead, from: mac.pairing))
         await worker.management.shutDown()
-        let manager = try #require(worker.management.manager)
-        #expect(try HostManagement.dedicatedManager(in: store) == manager)
+        let coordinator = try #require(worker.management.coordinator)
+        #expect(try HostManagement.dedicatedCoordinator(in: store) == coordinator)
         let restored = managedMac(store: store, at: workerRoot)
-        #expect(restored.management.manager == manager && restored.management.dashboardGrant == nil)
+        #expect(restored.management.coordinator == coordinator && restored.management.clientGrant == nil)
         let original = try #require(peers.read())
         let unreadable = Data("bad record".utf8)
         try peers.write(unreadable)
-        if reportsToManager {
+        if reportsToCoordinator {
             try await reportDedicated()
-            #expect(!host.authorizesDashboard(first.id) && peers.read() == unreadable)
+            #expect(!host.authorizesClient(first.id) && peers.read() == unreadable)
             #expect(!host.managedMacs.allowsCompilerCache(privateRead, from: mac.pairing))
             try peers.write(original)
             try await reportDedicated()
-            #expect(host.managedMacs.mac(mac.id)?.dashboardGrant == nil)
+            #expect(host.managedMacs.mac(mac.id)?.clientGrant == nil)
         }
         restored.management.start()
         defer { await restored.management.shutDown() }
         try await waitUntil { restored.management.managementPort != nil }
         let endpoint = try local(restored.management.managementPort)
-        if !reportsToManager {
-            // The manager missed the dedicated service entirely. Even if it cannot save the
+        if !reportsToCoordinator {
+            // The coordinator missed the dedicated service entirely. Even if it cannot save the
             // replacement yet, the new native generation invalidates the original credential.
             await host.managedMacs.checkStatus(of: mac.id, at: endpoint)
-            #expect(!host.authorizesDashboard(first.id) && peers.read() == unreadable)
-            #expect(restored.management.dashboardGrant == nil)
+            #expect(!host.authorizesClient(first.id) && peers.read() == unreadable)
+            #expect(restored.management.clientGrant == nil)
             try peers.write(original)
         }
         await host.managedMacs.checkStatus(of: mac.id, at: endpoint)
-        let replacement = try #require(restored.management.dashboardGrant)
+        let replacement = try #require(restored.management.clientGrant)
         #expect(replacement.id != first.id && replacement.key != first.key)
-        #expect(!host.authorizesDashboard(first.id) && host.authorizesDashboard(replacement.id))
+        #expect(!host.authorizesClient(first.id) && host.authorizesClient(replacement.id))
     }
 
-    @Test func dedicatedStartupPreservesUnreadableRecordsAndUnrelatedDashboardKeys() throws {
+    @Test func dedicatedStartupPreservesUnreadableRecordsAndUnrelatedClientKeys() throws {
         let store = MemorySecretStore()
-        let missing = try #require(throws: HostSettingsError.self) { try HostManagement.dedicatedManager(in: store) }
-        #expect(missing.message == "Pair this Mac with a manager first.")
+        let missing = try #require(throws: HostSettingsError.self) { try HostManagement.dedicatedCoordinator(in: store) }
+        #expect(missing.message == "Pair this Mac with a coordinator first.")
         let invalid = Data("bad record".utf8)
         try store.write(invalid)
-        #expect(throws: DecodingError.self) { try HostManagement.dedicatedManager(in: store) }
+        #expect(throws: DecodingError.self) { try HostManagement.dedicatedCoordinator(in: store) }
         #expect(store.read() == invalid)
         let id = UUID()
-        let manager = HostPairing(id: id, name: "Studio", key: Data(repeating: 4, count: 32))
-        let grant = DashboardGrant(managementID: id, managerID: UUID(), generation: nil, id: UUID(), key: Data(count: 32))
-        let dashboard = HostPairing(id: UUID(), name: "Laptop", key: Data(repeating: 6, count: 32))
+        let coordinator = HostPairing(id: id, name: "Studio", key: Data(repeating: 4, count: 32))
+        let grant = ClientGrant(managementID: id, coordinatorID: UUID(), generation: nil, id: UUID(), key: Data(count: 32))
+        let client = HostPairing(id: UUID(), name: "Laptop", key: Data(repeating: 6, count: 32))
         let bytes = try JSONEncoder().encode(HostManagement.Record(
-            hostID: UUID(), manager: manager, dashboards: [dashboard], dashboardGrant: grant
+            hostID: UUID(), coordinator: coordinator, clients: [client], clientGrant: grant
         ))
         try store.write(bytes)
-        _ = try HostManagement.dedicatedManager(in: store)
+        _ = try HostManagement.dedicatedCoordinator(in: store)
         let saved = try #require(store.read())
         let record = try JSONDecoder().decode(HostManagement.Record.self, from: saved)
-        #expect(record.dashboardGrant == nil && record.manager?.id == id)
-        #expect(record.dashboards == [dashboard])
+        #expect(record.clientGrant == nil && record.coordinator?.id == id)
+        #expect(record.clients == [client])
         try store.write(bytes)
         store.failWrites(with: CocoaError(.fileWriteNoPermission))
-        let failure = try #require(throws: HostSettingsError.self) { try HostManagement.dedicatedManager(in: store) }
-        #expect(failure.message.hasPrefix("Cannot start public VMs until dashboard access is cleared."))
+        let failure = try #require(throws: HostSettingsError.self) { try HostManagement.dedicatedCoordinator(in: store) }
+        #expect(failure.message.hasPrefix("Cannot start public VMs until client access is cleared."))
         #expect(store.read() == bytes)
     }
 
@@ -452,23 +453,23 @@ struct HostPairingTests {
         let id = UUID()
         let invalid = HostPairing(id: id, name: "Other Mac", key: Data(count: 1))
         let managedStore = MemorySecretStore()
-        try managedStore.write(JSONEncoder().encode(HostManagement.Record(hostID: hostID, manager: invalid)))
+        try managedStore.write(JSONEncoder().encode(HostManagement.Record(hostID: hostID, coordinator: invalid)))
         let management = HostManagement(store: managedStore, name: "Managed", advertises: false)
         management.start()
-        let manager = try #require(management.manager)
-        #expect(manager.id == id)
+        let coordinator = try #require(management.coordinator)
+        #expect(coordinator.id == id)
         #expect(management.hostID == hostID)
         #expect(management.errorMessage?.contains("pair again") == true)
-        #expect(throws: HostLinkError.rejected) { try manager.managerKey }
+        #expect(throws: HostLinkError.rejected) { try coordinator.coordinatorKey }
 
-        let managerStore = MemorySecretStore()
-        try managerStore.write(JSONEncoder().encode([PairedMac(pairing: invalid, hostID: hostID)]))
-        let macs = PairedMacs(store: managerStore, name: "Manager", role: .manager, browses: false)
+        let coordinatorStore = MemorySecretStore()
+        try coordinatorStore.write(JSONEncoder().encode([PairedMac(pairing: invalid, hostID: hostID)]))
+        let macs = PairedMacs(store: coordinatorStore, name: "Coordinator", role: .coordinator, browses: false)
         #expect(macs.macs.map(\.id) == [id])
         #expect(macs.status(of: id) == .rejected)
         await macs.remove(id)
         #expect(macs.message?.contains("Choose Stop Management on Other Mac") == true)
-        #expect(macs.removalNotice?.contains("turn on Manager and choose Stop Management") == true)
+        #expect(macs.removalNotice?.contains("turn on Coordinator and choose Stop Management") == true)
         await management.stopManagement()
         let replacement = try await pair(macs, with: management)
         #expect(macs.removalNotice == nil)
@@ -479,39 +480,39 @@ struct HostPairingTests {
         await management.shutDown()
     }
 
-    @Test func pairedMacsConnectUntilTheManagerRemovesTheRunner() async throws {
+    @Test func pairedMacsConnectUntilTheCoordinatorRemovesTheRunner() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let managedStore = MemorySecretStore()
-        let managerStore = MemorySecretStore()
+        let coordinatorStore = MemorySecretStore()
         let managed = managedMac(store: managedStore, at: root)
         let management = managed.management
-        let macs = PairedMacs(store: managerStore, name: "Manager", role: .manager, browses: false)
+        let macs = PairedMacs(store: coordinatorStore, name: "Coordinator", role: .coordinator, browses: false)
 
         let mac = try await pair(macs, with: management)
         #expect(mac.name == "Managed")
         #expect(macs.codeConfirmation == nil)
         #expect(management.pairingWindow == nil)
-        #expect(management.manager == HostPairing(id: mac.id, name: "Manager", key: mac.pairing.key))
-        #expect(PairedMacs(store: managerStore, name: "Manager", role: .manager, browses: false).macs == [mac])
-        #expect(HostManagement(store: managedStore, name: "Managed", advertises: false).manager == management.manager)
+        #expect(management.coordinator == HostPairing(id: mac.id, name: "Coordinator", key: mac.pairing.key))
+        #expect(PairedMacs(store: coordinatorStore, name: "Coordinator", role: .coordinator, browses: false).macs == [mac])
+        #expect(HostManagement(store: managedStore, name: "Managed", advertises: false).coordinator == management.coordinator)
 
         try await waitUntil { management.managementPort != nil }
         await macs.checkStatus(of: mac.id, at: try local(management.managementPort))
         #expect(macs.status(of: mac.id) == .online)
-        // A manager registers the Mac's runners from its own sign-in, and leaves the Mac's GitHub settings alone.
+        // A coordinator registers the Mac's runners from its own sign-in, and leaves the Mac's GitHub settings alone.
         let reply = try await HostLink.send(
             .github(.signOut), to: try local(management.managementPort), key: mac.pairing.symmetricKey, identity: mac.id.uuidString
         )
-        guard case .refused("Managed shares its GitHub settings only with a dashboard.") = reply else {
-            Issue.record("Expected the Mac to refuse the manager, not \(reply)")
+        guard case .refused("Managed shares its GitHub settings only with a paired Mac.") = reply else {
+            Issue.record("Expected the Mac to refuse the coordinator, not \(reply)")
             return
         }
 
         // A management listener cannot answer in place of the reverse service, even for the same pairing.
         await #expect(throws: HostLinkError.rejected) {
             try await HostLink.send(
-                .settings(.read), to: try local(management.managementPort), key: mac.pairing.managerKey, identity: mac.id.uuidString
+                .settings(.read), to: try local(management.managementPort), key: mac.pairing.coordinatorKey, identity: mac.id.uuidString
             )
         }
         // A Mac that listens for the pairing under another key no longer has this one.
@@ -534,9 +535,9 @@ struct HostPairingTests {
         await macs.remove(mac.id)
         #expect(macs.macs.isEmpty)
         #expect(macs.message == nil)
-        #expect(managerStore.read() == nil)
-        try await waitUntil { management.manager == nil }
-        #expect(HostManagement(store: managedStore, name: "Managed", advertises: false).manager == nil)
+        #expect(coordinatorStore.read() == nil)
+        try await waitUntil { management.coordinator == nil }
+        #expect(HostManagement(store: managedStore, name: "Managed", advertises: false).coordinator == nil)
 
         await management.shutDown()
         await macs.shutDown()
@@ -549,7 +550,7 @@ struct HostPairingTests {
             store: MemorySecretStore(), name: "Managed", advertises: false,
             listeningEndpoint: occupied.endpoint
         )
-        let macs = PairedMacs(store: MemorySecretStore(), name: "Manager", role: .manager, browses: false)
+        let macs = PairedMacs(store: MemorySecretStore(), name: "Coordinator", role: .coordinator, browses: false)
         let mac = try await pair(macs, with: management)
         try await waitUntil { management.errorMessage != nil }
         #expect(management.managementPort == nil)
@@ -581,7 +582,7 @@ struct HostPairingTests {
         + "in System Settings > Privacy & Security > Local Network."
 
     @Test func findingAPairedMacReportsLocalNetworkDenialAtTimeout() async {
-        let host = PairedMac(pairing: HostPairing(id: UUID(), name: "Manager", key: Data(count: 32)), hostID: UUID())
+        let host = PairedMac(pairing: HostPairing(id: UUID(), name: "Coordinator", key: Data(count: 32)), hostID: UUID())
         func find(_ states: NetworkBrowser<Bonjour>.State...) async throws -> NWEndpoint {
             try await RemoteOperationClient.find(host, timeout: .milliseconds(100)) { stateChanged in
                 for state in states { stateChanged(state) }
@@ -595,7 +596,7 @@ struct HostPairingTests {
         let error = await #expect(throws: HostLinkError.self) { try await find(denied) }
         #expect(error == .localNetworkDenied)
         #expect(error?.localizedDescription == localNetworkDenial)
-        let notFound = HostLinkError.unreachable("Manager was not found on the local network.")
+        let notFound = HostLinkError.unreachable("Coordinator was not found on the local network.")
         let offline = NetworkBrowser<Bonjour>.State.waiting(.posix(.ENETDOWN))
         await #expect(throws: notFound) { try await find(offline) }
         await #expect(throws: notFound) { try await find(denied, offline) }
@@ -615,7 +616,7 @@ struct HostPairingTests {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let managed = managedMac(at: root)
-        let macs = PairedMacs(store: MemorySecretStore(), name: "Manager", role: .manager, browses: false)
+        let macs = PairedMacs(store: MemorySecretStore(), name: "Coordinator", role: .coordinator, browses: false)
         let mac = try await pair(macs, with: managed.management)
         try await waitUntil { managed.management.managementPort != nil }
         await macs.checkStatus(of: mac.id, at: try local(managed.management.managementPort))
@@ -641,7 +642,7 @@ struct HostPairingTests {
     }
 
     @Test func browserDeniedLocalNetworkAccessIsReplaced() async throws {
-        let macs = PairedMacs(store: MemorySecretStore(), name: "Manager", role: .manager, browses: false)
+        let macs = PairedMacs(store: MemorySecretStore(), name: "Coordinator", role: .coordinator, browses: false)
         let started = Mutex(0)
         let ended = Mutex(0)
         let browsing = Task {
@@ -666,7 +667,7 @@ struct HostPairingTests {
     }
 
     @Test func browsingStoppedBeforeItsBrowserStartsStartsNone() async {
-        let macs = PairedMacs(store: MemorySecretStore(), name: "Manager", role: .manager, browses: false)
+        let macs = PairedMacs(store: MemorySecretStore(), name: "Coordinator", role: .coordinator, browses: false)
         let started = Mutex(false)
         let browsing = Task { await macs.maintainBrowsing { started.withLock { $0 = true } } }
         // The main actor runs this after the browsing has created the task for its browser, and before that task.
@@ -679,51 +680,51 @@ struct HostPairingTests {
 
     @Test func aPairedMacWaitsForBonjourBeforeShowingAWarning() async throws {
         let store = MemorySecretStore()
-        let manager = PairedMac(pairing: HostPairing(id: UUID(), name: "Manager", key: Data(count: 32)), hostID: UUID())
-        try store.write(JSONEncoder().encode([manager]))
-        let pairing = PairedMacs(store: store, name: "Dashboard", role: .dashboard, browses: false)
-        let window = DashboardWindowModel(pairing: pairing, pane: .mac)
+        let coordinator = PairedMac(pairing: HostPairing(id: UUID(), name: "Coordinator", key: Data(count: 32)), hostID: UUID())
+        try store.write(JSONEncoder().encode([coordinator]))
+        let pairing = PairedMacs(store: store, name: "Client", role: .client, browses: false)
+        let window = ClientWindowModel(pairing: pairing, pane: .mac)
         let panes = try #require(window.panes)
         let pane = panes.mac
         let repositories = panes.repositories(.privateRunners)
         #expect(panes.environments.waitingForSettings && repositories.waitingForSettings)
         #expect(pane.connection?.status == .checking)
-        #expect(window.waitingForManager)
+        #expect(window.waitingForCoordinator)
         #expect(window.sidebarGroups.last?.rows.last?.status == nil)
         pairing.browsingStateChanged(.ready, discoveryTimeout: .zero)
         #expect(pane.connection?.status == .checking)
         try await waitUntil { pane.connection?.status == .notFound }
         #expect(!panes.environments.waitingForSettings && !repositories.waitingForSettings)
-        #expect(!window.waitingForManager)
+        #expect(!window.waitingForCoordinator)
         #expect(window.sidebarGroups.last?.rows.last?.status?.warning == PairedMacs.Status.notFound.title)
         await pairing.shutDown()
     }
 
-    @Test func dashboardWindowUpdatesUnselectedRunnersAndKeepsItsDataAndEdits() async throws {
+    @Test func clientWindowUpdatesUnselectedRunnersAndKeepsItsDataAndEdits() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
-        let manager = managedMac(named: "Manager", at: root)
+        let coordinator = managedMac(named: "Coordinator", at: root)
         let runner = managedMac(named: "Runner", at: root.appending(path: "Runner"))
-        let dashboard = PairedMacs(store: MemorySecretStore(), name: "Dashboard", role: .dashboard, browses: false)
-        let mac = try await pair(manager.managedMacs, with: runner.management)
-        let shown = try await pair(dashboard, with: manager.management)
+        let client = PairedMacs(store: MemorySecretStore(), name: "Client", role: .client, browses: false)
+        let mac = try await pair(coordinator.managedMacs, with: runner.management)
+        let shown = try await pair(client, with: coordinator.management, access: .admin)
         defer {
             await runner.management.shutDown()
-            await manager.management.shutDown()
-            await manager.managedMacs.shutDown()
-            await dashboard.shutDown()
+            await coordinator.management.shutDown()
+            await coordinator.managedMacs.shutDown()
+            await client.shutDown()
         }
-        try await waitUntil { runner.management.managementPort != nil && manager.management.ports[shown.id] != nil }
+        try await waitUntil { runner.management.managementPort != nil && coordinator.management.ports[shown.id] != nil }
         runner.sampleResources()
         runner.sampleResources()
-        await manager.managedMacs.checkStatus(of: mac.id, at: try local(runner.management.managementPort))
-        await dashboard.checkStatus(of: shown.id, at: try local(manager.management.ports[shown.id]))
+        await coordinator.managedMacs.checkStatus(of: mac.id, at: try local(runner.management.managementPort))
+        await client.checkStatus(of: shown.id, at: try local(coordinator.management.ports[shown.id]))
         let operation = RemoteOperation(repository: "App", name: "Reader", directory: "", command: .xcode(.init(.build)))
-        let run = HostRun(operation: operation, dashboard: shown.pairing)
-        manager.operations.history.begin(run)
+        let run = HostRun(operation: operation, client: shown.pairing)
+        coordinator.operations.history.begin(run)
 
         // Close before the main actor delivers the selection change.
-        let closed = DashboardWindowModel(pairing: dashboard, pane: .general)
+        let closed = ClientWindowModel(pairing: client, pane: .general)
         closed.start()
         #expect(closed.loadingInventory)
         closed.pane = .runs
@@ -731,7 +732,7 @@ struct HostPairingTests {
         closed.stop()
         #expect(!closed.loadingInventory && !closed.loadingRuns(in: []))
 
-        let window = DashboardWindowModel(pairing: dashboard, pane: .environments)
+        let window = ClientWindowModel(pairing: client, pane: .environments)
         let panes = try #require(window.panes)
         panes.environments.selectedEnvironment = .shared(.environment)
         let pane = panes.runner(mac.id)
@@ -764,10 +765,10 @@ struct HostPairingTests {
         #expect(window.inventory(for: shown.id)?.last?.id == mac.id)
         #expect(window.browser.report?.runs.first?.id == run.id)
         let last = window.inventory(for: shown.id)
-        await manager.management.shutDown()
+        await coordinator.management.shutDown()
         window.start()
         window.refresh()
-        // A check of the manager that was under way when it stopped fails in another way than the reads that begin
+        // A check of the coordinator that was under way when it stopped fails in another way than the reads that begin
         // afterwards. Its message stays beside theirs until the next check replaces it.
         try await waitUntil {
             window.inventoryFailure != nil && window.browser.failure != nil && !pane.isOnline && window.issues.count == 1
@@ -779,21 +780,21 @@ struct HostPairingTests {
         #expect(pane.report != nil && !pane.canSave)
     }
 
-    @Test func aFailedCapacityReadLetsTheManagersReportReplaceTheLastSample() async throws {
+    @Test func aFailedCapacityReadLetsTheCoordinatorsReportReplaceTheLastSample() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
-        let manager = managedMac(named: "Manager", at: root)
-        let shown = PairedMac(pairing: HostPairing(id: UUID(), name: "Manager", key: Data(count: 32)), hostID: UUID())
-        let pairing = try pairedDashboard(host: shown)
+        let coordinator = managedMac(named: "Coordinator", at: root)
+        let shown = PairedMac(pairing: HostPairing(id: UUID(), name: "Coordinator", key: Data(count: 32)), hostID: UUID())
+        let pairing = try pairedClient(host: shown)
         let runner = UUID()
         let fails = Mutex(false)
         let server = try await listener(key: shown.pairing.symmetricKey, identity: shown.id.uuidString) { request, reply, next in
             var slots = RunnerSlots(state: "paused")
             switch request {
             case .settings(.read):
-                try await reply(await manager.answer(.read))
+                try await reply(await coordinator.answer(.read))
                 guard case .github(.read) = try await next() else { throw HostLinkError.unexpectedReply }
-                try await reply(await manager.github.answer(.read))
+                try await reply(await coordinator.github.answer(.read))
                 guard case .macs(.read) = try await next() else { throw HostLinkError.unexpectedReply }
             case .macs(.read): break
             case .macs(.remove): return try await reply(.refused("Could not remove Runner"))
@@ -803,13 +804,13 @@ struct HostPairingTests {
             case .runs: return try await reply(.runs(RunReport(runs: [])))
             default: throw HostLinkError.unexpectedReply
             }
-            var report = await manager.managedMacsRelay.report(for: shown.id, on: manager)
+            var report = await coordinator.managedMacsRelay.report(for: shown.id, on: coordinator)
             report.macs = [.init(id: runner, name: "Runner", status: .online, settings: nil, readAt: nil)]
             report.runnerMacs.append(.init(id: runner, name: "Runner", slots: slots))
             try await reply(.macs(report))
         }
         defer { server.task.cancel(); await pairing.shutDown() }
-        let window = DashboardWindowModel(pairing: pairing, pane: .runners)
+        let window = ClientWindowModel(pairing: pairing, pane: .runners)
         await pairing.checkStatus(of: shown.id, at: server.endpoint)
         window.start()
         defer { window.stop() }
@@ -835,7 +836,7 @@ struct HostPairingTests {
         #expect(window.inventory(for: shown.id)?.last?.slots.state == "paused")
     }
 
-    private func actionsManager(
+    private func actionsCoordinator(
         at root: URL, repositories: [GitHubRepository] = [.init(id: 1, fullName: "owner/Project")]
     ) async throws -> HostSettingsModel {
         let installation = HostInstallation(homeDirectory: root.appending(path: "Home"))
@@ -850,12 +851,12 @@ struct HostPairingTests {
             .init(path: "/user/installations", body: #"{"installations":[{"id":10}]}"#),
             .init(path: "/user/installations/10/repositories", body: listing),
         ]).client
-        let manager = managedMac(at: root) { installation in
+        let coordinator = managedMac(at: root) { installation in
             GitHubHostSettings(installation: installation, pool: HostExecutionPool(directory: installation.poolDirectory),
                 client: client, authentication: GitHubAuthentication(clientID: "app", client: client, store: credentials))
         }
-        await manager.github.restore()
-        return manager
+        await coordinator.github.restore()
+        return coordinator
     }
 
     nonisolated private static func workflow(attempt: Int, title: String? = nil) -> ActionRun {
@@ -867,17 +868,17 @@ struct HostPairingTests {
     @Test func actionsKeepUpdatingWhenOnlyTheManagedRunnersReadFails() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
-        let manager = try await actionsManager(at: root)
-        let shown = PairedMac(pairing: HostPairing(id: UUID(), name: "Manager", key: Data(count: 32)), hostID: UUID())
-        let pairing = try pairedDashboard(host: shown)
+        let coordinator = try await actionsCoordinator(at: root)
+        let shown = PairedMac(pairing: HostPairing(id: UUID(), name: "Coordinator", key: Data(count: 32)), hostID: UUID())
+        let pairing = try pairedClient(host: shown)
         let reads = Mutex((lists: 0, jobs: 0))
         let firstList = AsyncStream<Void>.makeStream()
         let server = try await listener(key: shown.pairing.symmetricKey, identity: shown.id.uuidString) { request, reply, next in
             switch request {
             case .settings(.read):
-                try await reply(await manager.answer(.read))
+                try await reply(await coordinator.answer(.read))
                 guard case .github(.read) = try await next() else { throw HostLinkError.unexpectedReply }
-                try await reply(await manager.github.answer(.read))
+                try await reply(await coordinator.github.answer(.read))
                 guard case .macs(.read(refreshing: nil)) = try await next() else { throw HostLinkError.unexpectedReply }
                 try await reply(.refused("Inventory unavailable"))
             case .actions(_, nil):
@@ -898,16 +899,16 @@ struct HostPairingTests {
         await pairing.checkStatus(of: shown.id, at: server.endpoint)
         #expect(pairing.status(of: shown.id) == .unreachable("Inventory unavailable"))
         #expect(pairing.endpoint(for: shown) == server.endpoint)
-        let window = DashboardWindowModel(pairing: pairing)
+        let window = ClientWindowModel(pairing: pairing)
         let browser = window.browser
         browser.source = .github
-        browser.start(manager: .remote(pairing, shown), jobs: pairing.dashboardJobs)
+        browser.start(coordinator: .remote(pairing, shown), jobs: pairing.clientJobs)
         defer { browser.stop() }
         let sources = ActionsView.Source.selected(in: pairing.settings(of: shown.id)?.github)
         let source = try #require(sources.first)
         try await waitUntil { reads.withLock { $0.lists == 1 } }
         #expect(window.loadingRuns(in: sources))
-        #expect(!window.waitingForManager)
+        #expect(!window.waitingForCoordinator)
         firstList.continuation.finish()
         let id = RunBrowser.ID.github(source.id, 42)
         try await waitUntil { browser.actionPages[id]?.details.jobs?.first?.id == 2 }
@@ -930,21 +931,21 @@ struct HostPairingTests {
         #expect(window.jobReadFailure(for: page) == nil)
     }
 
-    @Test func openedWorkflowFollowsRerunsAndKeepsItsJobsWhenTheManagerDisappears() async throws {
+    @Test func openedWorkflowFollowsRerunsAndKeepsItsJobsWhenTheCoordinatorDisappears() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
-        let manager = try await actionsManager(at: root)
-        let shown = PairedMac(pairing: HostPairing(id: UUID(), name: "Manager", key: Data(count: 32)), hostID: UUID())
-        let pairing = try pairedDashboard(host: shown)
+        let coordinator = try await actionsCoordinator(at: root)
+        let shown = PairedMac(pairing: HostPairing(id: UUID(), name: "Coordinator", key: Data(count: 32)), hostID: UUID())
+        let pairing = try pairedClient(host: shown)
         let attempt = Mutex(1)
         let server = try await listener(key: shown.pairing.symmetricKey, identity: shown.id.uuidString) { request, reply, next in
             switch request {
             case .settings(.read):
-                try await reply(await manager.answer(.read))
+                try await reply(await coordinator.answer(.read))
                 guard case .github(.read) = try await next() else { throw HostLinkError.unexpectedReply }
-                try await reply(await manager.github.answer(.read))
+                try await reply(await coordinator.github.answer(.read))
                 guard case .macs(.read) = try await next() else { throw HostLinkError.unexpectedReply }
-                try await reply(.macs(await manager.managedMacsRelay.report(for: shown.id, on: manager)))
+                try await reply(.macs(await coordinator.managedMacsRelay.report(for: shown.id, on: coordinator)))
             case .actions(_, let requested?):
                 let job = ActionJob(id: Int64(requested.number ?? 0), name: "Test", status: "completed",
                                     conclusion: "success", htmlUrl: nil, steps: nil)
@@ -957,17 +958,17 @@ struct HostPairingTests {
         }
         defer { server.task.cancel(); await pairing.shutDown() }
         await pairing.checkStatus(of: shown.id, at: server.endpoint)
-        let window = DashboardWindowModel(pairing: pairing)
+        let window = ClientWindowModel(pairing: pairing)
         let browser = window.browser
         let sources = ActionsView.Source.selected(in: pairing.settings(of: shown.id)?.github)
         let source = try #require(sources.first)
-        // The settings arrived, but the manager disappeared before the first workflow list.
+        // The settings arrived, but the coordinator disappeared before the first workflow list.
         pairing.browsingStateChanged(.waiting(.posix(.ENETDOWN)))
         window.start()
         #expect(browser.failure != nil)
         #expect(!browser.loadingActions(in: [source]))
         #expect(!window.loadingRuns(in: [source]))
-        #expect(!window.waitingForManager)
+        #expect(!window.waitingForCoordinator)
         #expect(window.workflowSettings == nil)
         #expect(!window.loadingInventory)
         window.stop()
@@ -977,7 +978,7 @@ struct HostPairingTests {
         #expect(!panes.environments.waitingForSettings)
         #expect(!panes.repositories(.publicRunners).waitingForSettings)
         await pairing.checkStatus(of: shown.id, at: server.endpoint)
-        browser.start(manager: .remote(pairing, shown), jobs: pairing.dashboardJobs)
+        browser.start(coordinator: .remote(pairing, shown), jobs: pairing.clientJobs)
         defer { browser.stop() }
         let id = RunBrowser.ID.github(source.id, 42)
         try await waitUntil { browser.actionPages[id]?.details.jobs?.first?.id == 1 }
@@ -1027,18 +1028,18 @@ struct HostPairingTests {
     @Test func cachedActionListsFollowRepositorySelectionWhilePollingIsPaused() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
-        let manager = try await actionsManager(at: root, repositories: [
+        let coordinator = try await actionsCoordinator(at: root, repositories: [
             .init(id: 1, fullName: "owner/Project"), .init(id: 2, fullName: "owner/Library")
         ])
-        let shown = PairedMac(pairing: HostPairing(id: UUID(), name: "Manager", key: Data(count: 32)), hostID: UUID())
-        let pairing = try pairedDashboard(host: shown)
+        let shown = PairedMac(pairing: HostPairing(id: UUID(), name: "Coordinator", key: Data(count: 32)), hostID: UUID())
+        let pairing = try pairedClient(host: shown)
         let server = try await listener(key: shown.pairing.symmetricKey, identity: shown.id.uuidString) { request, reply, next in
             guard case .settings(.read) = request else { throw HostLinkError.unexpectedReply }
-            try await reply(await manager.answer(.read))
+            try await reply(await coordinator.answer(.read))
             guard case .github(.read) = try await next() else { throw HostLinkError.unexpectedReply }
-            try await reply(await manager.github.answer(.read))
+            try await reply(await coordinator.github.answer(.read))
             guard case .macs(.read) = try await next() else { throw HostLinkError.unexpectedReply }
-            try await reply(.macs(await manager.managedMacsRelay.report(for: shown.id, on: manager)))
+            try await reply(.macs(await coordinator.managedMacsRelay.report(for: shown.id, on: coordinator)))
         }
         defer { server.task.cancel(); await pairing.shutDown() }
         await pairing.checkStatus(of: shown.id, at: server.endpoint)
@@ -1049,7 +1050,7 @@ struct HostPairingTests {
         await browser.watchActions(sources) { _ in throw HostSettingsError("Unavailable") }
 
         pairing.browsingStateChanged(.waiting(.posix(.ENETDOWN)))
-        browser.start(manager: .remote(pairing, shown), jobs: pairing.dashboardJobs)
+        browser.start(coordinator: .remote(pairing, shown), jobs: pairing.clientJobs)
         defer { browser.stop() }
         #expect(browser.history(in: sources).rows.count == 2)
         #expect(browser.actionErrors(in: sources).count == 2)
@@ -1060,15 +1061,15 @@ struct HostPairingTests {
         pairing.browsingStateChanged(.ready)
         await pairing.checkStatus(of: shown.id, at: server.endpoint)
         #expect(browser.actionErrors(in: sources).count == 2)
-        try manager.github.saveSelection([2])
+        try coordinator.github.saveSelection([2])
         await pairing.refresh(shown.id)
         try await waitUntil { browser.actionErrors(in: sources).count == 1 }
         #expect(browser.actionErrors(in: sources) == ["owner/Library: Unavailable"])
 
-        try manager.github.saveSelection([])
+        try coordinator.github.saveSelection([])
         await pairing.refresh(shown.id)
         try await waitUntil { browser.actionErrors(in: sources).isEmpty }
-        try manager.github.saveSelection([1, 2])
+        try coordinator.github.saveSelection([1, 2])
         await pairing.refresh(shown.id)
         browser.source = .all
         #expect(browser.history(in: sources).rows.isEmpty)
@@ -1095,25 +1096,25 @@ struct HostPairingTests {
         #expect(reads == 2)
     }
 
-    @Test func dashboardWindowSharesBackgroundReadsButChecksRunsAgainBeforeRemoval() async throws {
+    @Test func clientWindowSharesBackgroundReadsButChecksRunsAgainBeforeRemoval() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
-        let manager = managedMac(named: "Manager", at: root)
-        let shown = PairedMac(pairing: HostPairing(id: UUID(), name: "Manager", key: Data(count: 32)), hostID: UUID())
-        let pairing = try pairedDashboard(host: shown)
+        let coordinator = managedMac(named: "Coordinator", at: root)
+        let shown = PairedMac(pairing: HostPairing(id: UUID(), name: "Coordinator", key: Data(count: 32)), hostID: UUID())
+        let pairing = try pairedClient(host: shown)
         let operation = RemoteOperation(repository: "App", name: "App", directory: "", command: .xcode(.init(.test)))
-        var active = HostRun(operation: operation, dashboard: shown.pairing)
+        var active = HostRun(operation: operation, client: shown.pairing)
         active.state = .running
         let reads = Mutex((runs: 0, capacity: 0))
         let held = Mutex(true)
         let server = try await listener(key: shown.pairing.symmetricKey, identity: shown.id.uuidString) { [active] request, reply, next in
             switch request {
             case .settings(.read):
-                try await reply(await manager.answer(.read))
+                try await reply(await coordinator.answer(.read))
                 guard case .github(.read) = try await next() else { throw HostLinkError.unexpectedReply }
-                try await reply(await manager.github.answer(.read))
+                try await reply(await coordinator.github.answer(.read))
                 guard case .macs(.read) = try await next() else { throw HostLinkError.unexpectedReply }
-                try await reply(.macs(await manager.managedMacsRelay.report(for: shown.id, on: manager)))
+                try await reply(.macs(await coordinator.managedMacsRelay.report(for: shown.id, on: coordinator)))
             case .runs:
                 let first = reads.withLock { $0.runs += 1; return $0.runs == 1 }
                 if first { try await waitUntil { held.withLock { !$0 } } }
@@ -1121,23 +1122,23 @@ struct HostPairingTests {
             case .macs(.listRunners):
                 reads.withLock { $0.capacity += 1 }
                 try await waitUntil { held.withLock { !$0 } }
-                try await reply(.macs(await manager.managedMacsRelay.report(for: shown.id, on: manager)))
+                try await reply(.macs(await coordinator.managedMacsRelay.report(for: shown.id, on: coordinator)))
             default: throw HostLinkError.unexpectedReply
             }
         }
         defer { server.task.cancel() }
         await pairing.checkStatus(of: shown.id, at: server.endpoint)
-        let window = DashboardWindowModel(pairing: pairing)
+        let window = ClientWindowModel(pairing: pairing)
         window.start()
         defer { window.stop() }
         try await waitUntil { reads.withLock { $0.runs > 0 && $0.capacity > 0 } }
         window.pane = .settings(.runners)
         window.refresh()
         window.refresh()
-        #expect(await pairing.removalImpact(of: shown.listed) == "1 run on Manager may stop.")
+        #expect(await pairing.removalImpact(of: shown.listed) == "1 run on Coordinator may stop.")
         #expect(reads.withLock { $0.runs == 2 && $0.capacity == 1 })
         let release = Task { held.withLock { $0 = false } }
-        let background = try await pairing.dashboardReply(.runs, from: shown)
+        let background = try await pairing.clientReply(.runs, from: shown)
         await release.value
         guard case .runs(let report) = background else { throw HostLinkError.unexpectedReply }
         #expect(report.runs.isEmpty)
@@ -1155,19 +1156,19 @@ struct HostPairingTests {
     @Test func aSleepingRunnerDoesNotDelayTheSelectedRunner() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
-        let manager = managedMac(named: "Manager", at: root)
+        let coordinator = managedMac(named: "Coordinator", at: root)
         let runner = managedMac(at: root.appending(path: "Runner"))
-        let shown = PairedMac(pairing: HostPairing(id: UUID(), name: "Manager", key: Data(count: 32)), hostID: UUID())
-        let pairing = try pairedDashboard(host: shown)
+        let shown = PairedMac(pairing: HostPairing(id: UUID(), name: "Coordinator", key: Data(count: 32)), hostID: UUID())
+        let pairing = try pairedClient(host: shown)
         let slow = UUID(), selected = UUID()
         let held = Mutex(false)
         let release = AsyncStream<Void>.makeStream()
         let server = try await listener(key: shown.pairing.symmetricKey, identity: shown.id.uuidString) { request, reply, next in
             switch request {
             case .settings(.read):
-                try await reply(await manager.answer(.read))
+                try await reply(await coordinator.answer(.read))
                 guard case .github(.read) = try await next() else { throw HostLinkError.unexpectedReply }
-                try await reply(await manager.github.answer(.read))
+                try await reply(await coordinator.github.answer(.read))
                 guard case .macs(.read) = try await next() else { throw HostLinkError.unexpectedReply }
             case .macs(.read(let id)):
                 if id == slow {
@@ -1181,7 +1182,7 @@ struct HostPairingTests {
             default: throw HostLinkError.unexpectedReply
             }
             let report = await MainActor.run {
-                var report = manager.managedMacsRelay.report(for: shown.id, on: manager)
+                var report = coordinator.managedMacsRelay.report(for: shown.id, on: coordinator)
                 report.macs = [
                     .init(id: slow, name: "Laptop", status: .online, settings: nil, readAt: nil),
                     .init(id: selected, name: "Runner", status: .online, settings: HostSettingsReport(runner), readAt: .now),
@@ -1192,7 +1193,7 @@ struct HostPairingTests {
         }
         defer { release.continuation.finish(); server.task.cancel(); await pairing.shutDown() }
         await pairing.checkStatus(of: shown.id, at: server.endpoint)
-        let window = DashboardWindowModel(pairing: pairing, pane: .general)
+        let window = ClientWindowModel(pairing: pairing, pane: .general)
         let pane = try #require(window.panes?.runner(selected))
         window.start()
         defer { window.stop() }
@@ -1211,14 +1212,14 @@ struct HostPairingTests {
         let runner = managedMac(named: "Mini", at: root.appending(path: "Mini"))
         let mac = try await pair(host.managedMacs, with: runner.management)
         let store = MemorySecretStore()
-        let dashboard = PairedMacs(store: store, name: "Mini", role: .dashboard, browses: false)
-        let window = DashboardWindowModel(pairing: dashboard, service: runner, pane: .mac)
+        let client = PairedMacs(store: store, name: "Mini", role: .client, browses: false)
+        let window = ClientWindowModel(pairing: client, service: runner, pane: .mac)
         let localPane = try #require(window.panes?.mac)
         host.management.start()
         defer {
             window.stop()
             await runner.management.shutDown()
-            await dashboard.shutDown()
+            await client.shutDown()
             await host.managedMacs.shutDown()
             await host.management.shutDown()
         }
@@ -1226,16 +1227,16 @@ struct HostPairingTests {
         try await waitUntil { runner.management.managementPort != nil }
         await host.managedMacs.checkStatus(of: mac.id, at: try local(runner.management.managementPort))
         let granted = try #require(runner.management.grantedHost)
-        try await waitUntil { window.manager?.remoteHost == granted }
-        #expect(store.read() == nil && dashboard.macs.isEmpty)
-        #expect(try RemoteOperationClient.pairedHost(in: dashboard) == nil)
-        #expect(try HostControl.destination(in: dashboard, runsHost: true) == nil)
-        dashboard.browsingStateChanged(.waiting(.posix(.ENETDOWN)))
+        try await waitUntil { window.coordinator?.remoteHost == granted }
+        #expect(store.read() == nil && client.macs.isEmpty)
+        #expect(try RemoteOperationClient.pairedHost(in: client) == nil)
+        #expect(try HostControl.destination(in: client, runsHost: true) == nil)
+        client.browsingStateChanged(.waiting(.posix(.ENETDOWN)))
         window.start()
         #expect(window.connectionFailure != nil && window.panes?.mac.isOnline == false)
         let failure = try #require(window.connectionFailure)
         #expect(window.issues == [failure])
-        #expect(window.waitingForManager)
+        #expect(window.waitingForCoordinator)
         #expect(window.panes?.environments.waitingForSettings == true)
         #expect(window.panes?.repositories(.privateRunners).waitingForSettings == true)
         #expect(window.sidebarGroups.last?.rows.map(\.title) == ["All Runners", "Studio", "Mini"])
@@ -1246,23 +1247,23 @@ struct HostPairingTests {
         #expect(window.panes?.mac.removalCandidate == nil)
         localPane.setPaused(true)
         #expect(runner.isPaused)
-        dashboard.browsingStateChanged(.ready)
+        client.browsingStateChanged(.ready)
         try await waitUntil { host.management.ports[granted.id] != nil }
-        await dashboard.checkStatus(of: granted.id, at: try local(host.management.ports[granted.id]))
+        await client.checkStatus(of: granted.id, at: try local(host.management.ports[granted.id]))
         try await waitUntil { window.browser.report != nil }
         #expect(window.panes?.mac.isOnline == true && window.panes?.runner(mac.id) === localPane)
         try await waitUntil { window.issues.isEmpty }
-        #expect(!window.waitingForManager)
+        #expect(!window.waitingForCoordinator)
         #expect(window.panes?.environments.waitingForSettings == false)
         #expect(window.sidebarGroups.last?.rows.filter { $0.title == "Mini" }.count == 1)
         await runner.management.stopManagement()
         try await waitUntil { window.panes?.mac === localPane }
-        #expect(dashboard.grantedHost == nil && dashboard.endpoint(for: granted) == nil)
-        await #expect(throws: HostLinkError.self) { try await dashboard.dashboardReply(.runs, from: granted) }
+        #expect(client.grantedHost == nil && client.endpoint(for: granted) == nil)
+        await #expect(throws: HostLinkError.self) { try await client.clientReply(.runs, from: granted) }
     }
 
     @Test(arguments: [true, false])
-    func dashboardPairingsSurviveAGrant(sameManager: Bool) async throws {
+    func clientPairingsSurviveAGrant(sameCoordinator: Bool) async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let host = managedMac(named: "Studio", at: root)
@@ -1270,13 +1271,13 @@ struct HostPairingTests {
         let runner = managedMac(named: "Mini", at: root.appending(path: "Mini"))
         let mac = try await pair(host.managedMacs, with: runner.management)
         let store = MemorySecretStore()
-        let dashboard = PairedMacs(store: store, name: "Mini", role: .dashboard, browses: false)
-        let pairedHost = sameManager ? host : other
-        let old = try await pair(dashboard, with: pairedHost.management)
+        let client = PairedMacs(store: store, name: "Mini", role: .client, browses: false)
+        let pairedHost = sameCoordinator ? host : other
+        let old = try await pair(client, with: pairedHost.management)
         let original = store.read()
         host.management.start()
         defer {
-            await dashboard.shutDown()
+            await client.shutDown()
             await runner.management.shutDown()
             await host.managedMacs.shutDown()
             await host.management.shutDown()
@@ -1285,27 +1286,27 @@ struct HostPairingTests {
         try await waitUntil { runner.management.managementPort != nil && pairedHost.management.ports[old.id] != nil }
         await host.managedMacs.checkStatus(of: mac.id, at: try local(runner.management.managementPort))
         let grant = try #require(runner.management.grantedHost)
-        let window = DashboardWindowModel(pairing: dashboard, service: runner)
-        #expect(window.manager?.remoteHost == (sameManager ? old : grant))
+        let window = ClientWindowModel(pairing: client, service: runner)
+        #expect(window.coordinator?.remoteHost == (sameCoordinator ? old : grant))
         let message = "This Mac will still show the group through management. Results from this pairing will no longer appear here."
-        #expect(dashboard.continuingAccess(afterRemoving: old.id) == (sameManager ? message : nil))
+        #expect(client.continuingAccess(afterRemoving: old.id) == (sameCoordinator ? message : nil))
         #expect(window.panes?.localRunner == mac.id)
-        #expect(try HostControl.destination(in: dashboard, runsHost: true) == old)
+        #expect(try HostControl.destination(in: client, runsHost: true) == old)
         #expect(store.read() == original)
-        await dashboard.checkStatus(of: old.id, at: try local(pairedHost.management.ports[old.id]))
+        await client.checkStatus(of: old.id, at: try local(pairedHost.management.ports[old.id]))
         window.showPairedHost()
-        #expect(window.manager?.remoteHost == old)
-        #expect((window.panes?.localRunner != nil) == sameManager)
-        #expect(pairedHost.management.dashboards.map(\.id) == [old.id])
-        await dashboard.remove(old.id)
-        try await waitUntil { window.manager?.remoteHost == grant }
-        #expect(pairedHost.management.dashboards.isEmpty)
-        #expect(runner.management.grantedHost == grant && dashboard.dashboardHost == nil)
-        #expect(host.authorizesDashboard(grant.id))
-        #expect(try RemoteOperationClient.pairedHost(in: dashboard) == nil)
+        #expect(window.coordinator?.remoteHost == old)
+        #expect((window.panes?.localRunner != nil) == sameCoordinator)
+        #expect(pairedHost.management.clients.map(\.id) == [old.id])
+        await client.remove(old.id)
+        try await waitUntil { window.coordinator?.remoteHost == grant }
+        #expect(pairedHost.management.clients.isEmpty)
+        #expect(runner.management.grantedHost == grant && client.clientHost == nil)
+        #expect(host.authorizesClient(grant.id))
+        #expect(try RemoteOperationClient.pairedHost(in: client) == nil)
     }
 
-    @Test func aRunnerKeepsItsOwnPaneBeforeAndAfterTheManagersReply() async throws {
+    @Test func aRunnerKeepsItsOwnPaneBeforeAndAfterTheCoordinatorsReply() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let host = managedMac(named: "Studio", at: root)
@@ -1315,16 +1316,16 @@ struct HostPairingTests {
         await runner.refreshPoolStatus()
         let sibling = try await pair(host.managedMacs, with: other.management)
         let original = try await pair(host.managedMacs, with: runner.management)
-        let dashboard = PairedMacs(store: MemorySecretStore(), name: "Mini", role: .dashboard, browses: false)
-        let shown = try await pair(dashboard, with: host.management)
+        let client = PairedMacs(store: MemorySecretStore(), name: "Mini", role: .client, browses: false)
+        let shown = try await pair(client, with: host.management)
         defer {
-            await dashboard.shutDown()
+            await client.shutDown()
             await host.management.shutDown()
             await host.managedMacs.shutDown()
             await runner.management.shutDown()
             await other.management.shutDown()
         }
-        let model = DashboardWindowModel(pairing: dashboard, service: runner, pane: .mac)
+        let model = ClientWindowModel(pairing: client, service: runner, pane: .mac)
         model.start()
         defer { model.stop() }
         let pane = try #require(model.panes?.mac)
@@ -1336,11 +1337,11 @@ struct HostPairingTests {
         #expect(pane.canSave)
         try await waitUntil { host.management.ports[shown.id] != nil }
         let endpoint = try local(host.management.ports[shown.id])
-        let opened = DashboardWindowModel(pairing: dashboard, service: runner)
-        let notification = HostRun.ID(dashboard: shown.id, submission: UUID())
+        let opened = ClientWindowModel(pairing: client, service: runner)
+        let notification = HostRun.ID(client: shown.id, submission: UUID())
         _ = NSApplication.shared
-        DashboardSplitViewController(model: opened).openRun(notification)
-        await dashboard.checkStatus(of: shown.id, at: endpoint)
+        ClientSplitViewController(model: opened).openRun(notification)
+        await client.checkStatus(of: shown.id, at: endpoint)
         try await waitUntil { opened.panes?.localRunner == original.id }
         #expect(opened.browser.selection == .submitted(.mac(notification)))
         try await waitUntil { model.panes?.localRunner == original.id && model.browser.report != nil }
@@ -1351,7 +1352,7 @@ struct HostPairingTests {
         #expect(XcodeStorageAccess.instructions(on: panes.runner(sibling.id).mac).hasPrefix("Mini will retry"))
         #expect(model.sidebarGroups.last?.rows.map(\.title) == ["All Runners", "Studio", "Mini", "Mini"])
         #expect(model.shownPane == .settings(.managedMac(original.id)))
-        dashboard.browsingStateChanged(.waiting(.posix(.ENETDOWN)))
+        client.browsingStateChanged(.waiting(.posix(.ENETDOWN)))
         try await waitUntil { model.browser.failure != nil }
         #expect(model.browser.report != nil && !panes.mac.isOnline)
         #expect(pane.canSave && pane.connection == nil)
@@ -1363,8 +1364,8 @@ struct HostPairingTests {
         pane.save()
         try await waitUntil { !pane.isSaving }
         #expect(try runner.pool.configuration()?.maximumConcurrentJobs == 2)
-        dashboard.browsingStateChanged(.ready)
-        await dashboard.checkStatus(of: shown.id, at: endpoint)
+        client.browsingStateChanged(.ready)
+        await client.checkStatus(of: shown.id, at: endpoint)
         try await waitUntil { model.browser.failure == nil && panes.mac.isOnline }
         #expect(model.panes?.runner(original.id) === pane)
         #expect(!pane.hasEdits)
@@ -1375,7 +1376,7 @@ struct HostPairingTests {
         let replacement = try await pair(host.managedMacs, with: runner.management)
         #expect(replacement.id != original.id)
         #expect(!model.showingPairedHost)
-        await dashboard.refresh(shown.id)
+        await client.refresh(shown.id)
         try await waitUntil { model.panes?.localRunner == replacement.id }
         #expect(model.panes?.runner(replacement.id) === pane)
         #expect(model.panes?.runner(sibling.id) !== pane)
@@ -1387,27 +1388,27 @@ struct HostPairingTests {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let store = MemorySecretStore()
-        let manager = HostPairing(id: UUID(), name: "Studio", key: Data(count: 32))
-        try store.write(JSONEncoder().encode(HostManagement.Record(hostID: UUID(), manager: manager)))
+        let coordinator = HostPairing(id: UUID(), name: "Studio", key: Data(count: 32))
+        try store.write(JSONEncoder().encode(HostManagement.Record(hostID: UUID(), coordinator: coordinator)))
         let runner = managedMac(named: "Mini", store: store, at: root)
         let shown = PairedMac(pairing: HostPairing(id: UUID(), name: "Studio", key: Data(count: 32)), hostID: UUID())
-        let dashboard = try pairedDashboard(host: shown)
-        defer { await dashboard.shutDown() }
-        let model = DashboardWindowModel(pairing: dashboard, service: runner)
+        let client = try pairedClient(host: shown)
+        defer { await client.shutDown() }
+        let model = ClientWindowModel(pairing: client, service: runner)
         model.showPairedHost()
         try #require(model.showingPairedHost)
         _ = NSApplication.shared
-        let content = DashboardSplitViewController(model: model)
-        let window = DashboardWindow(contentViewController: content)
+        let content = ClientSplitViewController(model: model)
+        let window = ClientWindow(contentViewController: content)
         defer {
             content.viewDidDisappear()
             window.contentViewController = nil
         }
         content.viewDidDisappear()
         await runner.management.stopManagement()
-        try await waitUntil { model.manager?.localSettings === runner }
+        try await waitUntil { model.coordinator?.localSettings === runner }
 
-        let job = dashboard.dashboardJobs.submit(RunPlan(scheme: "Reader"), to: shown)
+        let job = client.clientJobs.submit(RunPlan(scheme: "Reader"), to: shown)
         await job.task?.value
         content.openRun(job.id)
         content.viewWillAppear()
@@ -1415,26 +1416,26 @@ struct HostPairingTests {
         #expect(job.isDetailVisible)
     }
 
-    @Test func managerWindowRefreshesRunnersWhileEditingEnvironments() async throws {
+    @Test func coordinatorWindowRefreshesRunnersWhileEditingEnvironments() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
-        let manager = managedMac(named: "Manager", at: root)
+        let coordinator = managedMac(named: "Coordinator", at: root)
         let runner = managedMac(named: "Runner", at: root.appending(path: "Runner"))
-        let mac = try await pair(manager.managedMacs, with: runner.management)
+        let mac = try await pair(coordinator.managedMacs, with: runner.management)
         defer {
             await runner.management.shutDown()
-            await manager.managedMacs.shutDown()
+            await coordinator.managedMacs.shutDown()
         }
         try await waitUntil { runner.management.managementPort != nil }
-        await manager.managedMacs.checkStatus(of: mac.id, at: try local(runner.management.managementPort))
+        await coordinator.managedMacs.checkStatus(of: mac.id, at: try local(runner.management.managementPort))
         runner.runnerScanError = "Unreadable"
-        let window = serviceWindow(manager, pane: .environments)
+        let window = serviceWindow(coordinator, pane: .environments)
         let panes = try #require(window.panes)
-        #expect(panes.general.localManager === manager)
+        #expect(panes.general.localCoordinator === coordinator)
         #expect(!panes.general.showsSave)
         #expect(window.sidebarGroups.first?.rows.map(\.title) == ["Runs"])
         _ = NSApplication.shared
-        let content = DashboardSplitViewController(model: window)
+        let content = ClientSplitViewController(model: window)
         #expect(content.windowCommands.map(\.title).contains("New Run…"))
         let settings = try #require(content.windowCommands.first { $0.keyEquivalent == "," })
         let select = try #require(settings.action)
@@ -1448,7 +1449,7 @@ struct HostPairingTests {
         defer { window.stop() }
         try await waitUntil { window.runnerSamples?.first?.id == mac.id && panes.runner(mac.id).report?.runnerScanError == "Unreadable" }
         window.pane = .settings(.runners)
-        #expect(window.inventory(for: nil)?.map(\.name) == ["Manager", "Runner"])
+        #expect(window.inventory(for: nil)?.map(\.name) == ["Coordinator", "Runner"])
         #expect(window.title == "All Runners")
         window.pane = .settings(.environments)
         #expect(window.panes?.environments.selectedEnvironment == .shared(.environment))
@@ -1456,7 +1457,7 @@ struct HostPairingTests {
         let value = HostJobOptions.Entry(name: "REGION", value: "local")
         let draft = HostJobOptions.Entry(name: "SWIFT_VERSION", value: "6.0")
         panes.environments[jobOptions: .buildSettings] = [draft]
-        _ = try manager.installation.parameters.update([.environment: [value]])
+        _ = try coordinator.installation.parameters.update([.environment: [value]])
         window.refresh()
         #expect(panes.environments[jobOptions: .environment] == [value])
         #expect(panes.environments[jobOptions: .buildSettings] == [draft])
@@ -1467,7 +1468,7 @@ struct HostPairingTests {
         var remote = value
         remote.value = "west"
         remote.isEnabled = false
-        _ = try manager.installation.parameters.update([.environment: [remote], .buildSettings: [draft]])
+        _ = try coordinator.installation.parameters.update([.environment: [remote], .buildSettings: [draft]])
         window.refresh()
         #expect(environments[jobOptions: .environment] == [value])
         #expect(environments[jobOptions: .buildSettings].isEmpty)
@@ -1479,14 +1480,14 @@ struct HostPairingTests {
         environments.editingOption = remote
         var edit = remote
         edit.name = "ZONE"
-        _ = try manager.installation.parameters.update([.environment: [value]])
+        _ = try coordinator.installation.parameters.update([.environment: [value]])
         window.refresh()
         #expect(environments[jobOptions: .environment] == [remote])
         environments.updateJobOption(edit, in: .environment)
         environments.editingOption = nil
         window.refresh()
         #expect(environments[jobOptions: .environment] == [edit])
-        #expect(manager.jobOptions?.environment == [value] && environments.hasEdits)
+        #expect(coordinator.jobOptions?.environment == [value] && environments.hasEdits)
         window.stop()
         #expect(window.runnerSamples?.isEmpty == true)
     }
@@ -1574,20 +1575,20 @@ struct HostPairingTests {
         let mac = UUID()
         let id = UUID()
         let key = Data(repeating: 7, count: 32)
-        let manager = HostPairing(id: id, name: "Manager", key: key)
+        let coordinator = HostPairing(id: id, name: "Coordinator", key: key)
         let runner = HostPairing(id: id, name: "Mini", key: key)
-        try workerStore.write(JSONEncoder().encode(HostManagement.Record(hostID: mac, manager: manager)))
+        try workerStore.write(JSONEncoder().encode(HostManagement.Record(hostID: mac, coordinator: coordinator)))
         try peers.write(JSONEncoder().encode([PairedMac(pairing: runner, hostID: mac)]))
         let worker = managedMac(named: "Mini", store: workerStore, at: root.appending(path: "runner"))
         let service = HostSettingsService(installation: worker.installation)
         _ = try await service.update(.xcode(developerDirectory: "/private/Xcode.app/Contents/Developer"), source: .mcp)
         try worker.installation.auditQueue.bindAudit(to: id)
-        let dashboard = UUID()
-        AuditOperation.$current.withValue(.init(requester: dashboard, requesterName: "Lab")) { worker.setPaused(true) }
+        let client = UUID()
+        AuditOperation.$current.withValue(.init(requester: client, requesterName: "Lab")) { worker.setPaused(true) }
         let operation = UUID()
         await AuditOperation.$current.withValue(.init(id: operation, requester: id)) {
             _ = await worker.answer(.setPaused(false), requester: id)
-            worker.queueAcknowledgment(operation, outcome: "acknowledged", to: manager)
+            worker.queueAcknowledgment(operation, outcome: "acknowledged", to: coordinator)
         }
         let restored = HostInstallation(homeDirectory: worker.installation.homeDirectory)
         let batch = try restored.auditQueue.delivery(for: id)
@@ -1614,32 +1615,32 @@ struct HostPairingTests {
         #expect(result.events.allSatisfy { $0.actor == id.uuidString && $0.macName == "Mini" })
         #expect(result.events.contains { $0.source == "mcp" })
         let pause = try #require(result.events.first { $0.event == "runner.pause" })
-        #expect(pause.category == "configuration" && pause.source == "dashboard")
-        #expect(pause.details["initiator"] == dashboard.uuidString)
+        #expect(pause.category == "configuration" && pause.source == "client")
+        #expect(pause.details["initiator"] == client.uuidString)
         let operationOnRunner = RemoteOperation(repository: "App", name: "App", directory: "",
             command: .xcode(.init(.test, arguments: ["--destination=generic/platform=iOS", "--", "-destination", "platform=macOS"])))
-        let run = HostRun(operation: operationOnRunner, dashboard: HostPairing(id: dashboard, name: "Lab", key: nil))
+        let run = HostRun(operation: operationOnRunner, client: HostPairing(id: client, name: "Lab", key: nil))
         worker.operations.history.begin(run)
         worker.operations.history.interrupt(run.id)
         await worker.operations.history.flush()
         let runs = try restored.auditQueue.delivery(for: id)
         try await reopened.receiveAudit(runs, from: runner)
         try restored.auditQueue.acknowledge(runs, for: id)
-        let filter = AuditQuery(submissionID: run.id.submission.uuidString, dashboardID: dashboard.uuidString)
+        let filter = AuditQuery(submissionID: run.id.submission.uuidString, clientID: client.uuidString)
         guard case .audit(let history) = await reopened.answerAudit(.list(filter)) else { throw HostLinkError.unexpectedReply }
         #expect(history.events.count == 2)
         #expect(history.events.last?.details["destination"] == "generic/platform=iOS | platform=macOS")
         #expect(Set(history.events.map(\.operationID)).count == 1)
         #expect(AuditTrace(events: history.events, gaps: []).summary.outcome == "interrupted")
-        #expect(history.events.allSatisfy { $0.details["target"] == "manager" })
+        #expect(history.events.allSatisfy { $0.details["target"] == "coordinator" })
         var aggregate = filter
         aggregate.groupBy = .mac
         guard case .audit(let totals) = await reopened.answerAudit(.list(aggregate)) else { throw HostLinkError.unexpectedReply }
-        let dashboardJobs = try #require(totals.summary?.groups.first)
-        #expect(dashboardJobs.jobs == 1 && dashboardJobs.submissionAttempts == 1)
-        #expect(dashboardJobs.cancelled == 1 && dashboardJobs.denominator == 0)
+        let clientJobs = try #require(totals.summary?.groups.first)
+        #expect(clientJobs.jobs == 1 && clientJobs.submissionAttempts == 1)
+        #expect(clientJobs.cancelled == 1 && clientJobs.denominator == 0)
         let first = GitHubRunnerJob(id: UUID(), repositoryID: 1, repository: "org/project", runnerID: 2, jit: "one-job", policy: nil)
-        let audit = RunnerAudit(job: first, slot: 1, workload: "macOS", manager: id,
+        let audit = RunnerAudit(job: first, slot: 1, workload: "macOS", coordinator: id,
                                 installation: restored, settings: worker)
         var channel: [Int32] = [-1, -1]
         try #require(socketpair(AF_UNIX, SOCK_DGRAM, 0, &channel) == 0)
@@ -1671,7 +1672,7 @@ struct HostPairingTests {
         let blocked = restored.hostRoot.appending(path: "PendingAudit/" + id.uuidString)
         try FileManager.default.removeItem(at: blocked)
         try Data().write(to: blocked)
-        worker.queueAcknowledgment(UUID(), outcome: "acknowledged", to: manager)
+        worker.queueAcknowledgment(UUID(), outcome: "acknowledged", to: coordinator)
         try FileManager.default.removeItem(at: blocked)
         let loss = try restored.auditQueue.delivery(for: id)
         try await reopened.receiveAudit(loss, from: runner)
@@ -1680,7 +1681,7 @@ struct HostPairingTests {
             throw HostLinkError.unexpectedReply
         }
         #expect(incomplete.coverage.gaps.contains("writeFailed/" + id.uuidString))
-        guard case .audit(let local) = await reopened.answerAudit(.list(.init(mac: "manager"))) else {
+        guard case .audit(let local) = await reopened.answerAudit(.list(.init(mac: "coordinator"))) else {
             throw HostLinkError.unexpectedReply
         }
         #expect(local.coverage.complete)
@@ -1726,7 +1727,7 @@ struct HostPairingTests {
         defer { try? FileManager.default.removeItem(at: root) }
         let store = MemorySecretStore()
         let pairing = HostPairing(id: UUID(), name: "Laptop", key: Data(repeating: 3, count: 32))
-        try store.write(JSONEncoder().encode(HostManagement.Record(hostID: UUID(), dashboards: [pairing])))
+        try store.write(JSONEncoder().encode(HostManagement.Record(hostID: UUID(), clients: [pairing])))
         let host = managedMac(store: store, at: root)
         let time = Date()
         for i in 0..<3 {
@@ -1737,7 +1738,7 @@ struct HostPairingTests {
         }
         var query = AuditQuery(mac: "Managed", actor: "Laptop", category: "configuration", limit: 1)
         guard case .audit(let first) = await host.answerAudit(.list(query), from: pairing.id) else {
-            Issue.record("Dashboard could not read events")
+            Issue.record("Client could not read events")
             return
         }
         #expect(first.events.first?.restricted == false)
@@ -1751,17 +1752,17 @@ struct HostPairingTests {
         query.cursor = try #require(first.nextCursor)
         query.since = .distantFuture
         guard case .audit(let second) = await host.answerAudit(.list(query), from: pairing.id) else {
-            Issue.record("Dashboard could not continue")
+            Issue.record("Client could not continue")
             return
         }
         #expect(second.events.map(\.event) == ["runner.pause"])
         #expect(second.nextCursor == nil)
         guard case .refused = await host.answerAudit(.retention(days: 1), from: pairing.id) else {
-            Issue.record("Dashboard without key access changed retention")
+            Issue.record("Client without key access changed retention")
             return
         }
         guard case .audit(let all) = await host.answerAudit(.list(.init(category: "configuration"))) else {
-            Issue.record("Manager could not read events")
+            Issue.record("Coordinator could not read events")
             return
         }
         #expect(all.events.count == 3)
@@ -1825,9 +1826,9 @@ struct HostPairingTests {
         } while replay.cursor != nil
         #expect(ids == [old, current, next, late, newest])
 
-        for (index, mac) in [UUID().uuidString, "manager"].enumerated() {
+        for (index, mac) in [UUID().uuidString, "coordinator"].enumerated() {
             let request = String(index + 1)
-            let completion = AuditEvent(actor: "manager", source: "github", mac: "manager", repository: "42",
+            let completion = AuditEvent(actor: "coordinator", source: "github", mac: "coordinator", repository: "42",
                                         category: "dispatch", event: "dispatch.jobCompleted", outcome: "completed",
                                         details: ["scaleSetID": "7", "runnerRequestID": request])
             host.audit.record(completion)
@@ -1835,7 +1836,7 @@ struct HostPairingTests {
             let initial = try await page(filtered)
             filtered.cursor = initial.resumeCursor
             let dispatch = UUID().uuidString
-            host.audit.record(AuditEvent(operationID: dispatch, actor: "manager", source: "github", mac: mac,
+            host.audit.record(AuditEvent(operationID: dispatch, actor: "coordinator", source: "github", mac: mac,
                                         repository: "42", category: "dispatch", event: "dispatch.jobStarted", outcome: "running",
                                         details: ["dispatchID": dispatch, "scaleSetID": "7", "runnerRequestID": request, "runnerID": "8"]))
             let correction = try await page(filtered)
@@ -1894,7 +1895,7 @@ struct HostPairingTests {
             details["attemptID"] = id
             details["dispatchID"] = id
             if id == retry { details["previousDispatchID"] = first }
-            host.audit.record(AuditEvent(operationID: id, actor: "manager", source: "github", mac: "manager",
+            host.audit.record(AuditEvent(operationID: id, actor: "coordinator", source: "github", mac: "coordinator",
                                          repository: "42", category: String(name.prefix { $0 != "." }),
                                          event: name, outcome: outcome, reason: reason, details: details))
         }
@@ -1931,7 +1932,7 @@ struct HostPairingTests {
                                category: "submission", event: "submission.candidate", outcome: "selected", details: fields)
         host.audit.record(event)
         event.eventID = UUID().uuidString
-        event.mac = "manager"
+        event.mac = "coordinator"
         event.event = "submission.exit"
         event.outcome = "failed"
         host.audit.record(event)
@@ -2112,27 +2113,27 @@ struct HostPairingTests {
     @Test func failedPauseStaysWithTheRunnerControl() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
-        let manager = managedMac(at: root)
-        let window = serviceWindow(manager, pane: .general)
-        manager.hostState = .stopping
-        manager.setPaused(true)
-        await manager.audit.flush()
-        let error = try #require(manager.pauseError)
+        let coordinator = managedMac(at: root)
+        let window = serviceWindow(coordinator, pane: .general)
+        coordinator.hostState = .stopping
+        coordinator.setPaused(true)
+        await coordinator.audit.flush()
+        let error = try #require(coordinator.pauseError)
         #expect(window.issues.isEmpty)
         window.pane = .settings(.mac)
         #expect(window.panes?.mac.pauseError == error)
         #expect(window.issues.isEmpty)
     }
 
-    @Test func dashboardRefreshKeepsEarlierRepliesWhenTheLastReadFails() async throws {
+    @Test func clientRefreshKeepsEarlierRepliesWhenTheLastReadFails() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let host = managedMac(at: root)
-        let dashboard = PairedMacs(store: MemorySecretStore(), name: "Dashboard", role: .dashboard, browses: false)
-        let shown = try await pair(dashboard, with: host.management)
+        let client = PairedMacs(store: MemorySecretStore(), name: "Client", role: .client, browses: false)
+        let shown = try await pair(client, with: host.management)
         let (server, endpoint) = try await listener(key: shown.pairing.symmetricKey, identity: shown.id.uuidString) { request, reply, next in
             switch request {
-            case .runs: return try await reply(.refused("No history on this manager"))
+            case .runs: return try await reply(.refused("No history on this coordinator"))
             case .macs(.listRunners): return try await reply(.refused("Capacity unavailable"))
             case .macs(.read): return try await reply(.refused("Runner settings unavailable"))
             case .settings(.read): break
@@ -2145,34 +2146,34 @@ struct HostPairingTests {
             try await reply(.refused("Inventory unavailable"))
         }
         defer { server.cancel() }
-        await dashboard.checkStatus(of: shown.id, at: endpoint)
-        #expect(dashboard.status(of: shown.id) == .unreachable("Inventory unavailable"))
-        #expect(dashboard.settings[shown.id]?.report != nil)
-        #expect(dashboard.settings[shown.id]?.github != nil)
-        let window = DashboardWindowModel(pairing: dashboard)
-        #expect(window.workflowSettings == dashboard.settings[shown.id]?.github)
+        await client.checkStatus(of: shown.id, at: endpoint)
+        #expect(client.status(of: shown.id) == .unreachable("Inventory unavailable"))
+        #expect(client.settings[shown.id]?.report != nil)
+        #expect(client.settings[shown.id]?.github != nil)
+        let window = ClientWindowModel(pairing: client)
+        #expect(window.workflowSettings == client.settings[shown.id]?.github)
         window.start()
         #expect(window.loadingRuns(in: []))
-        #expect(!window.waitingForManager)
-        await dashboard.macsManaged(by: shown.id).refresh(UUID())
+        #expect(!window.waitingForCoordinator)
+        await client.macsManaged(by: shown.id).refresh(UUID())
         try await waitUntil { window.inventoryFailure != nil && window.browser.failure != nil }
-        #expect(window.issues == ["Inventory unavailable", "Capacity unavailable", "No history on this manager", "Runner settings unavailable"])
-        dashboard.browsingStateChanged(.waiting(.posix(.ENETDOWN)))
-        #expect(window.manager?.location == nil)
-        #expect(window.issues.contains("No history on this manager"))
+        #expect(window.issues == ["Inventory unavailable", "Capacity unavailable", "No history on this coordinator", "Runner settings unavailable"])
+        client.browsingStateChanged(.waiting(.posix(.ENETDOWN)))
+        #expect(window.coordinator?.location == nil)
+        #expect(window.issues.contains("No history on this coordinator"))
         window.stop()
         await host.management.shutDown()
-        await dashboard.shutDown()
+        await client.shutDown()
     }
 
     @Test func statusReadsSettingsOnceAndReportsFailedJobDefaults() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
-        let manager = managedMac(at: root.appending(path: "Manager"))
+        let coordinator = managedMac(at: root.appending(path: "Coordinator"))
         let worker = managedMac(at: root.appending(path: "Worker"))
-        let macs = manager.managedMacs
+        let macs = coordinator.managedMacs
         let mac = try await pair(macs, with: worker.management)
-        try manager.saveJobOptions([.environment: [.init(name: "LANG", value: "fr")]])
+        try coordinator.saveJobOptions([.environment: [.init(name: "LANG", value: "fr")]])
         let reads = Mutex(0)
         let (server, endpoint) = try await listener(key: mac.pairing.symmetricKey, identity: mac.id.uuidString) { request, reply, _ in
             switch request {
@@ -2199,11 +2200,11 @@ struct HostPairingTests {
     @Test func aMacChangesEndpointsWhileReceivingJobDefaults() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
-        let manager = managedMac(at: root.appending(path: "Manager"))
+        let coordinator = managedMac(at: root.appending(path: "Coordinator"))
         let worker = managedMac(at: root.appending(path: "Worker"))
-        let macs = manager.managedMacs
+        let macs = coordinator.managedMacs
         let mac = try await pair(macs, with: worker.management)
-        try manager.saveJobOptions([.environment: [.init(name: "LANG", value: "en")]])
+        try coordinator.saveJobOptions([.environment: [.init(name: "LANG", value: "en")]])
 
         @Sendable @MainActor func answer(_ request: HostLinkRequest) async throws -> HostLinkReply {
             if case .syncJobOptions(let options) = request { try worker.applyJobOptions(options, from: mac.id) }
@@ -2225,7 +2226,7 @@ struct HostPairingTests {
         let first = Task { await macs.checkStatus(of: mac.id, at: old.endpoint) }
         var arrivals = requested.stream.makeAsyncIterator()
         _ = await arrivals.next()
-        try manager.saveJobOptions([.environment: []])
+        try coordinator.saveJobOptions([.environment: []])
         let moved = Task { await macs.checkStatus(of: mac.id, at: replacement.endpoint) }
         try await waitUntil { macs.endpoint(for: mac) == replacement.endpoint }
         // The old write completes after the endpoint changes. The new read must observe that write.
@@ -2245,9 +2246,9 @@ struct HostPairingTests {
     @Test func dispatchSharesTheRunnerReadAndAppliesCurrentJobDefaults() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
-        let manager = managedMac(at: root.appending(path: "Manager"))
+        let coordinator = managedMac(at: root.appending(path: "Coordinator"))
         let worker = managedMac(at: root.appending(path: "Worker"))
-        let macs = manager.managedMacs
+        let macs = coordinator.managedMacs
         let mac = try await pair(macs, with: worker.management)
         let concurrentReads = Mutex<Int?>(nil)
         let firstRead = AsyncStream<Void>.makeStream()
@@ -2279,12 +2280,12 @@ struct HostPairingTests {
         var callers = started.stream.makeAsyncIterator()
         _ = await callers.next()
         let options = [HostJobOptions.Entry(name: "DEVELOPER_DIR", value: "")]
-        try manager.saveJobOptions([.environment: options])
+        try coordinator.saveJobOptions([.environment: options])
         resumeRead.continuation.finish()
         let reports = try await [one.value, two.value]
         #expect(concurrentReads.withLock { $0 } == 1)
         #expect(reports.allSatisfy { $0.jobOptions?.environment == options })
-        #expect(try manager.distributionDeveloperDirectory() == "")
+        #expect(try coordinator.distributionDeveloperDirectory() == "")
         #expect(try worker.distributionDeveloperDirectory() == "")
         await worker.management.shutDown()
         await macs.shutDown()
@@ -2293,9 +2294,9 @@ struct HostPairingTests {
     @Test func aReadAfterSavingLabelsDoesNotShareAnEarlierSnapshot() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
-        let manager = managedMac(at: root.appending(path: "Manager"))
+        let coordinator = managedMac(at: root.appending(path: "Coordinator"))
         let worker = managedMac(at: root.appending(path: "Worker"))
-        let macs = manager.managedMacs
+        let macs = coordinator.managedMacs
         let mac = try await pair(macs, with: worker.management)
         let hold = Mutex(false)
         let captured = AsyncStream<Void>.makeStream()
@@ -2347,9 +2348,9 @@ struct HostPairingTests {
     @Test func dispatchSkipsARunnerAfterOneUnansweredSettingsRead() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
-        let manager = managedMac(at: root.appending(path: "Manager"))
+        let coordinator = managedMac(at: root.appending(path: "Coordinator"))
         let worker = managedMac(at: root.appending(path: "Worker"))
-        let macs = manager.managedMacs
+        let macs = coordinator.managedMacs
         let mac = try await pair(macs, with: worker.management)
         let unanswered = Mutex<Int?>(nil)
         let runner = try await listener(key: mac.pairing.symmetricKey, identity: mac.id.uuidString) { _, reply, _ in
@@ -2406,7 +2407,7 @@ struct HostPairingTests {
         try unreadable.write(to: labels)
         try unreadable.write(to: developer)
         let runner = managedMac(at: root)
-        let macs = PairedMacs(store: MemorySecretStore(), name: "Manager", role: .manager, browses: false)
+        let macs = PairedMacs(store: MemorySecretStore(), name: "Coordinator", role: .coordinator, browses: false)
         let (pane, refresh) = try await runnerPane(for: runner, paired: paired, macs: macs)
         let draft = try #require(pane.draft)
         let labelsError = try #require(pane.report?.runnerLabelsReadError)
@@ -2502,7 +2503,7 @@ struct HostPairingTests {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let runner = managedMac(at: root)
-        let macs = PairedMacs(store: MemorySecretStore(), name: "Manager", role: .manager, browses: false)
+        let macs = PairedMacs(store: MemorySecretStore(), name: "Coordinator", role: .coordinator, browses: false)
         defer {
             await runner.management.shutDown()
             await macs.shutDown()
@@ -2579,7 +2580,7 @@ struct HostPairingTests {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let runner = managedMac(at: root)
-        let macs = PairedMacs(store: MemorySecretStore(), name: "Manager", role: .manager, browses: false)
+        let macs = PairedMacs(store: MemorySecretStore(), name: "Coordinator", role: .coordinator, browses: false)
         defer {
             await runner.management.shutDown()
             await macs.shutDown()
@@ -2607,7 +2608,7 @@ struct HostPairingTests {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let runner = managedMac(at: root)
-        let macs = PairedMacs(store: MemorySecretStore(), name: "Manager", role: .manager, browses: false)
+        let macs = PairedMacs(store: MemorySecretStore(), name: "Coordinator", role: .coordinator, browses: false)
         defer {
             await runner.management.shutDown()
             await macs.shutDown()
@@ -2636,7 +2637,7 @@ struct HostPairingTests {
         defer { try? FileManager.default.removeItem(at: root) }
         let store = MemorySecretStore()
         let runner = managedMac(store: store, at: root)
-        let macs = PairedMacs(store: MemorySecretStore(), name: "Manager", role: .manager, browses: false)
+        let macs = PairedMacs(store: MemorySecretStore(), name: "Coordinator", role: .coordinator, browses: false)
         let (pane, _) = try await runnerPane(for: runner, paired: true, macs: macs)
         let mac = try #require(pane.listedMac)
         let draft = try #require(pane.draft)
@@ -2677,7 +2678,7 @@ struct HostPairingTests {
         let runner = managedMac(store: store, at: root)
         await runner.configureDefaultPool()
         await runner.refreshPoolStatus()
-        let macs = PairedMacs(store: MemorySecretStore(), name: "Manager", role: .manager, browses: false)
+        let macs = PairedMacs(store: MemorySecretStore(), name: "Coordinator", role: .coordinator, browses: false)
         let mac = try await pair(macs, with: runner.management)
         try await waitUntil { runner.management.managementPort != nil }
         await macs.checkStatus(of: mac.id, at: try local(runner.management.managementPort))
@@ -2736,7 +2737,7 @@ struct HostPairingTests {
         let runner = managedMac(at: root)
         await runner.configureDefaultPool()
         await runner.refreshPoolStatus()
-        let macs = PairedMacs(store: MemorySecretStore(), name: "Manager", role: .manager, browses: false)
+        let macs = PairedMacs(store: MemorySecretStore(), name: "Coordinator", role: .coordinator, browses: false)
         let mac = try await pair(macs, with: runner.management)
         let hostRoot = runner.installation.hostRoot
         let server = try await listener(key: mac.pairing.symmetricKey, identity: mac.id.uuidString) { request, reply, _ in
@@ -2775,13 +2776,13 @@ struct HostPairingTests {
         #expect(!pane.hasEdits && !pane.canSave)
     }
 
-    @Test func theManagerReadsAndChangesARunnersSettings() async throws {
+    @Test func theCoordinatorReadsAndChangesARunnersSettings() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let managed = managedMac(at: root)
         let active = try managed.installation.initializeStorage(at: root.appending(path: "Active"))
         managed.storageDidBecomeAvailable(active)
-        let macs = PairedMacs(store: MemorySecretStore(), name: "Manager", role: .manager, browses: false)
+        let macs = PairedMacs(store: MemorySecretStore(), name: "Coordinator", role: .coordinator, browses: false)
         let mac = try await pair(macs, with: managed.management)
         await managed.configureDefaultPool()
         await managed.refreshPoolStatus()
@@ -2870,7 +2871,7 @@ struct HostPairingTests {
         #expect(try managed.installation.buildServiceExecutableURL() == nil)
         #expect(settings.report?.savedBuildServiceIsMissing == false)
 
-        // The Mac keeps the labels of its runners, and its manager reads them with its runner folders and
+        // The Mac keeps the labels of its runners, and its coordinator reads them with its runner folders and
         // records those that it put on the runners.
         settings.runnerDraft.runnerLabels = "Fast, metal"
         #expect(await macs.saveRunnerLabels(of: mac.id))
@@ -2928,10 +2929,10 @@ struct HostPairingTests {
         await macs.shutDown()
     }
 
-    @Test func managedRunnerFetchesPackagesThroughItsManager() async throws {
+    @Test func managedRunnerFetchesPackagesThroughItsCoordinator() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
-        let host = managedMac(named: "Manager", at: root)
+        let host = managedMac(named: "Coordinator", at: root)
         let runnerRoot = root.appending(path: "Runner")
         let store = MemorySecretStore()
         let original = managedMac(store: store, at: runnerRoot)
@@ -2946,10 +2947,10 @@ struct HostPairingTests {
         runner.github.enablePackageAccess(on: runner.installation)
         await runner.github.preparePackageAccess()
         #expect(!FileManager.default.fileExists(atPath: runner.installation.packageGitConfiguration.path))
-        await #expect(throws: HostSettingsError.self) { try await runner.answer(pairing: HostPairingRequest.allow(.dashboard)) }
+        await #expect(throws: HostSettingsError.self) { try await runner.answer(pairing: HostPairingRequest.allow(.client)) }
         try store.write(saved)
-        await #expect(throws: HostSettingsError.self) { try await runner.answer(pairing: HostPairingRequest.allow(.manager)) }
-        #expect(runner.management.manager?.id == mac.id)
+        await #expect(throws: HostSettingsError.self) { try await runner.answer(pairing: HostPairingRequest.allow(.coordinator)) }
+        #expect(runner.management.coordinator?.id == mac.id)
         #expect(runner.management.pairingWindow == nil)
         try await waitUntil { FileManager.default.fileExists(atPath: runner.installation.packageGitConfiguration.path) }
         let name = "OwNeR/LiBraRy"
@@ -2992,7 +2993,7 @@ struct HostPairingTests {
         try FileManager.default.createDirectory(at: host.installation.hostRoot, withIntermediateDirectories: true)
         try JSONSerialization.data(withJSONObject: ["port": Int(port), "authorization": "Bearer test"]).write(to: config)
 
-        let (server, endpoint) = try await listener(key: mac.pairing.managerKey, identity: mac.id.uuidString) {
+        let (server, endpoint) = try await listener(key: mac.pairing.coordinatorKey, identity: mac.id.uuidString) {
             request, reply, next in
             try await host.managedMacs.answerPackageRequest(request, from: mac.pairing, reply: reply, next: next)
         }
@@ -3005,30 +3006,30 @@ struct HostPairingTests {
         let output = try FileHandle(forWritingTo: result)
         defer { try? input.close(); try? output.close() }
         let fetch = PackageFetch(repository: name, operation: .uploadPack, protocolV2: true, gzip: false)
-        try await fetch.transfer(to: endpoint, manager: mac.pairing, input: input, output: output)
+        try await fetch.transfer(to: endpoint, coordinator: mac.pairing, input: input, output: output)
         let received = try Data(contentsOf: result)
         let newline = try #require(received.firstIndex(of: 10))
         let headers = try JSONDecoder().decode(PackageFetch.Response.self, from: received[..<newline])
         #expect(headers.status == 200)
         #expect(received.suffix(from: newline + 1) == body)
 
-        // A manager that is not signed in answers with a status, which Git on the runner reports whatever the text says.
+        // A coordinator that is not signed in answers with a status, which Git on the runner reports whatever the text says.
         try FileManager.default.removeItem(at: config)
         let answered = try Int(output.offset())
-        try await fetch.transfer(to: endpoint, manager: mac.pairing, input: input, output: output)
+        try await fetch.transfer(to: endpoint, coordinator: mac.pairing, input: input, output: output)
         let denial = try Data(contentsOf: result).dropFirst(answered)
         let end = try #require(denial.firstIndex(of: 10))
         #expect(try JSONDecoder().decode(PackageFetch.Response.self, from: denial[..<end]).status == 403)
-        let reason = "Sign in to GitHub on the manager to fetch private packages."
+        let reason = "Sign in to GitHub on the coordinator to fetch private packages."
         #expect(String(decoding: denial.suffix(from: end + 1), as: UTF8.self) == reason)
 
-        // An earlier manager refused the request instead. The fetch fails with its reason.
-        let (earlier, refusing) = try await listener(key: mac.pairing.managerKey, identity: mac.id.uuidString) { _, reply, _ in
+        // An earlier coordinator refused the request instead. The fetch fails with its reason.
+        let (earlier, refusing) = try await listener(key: mac.pairing.coordinatorKey, identity: mac.id.uuidString) { _, reply, _ in
             try await reply(.refused(reason))
         }
         defer { earlier.cancel() }
         let refusal = try await #require(throws: HostSettingsError.self) {
-            try await fetch.transfer(to: refusing, manager: mac.pairing, input: input, output: output)
+            try await fetch.transfer(to: refusing, coordinator: mac.pairing, input: input, output: output)
         }
         #expect(refusal.message == reason)
 
@@ -3041,23 +3042,23 @@ struct HostPairingTests {
     @Test func damagedJobDefaultsDoNotPreventEndingManagement() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
-        let host = managedMac(named: "Manager", at: root.appending(path: "Host"))
+        let host = managedMac(named: "Coordinator", at: root.appending(path: "Host"))
         let runner = managedMac(named: "Runner", at: root.appending(path: "Runner"))
         _ = try await pair(host.managedMacs, with: runner.management)
         var options = HostJobOptions()
         options.environment = [.init(name: "GROUP", value: "managed")]
-        try runner.applyJobOptions(options, from: #require(runner.management.manager?.id))
+        try runner.applyJobOptions(options, from: #require(runner.management.coordinator?.id))
         let file = runner.installation.hostRoot.appending(path: "JobDefaults/options.json")
         try Data("damaged".utf8).write(to: file)
         await runner.management.stopManagement()
-        #expect(runner.management.manager == nil)
+        #expect(runner.management.coordinator == nil)
         #expect(runner.jobOptionsReadError != nil)
         await runner.management.shutDown()
         await host.managedMacs.shutDown()
     }
 
     @Test(arguments: [false, true])
-    func theManagerRegistersAndRemovesRunnersOnAPairedMac(switchesToVM: Bool) async throws {
+    func theCoordinatorRegistersAndRemovesRunnersOnAPairedMac(switchesToVM: Bool) async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let repository = GitHubRepository(id: 1, fullName: "owner/Project", isPrivate: true, visibility: "private")
@@ -3083,7 +3084,7 @@ struct HostPairingTests {
         let newRunner = RunnerProvisioner.runnerName(hostName: "Managed Runner", repository: repository, slot: 1)
         let newRunnerFolder = try managed.installation.runnersRoot().appending(path: newRunner)
 
-        let installation = HostInstallation(homeDirectory: root.appending(path: "Manager"))
+        let installation = HostInstallation(homeDirectory: root.appending(path: "Coordinator"))
         let existing = try installation.runnersRoot().appending(path: "existing")
         try FileManager.default.createDirectory(at: existing, withIntermediateDirectories: true)
         try Data(#"{"agentId":1,"agentName":"existing","gitHubUrl":"https://github.com/owner/Project"}"#.utf8)
@@ -3120,7 +3121,7 @@ struct HostPairingTests {
             .init(path: "/repositories/1/actions/runners/registration-token", body: #"{"token":"registration-token"}"#),
             bothRunners,
         ] + (switchesToVM ? publicListing : listing) + [
-            // Unlinking or making the repository public retires the manager's runner first.
+            // Unlinking or making the repository public retires the coordinator's runner first.
             bothRunners, bothRunners,
             .init(path: "/repos/owner/Project/actions/runners/1", body: "", status: 204),
         ] + (switchesToVM ? publicListing : []) + listing + [
@@ -3128,45 +3129,45 @@ struct HostPairingTests {
             runners([(2, newRunner)]), runners([(2, newRunner)]), runners([(2, newRunner)]), runners([(2, newRunner)]),
             .init(path: "/repos/owner/Project/actions/runners/2", body: "", status: 204),
         ])
-        let managerClient = await transport.client
+        let coordinatorClient = await transport.client
         let pool = HostExecutionPool(directory: installation.poolDirectory)
         try await pool.configure(maximumConcurrentJobs: 1)
-        let macs = PairedMacs(store: MemorySecretStore(), name: "Manager", role: .manager, browses: false)
-        let manager = HostSettingsModel(
+        let macs = PairedMacs(store: MemorySecretStore(), name: "Coordinator", role: .coordinator, browses: false)
+        let coordinator = HostSettingsModel(
             installation: installation,
             github: GitHubHostSettings(detectEnvironment: { _ in .init(labels: []) },
-                installation: installation, pool: pool, client: managerClient,
-                authentication: GitHubAuthentication(clientID: "app", client: managerClient, store: store)
+                installation: installation, pool: pool, client: coordinatorClient,
+                authentication: GitHubAuthentication(clientID: "app", client: coordinatorClient, store: store)
             ),
-            management: HostManagement(store: MemorySecretStore(), name: "Manager", advertises: false),
+            management: HostManagement(store: MemorySecretStore(), name: "Coordinator", advertises: false),
             managedMacs: macs
         )
         let mac = try await pair(macs, with: managed.management)
         try await waitUntil { managed.management.managementPort != nil }
         await macs.checkStatus(of: mac.id, at: try local(managed.management.managementPort))
-        await manager.github.restore()
-        manager.github.storageIsReady = true
+        await coordinator.github.restore()
+        coordinator.github.storageIsReady = true
 
-        #expect(try await manager.github.updateRepositorySelection([repository.id]) == nil)
+        #expect(try await coordinator.github.updateRepositorySelection([repository.id]) == nil)
         let request = try #require(await installs.requests.first)
         #expect(await installs.requests.count == 1)
         #expect(request.registrationToken == "registration-token")
         #expect(request.runnerName == newRunner)
-        let status = try #require(manager.github.runnerStatuses.first)
+        let status = try #require(coordinator.github.runnerStatuses.first)
         #expect(status.desiredCount == 2)
         #expect(status.onlineCount == 2)
         #expect(status.errorMessage == nil)
         // The managed runner does not register runners from its own selection while it is managed.
-        #expect(try await managed.github.updateRepositorySelection([repository.id])?.contains("Manager registers this Mac's runners") == true)
+        #expect(try await managed.github.updateRepositorySelection([repository.id])?.contains("Coordinator registers this Mac's runners") == true)
 
         await managed.management.shutDown()
         if switchesToVM {
             macs.settings(of: mac.id)?.show(publicVM: .init(repositoryID: repository.id, repository: repository.fullName, state: .waitingForJob))
-            await manager.github.synchronize()
-            #expect(manager.github.runnerStatuses.first?.isUnlinked == true)
-            #expect(manager.github.runnerStatuses.first?.errorMessage?.contains("Managed") == true)
+            await coordinator.github.synchronize()
+            #expect(coordinator.github.runnerStatuses.first?.isUnlinked == true)
+            #expect(coordinator.github.runnerStatuses.first?.errorMessage?.contains("Managed") == true)
         }
-        let unlinkMessage = try await manager.github.updateRepositorySelection([])
+        let unlinkMessage = try await coordinator.github.updateRepositorySelection([])
         let problem = switchesToVM ? "Update the public runner" : "The Mac could not be reached"
         #expect(unlinkMessage?.contains("Managed: \(problem)") == true)
         #expect(try RunnerDirectory(url: existing).isRemoved())
@@ -3179,10 +3180,10 @@ struct HostPairingTests {
         managed.management.start()
         try await waitUntil { managed.management.managementPort.map { $0 != stoppedPort } ?? false }
         await macs.checkStatus(of: mac.id, at: try local(managed.management.managementPort))
-        await manager.github.synchronize()
-        #expect(manager.github.errorMessage == nil)
+        await coordinator.github.synchronize()
+        #expect(coordinator.github.errorMessage == nil)
         #expect(try RunnerDirectory(url: newRunnerFolder).isRemoved())
-        #expect(manager.github.runnerStatuses.isEmpty)
+        #expect(coordinator.github.runnerStatuses.isEmpty)
         #expect(try GitHubHostConfiguration.load(from: record).unlinkedRepositories.isEmpty)
         #expect(await transport.requests.count == 25 + (switchesToVM ? publicListing.count : 0))
 
@@ -3190,7 +3191,7 @@ struct HostPairingTests {
         await macs.shutDown()
     }
 
-    @Test func theAddRunnerSheetSetsUpThisMacAndAllowsThePairingThatShowsTheManagersCode() async throws {
+    @Test func theAddRunnerSheetSetsUpThisMacAndAllowsThePairingThatShowsTheCoordinatorsCode() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         // The service that the installer starts on this Mac, which answers once it is installed.
@@ -3208,8 +3209,8 @@ struct HostPairingTests {
             guard isInstalled else { throw HostSettingsError("This Mac has no service.") }
             return try await thisMac.answer(pairing: request)
         }, hasHost: { isInstalled })
-        let host = PairedMacs(store: MemorySecretStore(), name: "Manager", role: .manager, browses: false)
-        let login = DashboardLogin(setup: setup, isEnabled: { !isInstalled })
+        let host = PairedMacs(store: MemorySecretStore(), name: "Coordinator", role: .coordinator, browses: false)
+        let login = ClientLogin(setup: setup, isEnabled: { !isInstalled })
         login.refreshLoginItem()
         #expect(login.enabled)
 
@@ -3224,7 +3225,7 @@ struct HostPairingTests {
         await thisMac.refreshXcodeStorageAccess(in: storage) { _, _, _ in .exited(0) }
         try await waitUntil { setup.xcodeStorageWarning == nil }
         #expect(!login.enabled)
-        #expect(thisMac.management.pairingWindow?.role == .manager)
+        #expect(thisMac.management.pairingWindow?.role == .coordinator)
         try await waitUntil { thisMac.management.pairingWindow?.port != nil }
 
         let pairing = Task { try await host.pair(at: try local(thisMac.management.pairingWindow?.port)) }
@@ -3233,7 +3234,7 @@ struct HostPairingTests {
         // Another code than the service's is one that another Mac showed, and the local service refuses it.
         await #expect(throws: HostSettingsError.self) { try await setup.allowPairing(showing: code == "000000" ? "111111" : "000000") }
         await #expect(throws: (any Error).self) { _ = try await pairing.value }
-        #expect(thisMac.management.manager == nil)
+        #expect(thisMac.management.coordinator == nil)
 
         setup.start()
         try await waitUntil { setup.phase == .waiting && thisMac.management.pairingWindow?.port != nil }
@@ -3246,31 +3247,31 @@ struct HostPairingTests {
         sheet.pairThisMac()
         try await waitUntil { sheet.isChoosingMac }
         let runner = try #require(host.macs.first)
-        #expect(thisMac.management.manager?.name == "Manager")
+        #expect(thisMac.management.coordinator?.name == "Coordinator")
 
-        // General stays open when the sheet closes and the manager later removes this Mac.
+        // General stays open when the sheet closes and the coordinator later removes this Mac.
         setup.sectionAppeared()
         defer { setup.sectionDisappeared() }
         try await waitUntil { setup.phase == .managed && thisMac.management.managementPort != nil }
         await host.checkStatus(of: runner.id, at: try local(thisMac.management.managementPort))
         await host.remove(runner.id)
-        try #require(thisMac.management.manager == nil)
+        try #require(thisMac.management.coordinator == nil)
         try await waitUntil { setup.phase == .ended }
         setup.start()
         try await waitUntil { setup.phase == .waiting }
-        #expect(thisMac.management.pairingWindow?.role == .manager)
+        #expect(thisMac.management.pairingWindow?.role == .coordinator)
 
         await thisMac.management.shutDown()
         await host.shutDown()
     }
 
-    @Test func addingThisMacKeepsPollingWhenTheManagerLosesItsConfirmationReply() async throws {
+    @Test func addingThisMacKeepsPollingWhenTheCoordinatorLosesItsConfirmationReply() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
-        let host = managedMac(named: "Manager", at: root.appending(path: "Manager"))
+        let host = managedMac(named: "Coordinator", at: root.appending(path: "Coordinator"))
         let runner = managedMac(named: HostPane.macName, at: root.appending(path: "Runner"))
-        let dashboard = PairedMacs(store: MemorySecretStore(), name: HostPane.macName, role: .dashboard, browses: false)
-        let shown = try await pair(dashboard, with: host.management)
+        let client = PairedMacs(store: MemorySecretStore(), name: HostPane.macName, role: .client, browses: false)
+        let shown = try await pair(client, with: host.management)
         let confirmationCount = Mutex(0)
         let delayed = Mutex<ManagedMacsReport?>(nil)
         let server = try await listener(key: shown.pairing.symmetricKey, identity: shown.id.uuidString) { request, reply, next in
@@ -3297,14 +3298,14 @@ struct HostPairingTests {
         }
         defer {
             server.task.cancel()
-            await dashboard.shutDown()
+            await client.shutDown()
             await host.managedMacsRelay.shutDown()
             await host.managedMacs.shutDown()
             await host.management.shutDown()
         }
-        await dashboard.checkStatus(of: shown.id, at: server.endpoint)
+        await client.checkStatus(of: shown.id, at: server.endpoint)
         let setup = ThisMacSetup(install: { _ in }, pairing: { try await runner.answer(pairing: $0) }, hasHost: { true })
-        let sheet = AddMacModel(macs: dashboard.macsManaged(by: shown.id), thisMac: setup)
+        let sheet = AddMacModel(macs: client.macsManaged(by: shown.id), thisMac: setup)
         var paired: ListedMac?
         sheet.onFinish = { paired = $0 }
         sheet.start()
@@ -3325,14 +3326,14 @@ struct HostPairingTests {
         delayed.withLock { $0 = nil }
         try await waitUntil { sheet.isChoosingMac }
         #expect(sheet.errorMessage == nil && sheet.retryMessage == nil)
-        #expect(try #require(paired).id == runner.management.manager?.id)
+        #expect(try #require(paired).id == runner.management.coordinator?.id)
     }
 
-    @Test func dashboardVerifiesTheManagersCodeInRapportUI() async throws {
+    @Test func clientVerifiesTheCoordinatorsCodeInRapportUI() async throws {
         _ = NSApplication.shared
-        let manager = HostManagement(store: MemorySecretStore(), name: "Manager", advertises: false)
-        let dashboard = PairedMacs(store: MemorySecretStore(), name: "Dashboard", role: .dashboard, browses: false)
-        let model = AddMacModel(macs: dashboard)
+        let coordinator = HostManagement(store: MemorySecretStore(), name: "Coordinator", advertises: false)
+        let client = PairedMacs(store: MemorySecretStore(), name: "Client", role: .client, browses: false)
+        let model = AddMacModel(macs: client)
         let sheet = AddMacViewController(model: model)
         let window = NSWindow(contentViewController: sheet)
         sheet.viewDidAppear()
@@ -3345,23 +3346,23 @@ struct HostPairingTests {
         var finished = false
         model.onFinish = { _ in finished = true }
         func request() async throws {
-            let endpoint = try await waitToPair(manager, as: .dashboard)
-            dashboard.pairableMacsChanged([.init(id: "manager", name: manager.name, endpoint: endpoint)])
+            let endpoint = try await waitToPair(coordinator, as: .client)
+            client.pairableMacsChanged([.init(id: "coordinator", name: coordinator.name, endpoint: endpoint)])
             model.pair()
             try await waitUntil {
-                model.errorMessage != nil || (manager.pairingWindow?.request?.code != nil &&
+                model.errorMessage != nil || (coordinator.pairingWindow?.request?.code != nil &&
                     window.attachedSheet?.firstResponder?.responds(to: NSSelectorFromString("text")) == true)
             }
             try #require(model.errorMessage == nil)
         }
         // Dismissing the PIN prompt after a refusal leaves Add Mac open to retry.
         try await request()
-        manager.refusePairing()
+        coordinator.refusePairing()
         try await waitUntil { model.isChoosingMac && window.attachedSheet == nil }
         #expect(!finished && model.errorMessage != nil)
 
         try await request()
-        let code = try #require(manager.pairingWindow?.request?.code)
+        let code = try #require(coordinator.pairingWindow?.request?.code)
         let editor = try #require(window.attachedSheet?.firstResponder as? NSView)
         func enter(_ digits: String) {
             for digit in digits { editor.insertText(String(digit)) }
@@ -3371,20 +3372,20 @@ struct HostPairingTests {
         #expect(model.codeRequest != nil)
         enter(code)
         try await waitUntil { model.codeConfirmation?.isConfirmed == true && window.attachedSheet == nil }
-        #expect(!finished && dashboard.macs.isEmpty)
-        manager.allowPairing()
+        #expect(!finished && client.macs.isEmpty)
+        coordinator.allowPairing()
         try await waitUntil { model.isChoosingMac }
         #expect(finished)
-        #expect(dashboard.dashboardHost?.name == "Manager")
-        await manager.shutDown()
-        await dashboard.shutDown()
+        #expect(client.clientHost?.name == "Coordinator")
+        await coordinator.shutDown()
+        await client.shutDown()
     }
 
     @Test func cancellingTheRunnerCodePromptStopsPairing() async throws {
         _ = NSApplication.shared
         let runner = HostManagement(store: MemorySecretStore(), name: "Runner", advertises: false)
-        let manager = PairedMacs(store: MemorySecretStore(), name: "Manager", role: .manager, browses: false)
-        let model = AddMacModel(macs: manager)
+        let coordinator = PairedMacs(store: MemorySecretStore(), name: "Coordinator", role: .coordinator, browses: false)
+        let model = AddMacModel(macs: coordinator)
         let sheet = AddMacViewController(model: model)
         let parent = NSViewController()
         parent.view = NSView(frame: NSRect(x: 0, y: 0, width: 800, height: 600))
@@ -3396,125 +3397,140 @@ struct HostPairingTests {
             parent.dismiss(sheet)
         }
         parent.presentAsSheet(sheet)
-        try await waitUntil { manager.isDiscovering }
-        manager.pairableMacsChanged([.init(id: "runner", name: runner.name, endpoint: try await waitToPair(runner))])
+        try await waitUntil { coordinator.isDiscovering }
+        coordinator.pairableMacsChanged([.init(id: "runner", name: runner.name, endpoint: try await waitToPair(runner))])
         model.pair()
         try await waitUntil { model.errorMessage != nil || window.attachedSheet?.attachedSheet != nil }
         let prompt = try #require(window.attachedSheet?.attachedSheet)
         prompt.cancelOperation(nil)
         try await waitUntil { window.attachedSheet == nil && runner.pairingWindow == nil }
-        #expect(cancelled && manager.macs.isEmpty && runner.manager == nil)
+        #expect(cancelled && coordinator.macs.isEmpty && runner.coordinator == nil)
         await runner.shutDown()
-        await manager.shutDown()
+        await coordinator.shutDown()
     }
 
-    @Test func commandsPairAManagerWithADashboardGivenItsCode() async throws {
+    @Test func commandsPairACoordinatorWithAClientGivenItsCode() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let host = managedMac(at: root)
-        let dashboard = PairedMacs(store: MemorySecretStore(), name: "Dashboard", role: .dashboard, browses: false)
+        let client = PairedMacs(store: MemorySecretStore(), name: "Client", role: .client, browses: false)
 
         // A command confirms nothing before a Mac asks, and takes one wait at a time.
         await #expect(throws: HostSettingsError.self) { try await host.answer(pairing: .confirm(code: "000000")) }
-        #expect(try await host.answer(pairing: .allow(.dashboard)).window?.role == .dashboard)
-        await #expect(throws: HostSettingsError.self) { try await host.answer(pairing: .allow(.dashboard)) }
+        #expect(try await host.answer(pairing: .allow(.client)).window?.role == .client)
+        await #expect(throws: HostSettingsError.self) { try await host.answer(pairing: .allow(.client)) }
         try await waitUntil { host.management.pairingWindow?.port != nil }
         let endpoint = try local(host.management.pairingWindow?.port)
 
         // Another code than the one that this Mac shows for the request refuses it and ends the wait.
-        let refused = Task { try await dashboard.pair(at: endpoint) }
-        try await waitUntil { dashboard.codeConfirmation != nil && host.management.pairingWindow?.request?.code != nil }
+        let refused = Task { try await client.pair(at: endpoint) }
+        try await waitUntil { client.codeConfirmation != nil && host.management.pairingWindow?.request?.code != nil }
         let shown = try #require(try await host.answer(pairing: .read).window?.code)
         await #expect(throws: HostSettingsError.self) { try await host.answer(pairing: .confirm(code: shown == "000000" ? "111111" : "000000")) }
         #expect(host.management.pairingWindow == nil)
         await #expect(throws: (any Error).self) { try await refused.value }
         let afterRefusal: HostPairingReport = try await host.answer(pairing: .read)
-        #expect(afterRefusal.dashboards.isEmpty && afterRefusal.ended?.paired == nil)
-        #expect(host.management.pairingMessage(for: .dashboard) != nil)
-        #expect(host.management.pairingMessage(for: .manager) == nil)
+        #expect(afterRefusal.clients.isEmpty && afterRefusal.ended?.paired == nil)
+        #expect(host.management.pairingMessage(for: .client) != nil)
+        #expect(host.management.pairingMessage(for: .coordinator) == nil)
 
-        // The code that the dashboard shows pairs the Macs once the dashboard confirmed too.
-        _ = try await host.answer(pairing: .allow(.dashboard))
+        // The code that the paired Mac shows pairs the Macs once the paired Mac confirmed too.
+        _ = try await host.answer(pairing: .allow(.client))
         try await waitUntil { host.management.pairingWindow?.port != nil }
-        let pairing = Task { try await dashboard.pair(at: try local(host.management.pairingWindow?.port)) }
-        try await waitUntil { dashboard.codeConfirmation != nil && host.management.pairingWindow?.request?.code != nil }
-        let code = try #require(dashboard.codeConfirmation?.code)
+        let pairing = Task { try await client.pair(at: try local(host.management.pairingWindow?.port)) }
+        try await waitUntil { client.codeConfirmation != nil && host.management.pairingWindow?.request?.code != nil }
+        let code = try #require(client.codeConfirmation?.code)
         let confirmed = try await host.answer(pairing: .confirm(code: code)).window
         #expect(confirmed?.isAllowed == true)
-        dashboard.confirmCode()
+        client.confirmCode()
         let paired = try await pairing.value
         try await waitUntil { host.management.pairingWindow == nil }
         let report: HostPairingReport = try await host.answer(pairing: .read)
-        #expect(report.dashboards.map(\.name) == ["Dashboard"] && report.dashboards.map(\.id) == [paired.id])
+        #expect(report.clients.map(\.name) == ["Client"] && report.clients.map(\.id) == [paired.id])
         // A command that confirmed the wait learns from its end that this Mac paired.
         #expect(report.ended == .init(id: try #require(confirmed?.id), paired: paired.id))
         // The report is what a command prints, and it has no key.
         #expect(try !String(decoding: JSONEncoder().encode(report), as: UTF8.self).contains("key"))
 
-        #expect(try await host.answer(pairing: .removeDashboard(paired.id)).dashboards.isEmpty)
-        await #expect(throws: HostSettingsError.self) { try await host.answer(pairing: .removeDashboard(paired.id)) }
+        #expect(try await host.answer(pairing: .removeClient(paired.id)).clients.isEmpty)
+        await #expect(throws: HostSettingsError.self) { try await host.answer(pairing: .removeClient(paired.id)) }
         await host.management.shutDown()
-        await dashboard.shutDown()
+        await client.shutDown()
     }
 
-    @Test func aDashboardsCommandPairsWithAManagerGivenItsCode() async throws {
+    @Test func aClientsCommandPairsWithACoordinatorGivenItsCode() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let host = managedMac(at: root)
         let store = MemorySecretStore()
-        let dashboard = PairedMacs(store: store, name: "Dashboard", role: .dashboard, browses: false)
-        // The dashboard that is open while the command runs, with the pairings that it read when it started.
-        let open = PairedMacs(store: store, name: "Dashboard", role: .dashboard, browses: false)
-        dashboard.discoverPairableMacs()
-        /// Lists the manager as found on the network while it waits for a dashboard.
+        let client = PairedMacs(store: store, name: "Client", role: .client, browses: false)
+        // The paired Mac that is open while the command runs, with the pairings that it read when it started.
+        let open = PairedMacs(store: store, name: "Client", role: .client, browses: false)
+        client.discoverPairableMacs()
+        /// Lists the coordinator as found on the network while it waits for a paired Mac.
         func find() async throws -> PairedMacs.PairableMac {
-            _ = try await host.answer(pairing: .allow(.dashboard))
+            _ = try await host.answer(pairing: .allow(.client))
             try await waitUntil { host.management.pairingWindow?.port != nil }
             let found = PairedMacs.PairableMac(id: UUID().uuidString, name: "Managed", endpoint: try local(host.management.pairingWindow?.port))
-            dashboard.pairableMacsChanged([found])
+            client.pairableMacsChanged([found])
             return found
         }
 
-        // Another code than this Mac's ends the pairing here, and the manager stops waiting for its confirmation.
+        // Another code than this Mac's ends the pairing here, and the coordinator stops waiting for its confirmation.
         var shown: [String] = []
         await #expect(throws: HostLinkError.self) {
-            _ = try await dashboard.pair(with: try await find().id) { shown.append($0.code) } otherCode: {
+            _ = try await client.pair(with: try await find().id) { shown.append($0.code) } otherCode: {
                 shown.last == "000000" ? "111111" : "000000"
             }
         }
-        #expect(shown.count == 1 && dashboard.macs.isEmpty)
+        #expect(shown.count == 1 && client.macs.isEmpty)
         try await waitUntil { host.management.pairingWindow?.request == nil }
         _ = try await host.answer(pairing: .cancel)
 
         // Each Mac's command gets the other's code, as an agent that runs both passes them on.
-        let paired = try await dashboard.pair(with: try await find().id) { shown.append($0.code) } otherCode: {
+        let paired = try await client.pair(with: try await find().id) { shown.append($0.code) } otherCode: {
             try await waitUntil { host.management.pairingWindow?.request?.code != nil }
             let hostCode = try #require(host.management.pairingWindow?.request?.code)
             _ = try await host.answer(pairing: .confirm(code: try #require(shown.last)))
             return hostCode
         }
-        #expect(dashboard.macs.map(\.listed) == [paired])
-        #expect(DashboardPairingReport(dashboard).hosts.map(\.name) == ["Managed"])
-        // The open dashboard reads the manager that the command saved, so it does not save its earlier list over it.
+        #expect(client.macs.map(\.listed) == [paired])
+        #expect(ClientPairingReport(client).hosts.map(\.name) == ["Managed"])
+        // The open client reads the coordinator that the command saved, so it does not save its earlier list over it.
         #expect(open.macs.isEmpty)
         open.reload()
         #expect(open.macs.map(\.listed) == [paired])
-        try await waitUntil { host.management.dashboards.map(\.id) == [paired.id] }
+        try await waitUntil { host.management.clients.map(\.id) == [paired.id] }
 
-        dashboard.stopDiscoveringPairableMacs()
+        client.stopDiscoveringPairableMacs()
         await host.management.shutDown()
-        await dashboard.shutDown()
+        await client.shutDown()
         await open.shutDown()
     }
 
-    @Test func runHistoryFollowsThePairedManagerAndKeepsTheListSearch() async throws {
+    @Test func savedRunHistoryKeepsEarlierSubmissions() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let id = UUID(), submission = UUID()
+        let bytes = """
+        [{"id":{"dashboard":"\(id)","submission":"\(submission)"},"dashboard":"Laptop","project":"App",
+          "action":"build","requestedAt":123,"state":"succeeded","finishedAt":125}]
+        """
+        try Data(bytes.utf8).write(to: root.appending(path: "RunHistory.json"))
+        let report = await RunHistory(root: root).report()
+        #expect(report.runs.first?.id == HostRun.ID(client: id, submission: submission))
+        #expect(report.runs.first?.client == "Laptop")
+    }
+
+    @Test func runHistoryFollowsThePairedCoordinatorAndKeepsTheListSearch() async throws {
         _ = NSApplication.shared
-        let pairing = HostPairing(id: UUID(), name: "Manager", key: Data(repeating: 1, count: 32))
+        let pairing = HostPairing(id: UUID(), name: "Coordinator", key: Data(repeating: 1, count: 32))
         let store = MemorySecretStore()
         try store.write(JSONEncoder().encode([PairedMac(pairing: pairing, hostID: UUID())]))
-        let dashboard = PairedMacs(store: store, name: "Dashboard", role: .dashboard, browses: false)
-        let model = DashboardWindowModel(pairing: dashboard)
-        let content = DashboardSplitViewController(model: model)
+        let client = PairedMacs(store: store, name: "Client", role: .client, browses: false)
+        let model = ClientWindowModel(pairing: client)
+        let content = ClientSplitViewController(model: model)
         let window = NSWindow(contentViewController: content)
         defer { window.contentViewController = nil }
         let search = try #require(content.listItems.compactMap { $0 as? NSSearchToolbarItem }.first)
@@ -3528,7 +3544,7 @@ struct HostPairingTests {
         #expect(items.prefix(separator).suffix(3) == [.init("newRun"), .init("filter"), .init("search")])
         #expect(items.suffix(from: separator).contains([.init("openRunOnGitHub"), .init("stopRun"), .init("runAgain")]))
         #expect(items.last == .init("save-pane"))
-        #expect(content.validateMenuItem(DashboardSplitViewController.refreshCommand()))
+        #expect(content.validateMenuItem(ClientSplitViewController.refreshCommand()))
         search.searchField.stringValue = "Reader"
         content.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: search.searchField))
         model.pane = .settings(.runners)
@@ -3536,14 +3552,14 @@ struct HostPairingTests {
         #expect(search.isHidden)
         #expect(!addRunner.isHidden && !addRunner.isEnabled)
         #expect(content.splitViewItems.count == 2)
-        #expect(!content.validateMenuItem(DashboardSplitViewController.newRunCommand()))
+        #expect(!content.validateMenuItem(ClientSplitViewController.newRunCommand()))
         content.showRuns()
         try await waitUntil { content.title == "Runs" }
         #expect(addRunner.isHidden)
         #expect(!search.isHidden && search.searchField.stringValue == "Reader")
         #expect(content.splitViewItems.count == 3)
         let operation = RemoteOperation(repository: "App", name: "Reader", directory: "", command: .xcode(.init(.build)))
-        let run = HostRun(operation: operation, dashboard: pairing)
+        let run = HostRun(operation: operation, client: pairing)
         content.showRun(run.id)
         try await waitUntil { content.title == "Runs" && model.browser.openedRun == run.id }
         #expect(search.isHidden)
@@ -3570,23 +3586,23 @@ struct HostPairingTests {
         #expect(content.splitViewItems.first?.bottomAlignedAccessoryViewControllers.count == 1)
         content.openRun(run.id)
         try await waitUntil { content.title == "Runs" && model.browser.openedRun == nil }
-        #expect(!content.validateMenuItem(DashboardSplitViewController.backCommand()))
+        #expect(!content.validateMenuItem(ClientSplitViewController.backCommand()))
 
         let other = HostPairing(id: UUID(), name: "Other", key: Data(repeating: 2, count: 32))
         try store.write(JSONEncoder().encode([PairedMac(pairing: other, hostID: UUID())]))
-        dashboard.reload()
-        try await waitUntil { model.manager?.pairingID == other.id && model.browser.selection == .initial && content.title == "Runs" }
+        client.reload()
+        try await waitUntil { model.coordinator?.pairingID == other.id && model.browser.selection == .initial && content.title == "Runs" }
         #expect(model.panes?.environments !== environments.rootView.model)
         #expect(search.searchField.stringValue.isEmpty)
-        #expect(!content.validateMenuItem(DashboardSplitViewController.backCommand()))
-        #expect(!content.validateMenuItem(DashboardSplitViewController.forwardCommand()))
+        #expect(!content.validateMenuItem(ClientSplitViewController.backCommand()))
+        #expect(!content.validateMenuItem(ClientSplitViewController.forwardCommand()))
     }
 
     @Test func submittedRunStaysSelectedWhenItFinishesOutsideTheFilter() throws {
-        let dashboard = HostPairing(id: UUID(), name: "Laptop", key: Data())
+        let client = HostPairing(id: UUID(), name: "Laptop", key: Data())
         let operation = RemoteOperation(repository: "App", name: "Reader", directory: "", command: .xcode(.init(.test)))
-        var submitted = HostRun(operation: operation, dashboard: dashboard)
-        let other = HostRun(operation: operation, dashboard: dashboard, requestedAt: submitted.requestedAt.addingTimeInterval(1))
+        var submitted = HostRun(operation: operation, client: client)
+        let other = HostRun(operation: operation, client: client, requestedAt: submitted.requestedAt.addingTimeInterval(1))
         let browser = RunBrowser()
         let beforeSubmission = browser.selection
         browser.selection = .submitted(.mac(submitted.id))
@@ -3624,11 +3640,11 @@ struct HostPairingTests {
     }
 
     @Test func macRunFiltersKeepCleanupWarningsSeparateFromTheOutcome() {
-        let dashboard = HostPairing(id: UUID(), name: "Laptop", key: Data())
+        let client = HostPairing(id: UUID(), name: "Laptop", key: Data())
         let workflow = WorkflowInvocation(file: "ci.yml", event: "push", repository: "owner/App", sha: "abc123",
                                           ref: "refs/heads/main", base: "", definition: "", localWorkflows: [:], routingLabels: [])
         let operation = RemoteOperation(repository: "App", name: "App", directory: "", command: .workflow(workflow))
-        var run = HostRun(operation: operation, dashboard: dashboard)
+        var run = HostRun(operation: operation, client: client)
         run.state = .failed
         run.finishedAt = .now
         #expect(!RunBrowser.Filter.attention.includes(.mac(run, job: nil)))
@@ -3648,14 +3664,14 @@ struct HostPairingTests {
 
     @Test(arguments: MacRunCase.allCases)
     func macRunStatus(_ row: MacRunCase) {
-        let dashboard = HostPairing(id: UUID(), name: "Laptop", key: Data())
+        let client = HostPairing(id: UUID(), name: "Laptop", key: Data())
         let operation = RemoteOperation(repository: "App", name: "App", directory: "", command: .xcode(.init(.build)))
-        var run = HostRun(operation: operation, dashboard: dashboard)
+        var run = HostRun(operation: operation, client: client)
         run.state = .running
         let running = run
-        let error = DashboardJob.Phase.failed("Invalid result bundle.", exitCode: 0)
+        let error = ClientJob.Phase.failed("Invalid result bundle.", exitCode: 0)
 
-        func check(_ local: DashboardJob.Phase?, _ title: String, _ state: HostRun.State,
+        func check(_ local: ClientJob.Phase?, _ title: String, _ state: HostRun.State,
                    code: Int32? = nil, transferStopped: Bool = false) {
             let status = MacRunStatus(run, local: local)
             #expect(status.title == title)
@@ -3720,9 +3736,9 @@ struct HostPairingTests {
         }
     }
 
-    private func pairedDashboard(host: PairedMac, store: MemorySecretStore = .init()) throws -> PairedMacs {
+    private func pairedClient(host: PairedMac, store: MemorySecretStore = .init()) throws -> PairedMacs {
         try store.write(JSONEncoder().encode([host]))
-        return PairedMacs(store: store, name: "Dashboard", role: .dashboard, browses: false)
+        return PairedMacs(store: store, name: "Client", role: .client, browses: false)
     }
 
     @MainActor private final class NotificationRecorder: RunNotificationCenter {
@@ -3738,7 +3754,7 @@ struct HostPairingTests {
 
         func install(on pairing: PairedMacs) throws -> RunNotifications {
             let notifications = RunNotifications(center: self, defaults: try #require(UserDefaults(suiteName: suite)), pairing: pairing)
-            pairing.dashboardJobs.notifications = notifications
+            pairing.clientJobs.notifications = notifications
             return notifications
         }
 
@@ -3761,14 +3777,14 @@ struct HostPairingTests {
     }
 
     // Exercise detail visibility and sheet transitions without ordering a window on screen.
-    private final class DashboardWindow: NSWindow {
+    private final class ClientWindow: NSWindow {
         override var isVisible: Bool { true }
         override var occlusionState: NSWindow.OcclusionState { .visible }
     }
 
     @Test(arguments: RunNotification.Preference.allCases)
     func runNotificationContentAndExclusions(preference: RunNotification.Preference) throws {
-        let id = HostRun.ID(dashboard: UUID(), submission: UUID())
+        let id = HostRun.ID(client: UUID(), submission: UUID())
         let title = "Test · Reader"
         let outcomes: [(Int32?, Bool, String)] = [
             (0, false, "Succeeded."),
@@ -3793,14 +3809,14 @@ struct HostPairingTests {
                 #expect(notice.id == id)
                 #expect(Set(notice.id.notificationInfo.keys) == ["dashboard", "submission"])
                 #expect(HostRun.ID(notificationInfo: notice.id.notificationInfo) == id)
-                #expect(notice.id.notificationIdentifier == "\(id.dashboard.uuidString).\(id.submission.uuidString)")
+                #expect(notice.id.notificationIdentifier == "\(id.client.uuidString).\(id.submission.uuidString)")
             }
         }
     }
 
     @Test(arguments: RunNotification.Preference.allCases, [false, true])
     func skippedWorkflowNotifications(preference: RunNotification.Preference, hasIssue: Bool) {
-        let id = HostRun.ID(dashboard: UUID(), submission: UUID())
+        let id = HostRun.ID(client: UUID(), submission: UUID())
         let notice = RunNotification(preference: preference, id: id, title: "Workflow · ci.yml",
                                      action: .workflow, exitCode: 0, workflowSkipped: true, hasIssue: hasIssue,
                                      isCancelled: false, isDetailVisible: false)
@@ -3814,8 +3830,8 @@ struct HostPairingTests {
     @Test func runNotificationPermissionIsRequestedOnlyWhenEnablingNotifications() async throws {
         let center = NotificationRecorder()
         center.status = .notDetermined
-        let dashboard = PairedMacs(store: MemorySecretStore(), name: "Dashboard", role: .dashboard, browses: false)
-        let notifications = try center.install(on: dashboard)
+        let client = PairedMacs(store: MemorySecretStore(), name: "Client", role: .client, browses: false)
+        let notifications = try center.install(on: client)
         #expect(notifications.preference == .off)
         await notifications.select(.off)
         #expect(center.checks == 0 && center.requests == 0)
@@ -3823,9 +3839,9 @@ struct HostPairingTests {
         #expect(center.requests == 1)
         await notifications.select(.all)
         #expect(center.requests == 1)
-        let restored = try center.install(on: dashboard)
+        let restored = try center.install(on: client)
         #expect(restored.preference == .all)
-        let app = Dashboard(pairing: dashboard)
+        let app = Client(pairing: client)
         app.menuNeedsUpdate(app.statusMenu)
         let submenu = try #require(app.statusMenu.item(withTitle: "Run Notifications")?.submenu)
         #expect(submenu.items.filter { $0.state == .on }.map(\.title) == ["All Finished Runs"])
@@ -3834,12 +3850,12 @@ struct HostPairingTests {
         #expect(center.requests == 1)
     }
 
-    @Test func onlyUnseenDashboardCompletionsPostAndOpeningTheRunRemovesItsNotification() async throws {
-        let host = PairedMac(pairing: HostPairing(id: UUID(), name: "Manager", key: Data()), hostID: UUID())
-        let dashboard = try pairedDashboard(host: host)
-        let jobs = dashboard.dashboardJobs
+    @Test func onlyUnseenClientCompletionsPostAndOpeningTheRunRemovesItsNotification() async throws {
+        let host = PairedMac(pairing: HostPairing(id: UUID(), name: "Coordinator", key: Data()), hostID: UUID())
+        let client = try pairedClient(host: host)
+        let jobs = client.clientJobs
         let center = NotificationRecorder()
-        let notifications = try center.install(on: dashboard)
+        let notifications = try center.install(on: client)
         let plan = RunPlan(scheme: "Reader")
         let off = jobs.submit(plan, to: host)
         await off.task?.value
@@ -3860,8 +3876,8 @@ struct HostPairingTests {
         #expect(notice.body == "Could not complete run.")
         #expect(notifications.presentationOptions(for: job.id) == [.banner, .list])
         _ = NSApplication.shared
-        let content = DashboardSplitViewController(model: DashboardWindowModel(pairing: dashboard))
-        let window = DashboardWindow(contentViewController: content)
+        let content = ClientSplitViewController(model: ClientWindowModel(pairing: client))
+        let window = ClientWindow(contentViewController: content)
         defer {
             content.viewDidDisappear()
             window.contentViewController = nil
@@ -3875,7 +3891,7 @@ struct HostPairingTests {
         center.status = .denied
         let denied = jobs.submit(plan, to: host)
         await denied.task?.value
-        #expect(denied.isUnopenedFailure && dashboard.runMenu.failures.first?.id == denied.id)
+        #expect(denied.isUnopenedFailure && client.runMenu.failures.first?.id == denied.id)
         #expect(center.posted.map(\.id) == [job.id])
         await notifications.select(.off)
         center.status = .authorized
@@ -3885,11 +3901,11 @@ struct HostPairingTests {
 
     @Test func runToolbarFollowsTheDisplayedJob() async throws {
         _ = NSApplication.shared
-        let manager = PairedMac(pairing: HostPairing(id: UUID(), name: "Manager", key: Data()), hostID: UUID())
-        let pairing = try pairedDashboard(host: manager)
-        let model = DashboardWindowModel(pairing: pairing)
-        let content = DashboardSplitViewController(model: model)
-        let window = DashboardWindow(contentViewController: content)
+        let coordinator = PairedMac(pairing: HostPairing(id: UUID(), name: "Coordinator", key: Data()), hostID: UUID())
+        let pairing = try pairedClient(host: coordinator)
+        let model = ClientWindowModel(pairing: pairing)
+        let content = ClientSplitViewController(model: model)
+        let window = ClientWindow(contentViewController: content)
         defer {
             content.viewDidDisappear()
             window.contentViewController = nil
@@ -3897,7 +3913,7 @@ struct HostPairingTests {
         }
         let stop = try #require(content.actionItems.first { $0.itemIdentifier == .init("stopRun") })
         let again = try #require(content.actionItems.first { $0.itemIdentifier == .init("runAgain") })
-        let job = pairing.dashboardJobs.submit(RunPlan(scheme: "Reader"), to: manager)
+        let job = pairing.clientJobs.submit(RunPlan(scheme: "Reader"), to: coordinator)
         content.openRun(job.id)
         content.viewDidAppear()
         #expect(!stop.isHidden && again.isHidden)
@@ -3921,23 +3937,23 @@ struct HostPairingTests {
         try await waitUntil { model.browser.openedRun == nil && stop.isHidden && again.isHidden }
     }
 
-    @Test func aPendingSelectionCannotAcknowledgeAJobAfterTheDashboardCloses() async throws {
+    @Test func aPendingSelectionCannotAcknowledgeAJobAfterTheClientCloses() async throws {
         _ = NSApplication.shared
-        let manager = PairedMac(pairing: HostPairing(id: UUID(), name: "Manager", key: Data()), hostID: UUID())
-        let pairing = try pairedDashboard(host: manager)
-        let model = DashboardWindowModel(pairing: pairing)
-        let content = DashboardSplitViewController(model: model)
-        let window = DashboardWindow(contentViewController: content)
+        let coordinator = PairedMac(pairing: HostPairing(id: UUID(), name: "Coordinator", key: Data()), hostID: UUID())
+        let pairing = try pairedClient(host: coordinator)
+        let model = ClientWindowModel(pairing: pairing)
+        let content = ClientSplitViewController(model: model)
+        let window = ClientWindow(contentViewController: content)
         defer {
             content.viewDidDisappear()
             window.contentViewController = nil
             await pairing.shutDown()
         }
-        let first = pairing.dashboardJobs.submit(RunPlan(scheme: "First"), to: manager)
+        let first = pairing.clientJobs.submit(RunPlan(scheme: "First"), to: coordinator)
         content.openRun(first.id)
         try await waitUntil { first.isDetailVisible }
 
-        let job = pairing.dashboardJobs.submit(RunPlan(scheme: "Reader"), to: manager)
+        let job = pairing.clientJobs.submit(RunPlan(scheme: "Reader"), to: coordinator)
         model.browser.showSubmission(.mac(job.id))
         content.viewDidDisappear()
         await job.task?.value
@@ -3948,11 +3964,11 @@ struct HostPairingTests {
     }
 
     @Test func dismissingALocalFailureRemovesItsNotification() async throws {
-        let host = PairedMac(pairing: HostPairing(id: UUID(), name: "Manager", key: Data()), hostID: UUID())
-        let dashboard = try pairedDashboard(host: host)
-        let jobs = dashboard.dashboardJobs
+        let host = PairedMac(pairing: HostPairing(id: UUID(), name: "Coordinator", key: Data()), hostID: UUID())
+        let client = try pairedClient(host: host)
+        let jobs = client.clientJobs
         let center = NotificationRecorder()
-        let notifications = try center.install(on: dashboard)
+        let notifications = try center.install(on: client)
         await notifications.select(.failures)
         let job = jobs.submit(RunPlan(scheme: "Reader"), to: host)
         await job.task?.value
@@ -3969,28 +3985,28 @@ struct HostPairingTests {
         let (host, _, shown, endpoint, directory) = try await hostAndCheckout(at: root)
         try await host.pool.configure(maximumConcurrentJobs: 1)
         let service = managedMac(named: host.management.name, at: root.appending(path: "Local"))
-        let pairing = try pairedDashboard(host: shown)
+        let pairing = try pairedClient(host: shown)
         defer {
             await pairing.shutDown()
             await host.management.shutDown()
         }
         await pairing.checkStatus(of: shown.id, at: endpoint)
-        let model = DashboardWindowModel(pairing: pairing, service: service)
+        let model = ClientWindowModel(pairing: pairing, service: service)
         _ = NSApplication.shared
-        let content = DashboardSplitViewController(model: model)
+        let content = ClientSplitViewController(model: model)
         let center = NotificationRecorder()
         let notifications = try center.install(on: pairing)
         await notifications.select(.failures)
         notifications.didFinishLaunching { [weak content] in content?.openRun($0) }
-        #expect(model.manager?.localSettings === service)
+        #expect(model.coordinator?.localSettings === service)
         model.showPairedHost()
         let source = directory.appending(path: "Package.swift")
         try Data().write(to: source)
-        let jobs = pairing.dashboardJobs
+        let jobs = pairing.clientJobs
         let remote = jobs.submit(RunPlan(source: source, scheme: "App"), to: shown,
                                  installation: service.installation, endpoint: { _ in endpoint })
         model.showThisMac()
-        #expect(model.manager?.localSettings === service)
+        #expect(model.coordinator?.localSettings === service)
         await remote.task?.value
         #expect(remote.exitCode == 3)
         let remoteNotice = try #require(center.posted.first)
@@ -3999,13 +4015,13 @@ struct HostPairingTests {
         await local.task?.value
         let localNotice = try #require(center.posted.first { $0.id == local.id })
         await notifications.respond(to: UNNotificationDefaultActionIdentifier, userInfo: localNotice.id.notificationInfo)
-        #expect(model.manager?.localSettings === service)
+        #expect(model.coordinator?.localSettings === service)
         #expect(model.shownPane == .runs && model.browser.selection == .submitted(.mac(local.id)))
         await notifications.respond(to: UNNotificationDefaultActionIdentifier, userInfo: remoteNotice.id.notificationInfo)
-        #expect(model.manager?.remoteHost == shown)
+        #expect(model.coordinator?.remoteHost == shown)
         #expect(model.shownPane == .runs && model.browser.selection == .submitted(.mac(remote.id)))
         await pairing.remove(shown.id)
-        try await waitUntil { model.manager?.localSettings === service }
+        try await waitUntil { model.coordinator?.localSettings === service }
         #expect(jobs.jobs.map(\.id) == [local.id])
     }
 
@@ -4016,11 +4032,11 @@ struct HostPairingTests {
         host.setPaused(true)
         let source = directory.appending(path: "Package.swift")
         try Data().write(to: source)
-        let dashboard = try pairedDashboard(host: shown)
+        let client = try pairedClient(host: shown)
         let center = NotificationRecorder()
-        let notifications = try center.install(on: dashboard)
+        let notifications = try center.install(on: client)
         await notifications.select(.failures)
-        let job = dashboard.dashboardJobs.submit(RunPlan(source: source, scheme: "App"), to: shown,
+        let job = client.clientJobs.submit(RunPlan(source: source, scheme: "App"), to: shown,
                                                  installation: .init(homeDirectory: root), endpoint: { _ in endpoint })
         await job.task?.value
         let report = await host.operations.history.report()
@@ -4028,10 +4044,10 @@ struct HostPairingTests {
         #expect(report.runs.first { $0.id == job.id }?.state == .failed)
         let notice = try #require(center.posted.first)
         #expect(notice.body == "Could not complete run.")
-        await dashboard.shutDown()
+        await client.shutDown()
         #expect(center.removed.isEmpty)
 
-        let relaunched = try pairedDashboard(host: shown)
+        let relaunched = try pairedClient(host: shown)
         let restored = try center.install(on: relaunched)
         let browser = RunBrowser()
         await restored.respond(to: UNNotificationDefaultActionIdentifier, userInfo: notice.id.notificationInfo)
@@ -4041,19 +4057,19 @@ struct HostPairingTests {
         #expect(browser.history(in: []).visibleID == .mac(job.id))
     }
 
-    @Test func removingAManagerClearsOnlyItsDeliveredNotificationsFromPreviousLaunches() async throws {
-        let host = PairedMac(pairing: HostPairing(id: UUID(), name: "Manager", key: Data()), hostID: UUID())
+    @Test func removingACoordinatorClearsOnlyItsDeliveredNotificationsFromPreviousLaunches() async throws {
+        let host = PairedMac(pairing: HostPairing(id: UUID(), name: "Coordinator", key: Data()), hostID: UUID())
         let store = MemorySecretStore()
-        let dashboard = try pairedDashboard(host: host, store: store)
+        let client = try pairedClient(host: host, store: store)
         let center = NotificationRecorder()
-        let first = HostRun.ID(dashboard: host.id, submission: UUID())
-        let second = HostRun.ID(dashboard: host.id, submission: UUID())
-        let other = HostRun.ID(dashboard: UUID(), submission: first.submission)
+        let first = HostRun.ID(client: host.id, submission: UUID())
+        let second = HostRun.ID(client: host.id, submission: UUID())
+        let other = HostRun.ID(client: UUID(), submission: first.submission)
         center.delivered = [first, other, second].map(\.notificationIdentifier)
-        _ = try center.install(on: dashboard)
+        _ = try center.install(on: client)
 
         store.remove()
-        dashboard.reload()
+        client.reload()
         try await waitUntil { !center.removed.isEmpty }
         #expect(center.removed == [first.notificationIdentifier, second.notificationIdentifier])
     }
@@ -4061,10 +4077,10 @@ struct HostPairingTests {
     @Test func notificationClickSelectsTheRunWhenItsHistoryArrivesAfterLaunch() async throws {
         let pairing = HostPairing(id: UUID(), name: "Laptop", key: Data())
         let operation = RemoteOperation(repository: "App", name: "Reader", directory: "", command: .xcode(.init(.test)))
-        let run = HostRun(operation: operation, dashboard: pairing)
-        let another = HostRun(operation: operation, dashboard: pairing)
-        let dashboard = try pairedDashboard(host: PairedMac(pairing: pairing, hostID: UUID()))
-        let notifications = try NotificationRecorder().install(on: dashboard)
+        let run = HostRun(operation: operation, client: pairing)
+        let another = HostRun(operation: operation, client: pairing)
+        let client = try pairedClient(host: PairedMac(pairing: pairing, hostID: UUID()))
+        let notifications = try NotificationRecorder().install(on: client)
         let browser = RunBrowser()
         var opened: [HostRun.ID] = []
         let beforeClick = browser.selection
@@ -4087,7 +4103,7 @@ struct HostPairingTests {
 
     @Test func historyRequestedAfterSelectionClearsAMissingMacRunWithoutALocalJob() {
         let browser = RunBrowser()
-        browser.showSubmission(.mac(HostRun.ID(dashboard: UUID(), submission: UUID())))
+        browser.showSubmission(.mac(HostRun.ID(client: UUID(), submission: UUID())))
         browser.show(RunReport(runs: []), selectionAtRequest: browser.selection)
         let history = browser.history(in: [])
         #expect(history.selection == .none)
@@ -4097,38 +4113,38 @@ struct HostPairingTests {
     @Test func runMenuFollowsOnlyJobsSubmittedInThisApp() async throws {
         let pairing = HostPairing(id: UUID(), name: "Laptop", key: Data())
         let host = PairedMac(pairing: pairing, hostID: UUID())
-        let dashboard = try pairedDashboard(host: host)
-        let jobs = dashboard.dashboardJobs
+        let client = try pairedClient(host: host)
+        let jobs = client.clientJobs
         let browser = RunBrowser()
         var operation = RemoteOperation(repository: "App", name: "Reader", directory: "",
                                         command: .xcode(.init(.build, arguments: ["--scheme=Reader"])))
-        let cli = HostRun(operation: operation, dashboard: pairing)
-        var other = HostRun(operation: operation, dashboard: HostPairing(id: UUID(), name: "Other", key: Data()))
+        let cli = HostRun(operation: operation, client: pairing)
+        var other = HostRun(operation: operation, client: HostPairing(id: UUID(), name: "Other", key: Data()))
         other.state = .failed
         other.finishedAt = .now
         let external = RunReport(runs: [cli, other])
         browser.show(external, selectionAtRequest: .initial)
         jobs.trimCompleted(for: host.id, report: external)
-        #expect(dashboard.runMenu.icon == .idle)
+        #expect(client.runMenu.icon == .idle)
         for item in browser.history(in: [], jobs: jobs.jobs).rows { #expect(!item.row.isUnopenedFailure) }
 
-        // A missing checkout fails locally without connecting to a manager.
+        // A missing checkout fails locally without connecting to a coordinator.
         let job = jobs.submit(RunPlan(scheme: "Reader"), to: host)
         job.isDetailVisible = true
         job.isDetailVisible = false
-        #expect(dashboard.runMenu.icon == .active)
-        #expect(dashboard.runMenu.inProgress.map(\.id) == [job.id])
+        #expect(client.runMenu.icon == .active)
+        #expect(client.runMenu.inProgress.map(\.id) == [job.id])
         operation.submission = .init(id: job.id.submission, requestedAt: .now)
-        var run = HostRun(operation: operation, dashboard: pairing)
+        var run = HostRun(operation: operation, client: pairing)
         run.state = .interrupted
         run.finishedAt = .now
         let report = RunReport(runs: [cli, other, run])
         await job.task?.value
         jobs.trimCompleted(for: host.id, report: report)
         browser.show(report, selectionAtRequest: .initial)
-        #expect(dashboard.runMenu.inProgress.isEmpty)
-        #expect(dashboard.runMenu.icon == .failure)
-        let failure = try #require(dashboard.runMenu.failures.first)
+        #expect(client.runMenu.inProgress.isEmpty)
+        #expect(client.runMenu.icon == .failure)
+        let failure = try #require(client.runMenu.failures.first)
         #expect(failure.id == run.id && failure.title == run.title)
         #expect(failure.status == "Could not complete run")
         browser.filter = .succeeded
@@ -4142,56 +4158,56 @@ struct HostPairingTests {
         job.isDetailVisible = true
         job.isDetailVisible = false
         #expect(history.current?.row.isUnopenedFailure == false)
-        #expect(dashboard.runMenu.icon == .idle && dashboard.runMenu.failures.isEmpty)
+        #expect(client.runMenu.icon == .idle && client.runMenu.failures.isEmpty)
         #expect(browser.history(in: [], jobs: jobs.jobs).current?.row.status == "Interrupted")
         jobs.trimCompleted(for: host.id, report: external)
         #expect(jobs.jobs.isEmpty)
     }
 
-    @Test func runMenuExcludesJobsStillStoppingOnAPreviousManager() async throws {
+    @Test func runMenuExcludesJobsStillStoppingOnAPreviousCoordinator() async throws {
         let previous = PairedMac(pairing: HostPairing(id: UUID(), name: "Previous", key: Data()), hostID: UUID())
         let current = PairedMac(pairing: HostPairing(id: UUID(), name: "Current", key: Data()), hostID: UUID())
         let store = MemorySecretStore()
-        let dashboard = try pairedDashboard(host: previous, store: store)
-        let jobs = dashboard.dashboardJobs
+        let client = try pairedClient(host: previous, store: store)
+        let jobs = client.clientJobs
         let old = jobs.submit(RunPlan(scheme: "Old"), to: previous)
-        #expect(dashboard.runMenu.icon == .active)
+        #expect(client.runMenu.icon == .active)
 
         // Take both snapshots before yielding to the task that removes the old job.
         store.remove()
-        dashboard.reload()
+        client.reload()
         try #require(jobs.jobs.first === old && old.task != nil)
-        #expect(dashboard.runMenu.inProgress.isEmpty)
-        #expect(dashboard.runMenu.icon == .idle)
+        #expect(client.runMenu.inProgress.isEmpty)
+        #expect(client.runMenu.icon == .idle)
 
         try store.write(JSONEncoder().encode([current]))
-        dashboard.reload()
+        client.reload()
         let job = jobs.submit(RunPlan(scheme: "New"), to: current)
-        #expect(dashboard.runMenu.inProgress.map(\.id) == [job.id])
-        #expect(dashboard.runMenu.icon == .active)
-        await dashboard.shutDown()
+        #expect(client.runMenu.inProgress.map(\.id) == [job.id])
+        #expect(client.runMenu.icon == .active)
+        await client.shutDown()
     }
 
     @Test(arguments: [nil, RunPlan.Action.build, .archive])
     func failureBehindNewRunSheetStaysUnopenedUntilItsDetailReturns(submission: RunPlan.Action?) async throws {
         _ = NSApplication.shared
-        let host = PairedMac(pairing: HostPairing(id: UUID(), name: "Manager", key: Data(repeating: 1, count: 32)), hostID: UUID())
+        let host = PairedMac(pairing: HostPairing(id: UUID(), name: "Coordinator", key: Data(repeating: 1, count: 32)), hostID: UUID())
         let store = MemorySecretStore()
         try store.write(JSONEncoder().encode([host]))
-        let dashboard = PairedMacs(store: store, name: "Dashboard", role: .dashboard, browses: false)
-        let content = DashboardSplitViewController(model: DashboardWindowModel(pairing: dashboard))
-        let window = DashboardWindow(contentViewController: content)
+        let client = PairedMacs(store: store, name: "Client", role: .client, browses: false)
+        let content = ClientSplitViewController(model: ClientWindowModel(pairing: client))
+        let window = ClientWindow(contentViewController: content)
         defer {
             content.viewDidDisappear()
             window.contentViewController = nil
         }
-        let jobs = dashboard.dashboardJobs
+        let jobs = client.clientJobs
         let job = jobs.submit(RunPlan(scheme: "First"), to: host)
         content.openRun(job.id)
         content.viewDidAppear()
         try #require(job.isDetailVisible)
 
-        let command = DashboardSplitViewController.newRunCommand()
+        let command = ClientSplitViewController.newRunCommand()
         let action = try #require(command.action)
         try #require(content.tryToPerform(action, with: command))
         let sheet = try #require(content.presentedViewControllers?.first as? NSHostingController<NewRunView>)
@@ -4216,22 +4232,22 @@ struct HostPairingTests {
     }
 
     @Test func runMenuKeepsAFailureInReachWhenManyRunsAreActive() async throws {
-        let host = PairedMac(pairing: HostPairing(id: UUID(), name: "Manager", key: Data()), hostID: UUID())
-        let dashboard = try pairedDashboard(host: host)
-        let jobs = dashboard.dashboardJobs
+        let host = PairedMac(pairing: HostPairing(id: UUID(), name: "Coordinator", key: Data()), hostID: UUID())
+        let client = try pairedClient(host: host)
+        let jobs = client.clientJobs
         let failed = jobs.submit(RunPlan(scheme: "First"), to: host)
         await failed.task?.value
         let active = (1...RunMenu.limit).map { jobs.submit(RunPlan(scheme: "Build \($0)"), to: host) }
-        let menu = dashboard.runMenu
+        let menu = client.runMenu
         #expect(menu.icon == .failure)
         #expect(menu.inProgress.map(\.id) == active.reversed().dropLast().map(\.id))
         #expect(menu.failures.map(\.id) == [failed.id])
         #expect(menu.remaining == 1)
         failed.isDetailVisible = true
-        #expect(dashboard.runMenu.icon == .active && dashboard.runMenu.remaining == 0)
+        #expect(client.runMenu.icon == .active && client.runMenu.remaining == 0)
         for job in active { job.stop() }
         for job in active { await job.task?.value }
-        #expect(dashboard.runMenu.icon == .idle)
+        #expect(client.runMenu.icon == .idle)
         for job in active { #expect(!job.isUnopenedFailure) }
     }
 
@@ -4240,10 +4256,10 @@ struct HostPairingTests {
         browser.failure = "Offline"
         #expect(browser.staleSince == nil)
         let checked = Date.now
-        let dashboard = HostPairing(id: UUID(), name: "Laptop", key: Data())
+        let client = HostPairing(id: UUID(), name: "Laptop", key: Data())
         let operation = RemoteOperation(repository: "App", name: "Reader", directory: "", command: .xcode(.init(.test)))
-        let waiting = HostRun(operation: operation, dashboard: dashboard, requestedAt: checked.addingTimeInterval(-60))
-        var finished = HostRun(operation: operation, dashboard: dashboard, requestedAt: checked.addingTimeInterval(-30))
+        let waiting = HostRun(operation: operation, client: client, requestedAt: checked.addingTimeInterval(-60))
+        var finished = HostRun(operation: operation, client: client, requestedAt: checked.addingTimeInterval(-30))
         finished.state = .succeeded
         finished.finishedAt = checked
         let report = RunReport(runs: [finished, waiting])
@@ -4267,45 +4283,45 @@ struct HostPairingTests {
     }
 
     @Test(arguments: [true, false])
-    func pairingWithAManagerAgainClearsOnlyItsRemovalNotice(sameHost: Bool) async throws {
+    func pairingWithACoordinatorAgainClearsOnlyItsRemovalNotice(sameHost: Bool) async throws {
         let store = MemorySecretStore()
         let host = HostManagement(store: store, name: "Studio", advertises: false)
-        let dashboard = PairedMacs(store: MemorySecretStore(), name: "Laptop", role: .dashboard, browses: false)
-        let original = try await pair(dashboard, with: host)
+        let client = PairedMacs(store: MemorySecretStore(), name: "Laptop", role: .client, browses: false)
+        let original = try await pair(client, with: host)
         await host.shutDown()
-        await dashboard.remove(original.id)
-        let notice = try #require(dashboard.removalNotice)
-        #expect(notice == "Couldn’t confirm disconnection from Studio. In General on Studio, remove Laptop under Dashboards.")
+        await client.remove(original.id)
+        let notice = try #require(client.removalNotice)
+        #expect(notice == "Couldn’t confirm disconnection from Studio. In General on Studio, remove Laptop under Paired Macs.")
 
         let next = HostManagement(store: sameHost ? store : MemorySecretStore(), name: "Studio", advertises: false)
-        let replacement = try await pair(dashboard, with: next)
+        let replacement = try await pair(client, with: next)
         #expect(replacement.id != original.id)
         #expect((replacement.hostID == original.hostID) == sameHost)
-        #expect(dashboard.removalNotice == (sameHost ? nil : notice))
+        #expect(client.removalNotice == (sameHost ? nil : notice))
         await next.shutDown()
-        await dashboard.shutDown()
+        await client.shutDown()
     }
 
-    @Test func dashboardsPairWithAManagerThatKeepsManagingItsMacs() async throws {
+    @Test func clientsPairWithACoordinatorThatKeepsManagingItsMacs() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let hostStore = MemorySecretStore()
         let host = managedMac(store: hostStore, at: root)
-        // A manager with paired runners can still appear on a dashboard.
+        // A coordinator with paired runners can still appear on a paired Mac.
         let runner = HostManagement(store: MemorySecretStore(), name: "Runner", advertises: false)
         _ = try await pair(host.managedMacs, with: runner)
         #expect(!host.canAllowManagement)
         await host.configureDefaultPool()
         await host.refreshPoolStatus()
 
-        let first = PairedMacs(store: MemorySecretStore(), name: "Dashboard", role: .dashboard, browses: false)
-        let second = PairedMacs(store: MemorySecretStore(), name: "Other Dashboard", role: .dashboard, browses: false)
-        let shown = try await pair(first, with: host.management)
-        let alsoShown = try await pair(second, with: host.management)
-        #expect(host.management.manager == nil)
-        #expect(host.management.dashboards.map(\.name) == ["Dashboard", "Other Dashboard"])
+        let first = PairedMacs(store: MemorySecretStore(), name: "Client", role: .client, browses: false)
+        let second = PairedMacs(store: MemorySecretStore(), name: "Other Client", role: .client, browses: false)
+        let shown = try await pair(first, with: host.management, access: .admin)
+        let alsoShown = try await pair(second, with: host.management, access: .admin)
+        #expect(host.management.coordinator == nil)
+        #expect(host.management.clients.map(\.name) == ["Client", "Other Client"])
         #expect(host.canAddMacs)
-        #expect(HostManagement(store: hostStore, name: "Managed", advertises: false).dashboards == host.management.dashboards)
+        #expect(HostManagement(store: hostStore, name: "Managed", advertises: false).clients == host.management.clients)
 
         try await waitUntil { host.management.ports[shown.id] != nil && host.management.ports[alsoShown.id] != nil }
         let otherEndpoint = try local(host.management.ports[alsoShown.id])
@@ -4314,8 +4330,8 @@ struct HostPairingTests {
         #expect(first.status(of: shown.id) == .online)
         #expect(second.status(of: alsoShown.id) == .online)
         #expect(second.settings[alsoShown.id]?.report?.poolStatus?.configuration.maximumConcurrentJobs == HostInstallation.defaultMaximumConcurrentJobs)
-        // The menu bar item's menu names the manager with its state and jobs.
-        let menuBar = Dashboard(pairing: second)
+        // The menu bar item's menu names the coordinator with its state and jobs.
+        let menuBar = Client(pairing: second)
         menuBar.menuNeedsUpdate(menuBar.statusMenu)
         #expect(menuBar.statusMenu.items.first?.title == "Managed")
         #expect(menuBar.statusMenu.items.first?.subtitle == "Starting · 0 running · 0 waiting · Limit 4")
@@ -4324,31 +4340,31 @@ struct HostPairingTests {
         let addRunner = try #require(pairingMenu.item(withTitle: "Add Runner…"))
         #expect(menuBar.validateMenuItem(addRunner))
 
-        // A dashboard already paired with a manager refuses a second request before opening a connection.
+        // A client already paired with a coordinator refuses a second request before opening a connection.
         await #expect(throws: HostSettingsError.self) { try await first.pair(at: otherEndpoint) }
-        #expect(first.dashboardHost == shown)
-        #expect(host.management.dashboards.map(\.id) == [shown.id, alsoShown.id])
+        #expect(first.clientHost == shown)
+        #expect(host.management.clients.map(\.id) == [shown.id, alsoShown.id])
 
-        // Either Mac ends the pairing, and the other dashboard stays.
+        // Either Mac ends the pairing, and the other client stays.
         await first.remove(shown.id)
         #expect(first.macs.isEmpty)
         #expect(first.message == nil)
         #expect(first.removalNotice == nil)
-        try await waitUntil { host.management.dashboards.map(\.id) == [alsoShown.id] }
+        try await waitUntil { host.management.clients.map(\.id) == [alsoShown.id] }
         let readAt = second.settings[alsoShown.id]?.readAt
-        host.management.removeDashboard(alsoShown.id)
-        #expect(HostManagement(store: hostStore, name: "Managed", advertises: false).dashboards.isEmpty)
+        host.management.removeClient(alsoShown.id)
+        #expect(HostManagement(store: hostStore, name: "Managed", advertises: false).clients.isEmpty)
         await second.checkStatus(of: alsoShown.id, at: otherEndpoint)
         guard case .unreachable = second.status(of: alsoShown.id) else {
-            Issue.record("Expected the manager to be unreachable, not \(second.status(of: alsoShown.id))")
+            Issue.record("Expected the coordinator to be unreachable, not \(second.status(of: alsoShown.id))")
             return
         }
         #expect(second.settings[alsoShown.id]?.readAt == readAt)
         menuBar.menuNeedsUpdate(menuBar.statusMenu)
         #expect(menuBar.statusMenu.items.first?.subtitle == "Not responding")
         #expect(!menuBar.validateMenuItem(addRunner))
-        Dashboard(pairing: first).menuNeedsUpdate(pairingMenu)
-        #expect(pairingMenu.items.map(\.title) == ["Pair Manager…"])
+        Client(pairing: first).menuNeedsUpdate(pairingMenu)
+        #expect(pairingMenu.items.map(\.title) == ["Pair Coordinator…"])
 
         await host.management.shutDown()
         await runner.shutDown()
@@ -4357,14 +4373,14 @@ struct HostPairingTests {
         await second.shutDown()
     }
 
-    @Test func removalChecksRunsOnTheManagerAndKeepsTheLastCountIfItStopsAnswering() async throws {
+    @Test func removalChecksRunsOnTheCoordinatorAndKeepsTheLastCountIfItStopsAnswering() async throws {
         let host = PairedMac(pairing: HostPairing(id: UUID(), name: "Studio", key: Data(count: 32)), hostID: UUID())
         let store = MemorySecretStore()
         try store.write(JSONEncoder().encode([host]))
-        let dashboard = PairedMacs(store: store, name: "Laptop", role: .dashboard, browses: false)
-        let pane = MacPaneModel(macs: dashboard, id: host.id, removed: {})
+        let client = PairedMacs(store: store, name: "Laptop", role: .client, browses: false)
+        let pane = MacPaneModel(macs: client, id: host.id, removed: {})
         let disconnect = try #require(pane.removal)
-        #expect(String(localized: disconnect.button) == "Disconnect Manager…")
+        #expect(String(localized: disconnect.button) == "Disconnect Coordinator…")
         #expect(String(localized: disconnect.question) == "Disconnect Studio?")
         #expect(String(localized: disconnect.action) == "Disconnect")
         let pairing = "This Mac will disconnect from Studio. To show it again, pair the Macs again."
@@ -4372,7 +4388,7 @@ struct HostPairingTests {
         #expect(await pane.removalConsequence() == unknown)
 
         let operation = RemoteOperation(repository: "App", name: "App", directory: "", command: .xcode(.init(.test)))
-        var active = HostRun(operation: operation, dashboard: host.pairing)
+        var active = HostRun(operation: operation, client: host.pairing)
         active.state = .running
         let reads = Mutex(0)
         let resume = AsyncStream<Void>.makeStream()
@@ -4388,8 +4404,8 @@ struct HostPairingTests {
             }
         }
         defer { server.task.cancel() }
-        await dashboard.checkStatus(of: host.id, at: server.endpoint)
-        _ = try await dashboard.dashboardReply(.runs, from: host)
+        await client.checkStatus(of: host.id, at: server.endpoint)
+        _ = try await client.clientReply(.runs, from: host)
         var shown = false
         let checking = Task {
             defer { shown = true }
@@ -4403,17 +4419,17 @@ struct HostPairingTests {
         #expect(await pane.removalConsequence() == warning)
         #expect(reads.withLock { $0 } == 3)
 
-        let manager = PairedMacs(store: store, name: "Manager", role: .manager, browses: false)
-        await manager.checkStatus(of: host.id, at: server.endpoint)
-        let runner = MacPaneModel(macs: manager, id: host.id, removed: {})
+        let coordinator = PairedMacs(store: store, name: "Coordinator", role: .coordinator, browses: false)
+        await coordinator.checkStatus(of: host.id, at: server.endpoint)
+        let runner = MacPaneModel(macs: coordinator, id: host.id, removed: {})
         let remove = try #require(runner.removal)
         #expect(String(localized: remove.button) == "Remove Runner…")
         #expect(String(localized: remove.question) == "Remove Studio?")
         #expect(String(localized: remove.action) == "Remove")
         #expect(await runner.removalConsequence() == "This Mac will stop managing Studio. To manage it again, pair the Macs again.")
         #expect(reads.withLock { $0 } == 3)
-        await manager.shutDown()
-        await dashboard.shutDown()
+        await coordinator.shutDown()
+        await client.shutDown()
     }
 
     @Test func removalCountsOnlyRunsUsingTheSelectedPairing() async throws {
@@ -4422,24 +4438,24 @@ struct HostPairingTests {
         let host = managedMac(named: "Studio", at: root)
         let runner = HostManagement(store: MemorySecretStore(), name: "Mini", advertises: false)
         let managed = try await pair(host.managedMacs, with: runner)
-        let dashboard = PairedMacs(store: MemorySecretStore(), name: "Laptop", role: .dashboard, browses: false)
-        let shown = try await pair(dashboard, with: host.management)
+        let client = PairedMacs(store: MemorySecretStore(), name: "Laptop", role: .client, browses: false)
+        let shown = try await pair(client, with: host.management, access: .admin)
         try await waitUntil { host.management.ports[shown.id] != nil }
         let endpoint = try local(host.management.ports[shown.id])
-        await dashboard.checkStatus(of: shown.id, at: endpoint)
-        let laptop = try #require(host.management.dashboards.first)
+        await client.checkStatus(of: shown.id, at: endpoint)
+        let laptop = try #require(host.management.clients.first)
         let other = HostPairing(id: UUID(), name: "Laptop", key: Data())
         let operation = RemoteOperation(repository: "App", name: "App", directory: "", command: .xcode(.init(.test)))
         let history = host.operations.history
         let pane = MacPaneModel(macs: host.managedMacs, id: managed.id, removed: {})
         let pairing = "This Mac will stop managing Mini. To manage it again, pair the Macs again."
         #expect(await pane.removalConsequence() == pairing)
-        _ = try await dashboard.dashboardReply(.runs, from: shown)
-        let queued = history.begin(HostRun(operation: operation, dashboard: laptop))
-        var local = HostRun(operation: operation, dashboard: other)
+        _ = try await client.clientReply(.runs, from: shown)
+        let queued = history.begin(HostRun(operation: operation, client: laptop))
+        var local = HostRun(operation: operation, client: other)
         local.state = .running
         history.begin(local)
-        var forwarded = HostRun(operation: operation, dashboard: laptop)
+        var forwarded = HostRun(operation: operation, client: laptop)
         forwarded.state = .running
         forwarded.runnerID = managed.id
         forwarded.runner = "Before renaming"
@@ -4447,22 +4463,22 @@ struct HostPairingTests {
         #expect(await pane.removalConsequence() == "1 run on Mini may stop. " + pairing)
         #expect(host.management.removalConsequence(of: laptop) ==
             "1 run will stop. 1 queued run will be cancelled. Laptop can no longer connect to this Mac. To show this Mac there again, pair the Macs again.")
-        let relay = dashboard.macsManaged(by: shown.id)
-        let throughHost = MacPaneModel(macs: relay, id: managed.id, relay: (dashboard, shown.id), removed: {})
+        let relay = client.macsManaged(by: shown.id)
+        let throughHost = MacPaneModel(macs: relay, id: managed.id, relay: (client, shown.id), removed: {})
         let relayedPairing = "Studio will stop managing Mini. To manage it again, pair the Macs again."
         #expect(await throughHost.removalConsequence() == "1 run on Mini may stop. " + relayedPairing)
-        #expect(await dashboard.removalImpact(of: shown.listed) == "1 run on Studio may stop. 1 queued run may be cancelled.")
+        #expect(await client.removalImpact(of: shown.listed) == "1 run on Studio may stop. 1 queued run may be cancelled.")
         history.interrupt(queued)
         history.interrupt(forwarded.id)
         #expect(await throughHost.removalConsequence() == relayedPairing)
-        dashboard.browsingStateChanged(.waiting(.posix(.ENETDOWN)))
+        client.browsingStateChanged(.waiting(.posix(.ENETDOWN)))
         #expect(!throughHost.canRemove)
         #expect(throughHost.removalCandidate == managed.listed)
         let removal = try #require(throughHost.removal)
         #expect(String(localized: removal.button) == "Remove Runner…")
         #expect(await throughHost.removalConsequence() == "Couldn’t check for runs in progress on Mini. " + relayedPairing)
-        dashboard.browsingStateChanged(.ready)
-        await dashboard.checkStatus(of: shown.id, at: endpoint)
+        client.browsingStateChanged(.ready)
+        await client.checkStatus(of: shown.id, at: endpoint)
         #expect(await pane.removalConsequence() == pairing)
         #expect(host.management.removalConsequence(of: laptop) ==
             "Laptop can no longer connect to this Mac. To show this Mac there again, pair the Macs again.")
@@ -4471,100 +4487,100 @@ struct HostPairingTests {
         host.managedMacs.settings(of: peer.id)?.packageListenerError = "Package service unavailable."
         await relay.remove(managed.id)
         #expect(relay.listedMacs == [peer.listed])
-        #expect(runner.manager?.id == managed.id)
-        await dashboard.refresh(shown.id)
-        #expect(dashboard.removalNotice == "Couldn’t confirm disconnection from Mini. In General on Mini, turn on Manager and choose Stop Management.")
+        #expect(runner.coordinator?.id == managed.id)
+        await client.refresh(shown.id)
+        #expect(client.removalNotice == "Couldn’t confirm disconnection from Mini. In General on Mini, turn on Coordinator and choose Stop Management.")
         #expect(relay.paneMessage == "Worker: Package service unavailable.")
-        dashboard.dismissRemovalNotice()
-        await dashboard.refresh(shown.id)
-        #expect(dashboard.removalNotice == nil)
+        client.dismissRemovalNotice()
+        await client.refresh(shown.id)
+        #expect(client.removalNotice == nil)
         #expect(relay.paneMessage == "Worker: Package service unavailable.")
         await history.flush()
         await second.shutDown()
         await runner.shutDown()
         await host.managedMacs.shutDown()
         await host.management.shutDown()
-        await dashboard.shutDown()
+        await client.shutDown()
     }
 
-    @Test func aManagerReportClearsTheRefreshFailureAfterTheLastRunnerLeaves() async throws {
+    @Test func aCoordinatorReportClearsTheRefreshFailureAfterTheLastRunnerLeaves() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
-        let manager = managedMac(named: "Studio", at: root)
+        let coordinator = managedMac(named: "Studio", at: root)
         let runner = HostManagement(store: MemorySecretStore(), name: "Mini", advertises: false)
-        let dashboard = PairedMacs(store: MemorySecretStore(), name: "Dashboard", role: .dashboard, browses: false)
+        let client = PairedMacs(store: MemorySecretStore(), name: "Client", role: .client, browses: false)
         defer {
             await runner.shutDown()
-            await manager.managedMacs.shutDown()
-            await manager.management.shutDown()
-            await dashboard.shutDown()
+            await coordinator.managedMacs.shutDown()
+            await coordinator.management.shutDown()
+            await client.shutDown()
         }
-        let mac = try await pair(manager.managedMacs, with: runner)
-        let shown = try await pair(dashboard, with: manager.management)
-        try await waitUntil { manager.management.ports[shown.id] != nil }
-        let endpoint = try local(manager.management.ports[shown.id])
-        await dashboard.checkStatus(of: shown.id, at: endpoint)
-        let relay = dashboard.macsManaged(by: shown.id)
+        let mac = try await pair(coordinator.managedMacs, with: runner)
+        let shown = try await pair(client, with: coordinator.management, access: .admin)
+        try await waitUntil { coordinator.management.ports[shown.id] != nil }
+        let endpoint = try local(coordinator.management.ports[shown.id])
+        await client.checkStatus(of: shown.id, at: endpoint)
+        let relay = client.macsManaged(by: shown.id)
         #expect(relay.listedMacs == [mac.listed])
 
-        dashboard.browsingStateChanged(.waiting(.posix(.ENETDOWN)))
+        client.browsingStateChanged(.waiting(.posix(.ENETDOWN)))
         await relay.refresh(mac.id)
         let failure = try #require(relay.paneMessage)
-        await manager.managedMacs.remove(mac.id)
-        let notice = try #require(manager.managedMacs.message)
+        await coordinator.managedMacs.remove(mac.id)
+        let notice = try #require(coordinator.managedMacs.message)
         #expect(failure != notice)
 
-        dashboard.browsingStateChanged(.ready)
-        await dashboard.checkStatus(of: shown.id, at: endpoint)
+        client.browsingStateChanged(.ready)
+        await client.checkStatus(of: shown.id, at: endpoint)
         #expect(relay.listedMacs.isEmpty)
         #expect(relay.paneMessage == notice)
     }
 
     @Test(arguments: [true, false])
-    func aDashboardReadsWhetherARemovedRunnerWasToldFromTheManagersReply(reported: Bool) async throws {
+    func aClientReadsWhetherARemovedRunnerWasToldFromTheCoordinatorsReply(reported: Bool) async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
-        let manager = managedMac(named: "Studio", at: root)
+        let coordinator = managedMac(named: "Studio", at: root)
         let runner = HostManagement(store: MemorySecretStore(), name: "Mini", advertises: false)
-        let mac = try await pair(manager.managedMacs, with: runner)
+        let mac = try await pair(coordinator.managedMacs, with: runner)
         await runner.shutDown()
-        let dashboard = PairedMacs(store: MemorySecretStore(), name: "Laptop", role: .dashboard, browses: false)
-        let shown = try await pair(dashboard, with: manager.management)
-        // Answers as the manager does, or as an earlier manager that reported the removal only in its message.
+        let client = PairedMacs(store: MemorySecretStore(), name: "Laptop", role: .client, browses: false)
+        let shown = try await pair(client, with: coordinator.management, access: .admin)
+        // Answers as the coordinator does, or as an earlier coordinator that reported the removal only in its message.
         let server = try await listener(key: shown.pairing.symmetricKey, identity: shown.id.uuidString) { request, reply, next in
             var request = request
             if case .settings(.read) = request {
-                try await reply(await manager.answer(.read))
+                try await reply(await coordinator.answer(.read))
                 guard case .github(.read) = try await next() else { throw HostLinkError.unexpectedReply }
-                try await reply(await manager.github.answer(.read))
+                try await reply(await coordinator.github.answer(.read))
                 request = try await next()
             }
             guard case .macs(let macs) = request,
-                  case .macs(var report) = await manager.managedMacsRelay.answer(macs, from: shown.id, on: manager).reply else {
+                  case .macs(var report) = await coordinator.managedMacsRelay.answer(macs, from: shown.id, on: coordinator).reply else {
                 throw HostLinkError.unexpectedReply
             }
             if !reported { report.unconfirmedRemoval = nil }
             try await reply(.macs(report))
         }
         defer { server.task.cancel() }
-        await dashboard.checkStatus(of: shown.id, at: server.endpoint)
-        let relay = dashboard.macsManaged(by: shown.id)
+        await client.checkStatus(of: shown.id, at: server.endpoint)
+        let relay = client.macsManaged(by: shown.id)
         #expect(relay.listedMacs == [mac.listed])
 
         await relay.remove(mac.id)
         #expect(relay.listedMacs.isEmpty)
-        let report = try #require(manager.managedMacs.message)
-        #expect(manager.managedMacs.unconfirmedRemoval == .init(mac: mac.id, report: report))
+        let report = try #require(coordinator.managedMacs.message)
+        #expect(coordinator.managedMacs.unconfirmedRemoval == .init(mac: mac.id, report: report))
         if reported {
-            #expect(dashboard.removalNotice == "Couldn’t confirm disconnection from Mini. In General on Mini, turn on Manager and choose Stop Management.")
+            #expect(client.removalNotice == "Couldn’t confirm disconnection from Mini. In General on Mini, turn on Coordinator and choose Stop Management.")
             #expect(relay.paneMessage == nil)
         } else {
-            #expect(dashboard.removalNotice == nil)
+            #expect(client.removalNotice == nil)
             #expect(relay.paneMessage == report)
         }
-        await manager.managedMacs.shutDown()
-        await manager.management.shutDown()
-        await dashboard.shutDown()
+        await coordinator.managedMacs.shutDown()
+        await coordinator.management.shutDown()
+        await client.shutDown()
     }
 
     @Test func managedRunnerListsRemainCompatibleWithEarlierPeers() throws {
@@ -4587,7 +4603,7 @@ struct HostPairingTests {
     }
 
     @Test(arguments: [true, false])
-    func pairingARunnerAgainThroughItsManagerClearsOnlyItsRemovalNotice(hadHostID: Bool) async throws {
+    func pairingARunnerAgainThroughItsCoordinatorClearsOnlyItsRemovalNotice(hadHostID: Bool) async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let host = managedMac(named: "Studio", at: root.appending(path: "Host"))
@@ -4596,25 +4612,25 @@ struct HostPairingTests {
         let runner = managedMac(named: "Mini", store: store, at: runnerRoot)
         let other = managedMac(named: "Mini", at: root.appending(path: "Other"))
         let original = try await pair(host.managedMacs, with: runner.management)
-        // The manager has the runner's last report but no longer has an endpoint for it.
+        // The coordinator has the runner's last report but no longer has an endpoint for it.
         runner.sampleResources()
         let session = try #require(runner.resourceHistory.samples.last?.clock?.session)
         host.managedMacs.settings(of: original.id)?.show(HostSettingsReport(runner))
         await runner.management.shutDown()
-        let dashboard = PairedMacs(store: MemorySecretStore(), name: "Laptop", role: .dashboard, browses: false)
-        let shown = try await pair(dashboard, with: host.management)
+        let client = PairedMacs(store: MemorySecretStore(), name: "Laptop", role: .client, browses: false)
+        let shown = try await pair(client, with: host.management, access: .admin)
         try await waitUntil { host.management.ports[shown.id] != nil }
-        await dashboard.checkStatus(of: shown.id, at: try local(host.management.ports[shown.id]))
-        let relay = dashboard.macsManaged(by: shown.id)
+        await client.checkStatus(of: shown.id, at: try local(host.management.ports[shown.id]))
+        let relay = client.macsManaged(by: shown.id)
         if !hadHostID {
-            // An older manager omitted the Mac ID at removal, even if it updates before pairing again.
+            // An older coordinator omitted the Mac ID at removal, even if it updates before pairing again.
             var previous = host.managedMacsRelay.report(for: shown.id, on: host)
             previous.macs[0].hostID = nil
             relay.show(previous)
         }
         await relay.remove(original.id)
-        #expect(runner.management.manager?.id == original.id)
-        let notice = try #require(dashboard.removalNotice)
+        #expect(runner.management.coordinator?.id == original.id)
+        let notice = try #require(client.removalNotice)
         #expect(notice == host.managedMacs.removalNotice)
 
         relay.discoverPairableMacs()
@@ -4632,12 +4648,12 @@ struct HostPairingTests {
             try await waitUntil { mac.management.managementPort != nil }
             mac.sampleResources()
             await host.managedMacs.checkStatus(of: added.id, at: try local(mac.management.managementPort))
-            await dashboard.refresh(shown.id)
+            await client.refresh(shown.id)
         }
 
         #expect(other.management.hostID != original.hostID)
         try await add(other, id: "other")
-        #expect(dashboard.removalNotice == notice)
+        #expect(client.removalNotice == notice)
         #expect(host.managedMacs.removalNotice != nil)
         let restarted = managedMac(named: "Mini", store: store, at: runnerRoot)
         #expect(restarted.management.hostID == original.hostID)
@@ -4645,10 +4661,10 @@ struct HostPairingTests {
         try await add(restarted, id: "original")
         #expect(try #require(restarted.resourceHistory.samples.last?.clock?.session) != session)
         if !hadHostID {
-            #expect(dashboard.removalNotice == notice)
-            dashboard.dismissRemovalNotice()
+            #expect(client.removalNotice == notice)
+            client.dismissRemovalNotice()
         }
-        #expect(dashboard.removalNotice == nil)
+        #expect(client.removalNotice == nil)
         #expect(host.managedMacs.removalNotice == nil)
         #expect(relay.paneMessage == nil)
         relay.stopDiscoveringPairableMacs()
@@ -4657,10 +4673,10 @@ struct HostPairingTests {
         await host.management.shutDown()
         await restarted.management.shutDown()
         await other.management.shutDown()
-        await dashboard.shutDown()
+        await client.shutDown()
     }
 
-    @Test func aManagerRegistersItsRunnersAfterADashboardChangesItsJobLimit() async throws {
+    @Test func aCoordinatorRegistersItsRunnersAfterAClientChangesItsJobLimit() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let repository = GitHubRepository(id: 1, fullName: "owner/Project")
@@ -4670,7 +4686,7 @@ struct HostPairingTests {
             .init(path: "/user/installations/10/repositories", body: #"{"repositories":[{"id":1,"full_name":"owner/Project","private":true,"visibility":"private"}]}"#),
         ]
         let noRunners = GitHubTestTransport.Reply(path: "/repos/owner/Project/actions/runners", body: #"{"runners":[]}"#)
-        let names = (1...2).map { RunnerProvisioner.runnerName(hostName: "Manager", repository: repository, slot: $0) }
+        let names = (1...2).map { RunnerProvisioner.runnerName(hostName: "Coordinator", repository: repository, slot: $0) }
         let registered = names.enumerated().map { index, name in
             #"{"id":\#(index + 1),"name":"\#(name)","status":"offline","busy":false,"labels":[{"name":"xcode-runnerkit"}]}"#
         }
@@ -4687,7 +4703,7 @@ struct HostPairingTests {
             .init(path: "/repositories/1/actions/runners/registration-token", body: #"{"token":"registration-token"}"#),
             .init(path: noRunners.path, body: #"{"runners":[\#(registered.joined(separator: ","))]}"#),
         ])
-        let client = GitHubClient { request in
+        let githubClient = GitHubClient { request in
             let (data, response) = try await transport.send(request)
             // The installer's registrations do not invalidate the session's cached empty listing.
             if request.url?.path == noRunners.path, request.cachePolicy == .useProtocolCachePolicy {
@@ -4704,11 +4720,11 @@ struct HostPairingTests {
             try? GitHubHostConfiguration(repositories: [repository])
                 .save(to: installation.hostRoot.appending(path: "github-host.json"))
             return GitHubHostSettings(detectEnvironment: { _ in .init(labels: []) },
-                installation: installation, pool: HostExecutionPool(directory: installation.poolDirectory), client: client,
-                authentication: GitHubAuthentication(clientID: "app", client: client, store: credentials),
+                installation: installation, pool: HostExecutionPool(directory: installation.poolDirectory), client: githubClient,
+                authentication: GitHubAuthentication(clientID: "app", client: githubClient, store: credentials),
                 provisioner: RunnerProvisioner(
-                    installation: installation, installerURL: root.appending(path: "unused-installer.sh"), client: client,
-                    hostName: "Manager", prepareArchive: { _ in installation.homeDirectory.appending(path: "runner.tar.gz") },
+                    installation: installation, installerURL: root.appending(path: "unused-installer.sh"), client: githubClient,
+                    hostName: "Coordinator", prepareArchive: { _ in installation.homeDirectory.appending(path: "runner.tar.gz") },
                     installRunner: { request in
                         let index = try #require(names.firstIndex(of: request.runnerName))
                         try await installs.install(request, in: installation, agentID: index + 1)
@@ -4721,19 +4737,19 @@ struct HostPairingTests {
         await host.github.restore()
         host.github.storageIsReady = true
 
-        let dashboard = PairedMacs(store: MemorySecretStore(), name: "Dashboard", role: .dashboard, browses: false)
-        let shown = try await pair(dashboard, with: host.management)
+        let client = PairedMacs(store: MemorySecretStore(), name: "Client", role: .client, browses: false)
+        let shown = try await pair(client, with: host.management, access: .admin)
         try await waitUntil { host.management.ports[shown.id] != nil }
-        await dashboard.checkStatus(of: shown.id, at: try local(host.management.ports[shown.id]))
-        let settings = try #require(dashboard.settings[shown.id])
+        await client.checkStatus(of: shown.id, at: try local(host.management.ports[shown.id]))
+        let settings = try #require(client.settings[shown.id])
 
         settings.runnerDraft.pool.capacityInput = "-1"
-        await dashboard.applyPoolConfiguration(of: shown.id)
+        await client.applyPoolConfiguration(of: shown.id)
         #expect(settings.runnerDraft.errors[.pool] == "Enter a whole number of zero or more for each job limit.")
         settings.runnerDraft.pool.capacityInput = "2"
-        #expect(await dashboard.applyPoolConfiguration(of: shown.id))
+        #expect(await client.applyPoolConfiguration(of: shown.id))
         #expect(try host.pool.configuration()?.maximumConcurrentJobs == 2)
-        // The manager registers the runners for its new limit, as after its own Apply. The dashboard sends no token.
+        // The coordinator registers the runners for its new limit, as after its own Apply. The paired Mac sends no token.
         try await waitUntil { await installs.requests.count == 2 }
         try await waitUntil { !host.github.isSynchronizing }
         #expect(await installs.requests.allSatisfy { $0.registrationToken == "registration-token" })
@@ -4743,15 +4759,15 @@ struct HostPairingTests {
             #expect(try folder.jobRegistration()?.repositoryID == repository.id)
         }
         #expect(await transport.requests.count == 14)
-        await #expect(throws: HostLinkError.refused("Managed changes its runners only for its manager.")) {
-            _ = try await dashboard.requestRunners(.inventory, from: shown.id)
+        await #expect(throws: HostLinkError.refused("Managed changes its runners only for its coordinator.")) {
+            _ = try await client.requestRunners(.inventory, from: shown.id)
         }
 
         await host.management.shutDown()
-        await dashboard.shutDown()
+        await client.shutDown()
     }
 
-    @Test func aDashboardSignsAManagerInToGitHubAndChoosesItsRepositories() async throws {
+    @Test func aClientSignsACoordinatorInToGitHubAndChoosesItsRepositories() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let repository = GitHubRepository(id: 1, fullName: "owner/Project")
@@ -4768,57 +4784,57 @@ struct HostPairingTests {
             .init(path: "/user/installations/10/repositories", body: #"{"repositories":[{"id":1,"full_name":"owner/Project"}]}"#),
             .init(path: "/user/installations/20/repositories", body: #"{"repositories":[{"id":2,"full_name":"team/Shared","private":true,"visibility":"internal"},{"id":3,"full_name":"team/Widget","private":false,"visibility":"public"},{"id":4,"full_name":"team/Secret","private":true,"visibility":"private"}]}"#),
         ])
-        let client = await transport.client
-        // The manager asks GitHub for the token once the test lets its wait end, as after the person authorizes the app.
+        let githubClient = await transport.client
+        // The coordinator asks GitHub for the token once the test lets its wait end, as after the person authorizes the app.
         let authorized = AsyncStream<Void>.makeStream()
-        let authentication = GitHubAuthentication(clientID: "app", client: client, store: MemorySecretStore(), sleep: { _ in
+        let authentication = GitHubAuthentication(clientID: "app", client: githubClient, store: MemorySecretStore(), sleep: { _ in
             for await _ in authorized.stream { return }
         })
         var openedOnHost: [URL] = []
         let host = managedMac(at: root) { installation in
             GitHubHostSettings(detectEnvironment: { _ in .init(labels: []) },
                 installation: installation, pool: HostExecutionPool(directory: installation.poolDirectory),
-                app: GitHubApp(clientID: "app", slug: "host-app"), client: client, authentication: authentication,
+                app: GitHubApp(clientID: "app", slug: "host-app"), client: githubClient, authentication: authentication,
                 openURL: { openedOnHost.append($0); return true }
             )
         }
         await host.github.restore()
         var opened: [URL] = []
-        let dashboard = PairedMacs(
-            store: MemorySecretStore(), name: "Dashboard", role: .dashboard, browses: false, openURL: { opened.append($0); return true }
+        let client = PairedMacs(
+            store: MemorySecretStore(), name: "Client", role: .client, browses: false, openURL: { opened.append($0); return true }
         )
-        let shown = try await pair(dashboard, with: host.management)
+        let shown = try await pair(client, with: host.management, access: .admin)
         try await waitUntil { host.management.ports[shown.id] != nil }
         let endpoint = try local(host.management.ports[shown.id])
-        await dashboard.checkStatus(of: shown.id, at: endpoint)
-        let settings = try #require(dashboard.settings[shown.id])
+        await client.checkStatus(of: shown.id, at: endpoint)
+        let settings = try #require(client.settings[shown.id])
         #expect(settings.github?.hasRestored == true)
         #expect(settings.github?.accountLogin == nil)
 
-        // The code appears on the dashboard, and GitHub's page opens there and not on the manager.
-        await dashboard.signIn(to: shown.id)
+        // The code appears on the paired Mac, and GitHub's page opens there and not on the coordinator.
+        await client.signIn(to: shown.id)
         #expect(settings.github?.signInCode?.userCode == "USER-CODE")
         #expect(opened == [URL(string: "https://github.com/login/device")!])
         #expect(openedOnHost.isEmpty)
         func sent() throws -> String { String(decoding: try JSONEncoder().encode(try #require(settings.github)), as: UTF8.self) }
         #expect(try !sent().contains("device-secret"))
 
-        // The manager finishes the sign-in and keeps the token. The dashboard's next read shows the account.
+        // The coordinator finishes the sign-in and keeps the token. The paired Mac's next read shows the account.
         authorized.continuation.yield()
         try await waitUntil { host.github.account != nil && !host.github.isConnecting }
-        await dashboard.checkStatus(of: shown.id, at: endpoint)
+        await client.checkStatus(of: shown.id, at: endpoint)
         #expect(settings.github?.accountLogin == "owner")
         #expect(settings.github?.selectableRepositories == [repository])
         #expect(try !sent().contains("token-secret"))
         // The app's only installation is for the account that signed in, so the page that opens is that installation's.
-        dashboard.addRepositories(to: shown.id)
+        client.addRepositories(to: shown.id)
         #expect(opened.last == URL(string: "https://github.com/settings/installations/10")!)
         #expect(settings.github?.addOrganizationURL == URL(string: "https://github.com/apps/host-app/installations/new"))
-        dashboard.addRepositories(to: shown.id, organization: true)
+        client.addRepositories(to: shown.id, organization: true)
         #expect(opened.last == settings.github?.addOrganizationURL)
-        await dashboard.reloadRepositories(of: shown.id)
+        await client.reloadRepositories(of: shown.id)
         #expect(settings.github?.selectableRepositories == [repository, privateRepo, organizationRepository, publicRepo])
-        let window = DashboardWindowModel(pairing: dashboard)
+        let window = ClientWindowModel(pairing: client)
         let panes = try #require(window.panes)
         let native = panes.repositories(.privateRunners)
         let isolated = panes.repositories(.publicRunners)
@@ -4832,10 +4848,10 @@ struct HostPairingTests {
         #expect(other.repositoryRows.map(\.status) == ["Visibility unverified", "Internal"])
         other.selection = [organizationRepository.id]
         other.save()
-        let reopened = OverviewModel(manager: .remote(dashboard, shown), pane: .repositories(.other))
+        let reopened = OverviewModel(coordinator: .remote(client, shown), pane: .repositories(.other))
         #expect(reopened.isSaving)
         try await waitUntil { !reopened.isSaving }
-        // The reply acknowledges the write before the dashboard has read the result of runner registration.
+        // The reply acknowledges the write before the paired Mac has read the result of runner registration.
         #expect(settings.github?.isSavingSelection == true)
         #expect(settings.githubError == nil)
         #expect(settings.github?.savedRepositoryIDs == [organizationRepository.id])
@@ -4843,21 +4859,21 @@ struct HostPairingTests {
         let saved = try GitHubHostConfiguration.load(from: record)
         #expect(saved.repositories == [organizationRepository])
         #expect(saved.viewOnly == [organizationRepository.id])
-        // The manager's own window shows the selection, as it does for any change it did not make.
+        // The coordinator's own window shows the selection, as it does for any change it did not make.
         #expect(host.github.selectedRepositoryIDs == [organizationRepository.id])
-        // The manager reports what registering the runners waits for, as its own Apply does.
+        // The coordinator reports what registering the runners waits for, as its own Apply does.
         try await waitUntil { !host.github.isSavingSelection }
-        await dashboard.checkStatus(of: shown.id, at: endpoint)
+        await client.checkStatus(of: shown.id, at: endpoint)
         #expect(settings.github?.errorMessage?.contains("pending until storage is ready") == true)
 
         #expect(!reopened.canSave && reopened.canRetryRegistration)
-        dashboard.browsingStateChanged(.waiting(.posix(.ENETDOWN)))
+        client.browsingStateChanged(.waiting(.posix(.ENETDOWN)))
         #expect(reopened.connection != nil && reopened.github?.registrationNeedsRetry == true)
         #expect(!reopened.showsRetryRegistration && !reopened.canRetryRegistration)
-        dashboard.browsingStateChanged(.ready)
-        await dashboard.checkStatus(of: shown.id, at: endpoint)
+        client.browsingStateChanged(.ready)
+        await client.checkStatus(of: shown.id, at: endpoint)
         #expect(reopened.showsRetryRegistration && reopened.canRetryRegistration)
-        // Another dashboard edits the manager before this one retries registration.
+        // Another client edits the coordinator before this one retries registration.
 
         let latest: Set<Int> = [repository.id, organizationRepository.id]
         try host.github.saveSelection(latest)
@@ -4875,7 +4891,7 @@ struct HostPairingTests {
         #expect(reopened.selection == latest)
         try await waitUntil { !host.github.isSavingSelection }
         #expect(host.jobOptions?.environment == [option])
-        await dashboard.checkStatus(of: shown.id, at: endpoint)
+        await client.checkStatus(of: shown.id, at: endpoint)
 
         native.selection.insert(privateRepo.id)
         isolated.selection = [publicRepo.id]
@@ -4883,12 +4899,12 @@ struct HostPairingTests {
         #expect(native.hasEdits && !isolated.hasEdits)
         isolated.selection = [publicRepo.id]
 
-        // A concurrent update to another section must survive this dashboard's stale read.
+        // A concurrent update to another section must survive this Mac's stale read.
         try host.github.saveSelection([repository.id])
         try #require(isolated.canSave)
         isolated.save()
         try await waitUntil { !isolated.isSaving && !host.github.isSavingSelection }
-        await dashboard.checkStatus(of: shown.id, at: endpoint)
+        await client.checkStatus(of: shown.id, at: endpoint)
         #expect(host.github.savedRepositoryIDs == [repository.id, publicRepo.id])
         #expect(native.selection == [privateRepo.id] && native.hasEdits)
         #expect(!isolated.hasEdits)
@@ -4929,7 +4945,7 @@ struct HostPairingTests {
         #expect(environments.repositoryEnvironment?.login == "owner")
         other.query = "Project"
         other.owner = "owner"
-        await dashboard.signOut(of: shown.id, confirmedLogin: "owner")
+        await client.signOut(of: shown.id, confirmedLogin: "owner")
         try await waitUntil { other.query.isEmpty && other.owner.isEmpty }
         #expect(window.sidebarGroups[2].rows.map(\.title) == ["Private", "Public"])
         #expect(settings.github?.accountLogin == nil)
@@ -4939,7 +4955,7 @@ struct HostPairingTests {
         #expect(await transport.requests.count == 8)
 
         await host.management.shutDown()
-        await dashboard.shutDown()
+        await client.shutDown()
     }
 
     @Test func discoveryStopsAfterTheHostSettingsAreReleased() async {
@@ -4964,7 +4980,7 @@ struct HostPairingTests {
 
     #if arch(arm64)
     @available(macOS 27, *)
-    @Test func publicVMOnManagerWithdrawsOnPauseAndReceivesLocalJob() async throws {
+    @Test func publicVMOnCoordinatorWithdrawsOnPauseAndReceivesLocalJob() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let host = managedMac(at: root)
@@ -4983,7 +4999,7 @@ struct HostPairingTests {
         try #require(socketpair(AF_UNIX, SOCK_STREAM, 0, &sockets) == 0)
         defer { for fd in sockets { close(fd) } }
         let wire = try VMWire(sockets[0])
-        let idle = Task { try await slot.waitForJob(on: wire, at: location, manager: nil) }
+        let idle = Task { try await slot.waitForJob(on: wire, at: location, coordinator: nil) }
         defer { idle.cancel() }
         try await waitUntil { dispatch.capacity(for: 1) == 1 }
         await controls.apply(.init(id: UUID(), operation: .setPaused(true)))
@@ -4991,7 +5007,7 @@ struct HostPairingTests {
         #expect(dispatch.capacity(for: 1) == 0)
         await controls.apply(.init(id: UUID(), operation: .setPaused(false)))
         controls.memoryPressure = 2
-        let pressured = Task { try await slot.waitForJob(on: wire, at: location, manager: nil) }
+        let pressured = Task { try await slot.waitForJob(on: wire, at: location, coordinator: nil) }
         defer { pressured.cancel() }
         try await waitUntil { slot.report?.state == .waitingForMemory }
         #expect(dispatch.capacity(for: 1) == 0)
@@ -5000,7 +5016,7 @@ struct HostPairingTests {
         controls.memoryPressure = 1
         try await slot.runIfAvailable {
             controls.memoryPressure = 2
-            let waiting = Task { try await slot.waitForJob(on: wire, at: location, manager: nil) }
+            let waiting = Task { try await slot.waitForJob(on: wire, at: location, coordinator: nil) }
             defer { waiting.cancel() }
             try await waitUntil { slot.report?.state == .waitingForMemory }
             #expect(dispatch.capacity(for: 1) == 0)
@@ -5091,7 +5107,7 @@ struct HostPairingTests {
         #expect(jobs.directory.path == image.jobs.path)
         #expect(host.activeStorageDirectory == storage.directory)
         #expect(host.xcodeStorageAccess.deniedVolume == nil)
-        let slot = NativeRunnerSlot(service: UUID(), workload: .macOS, number: 0, manager: nil, folders: [1: mac])
+        let slot = NativeRunnerSlot(service: UUID(), workload: .macOS, number: 0, coordinator: nil, folders: [1: mac])
         let target = try await slot.claim(1, on: host)
         let selected = try #require(slot.jobStorage)
         #expect(target.workFolder == jobs.workDirectory.appending(component: mac.directory.name).path)
@@ -5229,7 +5245,7 @@ struct HostPairingTests {
         let (intake, _) = try await publicIntake(1, at: root, runners: [])
         jobs.open(intake)
         let mac = try #require(folders.first { $0.workload == .macOS })
-        let slot = NativeRunnerSlot(service: service, workload: .macOS, number: 0, manager: nil, folders: [1: mac])
+        let slot = NativeRunnerSlot(service: service, workload: .macOS, number: 0, coordinator: nil, folders: [1: mac])
         let waiting = Task { try await slot.receive(on: host) { _ in } }
         defer { waiting.cancel() }
         try await waitUntil { jobs.capacity(for: 1) == 1 }
@@ -5271,13 +5287,13 @@ struct HostPairingTests {
         #expect(NativeRunnerSlot.choices([a, b], status: status, failures: failures, now: start.advanced(by: .seconds(60))) == [[1: a, 2: b]])
     }
 
-    @Test func nativeManagerClaimsItsFolderAndStopsOnlyAnUnusedRunner() async throws {
+    @Test func nativeCoordinatorClaimsItsFolderAndStopsOnlyAnUnusedRunner() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let host = managedMac(at: root)
         try await host.pool.configureHosted(.init(maximumConcurrentJobs: 1))
         let folder = try nativeFolder(at: root, repository: 1)
-        let slot = NativeRunnerSlot(service: UUID(), workload: .simulator, number: 0, manager: nil, folders: [1: folder])
+        let slot = NativeRunnerSlot(service: UUID(), workload: .simulator, number: 0, coordinator: nil, folders: [1: folder])
         let dispatch = try #require(host.github.native[.simulator])
         let (intake, transport) = try await publicIntake(1, at: root, runners: [9], assigned: 1)
         try dispatch.updateLabels([1: folder.labels], for: host.management.hostID)
@@ -5315,9 +5331,9 @@ struct HostPairingTests {
         let runner = managedMac(at: root)
         try await runner.pool.configureHosted(.init(maximumConcurrentJobs: 1))
         let folder = try nativeFolder(at: root, repository: 1)
-        let manager = HostPairing(id: UUID(), name: "Manager", key: Data(repeating: 7, count: 32))
-        let slot = NativeRunnerSlot(service: UUID(), workload: .simulator, number: 0, manager: manager, folders: [1: folder])
-        let key = try manager.managerKey
+        let coordinator = HostPairing(id: UUID(), name: "Coordinator", key: Data(repeating: 7, count: 32))
+        let slot = NativeRunnerSlot(service: UUID(), workload: .simulator, number: 0, coordinator: coordinator, folders: [1: folder])
+        let key = try coordinator.coordinatorKey
         let waiting = Mutex(false)
         let (server, endpoint) = try await listener(key: key) { request, reply, next in
             guard case .nativeReady = request else { throw HostLinkError.unexpectedReply }
@@ -5368,13 +5384,13 @@ struct HostPairingTests {
         let host = managedMac(at: root)
         try await host.pool.configureHosted(.init(maximumConcurrentJobs: 1))
         let folder = try nativeFolder(at: root, repository: 1)
-        let slot = NativeRunnerSlot(service: UUID(), workload: .simulator, number: 0, manager: nil, folders: [1: folder])
+        let slot = NativeRunnerSlot(service: UUID(), workload: .simulator, number: 0, coordinator: nil, folders: [1: folder])
         let dispatch = try #require(host.github.native[.simulator])
         let (intake, transport) = try await publicIntake(1, at: root, runners: [9], assigned: 1)
         try dispatch.updateLabels([1: folder.labels], for: host.management.hostID)
         dispatch.open(intake)
         let job = try await slot.receive(on: host) { _ in }
-        let audit = RunnerAudit(job: job, slot: 0, workload: slot.offer.workload.rawValue, manager: nil,
+        let audit = RunnerAudit(job: job, slot: 0, workload: slot.offer.workload.rawValue, coordinator: nil,
                                 installation: host.installation, settings: host)
         defer { await host.audit.flush() }
         let (launched, start) = AsyncStream<Void>.makeStream()
@@ -5409,7 +5425,7 @@ struct HostPairingTests {
         let records = page.events.filter { $0.category == "runner" }
         let listener = try #require(records.first { $0.event == "runner.listenerExit" })
         #expect(records.first?.event == "runner.cleanup")
-        #expect(listener.mac == "manager" && listener.details["elapsedMS"] != nil)
+        #expect(listener.mac == "coordinator" && listener.details["elapsedMS"] != nil)
         #expect(records.contains { $0.event == "runner.workerObserved" } == observed)
         switch exit {
         case .unused: #expect(listener.reason == "startupFailed")
@@ -5439,7 +5455,7 @@ struct HostPairingTests {
     enum FinishPairing: CaseIterable { case unchanged, removedDuringSend, replacedBeforeFinish }
 
     @Test(arguments: FinishPairing.allCases)
-    func nativeReverseConnectionRetriesFinishAfterTheManagerRestarts(_ pairing: FinishPairing) async throws {
+    func nativeReverseConnectionRetriesFinishAfterTheCoordinatorRestarts(_ pairing: FinishPairing) async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let host = managedMac(at: root)
@@ -5449,7 +5465,7 @@ struct HostPairingTests {
             await host.managedMacs.shutDown()
             await runner.management.shutDown()
         }
-        let key = try mac.pairing.managerKey
+        let key = try mac.pairing.coordinatorKey
         let (server, endpoint) = try await listener(key: key) { request, reply, next in
             try await host.managedMacs.answerPackageRequest(request, from: mac.pairing, reply: reply, next: next)
         }
@@ -5457,8 +5473,8 @@ struct HostPairingTests {
         try await runner.pool.configureHosted(.init(maximumConcurrentJobs: 1))
         let service = UUID()
         let folder = try nativeFolder(at: root, repository: 1)
-        let manager = try #require(runner.management.manager)
-        let slot = NativeRunnerSlot(service: service, workload: .simulator, number: 0, manager: manager, folders: [1: folder])
+        let coordinator = try #require(runner.management.coordinator)
+        let slot = NativeRunnerSlot(service: service, workload: .simulator, number: 0, coordinator: coordinator, folders: [1: folder])
         let dispatch = try #require(host.github.native[.simulator])
         let (intake, transport) = try await publicIntake(1, at: root, runners: [9])
         try dispatch.restore(in: root)
@@ -5482,7 +5498,7 @@ struct HostPairingTests {
         slot.release(on: runner)
         if pairing == .replacedBeforeFinish {
             await runner.management.stopManagement()
-            let other = PairedMacs(store: MemorySecretStore(), name: "Other", role: .manager, browses: false)
+            let other = PairedMacs(store: MemorySecretStore(), name: "Other", role: .coordinator, browses: false)
             defer { await other.shutDown() }
             _ = try await pair(other, with: runner.management)
         }
@@ -5519,7 +5535,7 @@ struct HostPairingTests {
         let host = managedMac(at: root)
         try await host.pool.configureHosted(.init(maximumConcurrentJobs: 1))
         let folder = try nativeFolder(at: root, repository: 1)
-        let first = NativeRunnerSlot(service: UUID(), workload: .simulator, number: 0, manager: nil, folders: [1: folder])
+        let first = NativeRunnerSlot(service: UUID(), workload: .simulator, number: 0, coordinator: nil, folders: [1: folder])
         let jobs = try #require(host.github.native[.simulator])
         let other = try #require(host.github.native[.macOS])
         let macOnly = NativeOffer(service: UUID(), workload: .macOS, number: 0, repositories: [1])
@@ -5553,7 +5569,7 @@ struct HostPairingTests {
         try await direct.withDescriptor { _ in }
     }
 
-    @Test func publicVMCanReportCacheUsageBeforeTheManagerResumesListening() async throws {
+    @Test func publicVMCanReportCacheUsageBeforeTheCoordinatorResumesListening() async throws {
         let root = URL.temporaryDirectory.appending(component: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let host = managedMac(at: root)
@@ -5591,7 +5607,7 @@ struct HostPairingTests {
             await host.managedMacs.shutDown()
             await runner.management.shutDown()
         }
-        let key = try mac.pairing.managerKey
+        let key = try mac.pairing.coordinatorKey
         let (server, endpoint) = try await listener(key: key) { request, reply, next in
             try await host.managedMacs.answerPackageRequest(request, from: mac.pairing, reply: reply, next: next)
         }
@@ -5662,7 +5678,7 @@ struct HostPairingTests {
             await host.managedMacs.shutDown()
             await runner.management.shutDown()
         }
-        let key = try mac.pairing.managerKey
+        let key = try mac.pairing.coordinatorKey
         let (server, endpoint) = try await listener(key: key) { request, reply, next in
             try await host.managedMacs.answerPackageRequest(request, from: mac.pairing, reply: reply, next: next)
         }
@@ -5716,7 +5732,7 @@ struct HostPairingTests {
     }
 
     @available(macOS 27, *)
-    @Test func publicVMClaimsOnlySelectedRepositoriesAndDrainsWhenTheManagerChanges() async throws {
+    @Test func publicVMClaimsOnlySelectedRepositoriesAndDrainsWhenTheCoordinatorChanges() async throws {
         let installation = HostInstallation(homeDirectory: .temporaryDirectory.appending(path: UUID().uuidString))
         let controls = PublicRunnerControls(installation: installation)
         let first = GitHubRepository(id: 1, fullName: "owner/A", isPrivate: false, visibility: "public")
@@ -5752,7 +5768,7 @@ struct HostPairingTests {
         #expect(fixed.repositoryIDs.isEmpty)
         fixed.updateRepositories([first, second])
         #expect(fixed.repositories == [second])
-        fixed.managerChanged = true
+        fixed.coordinatorChanged = true
         #expect(fixed.shouldDrain)
         #expect(throws: PublicRunnerControls.Paused.self) { try fixed.checkAdmission() }
         fixed.hostedCount = 1
@@ -5763,7 +5779,7 @@ struct HostPairingTests {
 
         let original = URL(filePath: "/Volumes/VM/Runner", directoryHint: .isDirectory)
         let pairing = UUID()
-        let previous = VMDeployment(initial: original, repositoryID: nil, manager: nil, pairing: UUID())
+        let previous = VMDeployment(initial: original, repositoryID: nil, coordinator: nil, pairing: UUID())
         #expect(VMDeployment.identity(for: nil, localID: nil, previous: previous) == previous.pairing)
         #expect(VMDeployment.identity(for: pairing, localID: nil, previous: previous) == pairing)
     }
@@ -5779,9 +5795,9 @@ struct HostPairingTests {
         let settings = try VMStorage(initial: root, record: file)
         try settings.pin()
         #expect(try VMStorage(record: file).directory == settings.directory)
-        let manager = HostPairing(id: UUID(), name: "Manager", key: nil)
+        let coordinator = HostPairing(id: UUID(), name: "Coordinator", key: nil)
         await #expect(throws: HostLinkError.rejected) {
-            try await VMImage.serve(storage: settings, repositoryID: nil, manager: manager, pairing: manager.id, settings: nil)
+            try await VMImage.serve(storage: settings, repositoryID: nil, coordinator: coordinator, pairing: coordinator.id, settings: nil)
         }
         let controls = PublicRunnerControls(installation: installation, storage: settings, pinnedRepositoryID: 7)
         let first = PublicVMSlot(1, controls: controls)
@@ -5995,7 +6011,7 @@ struct HostPairingTests {
         let repository = GitHubRepository(id: 7, fullName: "owner/Project", isPrivate: false, visibility: "public")
         let installation = HostInstallation(homeDirectory: root.appending(path: "Home"))
         try GitHubHostConfiguration(repositories: [repository]).save(to: installation.hostRoot.appending(path: "github-host.json"))
-        let host = managedMac(named: "Manager", at: root)
+        let host = managedMac(named: "Coordinator", at: root)
         let runner = managedMac(named: "Runner", at: root.appending(path: "Runner"))
         defer {
             await runner.management.shutDown()
@@ -6003,14 +6019,14 @@ struct HostPairingTests {
             await host.managedMacs.shutDown()
         }
         let mac = try await pair(host.managedMacs, with: runner.management)
-        let dashboard = PairedMacs(store: MemorySecretStore(), name: "Dashboard", role: .dashboard, browses: false)
-        let shown = try await pair(dashboard, with: host.management)
+        let client = PairedMacs(store: MemorySecretStore(), name: "Client", role: .client, browses: false)
+        let shown = try await pair(client, with: host.management, access: .admin)
         try await waitUntil { host.management.ports[shown.id] != nil && runner.management.managementPort != nil }
         let hostEndpoint = try local(host.management.ports[shown.id])
         let nativeEndpoint = try local(runner.management.managementPort)
-        let managed = dashboard.macsManaged(by: shown.id)
-        let model = DashboardWindowModel(pairing: dashboard, pane: .managedMac(mac.id))
-        let pane = MacPaneModel(macs: managed, id: mac.id, relay: (dashboard, shown.id), removed: {})
+        let managed = client.macsManaged(by: shown.id)
+        let model = ClientWindowModel(pairing: client, pane: .managedMac(mac.id))
+        let pane = MacPaneModel(macs: managed, id: mac.id, relay: (client, shown.id), removed: {})
         host.storageDidBecomeAvailable(try installation.initializeStorage())
         host.hostState = .running
         try await host.pool.configure(maximumConcurrentJobs: 3)
@@ -6021,10 +6037,10 @@ struct HostPairingTests {
                            hostSample: sampler.sample(), vmCount: 1,
                            slots: [.init(number: 1, state: .waitingForJob, guest: nil, error: nil)], hosted: true))
         host.runnerScanError = "Could not read runner services."
-        await dashboard.checkStatus(of: shown.id, at: hostEndpoint)
+        await client.checkStatus(of: shown.id, at: hostEndpoint)
         #expect(model.sidebarGroups.last?.rows.last?.title == mac.name)
         let hostRow = try #require(model.sidebarGroups.last?.rows.first { $0.title == shown.name })
-        #expect(dashboard.settings(of: shown.id)?.report?.publicVM?.availability == "1 of 1 ready")
+        #expect(client.settings(of: shown.id)?.report?.publicVM?.availability == "1 of 1 ready")
         #expect(hostRow.status == RunnerStatus(
             symbol: "exclamationmark.triangle.fill", color: .systemRed, warning: "Could not check GitHub runners."
         ))
@@ -6033,13 +6049,13 @@ struct HostPairingTests {
         let restarted = ManagedMacsRelay().report(for: shown.id, on: host)
         _ = await runner.answer(.saveRunnerLabels(["old"]))
         await host.managedMacs.checkStatus(of: mac.id, at: nativeEndpoint)
-        await dashboard.checkStatus(of: shown.id, at: hostEndpoint)
+        await client.checkStatus(of: shown.id, at: hostEndpoint)
         #expect(pane.draft?.runnerLabels == "old")
         let native = try #require(pane.report)
         var slowPoll = host.managedMacsRelay.report(for: shown.id, on: host)
         let priorCapacity = await host.managedMacs.readRunnerSlots()
         slowPoll.runnerMacs = [try #require(slowPoll.runnerMacs.first)] + priorCapacity
-        await dashboard.checkStatus(of: shown.id, at: hostEndpoint)
+        await client.checkStatus(of: shown.id, at: hostEndpoint)
         model.pane = .settings(.runners)
         model.showRunners(slowPoll, on: shown.id)
         let live = try #require(model.inventory(for: shown.id))
@@ -6049,7 +6065,7 @@ struct HostPairingTests {
         model.pane = .settings(.managedMac(mac.id))
 
         // The VM service uses only the outbound pairing. It never advertises a native runner.
-        let (server, endpoint) = try await listener(key: mac.pairing.managerKey, identity: mac.id.uuidString) {
+        let (server, endpoint) = try await listener(key: mac.pairing.coordinatorKey, identity: mac.id.uuidString) {
             request, reply, next in
             try await host.managedMacs.answerPackageRequest(request, from: mac.pairing, reply: reply, next: next)
         }
@@ -6057,11 +6073,11 @@ struct HostPairingTests {
         for state in [RunnerServiceState.preparingVM, .waitingForJob, .startingJob, .running] {
             let details = PublicRunnerStatus.Details(cpuCount: 6, memoryBytes: 1024, volumeFreeBytes: nil, guest: nil, hostSample: sampler.sample())
             guard case .publicRunnerPlan = try await HostLink.send(.publicRunnerReport(repositoryID: repository.id, state: state, details: details, activity: []),
-                to: endpoint, key: mac.pairing.managerKey, identity: mac.id.uuidString) else {
-                Issue.record("The manager did not accept the VM report.")
+                to: endpoint, key: mac.pairing.coordinatorKey, identity: mac.id.uuidString) else {
+                Issue.record("The coordinator did not accept the VM report.")
                 return
             }
-            await dashboard.checkStatus(of: shown.id, at: hostEndpoint)
+            await client.checkStatus(of: shown.id, at: hostEndpoint)
             #expect(model.sidebarGroups.compactMap(\.title) == ["Settings", "Repositories", "Runners"])
             #expect(managed.runnerStatus(of: mac.listed).publicVM?.state == state)
             #expect(model.inventory(for: shown.id)?.last?.publicVM?.availability == state.rawValue)
@@ -6082,9 +6098,9 @@ struct HostPairingTests {
             guest: .init(macOS: "27.2.1", xcode: "27.3", iOSRuntimes: ["18.6 (22G86)", "27.3 (24C64)"], preflight: usage), hostSample: latest, isPaused: false
         )
         let poolReport = HostLinkRequest.publicRunnerReport(repositoryID: nil, state: .waitingForJob, details: details, activity: [first, latest])
-        let plan = try await HostLink.send(poolReport, to: endpoint, key: mac.pairing.managerKey, identity: mac.id.uuidString)
+        let plan = try await HostLink.send(poolReport, to: endpoint, key: mac.pairing.coordinatorKey, identity: mac.id.uuidString)
         guard case .publicRunnerPlan(let selection, change: nil) = plan else {
-            Issue.record("The manager did not answer the public pool.")
+            Issue.record("The coordinator did not answer the public pool.")
             return
         }
         #expect(selection.repositories.isEmpty)
@@ -6094,11 +6110,11 @@ struct HostPairingTests {
         let update = HostLinkRequest.publicRunnerReport(
             repositoryID: repository.id, state: .running, details: details, activity: [first, latest]
         )
-        guard case .publicRunnerPlan = try await HostLink.send(update, to: endpoint, key: mac.pairing.managerKey, identity: mac.id.uuidString) else {
-            Issue.record("The manager did not accept public runner metrics.")
+        guard case .publicRunnerPlan = try await HostLink.send(update, to: endpoint, key: mac.pairing.coordinatorKey, identity: mac.id.uuidString) else {
+            Issue.record("The coordinator did not accept public runner metrics.")
             return
         }
-        await dashboard.checkStatus(of: shown.id, at: hostEndpoint)
+        await client.checkStatus(of: shown.id, at: hostEndpoint)
         #expect(pane.publicVM?.details == details)
         #expect(pane.resourceHistory.samples == [latest])
         #expect(try await managed.readActivity(of: mac.id, after: first.clock) == [latest])
@@ -6107,7 +6123,7 @@ struct HostPairingTests {
         try await waitUntil { pane.resourceHistory.samples == [first, latest] }
         activity.cancel()
         await activity.value
-        // The service polls its manager as it would during a real job. Only an acknowledged change updates the toggle.
+        // The service polls its coordinator as it would during a real job. Only an acknowledged change updates the toggle.
         let controls = PublicRunnerControls(installation: runner.installation, storage: storage)
         let target = try #require(pane.publicVM?.target)
         let paired = try #require(host.managedMacs.settings(of: mac.id))
@@ -6119,9 +6135,9 @@ struct HostPairingTests {
             defer { check.cancel() }
             try await waitUntil { paired.awaitingPublicChange }
             guard case .publicRunnerPlan(_, change: let change?) = try await HostLink.send(
-                update, to: endpoint, key: mac.pairing.managerKey, identity: mac.id.uuidString
+                update, to: endpoint, key: mac.pairing.coordinatorKey, identity: mac.id.uuidString
             ) else {
-                Issue.record("The manager did not request the native registration check.")
+                Issue.record("The coordinator did not request the native registration check.")
                 return
             }
             if known {
@@ -6131,7 +6147,7 @@ struct HostPairingTests {
             await controls.apply(change)
             details.receipt = controls.receipt
             let result = HostLinkRequest.publicRunnerReport(repositoryID: repository.id, state: .running, details: details, activity: [])
-            _ = try await HostLink.send(result, to: endpoint, key: mac.pairing.managerKey, identity: mac.id.uuidString)
+            _ = try await HostLink.send(result, to: endpoint, key: mac.pairing.coordinatorKey, identity: mac.id.uuidString)
             if known { #expect(try await check.value.nativeRepositoryIDs == [42, 43]) }
             else { await #expect(throws: HostSettingsError.self) { try await check.value } }
             #expect(paired.publicVM?.details?.receipt?.nativeRepositoryIDs == nil)
@@ -6145,7 +6161,7 @@ struct HostPairingTests {
             defer { task.cancel() }
             try await waitUntil { host.managedMacs.settings(of: mac.id)?.awaitingPublicChange == true }
             let poll = HostLinkRequest.publicRunnerReport(repositoryID: repository.id, state: .running, details: details, activity: [])
-            let reply = try await HostLink.send(poll, to: endpoint, key: mac.pairing.managerKey, identity: mac.id.uuidString)
+            let reply = try await HostLink.send(poll, to: endpoint, key: mac.pairing.coordinatorKey, identity: mac.id.uuidString)
             guard case .publicRunnerPlan(_, change: let change?) = reply else {
                 Issue.record("The public runner did not receive its change.")
                 return
@@ -6162,7 +6178,7 @@ struct HostPairingTests {
             let report = HostLinkRequest.publicRunnerReport(
                 repositoryID: repository.id, state: controls.reportedState(.running), details: details, activity: []
             )
-            _ = try await HostLink.send(report, to: endpoint, key: mac.pairing.managerKey, identity: mac.id.uuidString)
+            _ = try await HostLink.send(report, to: endpoint, key: mac.pairing.coordinatorKey, identity: mac.id.uuidString)
             await task.value
             #expect(pane.publicVM?.details?.isPaused == paused)
             #expect(pane.publicVM?.state == (paused ? .finishing : .running))
@@ -6172,7 +6188,7 @@ struct HostPairingTests {
         try await waitUntil { host.managedMacs.settings(of: mac.id)?.awaitingPublicChange == true }
         let beforeCount = HostLinkRequest.publicRunnerReport(repositoryID: repository.id, state: .running, details: details, activity: [])
         guard case .publicRunnerPlan(_, change: let countChange?) = try await HostLink.send(
-            beforeCount, to: endpoint, key: mac.pairing.managerKey, identity: mac.id.uuidString
+            beforeCount, to: endpoint, key: mac.pairing.coordinatorKey, identity: mac.id.uuidString
         ) else {
             Issue.record("Missing VM count request.")
             return
@@ -6185,14 +6201,14 @@ struct HostPairingTests {
             .init(number: 2, state: .preparingVM, guest: nil, error: nil)
         ]
         let afterCount = HostLinkRequest.publicRunnerReport(repositoryID: repository.id, state: .running, details: details, activity: [])
-        _ = try await HostLink.send(afterCount, to: endpoint, key: mac.pairing.managerKey, identity: mac.id.uuidString)
+        _ = try await HostLink.send(afterCount, to: endpoint, key: mac.pairing.coordinatorKey, identity: mac.id.uuidString)
         try await waitUntil { !pane.changingVMCount }
         #expect(pane.publicVM?.details?.vmCount == 2 && pane.vmCountError == nil)
         #expect(pane.publicVM?.details?.slots == details.slots)
         let newFolder = root.appending(path: "NewVM").path
         #expect(pane.showsSave && !pane.hasEdits)
         pane.editPublicStorage(newFolder, target: target)
-        let reopened = MacPaneModel(macs: managed, id: mac.id, relay: (dashboard, shown.id), removed: {})
+        let reopened = MacPaneModel(macs: managed, id: mac.id, relay: (client, shown.id), removed: {})
         #expect(reopened.publicStoragePath == newFolder && reopened.canSave)
         #expect(pane.canSave)
         pane.revert()
@@ -6202,7 +6218,7 @@ struct HostPairingTests {
         try await waitUntil { host.managedMacs.settings(of: mac.id)?.awaitingPublicChange == true }
         let poll = HostLinkRequest.publicRunnerReport(repositoryID: repository.id, state: .running, details: details, activity: [])
         guard case .publicRunnerPlan(_, change: let edit?) = try await HostLink.send(
-            poll, to: endpoint, key: mac.pairing.managerKey, identity: mac.id.uuidString
+            poll, to: endpoint, key: mac.pairing.coordinatorKey, identity: mac.id.uuidString
         ) else {
             Issue.record("Missing VM storage request.")
             return
@@ -6214,7 +6230,7 @@ struct HostPairingTests {
         details.storage = storage.status(volumes: [])
         details.repositories = [.init(id: repository.id, fullName: repository.fullName, error: "Approval missing")]
         let receipt = HostLinkRequest.publicRunnerReport(repositoryID: repository.id, state: .finishing, details: details, activity: [])
-        _ = try await HostLink.send(receipt, to: endpoint, key: mac.pairing.managerKey, identity: mac.id.uuidString)
+        _ = try await HostLink.send(receipt, to: endpoint, key: mac.pairing.coordinatorKey, identity: mac.id.uuidString)
         try await waitUntil { !pane.isSaving }
         #expect(pane.publicVM?.details?.storage?.pending?.path == newFolder)
         #expect(!pane.showsSave && !pane.canEditPublicStorage && !pane.hasEdits)
@@ -6222,12 +6238,12 @@ struct HostPairingTests {
         #expect(hostModel.sidebarGroups.last?.title == "Runners")
         #expect(hostModel.sidebarGroups.last?.rows.map(\.title) == ["All Runners", HostPane.macName, mac.name])
         #expect(host.managedMacs.nativeMacs.isEmpty)
-        guard case .macs(let inventory) = try await dashboard.dashboardReply(.macs(.listRunners), from: shown) else {
-            Issue.record("The dashboard could not read the VM inventory.")
+        guard case .macs(let inventory) = try await client.clientReply(.macs(.listRunners), from: shown) else {
+            Issue.record("The paired Mac could not read the VM inventory.")
             return
         }
         model.pane = .settings(.runners)
-        // Dashboards that predate VM status use this field to decide whether native settings are editable.
+        // Clients that predate VM status use this field to decide whether native settings are editable.
         #expect(inventory.macs.first?.status != .online)
         #expect(pane.connection?.status == .online)
         model.showRunners(slowPoll, on: shown.id)
@@ -6247,7 +6263,7 @@ struct HostPairingTests {
         #expect(publicPane.publicRepositoryErrors[repository.id] == "Approval missing")
         settings.show(publicVM: pane.publicVM, expiresAfter: .zero)
         try await waitUntil { settings.publicVM?.state == .offline }
-        await dashboard.checkStatus(of: shown.id, at: hostEndpoint)
+        await client.checkStatus(of: shown.id, at: hostEndpoint)
         #expect(pane.publicVM?.state == .offline)
         #expect(publicPane.publicRepositoryErrors.isEmpty)
         #expect(model.sidebarGroups.last?.title == "Runners")
@@ -6261,7 +6277,7 @@ struct HostPairingTests {
         }
         defer { unavailable.task.cancel() }
         await host.managedMacs.checkStatus(of: mac.id, at: unavailable.endpoint)
-        await dashboard.checkStatus(of: shown.id, at: hostEndpoint)
+        await client.checkStatus(of: shown.id, at: hostEndpoint)
         #expect(pane.publicVM?.state == .offline)
         #expect(pane.connection?.status == .unreachable("Native service unavailable"))
         let unreachable = RunnerStatus(
@@ -6270,14 +6286,14 @@ struct HostPairingTests {
         #expect(model.sidebarGroups.last?.rows.last?.status == unreachable)
         #expect(hostModel.sidebarGroups.last?.rows.last?.status == unreachable)
 
-        // A restarted manager has no service report until the first heartbeat or native read.
+        // A restarted coordinator has no service report until the first heartbeat or native read.
         managed.show(restarted)
         #expect(model.sidebarGroups.last?.rows.last?.title == mac.name)
         #expect(pane.report == nil && pane.publicVM == nil)
 
         _ = await runner.answer(.saveRunnerLabels(["new"]))
         await host.managedMacs.checkStatus(of: mac.id, at: nativeEndpoint)
-        await dashboard.checkStatus(of: shown.id, at: hostEndpoint)
+        await client.checkStatus(of: shown.id, at: hostEndpoint)
         model.showRunners(inventory, on: shown.id)
         #expect(model.inventory(for: shown.id)?.last?.publicVM == nil)
         #expect(pane.draft?.runnerLabels == "new")
@@ -6298,10 +6314,10 @@ struct HostPairingTests {
         #expect(host.managedMacs.nativeMacs == [mac])
     }
 
-    @Test func aDashboardReachesManagedRunnersThroughTheManager() async throws {
+    @Test func aClientReachesManagedRunnersThroughTheCoordinator() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
-        let host = managedMac(named: "Manager", at: root.appending(path: "Host"))
+        let host = managedMac(named: "Coordinator", at: root.appending(path: "Host"))
         let runner = managedMac(named: "Runner", at: root.appending(path: "Runner"))
         var restarts = 0
         runner.restartHost = { restarts += 1 }
@@ -6319,29 +6335,29 @@ struct HostPairingTests {
         runner.jobStorage = .init(startedAt: .now, freeBytes: 0, volumeUUID: nil)
         await host.managedMacs.checkStatus(of: managed.id, at: try local(runner.management.managementPort))
 
-        // The dashboard pairs with the manager only, and lists its managed runner.
-        let dashboard = PairedMacs(store: MemorySecretStore(), name: "Dashboard", role: .dashboard, browses: false)
-        let shown = try await pair(dashboard, with: host.management)
+        // The paired Mac pairs with the coordinator only, and lists its managed runner.
+        let client = PairedMacs(store: MemorySecretStore(), name: "Client", role: .client, browses: false)
+        let shown = try await pair(client, with: host.management, access: .admin)
         try await waitUntil { host.management.ports[shown.id] != nil }
         let endpoint = try local(host.management.ports[shown.id])
-        // The runner list can arrive before the dashboard has read the manager's settings.
-        let window = DashboardWindowModel(pairing: dashboard, pane: .runners)
+        // The runner list can arrive before the paired Mac has read the coordinator's settings.
+        let window = ClientWindowModel(pairing: client, pane: .runners)
         window.showRunners(host.managedMacsRelay.report(for: shown.id, on: host), on: shown.id)
-        let macs = dashboard.macsManaged(by: shown.id)
+        let macs = client.macsManaged(by: shown.id)
         let sample = try #require(window.inventory(for: shown.id)?.last)
         #expect(sample.slots.workloads == runner.runnerSlots.workloads)
         #expect(window.sidebarGroups.last?.rows.last?.status == nil)
         window.pane = .runs
         #expect(window.inventory(for: shown.id)?.last == sample)
 
-        await dashboard.checkStatus(of: shown.id, at: endpoint)
+        await client.checkStatus(of: shown.id, at: endpoint)
         #expect(macs.listedMacs == [managed.listed])
         #expect(macs.status(of: managed.id) == .online)
         #expect(window.sidebarGroups.last?.rows.last?.status?.warning?.contains("Job storage is low on space") == true)
         runner.jobStorage = nil
-        #expect(runner.management.dashboards.isEmpty)
+        #expect(runner.management.clients.isEmpty)
 
-        let overview = OverviewModel(manager: .remote(dashboard, shown), pane: .environments)
+        let overview = OverviewModel(coordinator: .remote(client, shown), pane: .environments)
         let batchMode = HostJobOptions.Entry(name: "SWIFT_ENABLE_BATCH_MODE", value: "NO")
         let enabled = HostJobOptions.Entry(name: "TEST_RUNNER_LANGUAGE", value: "ja")
         let disabled = HostJobOptions.Entry(name: "EXTRA", value: "off", isEnabled: false)
@@ -6352,13 +6368,13 @@ struct HostPairingTests {
         #expect(overview.jobOptionsError == nil)
         #expect(host.jobOptions?.environment == [enabled, disabled])
         #expect(runner.jobOptions?.environment == [enabled])
-        #expect(try runner.installation.parameters.read().options(managedBy: runner.management.manager?.id).buildSettings == [batchMode])
+        #expect(try runner.installation.parameters.read().options(managedBy: runner.management.coordinator?.id).buildSettings == [batchMode])
         overview[jobOptions: .environment] = []
         overview.revert()
         #expect(overview[jobOptions: .environment] == [enabled, disabled])
 
         // The settings report carries only the latest sample. Opening Activity also retrieves the runner's history.
-        let pane = MacPaneModel(macs: macs, id: managed.id, relay: (dashboard, shown.id), removed: {})
+        let pane = MacPaneModel(macs: macs, id: managed.id, relay: (client, shown.id), removed: {})
         #expect(pane.report?.externalVolumes == mountedVolumes)
         let (requests, queue) = AsyncStream<VMSetupRequest>.makeStream()
         runner.vmSetup = VMSetupStatus()
@@ -6383,7 +6399,7 @@ struct HostPairingTests {
         runner.sampleResources()
         #expect(try await macs.readActivity(of: managed.id, after: clock) == Array(runner.resourceHistory.samples.suffix(2)))
         try await waitUntil { pane.resourceHistory.samples == runner.resourceHistory.samples }
-        // It changes the Mac through the manager, with the checks of the Mac's own window.
+        // It changes the Mac through the coordinator, with the checks of the Mac's own window.
         let settings = try #require(macs.settings(of: managed.id))
         #expect(settings.runnerDraft.pool.capacityInput == String(HostInstallation.defaultMaximumConcurrentJobs))
         settings.runnerDraft.pool.capacityInput = "-1"
@@ -6392,7 +6408,7 @@ struct HostPairingTests {
         settings.runnerDraft.pool.capacityInput = "2"
         #expect(await macs.applyPoolConfiguration(of: managed.id))
         #expect(try runner.pool.configuration()?.maximumConcurrentJobs == 2)
-        // The manager's own pane for the Mac shows the change as well.
+        // The coordinator's own pane for the Mac shows the change as well.
         #expect(host.managedMacs.settings[managed.id]?.report?.poolStatus?.configuration.maximumConcurrentJobs == 2)
         settings.runnerDraft.storageDirectory = "Storage"
         await macs.saveStorageDirectory(of: managed.id)
@@ -6403,7 +6419,7 @@ struct HostPairingTests {
         #expect(settings.report?.isPaused == true)
         guard case .macs(let inventory) = try await HostLink.send(.macs(.listRunners), to: endpoint,
             key: shown.pairing.symmetricKey, identity: shown.id.uuidString) else {
-            Issue.record("The manager did not return its runners.")
+            Issue.record("The coordinator did not return its runners.")
             return
         }
         #expect(inventory.runnerMacs.map(\.name) == [shown.name, managed.name])
@@ -6416,7 +6432,7 @@ struct HostPairingTests {
         #expect(settings.restartError == nil)
         try await waitUntil { restarts == 1 }
 
-        // The manager pairs with a waiting Mac, and the person enters its code on the dashboard.
+        // The coordinator pairs with a waiting Mac, and the person enters its code on the paired Mac.
         let other = HostManagement(store: MemorySecretStore(), name: "Other", advertises: false)
         let waiting = try await waitToPair(other)
         let sheet = AddMacModel(macs: macs)
@@ -6428,12 +6444,12 @@ struct HostPairingTests {
         sheet.pair()
         try await waitUntil { macs.codeConfirmation != nil && other.pairingWindow?.request?.code != nil }
         #expect(macs.codeConfirmation?.code == other.pairingWindow?.request?.code)
-        #expect(other.pairingWindow?.request?.requesterName == "Manager")
-        // Only the dashboard that started the pairing gets its code and confirms it.
-        let anotherDashboard = UUID()
+        #expect(other.pairingWindow?.request?.requesterName == "Coordinator")
+        // Only the paired Mac that started the pairing gets its code and confirms it.
+        let anotherClient = UUID()
         let attempt = try #require(host.managedMacsRelay.report(for: shown.id, on: host).pairingAttempt)
-        #expect(host.managedMacsRelay.report(for: anotherDashboard, on: host).codeConfirmation == nil)
-        _ = await host.managedMacsRelay.answer(.confirmCode(attempt: attempt), from: anotherDashboard, on: host)
+        #expect(host.managedMacsRelay.report(for: anotherClient, on: host).codeConfirmation == nil)
+        _ = await host.managedMacsRelay.answer(.confirmCode(attempt: attempt), from: anotherClient, on: host)
         #expect(host.managedMacs.codeConfirmation?.isConfirmed == false)
         let code = try #require(other.pairingWindow?.request?.code)
         #expect(!sheet.verify(code == "000000" ? "111111" : "000000"))
@@ -6444,21 +6460,21 @@ struct HostPairingTests {
         let added = try #require(macs.listedMacs.first { $0.name == "Other" })
         #expect(added.name == "Other")
         #expect(host.managedMacs.macs.map(\.id) == [managed.id, added.id])
-        #expect(other.manager?.name == "Manager")
+        #expect(other.coordinator?.name == "Coordinator")
         sheet.stop()
         #expect(!sheet.isLookingForMacs)
 
-        // Removing a Mac on the dashboard ends its pairing with the manager.
+        // Removing a Mac on the paired Mac ends its pairing with the coordinator.
         try await waitUntil { other.managementPort != nil }
         await host.managedMacs.checkStatus(of: added.id, at: try local(other.managementPort))
         await macs.remove(added.id)
         #expect(macs.paneMessage == nil)
         #expect(macs.listedMacs == [managed.listed])
         #expect(host.managedMacs.macs.map(\.id) == [managed.id])
-        try await waitUntil { other.manager == nil }
+        try await waitUntil { other.coordinator == nil }
 
-        // A Mac that the manager cannot reach appears that way, with the time the manager last read it.
-        await dashboard.checkStatus(of: shown.id, at: endpoint)
+        // A Mac that the coordinator cannot reach appears that way, with the time the coordinator last read it.
+        await client.checkStatus(of: shown.id, at: endpoint)
         let readAt = try #require(settings.readAt)
         await runner.management.shutDown()
         // The failed read leaves the graph and settings visible with the connection error.
@@ -6481,20 +6497,20 @@ struct HostPairingTests {
         try await waitUntil { !overview.isSaving }
         #expect(!overview.hasEdits)
         #expect(host.jobOptions == changed)
-        #expect(try runner.installation.parameters.read().options(managedBy: runner.management.manager?.id).environment == [enabled])
+        #expect(try runner.installation.parameters.read().options(managedBy: runner.management.coordinator?.id).environment == [enabled])
         runner.management.start()
         try await waitUntil { runner.management.managementPort != nil }
         await host.managedMacs.checkStatus(of: managed.id, at: try local(runner.management.managementPort))
-        #expect(try runner.installation.parameters.read().options(managedBy: runner.management.manager?.id) == changed.enabledEntries)
+        #expect(try runner.installation.parameters.read().options(managedBy: runner.management.coordinator?.id) == changed.enabledEntries)
         await runner.management.stopManagement()
-        #expect(try runner.installation.parameters.read().options(managedBy: runner.management.manager?.id) == ownDefaults)
+        #expect(try runner.installation.parameters.read().options(managedBy: runner.management.coordinator?.id) == ownDefaults)
         await runner.management.shutDown()
 
         await host.management.shutDown()
         await host.managedMacsRelay.shutDown()
         await host.managedMacs.shutDown()
         await other.shutDown()
-        await dashboard.shutDown()
+        await client.shutDown()
     }
 
     /// Stands in for `xcode-runner` on a runner: prints how the runner ran it and leaves a log and a result bundle. `test`
@@ -6522,10 +6538,10 @@ struct HostPairingTests {
             /usr/bin/python3 -c 'import sys, json; data = json.load(sys.stdin); print(data["variables"]["REGION"], data["secrets"]["API_KEY"])' || exit 1
         fi
         echo "arguments: $*"
-        echo "cache namespace: $XCODE_RUNNER_DASHBOARD_CACHE_NAMESPACE"
+        echo "cache namespace: $XCODE_RUNNER_CLIENT_CACHE_NAMESPACE"
         echo "Cache hit"
         echo "note: 243 hits / 268 cacheable tasks (91%)"
-        echo "checkout root: $XCODE_RUNNER_DASHBOARD_CHECKOUT"
+        echo "checkout root: $XCODE_RUNNER_CLIENT_CHECKOUT"
         echo "runner storage: $XCODE_RUNNER_HOST_STORAGE_DIRECTORY"
         echo "directory: $PWD"
         echo "folder: $(basename "$(dirname "$PWD")")"
@@ -6573,7 +6589,7 @@ struct HostPairingTests {
         #expect(git.terminationStatus == 0)
     }
 
-    /// A manager that a dashboard paired with, and a checkout on the dashboard with a file for each state that Git
+    /// A coordinator that a paired Mac paired with, and a checkout on the paired Mac with a file for each state that Git
     /// knows.
     private func hostAndCheckout(
         at root: URL, operationKeepaliveTimeout: Duration = RemoteOperation.keepaliveTimeout,
@@ -6591,8 +6607,8 @@ struct HostPairingTests {
                               operationKeepaliveTimeout: operationKeepaliveTimeout, activities: activities, repositoryStore: repositoryStore)
         let storage = try installation.initializeStorage()
         host.storageDidBecomeAvailable(storage)
-        let dashboard = PairedMacs(store: MemorySecretStore(), name: "Dashboard", role: .dashboard, browses: false)
-        let shown = try await pair(dashboard, with: host.management)
+        let client = PairedMacs(store: MemorySecretStore(), name: "Client", role: .client, browses: false)
+        let shown = try await pair(client, with: host.management)
         try await waitUntil { host.management.ports[shown.id] != nil }
 
         return (host, storage, shown, try local(host.management.ports[shown.id]), try await makeCheckout(at: root, githubRepository: githubRepository))
@@ -6630,10 +6646,10 @@ struct HostPairingTests {
 
 
     @Test func archivePreparationRequiresARepositoryAndEndsWhenTheSheetCloses() async throws {
-        let shown = PairedMac(pairing: HostPairing(id: UUID(), name: "Manager", key: Data(count: 32)), hostID: UUID())
-        let pairing = try pairedDashboard(host: shown)
+        let shown = PairedMac(pairing: HostPairing(id: UUID(), name: "Coordinator", key: Data(count: 32)), hostID: UUID())
+        let pairing = try pairedClient(host: shown)
         defer { await pairing.shutDown() }
-        let archive = ArchiveModel(manager: .remote(pairing, shown))
+        let archive = ArchiveModel(coordinator: .remote(pairing, shown))
         archive.refresh()
         archive.stop()
         #expect(!archive.fetching)
@@ -6645,11 +6661,11 @@ struct HostPairingTests {
     }
 
     @Test func runtimeProgressEndsOnCancellationAndWhenTheRunnerOmitsTheCatalog() async throws {
-        let shown = PairedMac(pairing: HostPairing(id: UUID(), name: "Manager", key: Data(count: 32)), hostID: UUID())
-        let pairing = try pairedDashboard(host: shown)
+        let shown = PairedMac(pairing: HostPairing(id: UUID(), name: "Coordinator", key: Data(count: 32)), hostID: UUID())
+        let pairing = try pairedClient(host: shown)
         let server = try await listener(key: shown.pairing.symmetricKey, identity: shown.id.uuidString) { request, reply, _ in
             guard case .simulatorRuntimes(.list, _) = request else { return try await reply(.refused("No settings")) }
-            let report = RuntimeInventory(mac: "Manager", xcode: "26", developerDirectory: "/Xcode", installed: [], installations: [])
+            let report = RuntimeInventory(mac: "Coordinator", xcode: "26", developerDirectory: "/Xcode", installed: [], installations: [])
             try await reply(.simulatorRuntimes(.list(report)))
         }
         defer { server.task.cancel(); await pairing.shutDown() }
@@ -6670,8 +6686,8 @@ struct HostPairingTests {
     }
 
     @Test func returningToRepositoryEntriesRestartsACancelledReadAndLeavesASaveAlone() async throws {
-        let shown = PairedMac(pairing: HostPairing(id: UUID(), name: "Manager", key: Data(count: 32)), hostID: UUID())
-        let pairing = try pairedDashboard(host: shown)
+        let shown = PairedMac(pairing: HostPairing(id: UUID(), name: "Coordinator", key: Data(count: 32)), hostID: UUID())
+        let pairing = try pairedClient(host: shown)
         let repository = GitHubRepository(id: 1, fullName: "owner/App", isPrivate: true, visibility: "private")
         let requests = Mutex((lists: 0, saving: false, held: true))
         let server = try await listener(key: shown.pairing.symmetricKey, identity: shown.id.uuidString) { request, reply, _ in
@@ -6692,7 +6708,7 @@ struct HostPairingTests {
         }
         defer { server.task.cancel(); await pairing.shutDown() }
         await pairing.checkStatus(of: shown.id, at: server.endpoint)
-        let model = OverviewModel(manager: .remote(pairing, shown), pane: .environments)
+        let model = OverviewModel(coordinator: .remote(pairing, shown), pane: .environments)
         let environment = RepositoryEnvironmentModel(repository: repository, login: "owner")
         environment.kind = .variable
         environment.update(using: model)
@@ -6730,7 +6746,7 @@ struct HostPairingTests {
         #expect(entries.entries.first?.value == "updated")
     }
 
-    @Test func unresolvedManagerPairingCannotSaveAReleaseKeyLocally() async throws {
+    @Test func unresolvedCoordinatorPairingCannotSaveAReleaseKeyLocally() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let pairings = MemorySecretStore()
@@ -6741,7 +6757,7 @@ struct HostPairingTests {
         let request = ReleaseKeyRequest.add(name: "Notary", material: .notarization(
             keyID: "TESTKEY", issuerID: UUID(), pem: Data(P256.Signing.PrivateKey().pemRepresentation.utf8)
         ))
-        await #expect(throws: DecodingError.self) { try await ManagerSource.local(host).releaseKeys(request) }
+        await #expect(throws: DecodingError.self) { try await CoordinatorSource.local(host).releaseKeys(request) }
         #expect(store.writeCount == 0)
     }
 
@@ -6781,17 +6797,17 @@ struct HostPairingTests {
         await host.audit.flush()
     }
 
-    @Test func restoringReleaseKeysRequiresFreshDashboardApproval() async throws {
+    @Test func restoringReleaseKeysRequiresFreshClientApproval() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let (host, _, shown, _, _) = try await hostAndCheckout(at: root)
         defer { await host.management.shutDown() }
         let cloud = MemoryReleaseCloud()
         let previous = ReleaseKeychain(store: MemorySecretStore(), cloud: cloud)
-        let report = try await previous.configureCloud(.enable, manager: "Old") { nil }
+        let report = try await previous.configureCloud(.enable, coordinator: "Old") { nil }
         let recovery = try #require(report.sync)
         host.releaseKeys = ReleaseKeychain(store: MemorySecretStore(), cloud: cloud)
-        try host.management.allowKeyAdministration(true, for: shown.id)
+        try host.management.setAdmin(true, for: shown.id)
         _ = try await host.manageReleaseKeys(.list, from: shown.id)
         let unavailable = MemorySecretStore()
         unavailable.failWrites(with: CocoaError(.fileWriteNoPermission))
@@ -6801,7 +6817,7 @@ struct HostPairingTests {
         host.releaseKeys = ReleaseKeychain(store: MemorySecretStore(), cloud: cloud)
         _ = try await host.configureReleaseCloud(.restore(recovery))
         await #expect(throws: HostSettingsError.self) { try await host.manageReleaseKeys(.list, from: shown.id) }
-        try host.management.allowKeyAdministration(true, for: shown.id)
+        try host.management.setAdmin(true, for: shown.id)
         let current = try await host.manageReleaseKeys(.list, from: shown.id)
         #expect(current.sync?.id == recovery.id)
         guard case .audit(let page) = await host.answerAudit(.list(.init(category: "keys")), from: shown.id) else {
@@ -6811,21 +6827,82 @@ struct HostPairingTests {
         let steps = page.events.filter { $0.operationID == failed.operationID }
         #expect(steps.contains { $0.event == "keys.cloudRollback" && $0.outcome == "succeeded" })
         #expect(steps.contains { $0.event == "keys.approvalRollback" && $0.outcome == "succeeded" })
-        #expect(steps.contains { $0.event == "keys.revokeAdministrator" && $0.details["dashboardID"] == shown.id.uuidString })
+        #expect(steps.contains { $0.event == "keys.revokeAdministrator" && $0.details["clientID"] == shown.id.uuidString })
         #expect(page.events.contains { $0.event == "keys.restore" && $0.outcome == "succeeded" })
         await host.audit.flush()
     }
 
-    @Test func dashboardRegistersAReleaseKeyWithoutReceivingPrivateMaterial() async throws {
+    @Test func adminPairingCanDelegateAccessUntilRevoked() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (host, _, developer, endpoint, _) = try await hostAndCheckout(at: root)
+        host.releaseKeys = ReleaseKeychain(store: MemorySecretStore())
+        let laptop = PairedMacs(store: MemorySecretStore(), name: "Laptop", role: .client, browses: false)
+        let admin = try await pair(laptop, with: host.management, access: .admin)
+        defer { await laptop.shutDown(); await host.management.shutDown() }
+        try await waitUntil { host.management.ports[admin.id] != nil }
+        await laptop.checkStatus(of: admin.id, at: try local(host.management.ports[admin.id]))
+        let source = CoordinatorSource.remote(laptop, admin)
+        let owner = CoordinatorSource.local(host)
+        let initial = try await source.access(.list)
+        #expect(initial.access == .admin)
+        #expect(initial.macs.first { $0.id == developer.id }?.access == .developer)
+        let other = try pairedClient(host: developer)
+        defer { await other.shutDown() }
+        await other.checkStatus(of: developer.id, at: endpoint)
+        let second = CoordinatorSource.remote(other, developer)
+        #expect(source.canAdminister && !second.canAdminister)
+        let overview = OverviewModel(coordinator: second, pane: .environments)
+        overview.updateEnvironment(visible: true)
+        #expect(second.accessReport?.access == .developer)
+        #expect(!overview.keychain.canEdit)
+        await #expect(throws: HostSettingsError.self) {
+            try await other.clientReply(.settings(.saveRunnerLabels(["unauthorized"])), from: developer)
+        }
+        let target = UUID()
+        await #expect(throws: HostSettingsError.self) {
+            try await other.clientReply(.macs(.restart(mac: target)), from: developer)
+        }
+        await #expect(throws: (any Error).self) { try await second.access(.set(developer.id, .admin)) }
+        await #expect(throws: (any Error).self) { try await second.access(.set(admin.id, .developer)) }
+        await #expect(throws: (any Error).self) { try await second.releaseKeys(.list) }
+        _ = try await source.access(.set(developer.id, .admin))
+        #expect(owner.accessReport?.macs.first { $0.id == developer.id }?.access == .admin)
+        await other.checkStatus(of: developer.id, at: endpoint)
+        overview.updateEnvironment(visible: true)
+        try await waitUntil { overview.keychain.canEdit }
+        _ = try await second.releaseKeys(.list)
+        overview.keychain.editor = ReleaseKeyEditorDraft()
+        _ = try await source.access(.set(developer.id, .developer))
+        #expect(owner.accessReport?.macs.first { $0.id == developer.id }?.access == .developer)
+        await other.checkStatus(of: developer.id, at: endpoint)
+        overview.updateEnvironment(visible: true)
+        #expect(!overview.keychain.canEdit && overview.keychain.editor == nil)
+        #expect(second.accessReport?.access == .developer)
+        await #expect(throws: (any Error).self) { try await second.releaseKeys(.list) }
+        guard case .audit(let page) = await host.answerAudit(.list(.init(category: "keys")), from: admin.id) else {
+            throw HostLinkError.unexpectedReply
+        }
+        #expect(page.events.contains { $0.event == "keys.grantAdministrator" && $0.actor == admin.id.uuidString && $0.details["clientID"] == developer.id.uuidString })
+        guard case .audit(let changes) = await host.answerAudit(.list(.init(category: "configuration")), from: admin.id) else {
+            throw HostLinkError.unexpectedReply
+        }
+        #expect(changes.events.contains { $0.event == "configuration.restartRequested" && $0.mac == target.uuidString && $0.outcome == "refused" })
+        #expect(changes.events.contains { $0.event == "configuration.labels" && $0.actor == developer.id.uuidString
+            && $0.outcome == "refused" && $0.reason == "adminRequired" })
+        await host.audit.flush()
+    }
+
+    @Test func clientRegistersAReleaseKeyWithoutReceivingPrivateMaterial() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let (host, _, shown, endpoint, _) = try await hostAndCheckout(at: root)
         let store = MemorySecretStore()
         host.releaseKeys = ReleaseKeychain(store: store)
-        let pairing = try pairedDashboard(host: shown)
+        let pairing = try pairedClient(host: shown)
         defer { await pairing.shutDown(); await host.management.shutDown() }
         await pairing.checkStatus(of: shown.id, at: endpoint)
-        let model = OverviewModel(manager: .remote(pairing, shown), pane: .environments)
+        let model = OverviewModel(coordinator: .remote(pairing, shown), pane: .environments)
         let key = P256.Signing.PrivateKey()
         var draft = ReleaseKeyEditorDraft()
         draft.source = .notarization
@@ -6835,11 +6912,11 @@ struct HostPairingTests {
         draft.apiKey = Data(key.pemRepresentation.utf8)
         await #expect(throws: (any Error).self) { try await model.keychain.save(draft.request(), using: model) }
         #expect(store.writeCount == 0)
-        try host.management.allowKeyAdministration(true, for: shown.id)
+        try host.management.setAdmin(true, for: shown.id)
         let different = HostPairing(id: shown.id, name: shown.name, key: Data(repeating: 9, count: 32))
-        #expect(!host.management.mayManageKeys(different))
+        #expect(!host.management.isAdmin(different))
         try await model.keychain.save(draft.request(), using: model)
-        let reply = try await model.manager.releaseKeys(.list)
+        let reply = try await model.coordinator.releaseKeys(.list)
         let entry = try #require(reply.keys.first)
         #expect(model.selectedEnvironment == .releaseKey(entry.id))
         #expect(model.environmentTitle == "Release")
@@ -6853,13 +6930,13 @@ struct HostPairingTests {
         await #expect(throws: HostSettingsError.self) {
             try await host.manageReleaseKeys(.remove(id: entry.id, revision: entry.revision), from: UUID())
         }
-        let local = try await ManagerSource.local(host).releaseKeys(.list)
+        let local = try await CoordinatorSource.local(host).releaseKeys(.list)
         #expect(local.keys == reply.keys)
         model.keychain.change(.remove(id: entry.id, revision: UUID()), using: model)
         try await waitUntil { model.keychain.changeError != nil }
-        let manager = ManagerSource.local(host)
-        _ = try await manager.releaseKeys(.edit(id: entry.id, revision: entry.revision, name: "Updated", replacement: nil))
-        model.keychain.update(model.manager, visible: true, refresh: true)
+        let coordinator = CoordinatorSource.local(host)
+        _ = try await coordinator.releaseKeys(.edit(id: entry.id, revision: entry.revision, name: "Updated", replacement: nil))
+        model.keychain.update(model.coordinator, visible: true, refresh: true)
         try await waitUntil { model.environmentTitle == "Updated" }
         guard case .audit(let page) = await host.answerAudit(.list(.init(category: "keys")), from: shown.id) else {
             throw HostLinkError.unexpectedReply
@@ -6870,18 +6947,18 @@ struct HostPairingTests {
         let history = String(decoding: try encoder.encode(page), as: UTF8.self)
         #expect(!history.contains("TESTKEY") && !history.contains(key.pemRepresentation))
         #expect(!history.contains(Data(key.pemRepresentation.utf8).base64EncodedString()))
-        try host.management.allowKeyAdministration(false, for: shown.id)
+        try host.management.setAdmin(false, for: shown.id)
         guard case .audit(let hidden) = await host.answerAudit(.list(.init(operationID: added.operationID)), from: shown.id) else {
             throw HostLinkError.unexpectedReply
         }
         #expect(hidden.events.isEmpty)
         await host.audit.flush()
-        await #expect(throws: (any Error).self) { try await model.manager.releaseKeys(.list) }
-        await #expect(throws: (any Error).self) { try await model.manager.releaseKeys(.identities) }
+        await #expect(throws: (any Error).self) { try await model.coordinator.releaseKeys(.list) }
+        await #expect(throws: (any Error).self) { try await model.coordinator.releaseKeys(.identities) }
         #expect(model.keychain.changeError != nil)
     }
 
-    @Test func repositoryEnvironmentStaysOnTheManagerUntilAnOptedInRun() async throws {
+    @Test func repositoryEnvironmentStaysOnTheCoordinatorUntilAnOptedInRun() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let repository = GitHubRepository(id: 101, fullName: "Owner/Project", isPrivate: true, visibility: "private")
@@ -6889,6 +6966,8 @@ struct HostPairingTests {
         let transport = GitHubTestTransport([
             .init(path: "/user/installations", body: #"{"installations":[{"id":10}]}"#),
             .init(path: "/user/installations/10/repositories", body: "{\"repositories\":[\(record)]}"),
+            .init(path: "/repositories/101", body: #"{"default_branch":"develop"}"#),
+            .init(path: "/repositories/101", body: #"{"default_branch":"develop"}"#),
             .init(path: "/repositories/101", body: record),
             .init(path: "/repositories/101", body: record),
             .init(path: "/repositories/101", body: record),
@@ -6911,6 +6990,14 @@ struct HostPairingTests {
                 return store
             })
         await host.github.restore()
+        host.releaseKeys = ReleaseKeychain(store: MemorySecretStore(), localStore: MemorySecretStore())
+        let info = try await host.manageReleaseKeys(.workflowBranch(repository))
+        #expect(info.workflowBranch == "develop")
+        let staleGrant = KeyGrant(.test, repository: repository)
+        let branchFailure = await #expect(throws: HostSettingsError.self) {
+            try await host.manageReleaseKeys(.grant(UUID(), UUID(), staleGrant, login: "Owner"))
+        }
+        #expect(branchFailure?.message == "The default branch is develop. Reload this permission and try again.")
         let worker = managedMac(named: "Runner", at: root.appending(path: "Runner"), operationTool: try operationTool(at: root))
         let workerStorage = try worker.installation.initializeStorage()
         worker.storageDidBecomeAvailable(workerStorage)
@@ -6923,6 +7010,7 @@ struct HostPairingTests {
         host.management.start()
         let granted = try #require(worker.management.grantedHost)
         try await waitUntil { host.management.ports[granted.id] != nil }
+        try host.management.setAdmin(true, for: granted.id)
         let grantEndpoint = try local(host.management.ports[granted.id])
 
         func edit(_ kind: RepositoryKeyKind, _ action: RepositoryEnvironmentRequest.Action) async throws -> [RepositoryEntry] {
@@ -6938,7 +7026,7 @@ struct HostPairingTests {
         let updated = try await edit(.secret, .set("API_KEY", "test-marker-451", replacing: true))
         #expect(updated.first?.value == nil)
         let request = try HostControl.Secrets.request(for: "owner/project", in: host.github.report)
-        let listed = try host.repositoryEntries(request)
+        let listed = try await host.repositoryEntries(request)
         #expect(listed.map(\.name) == ["API_KEY"])
         #expect(listed.first?.value == nil)
         #expect(throws: HostSettingsError.self) {
@@ -7009,7 +7097,7 @@ struct HostPairingTests {
         }
         let ordinary = try await run(nil)
         #expect(!ordinary.contains("test-region"))
-        #expect(await host.operations.history.report().runs.first?.id.dashboard == granted.id)
+        #expect(await host.operations.history.report().runs.first?.id.client == granted.id)
         _ = try await edit(.secret, .set("API_KEY", "first-id ", replacing: true))
         _ = try await edit(.secret, .set("OTHER_KEY", "last-id", replacing: false))
         _ = try await edit(.variable, .set("RUNNER_LABEL", "xcode-runnerkit-checks", replacing: false))
@@ -7082,7 +7170,7 @@ struct HostPairingTests {
         }
         let changes = audit.events.filter { $0.details["item"] == "API_KEY" }
         #expect(Set(changes.compactMap { $0.details["action"] }) == ["create", "replace", "remove"])
-        #expect(changes.allSatisfy { $0.actor == granted.id.uuidString && $0.details["store"] == "manager" })
+        #expect(changes.allSatisfy { $0.actor == granted.id.uuidString && $0.details["store"] == "coordinator" })
         #expect(audit.events.contains { $0.event == "secrets.planningVariables" && $0.mac == paired.id.uuidString })
         let access = audit.events.filter { $0.event == "secrets.values" }
         let rejected = try #require(access.first { $0.outcome == "refused" })
@@ -7093,7 +7181,7 @@ struct HostPairingTests {
         #expect(refusal.events.first?.outcome == "failed")
         #expect(access.contains { $0.outcome == "refused" })
         let sent = access.filter { $0.outcome == "delivered" }
-        #expect(Set(sent.map(\.mac)) == ["manager", paired.id.uuidString])
+        #expect(Set(sent.map(\.mac)) == ["coordinator", paired.id.uuidString])
         for delivery in sent {
             #expect(delivery.details["submissionID"] != nil)
             #expect(access.contains { $0.operationID == delivery.operationID && $0.outcome == "requested" })
@@ -7153,11 +7241,11 @@ struct HostPairingTests {
         let repository = GitHubRepository(id: 101, fullName: "Owner/App", isPrivate: true, visibility: "private")
         var api = GitHubActionsEnvironment(repository: repository, environment: "Staging", executable: tool.path)
         let (host, _, shown, endpoint, _) = try await hostAndCheckout(at: directory)
-        let pairing = try pairedDashboard(host: shown)
-        let queue = HostInstallation(homeDirectory: directory.appending(path: "Client")).dashboardAuditQueue
-        pairing.dashboardAudit = queue
+        let pairing = try pairedClient(host: shown)
+        let queue = HostInstallation(homeDirectory: directory.appending(path: "Client")).clientAuditQueue
+        pairing.clientAudit = queue
         defer { await pairing.shutDown(); await host.management.shutDown() }
-        let model = OverviewModel(manager: .remote(pairing, shown), pane: .environments)
+        let model = OverviewModel(coordinator: .remote(pairing, shown), pane: .environments)
         let secrets = RepositoryEntriesModel(repository: repository, kind: .secret, github: api)
         secrets.refresh(using: model)
         try await waitUntil { secrets.loaded || secrets.error != nil }
@@ -7170,7 +7258,7 @@ struct HostPairingTests {
         await pairing.checkStatus(of: shown.id, at: endpoint)
         await pairing.sendingAudit[shown.id]?.value
         #expect(try queue.delivery(for: shown.id).pending == 0)
-        try await host.receiveActionsAudit(pending, from: try #require(host.management.dashboard(shown.id)))
+        try await host.receiveActionsAudit(pending, from: try #require(host.management.client(shown.id)))
 
         api.environment = nil
         let entries = RepositoryEntriesModel(repository: repository, kind: .variable, github: api)
@@ -7209,10 +7297,10 @@ struct HostPairingTests {
             isPrivate: true, visibility: "private"), executable: tool.path)
         await #expect(throws: HostSettingsError.self) { try await stale.list(.variable) }
         await pairing.sendingAudit[shown.id]?.value
-        let dashboard = try #require(host.management.dashboard(shown.id))
+        let client = try #require(host.management.client(shown.id))
         let first = UUID()
         for id in [first, first, UUID()] {
-            try await host.receiveActionsAudit(.init(reports: [], pending: 1, unreadableIDs: [id]), from: dashboard)
+            try await host.receiveActionsAudit(.init(reports: [], pending: 1, unreadableIDs: [id]), from: client)
         }
         guard case .audit(let losses) = await host.answerAudit(.list(.init(event: "audit.missing"))) else {
             throw HostLinkError.unexpectedReply
@@ -7225,19 +7313,19 @@ struct HostPairingTests {
         guard case .audit(let hidden) = await host.answerAudit(.list(.init()), from: shown.id) else { throw HostLinkError.unexpectedReply }
         #expect(!hidden.coverage.gaps.contains("writeFailed/" + shown.id.uuidString))
         #expect(page.events.filter { $0.details["environment"] == "Staging" && $0.details["item"] == "TOKEN" }.count == 1)
-        #expect(page.events.allSatisfy { $0.actor == shown.id.uuidString && $0.source == "dashboard" })
+        #expect(page.events.allSatisfy { $0.actor == shown.id.uuidString && $0.source == "client" })
         let refresh = try #require(page.events.first { $0.event == "secrets.refresh" && $0.outcome == "failed" })
         #expect(page.events.contains { $0.operationID == refresh.operationID && $0.outcome == "succeeded" })
         #expect(!String(decoding: try JSONEncoder().encode(page), as: UTF8.self).contains("fake $token"))
         await host.audit.flush()
     }
 
-    @Test func dashboardJobsRunFromTheSelectedCheckoutAndKeepTheirLocalFiles() async throws {
+    @Test func clientJobsRunFromTheSelectedCheckoutAndKeepTheirLocalFiles() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let (host, _, shown, endpoint, directory) = try await hostAndCheckout(at: root)
         try await host.pool.configure(maximumConcurrentJobs: 1)
-        let installation = HostInstallation(homeDirectory: root.appending(path: "Dashboard"))
+        let installation = HostInstallation(homeDirectory: root.appending(path: "Client"))
         let source = directory.appending(path: "App/Package.swift")
         try Data().write(to: source)
         let plan = RunPlan(source: source, scheme: "App")
@@ -7246,18 +7334,18 @@ struct HostPairingTests {
         let checkout = try await Checkout.containing(source.deletingLastPathComponent())
         await #expect(throws: RemoteOperationFailure.self) { try await checkout.requireBuildSource(source) }
         let store = MemorySecretStore()
-        let dashboard = try pairedDashboard(host: shown, store: store)
-        let jobs = dashboard.dashboardJobs
+        let client = try pairedClient(host: shown, store: store)
+        let jobs = client.clientJobs
         let browser = RunBrowser()
         let rejected = jobs.submit(plan, to: shown, installation: installation) { _ in
-            Issue.record("Checkout validation should fail before connecting to the manager.")
+            Issue.record("Checkout validation should fail before connecting to the coordinator.")
             return endpoint
         }
         browser.selection = .submitted(.mac(rejected.id))
         rejected.isDetailVisible = true
         await rejected.task?.value
         #expect(rejected.issue?.contains("Package.swift") == true)
-        #expect(!rejected.isUnopenedFailure && dashboard.runMenu.icon == .idle)
+        #expect(!rejected.isUnopenedFailure && client.runMenu.icon == .idle)
         browser.show(RunReport(runs: []), selectionAtRequest: browser.selection, jobs: jobs.jobs)
         #expect(browser.selection == .submitted(.mac(rejected.id)))
         let failed = browser.history(in: [], jobs: jobs.jobs, submitter: shown.id)
@@ -7274,15 +7362,15 @@ struct HostPairingTests {
         #expect(job.title == "Build · App" && job.projectName == "Package.swift")
         browser.selection = .submitted(.mac(job.id))
         #expect(jobs.quitConfirmation?.message.hasPrefix("1 run you started will stop.") == true)
-        #expect(dashboard.runMenu.inProgress.first?.status == "Preparing checkout…")
+        #expect(client.runMenu.inProgress.first?.status == "Preparing checkout…")
         try await waitUntil { job.status.hasPrefix("Connecting to ") }
-        #expect(dashboard.runMenu.inProgress.first?.status == job.status)
+        #expect(client.runMenu.inProgress.first?.status == job.status)
         connect.continuation.finish()
         await job.task?.value
         #expect(jobs.quitConfirmation == nil)
         #expect(job.exitCode == 3)
-        #expect(job.isUnopenedFailure && dashboard.runMenu.icon == .failure)
-        #expect(dashboard.runMenu.failures.first?.status == "Failed (exit 3)")
+        #expect(job.isUnopenedFailure && client.runMenu.icon == .failure)
+        #expect(client.runMenu.failures.first?.status == "Failed (exit 3)")
         #expect(job.output.contains("--package=. --scheme=App --destination=platform=macOS"))
         let pending = browser.history(in: [], jobs: jobs.jobs, submitter: shown.id)
         #expect(pending.selection == .submitted(.mac(job.id)))
@@ -7307,7 +7395,7 @@ struct HostPairingTests {
         #expect(arrived.current?.id == .mac(job.id))
         #expect(arrived.submissionMessage == nil)
         job.isDetailVisible = true
-        #expect(!job.isUnopenedFailure && dashboard.runMenu.icon == .idle)
+        #expect(!job.isUnopenedFailure && client.runMenu.icon == .idle)
         #expect(browser.history(in: [], jobs: jobs.jobs).current?.row.status == "Failure")
         let file = LocalRun.file(for: job.id, in: installation)
         let local = try JSONDecoder().decode(LocalRun.self, from: Data(contentsOf: file))
@@ -7321,9 +7409,9 @@ struct HostPairingTests {
         #expect(again.source == source)
         again.action = .test
         again.onlyTesting = "AppTests"
-        let pane = MacPaneModel(macs: dashboard, id: shown.id, removed: {})
+        let pane = MacPaneModel(macs: client, id: shown.id, removed: {})
         let disconnect = "This Mac will disconnect from \(shown.name). To show it again, pair the Macs again."
-        await dashboard.checkStatus(of: shown.id, at: endpoint)
+        await client.checkStatus(of: shown.id, at: endpoint)
         #expect(await pane.removalConsequence() == disconnect)
         let test = jobs.submit(again, to: shown, installation: installation, endpoint: { _ in endpoint })
         defer { test.stop() }
@@ -7335,8 +7423,8 @@ struct HostPairingTests {
         second.stop()
         #expect(await pane.removalConsequence() == "1 run you started on \(shown.name) will stop. " + disconnect)
         store.remove()
-        dashboard.reload()
-        await dashboard.shutDown()
+        client.reload()
+        await client.shutDown()
         #expect(jobs.jobs.isEmpty)
         #expect(test.task == nil)
         try await waitUntil { try await host.pool.status()?.activeJobCount == 0 }
@@ -7348,17 +7436,17 @@ struct HostPairingTests {
     }
 
     @Test(arguments: [false, true])
-    func managerSubmitsWithoutPairingWithItself(forward: Bool) async throws {
+    func coordinatorSubmitsWithoutPairingWithItself(forward: Bool) async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let directory = try await makeCheckout(at: root)
         let tool = try operationTool(at: root)
         let store = MemorySecretStore()
-        let host = managedMac(named: "Manager", store: store, at: root, operationTool: tool)
+        let host = managedMac(named: "Coordinator", store: store, at: root, operationTool: tool)
         let runner = managedMac(named: "Mini", at: root.appending(path: "Runner"), operationTool: tool)
         let window = serviceWindow(host)
-        let manager = try #require(window.manager)
-        let jobs = window.pairing.dashboardJobs
+        let coordinator = try #require(window.coordinator)
+        let jobs = window.pairing.clientJobs
         defer {
             await jobs.shutDown()
             await host.managedMacs.shutDown()
@@ -7375,33 +7463,33 @@ struct HostPairingTests {
         }
         let source = directory.appending(path: "App/Package.swift")
         try Data().write(to: source)
-        let job = try manager.submit(RunPlan(source: source, scheme: "App"), jobs: jobs)
+        let job = try coordinator.submit(RunPlan(source: source, scheme: "App"), jobs: jobs)
         await job.task?.value
         #expect(job.exitCode == 3)
         let record = try JSONDecoder().decode(HostManagement.Record.self, from: #require(store.read()))
-        #expect(record.manager == nil && record.dashboards.isEmpty)
-        #expect(record.hostID == job.id.dashboard)
+        #expect(record.coordinator == nil && record.clients.isEmpty)
+        #expect(record.hostID == job.id.client)
         window.browser.showSubmission(.mac(job.id))
         window.start()
         defer { window.stop() }
         try await waitUntil { window.browser.results[job.id]?.local?.folders != nil && window.browser.report != nil }
         let run = try #require(window.browser.report?.runs.first)
         #expect(run.id == job.id && run.runner == worker.management.name)
-        #expect(run.runnerID == runner.management.manager?.id)
+        #expect(run.runnerID == runner.management.coordinator?.id)
         let index = try #require(window.browser.results[job.id]?.local)
         let folder = try #require(index.folders?.first)
         let result = try await ResultFolderView.contents(of: folder, failed: true)
         #expect(result.files.map(\.lastPathComponent).sorted() == ["Results.xcresult", "xcodebuild.log"])
 
-        let test = try manager.submit(RunPlan(action: .test, source: source, scheme: "App"), jobs: jobs)
+        let test = try coordinator.submit(RunPlan(action: .test, source: source, scheme: "App"), jobs: jobs)
         try await waitUntil { test.output.contains("started") || test.task == nil }
         try #require(test.output.contains("started"))
         if forward {
-            let running = try #require(try await ManagerSource.local(runner).history().runs.first)
+            let running = try #require(try await CoordinatorSource.local(runner).history().runs.first)
             #expect(running.id.submission == test.id.submission && running.state == .running)
             #expect(await runner.operations.history.report().runs.isEmpty)
         }
-        #expect(host.quitConsequence(githubJobs: 0, dashboardJobs: jobs) == """
+        #expect(host.quitConsequence(githubJobs: 0, clientJobs: jobs) == """
             1 run you started will stop.
 
             Quitting stops runner services and public VMs on this Mac.
@@ -7417,7 +7505,7 @@ struct HostPairingTests {
         let store = MemorySecretStore()
         let bytes = Data("unreadable".utf8)
         try store.write(bytes)
-        let management = HostManagement(store: store, name: "Manager", advertises: false)
+        let management = HostManagement(store: store, name: "Coordinator", advertises: false)
         #expect(throws: DecodingError.self) { try management.prepareLocalSubmission() }
         #expect(store.read() == bytes)
     }
@@ -7434,10 +7522,10 @@ struct HostPairingTests {
         host.setPaused(runsOnSubmitter)
         worker.setPaused(!runsOnSubmitter)
         let runner = try await pair(host.managedMacs, with: worker.management)
-        let client = PairedMacs(store: MemorySecretStore(), name: "Mini", role: .dashboard, browses: false)
-        worker.management.attachDashboard(client)
+        let client = PairedMacs(store: MemorySecretStore(), name: "Mini", role: .client, browses: false)
+        worker.management.attachClient(client)
         host.management.start()
-        let observer = try pairedDashboard(host: shown)
+        let observer = try pairedClient(host: shown)
         defer {
             await observer.shutDown()
             await client.shutDown()
@@ -7454,19 +7542,19 @@ struct HostPairingTests {
         await observer.checkStatus(of: shown.id, at: endpoint)
         let source = directory.appending(path: "App/Package.swift")
         try Data().write(to: source)
-        let job = client.dashboardJobs.submit(RunPlan(action: .test, source: source, scheme: "App"), to: granted,
+        let job = client.clientJobs.submit(RunPlan(action: .test, source: source, scheme: "App"), to: granted,
                                               installation: worker.installation, endpoint: { _ in address })
         defer { job.stop() }
         try await waitUntil { job.output.contains("started") || job.task == nil }
         try #require(job.output.contains("started"))
-        #expect(worker.runsFromManager.count == (runsOnSubmitter ? 1 : 0))
-        #expect(worker.management.stopManagementConsequence.hasPrefix("1 run will stop. This Mac will become a manager."))
+        #expect(worker.runsFromCoordinator.count == (runsOnSubmitter ? 1 : 0))
+        #expect(worker.management.stopManagementConsequence.hasPrefix("1 run will stop. This Mac will become a coordinator."))
         let expected = runsOnSubmitter ? "1 run on Mini may stop." : "1 run may stop."
         #expect(await host.managedMacs.removalImpact(of: runner.listed) == expected)
         #expect(await observer.macsManaged(by: shown.id).removalImpact(of: runner.listed) == expected)
         await worker.management.stopManagement()
         await job.task?.value
-        #expect(job.task == nil && !host.authorizesDashboard(granted.id))
+        #expect(job.task == nil && !host.authorizesClient(granted.id))
     }
 
     @Test func quittingAManagedRunnerCountsItsOwnForwardedRunOnce() async throws {
@@ -7483,21 +7571,21 @@ struct HostPairingTests {
 
         let source = directory.appending(path: "App/Package.swift")
         try Data().write(to: source)
-        let jobs = DashboardJobs()
+        let jobs = ClientJobs()
         let job = jobs.submit(RunPlan(action: .test, source: source, scheme: "App"), to: shown,
                               installation: worker.installation, endpoint: { _ in endpoint })
         defer { job.stop() }
         try await waitUntil { job.output.contains("started") || job.task == nil }
         try #require(job.output.contains("started"))
         #expect(worker.management.stopManagementConsequence.hasPrefix("1 run will stop."))
-        #expect(worker.quitConsequence(githubJobs: 0, dashboardJobs: DashboardJobs()) ==
+        #expect(worker.quitConsequence(githubJobs: 0, clientJobs: ClientJobs()) ==
             "1 run will stop. Quitting stops runner services and public VMs on this Mac.")
-        #expect(worker.quitConsequence(githubJobs: 0, dashboardJobs: jobs) == """
+        #expect(worker.quitConsequence(githubJobs: 0, clientJobs: jobs) == """
             1 run you started will stop.
 
             Quitting stops runner services and public VMs on this Mac.
             """)
-        #expect(worker.quitConsequence(githubJobs: 1, dashboardJobs: jobs) == """
+        #expect(worker.quitConsequence(githubJobs: 1, clientJobs: jobs) == """
             1 GitHub Actions job on this Mac will stop.
 
             1 run you started will stop.
@@ -7508,17 +7596,17 @@ struct HostPairingTests {
         await host.management.shutDown()
         await host.managedMacs.shutDown()
         await worker.management.shutDown()
-        #expect(worker.quitConsequence(githubJobs: 0, dashboardJobs: jobs) == nil)
+        #expect(worker.quitConsequence(githubJobs: 0, clientJobs: jobs) == nil)
     }
 
-    @Test func removingAManagerWhileReceivingResultsCountsTheTransferOnce() async throws {
+    @Test func removingACoordinatorWhileReceivingResultsCountsTheTransferOnce() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let (host, _, shown, endpoint, directory) = try await hostAndCheckout(at: root)
         host.setPaused(true)
         let worker = managedMac(named: "Mini", at: root.appending(path: "Runner"))
         let runner = try await pair(host.managedMacs, with: worker.management)
-        // Hold back the final message so the dashboard is still receiving results when it disconnects.
+        // Hold back the final message so the paired Mac is still receiving results when it disconnects.
         let (server, address) = try await listener(key: runner.pairing.symmetricKey, identity: runner.id.uuidString) { request, reply, next in
             switch request {
             case .settings(.read): try await reply(await worker.answer(.read))
@@ -7544,40 +7632,40 @@ struct HostPairingTests {
         await host.managedMacs.checkStatus(of: runner.id, at: address)
         let store = MemorySecretStore()
         try store.write(JSONEncoder().encode([shown]))
-        let dashboard = PairedMacs(store: store, name: "Dashboard", role: .dashboard, browses: false)
-        await dashboard.checkStatus(of: shown.id, at: endpoint)
+        let client = PairedMacs(store: store, name: "Client", role: .client, browses: false)
+        await client.checkStatus(of: shown.id, at: endpoint)
         let center = NotificationRecorder()
-        let notifications = try center.install(on: dashboard)
+        let notifications = try center.install(on: client)
         await notifications.select(.all)
         let source = directory.appending(path: "App/Package.swift")
         try Data().write(to: source)
-        let installation = HostInstallation(homeDirectory: root.appending(path: "Dashboard"))
-        let job = dashboard.dashboardJobs.submit(RunPlan(source: source, scheme: "App"), to: shown,
+        let installation = HostInstallation(homeDirectory: root.appending(path: "Client"))
+        let job = client.clientJobs.submit(RunPlan(source: source, scheme: "App"), to: shown,
                                                  installation: installation, endpoint: { _ in endpoint })
         defer { job.task?.cancel() }
         try await waitUntil { job.stage == .receiving || job.task == nil }
         try #require(job.stage == .receiving)
-        #expect(worker.quitConsequence(githubJobs: 0, dashboardJobs: dashboard.dashboardJobs) == """
+        #expect(worker.quitConsequence(githubJobs: 0, clientJobs: client.clientJobs) == """
             Results for 1 run are still downloading. Incomplete downloads are discarded after \(RemoteOperation.keepaliveTimeout.components.seconds) seconds.
 
             Quitting stops runner services and public VMs on this Mac.
             """)
-        #expect(await dashboard.removalImpact(of: shown.listed) == "1 result transfer may stop.")
+        #expect(await client.removalImpact(of: shown.listed) == "1 result transfer may stop.")
         let transfer = job.task
-        await dashboard.remove(shown.id)
-        #expect(host.management.dashboards.isEmpty)
+        await client.remove(shown.id)
+        #expect(host.management.clients.isEmpty)
         await transfer?.value
         #expect(job.task == nil)
         #expect(job.issue != nil)
         #expect(center.posted.isEmpty)
-        await dashboard.shutDown()
+        await client.shutDown()
         await host.management.shutDown()
         await host.managedMacs.shutDown()
         await worker.management.shutDown()
     }
 
     @Test func quittingDistinguishesActiveRunsFromResultsBeingDownloadedOrSaved() throws {
-        let confirmation = try #require(DashboardJobs.QuitConfirmation(stages: [nil, .receiving, nil, .unpacking]))
+        let confirmation = try #require(ClientJobs.QuitConfirmation(stages: [nil, .receiving, nil, .unpacking]))
         #expect(confirmation.message == """
             2 runs you started will stop.
 
@@ -7585,14 +7673,14 @@ struct HostPairingTests {
 
             XcodeHomeRunner will finish saving results for 1 run before quitting.
 
-            Runs started from the command line, GitHub Actions jobs and archives the manager has accepted keep going.
+            Runs started from the command line, GitHub Actions jobs and archives the coordinator has accepted keep going.
             """)
 
-        let transfer = try #require(DashboardJobs.QuitConfirmation(stages: [.receiving, .receiving, .unpacking, .unpacking]))
+        let transfer = try #require(ClientJobs.QuitConfirmation(stages: [.receiving, .receiving, .unpacking, .unpacking]))
         #expect(transfer.message.contains("Results for 2 runs are still downloading."))
         #expect(transfer.message.contains("finish saving results for 2 runs"))
         #expect(!transfer.message.contains("will stop"))
-        #expect(DashboardJobs.QuitConfirmation(stages: []) == nil)
+        #expect(ClientJobs.QuitConfirmation(stages: []) == nil)
     }
 
     @Test func onlyCommandLineResultsHaveFoldersWithoutARunPlan() {
@@ -7602,35 +7690,35 @@ struct HostPairingTests {
     }
 
     @Test func stopInstructionsIdentifyWhereTheRunStarted() {
-        let dashboard = HostPairing(id: UUID(), name: "Laptop", key: Data())
+        let client = HostPairing(id: UUID(), name: "Laptop", key: Data())
         let operation = RemoteOperation(repository: "App", name: "App", directory: "", command: .xcode(.init(.test)))
-        var run = HostRun(operation: operation, dashboard: dashboard)
+        var run = HostRun(operation: operation, client: client)
         run.runner = "Mini"
         run.state = .running
         let other = UUID()
-        #expect(run.stopInstructions(for: dashboard.id, hasDashboardJob: true, local: nil) == nil)
-        #expect(run.stopInstructions(for: dashboard.id, hasDashboardJob: false, local: nil) ==
+        #expect(run.stopInstructions(for: client.id, hasClientJob: true, local: nil) == nil)
+        #expect(run.stopInstructions(for: client.id, hasClientJob: false, local: nil) ==
             "This run started outside the app on this Mac. To stop it, cancel the original command or task.")
-        #expect(run.stopInstructions(for: other, hasDashboardJob: false, local: nil) ==
+        #expect(run.stopInstructions(for: other, hasClientJob: false, local: nil) ==
             "This run started from Laptop. To stop it, use that Mac.")
 
         for local in [LocalRun(folders: nil, plan: RunPlan()), LocalRun(folders: [], plan: nil), LocalRun(folders: nil, plan: nil)] {
-            #expect(run.stopInstructions(for: dashboard.id, hasDashboardJob: false, local: local) == nil)
+            #expect(run.stopInstructions(for: client.id, hasClientJob: false, local: local) == nil)
         }
         run.state = .collecting
-        #expect(run.stopInstructions(for: other, hasDashboardJob: false, local: nil) == nil)
+        #expect(run.stopInstructions(for: other, hasClientJob: false, local: nil) == nil)
         run.state = .succeeded
         run.finishedAt = .now
-        #expect(run.stopInstructions(for: dashboard.id, hasDashboardJob: false, local: nil) == nil)
-        #expect(run.stopInstructions(for: other, hasDashboardJob: false, local: nil) == nil)
+        #expect(run.stopInstructions(for: client.id, hasClientJob: false, local: nil) == nil)
+        #expect(run.stopInstructions(for: other, hasClientJob: false, local: nil) == nil)
     }
 
     @Test(arguments: ["", "This Mac"])
-    func stopInstructionsDoNotMistakeAnUnnamedDashboardForThisMac(_ name: String) {
-        let dashboard = HostPairing(id: UUID(), name: name, key: Data())
+    func stopInstructionsDoNotMistakeAnUnnamedClientForThisMac(_ name: String) {
+        let client = HostPairing(id: UUID(), name: name, key: Data())
         let operation = RemoteOperation(repository: "App", name: "App", directory: "", command: .xcode(.init(.build)))
-        let run = HostRun(operation: operation, dashboard: dashboard)
-        #expect(run.stopInstructions(for: UUID(), hasDashboardJob: false, local: nil) ==
+        let run = HostRun(operation: operation, client: client)
+        #expect(run.stopInstructions(for: UUID(), hasClientJob: false, local: nil) ==
             "This run started from another Mac. To stop it, use that Mac.")
     }
 
@@ -7638,7 +7726,7 @@ struct HostPairingTests {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let installation = HostInstallation(homeDirectory: root)
-        let id = HostRun.ID(dashboard: UUID(), submission: UUID())
+        let id = HostRun.ID(client: UUID(), submission: UUID())
         let index = LocalRun.file(for: id, in: installation)
         let local = LocalRun(folders: [root], plan: RunPlan(scheme: "App"))
         try local.save(to: index)
@@ -7705,7 +7793,7 @@ struct HostPairingTests {
         #expect(ResultFolderView.ReadFailure(RemoteOperationFailure("Read failed.")) == .unreadable("Read failed."))
     }
 
-    @Test func aRepeatedRunSendsSourceButLeavesDownloadedResultsOnTheDashboard() async throws {
+    @Test func aRepeatedRunSendsSourceButLeavesDownloadedResultsOnTheClient() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         let output = root.appending(path: "XcodeRunnerOutput")
         let job = output.appending(path: UUID().uuidString)
@@ -7735,32 +7823,32 @@ struct HostPairingTests {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         let sources = root.appending(path: "Sources")
         let file = sources.appending(path: "Input.swift")
-        let manager = FileManager.default
-        try manager.createDirectory(at: sources, withIntermediateDirectories: true)
-        defer { try? manager.removeItem(at: root) }
+        let coordinator = FileManager.default
+        try coordinator.createDirectory(at: sources, withIntermediateDirectories: true)
+        defer { try? coordinator.removeItem(at: root) }
         try await git("init", "--quiet", in: root)
         try Data().write(to: file)
         try await git("add", "Sources/Input.swift", in: root)
         let checkout = try await Checkout.containing(root)
 
         do {
-            try manager.setAttributes([.posixPermissions: 0o000], ofItemAtPath: sources.path)
-            defer { try? manager.setAttributes([.posixPermissions: 0o700], ofItemAtPath: sources.path) }
+            try coordinator.setAttributes([.posixPermissions: 0o000], ofItemAtPath: sources.path)
+            defer { try? coordinator.setAttributes([.posixPermissions: 0o700], ofItemAtPath: sources.path) }
             let failure = await #expect(throws: CocoaError.self) { _ = try await checkout.files() }
             #expect(failure?.code == .fileReadNoPermission)
         }
 
-        try manager.removeItem(at: file)
+        try coordinator.removeItem(at: file)
         #expect(try await checkout.files().isEmpty)
-        try manager.removeItem(at: sources)
+        try coordinator.removeItem(at: sources)
         try Data().write(to: sources)
         #expect(try await checkout.files() == ["Sources"])
 
-        try manager.removeItem(at: sources)
+        try coordinator.removeItem(at: sources)
         let replacement = root.appending(path: "New")
-        try manager.createDirectory(at: replacement, withIntermediateDirectories: false)
+        try coordinator.createDirectory(at: replacement, withIntermediateDirectories: false)
         try Data().write(to: replacement.appending(path: "Input.swift"))
-        try manager.createSymbolicLink(atPath: sources.path, withDestinationPath: "New")
+        try coordinator.createSymbolicLink(atPath: sources.path, withDestinationPath: "New")
         #expect(try await checkout.files().sorted() == ["New/Input.swift", "Sources"])
     }
 
@@ -7846,7 +7934,7 @@ struct HostPairingTests {
             #expect(failure?.localizedDescription.contains(diagnostic) == true)
         }
 
-        let pairing = HostPairing(id: UUID(), name: "Manager", key: Data(repeating: 1, count: 32))
+        let pairing = HostPairing(id: UUID(), name: "Coordinator", key: Data(repeating: 1, count: 32))
         let host = PairedMac(pairing: pairing, hostID: UUID())
         let failure = await #expect(throws: RemoteOperationFailure.self) {
             try await RemoteOperationClient.run(
@@ -7930,7 +8018,7 @@ struct HostPairingTests {
         try #require(tar.terminationStatus == 0)
         let results = try Data(contentsOf: archive)
 
-        let pairing = HostPairing(id: UUID(), name: "Manager", key: Data(repeating: 1, count: 32))
+        let pairing = HostPairing(id: UUID(), name: "Coordinator", key: Data(repeating: 1, count: 32))
         let mac = PairedMac(pairing: pairing, hostID: UUID())
         let expectedMode = Mutex(WorkflowOutput.json)
         let activities = RunActivityCounter()
@@ -7998,13 +8086,13 @@ struct HostPairingTests {
         if !connectionClosesAfterResults {
             expectedMode.withLock { $0 = .concise }
             let plan = RunPlan(action: .workflow, source: directory.appending(path: "ci.yml"), event: "push")
-            let dashboard = try pairedDashboard(host: mac)
+            let client = try pairedClient(host: mac)
             let center = NotificationRecorder()
-            let notifications = try center.install(on: dashboard)
+            let notifications = try center.install(on: client)
             await notifications.select(.all)
-            let run = dashboard.dashboardJobs.submit(plan, to: mac, installation: .init(homeDirectory: root), endpoint: { _ in endpoint })
+            let run = client.clientJobs.submit(plan, to: mac, installation: .init(homeDirectory: root), endpoint: { _ in endpoint })
             #expect(run.projectName == nil)
-            #expect(dashboard.runMenu.inProgress.first?.title == "Workflow · ci.yml")
+            #expect(client.runMenu.inProgress.first?.title == "Workflow · ci.yml")
             await run.task?.value
             #expect(run.exitCode == 0)
             #expect(center.posted.map(\.id) == [run.id])
@@ -8013,13 +8101,13 @@ struct HostPairingTests {
             #expect(pending.row.status == (skipped ? "Skipped" : "Success"))
             #expect(RunBrowser.Filter.succeeded.includes(pending) == !skipped)
             #expect(!RunBrowser.Filter.failed.includes(pending))
-            #expect(dashboard.runMenu.icon == .idle && !run.isUnopenedFailure)
+            #expect(client.runMenu.icon == .idle && !run.isUnopenedFailure)
             #expect(run.output.contains("Workflow \(workflowStatus) on Runner"))
         }
     }
 
     @Test(arguments: [true, false])
-    func aDashboardRunsAJobRestrictedToSameRepositoryPullRequests(listed: Bool) async throws {
+    func aClientRunsAJobRestrictedToSameRepositoryPullRequests(listed: Bool) async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let transport = GitHubTestTransport([
@@ -8078,7 +8166,7 @@ struct HostPairingTests {
         assert 'GITHUB_REPOSITORY_ID=' + ('101' if listed else '') in sys.argv
         assert 'GITHUB_REPOSITORY_OWNER_ID=' + ('42' if listed else '') in sys.argv
         if 'XCODE_RUNNER_PLAN' not in os.environ:
-            assert 'XCODE_RUNNER_DASHBOARD_CACHE_NAMESPACE=' + ('101' if listed else '202') in sys.argv
+            assert 'XCODE_RUNNER_CLIENT_CACHE_NAMESPACE=' + ('101' if listed else '202') in sys.argv
         pull_request = event['pull_request']
         for side, branch in [('head', 'feature'), ('base', 'main')]:
             assert pull_request[side].get('repo') == repository, pull_request
@@ -8171,7 +8259,7 @@ struct HostPairingTests {
         await host.management.shutDown()
     }
 
-    @Test func dashboardWorkflowNamesFollowTheReservedSlot() async throws {
+    @Test func clientWorkflowNamesFollowTheReservedSlot() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let (host, _, shown, endpoint, directory) = try await hostAndCheckout(at: root)
@@ -8189,7 +8277,7 @@ struct HostPairingTests {
                   echo "$RUNNER_NAME"
         """.utf8).write(to: directory.appending(path: "ci.yml"))
 
-        let name = "dashboard-xcode-runnerkit-checks-slot-0"
+        let name = "client-xcode-runnerkit-checks-slot-0"
         let registration = try host.installation.runnersRoot().appending(path: "legacy")
         try FileManager.default.createDirectory(at: registration, withIntermediateDirectories: true)
         try JSONEncoder().encode(["agentName": name.uppercased()]).write(to: registration.appending(path: ".runner"))
@@ -8226,13 +8314,13 @@ struct HostPairingTests {
         }
 
         // Without a separate checks pool, the workflow uses the main pool's slot.
-        #expect(try await run("pull_request") == "dashboard-xcode-runnerkit-simulator-slot-0")
+        #expect(try await run("pull_request") == "client-xcode-runnerkit-simulator-slot-0")
         try await host.pool.configureHosted(.init(maximumConcurrentJobs: 1, checkJobs: 2))
         let checks = RunnerWorkload.checks.pool(in: host.pool)
         let occupied = try #require(try await checks.reserveAvailableSlot())
         try await occupied.withDescriptor { _ in
             let concurrentName = try await run("push")
-            #expect(concurrentName == "dashboard-xcode-runnerkit-checks-slot-1")
+            #expect(concurrentName == "client-xcode-runnerkit-checks-slot-1")
         }
         #expect(try await run("push") == name + "-1")
         #expect(try await run("pull_request") == name + "-1")
@@ -8307,7 +8395,7 @@ struct HostPairingTests {
         #expect(malformed?.message.contains("in quotes") == false)
     }
 
-    @Test func workflowUsesTheDashboardRefAndRepositoryFromASubdirectory() async throws {
+    @Test func workflowUsesTheClientRefAndRepositoryFromASubdirectory() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         let directory = root.appending(path: "Sources")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -8395,7 +8483,7 @@ struct HostPairingTests {
     }
 
     @Test(arguments: [false, true])
-    func aDashboardRunsABuildOfItsCheckoutOnARunner(knownRepository: Bool) async throws {
+    func aClientRunsABuildOfItsCheckoutOnARunner(knownRepository: Bool) async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let repository = GitHubRepository(id: 101, fullName: "Owner/Project", isPrivate: false)
@@ -8406,7 +8494,7 @@ struct HostPairingTests {
         await host.refreshPoolStatus()
         guard case .macs(let inventory) = try await HostLink.send(.macs(.listRunners), to: endpoint,
             key: shown.pairing.symmetricKey, identity: shown.id.uuidString) else {
-            Issue.record("The manager did not return its runners.")
+            Issue.record("The coordinator did not return its runners.")
             return
         }
         #expect(inventory.macs.isEmpty)
@@ -8460,7 +8548,7 @@ struct HostPairingTests {
         #expect(Checkout.githubRepository(from: origin) == expected)
     }
 
-    @Test func aDashboardKeepsResultsWhenRunnerCleanupFails() async throws {
+    @Test func aClientKeepsResultsWhenRunnerCleanupFails() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         // A freely chosen storage path can end with the same components as a mounted job disk.
         let installation = HostInstallation(homeDirectory: root.appending(path: "Home"))
@@ -8520,7 +8608,7 @@ struct HostPairingTests {
         #expect(files.fileExists(atPath: output.appending(path: "Job/Results.xcresult/Info.plist").path))
     }
 
-    @Test func dashboardWaiterSurvivesUntilDispatchCanReturnBusy() async throws {
+    @Test func clientWaiterSurvivesUntilDispatchCanReturnBusy() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let activities = RunActivityCounter()
@@ -8544,13 +8632,13 @@ struct HostPairingTests {
     }
 
     @Test(arguments: [false, true])
-    func dashboardWaitersReleaseAcrossMacsWhenTheHoldEnds(silent: Bool) async throws {
+    func clientWaitersReleaseAcrossMacsWhenTheHoldEnds(silent: Bool) async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let timeout = Duration.seconds(8)
-        let managerActivity = RunActivityCounter()
+        let coordinatorActivity = RunActivityCounter()
         let workerActivity = RunActivityCounter()
-        let (host, _, shown, endpoint, _) = try await hostAndCheckout(at: root, operationKeepaliveTimeout: timeout, activities: managerActivity)
+        let (host, _, shown, endpoint, _) = try await hostAndCheckout(at: root, operationKeepaliveTimeout: timeout, activities: coordinatorActivity)
         let logs = host.installation.logsDirectory.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: logs, withIntermediateDirectories: true)
         let worker = managedMac(at: root.appending(path: "Worker"), operationKeepaliveTimeout: timeout, activities: workerActivity)
@@ -8581,11 +8669,11 @@ struct HostPairingTests {
         try await HostLink.exchange(with: endpoint, key: key, identity: identity) { link in
             try await link.send(.operation(.monitorSubmission(submission.id, hold: token)))
             guard case .completed = try await link.receive() else { throw HostLinkError.unexpectedReply }
-            #expect(managerActivity.active == 1 && workerActivity.started == 0)
+            #expect(coordinatorActivity.active == 1 && workerActivity.started == 0)
             try await host.pool.withSlot {
                 try await worker.pool.withSlot {
                     guard case .operation(.busy) = try await dispatch(job) else { throw HostLinkError.unexpectedReply }
-                    #expect(managerActivity.active == 1 && workerActivity.active == 1)
+                    #expect(coordinatorActivity.active == 1 && workerActivity.active == 1)
                     let successorsOnPools = try await [pools[0].enqueue(requestedAt: after), pools[1].enqueue(requestedAt: after)]
                     successors.withLock { $0 = successorsOnPools }
                 }
@@ -8611,7 +8699,7 @@ struct HostPairingTests {
 
         let younger = successors.withLock { $0 }
         try await HostLink.within(.seconds(2)) {
-            try await waitUntil { managerActivity.active == 0 && workerActivity.active == 0 }
+            try await waitUntil { coordinatorActivity.active == 0 && workerActivity.active == 0 }
             for (pool, next) in zip(pools, younger) {
                 try await waitUntil { try await pool.status()?.waitingJobCount == 1 }
                 let entries = try FileManager.default.contentsOfDirectory(atPath: pool.directory.path)
@@ -8691,24 +8779,24 @@ struct HostPairingTests {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let history = RunHistory(root: root)
-        let dashboard = HostPairing(id: UUID(), name: "Dashboard", key: Data())
+        let client = HostPairing(id: UUID(), name: "Client", key: Data())
         let operation = RemoteOperation(repository: "App", name: "App", directory: "", command: .xcode(.init(.test)))
         let key = operation.durationKey
-        let manager = UUID(), peer = UUID()
+        let coordinator = UUID(), peer = UUID()
         let start = Date.now.addingTimeInterval(-600)
         func run(_ index: Int, seconds: Double, runner: UUID? = nil, code: Int32 = 0, skipped: Bool = false, finished: Bool = true) {
-            var run = HostRun(operation: operation, dashboard: dashboard)
+            var run = HostRun(operation: operation, client: client)
             let end = start.addingTimeInterval(Double(index))
             run.startedAt = end.addingTimeInterval(-seconds)
             run.runnerID = runner
             history.begin(run)
-            history.record(.operation(.exited(code, workflowSkipped: skipped)), for: run.id, measuring: (key, manager), at: end)
+            history.record(.operation(.exited(code, workflowSkipped: skipped)), for: run.id, measuring: (key, coordinator), at: end)
             if finished { history.record(.operation(.finished()), for: run.id) }
             else { history.interrupt(run.id) }
         }
         run(0, seconds: 100)
         run(1, seconds: 20)
-        #expect(history.durations.estimates(for: key).seconds[manager] == 60)
+        #expect(history.durations.estimates(for: key).seconds[coordinator] == 60)
         run(2, seconds: 10)
         run(3, seconds: 50)
         run(4, seconds: 30)
@@ -8722,7 +8810,7 @@ struct HostPairingTests {
         let samples = try JSONDecoder().decode([JobDurations.Sample].self, from: Data(contentsOf: file))
         #expect(samples.count == 6)
         let restored = RunHistory(root: root).durations
-        #expect(restored.estimates(for: key).seconds == [manager: 30, peer: 90])
+        #expect(restored.estimates(for: key).seconds == [coordinator: 30, peer: 90])
         #expect(restored.estimates(at: Date.now.addingTimeInterval(30 * 86400)).ratios.isEmpty)
     }
 
@@ -8730,7 +8818,7 @@ struct HostPairingTests {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let host = managedMac(at: root)
-        let manager = host.management.hostID
+        let coordinator = host.management.hostID
         let peer = PairedMac(pairing: HostPairing(id: UUID(), name: "Fast", key: Data()), hostID: UUID())
         let other = UUID()
         let durations = host.operations.history.durations
@@ -8741,27 +8829,27 @@ struct HostPairingTests {
         func add(_ name: String, _ mac: UUID, _ seconds: Double) {
             durations.record(.init(job: job(name), mac: mac, startedAt: now.addingTimeInterval(-seconds), exitedAt: now))
         }
-        add("A", manager, 20)
+        add("A", coordinator, 20)
         add("A", peer.id, 10)
-        add("B", manager, 40)
+        add("B", coordinator, 40)
         #expect(durations.estimates(for: job("B")).seconds[peer.id] == 20)
         add("B", peer.id, 5)
-        add("C", manager, 30)
+        add("C", coordinator, 30)
         add("C", peer.id, 30)
-        add("D", manager, 60)
+        add("D", coordinator, 60)
         add("D", other, 90)
         let old = now.addingTimeInterval(-31 * 86400)
         durations.record(.init(job: job("A"), mac: other, startedAt: old.addingTimeInterval(-500), exitedAt: old))
         let estimates = durations.estimates(for: job("B"))
-        #expect(estimates.ratios == [manager: 1, peer.id: 0.5, other: 1.5])
-        #expect(estimates.seconds == [manager: 40, peer.id: 5, other: 37.5])
+        #expect(estimates.ratios == [coordinator: 1, peer.id: 0.5, other: 1.5])
+        #expect(estimates.seconds == [coordinator: 40, peer.id: 5, other: 37.5])
         let unknown = durations.estimates(for: job("New"))
         #expect(unknown.seconds.isEmpty)
-        #expect(unknown.ordered([nil, peer], manager: manager)[0]?.id == peer.id)
+        #expect(unknown.ordered([nil, peer], coordinator: coordinator)[0]?.id == peer.id)
         let newMac = UUID()
-        #expect(unknown.ordered([nil, peer], manager: newMac)[0] == nil)
-        #expect(unknown.ordered([peer, nil], manager: newMac)[0]?.id == peer.id)
-        #expect(host.operations.archiveOrder(peers: [peer], manager: manager)[0]?.id == peer.id)
+        #expect(unknown.ordered([nil, peer], coordinator: newMac)[0] == nil)
+        #expect(unknown.ordered([peer, nil], coordinator: newMac)[0]?.id == peer.id)
+        #expect(host.operations.archiveOrder(peers: [peer], coordinator: coordinator)[0]?.id == peer.id)
         await host.operations.history.flush()
     }
 
@@ -8818,12 +8906,12 @@ struct HostPairingTests {
         defer { try? FileManager.default.removeItem(at: root) }
         let history = RunHistory(root: root)
         try FileManager.default.createDirectory(at: root.appending(path: "JobDurations.json"), withIntermediateDirectories: true)
-        let dashboard = HostPairing(id: UUID(), name: "Dashboard", key: Data())
-        let manager = UUID(), runner = UUID()
+        let client = HostPairing(id: UUID(), name: "Client", key: Data())
+        let coordinator = UUID(), runner = UUID()
         let operation = RemoteOperation(repository: "App", name: "App", directory: "", command: .xcode(.init(.build)))
-        var run = HostRun(operation: operation, dashboard: dashboard)
+        var run = HostRun(operation: operation, client: client)
         run.startedAt = Date.now.addingTimeInterval(-60)
-        let send = history.trackingDispatch(run, tracksQueue: true, measuring: (operation.durationKey, manager)) { _ in }
+        let send = history.trackingDispatch(run, tracksQueue: true, measuring: (operation.durationKey, coordinator)) { _ in }
         try await send(.operation(.accepted(checkoutDirectory: "", outputDirectory: "", runner: "Peer")), runner)
         try await send(.operation(.exited(0)), nil)
         #expect(history.durations.estimates(for: operation.durationKey).seconds.isEmpty)
@@ -8838,11 +8926,11 @@ struct HostPairingTests {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        let dashboard = HostPairing(id: UUID(), name: "Laptop", key: Data())
+        let client = HostPairing(id: UUID(), name: "Laptop", key: Data())
         let operation = RemoteOperation(repository: "App", name: "App", directory: "", command: .xcode(.init(.build)))
         let now = Date.now
         var records = (0...200).map { index in
-            HostRun(operation: operation, dashboard: dashboard, requestedAt: now.addingTimeInterval(-Double(index + 1)))
+            HostRun(operation: operation, client: client, requestedAt: now.addingTimeInterval(-Double(index + 1)))
         }
         for index in 0..<200 {
             records[index].finishedAt = records[index].requestedAt
@@ -8860,11 +8948,11 @@ struct HostPairingTests {
     @Test func aLostFinalMessageLeavesTheTransferInterrupted() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
-        let dashboard = HostPairing(id: UUID(), name: "Laptop", key: Data())
+        let client = HostPairing(id: UUID(), name: "Laptop", key: Data())
         let operation = RemoteOperation(repository: "App", name: "App", directory: "", command: .xcode(.init(.build)))
-        let run = HostRun(operation: operation, dashboard: dashboard)
-        let manager = managedMac(at: root)
-        let history = RunHistory(root: root, audit: SubmissionAudit(host: manager))
+        let run = HostRun(operation: operation, client: client)
+        let coordinator = managedMac(at: root)
+        let history = RunHistory(root: root, audit: SubmissionAudit(host: coordinator))
         let send = history.tracking(run) { reply in
             if case .operation(.finished) = reply { throw HostLinkError.timedOut }
         }
@@ -8873,25 +8961,25 @@ struct HostPairingTests {
         history.interrupt(run.id)
         let recorded = try #require(await history.report().runs.first)
         #expect(recorded.state == .interrupted && recorded.exitCode == 0)
-        guard case .audit(let page) = await manager.answerAudit(.list(.init(submissionID: run.id.submission.uuidString))) else {
+        guard case .audit(let page) = await coordinator.answerAudit(.list(.init(submissionID: run.id.submission.uuidString))) else {
             throw HostLinkError.unexpectedReply
         }
         #expect(page.events.first?.outcome == "interrupted")
         #expect(page.events.first?.details["stage"] == "results")
         #expect(page.events.contains { $0.event == "submission.exit" && $0.details["exitCode"] == "0" })
-        await manager.audit.flush()
+        await coordinator.audit.flush()
     }
 
     @Test func aRetriedSubmissionReplacesTheInterruptedTransferInHistory() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
-        let dashboard = HostPairing(id: UUID(), name: "Laptop", key: Data())
+        let client = HostPairing(id: UUID(), name: "Laptop", key: Data())
         let submitted = Date.now.addingTimeInterval(-60)
         let operation = RemoteOperation(repository: "Project", name: "Project", directory: "", command: .xcode(.init(.test)),
                                         submission: .init(id: UUID(), requestedAt: submitted))
-        let run = HostRun(operation: operation, dashboard: dashboard)
-        let manager = managedMac(at: root)
-        let history = RunHistory(root: root, audit: SubmissionAudit(host: manager))
+        let run = HostRun(operation: operation, client: client)
+        let coordinator = managedMac(at: root)
+        let history = RunHistory(root: root, audit: SubmissionAudit(host: coordinator))
         let probe = history.trackingDispatch(run, tracksQueue: false) { _ in }
         try await probe(.operation(.busy), nil)
         #expect(await history.report().runs.isEmpty)
@@ -8902,21 +8990,21 @@ struct HostPairingTests {
         try await send(.operation(.accepted(checkoutDirectory: "", outputDirectory: "", runner: "A")), runnerID)
         #expect(await history.report().runs.first?.runnerID == runnerID)
         history.interrupt(run.id)
-        history.begin(HostRun(operation: operation, dashboard: dashboard))
+        history.begin(HostRun(operation: operation, client: client))
         history.record(.operation(.accepted(checkoutDirectory: "", outputDirectory: "", runner: "B")), for: run.id)
         history.record(.operation(.exited(0)), for: run.id)
         history.record(.operation(.finished()), for: run.id)
         var earlier = operation
         earlier.submission = .init(id: UUID(), requestedAt: submitted.addingTimeInterval(-30))
-        history.begin(HostRun(operation: earlier, dashboard: dashboard))
+        history.begin(HostRun(operation: earlier, client: client))
         await history.flush()
         let report = await RunHistory(root: root).report()
         #expect(report.runs.map(\.state) == [.succeeded, .interrupted])
         #expect(report.runs.first?.runner == "B")
         #expect(report.runs.first?.runnerID == nil)
         #expect(report.runs.first?.requestedAt == submitted)
-        let query = AuditQuery(actor: dashboard.id.uuidString, submissionID: run.id.submission.uuidString)
-        guard case .audit(let page) = await manager.answerAudit(.list(query)) else { throw HostLinkError.unexpectedReply }
+        let query = AuditQuery(actor: client.id.uuidString, submissionID: run.id.submission.uuidString)
+        guard case .audit(let page) = await coordinator.answerAudit(.list(query)) else { throw HostLinkError.unexpectedReply }
         let trace = AuditTrace(events: page.events.reversed(), gaps: page.coverage.gaps)
         #expect(trace.attempts.count == 3 && trace.summary.outcome == "succeeded")
         var tied = trace.events
@@ -8934,7 +9022,7 @@ struct HostPairingTests {
         }
         #expect(AuditTrace(events: reset.reversed(), gaps: []).summary.outcome == "succeeded")
         #expect(trace.events.filter { $0.event == "submission.finished" }.map(\.outcome) == ["failed", "interrupted", "succeeded"])
-        await manager.audit.flush()
+        await coordinator.audit.flush()
     }
 
     @Test func aFailedAcceptanceReplyLeavesTheHeldSubmissionRetryable() async throws {
@@ -8997,12 +9085,12 @@ struct HostPairingTests {
         await host.management.shutDown()
     }
 
-    @Test func aDashboardReleasesItsWaiterWhenDiscoveryKeepsFailing() async throws {
+    @Test func aClientReleasesItsWaiterWhenDiscoveryKeepsFailing() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
-        let dashboardActivity = RunActivityCounter()
-        let managerActivity = RunActivityCounter()
-        let (host, _, shown, endpoint, directory) = try await hostAndCheckout(at: root, activities: managerActivity)
+        let clientActivity = RunActivityCounter()
+        let coordinatorActivity = RunActivityCounter()
+        let (host, _, shown, endpoint, directory) = try await hostAndCheckout(at: root, activities: coordinatorActivity)
         try await host.pool.configure(maximumConcurrentJobs: 1)
         let checkout = try await Checkout.containing(directory)
         let attempts = Mutex(0)
@@ -9010,14 +9098,14 @@ struct HostPairingTests {
             try await RemoteOperationClient.run(
                 ["build"], in: checkout, host: shown, outputDirectory: root.appending(path: "Output"),
                 endpoint: { _ in
-                    #expect(dashboardActivity.active == 1)
+                    #expect(clientActivity.active == 1)
                     if try await host.pool.status()?.waitingJobCount == 1 {
-                        #expect(managerActivity.active == 1)
+                        #expect(coordinatorActivity.active == 1)
                         attempts.withLock { $0 += 1 }
                         throw failure
                     }
                     return endpoint
-                }, dispatchRetryTimeout: .milliseconds(1500), beginActivity: dashboardActivity.begin
+                }, dispatchRetryTimeout: .milliseconds(1500), beginActivity: clientActivity.begin
             ) { _ in }
         }
         try await host.pool.withSlot {
@@ -9027,9 +9115,9 @@ struct HostPairingTests {
                 }
                 #expect(error?.localizedDescription == "Could not reach a runner to continue waiting for an execution slot.")
                 #expect(attempts.withLock { $0 } >= 2)
-                #expect(dashboardActivity.started == 1 && dashboardActivity.active == 0)
+                #expect(clientActivity.started == 1 && clientActivity.active == 0)
                 try await waitUntil { try await host.pool.status()?.waitingJobCount == 0 }
-                try await waitUntil { managerActivity.active == 0 }
+                try await waitUntil { coordinatorActivity.active == 0 }
 
                 await #expect(throws: HostLinkError.localNetworkDenied) { try await submit(failingWith: .localNetworkDenied) }
                 try await waitUntil { try await host.pool.status()?.waitingJobCount == 0 }
@@ -9042,7 +9130,7 @@ struct HostPairingTests {
 
     @Test(arguments: [SelectionResult.busy, .dispatchLost, .holdLost, .dispatchInProgress])
     func dispatchAndHoldFailuresDuringRunnerSelection(result expected: SelectionResult) async throws {
-        let pairing = HostPairing(id: UUID(), name: "Manager", key: Data(repeating: 1, count: 32))
+        let pairing = HostPairing(id: UUID(), name: "Coordinator", key: Data(repeating: 1, count: 32))
         let mac = PairedMac(pairing: pairing, hostID: UUID())
         let submission = RemoteOperation.Submission(id: UUID(), requestedAt: Date())
         let selecting = AsyncStream<Void>.makeStream()
@@ -9063,7 +9151,7 @@ struct HostPairingTests {
                     for await _ in selecting.stream { break }
                     try await reply(.refused("The hold expired."))
                 } else {
-                    // Like a manager, keep the hold for as long as the test takes.
+                    // Like a coordinator, keep the hold for as long as the test takes.
                     while case .operation(.keepalive) = try await next() {}
                 }
             case .operation(.dispatch):
@@ -9105,8 +9193,8 @@ struct HostPairingTests {
         }
     }
 
-    private func admission(_ operation: RemoteOperation, on manager: PairedMac, at endpoint: NWEndpoint) async throws -> RemoteOperationEvent {
-        try await HostLink.exchange(with: endpoint, key: manager.pairing.symmetricKey, identity: manager.id.uuidString) { link in
+    private func admission(_ operation: RemoteOperation, on coordinator: PairedMac, at endpoint: NWEndpoint) async throws -> RemoteOperationEvent {
+        try await HostLink.exchange(with: endpoint, key: coordinator.pairing.symmetricKey, identity: coordinator.id.uuidString) { link in
             try await link.send(.operation(.dispatch(operation, allowRuntimeDownload: false)))
             guard case .operation(.dispatching) = try await link.receive(),
                   case .operation(let event) = try await link.receive() else { throw HostLinkError.unexpectedReply }
@@ -9258,19 +9346,19 @@ struct HostPairingTests {
         let fast = try #require(page.events.first { $0.mac == paired.id.uuidString })
         #expect(fast.details["rank"] == "0" && fast.details["basis"] == "measured")
         #expect(fast.reason == (full ? "busy" : "selected"))
-        #expect(page.events.contains { $0.reason == "selected" && $0.mac == (full ? "manager" : paired.id.uuidString) })
+        #expect(page.events.contains { $0.reason == "selected" && $0.mac == (full ? "coordinator" : paired.id.uuidString) })
         await host.audit.flush()
     }
 
-    @Test func aManagerDispatchesAnUncommittedCheckoutToItsNextAvailableRunner() async throws {
+    @Test func aCoordinatorDispatchesAnUncommittedCheckoutToItsNextAvailableRunner() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let repository = GitHubRepository(id: 101, fullName: "Owner/Project", isPrivate: false)
-        let managerActivity = RunActivityCounter()
+        let coordinatorActivity = RunActivityCounter()
         let workerActivity = RunActivityCounter()
-        let dashboardActivity = RunActivityCounter()
+        let clientActivity = RunActivityCounter()
         let (host, storage, shown, endpoint, directory) = try await hostAndCheckout(at: root, githubRepository: repository,
-                                                                                  activities: managerActivity)
+                                                                                  activities: coordinatorActivity)
         let logs = host.installation.logsDirectory.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: logs, withIntermediateDirectories: true)
         let worker = managedMac(named: "Runner", at: root.appending(path: "Runner"), operationTool: try operationTool(at: root),
@@ -9285,8 +9373,8 @@ struct HostPairingTests {
 
         let checkout = try await Checkout.containing(directory.appending(path: "App/Empty"))
         let output = root.appending(path: "Output")
-        #expect(managerActivity.started == 0 && workerActivity.started == 0)
-        // Rotate through both idle Macs and back to the manager.
+        #expect(coordinatorActivity.started == 0 && workerActivity.started == 0)
+        // Rotate through both idle Macs and back to the coordinator.
         for (index, expected) in [storage, workerStorage, storage].enumerated() {
             let log = Output()
             _ = try await RemoteOperationClient.run(
@@ -9296,7 +9384,7 @@ struct HostPairingTests {
             #expect(log.text.contains("runner storage: \(expected.directory.path(percentEncoded: false))"))
             try await waitUntil { try await host.pool.status()?.activeJobCount == 0 }
             try await waitUntil { try await worker.pool.status()?.activeJobCount == 0 }
-            try await waitUntil { managerActivity.active == 0 && workerActivity.active == 0 }
+            try await waitUntil { coordinatorActivity.active == 0 && workerActivity.active == 0 }
         }
 
         let received = Output()
@@ -9319,35 +9407,35 @@ struct HostPairingTests {
                         try await Task.sleep(for: .seconds(6))
                         #expect(try await host.pool.status()?.waitingJobCount == 1)
                         #expect(try await worker.pool.status()?.waitingJobCount == 1)
-                        #expect(dashboardActivity.active == 1 && managerActivity.active == 1 && workerActivity.active == 1)
+                        #expect(clientActivity.active == 1 && coordinatorActivity.active == 1 && workerActivity.active == 1)
                         occupied.cancel()
                         _ = await occupied.result
                     }
                     return endpoint
-                }, beginActivity: dashboardActivity.begin, resultStage: { _ in
-                    #expect(dashboardActivity.active == 1 && managerActivity.active == 1 && workerActivity.active == 1)
+                }, beginActivity: clientActivity.begin, resultStage: { _ in
+                    #expect(clientActivity.active == 1 && coordinatorActivity.active == 1 && workerActivity.active == 1)
                 }, progress: { progress.append(Data("\($0)\n".utf8)) }, output: { received.append($0) }
             )
             #expect(result == 3)
-            #expect(dashboardActivity.started == 1 && dashboardActivity.active == 0)
+            #expect(clientActivity.started == 1 && clientActivity.active == 0)
             #expect(discoveryInterrupted.withLock { $0 })
             #expect(try await host.pool.status()?.waitingJobCount == 0)
             #expect(try await worker.pool.status()?.waitingJobCount == 0)
         }
-        try await waitUntil { managerActivity.active == 0 && workerActivity.active == 0 }
-        let submissions = managerActivity.started
-        let viewer = PairedMacs(store: MemorySecretStore(), name: "Viewer", role: .dashboard, browses: false)
+        try await waitUntil { coordinatorActivity.active == 0 && workerActivity.active == 0 }
+        let submissions = coordinatorActivity.started
+        let viewer = PairedMacs(store: MemorySecretStore(), name: "Viewer", role: .client, browses: false)
         let shared = try await pair(viewer, with: host.management)
         try await waitUntil { host.management.ports[shared.id] != nil }
         await viewer.checkStatus(of: shared.id, at: try local(host.management.ports[shared.id]))
-        guard case .runs(let report) = try await viewer.dashboardReply(.runs, from: shared) else {
+        guard case .runs(let report) = try await viewer.clientReply(.runs, from: shared) else {
             throw HostLinkError.unexpectedReply
         }
-        #expect(managerActivity.started == submissions)
+        #expect(coordinatorActivity.started == submissions)
         #expect(report.runs.map(\.runner) == ["Runner", "Managed", "Runner", "Managed"])
         #expect(report.runs.map(\.runnerID) == [paired.id, nil, paired.id, nil])
         #expect(report.runs.allSatisfy {
-            $0.dashboard == "Dashboard" && $0.state == .failed && $0.exitCode == 3 && $0.startedAt != nil && $0.finishedAt != nil
+            $0.client == "Client" && $0.state == .failed && $0.exitCode == 3 && $0.startedAt != nil && $0.finishedAt != nil
         })
         #expect(report.runs.first?.target == "App")
         #expect(report.runs.allSatisfy { $0.compilationCache == .init(hits: 243, cacheableTasks: 268) })
@@ -9374,7 +9462,7 @@ struct HostPairingTests {
         #expect(try String(contentsOf: output.appending(path: "Job/Results.xcresult/Info.plist"), encoding: .utf8) == "the results\n")
         try await waitUntil { try await worker.pool.status()?.activeJobCount == 0 }
 
-        // The manager can reserve a slot, but its runner volume is no longer mounted.
+        // The coordinator can reserve a slot, but its runner volume is no longer mounted.
         try FileManager.default.removeItem(at: storage.directory)
         let rerouted = Output()
         let nextStatus = try await RemoteOperationClient.run(
@@ -9389,12 +9477,12 @@ struct HostPairingTests {
         let test = Task {
             try await RemoteOperationClient.run(
                 ["test"], in: checkout, host: shown, outputDirectory: output, endpoint: { _ in endpoint },
-                beginActivity: dashboardActivity.begin
+                beginActivity: clientActivity.begin
             ) { testing.append($0) }
         }
         defer { test.cancel() }
         try await waitUntil { testing.text.contains("started\n") }
-        guard case .runs(let live) = try await viewer.dashboardReply(.runs, from: shared) else {
+        guard case .runs(let live) = try await viewer.clientReply(.runs, from: shared) else {
             throw HostLinkError.unexpectedReply
         }
         let running = try #require(live.runs.first { $0.state == .running })
@@ -9402,12 +9490,12 @@ struct HostPairingTests {
         // The CLI keeps a quiet job alive beyond the connection's silence deadline.
         try await Task.sleep(for: .seconds(11))
         #expect(try await worker.pool.status()?.activeJobCount == 1)
-        #expect(dashboardActivity.active == 1 && managerActivity.active == 1 && workerActivity.active == 1)
+        #expect(clientActivity.active == 1 && coordinatorActivity.active == 1 && workerActivity.active == 1)
         test.cancel()
         await #expect(throws: (any Error).self) { try await test.value }
-        #expect(dashboardActivity.started == 2 && dashboardActivity.active == 0)
+        #expect(clientActivity.started == 2 && clientActivity.active == 0)
         try await waitUntil { try await worker.pool.status()?.activeJobCount == 0 }
-        try await waitUntil { managerActivity.active == 0 && workerActivity.active == 0 }
+        try await waitUntil { coordinatorActivity.active == 0 && workerActivity.active == 0 }
         #expect(remoteFolders(in: workerStorage).isEmpty)
 
         await worker.management.shutDown()
@@ -9415,7 +9503,7 @@ struct HostPairingTests {
         await host.management.shutDown()
     }
 
-    @Test func aDashboardReportsAnInvalidResultBundle() async throws {
+    @Test func aClientReportsAnInvalidResultBundle() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let (host, _, shown, endpoint, directory) = try await hostAndCheckout(at: root)
@@ -9436,10 +9524,10 @@ struct HostPairingTests {
         try await host.pool.configure(maximumConcurrentJobs: 1)
         let source = directory.appending(path: "Package.swift")
         try Data().write(to: source)
-        let dashboard = try pairedDashboard(host: shown)
-        let jobs = dashboard.dashboardJobs
+        let client = try pairedClient(host: shown)
+        let jobs = client.clientJobs
         let center = NotificationRecorder()
-        let notifications = try center.install(on: dashboard)
+        let notifications = try center.install(on: client)
         await notifications.select(.failures)
         let job = jobs.submit(RunPlan(source: source, scheme: "App"), to: shown,
                               installation: .init(homeDirectory: root), endpoint: { _ in endpoint })
@@ -9449,7 +9537,7 @@ struct HostPairingTests {
         #expect(previous.state == .succeeded)
         let measurements = host.installation.hostRoot.appending(path: "JobDurations.json")
         let records = try JSONDecoder().decode([JobDurations.Sample].self, from: Data(contentsOf: measurements))
-        // The first run used .start. Only the manager-selected build contributes a measurement.
+        // The first run used .start. Only the coordinator-selected build contributes a measurement.
         #expect(records.count == 1)
         #expect(records.first?.mac == host.management.hostID)
         #expect(records.first?.startedAt == previous.startedAt)
@@ -9466,8 +9554,8 @@ struct HostPairingTests {
         #expect(issue.contains("InfoAlias"))
         #expect(center.posted.map(\.id) == [job.id])
         #expect(center.posted.first?.body == "Succeeded, but there was a problem with its results.")
-        #expect(job.isUnopenedFailure && dashboard.runMenu.icon == .failure)
-        #expect(dashboard.runMenu.failures.first?.status == "Could not complete run")
+        #expect(job.isUnopenedFailure && client.runMenu.icon == .failure)
+        #expect(client.runMenu.failures.first?.status == "Could not complete run")
         let browser = RunBrowser()
         browser.showSubmission(.mac(job.id))
         browser.show(report, selectionAtRequest: browser.selection)
@@ -9480,7 +9568,7 @@ struct HostPairingTests {
         #expect(item.row.status == "Success")
         #expect(item.row.issue == issue && item.row.isUnopenedFailure)
         job.isDetailVisible = true
-        #expect(dashboard.runMenu.icon == .idle)
+        #expect(client.runMenu.icon == .idle)
         #expect(item.row.status == "Success")
         #expect(item.row.issue == issue && !item.row.isUnopenedFailure)
         await host.management.shutDown()
@@ -9608,7 +9696,7 @@ struct HostPairingTests {
             await host.refreshPoolStatus()
             guard case .macs(let inventory) = try await HostLink.send(.macs(.listRunners), to: endpoint,
                 key: shown.pairing.symmetricKey, identity: shown.id.uuidString) else {
-                Issue.record("The manager did not return its runners.")
+                Issue.record("The coordinator did not return its runners.")
                 return
             }
             let runner = try #require(inventory.runnerMacs.first)
@@ -9622,7 +9710,7 @@ struct HostPairingTests {
         await host.management.shutDown()
     }
 
-    @Test func aRunnerStopsAnOperationWhenTheDashboardLeaves() async throws {
+    @Test func aRunnerStopsAnOperationWhenTheClientLeaves() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let activities = RunActivityCounter()
@@ -9670,9 +9758,9 @@ struct HostPairingTests {
     @Test func aForwardedOperationSurvivesBriefSilenceAndStopsWhenKeepalivesExpire() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
-        let managerActivity = RunActivityCounter()
+        let coordinatorActivity = RunActivityCounter()
         let workerActivity = RunActivityCounter()
-        let (host, _, shown, endpoint, _) = try await hostAndCheckout(at: root, activities: managerActivity)
+        let (host, _, shown, endpoint, _) = try await hostAndCheckout(at: root, activities: coordinatorActivity)
         let worker = managedMac(named: "Runner", at: root.appending(path: "Runner"), operationTool: try operationTool(at: root),
                                 operationKeepaliveTimeout: .seconds(8), activities: workerActivity)
         let storage = try worker.installation.initializeStorage()
@@ -9691,7 +9779,7 @@ struct HostPairingTests {
         let detachedPID = worker.installation.hostRoot.appending(path: "detached-pid")
         try await RemoteOperationClient.exchange(.dispatch(operation, allowRuntimeDownload: false), with: shown, at: endpoint) { accepted, link in
             guard case .operation(.accepted(_, _, "Runner")) = accepted else { throw HostLinkError.unexpectedReply }
-            #expect(managerActivity.active == 1 && workerActivity.active == 1)
+            #expect(coordinatorActivity.active == 1 && workerActivity.active == 1)
             // An empty tar archive is enough for the fixture tool.
             try await link.send(.operation(.files(Data(repeating: 0, count: 1024))))
             try await link.send(.operation(.filesEnd))
@@ -9712,7 +9800,7 @@ struct HostPairingTests {
 
             // Leave the socket open but stop sending keepalives.
             let failure = try await HostLink.within(.seconds(12), link.receive)
-            guard case .refused("Lost contact with the dashboard.") = failure else {
+            guard case .refused("Lost contact with the paired Mac.") = failure else {
                 throw HostLinkError.unexpectedReply
             }
             try await HostLink.within(.seconds(5)) {
@@ -9720,7 +9808,7 @@ struct HostPairingTests {
                 try await waitUntil { kill(pid, 0) == -1 && errno == ESRCH }
             }
         }
-        try await waitUntil { managerActivity.active == 0 && workerActivity.active == 0 }
+        try await waitUntil { coordinatorActivity.active == 0 && workerActivity.active == 0 }
         #expect(remoteFolders(in: storage).isEmpty)
         #expect(!worker.management.stopManagementConsequence.contains("will stop"))
         await worker.operations.timeline.flush()
@@ -9812,17 +9900,17 @@ struct HostPairingTests {
     @Test func aMacWhoseVersionIsNotReadSaysWhichOneToUpdate() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
-        let managerStore = MemorySecretStore()
+        let coordinatorStore = MemorySecretStore()
         let managed = managedMac(at: root)
         let management = managed.management
-        let macs = PairedMacs(store: managerStore, name: "Manager", role: .manager, browses: false)
+        let macs = PairedMacs(store: coordinatorStore, name: "Coordinator", role: .coordinator, browses: false)
         let mac = try await pair(macs, with: management)
         try await waitUntil { management.managementPort != nil }
         let endpoint = try local(management.managementPort)
 
-        let beforeUpdate = managerStore.read()
+        let beforeUpdate = coordinatorStore.read()
         let updated = PairedMacs(
-            store: managerStore, name: "Manager", role: .manager, browses: false, version: HostLink.version + 1
+            store: coordinatorStore, name: "Coordinator", role: .coordinator, browses: false, version: HostLink.version + 1
         )
         await updated.checkStatus(of: mac.id, at: endpoint)
         #expect(updated.status(of: mac.id) == .incompatible(.older))
@@ -9830,7 +9918,7 @@ struct HostPairingTests {
         #expect(updated.settings[mac.id]?.report == nil)
 
         let outdated = PairedMacs(
-            store: managerStore, name: "Manager", role: .manager, browses: false, version: HostLink.version - 1
+            store: coordinatorStore, name: "Coordinator", role: .coordinator, browses: false, version: HostLink.version - 1
         )
         await outdated.checkStatus(of: mac.id, at: endpoint)
         #expect(outdated.status(of: mac.id) == .incompatible(.newer))
@@ -9839,9 +9927,9 @@ struct HostPairingTests {
         let window = serviceWindow(managed, pane: .mac)
         #expect(window.issues.first?.contains("Update") == true)
         #expect(window.panes?.mac.isOnline == true && window.panes?.mac.canChooseFiles == true)
-        #expect(managerStore.read() == beforeUpdate && management.dashboardGrant == nil)
+        #expect(coordinatorStore.read() == beforeUpdate && management.clientGrant == nil)
 
-        // The pairing is kept, so the Macs connect again once the manager is updated.
+        // The pairing is kept, so the Macs connect again once the coordinator is updated.
         await macs.checkStatus(of: mac.id, at: endpoint)
         #expect(macs.status(of: mac.id) == .online)
         #expect(management.versionMismatches.isEmpty)
@@ -9856,13 +9944,13 @@ struct HostPairingTests {
         // A Mac that waits refuses a Mac of such a version that asks without having listed it.
         let other = HostManagement(store: MemorySecretStore(), name: "Other", advertises: false)
         let waiting = try await waitToPair(other)
-        await #expect(throws: HostLinkError.refused("Other runs a newer version of XcodeHomeRunner. Update Manager to pair.")) {
+        await #expect(throws: HostLinkError.refused("Other runs a newer version of XcodeHomeRunner. Update Coordinator to pair.")) {
             try await outdated.pair(at: waiting)
         }
-        await #expect(throws: HostLinkError.refused("Manager runs a newer version of XcodeHomeRunner. Update Other to pair.")) {
+        await #expect(throws: HostLinkError.refused("Coordinator runs a newer version of XcodeHomeRunner. Update Other to pair.")) {
             try await updated.pair(at: waiting)
         }
-        #expect(other.manager == nil)
+        #expect(other.coordinator == nil)
         await other.shutDown()
 
         await management.shutDown()
@@ -9873,16 +9961,16 @@ struct HostPairingTests {
 
     @Test func aMacRefusesAPairingRequestForAnotherRole() async throws {
         let management = HostManagement(store: MemorySecretStore(), name: "Managed", advertises: false)
-        let manager = PairedMacs(store: MemorySecretStore(), name: "Manager", role: .manager, browses: false)
-        let endpoint = try await waitToPair(management, as: .dashboard)
+        let coordinator = PairedMacs(store: MemorySecretStore(), name: "Coordinator", role: .coordinator, browses: false)
+        let endpoint = try await waitToPair(management, as: .client)
 
-        await #expect(throws: HostLinkError.refused("Managed is waiting for a dashboard. A manager can’t pair with it right now.")) {
-            try await manager.pair(at: endpoint)
+        await #expect(throws: HostLinkError.refused("Managed is waiting for an Admin or Developer pairing.")) {
+            try await coordinator.pair(at: endpoint)
         }
-        #expect(management.manager == nil)
-        #expect(management.dashboards.isEmpty)
-        // The person opened the Mac to dashboards, so it keeps waiting for one.
-        #expect(management.pairingWindow?.role == .dashboard)
+        #expect(management.coordinator == nil)
+        #expect(management.clients.isEmpty)
+        // The person opened the Mac to clients, so it keeps waiting for one.
+        #expect(management.pairingWindow?.role == .client)
         #expect(management.pairingWindow?.request == nil)
 
         await management.shutDown()
@@ -9891,7 +9979,7 @@ struct HostPairingTests {
     @Test func removalReportsAMacThatCouldNotForgetThePairing() async throws {
         let managedStore = MemorySecretStore()
         let management = HostManagement(store: managedStore, name: "Managed", advertises: false)
-        let macs = PairedMacs(store: MemorySecretStore(), name: "Manager", role: .manager, browses: false)
+        let macs = PairedMacs(store: MemorySecretStore(), name: "Coordinator", role: .coordinator, browses: false)
         let mac = try await pair(macs, with: management)
         try await waitUntil { management.managementPort != nil }
         await macs.checkStatus(of: mac.id, at: try local(management.managementPort))
@@ -9909,11 +9997,11 @@ struct HostPairingTests {
         #expect(macs.message?.contains("Managed could not remove the pairing") == true)
         window.pane = .settings(.general)
         macs.reload()
-        #expect(window.noticePairing.removalNotice?.contains("In General on Managed, turn on Manager and choose Stop Management.") == true)
+        #expect(window.noticePairing.removalNotice?.contains("In General on Managed, turn on Coordinator and choose Stop Management.") == true)
         window.noticePairing.dismissRemovalNotice()
         #expect(window.noticePairing.removalNotice == nil)
         #expect(macs.message?.contains("Managed could not remove the pairing") == true)
-        #expect(management.manager?.id == mac.id)
+        #expect(management.coordinator?.id == mac.id)
 
         await management.shutDown()
         await macs.shutDown()
@@ -9921,7 +10009,7 @@ struct HostPairingTests {
 
     @Test func refusingAPairingRequestStopsWaitingToPair() async throws {
         let management = HostManagement(store: MemorySecretStore(), name: "Managed", advertises: false)
-        let macs = PairedMacs(store: MemorySecretStore(), name: "Manager", role: .manager, browses: false)
+        let macs = PairedMacs(store: MemorySecretStore(), name: "Coordinator", role: .coordinator, browses: false)
         let endpoint = try await waitToPair(management)
         let pairing = Task { try await macs.pair(at: endpoint) }
         try await waitUntil { management.pairingWindow?.request?.code != nil }
@@ -9929,29 +10017,29 @@ struct HostPairingTests {
         management.refusePairing()
         await #expect(throws: HostLinkError.refused("Managed did not allow the pairing.")) { try await pairing.value }
         #expect(management.pairingWindow == nil)
-        #expect(management.pairingMessage(for: .manager) == "You did not allow Manager to manage this Mac.")
-        #expect(management.pairingMessage(for: .dashboard) == nil)
-        #expect(management.manager == nil)
+        #expect(management.pairingMessage(for: .coordinator) == "You did not allow Coordinator to manage this Mac.")
+        #expect(management.pairingMessage(for: .client) == nil)
+        #expect(management.coordinator == nil)
         #expect(macs.macs.isEmpty)
 
         await management.shutDown()
     }
 
-    @Test func aManagerThatLeavesAfterConfirmingStopsPairing() async throws {
+    @Test func aCoordinatorThatLeavesAfterConfirmingStopsPairing() async throws {
         let management = HostManagement(store: MemorySecretStore(), name: "Managed", advertises: false)
-        let macs = PairedMacs(store: MemorySecretStore(), name: "Manager", role: .manager, browses: false)
+        let macs = PairedMacs(store: MemorySecretStore(), name: "Coordinator", role: .coordinator, browses: false)
         let endpoint = try await waitToPair(management)
         let pairing = Task { try await macs.pair(at: endpoint) }
         try await waitUntil { macs.codeConfirmation != nil && management.pairingWindow?.request?.code != nil }
         macs.confirmCode()
-        // Lets the confirmation arrive before the manager leaves.
+        // Lets the confirmation arrive before the coordinator leaves.
         try await Task.sleep(for: .milliseconds(200))
 
         pairing.cancel()
         try await waitUntil { management.pairingWindow == nil }
-        #expect(management.pairingMessage == "Pairing stopped because Manager did not finish pairing.")
+        #expect(management.pairingMessage == "Pairing stopped because Coordinator did not finish pairing.")
         management.allowPairing()
-        #expect(management.manager == nil)
+        #expect(management.coordinator == nil)
 
         await management.shutDown()
     }
@@ -9978,7 +10066,7 @@ struct HostPairingTests {
 
     @Test func aMacTakesOnePairingRequestAtATime() async throws {
         let management = HostManagement(store: MemorySecretStore(), name: "Managed", advertises: false)
-        let macs = PairedMacs(store: MemorySecretStore(), name: "Manager", role: .manager, browses: false)
+        let macs = PairedMacs(store: MemorySecretStore(), name: "Coordinator", role: .coordinator, browses: false)
         let endpoint = try await waitToPair(management)
         let first = pairingConnection(to: endpoint)
         try await first.send(beginPairing("First"))
@@ -9990,8 +10078,8 @@ struct HostPairingTests {
         await management.shutDown()
     }
 
-    @Test func theManagerPairsOnlyAfterThePersonConfirmsTheCode() async throws {
-        let macs = PairedMacs(store: MemorySecretStore(), name: "Manager", role: .manager, browses: false)
+    @Test func theCoordinatorPairsOnlyAfterThePersonConfirmsTheCode() async throws {
+        let macs = PairedMacs(store: MemorySecretStore(), name: "Coordinator", role: .coordinator, browses: false)
         // Someone who answers in place of the Mac can prove the key it agreed, and says it paired right away.
         let tls = try HostLink.serverTLS()
         let impostor = try NetworkListener { tls }
@@ -10003,7 +10091,7 @@ struct HostPairingTests {
         let serving = Task {
             try await impostor.run { connection in
                 let messages = HostLink.Messages<PairingReply, PairingRequest>(connection: connection, limit: HostLink.pairingMessageLimit)
-                guard case .begin(let publicKey, _, let pairingID, let requesterName, let role, let version)
+                guard case .begin(let publicKey, _, let pairingID, let requesterName, let role, let version, _)
                         = try await messages.receive() else { return }
                 let result = try XWingMLKEM768X25519.PublicKey(rawRepresentation: publicKey).encapsulate()
                 let hostID = UUID()
@@ -10037,84 +10125,84 @@ struct HostPairingTests {
 
     @Test func pairingTheSameMacAgainReplacesItsEarlierPairing() async throws {
         let management = HostManagement(store: MemorySecretStore(), name: "Managed", advertises: false)
-        let macs = PairedMacs(store: MemorySecretStore(), name: "Manager", role: .manager, browses: false)
+        let macs = PairedMacs(store: MemorySecretStore(), name: "Coordinator", role: .coordinator, browses: false)
 
         _ = try await pair(macs, with: management)
         await management.stopManagement()
         let second = try await pair(macs, with: management)
         #expect(macs.macs == [second])
-        #expect(management.manager?.id == second.id)
+        #expect(management.coordinator?.id == second.id)
 
         await management.shutDown()
         await macs.shutDown()
     }
 
-    @Test func aDashboardThatPairsAgainReplacesItsEarlierEntry() async throws {
+    @Test func aClientThatPairsAgainReplacesItsEarlierEntry() async throws {
         let store = MemorySecretStore()
         let host = HostManagement(store: store, name: "Studio", advertises: false)
-        func dashboard(_ id: UUID?) -> PairedMacs {
-            PairedMacs(store: MemorySecretStore(), name: "Laptop", role: .dashboard, browses: false, dashboardID: id)
+        func client(_ id: UUID?) -> PairedMacs {
+            PairedMacs(store: MemorySecretStore(), name: "Laptop", role: .client, browses: false, clientID: id)
         }
         // Another Mac of the same name, and two Macs that have not updated and send no ID.
-        let laptop = dashboard(UUID()), namesake = dashboard(UUID()), older = dashboard(nil), alsoOlder = dashboard(nil)
+        let laptop = client(UUID()), namesake = client(UUID()), older = client(nil), alsoOlder = client(nil)
         var kept: [HostPairing.ID] = []
         for other in [namesake, older, alsoOlder] { kept.append(try await pair(other, with: host).id) }
         let original = try await pair(laptop, with: host)
         try await waitUntil { host.ports[original.id] != nil }
 
-        // The dashboards do not find the manager on the network, so only they forget their pairings.
+        // The paired Macs do not find the coordinator on the network, so only they forget their pairings.
         await laptop.remove(original.id)
         await older.remove(kept[1])
         #expect(laptop.macs.isEmpty && older.macs.isEmpty)
-        #expect(host.dashboards.map(\.id) == kept + [original.id])
+        #expect(host.clients.map(\.id) == kept + [original.id])
 
         let replacement = try await pair(laptop, with: host)
-        #expect(host.dashboards.map(\.id) == kept + [replacement.id])
+        #expect(host.clients.map(\.id) == kept + [replacement.id])
         #expect(host.ports[original.id] == nil)
-        // A manager cannot tell a dashboard that sends no ID from another, so that dashboard's earlier entry stays.
+        // A coordinator cannot tell a paired Mac that sends no ID from another, so that client's earlier entry stays.
         let added = try await pair(older, with: host)
-        #expect(host.dashboards.map(\.id) == kept + [replacement.id, added.id])
-        #expect(HostManagement(store: store, name: "Studio", advertises: false).dashboards == host.dashboards)
+        #expect(host.clients.map(\.id) == kept + [replacement.id, added.id])
+        #expect(HostManagement(store: store, name: "Studio", advertises: false).clients == host.clients)
 
-        // A pairing that the manager could not save replaces nothing, and the manager keeps accepting the earlier one.
+        // A pairing that the coordinator could not save replaces nothing, and the coordinator keeps accepting the earlier one.
         try await waitUntil { host.ports[replacement.id] != nil }
         await laptop.remove(replacement.id)
         store.failWrites(with: CocoaError(.fileWriteNoPermission))
-        let endpoint = try await waitToPair(host, as: .dashboard)
+        let endpoint = try await waitToPair(host, as: .client)
         let unsaved = Task { try await laptop.pair(at: endpoint) }
         try await waitUntil { laptop.codeConfirmation != nil && host.pairingWindow?.request?.code != nil }
         laptop.confirmCode()
         host.allowPairing()
         await #expect(throws: HostLinkError.refused("Studio could not save the pairing.")) { try await unsaved.value }
-        #expect(host.dashboards.map(\.id) == kept + [replacement.id, added.id])
+        #expect(host.clients.map(\.id) == kept + [replacement.id, added.id])
         #expect(host.ports[replacement.id] != nil)
-        #expect(host.errorMessage(for: .dashboard)?.contains("Could not save the pairing") == true)
-        #expect(host.errorMessage(for: .manager) == nil)
+        #expect(host.errorMessage(for: .client)?.contains("Could not save the pairing") == true)
+        #expect(host.errorMessage(for: .coordinator) == nil)
 
         await host.shutDown()
         for paired in [laptop, namesake, older, alsoOlder] { await paired.shutDown() }
     }
 
-    @Test func aDashboardStopsPairingOnceAnotherProcessPairedIt() async throws {
+    @Test func aClientStopsPairingOnceAnotherProcessPairedIt() async throws {
         let host = HostManagement(store: MemorySecretStore(), name: "Studio", advertises: false)
-        // Two processes of one dashboard, the app and a command, that both read an empty Keychain before they ask.
+        // Two processes of one client, the app and a command, that both read an empty Keychain before they ask.
         let id = UUID(), keychain = MemorySecretStore(), saved = MemorySecretStore()
-        let first = PairedMacs(store: saved, name: "Laptop", role: .dashboard, browses: false, dashboardID: id)
-        let second = PairedMacs(store: keychain, name: "Laptop", role: .dashboard, browses: false, dashboardID: id)
+        let first = PairedMacs(store: saved, name: "Laptop", role: .client, browses: false, clientID: id)
+        let second = PairedMacs(store: keychain, name: "Laptop", role: .client, browses: false, clientID: id)
         let paired = try await pair(first, with: host)
         try await waitUntil { host.ports[paired.id] != nil }
 
-        let endpoint = try await waitToPair(host, as: .dashboard)
+        let endpoint = try await waitToPair(host, as: .client)
         let pairing = Task { try await second.pair(at: endpoint) }
         try await waitUntil { second.codeConfirmation != nil && host.pairingWindow?.request?.code != nil }
         // The first process saves its pairing while the second shows its code.
         try keychain.write(try #require(saved.read()))
         second.confirmCode()
         host.allowPairing()
-        // The manager would replace the pairing that the first process uses, so the second one sends no confirmation.
+        // The coordinator would replace the pairing that the first process uses, so the second one sends no confirmation.
         await #expect(throws: HostSettingsError.self) { try await pairing.value }
         try await waitUntil { host.pairingWindow == nil }
-        #expect(host.dashboards.map(\.id) == [paired.id])
+        #expect(host.clients.map(\.id) == [paired.id])
         #expect(host.ports[paired.id] != nil)
 
         await host.shutDown()
@@ -10122,19 +10210,19 @@ struct HostPairingTests {
         await second.shutDown()
     }
 
-    @Test func aDashboardsIDStaysTheSameForItsMacAndInstallation() throws {
+    @Test func aClientsIDStaysTheSameForItsMacAndInstallation() throws {
         let installation = HostInstallation()
-        let own = try #require(installation.dashboardID)
-        #expect(own == installation.dashboardID)
+        let own = try #require(installation.clientID)
+        #expect(own == installation.clientID)
 
         func id(machine: UInt8 = 1, volume: String? = "A", home: String = "/Users/tester") -> UUID {
-            HostInstallation.dashboardID(
+            HostInstallation.clientID(
                 machine: [UInt8](repeating: machine, count: 16), volume: volume,
                 hostRoot: HostInstallation(homeDirectory: URL(filePath: home)).hostRoot
             )
         }
         #expect(id() == id())
-        // A copy of the Keychain on another Mac, and another system or user on this Mac, are other dashboards.
+        // A copy of the Keychain on another Mac, and another system or user on this Mac, are other clients.
         #expect(Set([id(), id(machine: 2), id(volume: "B"), id(volume: nil), id(home: "/Users/other")]).count == 5)
     }
 
@@ -10263,7 +10351,7 @@ final class RunActivityCounter: Sendable {
     }
 }
 
-/// An operation's output as the dashboard received it.
+/// An operation's output as the paired Mac received it.
 private final class Output: Sendable {
     private let data = Mutex(Data())
 

@@ -71,9 +71,9 @@ extension VMDeployment {
                 guard try settings.pool.configuration()?.vmCount ?? 0 == 0 else {
                     throw HostSettingsError("Turn off public VMs before registering an image.")
                 }
-                guard settings.management.manager?.needsPairing != true else { throw HostLinkError.rejected }
-                let manager = settings.management.manager?.id
-                let pairing = manager ?? settings.management.hostID
+                guard settings.management.coordinator?.needsPairing != true else { throw HostLinkError.rejected }
+                let coordinator = settings.management.coordinator?.id
+                let pairing = coordinator ?? settings.management.hostID
                 _ = try VMWorker.executable()
                 let directory: URL
                 let localRestore: VZMacOSRestoreImage?
@@ -109,12 +109,12 @@ extension VMDeployment {
                 let image = try VMImage(root: directory)
                 try await VMWorker.verify(image)
                 try Task.checkCancellation()
-                guard settings.management.manager?.id == manager,
+                guard settings.management.coordinator?.id == coordinator,
                       try settings.pool.configuration()?.vmCount ?? 0 == 0 else {
                     throw HostSettingsError("The pairing or VM limit changed. Check the settings and register the image again.")
                 }
                 try storage.pin()
-                let deployment = Self(initial: directory, repositoryID: nil, manager: manager, pairing: pairing)
+                let deployment = Self(initial: directory, repositoryID: nil, coordinator: coordinator, pairing: pairing)
                 // The running service holds the same ownership lock as the offline attach command.
                 try JSONEncoder().encode(deployment).write(to: file, options: .atomic)
                 return

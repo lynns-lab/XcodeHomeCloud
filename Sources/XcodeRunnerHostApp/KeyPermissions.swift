@@ -48,7 +48,7 @@ struct KeyPermissions: View {
                     if allow { confirmTest = true }
                     else { model.keychain.change(.localTest(key.id, key.revision, allow: false), using: model) }
                 }))
-                .confirmationDialog("Allow Key Administrators to sign the manager’s test sample without GitHub OIDC?",
+                .confirmationDialog("Allow Admins to sign the coordinator’s test sample without GitHub OIDC?",
                                     isPresented: $confirmTest) {
                     Button("Allow Local Tests") { model.keychain.change(.localTest(key.id, key.revision, allow: true), using: model) }
                 }
@@ -101,7 +101,10 @@ private struct GrantEditor: View {
     @State private var repositoryID: Int?
     @State private var operation: KeyGrant.Operation?
     @State private var login = ""
-    @State private var branch = "main"
+    @State private var branch = ""
+    @State private var branchRepository: Int?
+    @State private var branchIssue: String?
+    @State private var retry = 0
     @State private var alias = ""
     @State private var workflow = ""
     @State private var environment = ""
@@ -148,7 +151,22 @@ private struct GrantEditor: View {
                     TextField("GitHub username", text: $login)
                     TextField("Workflow", text: $workflow).disabled(release)
                     TextField("Environment", text: $environment).disabled(release)
-                    TextField("Workflow branch", text: $branch).disabled(release)
+                    if operation?.requiresDefaultBranch == true, let repo {
+                        Group {
+                            if let branchIssue {
+                                ErrorText(branchIssue)
+                                Button("Retry") { retry += 1 }
+                            } else if branch.isEmpty {
+                                ProgressView("Reading the default branch…")
+                            } else {
+                                LabeledContent("Workflow branch", value: branch)
+                            }
+                        }
+                        .task(id: retry) { await loadBranch(repo) }
+                        .id(repo.id)
+                    } else {
+                        TextField("Workflow branch", text: $branch).disabled(release)
+                    }
                     Label("GitHub OIDC Required", systemImage: "lock.fill")
                 }
             }.formStyle(.grouped)
@@ -159,7 +177,7 @@ private struct GrantEditor: View {
                 Button("Allow") {
                     if operation == .privateRun { confirmation = true } else { save() }
                 }.keyboardShortcut(.defaultAction)
-                    .disabled(repo == nil || operation == nil || (testFlight && target == nil))
+                    .disabled(repo == nil || operation == nil || (testFlight && target == nil) || (operation?.requiresDefaultBranch == true && branch.isEmpty))
                     .confirmationDialog("Share this secret with private runs without GitHub OIDC?", isPresented: $confirmation) {
                         Button("Allow Without OIDC") { save() }
                     }
@@ -178,7 +196,26 @@ private struct GrantEditor: View {
         let rule = KeyGrant(operation, repository: repo)
         workflow = rule.workflow
         environment = rule.environment
-        branch = rule.branch
+        if operation.requiresDefaultBranch {
+            if branchRepository != repo.id { branch = "" }
+        } else {
+            branch = rule.branch
+            branchRepository = nil
+        }
+    }
+
+    private func loadBranch(_ repo: GitHubRepository) async {
+        branch = ""
+        branchIssue = nil
+        branchRepository = repo.id
+        do {
+            let report = try await model.coordinator.releaseKeys(.workflowBranch(repo))
+            try Task.checkCancellation()
+            branch = report.workflowBranch ?? ""
+            branchIssue = report.branchIssue
+        } catch {
+            if !Task.isCancelled { branchIssue = error.localizedDescription }
+        }
     }
 
     private func save() {

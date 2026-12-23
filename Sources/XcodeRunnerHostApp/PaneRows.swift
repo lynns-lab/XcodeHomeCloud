@@ -308,10 +308,10 @@ extension MacConnection {
     /// What to do here when the pairing was ended on the other Mac.
     private var endedElsewhere: String {
         switch role {
-        case .manager: "If you chose Stop Management on \(macName), remove it here."
-        case .dashboard where viaManagement:
+        case .coordinator: "If you chose Stop Management on \(macName), remove it here."
+        case .client where viaManagement:
             "If you removed this runner on \(macName), choose Stop Management in General on this Mac."
-        case .dashboard: "If you removed this Mac under Dashboards on \(macName), remove it here."
+        case .client: "If you removed this Mac under Paired Macs on \(macName), remove it here."
         }
     }
 }

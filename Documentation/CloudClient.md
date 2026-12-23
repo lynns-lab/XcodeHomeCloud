@@ -4,7 +4,7 @@ Use XcodeHomeCloudKit in a macOS tool to read runner capacity, submit builds and
 
 ## Install the client
 
-[Pair the dashboard](NativeHost.md#install) with the manager. The client starts the signed dashboard for each request. The app reads its pairing from the Keychain and submits the run to the manager, which selects a runner. If the manager is unavailable, the request fails.
+[Pair the paired Mac](NativeHost.md#install) with the coordinator. The client starts the signed client for each request. The app reads its pairing from the Keychain and submits the run to the coordinator, which selects a runner. If the coordinator is unavailable, the request fails.
 
 Use Swift 6.4 or later and macOS 26 or later. Add this dependency to `Package.swift`.
 
@@ -52,12 +52,12 @@ do {
 }
 ```
 
-Use a fresh UUID for each run. Follow it with `xcode-runner host audit trace --submission ID --json`. If you omit `submissionID`, the dashboard generates one and reports it in the output stream.
+Use a fresh UUID for each run. Follow it with `xcode-runner host audit trace --submission ID --json`. If you omit `submissionID`, the paired Mac generates one and reports it in the output stream.
 
-Capacity is a snapshot. Each submission waits for a suitable native slot. The dashboard sends the checkout, including uncommitted edits, and returns results to a unique subdirectory. A failed test can still produce logs and a result bundle. Cancel the Swift task to interrupt the request.
+Capacity is a snapshot. Each submission waits for a suitable native slot. The paired Mac sends the checkout, including uncommitted edits, and returns results to a unique subdirectory. A failed test can still produce logs and a result bundle. Cancel the Swift task to interrupt the request.
 
 ## Use a private repository environment
 
-`try await cloud.repository("owner/App").secrets.list()` returns names from the manager’s Keychain. This requires a dashboard with the [`host secrets` command](CLI.md). GitHub Actions secrets are managed separately.
+`try await cloud.repository("owner/App").secrets.list()` returns names from the coordinator’s Keychain. This requires a paired Mac with the [`host secrets` command](CLI.md). GitHub Actions secrets are managed separately.
 
-Builds omit repository secrets and variables by default. For a trusted checkout, pass `repositoryEnvironment: "owner/App"` to `cloud.builds.run`. The manager checks the private repository selection and the dashboard checks the checkout’s GitHub remote. Jobs that use secrets return masked logs and omit result bundles. See [repository secrets and variables](NativeHost.md#repository-secrets-and-variables).
+Builds omit repository secrets and variables by default. For a trusted checkout, pass `repositoryEnvironment: "owner/App"` to `cloud.builds.run`. The coordinator checks the private repository selection and the paired Mac checks the checkout’s GitHub remote. Jobs that use secrets return masked logs and omit result bundles. See [repository secrets and variables](NativeHost.md#repository-secrets-and-variables).

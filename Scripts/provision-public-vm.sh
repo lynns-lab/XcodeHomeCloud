@@ -2,7 +2,7 @@
 # Provision a fresh macOS installation. No account, source checkout or credential from the physical Mac is copied.
 set -euo pipefail
 umask 077
-# Resolve only CoreSimulator's installed images on this Mac. The dashboard supplies build IDs, never file paths.
+# Resolve only CoreSimulator's installed images on this Mac. The paired Mac supplies build IDs, never file paths.
 runtime_images() {
     python3 - "$@" <<'PYTHON'
 import json

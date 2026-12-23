@@ -1,7 +1,7 @@
 import Foundation
 import Subprocess
 
-/// Builds submitted through the dashboard's pairing. The dashboard sends the checkout including uncommitted edits.
+/// Builds submitted through the paired Mac's pairing. The paired Mac sends the checkout including uncommitted edits.
 public struct CloudBuilds: Sendable {
     private let executable: URL
 
@@ -9,16 +9,16 @@ public struct CloudBuilds: Sendable {
         self.executable = executable
     }
 
-    /// Runs a build or test to completion and streams its output, including dashboard progress.
+    /// Runs a build or test to completion and streams its output, including client progress.
     ///
     /// - Parameters:
     ///   - outputDirectory: Where to receive results. Each run gets its own subdirectory.
     ///   - repositoryEnvironment: Set this to `owner/name` only for trusted private code.
-    ///     This opts the checkout into the manager's variables and secrets for that repository.
+    ///     This opts the checkout into the coordinator's variables and secrets for that repository.
     ///   - submissionID: A fresh ID for this invocation. Pass a UUID to follow the run with
-    ///     `host audit trace --submission ID` before it finishes. The dashboard generates one if omitted.
+    ///     `host audit trace --submission ID` before it finishes. The paired Mac generates one if omitted.
     /// - Returns: The unique destination for this run's results.
-    /// - Throws: A `Failure` if the dashboard or the build exits unsuccessfully.
+    /// - Throws: A `Failure` if the paired Mac or the build exits unsuccessfully.
     public func run(
         _ request: CloudBuildRequest, outputDirectory: URL,
         repositoryEnvironment: String? = nil, submissionID: UUID? = nil, onOutput: (@Sendable (Data) throws -> Void)? = nil
@@ -29,10 +29,10 @@ public struct CloudBuilds: Sendable {
         let checkout = try await Checkout.containing(invocation.directory)
         try await checkout.requireBuildSource(request.source)
         let destination = outputDirectory.appending(component: UUID().uuidString, directoryHint: .isDirectory)
-        let arguments = DashboardCommand.run(invocation.command, outputDirectory: destination, repositoryEnvironment: repositoryEnvironment, submissionID: submissionID)
+        let arguments = ClientCommand.run(invocation.command, outputDirectory: destination, repositoryEnvironment: repositoryEnvironment, submissionID: submissionID)
         try Task.checkCancellation()
         var options = PlatformOptions()
-        // The dashboard handles SIGTERM by cancelling the paired operation.
+        // The paired Mac handles SIGTERM by cancelling the paired operation.
         options.teardownSequence = [.gracefulShutDown(allowedDurationToNextStep: .seconds(30))]
         let result = try await Subprocess.run(
             .path(.init(executable.path(percentEncoded: false))), arguments: .init(arguments),
@@ -62,6 +62,6 @@ public struct CloudBuilds: Sendable {
         public let status: String
         /// The last 4 KiB of the command's output.
         public let diagnostic: String
-        public var errorDescription: String? { "Dashboard operation failed (\(status)). \(diagnostic)" }
+        public var errorDescription: String? { "Client operation failed (\(status)). \(diagnostic)" }
     }
 }

@@ -1,8 +1,26 @@
 # Using xcode-runner
 
+## Pair a Mac and manage access
+
+To pair a Mac with Admin access, keep a terminal open on each Mac.
+
+1. On the coordinator, run `xcode-runner host pairing allow mac`.
+2. On the other Mac, run `xcode-runner host pairing request "Coordinator name" --access admin`. Leave this command running.
+3. On the coordinator, run `xcode-runner host pairing status`. Compare its code with the code printed by `request`. If they match, type the coordinator’s code into the waiting `request` command and press Return.
+4. On the coordinator, run `xcode-runner host pairing confirm CODE --access admin` using the code from the other Mac. Omit `--access admin` from both commands for Developer access.
+
+To add a runner, run `xcode-runner host pairing allow coordinator` on the runner and `xcode-runner host macs pair "Runner name"` on the coordinator. Read the runner’s code with `xcode-runner host pairing status`. If the codes match, type the runner’s code into the waiting `macs pair` command, then run `xcode-runner host pairing confirm CODE` on the runner with the coordinator’s code.
+
+Run `xcode-runner host pairing access` to read your access. Admins also receive the names, pairing IDs and access levels of the paired Macs. Use `--local` to address the coordinator service on this Mac. Change another Mac’s access by its pairing ID.
+
+```sh
+xcode-runner host pairing access --mac PAIRING_ID --set admin
+xcode-runner host pairing access --mac PAIRING_ID --set developer
+```
+
 ## Run a build or test
 
-On the dashboard, use the CLI bundled with the app. The examples below assume XcodeHomeRunner.app is in `/Applications` and you have [paired with a manager](NativeHost.md#show-the-manager-and-its-runners-on-another-mac).
+On the paired Mac, use the CLI bundled with the app. The examples below assume XcodeHomeRunner.app is in `/Applications` and you have [paired with a coordinator](NativeHost.md#show-the-coordinator-and-its-runners-on-another-mac).
 
 For a macOS test, set **macOS builds and tests** to at least 1 on a runner and choose **Save**. From your checkout, pass the relative path to your workspace, project or package. Use paths relative to that same directory for `-xcconfig` and test lists such as `-only-testing @Tests.txt`. Paths after `--` go directly to Xcode and resolve beside the project.
 
@@ -14,42 +32,42 @@ runner=/Applications/XcodeHomeRunner.app/Contents/Helpers/xcode-runner
 
 Choose one source with `-workspace App.xcworkspace`, `-project App.xcodeproj` or `--package .`. The action can come first or last and defaults to `build`. Pass `-configuration Debug`, `-testPlan Smoke`, `-only-testing:AppTests`, `-skip-testing:AppTests/SlowTests` and build settings such as `CODE_SIGNING_ALLOWED=NO` directly. Put other Xcode options after `--`. Existing commands such as `xcode-runner test --package . --scheme App -- -only-testing:AppTests` still work.
 
-The manager waits for a free slot on a Mac with a matching Xcode and destination. The CLI streams output and returns the command’s exit status. Control-C cancels the job.
+The coordinator waits for a free slot on a Mac with a matching Xcode and destination. The CLI streams output and returns the command’s exit status. Control-C cancels the job.
 
-The dashboard receives `xcodebuild.log` and any `Results.xcresult` in `XcodeRunnerOutput`. Set `--output-directory` to choose another location. A submitted job stays attached to the CLI connection. Closing the dashboard window leaves the CLI running.
+The paired Mac receives `xcodebuild.log` and any `Results.xcresult` in `XcodeRunnerOutput`. Set `--output-directory` to choose another location. A submitted job stays attached to the CLI connection. Closing the paired Mac window leaves the CLI running.
 
-From a paired dashboard, use `"$runner" host secrets --repository owner/App` to list secret names for a selected private repository. The JSON array contains names from the manager’s Keychain. GitHub Actions keeps its own secrets.
+From a paired Mac, use `"$runner" host secrets --repository owner/App` to list secret names for a selected private repository. The JSON array contains names from the coordinator’s Keychain. GitHub Actions keeps its own secrets.
 
 To use [XcodeHomeRunner secrets and variables](NativeHost.md#repository-secrets-and-variables) in a trusted private checkout, add `--repository-environment OWNER/REPO` before `--`. For example, run `"$runner" test --package . --scheme App --repository-environment owner/App`. When a run uses secrets, it returns masked logs and omits result bundles and workflow artifacts.
 
 ### Send generated inputs
 
-The dashboard sends tracked edits and unignored new files, including submodule contents. It skips untracked files under previous result folders identified by a UUID and a runner log, even if the output directory changes. If a build needs an ignored path, generate it first and pass `--include-path Generated/LocalPackage`. Repeat for additional paths inside the checkout. Explicit directory selections include ignored descendants and any previous results within the selection. They exclude Git metadata. Choose paths that do not overlap the current output directory. To send the contents behind a symlink, specify the target path.
+The paired Mac sends tracked edits and unignored new files, including submodule contents. It skips untracked files under previous result folders identified by a UUID and a runner log, even if the output directory changes. If a build needs an ignored path, generate it first and pass `--include-path Generated/LocalPackage`. Repeat for additional paths inside the checkout. Explicit directory selections include ignored descendants and any previous results within the selection. They exclude Git metadata. Choose paths that do not overlap the current output directory. To send the contents behind a symlink, specify the target path.
 
 ### Pass a revision or version to the build
 
-A direct build or test on a runner has no Git metadata. If a build script reads a revision from an environment variable, supply it from the dashboard with `--environment "BUILD_REVISION=$(git rev-parse HEAD)"`. Use `--setting NAME=VALUE` for an Xcode build setting.
+A direct build or test on a runner has no Git metadata. If a build script reads a revision from an environment variable, supply it from the paired Mac with `--environment "BUILD_REVISION=$(git rev-parse HEAD)"`. Use `--setting NAME=VALUE` for an Xcode build setting.
 
 ### Find a run
 
-Open **Runs** on any dashboard paired to the manager, or run `xcode-runner host runs`. Add `--json` to read the timestamps, exit code and submission ID in a script.
+Open **Runs** on any Mac paired to the coordinator, or run `xcode-runner host runs`. Add `--json` to read the timestamps, exit code and submission ID in a script.
 
-The manager keeps active runs and the latest 200 completed submissions in its own run history. It records the project, scheme or workflow, submitting Mac, runner, status and timing. Logs, result bundles, environment values and command lines stay out of the shared history. Jobs still in progress when the manager restarts appear as interrupted. Local jobs and GitHub Actions have separate execution paths. When all jobs in a workflow are skipped, updated runners report `workflowSkipped: true` alongside the successful process exit in JSON. The dashboard and text report show **Skipped**.
+The coordinator keeps active runs and the latest 200 completed submissions in its own run history. It records the project, scheme or workflow, submitting Mac, runner, status and timing. Logs, result bundles, environment values and command lines stay out of the shared history. Jobs still in progress when the coordinator restarts appear as interrupted. Local jobs and GitHub Actions have separate execution paths. When all jobs in a workflow are skipped, updated runners report `workflowSkipped: true` alongside the successful process exit in JSON. The paired Mac and text report show **Skipped**.
 
 ### Find a pause or resume request
 
-On the manager or a paired dashboard, search the manager's audit log. Commands use the paired manager when available. Pass `--local` to `list` or `retention` to address this Mac’s service. Update the manager, runners and dashboards together because the pairing protocol changed.
+On the coordinator or a paired Mac, search the coordinator's audit log. Commands use the paired coordinator when available. Pass `--local` to `list` or `retention` to address this Mac’s service. Update the coordinator, runners and clients together because the pairing protocol changed.
 
 ```sh
 xcode-runner host audit list --since 24h --category configuration --mac mini --json
 xcode-runner host audit list --outcome refused --fields eventID,occurredAt,actor,event,reason
 ```
 
-Use `--actor` for a pairing ID or name and `--mac` for the target. Filter by `--repository`, `--category`, `--event` or `--outcome`. The whole runner uses `runner.pause` and `runner.resume`. Public-only changes use `publicVM.pause` and `publicVM.resume`. A dashboard pairing identifies a Mac. Several people may use the same dashboard.
+Use `--actor` for a pairing ID or name and `--mac` for the target. Filter by `--repository`, `--category`, `--event` or `--outcome`. The whole runner uses `runner.pause` and `runner.resume`. Public-only changes use `publicVM.pause` and `publicVM.resume`. A client pairing identifies a Mac. Several people may use the same client.
 
-`--since` includes its start time and `--until` excludes its end. Use ISO 8601 timestamps for fixed bounds or an age in seconds, minutes, hours or days. Events appear newest first in the order the manager recorded them. Repeat the filters with `--cursor` set to `nextCursor` to continue. Pages default to 100 events. Set `--limit` to request up to 1,000 per page. Check `coverage` and `warnings` before interpreting an empty result.
+`--since` includes its start time and `--until` excludes its end. Use ISO 8601 timestamps for fixed bounds or an age in seconds, minutes, hours or days. Events appear newest first in the order the coordinator recorded them. Repeat the filters with `--cursor` set to `nextCursor` to continue. Pages default to 100 events. Set `--limit` to request up to 1,000 per page. Check `coverage` and `warnings` before interpreting an empty result.
 
-The manager also accepts local changes reported by its runners. A runner keeps unsent events until the same manager acknowledges them. Check `coverage.gaps` for unavailable, unreadable or pending reports. The original event time can precede the recording time after reconnection. For a runner report, `actor` identifies the paired Mac. If a dashboard contacted that Mac directly, `details.initiator` identifies the dashboard on that Mac. A `runner.settingsAcknowledged` event shares the operation ID of the manager's request. After unpairing, `runnerRemoved` marks the interval between the last complete report and removal because the runner can no longer confirm delivery. A `beforeRunnerCollection` gap indicates that the query includes manager history from before runners began reporting. The manager records access to the log. By default it keeps events until you set a retention period. On the manager or a dashboard authorized to manage keys, `host audit retention --days 90` deletes older events and keeps the latest 90 days. The service removes expired rows on writes, at startup and hourly while running. Use `host audit retention --unlimited` to stop expiry. It cannot restore deleted events.
+The coordinator also accepts local changes reported by its runners. A runner keeps unsent events until the same coordinator acknowledges them. Check `coverage.gaps` for unavailable, unreadable or pending reports. The original event time can precede the recording time after reconnection. For a runner report, `actor` identifies the paired Mac. If a paired Mac contacted that Mac directly, `details.initiator` identifies the paired Mac on that Mac. A `runner.settingsAcknowledged` event shares the operation ID of the coordinator's request. After unpairing, `runnerRemoved` marks the interval between the last complete report and removal because the runner can no longer confirm delivery. A `beforeRunnerCollection` gap indicates that the query includes coordinator history from before runners began reporting. The coordinator records access to the log. By default it keeps events until you set a retention period. On the coordinator or a paired Mac authorized to manage keys, `host audit retention --days 90` deletes older events and keeps the latest 90 days. The service removes expired rows on writes, at startup and hourly while running. Use `host audit retention --unlimited` to stop expiry. It cannot restore deleted events.
 
 ### Follow events during a run
 
@@ -59,9 +77,9 @@ xcode-runner host audit tail --since 10m --category dispatch --jsonl
 xcode-runner host audit tail --category runner --fields event,occurredAt,details --jsonl
 ```
 
-By default, `tail` starts with new records. Pass `--since` to replay matching history and keep following. The manager orders records by arrival, so an older observation can arrive after a new one. Time filters still apply to the observation time. With `--until`, the command exits once the manager has reached that time and the matching backlog has been delivered.
+By default, `tail` starts with new records. Pass `--since` to replay matching history and keep following. The coordinator orders records by arrival, so an older observation can arrive after a new one. Time filters still apply to the observation time. With `--until`, the command exits once the coordinator has reached that time and the matching backlog has been delivered.
 
-If the manager identifies the Mac for an earlier GitHub start or completion, it records a separate `dispatch.attributed` event with `details.originalEventID` and `details.originalEvent`. A Mac-filtered stream also returns that correction when filtering for the original start or completion. Follow the link to update the original observation without counting another job.
+If the coordinator identifies the Mac for an earlier GitHub start or completion, it records a separate `dispatch.attributed` event with `details.originalEventID` and `details.originalEvent`. A Mac-filtered stream also returns that correction when filtering for the original start or completion. Follow the link to update the original observation without counting another job.
 
 Save the last complete JSON line before interrupting with Control-C. Each line includes `schemaVersion`, `eventID` and `resumeCursor`, even with `--fields`. Keep standard error separate for gap diagnostics. Continue with the same filters and `--cursor`. The cursor retains the original time bounds. Use `eventID` to recognize a replay if the consumer stopped before saving its cursor.
 
@@ -71,7 +89,7 @@ cursor=$(printf '%s' "$page" | jq -r '.resumeCursor')
 xcode-runner host audit tail --category runner --cursor "$cursor" --jsonl
 ```
 
-`nextCursor` pages backward in stored history. Every page from the same search has the same `resumeCursor`, which starts after the newest visible record at the start of that search. Each stream record advances its own cursor. If the anchor expired or is no longer visible, start a new search and check coverage before combining results. The manager checks access on every batch and records the opening read. Reading the stream never triggers a new read for each event.
+`nextCursor` pages backward in stored history. Every page from the same search has the same `resumeCursor`, which starts after the newest visible record at the start of that search. Each stream record advances its own cursor. If the anchor expired or is no longer visible, start a new search and check coverage before combining results. The coordinator checks access on every batch and records the opening read. Reading the stream never triggers a new read for each event.
 
 ### Compare audit periods
 
@@ -81,21 +99,21 @@ xcode-runner host audit summary --since 14d --until 7d --group-by repository --j
 xcode-runner host audit summary --since 7d --group-by reason --json
 ```
 
-The manager aggregates the full matching interval after applying the same access rules and event filters as `list`. Use fixed UTC bounds and the same filters to compare adjacent periods. Read `coverage.gaps` before comparing `summary.groups`. The event count includes candidate decisions. An excluded candidate does not create an attempt. The attempt belongs to the selected Mac and the reason on its result, or `(none)` if absent. A filter that omits the terminal event can leave an outcome unknown.
+The coordinator aggregates the full matching interval after applying the same access rules and event filters as `list`. Use fixed UTC bounds and the same filters to compare adjacent periods. Read `coverage.gaps` before comparing `summary.groups`. The event count includes candidate decisions. An excluded candidate does not create an attempt. The attempt belongs to the selected Mac and the reason on its result, or `(none)` if absent. A filter that omits the terminal event can leave an outcome unknown.
 
-`jobs` counts distinct dashboard submissions and one-job GitHub dispatches with observed pickup or a job result. `submissionAttempts` and `dispatchAttempts` include attempts that failed before startup. A retry counts again. `failureRate` divides failed attempts by `denominator` (successes plus failures). It is absent without a denominator. Cancelled, interrupted, skipped and unknown attempts stay outside it. Listener completion alone cannot establish GitHub success.
+`jobs` counts distinct client submissions and one-job GitHub dispatches with observed pickup or a job result. `submissionAttempts` and `dispatchAttempts` include attempts that failed before startup. A retry counts again. `failureRate` divides failed attempts by `denominator` (successes plus failures). It is absent without a denominator. Cancelled, interrupted, skipped and unknown attempts stay outside it. Listener completion alone cannot establish GitHub success.
 
 Each duration reports its sample count, missing count, median and nearest-rank p95 in milliseconds. Missing includes stages that do not apply. One attempt contributes at most one sample per stage. For execution, prefer a runner measurement to the Actions duration. Groups contain example event IDs and trace IDs. Follow a failed example with `host audit trace --dispatch ID --json` or `--submission ID`, then check configuration events on the same Mac around that time. Cite the event IDs and distinguish a coincident change from a demonstrated cause.
 
 ### Trace a settings change
 
-Use `xcode-runner host audit list --category configuration --json` to find an `operationID`. Pass it to `xcode-runner host audit trace --operation ID --json` to read the events in recording order. Use `--local` on the manager when that Mac also has a dashboard pairing.
+Use `xcode-runner host audit list --category configuration --json` to find an `operationID`. Pass it to `xcode-runner host audit trace --operation ID --json` to read the events in recording order. Use `--local` on the coordinator when that Mac also has a paired Mac pairing.
 
-Check each event’s outcome. A saved change can have a lost reply or a pending GitHub registration. The manager records pairing decisions, dashboard grants, runner availability, GitHub account and repository changes and registration results. Configuration events show approved fields under `details`. Path settings show selection state or the Xcode release. Shared settings report counts. Neither includes local paths or the values passed to a build.
+Check each event’s outcome. A saved change can have a lost reply or a pending GitHub registration. The coordinator records pairing decisions, client grants, runner availability, GitHub account and repository changes and registration results. Configuration events show approved fields under `details`. Path settings show selection state or the Xcode release. Shared settings report counts. Neither includes local paths or the values passed to a build.
 
 ### Check repository access and release keys
 
-The manager and dashboards currently approved under Manager Keychain can read these events. Removing approval also hides earlier records from that dashboard.
+The coordinator and Admins can read these events. Removing approval also hides earlier records from that Mac.
 
 ```sh
 xcode-runner host audit list --category secrets --repository 101 --json
@@ -116,27 +134,27 @@ xcode-runner host audit trace --github-run 123456 --attempt 2 --json
 
 A reservation records either an assignment or count-only demand. Check candidate slots, labels, relative times, sample counts, fallback and rotation. Follow pickup timeouts through `previousDispatchID`. The job that starts on a one-job runner can differ from the initial demand. Compare `demandRunID` and `demandJobID` with the actual `githubRunID` and `scaleSetJobID`. The numeric `actionsJobID` is a separate identifier.
 
-The manager uses GitHub start messages and its existing Actions reads to resolve attempts. When GitHub has not confirmed the attempt, the filtered trace reports a gap. Omit `--attempt` to inspect all observed attempts. The absence of a match does not establish that no job ran.
+The coordinator uses GitHub start messages and its existing Actions reads to resolve attempts. When GitHub has not confirmed the attempt, the filtered trace reports a gap. Omit `--attempt` to inspect all observed attempts. The absence of a match does not establish that no job ran.
 
-For each dispatch, inspect `runner.received`, `runner.launched`, `runner.workerObserved`, `runner.listenerExit` and `runner.cleanup`. The manager can receive these events later or in a different order. The trace sorts the runner’s reports by their source sequence. Check `gaps` for missing exit or cleanup reports after release. A listener exit does not confirm the GitHub conclusion. On native Macs the observed process is GitHub’s `runsvc.sh` wrapper. Its `serviceExitStatus` or `serviceSignal` describes that service. The wrapper can restart the listener, so the individual listener’s status remains unknown. A VM launch means the job was sent to the guest. A missing guest status stays unknown. Older guests report an untyped `guestStatus`, while newer guests distinguish `exitStatus` and `signal`.
+For each dispatch, inspect `runner.received`, `runner.launched`, `runner.workerObserved`, `runner.listenerExit` and `runner.cleanup`. The coordinator can receive these events later or in a different order. The trace sorts the runner’s reports by their source sequence. Check `gaps` for missing exit or cleanup reports after release. A listener exit does not confirm the GitHub conclusion. On native Macs the observed process is GitHub’s `runsvc.sh` wrapper. Its `serviceExitStatus` or `serviceSignal` describes that service. The wrapper can restart the listener, so the individual listener’s status remains unknown. A VM launch means the job was sent to the guest. A missing guest status stays unknown. Older guests report an untyped `guestStatus`, while newer guests distinguish `exitStatus` and `signal`.
 
 `startupMS` measures receipt to the first worker observation. `executionMS` on a listener exit measures the interval from worker observation until the host observes the exit of the native service or VM listener. For a VM this includes guest cache finalization and delivery of the exit report. Both use the executing Mac’s uptime. For pickup retries, inspect each dispatch and its predecessor separately.
 
-### Explain a dashboard run
+### Explain a paired Mac run
 
-Copy the submission ID from the Runs detail or the CLI's standard error. Run `xcode-runner host audit trace --submission ID --json`. If two dashboards used the same ID, add `--dashboard PAIRING_ID`. The summary describes the latest attempt. Earlier refusals, interrupted attempts and cleanup warnings remain in the event list.
+Copy the submission ID from the Runs detail or the CLI's standard error. Run `xcode-runner host audit trace --submission ID --json`. If two Macs used the same ID, add `--client PAIRING_ID`. The summary describes the latest attempt. Earlier refusals, interrupted attempts and cleanup warnings remain in the event list.
 
 Check `submission.candidate` for ranking, capacity and the reason for each exclusion or selection. Estimates use recent successful runs or relative speeds. Macs without an estimate share the best candidate time, or zero when no estimates exist. Rotation breaks ties. Compare `submission.exit` with `submission.finished` before concluding that a successful process also returned its results.
 
 ### Trace an archive or TestFlight upload
 
-Find an archive in `host audit list --category distribution --json`. Use `host audit trace --distribution ID --json` with its run ID. The archive, each upload attempt and subsequent App Store Connect checks share that ID. Check the actor on each event. A different dashboard can request an upload or cancellation. Background checks use the system actor.
+Find an archive in `host audit list --category distribution --json`. Use `host audit trace --distribution ID --json` with its run ID. The archive, each upload attempt and subsequent App Store Connect checks share that ID. Check the actor on each event. A different client can request an upload or cancellation. Background checks use the system actor.
 
-A failure before transfer can be retried. If a transfer is unconfirmed, check its status before acting. A confirmed upload may still be processing. Dashboard readers see only repositories currently visible in distribution history. The manager retains audit events separately from archive files.
+A failure before transfer can be retried. If a transfer is unconfirmed, check its status before acting. A confirmed upload may still be processing. Paired Macs see only repositories currently visible in distribution history. The coordinator retains audit events separately from archive files.
 
 ### Trace a signing request
 
-On the manager or an approved dashboard, run `xcode-runner host audit list --category signing --json` and follow an `operationID` with `host audit trace --operation ID --json`. The actor identifies the requesting Mac. GitHub run checks supply the original and triggering accounts, commit, run ID and attempt. The trace separates authorization checks, input, signing, notarization, product transfer and the manager sending its receipt. Apple’s `notarizationID` remains visible if a later step fails. A sent receipt alone cannot confirm that a job saved the product.
+On the coordinator or an Admin Mac, run `xcode-runner host audit list --category signing --json` and follow an `operationID` with `host audit trace --operation ID --json`. The actor identifies the requesting Mac. GitHub run checks supply the original and triggering accounts, commit, run ID and attempt. The trace separates authorization checks, input, signing, notarization, product transfer and the coordinator sending its receipt. Apple’s `notarizationID` remains visible if a later step fails. A sent receipt alone cannot confirm that a job saved the product.
 
 ### Run locally
 
@@ -156,14 +174,14 @@ Find supported identifiers on the executing Mac with `xcrun simctl list runtimes
 
 ### Manage a runner’s Simulator runtimes
 
-In the runner’s **Xcode → Simulator Runtimes** settings, choose **Add Runtime**, select a release and click **Install**. To do the same from the dashboard, run the following commands.
+In the runner’s **Xcode → Simulator Runtimes** settings, choose **Add Runtime**, select a release and click **Install**. To do the same from the paired Mac, run the following commands.
 
 ```sh
 "$runner" host runtimes list --available --mac mini
 "$runner" host runtimes install iOS 27.3 --mac mini
 ```
 
-Use a name or ID from `host runners`. Omit `--mac` for the paired manager or use `--local` for this Mac’s service. Installation continues if the client disconnects. Use `host runtimes list` to check progress. To install a runtime together with a new Xcode, use [Xcode distribution](NativeHost.md#install-the-same-xcode-on-several-runners).
+Use a name or ID from `host runners`. Omit `--mac` for the paired coordinator or use `--local` for this Mac’s service. Installation continues if the client disconnects. Use `host runtimes list` to check progress. To install a runtime together with a new Xcode, use [Xcode distribution](NativeHost.md#install-the-same-xcode-on-several-runners).
 
 ## Shared execution limit
 
@@ -173,19 +191,19 @@ On a configured runner, local builds use the pool for their destination. To shar
 
 Open **Runs** or use `xcode-runner host runs` to see how many cacheable compilation tasks were hits. For example, 243 hits out of 268 tasks is 91%. The JSON report includes `compilationCache.hits` and `compilationCache.cacheableTasks` when Xcode reports a summary. A missing measurement is different from zero hits. Quiet builds, runs without compilation, and older runners may omit it. Use `--cache-diagnostics` for individual compiler remarks.
 
-A dashboard workflow reports the counts for each measured job in its local summary. The run total divides all reported hits by all reported cacheable tasks, including jobs outside the short CLI listing. This measures compilation reuse. It does not measure package downloads or GitHub Actions cache restores.
+A submitted workflow reports the counts for each measured job in its local summary. The run total divides all reported hits by all reported cacheable tasks, including jobs outside the short CLI listing. This measures compilation reuse. It does not measure package downloads or GitHub Actions cache restores.
 
-Each runner keeps its own compiler cache. Dashboard builds, dashboard workflows and GitHub Actions jobs for the same recognized GitHub repository can reuse compiler output across checkouts on that Mac. For a repository without a recognized GitHub ID, the runner maps checkout paths inside a cache specific to the dashboard and local Git repository. When a build moves to another Mac, the runner asks the manager for missing compiler results for that repository. A cache miss or an unavailable manager leaves the local compiler in charge. The runner uses the storage selected during setup. No shared folder or cache path is required.
+Each runner keeps its own compiler cache. Submitted builds, submitted workflows and GitHub Actions jobs for the same recognized GitHub repository can reuse compiler output across checkouts on that Mac. For a repository without a recognized GitHub ID, the runner maps checkout paths inside a cache specific to the paired Mac and local Git repository. When a build moves to another Mac, the runner asks the coordinator for missing compiler results for that repository. A cache miss or an unavailable coordinator leaves the local compiler in charge. The runner uses the storage selected during setup. No shared folder or cache path is required.
 
-The manager separates public and private entries by GitHub owner and repository ID. When the cache volume is more than 70% full, each runner reclaims idle compiler caches, oldest first. If disk usage is still above 50%, the manager continues with idle shared repository caches. Cleanup stops at 50% usage or when no eligible cache remains. Cleanup skips active builds and caches used in the last 24 hours, checks available capacity again before each deletion and leaves build outputs, workspaces and VM images intact. The manager also pauses new shared writes and reclaims idle shared caches below 16 GB free. Dashboard runs and pull requests can read entries. To contribute, a GitHub Actions job must succeed on a push to the default branch. Public contributions also require branch protection. The manager checks the job against the runner that GitHub registered for this run. Release dispatches do not contribute.
+The coordinator separates public and private entries by GitHub owner and repository ID. When the cache volume is more than 70% full, each runner reclaims idle compiler caches, oldest first. If disk usage is still above 50%, the coordinator continues with idle shared repository caches. Cleanup stops at 50% usage or when no eligible cache remains. Cleanup skips active builds and caches used in the last 24 hours, checks available capacity again before each deletion and leaves build outputs, workspaces and VM images intact. The coordinator also pauses new shared writes and reclaims idle shared caches below 16 GB free. Client runs and pull requests can read entries. To contribute, a GitHub Actions job must succeed on a push to the default branch. Public contributions also require branch protection. The coordinator checks the job against the runner that GitHub registered for this run. Release dispatches do not contribute.
 
-Each runner batches results in memory for up to ten minutes or 256 MiB and sends only entries missing from the manager. A job that exceeds the buffer keeps compiling locally. Restarting a runner loses any unsent results. Use the cache hit counts above to measure reuse.
+Each runner batches results in memory for up to ten minutes or 256 MiB and sends only entries missing from the coordinator. A job that exceeds the buffer keeps compiling locally. Restarting a runner loses any unsent results. Use the cache hit counts above to measure reuse.
 
 Source mapping changes the paths in debug information, coverage, `#filePath` and `__FILE__`. For a test that opens a source fixture, pass `--test-source-root-variable MY_SOURCE_ROOT` and read that variable in the test. To preserve real paths, use `--no-map-source-directory` and omit explicit prefix mappings. For a standalone local operation, select a cache with `--compilation-cache <directory>`.
 
 ## Inspect storage
 
-`"$runner" host storage status --json` reads storage on **this Mac**. For another Mac, read `.activeStorageDirectory` from `host status` (paired manager) or `host status --mac NAME` (managed runner). See [service status and storage](HostOperations.md#service-status-json) for freshness and migration.
+`"$runner" host storage status --json` reads storage on **this Mac**. For another Mac, read `.activeStorageDirectory` from `host status` (paired coordinator) or `host status --mac NAME` (managed runner). See [service status and storage](HostOperations.md#service-status-json) for freshness and migration.
 
 ## Install the agent skill
 

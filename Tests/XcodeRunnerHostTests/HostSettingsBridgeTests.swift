@@ -13,17 +13,17 @@ struct HostSettingsBridgeTests {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let installation = HostInstallation(homeDirectory: root)
-        let manager = host(installation)
-        let (server, bridge) = serve(manager)
+        let coordinator = host(installation)
+        let (server, bridge) = serve(coordinator)
         defer { server.stop() }
         let service = HostSettingsService(installation: installation, hostRequest: bridge.request)
         _ = try await service.update(.paused(true), source: .mcp)
         _ = try await service.update(.paused(false))
-        guard case .audit(let page) = await manager.answerAudit(.list(.init(category: "configuration"))) else {
+        guard case .audit(let page) = await coordinator.answerAudit(.list(.init(category: "configuration"))) else {
             throw HostLinkError.unexpectedReply
         }
         #expect(page.events.map(\.source) == ["cli", "mcp"])
-        await manager.audit.flush()
+        await coordinator.audit.flush()
     }
 
     @Test func repositoryRequestsUseSavedSelectionAndPreserveTheGUIDraft() async throws {
@@ -89,7 +89,7 @@ struct HostSettingsBridgeTests {
         #expect(history.samples == [first, next])
     }
 
-    @Test func commandsReadAndChangeTheManagerAsADashboardDoes() async throws {
+    @Test func commandsReadAndChangeTheCoordinatorAsAClientDoes() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let installation = HostInstallation(homeDirectory: root)
@@ -118,10 +118,10 @@ struct HostSettingsBridgeTests {
         settings.sampleResources()
         let status = try await perform(.settings(.read))
         let sample = try #require(status.resourceSample)
-        let dashboard = PairedMacSettings()
-        dashboard.show(status)
-        dashboard.show(status)
-        #expect(dashboard.resourceHistory.samples == [sample])
+        let client = PairedMacSettings()
+        client.show(status)
+        client.show(status)
+        #expect(client.resourceHistory.samples == [sample])
         #expect(status.isPaused && status.runnerLabels == ["fast", "gpu"])
 
         // The service's reason for refusing is the command's failure. This service was not started by launchd.
@@ -172,7 +172,7 @@ struct HostSettingsBridgeTests {
         #expect(try installation.runnerLabels() == ["fast", "gpu"])
 
         // The service's pairings and its reasons for refusing reach a command the same way.
-        #expect(try await HostControl.pairing(.read, over: bridge).dashboards.isEmpty)
+        #expect(try await HostControl.pairing(.read, over: bridge).clients.isEmpty)
         await #expect(throws: HostSettingsError.self) {
             _ = try await HostControl.pairing(.refuse, over: bridge)
         }
@@ -270,13 +270,13 @@ struct HostSettingsBridgeTests {
         let failed = RunnerMacStatus(id: id, name: "Runner", slots: .init(state: "unknown", reason: "Timeout"))
         #expect(merged.withNativeCapacity(from: [failed]).publicVM?.state == .offline)
         #expect(HostControl.Runners.summary(merged).contains("owner/Project"))
-        let group = HostControl.Runners.Group(host: "Manager", runnerMacs: [merged], error: "One peer was unreachable.")
+        let group = HostControl.Runners.Group(host: "Coordinator", runnerMacs: [merged], error: "One peer was unreachable.")
         let inventory = try RunnerInventory(report: encoder.encode([group]))
         #expect(inventory.warning == group.error)
         let observed = try #require(inventory.runners.first)
         #expect(observed.slots == merged.slots && observed.publicVM?.details?.vmCount == 2)
         #expect(observed.publicVM?.state == shared.state.rawValue)
-        let failure = HostControl.Runners.Group(host: "Manager", runnerMacs: nil, error: "Offline")
+        let failure = HostControl.Runners.Group(host: "Coordinator", runnerMacs: nil, error: "Offline")
         #expect(try RunnerInventory.failureReason(encoder.encode([failure])) == "Offline")
         #expect(throws: (any Error).self) { _ = try RunnerInventory(report: Data("[]".utf8)) }
         let live = try fields(HostControl.Status.Output(dedicated))
@@ -326,7 +326,7 @@ struct HostSettingsBridgeTests {
     }
 
     @Test(arguments: [false, true])
-    func commandsConnectTheManagerToGitHub(revoked: Bool) async throws {
+    func commandsConnectTheCoordinatorToGitHub(revoked: Bool) async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let installation = HostInstallation(homeDirectory: root)
@@ -338,7 +338,7 @@ struct HostSettingsBridgeTests {
             .init(path: "/user/installations", body: #"{"message":"Bad credentials"}"#, status: 401),
         ])
         let client = await transport.client
-        // The manager asks GitHub for the token once the test lets its wait end, as after the code is entered.
+        // The coordinator asks GitHub for the token once the test lets its wait end, as after the code is entered.
         let authorized = AsyncStream<Void>.makeStream()
         let authentication = GitHubAuthentication(clientID: "app", client: client, store: MemorySecretStore(), sleep: { _ in
             for await _ in authorized.stream { return }
@@ -357,7 +357,7 @@ struct HostSettingsBridgeTests {
             return report
         }
 
-        // The command gets the code to enter, and the manager opens no browser for a sign-in that a command started.
+        // The command gets the code to enter, and the coordinator opens no browser for a sign-in that a command started.
         #expect(try await perform(.signIn).isConnecting)
         try await waitUntil { github.deviceAuthorization != nil }
         let waiting = try await perform(.read)
@@ -450,7 +450,7 @@ struct HostSettingsBridgeTests {
         let listed = try #require(try await output("list") as? [NSDictionary])
         #expect(listed == [added as NSDictionary])
 
-        // A directory at the settings path prevents the manager from saving the next edit.
+        // A directory at the settings path prevents the coordinator from saving the next edit.
         try FileManager.default.removeItem(at: record)
         try FileManager.default.createDirectory(at: record, withIntermediateDirectories: false)
         let error = try await #require(throws: HostSettingsError.self) {
@@ -462,7 +462,7 @@ struct HostSettingsBridgeTests {
         await github.shutDown()
     }
 
-    @Test func githubReloadFailsUntilTheManagerCanReadItsSettings() async throws {
+    @Test func githubReloadFailsUntilTheCoordinatorCanReadItsSettings() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let installation = HostInstallation(homeDirectory: root)
@@ -557,7 +557,7 @@ struct HostSettingsBridgeTests {
         defer { try? FileManager.default.removeItem(at: root) }
         let host = self.host(HostInstallation(homeDirectory: root.appending(path: "Host")))
         let managed = self.host(HostInstallation(homeDirectory: root.appending(path: "Managed")), named: "Managed")
-        // The manager pairs with the Mac as a person does after seeing the same code on both.
+        // The coordinator pairs with the Mac as a person does after seeing the same code on both.
         managed.management.allowManagement()
         try await waitUntil { managed.management.pairingWindow?.port != nil }
         let pairing = Task {
@@ -572,7 +572,7 @@ struct HostSettingsBridgeTests {
         let (server, bridge) = serve(host)
         defer { server.stop() }
 
-        // The command names the Mac as the manager lists it, and the manager passes the change on as for a dashboard.
+        // The command names the Mac as the coordinator lists it, and the coordinator passes the change on as for a paired Mac.
         let paused = try await HostControl.managed("Managed", on: nil, over: bridge) { .setPaused(true, mac: $0) }
         #expect(paused.id == mac.id && paused.settings?.isPaused == true)
         #expect(paused.hostID == nil)
@@ -685,23 +685,23 @@ struct HostSettingsBridgeTests {
         await host.managedMacs.shutDown()
     }
 
-    @Test func aCommandPairsTheManagerWithAMacToManageGivenItsCode() async throws {
+    @Test func aCommandPairsTheCoordinatorWithAMacToManageGivenItsCode() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let host = self.host(HostInstallation(homeDirectory: root.appending(path: "Host")))
         let managed = self.host(HostInstallation(homeDirectory: root.appending(path: "Managed")), named: "Managed")
         let (server, bridge) = serve(host)
         defer { server.stop() }
-        /// Lists the Mac as found on the network once the manager looks for Macs, while it waits for a manager.
+        /// Lists the Mac as found on the network once the coordinator looks for Macs, while it waits for a coordinator.
         func find() async throws {
-            _ = try await managed.answer(pairing: .allow(.manager))
+            _ = try await managed.answer(pairing: .allow(.coordinator))
             try await waitUntil { managed.management.pairingWindow?.port != nil && host.managedMacs.isDiscovering }
             host.managedMacs.pairableMacsChanged([.init(
                 id: UUID().uuidString, name: "Managed", endpoint: try local(managed.management.pairingWindow?.port)
             )])
         }
 
-        // Another code than the manager's ends the pairing on the manager.
+        // Another code than the coordinator's ends the pairing on the coordinator.
         var shown: [String] = []
         let refused = Task {
             try await HostControl.pairManagedMac(named: "Managed", on: nil, timeout: .seconds(30), over: bridge) {
@@ -731,17 +731,17 @@ struct HostSettingsBridgeTests {
         let report = try await pairing.value
         #expect(report.pairedMac?.name == "Managed" && report.macs.map(\.name) == ["Managed"])
         #expect(report.macs.first?.hostID == nil)
-        #expect(managed.management.manager?.name == "Manager")
+        #expect(managed.management.coordinator?.name == "Coordinator")
 
         await managed.management.shutDown()
         await host.managedMacs.shutDown()
     }
 
-    private func host(_ installation: HostInstallation, github: GitHubHostSettings? = nil, named name: String = "Manager") -> HostSettingsModel {
+    private func host(_ installation: HostInstallation, github: GitHubHostSettings? = nil, named name: String = "Coordinator") -> HostSettingsModel {
         HostSettingsModel(
             installation: installation, github: github,
             management: HostManagement(store: MemorySecretStore(), name: name, advertises: false),
-            managedMacs: PairedMacs(store: MemorySecretStore(), name: name, role: .manager, browses: false)
+            managedMacs: PairedMacs(store: MemorySecretStore(), name: name, role: .coordinator, browses: false)
         )
     }
 

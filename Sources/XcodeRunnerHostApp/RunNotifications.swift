@@ -2,16 +2,16 @@ import AppKit
 import UserNotifications
 
 extension HostRun.ID {
-    var notificationIdentifier: String { "\(dashboard.uuidString).\(submission.uuidString)" }
+    var notificationIdentifier: String { "\(client.uuidString).\(submission.uuidString)" }
 
     var notificationInfo: [String: String] {
-        ["dashboard": dashboard.uuidString, "submission": submission.uuidString]
+        ["dashboard": client.uuidString, "submission": submission.uuidString]
     }
 
     init?(notificationInfo info: [AnyHashable: Any]) {
-        guard let dashboard = info["dashboard"] as? String, let submission = info["submission"] as? String,
-              let dashboardID = UUID(uuidString: dashboard), let submissionID = UUID(uuidString: submission) else { return nil }
-        self.init(dashboard: dashboardID, submission: submissionID)
+        guard let client = info["dashboard"] as? String, let submission = info["submission"] as? String,
+              let clientID = UUID(uuidString: client), let submissionID = UUID(uuidString: submission) else { return nil }
+        self.init(client: clientID, submission: submissionID)
     }
 }
 
@@ -101,7 +101,7 @@ final class RunNotifications: NSObject, UNUserNotificationCenterDelegate {
         guard Bundle.main.bundleIdentifier != nil, Bundle.main.bundleURL.pathExtension == "app" else { return }
         let center = UNUserNotificationCenter.current()
         let notifications = RunNotifications(center: center, defaults: .standard, pairing: pairing)
-        pairing.dashboardJobs.notifications = notifications
+        pairing.clientJobs.notifications = notifications
         center.delegate = notifications
     }
 
@@ -191,10 +191,10 @@ final class RunNotifications: NSObject, UNUserNotificationCenterDelegate {
     }
 
     private func shouldPresent(_ id: HostRun.ID) -> Bool {
-        // Unpairing can interrupt a transfer before the manager replies to the removal request.
-        guard preference != .off, let pairing, !pairing.isShuttingDown, pairing.disconnectingHost != id.dashboard,
-              pairing.submitters.contains(id.dashboard) else { return false }
-        return pairing.dashboardJobs.jobs.first { $0.id == id }?.isDetailVisible == false
+        // Unpairing can interrupt a transfer before the coordinator replies to the removal request.
+        guard preference != .off, let pairing, !pairing.isShuttingDown, pairing.disconnectingHost != id.client,
+              pairing.submitters.contains(id.client) else { return false }
+        return pairing.clientJobs.jobs.first { $0.id == id }?.isDetailVisible == false
     }
 
     nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse) async {

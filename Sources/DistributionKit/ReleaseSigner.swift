@@ -84,12 +84,12 @@ extension ReleaseIdentity {
                     workingDirectory: .init(keychain.deletingLastPathComponent().path), platformOptions: options,
                     output: .discarded, error: .discarded)
                 guard result.terminationStatus.isSuccess else {
-                    throw HostSettingsError("Code signing failed on the manager (\(result.terminationStatus)). Check the Developer ID certificate chain and run Prepare and Test Signing.")
+                    throw HostSettingsError("Code signing failed on the coordinator (\(result.terminationStatus)). Check the Developer ID certificate chain and run Prepare and Test Signing.")
                 }
             }
             group.addTask {
                 try await Task.sleep(for: .seconds(90))
-                throw HostSettingsError("Code signing timed out. Run Prepare and Test Signing on the manager and check the timestamp service.")
+                throw HostSettingsError("Code signing timed out. Run Prepare and Test Signing on the coordinator and check the timestamp service.")
             }
             defer { group.cancelAll() }
             try await group.next()
@@ -113,7 +113,7 @@ package struct SignedRelease: Sendable {
     package let certificateSHA1: String
 }
 
-/// Only file contents and relative names cross the job boundary. The manager never
+/// Only file contents and relative names cross the job boundary. The coordinator never
 /// runs a build script, mounts a disk image or takes tool arguments from the job.
 struct ReleaseSigner {
     let root: URL
@@ -164,7 +164,7 @@ struct ReleaseSigner {
             guard fstatfs(source.fileDescriptor, &volume) == 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
             guard let count = UInt64(exactly: bytes), volume.f_bavail > 0,
                   count < volume.f_bavail * UInt64(volume.f_bsize) else {
-                throw HostSettingsError("The release product does not fit on the manager’s build volume.")
+                throw HostSettingsError("The release product does not fit on the coordinator’s build volume.")
             }
         }
         try files.createDirectory(at: directory, withIntermediateDirectories: false)
@@ -217,7 +217,7 @@ struct ReleaseSigner {
     }
 
     // notarytool requires a file. Unlink it before writing any PEM bytes. The descriptor
-    // belongs to this submission only and closes even if the manager is terminated.
+    // belongs to this submission only and closes even if the coordinator is terminated.
     private func notaryTool(_ arguments: [String]) async throws -> Data {
         let file = root.appending(path: "notary")
         let fd = open(file.path, O_EXCL | O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
@@ -235,7 +235,7 @@ struct ReleaseSigner {
             environment: .custom(["HOME": NSHomeDirectory(), "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"]),
             workingDirectory: .init(root.path), platformOptions: options, input: .fileDescriptor(.init(rawValue: fd), closeAfterSpawningProcess: false),
             output: .bytes(limit: 1024 * 1024), error: .discarded)
-        guard result.terminationStatus.isSuccess else { throw HostSettingsError("Notarization failed on the manager.") }
+        guard result.terminationStatus.isSuccess else { throw HostSettingsError("Notarization failed on the coordinator.") }
         return Data(result.standardOutput)
     }
 
@@ -263,7 +263,7 @@ struct ReleaseSigner {
         let result = try await Subprocess.run(.path(.init(executable)), arguments: .init(args),
             environment: .custom(["HOME": NSHomeDirectory(), "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"]),
             workingDirectory: .init(root.path), platformOptions: options, output: .discarded, error: .discarded)
-        guard result.terminationStatus.isSuccess else { throw HostSettingsError("\(step) failed on the manager (\(result.terminationStatus)).") }
+        guard result.terminationStatus.isSuccess else { throw HostSettingsError("\(step) failed on the coordinator (\(result.terminationStatus)).") }
     }
 
     func signTargets(_ product: Product, keychain: URL,

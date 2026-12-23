@@ -23,7 +23,7 @@ package struct TestFlightStatus: Codable, Equatable, Sendable {
     }
 }
 
-/// Only the manager reads this Keychain item. No read reply carries a credential.
+/// Only the coordinator reads this Keychain item. No read reply carries a credential.
 struct StoreCredentials: Codable {
     let app: String
     let key: String

@@ -2,7 +2,7 @@ import CryptoKit
 import Foundation
 import Subprocess
 
-/// Why this Mac could not run a dashboard's build or test, as the dashboard shows it.
+/// Why this Mac could not run a paired Mac's build or test, as the paired Mac shows it.
 package struct RemoteOperationFailure: LocalizedError {
     package let message: String
 
@@ -180,7 +180,7 @@ package struct Checkout: Equatable, Sendable {
                 }
                 return (item, entry.dropFirst(baseComponents.count).joined(separator: "/"), type)
             } catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile {
-                throw RemoteOperationFailure("--include-path does not exist: \(path). Generate or correct the path on the dashboard and retry.")
+                throw RemoteOperationFailure("--include-path does not exist: \(path). Generate or correct the path on the paired Mac and retry.")
             }
         }
     }
@@ -243,7 +243,7 @@ package struct Checkout: Equatable, Sendable {
         files.insert(path)
     }
 
-    /// A dashboard results folder may not exist yet, even when a parent is a symlink.
+    /// A client results folder may not exist yet, even when a parent is a symlink.
     private static func resolvedLocation(_ url: URL) -> URL {
         var ancestor = url.standardizedFileURL
         var missing: [String] = []
@@ -261,7 +261,7 @@ package struct Checkout: Equatable, Sendable {
         var files: [String] = []
         var seen: Set<String> = []
         var resultFolders: [String: Bool] = [:]
-        // CLI and dashboard jobs may have used different working directories and output paths.
+        // CLI and client jobs may have used different working directories and output paths.
         func isResult(_ path: String) -> Bool {
             guard path.utf8.count >= 36 else { return false }
             for component in path.split(separator: "/") where component.utf8.count >= 36 {

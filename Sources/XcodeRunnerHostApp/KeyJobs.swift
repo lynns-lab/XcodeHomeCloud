@@ -3,12 +3,12 @@ import Foundation
 import XcodeRunnerHostProtocol
 import XcodeRunnerVM
 
-/// This object never crosses the host link. One dispatch authorizes exactly one manager task.
+/// This object never crosses the host link. One dispatch authorizes exactly one coordinator task.
 @MainActor
 final class KeyJobs {
     @MainActor final class Job {
         let access: KeyAccess
-        let dashboard: UUID?
+        let client: UUID?
         var status: KeyJobStatus
         var receipt: GitHubClient.AuthorizationRun?
         var failure: (any Error)?
@@ -18,15 +18,15 @@ final class KeyJobs {
         var finished = false
         var success = false
 
-        init(_ access: KeyAccess, dashboard: UUID?) {
+        init(_ access: KeyAccess, client: UUID?) {
             self.access = access
-            self.dashboard = dashboard
+            self.client = client
             status = KeyJobStatus(id: UUID(), grant: access.grant)
         }
     }
 
     private struct Request {
-        let dashboard: UUID
+        let client: UUID
         let requiresAdministrator: Bool
         var preparation: Task<Void, Never>?
         var result: HostLinkReply?
@@ -35,13 +35,13 @@ final class KeyJobs {
 
     private var requests: [UUID: Request] = [:]
 
-    func reply(_ id: UUID, request: KeyRequest?, dashboard: UUID, on host: HostSettingsModel) -> HostLinkReply {
-        guard host.authorizesDashboard(dashboard) else { return .refused("Dashboard pairing changed.") }
+    func reply(_ id: UUID, request: KeyRequest?, client: UUID, on host: HostSettingsModel) -> HostLinkReply {
+        guard host.authorizesClient(client) else { return .refused("Client pairing changed.") }
         requests = requests.filter { $0.value.completed.map { Date().timeIntervalSince($0) < 900 } ?? true }
         if let current = requests[id] {
-            guard current.dashboard == dashboard else { return .refused("Request belongs to another dashboard.") }
+            guard current.client == client else { return .refused("Request belongs to another Mac.") }
             if current.requiresAdministrator {
-                do { try host.requireKeyAdministrator(dashboard) }
+                do { try host.requireAdmin(client) }
                 catch { return .refused(error.localizedDescription) }
             }
             return current.result ?? .pendingKeyRequest(id)
@@ -51,15 +51,15 @@ final class KeyJobs {
         case .keys, .distribution(.save), .distribution(.remove): true
         default: false
         }
-        requests[id] = Request(dashboard: dashboard, requiresAdministrator: requiresAdministrator)
+        requests[id] = Request(client: client, requiresAdministrator: requiresAdministrator)
         let task = Task {
             let result: HostLinkReply
             do {
                 switch request {
                 case .keys(let action):
-                    result = .releaseKeys(try await host.manageReleaseKeys(action, from: dashboard))
+                    result = .releaseKeys(try await host.manageReleaseKeys(action, from: client))
                 case .distribution(let action):
-                    result = .distribution(try await host.distribution.answer(action, from: dashboard, settings: host))
+                    result = .distribution(try await host.distribution.answer(action, from: client, settings: host))
                 }
             } catch { result = .refused(error.localizedDescription) }
             requests[id]?.preparation = nil
@@ -73,9 +73,9 @@ final class KeyJobs {
         return .pendingKeyRequest(id)
     }
 
-    func cancelPreparation(_ id: UUID, dashboard: UUID, on host: HostSettingsModel) -> HostLinkReply {
-        guard host.authorizesDashboard(dashboard), let request = requests[id], request.dashboard == dashboard,
-              !request.requiresAdministrator else { return .refused("Check the manager and refresh Runs.") }
+    func cancelPreparation(_ id: UUID, client: UUID, on host: HostSettingsModel) -> HostLinkReply {
+        guard host.authorizesClient(client), let request = requests[id], request.client == client,
+              !request.requiresAdministrator else { return .refused("Check the coordinator and refresh Runs.") }
         if let result = request.result { return result }
         guard let task = request.preparation else { return .refused("Check Runs before cancelling this operation.") }
         task.cancel()
@@ -84,22 +84,22 @@ final class KeyJobs {
 
     private var jobs: [UUID: Job] = [:]
 
-    func statuses(for dashboard: UUID?) -> [KeyJobStatus] {
-        jobs.values.filter { $0.dashboard == dashboard || $0.dashboard == nil }.map {
+    func statuses(for client: UUID?) -> [KeyJobStatus] {
+        jobs.values.filter { $0.client == client || $0.client == nil }.map {
             var status = $0.status
-            status.canCancel = $0.dashboard != nil && $0.verify == nil
+            status.canCancel = $0.client != nil && $0.verify == nil
             return status
         }
     }
 
-    func cancel(_ id: UUID, from dashboard: UUID) throws {
-        guard let job = jobs[id], job.dashboard == dashboard, job.verify == nil else { throw HostLinkError.rejected }
+    func cancel(_ id: UUID, from client: UUID) throws {
+        guard let job = jobs[id], job.client == client, job.verify == nil else { throw HostLinkError.rejected }
         job.failure = CancellationError()
     }
 
-    func begin(_ access: KeyAccess, on host: HostSettingsModel, dashboard: UUID?,
+    func begin(_ access: KeyAccess, on host: HostSettingsModel, client: UUID?,
                validate: @MainActor () async throws -> Void) async throws -> Job {
-        let job = Job(access, dashboard: dashboard)
+        let job = Job(access, client: client)
         let id = job.status.id
         jobs[id] = job
         do {
@@ -116,7 +116,7 @@ final class KeyJobs {
                 try Task.checkCancellation()
                 if let failure = job.failure { throw failure }
                 guard ContinuousClock.now < deadline, host.isRunning else {
-                    throw HostSettingsError("Authorization timed out or the manager stopped. Retry the request.")
+                    throw HostSettingsError("Authorization timed out or the coordinator stopped. Retry the request.")
                 }
                 if !job.claimed && nextPoll <= Date() {
                     try await validate()
@@ -135,7 +135,7 @@ final class KeyJobs {
                 do {
                     try await Task { try await host.github.cancelAuthorization(receipt, grant: access.grant) }.value
                 } catch {
-                    var event = host.auditEvent("keys.cancelWorkflow", category: "signing", requester: dashboard, outcome: "failed")
+                    var event = host.auditEvent("keys.cancelWorkflow", category: "signing", requester: client, outcome: "failed")
                     event.repository = String(access.grant.repository.id)
                     event.details["githubRunID"] = String(receipt.id)
                     event.restricted = true
@@ -151,14 +151,14 @@ final class KeyJobs {
         job.finished = true
         job.verify = nil
         jobs[job.status.id] = nil
-        var event = host.auditEvent("keys.authorization", category: "signing", requester: job.dashboard,
+        var event = host.auditEvent("keys.authorization", category: "signing", requester: job.client,
                                     outcome: job.success ? "succeeded" : "failed")
         event.operationID = job.status.id.uuidString
         event.repository = String(job.status.repository)
         event.details = ["operation": job.status.operation, "keys": job.access.keys.map { $0.id.uuidString }.joined(separator: ","),
                          "phase": job.status.state, "actorID": String(job.access.grant.user?.id ?? 0)]
         event.details["githubRunID"] = job.receipt.map { String($0.id) }
-        if job.dashboard == nil { event.actor = "system"; event.source = "system" }
+        if job.client == nil { event.actor = "system"; event.source = "system" }
         event.restricted = true
         host.audit.record(event)
     }
@@ -218,7 +218,7 @@ final class KeyJobs {
             }
             guard ownsJob else { throw HostLinkError.rejected }
             job.verify = nil
-            try await send(SigningFrame(error: job.success ? nil : "The manager stopped the operation.", done: true))
+            try await send(SigningFrame(error: job.success ? nil : "The coordinator stopped the operation.", done: true))
             audit.record("receipt", job.success ? "succeeded" : "failed")
         } catch {
             if ownsJob {

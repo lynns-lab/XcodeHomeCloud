@@ -242,7 +242,7 @@ enum RunnerEnvironment {
         }
 
         func changesRouting(since initial: Detection?, directory: String?, registered: Set<String>, advertised: Set<String>) -> Bool {
-            // The manager updates the registration separately when it changes the selected Xcode.
+            // The coordinator updates the registration separately when it changes the selected Xcode.
             guard self !== initial, directory == nil || directory == developerDirectory else { return false }
             return registered.intersection(labels) != advertised
         }
@@ -365,7 +365,7 @@ protocol RunnerMac: Sendable {
     func configureJobRunner(_ runner: String, repositoryID: Int, labels: [String], developerDirectory: String?) async throws
     func retainRegistration(_ runner: String) async throws
     func markRemoved(_ runner: String) async throws
-    /// Records the labels of the Mac's lists that its runners have, after the manager put them on the runners.
+    /// Records the labels of the Mac's lists that its runners have, after the coordinator put them on the runners.
     func markLabelsApplied(_ labels: [String]) async throws
 }
 
@@ -384,7 +384,7 @@ protocol RunnerMac: Sendable {
     func finish(_ directory: URL) { runners.remove(directory.lastPathComponent) }
 }
 
-/// A Mac's runner folders, read at once so that a Mac can send them to its manager.
+/// A Mac's runner folders, read at once so that a Mac can send them to its coordinator.
 struct RunnerInventory: Codable, Sendable {
     /// An entry in the runners root whose type could not be read.
     struct UnreadableEntry: Codable, Sendable {

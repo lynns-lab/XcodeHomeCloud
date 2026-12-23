@@ -565,21 +565,21 @@ struct HostInstallationTests {
         let record = #"{"local":{"environment":[],"buildSettings":[{"id":"664665C9-68F5-497E-970F-1B5449781710","isEnabled":true,"name":"MODE","value":"local"}]},"inherited":{"environment":[],"buildSettings":[]}}"#
         try Data(record.utf8).write(to: file)
         let store = ParameterStore(hostRoot: root)
-        let manager = UUID()
+        let coordinator = UUID()
         var inherited = HostJobOptions()
         inherited.environment = [.init(name: "REGION", value: "managed")]
-        try store.inherit(inherited, from: manager)
+        try store.inherit(inherited, from: coordinator)
         let snapshot = try store.read()
-        #expect(snapshot.options(managedBy: manager) == inherited)
+        #expect(snapshot.options(managedBy: coordinator) == inherited)
         #expect(snapshot.options(managedBy: UUID()) == HostJobOptions())
         #expect(snapshot.options(managedBy: nil).buildSettings.first?.value == "local")
         #expect(throws: (any Error).self) {
             try store.update([.environment: [.init(name: "BAD=NAME", value: "wrong")]])
         }
-        #expect(try store.read().options(managedBy: manager) == inherited)
+        #expect(try store.read().options(managedBy: coordinator) == inherited)
         let updated = try store.update([.environment: [.init(name: "REGION", value: "local")]])
         #expect(updated.buildSettings == snapshot.options(managedBy: nil).buildSettings)
-        #expect(try store.read().options(managedBy: manager) == HostJobOptions())
+        #expect(try store.read().options(managedBy: coordinator) == HostJobOptions())
     }
 
     @Test func runnerJobsUseEnabledDefaultsAndKeepExplicitOverrides() throws {

@@ -68,7 +68,7 @@ struct AuditSummary: Codable, Sendable {
     let groups: [Group]
 }
 
-/// The manager scans matching rows newest first. Retain only the facts needed
+/// The coordinator scans matching rows newest first. Retain only the facts needed
 /// per attempt, so candidate lists and repeated observations don't weight the statistics.
 struct AuditAggregation {
     let groupBy: AuditGrouping
@@ -97,7 +97,7 @@ struct AuditAggregation {
                 }
                 retry = retry || fields["previousDispatchID"] != nil || fields["failedDeliveryID"] != nil
             }
-            if event.event == "dispatch.reserved" || (event.event == "submission.finished" && event.mac != "manager") {
+            if event.event == "dispatch.reserved" || (event.event == "submission.finished" && UUID(uuidString: event.mac) != nil) {
                 selected = event
             } else if event.event == "submission.candidate" && selected?.event != "submission.finished" {
                 let sequence = fields["sequence"].flatMap(Int.init) ?? 0

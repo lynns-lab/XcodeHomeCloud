@@ -113,15 +113,15 @@ enum HostPreview {
         InstalledXcode(application: URL(filePath: "/Applications/Xcode_26.6.app"), version: "26.6", build: "17F42"),
     ]
 
-    /// A manager window's content, which shows `pane` of a Mac with `settings(isSignedIn:pairing:isPaused:savedXcodeIsRemoved:)`.
+    /// A coordinator window's content, which shows `pane` of a Mac with `settings(isSignedIn:pairing:isPaused:savedXcodeIsRemoved:)`.
     static func hostWindow(
         pane: HostPane, isSignedIn: Bool, pairing: Pairing = .none, isPaused: Bool = false, savedXcodeIsRemoved: Bool = false
-    ) -> DashboardSplitViewController {
+    ) -> ClientSplitViewController {
         let settings = settings(
             isSignedIn: isSignedIn, pairing: pairing, isPaused: isPaused, savedXcodeIsRemoved: savedXcodeIsRemoved
         )
-        let hosts = PairedMacs(store: PreviewSecretStore(), name: HostPane.macName, role: .dashboard, browses: false)
-        return DashboardSplitViewController(model: DashboardWindowModel(pairing: hosts, service: settings, pane: pane))
+        let hosts = PairedMacs(store: PreviewSecretStore(), name: HostPane.macName, role: .client, browses: false)
+        return ClientSplitViewController(model: ClientWindowModel(pairing: hosts, service: settings, pane: pane))
     }
 
     /// A Mac's settings.
@@ -137,12 +137,12 @@ enum HostPreview {
         switch pairing {
         case .managing, .managingConnected: try? managedMacStore.write(JSONEncoder().encode(managedMacs))
         case .managed(let name):
-            let manager = HostPairing(id: UUID(), name: name, key: Data(count: 32))
-            try? managingHost.write(JSONEncoder().encode(HostManagement.Record(hostID: UUID(), manager: manager)))
+            let coordinator = HostPairing(id: UUID(), name: name, key: Data(count: 32))
+            try? managingHost.write(JSONEncoder().encode(HostManagement.Record(hostID: UUID(), coordinator: coordinator)))
         case .shown(let names):
             try? managedMacStore.write(JSONEncoder().encode(managedMacs))
-            let dashboards = names.map { HostPairing(id: UUID(), name: $0, key: Data(count: 32)) }
-            try? managingHost.write(JSONEncoder().encode(HostManagement.Record(hostID: UUID(), dashboards: dashboards)))
+            let clients = names.map { HostPairing(id: UUID(), name: $0, key: Data(count: 32)) }
+            try? managingHost.write(JSONEncoder().encode(HostManagement.Record(hostID: UUID(), clients: clients)))
         case .none, .waitingToPair, .asked, .askedToShow: break
         }
         if savedXcodeIsRemoved {
@@ -155,18 +155,18 @@ enum HostPreview {
         let settings = HostSettingsModel(
             installation: installation, github: github,
             management: HostManagement(store: managingHost, name: HostPane.macName, advertises: false),
-            managedMacs: PairedMacs(store: managedMacStore, name: HostPane.macName, role: .manager, browses: false),
+            managedMacs: PairedMacs(store: managedMacStore, name: HostPane.macName, role: .coordinator, browses: false),
             installedXcodes: { [xcodes] in xcodes }
         )
         switch pairing {
         case .waitingToPair: settings.management.allowManagement()
         case .asked(let name):
             requestPairing(
-                from: PairedMacs(store: PreviewSecretStore(), name: name, role: .manager, browses: false), with: settings.management
+                from: PairedMacs(store: PreviewSecretStore(), name: name, role: .coordinator, browses: false), with: settings.management
             )
         case .askedToShow(let name):
             requestPairing(
-                from: PairedMacs(store: PreviewSecretStore(), name: name, role: .dashboard, browses: false), with: settings.management
+                from: PairedMacs(store: PreviewSecretStore(), name: name, role: .client, browses: false), with: settings.management
             )
         case .managingConnected(let stopsAnswering):
             connect(managedMacs[0], to: settings.managedMacs, stopsAnswering: stopsAnswering)
@@ -224,13 +224,13 @@ enum HostPreview {
 
     /// Answers as `mac` over the loopback interface with its own settings, and has `macs` read them as browsing does.
     ///
-    /// - Parameter managing: A Mac that the answering Mac manages, which a dashboard then lists under it.
+    /// - Parameter managing: A Mac that the answering Mac manages, which a paired Mac then lists under it.
     static func connect(_ mac: PairedMac, to macs: PairedMacs, stopsAnswering: Bool, managing managed: PairedMac? = nil) {
         let store = PreviewSecretStore()
         let pairing = HostPairing(id: mac.id, name: HostPane.macName, key: mac.pairing.key)
         let record = switch macs.role {
-        case .manager: HostManagement.Record(hostID: mac.hostID, manager: pairing)
-        case .dashboard: HostManagement.Record(hostID: mac.hostID, dashboards: [pairing])
+        case .coordinator: HostManagement.Record(hostID: mac.hostID, coordinator: pairing)
+        case .client: HostManagement.Record(hostID: mac.hostID, clients: [pairing])
         }
         try? store.write(JSONEncoder().encode(record))
         let installation = HostInstallation(homeDirectory: .temporaryDirectory.appending(path: UUID().uuidString))
@@ -239,7 +239,7 @@ enum HostPreview {
         let settings = HostSettingsModel(
             installation: installation, github: gitHubSettings(installation: installation, isSignedIn: true),
             management: HostManagement(store: store, name: mac.name, advertises: false),
-            managedMacs: PairedMacs(store: managedMacs, name: mac.name, role: .manager, browses: false)
+            managedMacs: PairedMacs(store: managedMacs, name: mac.name, role: .coordinator, browses: false)
         )
         if let managed { connect(managed, to: settings.managedMacs, stopsAnswering: false) }
         settings.hostState = .running
@@ -248,12 +248,12 @@ enum HostPreview {
             RunnerSettingsRow(directory: installation.legacyRunnersRoot.appending(path: "1"), name: "\(mac.name)-XcodeRunnerKit-1", state: .running, configurationError: nil),
         ]
         settings.management.start()
-        if macs.role == .dashboard {
+        if macs.role == .client {
             for (index, scheme) in ["Reader", "Networking", "Reader", "Widget", "Reader"].enumerated() {
                 let operation = RemoteOperation(repository: "sample", name: "Reader", directory: "",
                     command: .xcode(.init(index.isMultiple(of: 2) ? .test : .build, arguments: ["--scheme=" + scheme])))
                 let date = Date.now.addingTimeInterval(-Double(5 - index) * 360)
-                var run = HostRun(operation: operation, dashboard: pairing, requestedAt: date)
+                var run = HostRun(operation: operation, client: pairing, requestedAt: date)
                 run.runner = index.isMultiple(of: 2) ? mac.name : managed?.name
                 run.startedAt = date.addingTimeInterval(12)
                 run.state = index == 4 ? .running : (index == 2 ? .failed : .succeeded)
@@ -267,7 +267,7 @@ enum HostPreview {
         }
         Task {
             await settings.configureDefaultPool()
-            if macs.role == .dashboard {
+            if macs.role == .client {
                 _ = try? await settings.pool.configureHosted(.init(macOSJobs: 2, checkJobs: 1))
             }
             await settings.refreshPoolStatus()
@@ -292,8 +292,8 @@ enum HostPreview {
     /// Pairs over loopback so previews can show either end of the request.
     static func requestPairing(from macs: PairedMacs, in model: AddMacModel? = nil, with management: HostManagement) {
         switch macs.role {
-        case .manager: management.allowManagement()
-        case .dashboard: management.allowDashboard()
+        case .coordinator: management.allowManagement()
+        case .client: management.allowClient()
         }
         Task {
             // The preview shows the request while both Macs wait, and shows nothing if it fails.
@@ -316,21 +316,21 @@ enum HostPreview {
         }
     }
 
-    /// The managed runner shown on the dashboard.
+    /// The managed runner shown on the paired Mac.
     static let hostManagedMac = PairedMac(pairing: HostPairing(id: UUID(), name: "MacBook Air", key: Data(count: 32)), hostID: UUID())
 
-    /// A dashboard window's content. Its manager answers over the loopback interface unless it is `notFound`.
-    static func dashboard(
+    /// A client window's content. Its coordinator answers over the loopback interface unless it is `notFound`.
+    static func client(
         hasHost: Bool, notFound: Bool = false, pane: HostPane? = nil
-    ) -> DashboardSplitViewController {
+    ) -> ClientSplitViewController {
         let store = PreviewSecretStore()
         let host = PairedMac(pairing: HostPairing(id: UUID(), name: "Mac mini", key: Data(count: 32)), hostID: UUID())
         if hasHost { try? store.write(JSONEncoder().encode([host])) }
-        let hosts = PairedMacs(store: store, name: HostPane.macName, role: .dashboard, browses: false)
+        let hosts = PairedMacs(store: store, name: HostPane.macName, role: .client, browses: false)
         if notFound { hosts.browsingStateChanged(.ready, discoveryTimeout: .zero) }
         else if hasHost { connect(host, to: hosts, stopsAnswering: false, managing: hostManagedMac) }
-        return DashboardSplitViewController(
-            model: DashboardWindowModel(pairing: hosts, pane: pane)
+        return ClientSplitViewController(
+            model: ClientWindowModel(pairing: hosts, pane: pane)
         )
     }
 }

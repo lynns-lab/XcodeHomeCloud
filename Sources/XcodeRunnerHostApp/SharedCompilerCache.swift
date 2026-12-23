@@ -67,14 +67,14 @@ private final class CompilerReader: Sendable {
     private let requests: AsyncStream<Lookup>.Continuation
     private let connection: Task<Void, Never>
 
-    init(manager: HostPairing, scope: CompilerScope) {
+    init(coordinator: HostPairing, scope: CompilerScope) {
         let (stream, requests) = AsyncStream<Lookup>.makeStream(bufferingPolicy: .bufferingOldest(ProcessInfo.processInfo.activeProcessorCount))
         self.requests = requests
         connection = Task {
-            let endpoint = NWEndpoint.service(name: PackageFetch.serviceName(manager.id), type: HostLink.managementService,
+            let endpoint = NWEndpoint.service(name: PackageFetch.serviceName(coordinator.id), type: HostLink.managementService,
                                               domain: "local.", interface: nil)
             do {
-                try await HostLink.exchange(with: endpoint, key: manager.managerKey, identity: manager.id.uuidString) { exchange in
+                try await HostLink.exchange(with: endpoint, key: coordinator.coordinatorKey, identity: coordinator.id.uuidString) { exchange in
                     for await lookup in stream {
                         defer { lookup.reply.finish() }
                         guard lookup.claim() else { continue }
@@ -301,9 +301,9 @@ actor CompilerJobSession {
 
     init(open: @escaping @Sendable (Int64) async -> CompilerSession?) { self.open = open }
 
-    init(dashboard: CompilerSession) {
+    init(client: CompilerSession) {
         open = nil
-        session = dashboard
+        session = client
     }
 
     private func opened(_ result: CompilerSession?, writable: Bool) {
@@ -348,7 +348,7 @@ actor CompilerJobSession {
             canUpload = canUpload && writable
             return disconnected || ended ? nil : value
         }
-        // GitHub checks share the manager's API queue and can outlast a compiler lookup.
+        // GitHub checks share the coordinator's API queue and can outlast a compiler lookup.
         guard opening == nil, available else { return nil }
         disconnected = true
         if let session {
@@ -388,8 +388,8 @@ final class SharedCompilerCache {
     nonisolated static let entryLimit = 100_000
     nonisolated static let batchLimit = 256 * 1024 * 1024
     private weak var settings: HostSettingsModel?
-    private let dedicatedManager: HostPairing?
-    private var currentManager: HostPairing? { dedicatedManager ?? settings?.management.manager }
+    private let dedicatedCoordinator: HostPairing?
+    private var currentCoordinator: HostPairing? { dedicatedCoordinator ?? settings?.management.coordinator }
     private var store: CompilerStore?
     private var queue: [Batch] = []
     private let buffer = CompilerBuffer()
@@ -397,7 +397,7 @@ final class SharedCompilerCache {
     private var sending = false
 
     private struct Batch {
-        let manager: HostPairing?
+        let coordinator: HostPairing?
         let scope: CompilerScope
         var values: [CacheKey: CompilerBuffer.Entry] = [:]
         var manifests: [CompilerManifest] = []
@@ -405,49 +405,49 @@ final class SharedCompilerCache {
 
     init(settings: HostSettingsModel) {
         self.settings = settings
-        dedicatedManager = nil
+        dedicatedCoordinator = nil
     }
 
-    init(manager: HostPairing) { dedicatedManager = manager }
+    init(coordinator: HostPairing) { dedicatedCoordinator = coordinator }
     func attach(_ storage: HostInstallation.Storage) { store = CompilerStore(storage: storage) }
 
     func cleanIfNeeded(continuing: Bool) async {
-        guard let settings, settings.management.manager == nil, let store else { return }
+        guard let settings, settings.management.coordinator == nil, let store else { return }
         do { try await store.cleanIfNeeded(continuing: continuing) }
         catch is CancellationError { }
         catch { Self.log.notice("Could not check free space for the shared compiler cache.") }
     }
 
     private func accepts(_ scope: CompilerScope) -> Bool {
-        guard let settings, settings.management.manager == nil else { return false }
+        guard let settings, settings.management.coordinator == nil else { return false }
         return settings.github.compilerScope(repository: scope.repository, isPublic: scope.isPublic) == scope
     }
 
     // CI chooses its fallback before Xcode starts. The job still needs a fresh grant after pickup.
     func hasPublicCache(for repository: Int) async -> Bool {
         let probe = CompilerRequest.open(repository: repository, isPublic: true, job: nil)
-        guard case .available(let scope, _) = try? await request(probe, manager: currentManager) else { return false }
+        guard case .available(let scope, _) = try? await request(probe, coordinator: currentCoordinator) else { return false }
         return scope.repository == repository && scope.isPublic
     }
 
     func open(repository: Int, isPublic: Bool?, job: CompilerJobID?) async -> CompilerSession? {
-        let manager = currentManager
-        guard manager != nil || store != nil else { return nil }
+        let coordinator = currentCoordinator
+        guard coordinator != nil || store != nil else { return nil }
         do {
-            let grant = try await request(.open(repository: repository, isPublic: isPublic, job: job), manager: manager)
+            let grant = try await request(.open(repository: repository, isPublic: isPublic, job: job), coordinator: coordinator)
             guard case .available(let scope, let writable) = grant,
                   scope.repository == repository, isPublic == nil || scope.isPublic == isPublic else { return nil }
             let submit: (@Sendable ([CacheKey: CompilerBuffer.Entry]) async -> Void)?
             if writable, let job {
-                submit = { [weak self] values in await self?.enqueue(scope, manager: manager, job: job, values: values) }
+                submit = { [weak self] values in await self?.enqueue(scope, coordinator: coordinator, job: job, values: values) }
             } else { submit = nil }
-            let reader = manager.map { CompilerReader(manager: $0, scope: scope) }
+            let reader = coordinator.map { CompilerReader(coordinator: $0, scope: scope) }
             return CompilerSession(buffer: buffer, onPressure: { [weak self] in await self?.flush() }, read: { [weak self] key in
                 if let reader {
-                    guard await self?.currentManager == manager else { throw HostLinkError.rejected }
+                    guard await self?.currentCoordinator == coordinator else { throw HostLinkError.rejected }
                     return try await reader.read(key)
                 }
-                guard let self, case .data(let result) = try await self.request(.read(scope, key), manager: manager) else {
+                guard let self, case .data(let result) = try await self.request(.read(scope, key), coordinator: coordinator) else {
                     throw HostLinkError.unexpectedReply
                 }
                 return result
@@ -458,11 +458,11 @@ final class SharedCompilerCache {
         }
     }
 
-    private func request(_ message: CompilerRequest, manager: HostPairing?) async throws -> CompilerReply {
-        guard currentManager == manager else { throw HostLinkError.rejected }
-        if let manager {
+    private func request(_ message: CompilerRequest, coordinator: HostPairing?) async throws -> CompilerReply {
+        guard currentCoordinator == coordinator else { throw HostLinkError.rejected }
+        if let coordinator {
             let timeout: Duration = if case .open(_, _, .some) = message { PairedMacs.changeTimeout } else { .seconds(3) }
-            let reply = try await manager.sendToManager(.compilerCache(message), timeout: timeout)
+            let reply = try await coordinator.sendToCoordinator(.compilerCache(message), timeout: timeout)
             guard case .compilerCache(let result) = reply else { throw HostLinkError.unexpectedReply }
             return result
         }
@@ -548,8 +548,8 @@ final class SharedCompilerCache {
         }
     }
 
-    private func enqueue(_ scope: CompilerScope, manager: HostPairing?, job: CompilerJobID, values: [CacheKey: CompilerBuffer.Entry]) {
-        guard currentManager == manager else { return }
+    private func enqueue(_ scope: CompilerScope, coordinator: HostPairing?, job: CompilerJobID, values: [CacheKey: CompilerBuffer.Entry]) {
+        guard currentCoordinator == coordinator else { return }
         // Identical payloads still need per-job keys. Bound the whole waiting queue while another upload runs.
         if !CompilerManifest.fits(queue.flatMap(\.manifests), adding: values.count) {
             flush()
@@ -561,13 +561,13 @@ final class SharedCompilerCache {
         let wasEmpty = queue.isEmpty
         // Different payloads for one action need separate offers until both jobs are verified.
         let index = queue.firstIndex { batch in
-            batch.manager == manager && batch.scope == scope &&
+            batch.coordinator == coordinator && batch.scope == scope &&
                 values.allSatisfy { key, entry in
                     guard let existing = batch.values[key] else { return true }
                     return existing.data == entry.data
                 }
         } ?? queue.count
-        if index == queue.count { queue.append(.init(manager: manager, scope: scope)) }
+        if index == queue.count { queue.append(.init(coordinator: coordinator, scope: scope)) }
         queue[index].manifests.append(.init(job: job, keys: Set(values.keys)))
         queue[index].values.merge(values) { existing, _ in existing }
         if buffer.full { flush() }
@@ -598,12 +598,12 @@ final class SharedCompilerCache {
     }
 
     private func send(_ batch: Batch) async throws {
-        guard currentManager == batch.manager else { throw HostLinkError.rejected }
-        if let manager = batch.manager {
-            let endpoint = NWEndpoint.service(name: PackageFetch.serviceName(manager.id), type: HostLink.managementService,
+        guard currentCoordinator == batch.coordinator else { throw HostLinkError.rejected }
+        if let coordinator = batch.coordinator {
+            let endpoint = NWEndpoint.service(name: PackageFetch.serviceName(coordinator.id), type: HostLink.managementService,
                                               domain: "local.", interface: nil)
             try await HostLink.within(.seconds(120)) {
-                try await HostLink.exchange(with: endpoint, key: manager.managerKey, identity: manager.id.uuidString) { exchange in
+                try await HostLink.exchange(with: endpoint, key: coordinator.coordinatorKey, identity: coordinator.id.uuidString) { exchange in
                     try await exchange.send(.compilerCache(.offer(batch.scope, batch.manifests)))
                     guard case .compilerCache(.missing(let keys)) = try await exchange.receive() else {
                         throw HostLinkError.unexpectedReply

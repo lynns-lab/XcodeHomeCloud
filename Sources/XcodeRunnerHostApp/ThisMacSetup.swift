@@ -5,18 +5,18 @@ import Subprocess
 import XcodeRunnerHostProtocol
 import XcodeRunnerHostSupport
 
-/// Sets up the dashboard as a runner, starts the local service and pairs it with the manager.
+/// Sets up the paired Mac as a runner, starts the local service and pairs it with the coordinator.
 @MainActor @Observable
 final class ThisMacSetup {
     enum Phase: Equatable {
         /// The sheet offers to install the service.
         case offered
         case installing
-        /// The sheet lists this Mac while it waits for a manager.
+        /// The sheet lists this Mac while it waits for a coordinator.
         case waiting
-        /// The wait ended before a manager paired with this Mac.
+        /// The wait ended before a coordinator paired with this Mac.
         case ended
-        /// This Mac is paired with its manager.
+        /// This Mac is paired with its coordinator.
         case managed
         case failed(String)
     }
@@ -62,8 +62,8 @@ final class ThisMacSetup {
         phase = .offered
     }
 
-    /// General and Add Runner share the dashboard's setup and pairing state.
-    static func forDashboard() -> ThisMacSetup? {
+    /// General and Add Runner share the paired Mac's setup and pairing state.
+    static func forClient() -> ThisMacSetup? {
         guard !HostControl.runsHost, installer != nil else { return nil }
         return ThisMacSetup()
     }
@@ -74,7 +74,7 @@ final class ThisMacSetup {
         return script.flatMap { FileManager.default.fileExists(atPath: $0.path(percentEncoded: false)) ? $0 : nil }
     }
 
-    /// Installs the service and has it wait for a manager.
+    /// Installs the service and has it wait for a coordinator.
     func start() {
         switch phase {
         case .installing, .waiting, .managed: return
@@ -90,7 +90,7 @@ final class ThisMacSetup {
                     didInstall?()
                 }
                 isInstalled = true
-                try await waitForManager()
+                try await waitForCoordinator()
                 phase = .waiting
                 watchPairing()
             } catch {
@@ -127,19 +127,19 @@ final class ThisMacSetup {
         xcodeStorageWarning = XcodeStorageAccess.warning(volume: report.xcodeStorageAccessDeniedOnVolume,
                                                           error: report.xcodeStoragePreparationError)
         let current: Phase
-        if report.manager != nil { current = .managed }
-        else if report.window?.role == .manager { current = .waiting }
+        if report.coordinator != nil { current = .managed }
+        else if report.window?.role == .coordinator { current = .waiting }
         else { current = .ended }
         if phase != current { phase = current }
         stopIfHidden()
     }
 
-    /// Has the service wait for a manager. The service that launchd just started takes a moment to answer.
-    private func waitForManager() async throws {
+    /// Has the service wait for a coordinator. The service that launchd just started takes a moment to answer.
+    private func waitForCoordinator() async throws {
         let deadline = ContinuousClock.now + .seconds(30)
         while true {
             do {
-                _ = try await pairing(.allow(.manager))
+                _ = try await pairing(.allow(.coordinator))
                 return
             } catch {
                 guard ContinuousClock.now < deadline else { throw error }
@@ -148,9 +148,9 @@ final class ThisMacSetup {
         }
     }
 
-    /// The local service can check the manager’s code directly when adding this Mac.
+    /// The local service can check the coordinator’s code directly when adding this Mac.
     func allowPairing(showing code: String) async throws {
-        guard phase == .waiting else { throw HostSettingsError("This Mac is no longer waiting for a manager.") }
+        guard phase == .waiting else { throw HostSettingsError("This Mac is no longer waiting for a coordinator.") }
         // The service shows its code a moment after the sheet shows the other one.
         let deadline = ContinuousClock.now + .seconds(15)
         while try await pairing(.read).window?.code == nil, ContinuousClock.now < deadline {
@@ -197,7 +197,7 @@ final class ThisMacSetup {
             }
             throw error
         }
-        DashboardLogin.retireLoginItemForHost()
+        ClientLogin.retireLoginItemForHost()
     }
 }
 

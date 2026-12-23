@@ -3,7 +3,7 @@ import Foundation
 import XcodeRunnerHostProtocol
 import XcodeRunnerKit
 
-/// The manager uses its runner pairings to handle dashboard requests, then returns the updated list.
+/// The coordinator uses its runner pairings to handle client requests, then returns the updated list.
 enum ManagedMacsRequest: Codable, Sendable {
     var isChange: Bool {
         switch self {
@@ -12,7 +12,7 @@ enum ManagedMacsRequest: Codable, Sendable {
         }
     }
 
-    /// - Parameter refreshing: A Mac whose settings the manager reads again first, because the dashboard shows its pane.
+    /// - Parameter refreshing: A Mac whose settings the coordinator reads again first, because the paired Mac shows its pane.
     case read(refreshing: HostPairing.ID?)
     case listRunners
     case changePublic(PublicRunnerChange.Operation, target: PublicRunnerChange.Target, mac: HostPairing.ID)
@@ -27,17 +27,17 @@ enum ManagedMacsRequest: Codable, Sendable {
     case setPaused(Bool, mac: HostPairing.ID)
     case restart(mac: HostPairing.ID)
     case restartStoppingVMs(mac: HostPairing.ID)
-    /// Ends the pairing between the manager and a Mac.
+    /// Ends the pairing between the coordinator and a Mac.
     case remove(mac: HostPairing.ID)
-    /// Lists the Macs that wait to pair with the manager. The manager keeps looking while dashboards keep asking.
+    /// Lists the Macs that wait to pair with the coordinator. The coordinator keeps looking while clients keep asking.
     case discover
-    /// Starts pairing the manager with a waiting Mac. Later reads carry the code to confirm, and the result.
+    /// Starts pairing the coordinator with a waiting Mac. Later reads carry the code to confirm, and the result.
     ///
-    /// - Parameter attempt: Names this pairing, so that the dashboard reads and cancels only its own.
+    /// - Parameter attempt: Names this pairing, so that the paired Mac reads and cancels only its own.
     case pair(waitingMac: WaitingMac.ID, attempt: UUID)
     /// Confirms that the Mac being paired as `attempt` shows the same code as the report.
     case confirmCode(attempt: UUID)
-    /// Stops the pairing that the dashboard started as `attempt`, if the manager is still pairing for it.
+    /// Stops the pairing that the paired Mac started as `attempt`, if the coordinator is still pairing for it.
     case cancelPairing(attempt: UUID)
 }
 
@@ -87,7 +87,7 @@ struct PublicRunnerStatus: Codable, Equatable, Sendable {
     static let label = "xcode-runnerkit-public"
     static let supportedVMCounts = 1...2
 
-    // Older dashboards require a numeric target on every Mac. Zero is reserved for a pool,
+    // Older clients require a numeric target on every Mac. Zero is reserved for a pool,
     // never used to request a GitHub grant. Its selection can change within one service session.
     static let poolTarget = 0
     let repositoryID: Int
@@ -168,9 +168,10 @@ struct PublicRunnerStatus: Codable, Equatable, Sendable {
     }
 
     // GitHub returns HTTP 400 for scale set names longer than 64 characters, even during lookup.
-    static func scaleSetName(manager: UUID, workload: RunnerWorkload? = nil) -> String {
+    static func scaleSetName(coordinator: UUID, workload: RunnerWorkload? = nil) -> String {
         let kind = workload.map { String($0.rawValue.dropFirst("xcode-runnerkit-".count)) } ?? "public"
-        return "xhr-\(kind)-manager-\(manager.uuidString.lowercased())"
+        // This name identifies the existing scale set on GitHub, including its pending jobs.
+        return "xhr-\(kind)-manager-\(coordinator.uuidString.lowercased())"
     }
 }
 
@@ -207,42 +208,42 @@ struct RunnerMacStatus: Codable, Equatable, Identifiable, Sendable {
     }
 }
 
-/// The runner list the manager displays and sends to dashboards.
+/// The runner list the coordinator displays and sends to clients.
 struct ManagedMacsReport: Codable, Equatable, Sendable {
     struct Mac: Codable, Equatable, Identifiable, Sendable {
         let id: HostPairing.ID
-        /// The Mac's identity across pairings. Earlier managers sent only the pairing ID.
+        /// The Mac's identity across pairings. Earlier coordinators sent only the pairing ID.
         var hostID: UUID?
         let name: String
         let status: PairedMacs.Status
-        /// The settings that the manager last read from the Mac.
+        /// The settings that the coordinator last read from the Mac.
         let settings: HostSettingsReport?
         let readAt: Date?
         /// Included when the CLI prints one Mac outside the full inventory.
         var publicVM: PublicRunnerStatus?
     }
 
-    /// Names the manager process that counts `revision`, which starts again when the manager restarts.
+    /// Names the coordinator process that counts `revision`, which starts again when the coordinator restarts.
     let session: UUID
-    /// Orders one session's reports by when the manager made them. Answers can arrive in another order, and an answer to
+    /// Orders one session's reports by when the coordinator made them. Answers can arrive in another order, and an answer to
     /// a read can be older than the answer to a change that was sent before it.
     let revision: Int
     var macs: [Mac]
-    /// Native capacity and public VM status, starting with the manager.
+    /// Native capacity and public VM status, starting with the coordinator.
     var runnerMacs: [RunnerMacStatus]
     let message: String?
-    /// The runner that the manager removed last, if the manager could not tell it. An earlier manager reported this
+    /// The runner that the coordinator removed last, if the coordinator could not tell it. An earlier coordinator reported this
     /// only in `message`.
     var unconfirmedRemoval: PairedMacs.UnconfirmedRemoval?
-    /// Whether the manager can pair with another Mac. Managed runners cannot add other runners.
+    /// Whether the coordinator can pair with another Mac. Managed runners cannot add other runners.
     let canAddMacs: Bool
     let waitingMacs: [WaitingMac]
     let discoveryMessage: String?
-    /// The last pairing that the dashboard reading this report started.
+    /// The last pairing that the paired Mac reading this report started.
     let pairingAttempt: UUID?
-    /// The code of `pairingAttempt`, for that dashboard to compare and confirm.
+    /// The code of `pairingAttempt`, for that client to compare and confirm.
     let codeConfirmation: PairedMacs.CodeConfirmation?
-    /// Whether the manager is still pairing for `pairingAttempt`.
+    /// Whether the coordinator is still pairing for `pairingAttempt`.
     let isPairing: Bool
     /// The Mac that `pairingAttempt` added.
     let pairedMac: ListedMac?
@@ -250,31 +251,31 @@ struct ManagedMacsReport: Codable, Equatable, Sendable {
     let pairingError: String?
 }
 
-/// Handles dashboard requests with the same operations the manager uses in its own window.
+/// Handles client requests with the same operations the coordinator uses in its own window.
 @MainActor
 final class ManagedMacsRelay {
-    /// How long the manager keeps listing waiting Macs after a dashboard last asked. A dashboard asks again while its
+    /// How long the coordinator keeps listing waiting Macs after a paired Mac last asked. A client asks again while its
     /// sheet is open, and cannot always say that it closed.
     static let discoveryLifetime = Duration.seconds(10)
 
     private let session = UUID()
     private var revision = 0
     private var pairing: Task<Void, Never>?
-    /// The last pairing that a dashboard started, and that dashboard. Only it reads, confirms, and cancels the pairing.
-    private var pairingAttempt: (id: UUID, dashboard: HostPairing.ID)?
-    /// An attempt that its dashboard cancelled before its request to start arrived on another connection.
+    /// The last pairing that a paired Mac started, and that client. Only it reads, confirms, and cancels the pairing.
+    private var pairingAttempt: (id: UUID, client: HostPairing.ID)?
+    /// An attempt that its client cancelled before its request to start arrived on another connection.
     private var cancelledAttempt: UUID?
     private var pairedMac: ListedMac?
     private var pairingError: String?
     private var discovery: Task<Void, Never>?
     private var lastDiscoveryRequest = ContinuousClock.now
 
-    /// What this manager tells `dashboard` about its Macs now.
-    func report(for dashboard: HostPairing.ID, on host: HostSettingsModel) -> ManagedMacsReport {
+    /// What this coordinator tells `client` about its Macs now.
+    func report(for client: HostPairing.ID, on host: HostSettingsModel) -> ManagedMacsReport {
         let macs = host.managedMacs
         revision += 1
-        // A pairing from this manager's own Add Runner sheet, or from another dashboard, shows its code there.
-        let attempt = pairingAttempt?.dashboard == dashboard ? pairingAttempt?.id : nil
+        // A pairing from this coordinator's own Add Runner sheet, or from another Mac, shows its code there.
+        let attempt = pairingAttempt?.client == client ? pairingAttempt?.id : nil
         let isPairing = attempt != nil && pairing != nil
         let pairingNotices = [macs.message].compactMap { $0 }
         let notices = pairingNotices + macs.settingsSyncErrors()
@@ -297,14 +298,14 @@ final class ManagedMacsRelay {
         )
     }
 
-    func stopPairing(from dashboard: UUID) {
-        if pairingAttempt?.dashboard == dashboard { pairing?.cancel() }
+    func stopPairing(from client: UUID) {
+        if pairingAttempt?.client == client { pairing?.cancel() }
     }
 
     private let commands = UUID()
 
-    /// - Parameter requester: The authenticated dashboard, or nil for the local settings service.
-    /// - Returns: The reply, and whether a Mac saved an edited job limit or runner labels, so that this manager updates
+    /// - Parameter requester: The authenticated client, or nil for the local settings service.
+    /// - Returns: The reply, and whether a Mac saved an edited job limit or runner labels, so that this coordinator updates
     ///   its runners as it does after the change in its own pane for the Mac.
     func answer(
         _ request: ManagedMacsRequest, from requester: HostPairing.ID?, on host: HostSettingsModel
@@ -318,14 +319,14 @@ final class ManagedMacsRelay {
         default: event = nil
         }
         var relayFailure: (any Error)?
-        if let requester, host.management.dashboard(requester) == nil {
+        if let requester, host.management.client(requester) == nil {
             host.recordPause(event, succeeded: false)
-            return (.refused("The dashboard pairing changed."), false)
+            return (.refused("The paired Mac pairing changed."), false)
         }
-        let dashboard = requester ?? commands
+        let client = requester ?? commands
         let macs = host.managedMacs
 
-        /// Changes a Mac's settings. When the Mac does not confirm the change, the dashboard shows what this manager's own
+        /// Changes a Mac's settings. When the Mac does not confirm the change, the paired Mac shows what this coordinator's own
         /// pane for the Mac shows: the change may or may not have been applied.
         func relay(_ request: HostSettingsRequest, to mac: HostPairing.ID) async throws {
             do {
@@ -349,14 +350,14 @@ final class ManagedMacsRelay {
                 async let peers = macs.readRunnerSlots()
                 let own = RunnerMacStatus(name: host.management.name, slots: await host.readRunnerSlots())
                 let slots = [own] + (await peers)
-                var inventory = report(for: dashboard, on: host)
+                var inventory = report(for: client, on: host)
                 inventory.runnerMacs = inventory.runnerMacs.map { $0.withNativeCapacity(from: slots) }
                 return (.macs(inventory), false)
             case .read(let refreshing):
                 if let refreshing { await macs.refresh(refreshing) }
             case .configureRunner(let changes, let mac), .configureSharedRunner(let changes, let mac):
                 try await relay(.configureRunner(changes), to: mac)
-                // The dashboard sends a limit only when it was edited. This manager's last read of the Mac may be older
+                // The paired Mac sends a limit only when it was edited. This coordinator's last read of the Mac may be older
                 // than the limit that the edit replaced, so it does not decide whether the limit changed.
                 registrationsChanged = changes.changesLimits
             case .saveStorage(let directory, let mac):
@@ -400,9 +401,9 @@ final class ManagedMacsRelay {
             case .pair(let waitingMac, let attempt):
                 try requireCanAddMacs()
                 guard attempt != cancelledAttempt else { break }
-                // This manager's own Add Runner sheet, or another dashboard, may be pairing.
+                // This coordinator's own Add Runner sheet, or another Mac, may be pairing.
                 guard pairing == nil, !macs.isPairing else { throw PairedMacs.alreadyPairing }
-                pairingAttempt = (attempt, dashboard)
+                pairingAttempt = (attempt, client)
                 pairedMac = nil
                 pairingError = nil
                 pairing = Task {
@@ -415,10 +416,10 @@ final class ManagedMacsRelay {
                     pairing = nil
                 }
             case .confirmCode(let attempt):
-                guard pairingAttempt.map({ $0 == (attempt, dashboard) }) == true, pairing != nil else { break }
+                guard pairingAttempt.map({ $0 == (attempt, client) }) == true, pairing != nil else { break }
                 macs.confirmCode()
             case .cancelPairing(let attempt):
-                guard pairingAttempt.map({ $0 == (attempt, dashboard) }) == true else {
+                guard pairingAttempt.map({ $0 == (attempt, client) }) == true else {
                     if pairingAttempt?.id != attempt { cancelledAttempt = attempt }
                     break
                 }
@@ -426,7 +427,7 @@ final class ManagedMacsRelay {
                 await pairing?.value
             }
             host.recordRemotePause(event)
-            return (.macs(report(for: dashboard, on: host)), registrationsChanged)
+            return (.macs(report(for: client, on: host)), registrationsChanged)
         } catch {
             host.recordRemotePause(event, error: relayFailure ?? error)
             return (.refused(error.localizedDescription), false)
@@ -439,7 +440,7 @@ final class ManagedMacsRelay {
         for task in tasks { await task?.value }
     }
 
-    /// Looks for waiting Macs for every dashboard that asks, alongside this manager's own Add Runner sheet.
+    /// Looks for waiting Macs for every client that asks, alongside this coordinator's own Add Runner sheet.
     private func discoverWhileAsked(on macs: PairedMacs) {
         guard discovery == nil else { return }
         macs.discoverPairableMacs()

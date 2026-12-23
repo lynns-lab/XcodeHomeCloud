@@ -17,13 +17,13 @@ extension AuditObservation {
             details["target"] = event.mac
             details["targetName"] = event.macName
         }
-        if event.source == "dashboard" {
+        if event.source == "client" {
             details["initiator"] = event.actor
             details["initiatorName"] = event.actorName
         }
         self.init(id: UUID(uuidString: event.eventID) ?? UUID(),
                   operation: UUID(uuidString: event.operationID) ?? UUID(), occurredAt: event.occurredAt,
-                  name: event.event, outcome: event.outcome, source: Source(rawValue: event.source) ?? .service,
+                  name: event.event, outcome: event.outcome, source: event.source == "client" ? .client : Source(rawValue: event.source) ?? .service,
                   details: details, reason: event.reason, repository: event.repository, category: event.category)
     }
 
@@ -33,15 +33,15 @@ extension AuditObservation {
         let category = self.category ?? String(name.prefix { $0 != "." })
         var event = AuditEvent(eventID: prefix + id.uuidString, operationID: (name == "runner.settingsAcknowledged" ? "" : prefix) + operation.uuidString,
                           occurredAt: occurredAt, actor: identity ?? "local", actorName: pairing?.name,
-                          source: source.rawValue, mac: identity ?? "manager", macName: pairing?.name ?? localName,
+                          source: source == .client ? "client" : source.rawValue, mac: identity ?? "coordinator", macName: pairing?.name ?? localName,
                           repository: repository, category: category, event: name, outcome: outcome, reason: reason,
                           details: details, restricted: ["signing", "keys", "secrets"].contains(String(name.prefix { $0 != "." })))
-        if name.hasPrefix("submission."), let dashboard = details["initiator"], let submission = details["submissionID"] {
-            event.operationID = prefix + dashboard + "/" + submission
+        if name.hasPrefix("submission."), let client = details["initiator"], let submission = details["submissionID"] {
+            event.operationID = prefix + client + "/" + submission
             if pairing == nil {
-                event.actor = dashboard
+                event.actor = client
                 event.actorName = details["initiatorName"]
-                event.mac = details["target"] ?? "manager"
+                event.mac = details["target"] ?? "coordinator"
                 event.macName = details["targetName"]
             }
         }
@@ -51,15 +51,15 @@ extension AuditObservation {
 
 extension AuditQueue {
     /// The only acknowledgement is sent after commit. A lost reply retries the same event IDs.
-    @concurrent func forwardAudit(to manager: HostPairing) async {
+    @concurrent func forwardAudit(to coordinator: HostPairing) async {
         while !Task.isCancelled {
             do {
-                let batch = try delivery(for: manager.id)
+                let batch = try delivery(for: coordinator.id)
                 try Task.checkCancellation()
-                guard case .completed = try await manager.sendToManager(.deliverAudit(batch)) else {
+                guard case .completed = try await coordinator.sendToCoordinator(.deliverAudit(batch)) else {
                     throw HostLinkError.unexpectedReply
                 }
-                try acknowledge(batch, for: manager.id)
+                try acknowledge(batch, for: coordinator.id)
                 if batch.pending > batch.reports.count + batch.unreadable { continue }
             } catch {
                 if Task.isCancelled { return }
@@ -76,13 +76,13 @@ extension HostSettingsModel {
         auditDelivery?.cancel()
         do {
             try management.restorePairingsIfNeeded()
-            let manager = management.manager
+            let coordinator = management.coordinator
             auditDelivery?.cancel()
-            try installation.auditQueue.bindAudit(to: manager?.id)
+            try installation.auditQueue.bindAudit(to: coordinator?.id)
             auditDeliveryError = false
             auditDelivery = Task { [weak self, installation] in
-                if let manager {
-                    await installation.auditQueue.forwardAudit(to: manager)
+                if let coordinator {
+                    await installation.auditQueue.forwardAudit(to: coordinator)
                 } else {
                     while !Task.isCancelled, self != nil {
                         await self?.importLocalChanges()
@@ -103,7 +103,7 @@ extension HostSettingsModel {
     }
 
     func importLocalChanges() async {
-        guard management.manager == nil else { return }
+        guard management.coordinator == nil else { return }
         do {
             let batch = try installation.auditQueue.delivery(for: nil)
             try await audit.receive(batch.reports.map { $0.event(from: nil, localName: management.name) })
@@ -125,10 +125,10 @@ extension HostSettingsModel {
             catch { auditDeliveryError = true }
             return
         }
-        guard let manager = management.manager else { audit.record(event); return }
-        // A forwarded change already has a manager-side operation and result.
-        guard AuditOperation.current?.requester != manager.id, event.actor != manager.id.uuidString else { return }
-        do { try installation.auditQueue.enqueue(AuditObservation(event: event), for: manager.id) }
+        guard let coordinator = management.coordinator else { audit.record(event); return }
+        // A forwarded change already has a coordinator-side operation and result.
+        guard AuditOperation.current?.requester != coordinator.id, event.actor != coordinator.id.uuidString else { return }
+        do { try installation.auditQueue.enqueue(AuditObservation(event: event), for: coordinator.id) }
         catch {
             auditDeliveryError = true
             Logger(subsystem: "lynnpd.xcodehomerunner", category: "Audit").error("Could not queue a local audit event.")
@@ -136,7 +136,7 @@ extension HostSettingsModel {
     }
 
     func receiveAudit(_ batch: AuditDelivery, from pairing: HostPairing) async throws {
-        guard management.manager == nil, managedMacs.mac(pairing.id)?.pairing == pairing else { throw HostLinkError.rejected }
+        guard management.coordinator == nil, managedMacs.mac(pairing.id)?.pairing == pairing else { throw HostLinkError.rejected }
         guard batch.pending >= batch.reports.count, batch.unreadable >= 0 else { throw HostLinkError.unexpectedReply }
         let events = try batch.reports.map { report in
             guard report.name == "audit.missing" || report.name.hasPrefix("configuration.") || report.name.hasPrefix("runner.") ||

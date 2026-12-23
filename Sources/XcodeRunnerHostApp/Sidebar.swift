@@ -9,7 +9,7 @@ struct SidebarRow: Equatable {
     }
 
     /// The pane that the window shows while the row is selected.
-    let pane: DashboardPane
+    let pane: ClientPane
     let title: String
     let icon: Icon
     var status: RunnerStatus?
@@ -21,7 +21,7 @@ struct SidebarGroup: Equatable {
     let rows: [SidebarRow]
 
     @MainActor static func runners(
-        name: String, activity: RunnerActivity, managed: any MacList, pane: (HostPane) -> DashboardPane,
+        name: String, activity: RunnerActivity, managed: any MacList, pane: (HostPane) -> ClientPane,
         runner: (ListedMac) -> RunnerActivity
     ) -> SidebarGroup {
         let overview = SidebarRow(pane: pane(.runners), title: "All Runners", icon: HostPane.runners.icon)
@@ -40,7 +40,7 @@ struct SidebarGroup: Equatable {
 final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NSOutlineViewDelegate {
     private final class Node: NSObject {
         let heading: String?
-        var pane: DashboardPane? { row?.pane }
+        var pane: ClientPane? { row?.pane }
         var row: SidebarRow?
         let children: [Node]
 
@@ -51,16 +51,16 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
         }
     }
 
-    private let model: DashboardWindowModel
+    private let model: ClientWindowModel
     private let outline = NSOutlineView()
     private var observation: WindowObservation?
     private var shownGroups: [SidebarGroup]?
-    private var shownPane: DashboardPane?
+    private var shownPane: ClientPane?
     private var nodes: [Node] = []
     /// Whether this controller changes the selection, which is then not the person's choice.
     private var isUpdating = false
 
-    init(model: DashboardWindowModel) {
+    init(model: ClientWindowModel) {
         self.model = model
         super.init(nibName: nil, bundle: nil)
     }

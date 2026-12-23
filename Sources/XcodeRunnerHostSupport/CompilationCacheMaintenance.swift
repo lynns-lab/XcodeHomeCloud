@@ -312,7 +312,7 @@ package struct CompilationCacheMaintenance: Sendable {
     }
 
     /// The service calls this in its deletion helper, which can be interrupted between or during removals.
-    /// Returns true if the manager should continue the same cleanup pass in the shared store.
+    /// Returns true if the coordinator should continue the same cleanup pass in the shared store.
     @discardableResult
     package func deleteStaged(reclaimIfNeeded: Bool = false,
                               volume: (URL) throws -> CacheVolume = CacheVolume.read, now: Date = .now) throws -> Bool {

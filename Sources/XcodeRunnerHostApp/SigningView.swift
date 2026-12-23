@@ -3,12 +3,12 @@ import DistributionKit
 import SwiftUI
 import XcodeRunnerHostProtocol
 
-/// Both manager and dashboard use the same editor. Only uploaded replacements enter a write request.
+/// Both coordinator and client use the same editor. Only uploaded replacements enter a write request.
 struct SigningView: View {
     let repository: GitHubRepository
     let settings: HostSettingsModel?
     let remote: SigningEnvironment?
-    let manager: ManagerSource
+    let coordinator: CoordinatorSource
     @State private var registry: ReleaseKeyReport?
     @State private var administratorError: String?
     let send: (DistributionRequest) async throws -> Void
@@ -47,9 +47,10 @@ struct SigningView: View {
                 Button(existing == nil ? "Set Up Signing…" : "Edit Signing…") {
                     editing = existing ?? SigningEnvironment(id: repository.id, repository: repository.fullName)
                 }
+                .disabled(!coordinator.canAdminister || registry == nil)
             }
             if let env = existing {
-                Section("Signing · Manager") {
+                Section("Signing · Coordinator") {
                     LabeledContent("Team ID", value: env.teamID)
                     LabeledContent("Bundle ID", value: env.bundleID)
                     LabeledContent("App Store Connect ID", value: env.appID)
@@ -80,7 +81,8 @@ struct SigningView: View {
                         LabeledContent(key, value: env.profiles[key] ?? "")
                     }
                     Button("Remove Signing…", role: .destructive) { confirmRemove = true }
-                        .confirmationDialog("Remove signing settings? Shared keys, installed certificates and profiles will stay on the manager.", isPresented: $confirmRemove) {
+                        .disabled(!coordinator.canAdminister)
+                        .confirmationDialog("Remove signing settings? Shared keys, installed certificates and profiles will stay on the coordinator.", isPresented: $confirmRemove) {
                             Button("Remove", role: .destructive) {
                                 removing = true
                                 Task {
@@ -104,7 +106,13 @@ struct SigningView: View {
                     }
                 }
             }
-            if let administratorError { Text(administratorError).foregroundStyle(.secondary) }
+            if !coordinator.canAdminister {
+                Text("Ask an Admin to edit signing settings or add this Mac to Allowed Macs for TestFlight.")
+                    .foregroundStyle(.secondary)
+            } else if let administratorError {
+                Text(administratorError).foregroundStyle(.secondary)
+                Button("Retry") { Task { await loadRegistry() } }
+            }
             if let error = issue ?? settings?.distribution.issue { ErrorText(error) }
         }
         .formStyle(.grouped).textSelection(.enabled).disabled(removing)
@@ -124,17 +132,26 @@ struct SigningView: View {
                 Button("Done") { selected = nil }.keyboardShortcut(.defaultAction)
             }.padding().frame(width: 500, height: 500)
         }
-        .task {
-            do { registry = try await manager.releaseKeys(.testFlight(repository.id)) }
-            catch { administratorError = error.localizedDescription }
-        }
+        .task(id: coordinator.canAdminister) { await loadRegistry() }
         .sheet(item: $editing) { entry in
             SigningEditor(repository: repository, registry: registry, entry: entry) { proposed, update in
                 if let settings { try await settings.distribution.apply(proposed, update: update, settings: settings) }
                 else { try await send(.save(proposed, update)) }
-                do { registry = try await manager.releaseKeys(.testFlight(repository.id)) }
-                catch { administratorError = "Settings saved. Refresh Manager Keychain. " + error.localizedDescription }
+                await loadRegistry()
             }
+        }
+    }
+
+    private func loadRegistry() async {
+        registry = nil
+        administratorError = nil
+        guard coordinator.canAdminister else { editing = nil; return }
+        do {
+            let result = try await coordinator.releaseKeys(.workflowBranch(repository))
+            try Task.checkCancellation()
+            registry = result
+        } catch {
+            if !Task.isCancelled { administratorError = error.localizedDescription }
         }
     }
 }
@@ -213,7 +230,7 @@ private struct SigningEditor: View {
                     }
                 }
                 Section("Allowed Macs") {
-                    Label("Manager", systemImage: "checkmark")
+                    Label("Coordinator", systemImage: "checkmark")
                     ForEach(registry?.macs ?? []) { mac in
                         Toggle(mac.name, isOn: Binding(get: { entry.allowedMacs?[mac.id] == mac.fingerprint }, set: { allowed in
                             var approved = entry.allowedMacs ?? [:]
@@ -221,7 +238,7 @@ private struct SigningEditor: View {
                             entry.allowedMacs = approved
                         }))
                     }
-                    Text("Allowed Macs can request TestFlight operations. Set permissions on each key in Manager Keychain.")
+                    Text("Allowed Macs can request TestFlight operations. Set permissions on each key in Coordinator Keychain.")
                 }
             }.formStyle(.grouped)
             if let error { ErrorText(error).lineLimit(4).help(error) }

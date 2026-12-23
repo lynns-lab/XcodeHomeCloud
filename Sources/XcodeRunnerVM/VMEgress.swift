@@ -3,7 +3,7 @@ import Darwin
 import Foundation
 import XcodeRunnerHostProtocol
 
-/// The manager supplies this policy at admission. The checkout never selects the rules.
+/// The coordinator supplies this policy at admission. The checkout never selects the rules.
 package struct VMNetworkPolicy: Codable, Sendable {
     package struct Release: Codable, Sendable {
         let workflow: String
@@ -25,7 +25,7 @@ package struct VMNetworkPolicy: Codable, Sendable {
                     guard value.utf8.allSatisfy({ $0 < 128 }), value.contains("."),
                           value.utf8.contains(where: { (65...90).contains($0) || (97...122).contains($0) }),
                           VMEgress.isHostname(value.lowercased()) else {
-                        throw HostSettingsError("Use exact DNS names in the manager’s VM network rules.")
+                        throw HostSettingsError("Use exact DNS names in the coordinator’s VM network rules.")
                     }
                     return value.lowercased()
                 })

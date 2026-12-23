@@ -270,7 +270,7 @@ let package = Package(name: "Probe", products: [.library(name: "Probe", targets:
     guide = f"the GitHub App is installed on {repository} with Contents: read permission."
     forbidden = f"fatal: unable to access '{url}/': The requested URL returned error: 403"
     rpc_forbidden = "error: RPC failed; HTTP 403 curl 22 The requested URL returned error: 403"
-    relay_reason = "Sign in to GitHub on the manager to fetch private packages."
+    relay_reason = "Sign in to GitHub on the coordinator to fetch private packages."
 
     def build_with_dependency(environment, *arguments, quiet=False):
         return subprocess.run(
@@ -447,11 +447,11 @@ let package = Package(name: "{name}", products: [.library(name: "{name}", target
     ambiguous = build_with_dependency({**environment, **spare_rewrite, "FIXTURE_GIT_FAILURE": authentication}, *derived)
     assert f"Updating from {url}" in ambiguous.stdout and f"Updating from {spare_url}" in ambiguous.stdout, ambiguous.stdout
     check_failure(ambiguous, authentication, 0, unidentified=1)
-    # A manager that is not signed in denies the fetch with a status. Git prints the manager's reason before it.
+    # A coordinator that is not signed in denies the fetch with a status. Git prints the coordinator's reason before it.
     denial = f"remote: {relay_reason}\n{loopback_error}"
     denied = build_with_dependency({**environment, **spare_rewrite, "FIXTURE_GIT_FAILURE": denial}, *derived)
     check_failure(denied, loopback_error, 1)
-    # An earlier manager refused in words alone, which the relay passes on as a gateway error.
+    # An earlier coordinator refused in words alone, which the relay passes on as a gateway error.
     relay_status = loopback_error.replace("403", "502")
     refusal = f"remote: Error: {relay_reason}\n{relay_status}"
     refused = build_with_dependency({**environment, **spare_rewrite, "FIXTURE_GIT_FAILURE": refusal}, *derived)

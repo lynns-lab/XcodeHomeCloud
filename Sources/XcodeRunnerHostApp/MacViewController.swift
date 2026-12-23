@@ -82,7 +82,7 @@ struct MacPaneView: View {
                         }
                     }
                 }
-                .disabled(!model.isOnline)
+                .disabled(!model.isOnline || !model.canAdminister)
                 if let removal = model.removal { RemovalSection(model: model, removal: removal) }
             }
             .formStyle(.grouped)

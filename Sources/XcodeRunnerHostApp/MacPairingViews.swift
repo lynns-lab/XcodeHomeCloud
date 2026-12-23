@@ -14,7 +14,7 @@ struct GeneralSectionHeader: View {
     }
 }
 
-/// Turning off Manager starts a pairing window. Turning it back on cancels the wait
+/// Turning off Coordinator starts a pairing window. Turning it back on cancels the wait
 /// or asks for confirmation before ending an existing pairing.
 @MainActor
 struct MacRoleRows: View {
@@ -24,23 +24,23 @@ struct MacRoleRows: View {
     @State private var isConfirmingStop = false
 
     var body: some View {
-        let isHost = management.manager == nil && management.pairingWindow?.role != .manager
+        let isHost = management.coordinator == nil && management.pairingWindow?.role != .coordinator
         let isRunner = !service.isPaused
         let managedMacCount = service.managedMacs.macs.count
-        Toggle("Manager", isOn: Binding(get: { isHost }, set: setHost))
+        Toggle("Coordinator", isOn: Binding(get: { isHost }, set: setHost))
             .disabled(management.isStoppingManagement || (isHost && !canStopHosting))
             .accessibilityIdentifier("host-role")
             .confirmationDialog(
-                "Stop management by \(management.manager?.name ?? "the manager")?", isPresented: $isConfirmingStop
+                "Stop management by \(management.coordinator?.name ?? "the coordinator")?", isPresented: $isConfirmingStop
             ) {
                 Button("Stop Management", role: .destructive) { Task { await management.stopManagement() } }
             } message: {
                 Text(management.stopManagementConsequence)
             }
-        if let window = management.pairingWindow, window.role == .manager {
+        if let window = management.pairingWindow, window.role == .coordinator {
             PairingWindowRows(management: management, window: window)
         } else if managedMacCount > 0 {
-            Text("Remove \(managedMacCount == 1 ? "the managed runner" : "all \(managedMacCount) managed runners") before turning off Manager.")
+            Text("Remove \(managedMacCount == 1 ? "the managed runner" : "all \(managedMacCount) managed runners") before turning off Coordinator.")
                 .font(.callout).foregroundStyle(.secondary)
         }
         Toggle("Runner", isOn: Binding(get: { isRunner }, set: { service.setPaused(!$0) }))
@@ -50,7 +50,7 @@ struct MacRoleRows: View {
     private func setHost(_ isHost: Bool) {
         if !isHost {
             if canStopHosting { management.allowManagement() }
-        } else if management.manager != nil {
+        } else if management.coordinator != nil {
             // Only an existing pairing needs confirmation.
             isConfirmingStop = true
         } else {
@@ -59,49 +59,52 @@ struct MacRoleRows: View {
     }
 }
 
-/// The dashboards that show this Mac, in its settings.
+/// The paired Macs that show this Mac, in its settings.
 @MainActor
-struct HostDashboardsSection: View {
+struct HostClientsSection: View {
     let management: HostManagement
     @State private var removing: HostPairing?
 
     var body: some View {
         Section {
-            ForEach(management.dashboards) { dashboard in
-                LabeledContent(dashboard.name) {
-                    if let mismatch = management.versionMismatches[dashboard.id] {
+            ForEach(management.clients) { client in
+                LabeledContent(client.name) {
+                    if management.coordinator == nil {
+                        Text(management.isAdmin(client) ? "Admin" : "Developer")
+                    }
+                    if let mismatch = management.versionMismatches[client.id] {
                         StatusDetails(title: "Update required", messages: [
-                            "\(mismatch.explanation(of: dashboard.name, for: .thisMac)) Until then, \(dashboard.name) cannot show this Mac."
+                            "\(mismatch.explanation(of: client.name, for: .thisMac)) Until then, \(client.name) cannot show this Mac."
                         ])
                     }
-                    Button("Remove…", role: .destructive) { removing = dashboard }
-                        .accessibilityIdentifier("remove-dashboard")
+                    Button("Remove…", role: .destructive) { removing = client }
+                        .accessibilityIdentifier("remove-client")
                 }
             }
-            if let window = management.pairingWindow, window.role == .dashboard {
+            if let window = management.pairingWindow, window.role == .client {
                 PairingWindowRows(management: management, window: window)
             } else {
-                Button("Allow Dashboard…") { management.allowDashboard() }
+                Button("Allow Pairing…") { management.allowClient() }
                     .disabled(management.pairingWindow != nil)
-                    .accessibilityIdentifier("allow-dashboard")
+                    .accessibilityIdentifier("allow-client")
             }
         } header: {
-            GeneralSectionHeader(title: "Dashboards", messages: [
-                management.pairingMessage(for: .dashboard), management.errorMessage(for: .dashboard)
+            GeneralSectionHeader(title: "Paired Macs", messages: [
+                management.pairingMessage(for: .client), management.errorMessage(for: .client)
             ].compactMap { $0 })
         }
         .confirmationDialog(
-            "Remove \(removing?.name ?? "the dashboard")?",
+            "Remove \(removing?.name ?? "the paired Mac")?",
             isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }), presenting: removing
-        ) { dashboard in
-            Button("Remove", role: .destructive) { management.removeDashboard(dashboard.id) }
-        } message: { dashboard in
-            Text(management.removalConsequence(of: dashboard))
+        ) { client in
+            Button("Remove", role: .destructive) { management.removeClient(client.id) }
+        } message: { client in
+            Text(management.removalConsequence(of: client))
         }
     }
 }
 
-/// The Mac that asks to pair while this Mac waits, for a manager or a dashboard.
+/// The Mac that asks to pair while this Mac waits, for a coordinator or a paired Mac.
 @MainActor
 struct PairingWindowRows: View {
     let management: HostManagement
@@ -116,13 +119,16 @@ struct PairingWindowRows: View {
                     Text("Waiting for the other Mac to confirm…").foregroundStyle(.secondary)
                 }
             } else {
+                if request.access == .admin {
+                    Text("An Admin can edit keys, change runner settings and grant Admin access to other Macs.")
+                }
                 Text("On the Mac where you started pairing, enter this code. If it already shows a code, choose Pair only if the codes match. Then choose Allow here.")
                     .font(.callout).foregroundStyle(.secondary)
                 HStack {
                     Spacer()
                     Button("Don't Allow") { management.refusePairing() }
                         .accessibilityIdentifier("refuse-pairing")
-                    Button("Allow") { management.allowPairing() }
+                    Button(request.access == .admin ? "Allow Admin Access" : "Allow") { management.allowPairing() }
                         .accessibilityIdentifier("allow-pairing")
                 }
             }
@@ -132,7 +138,7 @@ struct PairingWindowRows: View {
                 Text("Connecting to \(request.requesterName)…").foregroundStyle(.secondary)
             }
         } else {
-            LabeledContent(window.role == .manager ? "Waiting for a manager" : "Waiting for a dashboard") {
+            LabeledContent(window.role == .coordinator ? "Waiting for a coordinator" : "Waiting for another Mac") {
                 Text(window.expiresAt, style: .timer).monospacedDigit()
             }
             Text(instruction).font(.callout).foregroundStyle(.secondary)
@@ -145,15 +151,15 @@ struct PairingWindowRows: View {
 
     private func question(from requesterName: String) -> String {
         switch window.role {
-        case .manager: "\(requesterName) asks to manage this Mac"
-        case .dashboard: "\(requesterName) asks to show this Mac"
+        case .coordinator: "\(requesterName) asks to manage this Mac"
+        case .client: "\(requesterName) requests \(window.request?.access.title ?? "") access"
         }
     }
 
     private var instruction: String {
         switch window.role {
-        case .manager: "On the manager, choose Add Runner… in All Runners and select \(HostPane.macName)."
-        case .dashboard: "On the dashboard, choose Pair Manager… and select \(HostPane.macName)."
+        case .coordinator: "On the coordinator, choose Add Runner… in All Runners and select \(HostPane.macName)."
+        case .client: "On the paired Mac, choose Pair Coordinator… and select \(HostPane.macName)."
         }
     }
 }

@@ -115,9 +115,9 @@ final class GitHubHostSettings {
     private let provisioner: RunnerProvisioner
     private let pool: HostExecutionPool
     private let openURL: @MainActor (URL) -> Bool
-    /// The manager registers GitHub runners on these Macs for the same repositories as on this Mac.
+    /// The coordinator registers GitHub runners on these Macs for the same repositories as on this Mac.
     @ObservationIgnored weak var pairedMacs: PairedMacs?
-    /// This Mac's pairing with a manager, which then registers this Mac's runners instead.
+    /// This Mac's pairing with a coordinator, which then registers this Mac's runners instead.
     @ObservationIgnored weak var management: HostManagement?
     private var pairedProvisioners: [HostPairing.ID: RunnerProvisioner] = [:]
     private var savedConfiguration: GitHubHostConfiguration? {
@@ -254,9 +254,9 @@ final class GitHubHostSettings {
         if let repository = (repositories + configuration.repositories).first(where: {
             $0.fullName.caseInsensitiveCompare(name) == .orderedSame
         }) { return repository.id }
-        // A dashboard can pair directly with a managed runner. Such a Mac has
-        // the manager's runner registrations but does not share its GitHub sign-in.
-        guard management?.manager != nil else { return nil }
+        // A client can pair directly with a managed runner. Such a Mac has
+        // the coordinator's runner registrations but does not share its GitHub sign-in.
+        guard management?.coordinator != nil else { return nil }
         return await Self.runnerRepositoryID(for: name, installation: installation)
     }
 
@@ -272,7 +272,7 @@ final class GitHubHostSettings {
     }
 
     func managementChanged() {
-        if management?.manager != nil { clearActionReads() }
+        if management?.coordinator != nil { clearActionReads() }
         Task { await preparePackageAccess() }
     }
 
@@ -299,7 +299,7 @@ final class GitHubHostSettings {
 
     private func stopLocalPackageAccess() async {
         await withPackageAccess { access in
-            if self.management?.manager == nil, self.account == nil { await access.stop() }
+            if self.management?.coordinator == nil, self.account == nil { await access.stop() }
         }
     }
 
@@ -307,14 +307,14 @@ final class GitHubHostSettings {
         let previousError = packageAccessError
         do {
             try management?.restorePairingsIfNeeded()
-            if let manager = management?.manager {
-                try await packageAccess.start(manager: manager.id)
+            if let coordinator = management?.coordinator {
+                try await packageAccess.start(coordinator: coordinator.id)
                 packageAccessError = nil
                 if actionError == previousError { actionError = nil }
                 return
             }
             let signedIn = if hasRestored { account != nil } else { try await authentication.account() != nil }
-            guard management?.manager == nil, !isShuttingDown else { return }
+            guard management?.coordinator == nil, !isShuttingDown else { return }
             if signedIn {
                 try await packageAccess.start()
             } else {
@@ -364,7 +364,7 @@ final class GitHubHostSettings {
         catch { actionError = error.localizedDescription }
     }
 
-    /// - Parameter opensBrowser: Whether GitHub's page opens on this Mac. A dashboard opens it on its own Mac.
+    /// - Parameter opensBrowser: Whether GitHub's page opens on this Mac. A client opens it on its own Mac.
     func signIn(opensBrowser: Bool = true) {
         guard !isBusy else { return }
         let operation = AuditOperation.current ?? .init()
@@ -401,7 +401,7 @@ final class GitHubHostSettings {
         isConnecting = false
     }
 
-    /// What this Mac's window shows, and what this Mac sends a dashboard.
+    /// What this Mac's window shows, and what this Mac sends a paired Mac.
     var report: GitHubReport {
         return GitHubReport(
             accountLogin: account?.login, hasRestored: hasRestored, isConnecting: isConnecting,
@@ -413,7 +413,7 @@ final class GitHubHostSettings {
             runnerStatuses: runnerStatuses.map(RepositoryRunnerReport.init),
             configurationReadError: configurationReadError, errorMessage: errorMessage,
             installationURL: installationURL, addOrganizationURL: app.installationURL,
-            managerName: management?.manager?.name, managesMacs: pairedMacs?.macs.isEmpty == false,
+            coordinatorName: management?.coordinator?.name, managesMacs: pairedMacs?.macs.isEmpty == false,
             ownerSettings: Dictionary(installations.compactMap { installation -> (String, URL)? in
                 guard let login = installation.account?.login, let url = installation.settingsPage,
                       url.scheme == "https", url.host == "github.com" else { return nil }
@@ -566,7 +566,7 @@ final class GitHubHostSettings {
         return message
     }
 
-    /// Reserves registration management. A retry uses the manager's saved selection, including edits from another dashboard.
+    /// Reserves registration management. A retry uses the coordinator's saved selection, including edits from another Mac.
     private func beginSelectionUpdate(_ selectedIDs: Set<Int>?) throws {
         guard !isShuttingDown else { throw HostSettingsError("XcodeHomeRunner is stopping.") }
         guard !isBusy, !isLoadingRepositories else { throw Self.busy }
@@ -581,16 +581,16 @@ final class GitHubHostSettings {
 
     private static let busy = HostSettingsError("GitHub runner management is busy. Retry after the current operation finishes.")
 
-    /// Answers a dashboard's request to read or change this Mac's GitHub settings, the way this Mac's window does.
+    /// Answers a paired Mac's request to read or change this Mac's GitHub settings, the way this Mac's window does.
     ///
-    /// A successful registration request acknowledges the saved selection before the manager reconciles its runners.
+    /// A successful registration request acknowledges the saved selection before the coordinator reconciles its runners.
     func answer(_ request: GitHubRequest) async -> HostLinkReply {
         do {
             switch request {
             case .read: break
             case .signIn:
                 guard !isBusy else { throw Self.busy }
-                // The reply does not wait for GitHub to issue the code, so the dashboard can cancel meanwhile.
+                // The reply does not wait for GitHub to issue the code, so the paired Mac can cancel meanwhile.
                 signIn(opensBrowser: false)
             case .cancelSignIn:
                 cancelConnection()
@@ -642,8 +642,8 @@ final class GitHubHostSettings {
             actionError = nil
             return nil
         }
-        if let manager = management?.manager {
-            return "Repository selection was saved. \(manager.name) registers this Mac's runners."
+        if let coordinator = management?.coordinator {
+            return "Repository selection was saved. \(coordinator.name) registers this Mac's runners."
         }
         guard storageIsReady else {
             registrationError = GitHubReport.pendingRegistration
@@ -679,7 +679,7 @@ final class GitHubHostSettings {
             if AuditOperation.current != nil { audit?.recordChange("github.synchronize", result) }
         }
         guard !isShuttingDown, synchronizationTask == nil, storageIsReady, !isReadingCredentials, !isConnecting else { return }
-        guard management?.manager == nil else {
+        guard management?.coordinator == nil else {
             runnerStatuses = []
             return
         }
@@ -858,7 +858,7 @@ final class GitHubHostSettings {
         }
     }
 
-    /// Answers the manager's request to read or change this Mac's runner folders, unless this Mac is
+    /// Answers the coordinator's request to read or change this Mac's runner folders, unless this Mac is
     /// reconciling them or cannot run new runners yet.
     func answer(_ request: RunnerRequest) async -> HostLinkReply {
         switch request {
@@ -891,7 +891,7 @@ final class GitHubHostSettings {
     }
 
     func compilerScope(repository id: Int, isPublic requiredVisibility: Bool?) -> CompilerScope? {
-        guard account != nil, !isShuttingDown, management?.manager == nil,
+        guard account != nil, !isShuttingDown, management?.coordinator == nil,
               listingGeneration == accountGeneration, let owner = appAccess.repositoryOwnerIDs[id] else { return nil }
         guard let saved = configuration.repositories.first(where: { $0.id == id }),
               let current = repositories.first(where: { $0.id == id }),
@@ -912,7 +912,7 @@ final class GitHubHostSettings {
     }
 
     func selectedPrivateRepository(_ id: Int) -> GitHubRepository? {
-        guard management?.manager == nil, !isShuttingDown, account != nil,
+        guard management?.coordinator == nil, !isShuttingDown, account != nil,
               let approved = configuration.repositories.first(where: { $0.id == id }),
               approvedScope(approved) == .privateRunners, !changedVisibility.contains(id) else { return nil }
         return selectableRepositories.first { $0.id == id && $0.allowsNativeRunner }
@@ -920,7 +920,7 @@ final class GitHubHostSettings {
 
     func verifyPrivateRepository(_ repository: GitHubRepository) async throws {
         guard selectedPrivateRepository(repository.id) == repository else {
-            throw HostSettingsError("Select a verified private repository on the manager.")
+            throw HostSettingsError("Select a verified private repository on the coordinator.")
         }
         let generation = accountGeneration
         try await authenticated { token in
@@ -936,7 +936,7 @@ final class GitHubHostSettings {
     }
 
     func downloadRelease(_ plan: ArchivePlan, to file: URL) async throws {
-        guard canDistribute(plan.environment) else { throw HostSettingsError("Select a verified private repository on the manager.") }
+        guard canDistribute(plan.environment) else { throw HostSettingsError("Select a verified private repository on the coordinator.") }
         let generation = accountGeneration
         try await authenticated { token in
             var request = URLRequest(url: URL(string: "https://api.github.com/repositories/\(plan.environment.id)/tarball/\(plan.commit)")!)
@@ -957,7 +957,7 @@ final class GitHubHostSettings {
     }
 
     func releaseCommit(_ env: SigningEnvironment) async throws -> String {
-        guard canDistribute(env) else { throw HostSettingsError("Select a verified private repository on the manager.") }
+        guard canDistribute(env) else { throw HostSettingsError("Select a verified private repository on the coordinator.") }
         let generation = accountGeneration
         let sha = try await authenticated { token in
             try await client.releaseCommit(env, accessToken: token)
@@ -967,11 +967,11 @@ final class GitHubHostSettings {
     }
 
     func actions(in repository: Int, attempt: ActionAttempt?) async -> HostLinkReply {
-        guard management?.manager == nil, !isShuttingDown, let accountID = account?.id else {
-            return .refused("On the manager, open General and choose Connect GitHub…")
+        guard management?.coordinator == nil, !isShuttingDown, let accountID = account?.id else {
+            return .refused("On the coordinator, open General and choose Connect GitHub…")
         }
         guard configuration.repositories.contains(where: { $0.id == repository }) else {
-            return .refused("The repository is no longer selected on the manager.")
+            return .refused("The repository is no longer selected on the coordinator.")
         }
         let key = ActionKey(repository: repository, attempt: attempt)
         let read = actionReads[key] ?? ActionRead()
@@ -992,22 +992,22 @@ final class GitHubHostSettings {
         }
         // readActions checks the state before handling errors, since an error can itself clear the read.
         if case .refused = reply { return reply }
-        guard management?.manager == nil, actionReads[key] === read else {
+        guard management?.coordinator == nil, actionReads[key] === read else {
             return .refused(GitHubError.authenticationChanged.localizedDescription)
         }
         return reply
     }
 
     // Only the selected, completed attempt needs its logs. Keep the result with
-    // the jobs, so opening the same run on another dashboard shares the download.
+    // the jobs, so opening the same run on another Mac shares the download.
     func actionSummary(in repository: Int, attempt: ActionAttempt, refresh: Bool = false) async -> HostLinkReply {
         let key = ActionKey(repository: repository, attempt: attempt)
-        // Other dashboards can evict the jobs while this one waits for the listener.
+        // Other clients can evict the jobs while this one waits for the listener.
         if refresh, actionReads[key]?.cached == nil {
             let reply = await actions(in: repository, attempt: attempt)
             if case .refused = reply { return reply }
         }
-        guard management?.manager == nil, !isShuttingDown, let accountID = account?.id,
+        guard management?.coordinator == nil, !isShuttingDown, let accountID = account?.id,
               configuration.repositories.contains(where: { $0.id == repository }),
               let read = actionReads[key], case .jobs(let jobs, let state, _) = read.cached?.snapshot,
               state.contents.status == "completed" else {
@@ -1115,7 +1115,7 @@ final class GitHubHostSettings {
                 }
             }
         }
-        guard actionReads[key] === read, !task.isCancelled, management?.manager == nil else {
+        guard actionReads[key] === read, !task.isCancelled, management?.coordinator == nil else {
             return .refused(GitHubError.authenticationChanged.localizedDescription)
         }
         if read.summary?.task == task {
@@ -1157,7 +1157,7 @@ final class GitHubHostSettings {
 
     private func readActions(_ key: ActionKey, read: ActionRead, quota: GitHubClient.QueueQuota, generation: Int) async -> HostLinkReply {
         func current() -> Bool {
-            management?.manager == nil && !isShuttingDown && accountGeneration == generation && actionReads[key] === read
+            management?.coordinator == nil && !isShuttingDown && accountGeneration == generation && actionReads[key] === read
         }
         func remaining(_ cached: CachedActions) -> TimeInterval? {
             cached.remaining(at: queueNow(), repositories: configuration.repositories.count, attemptNumber: key.attempt?.number)
@@ -1235,7 +1235,7 @@ final class GitHubHostSettings {
     private func dependencies(for jobs: [ActionJob], attempt: GitHubClient.AttemptState, in repositoryID: Int,
                               accessToken: String?, quota: GitHubClient.QueueQuota) async -> GraphRead {
         guard let account, let file = GitHubClient.WorkflowFile(attempt: attempt) else {
-            return (.unavailable("The manager couldn’t identify a workflow file in this repository at the run’s commit."), false)
+            return (.unavailable("The coordinator couldn’t identify a workflow file in this repository at the run’s commit."), false)
         }
         let generation = accountGeneration
         var retry = false
@@ -1346,7 +1346,7 @@ final class GitHubHostSettings {
     }
 
     private func trimActionJobs(keeping current: ActionKey) {
-        // Keep one run list per selected repository and at most 30 recently checked attempts across all dashboards.
+        // Keep one run list per selected repository and at most 30 recently checked attempts across all clients.
         let jobs = actionReads.filter { $0.key.attempt != nil && $0.value.cached != nil }
         if jobs.count > 30 {
             let idle = jobs.filter { $0.key != current && $0.value.task == nil && $0.value.summary == nil }
@@ -1415,7 +1415,7 @@ final class GitHubHostSettings {
 
 extension GitHubHostSettings {
     private func removeScaleSet(_ name: String, repositoryID: Int, jobs: GitHubJobDispatch) async throws {
-        guard management?.manager == nil,
+        guard management?.coordinator == nil,
               let repository = repositories.first(where: { $0.id == repositoryID }) else {
             throw HostSettingsError("The repository is no longer available for runner cleanup.")
         }
@@ -1430,9 +1430,9 @@ extension GitHubHostSettings {
     }
 
     private func account(for repositoryID: Int, scope: RepositoryScope?) throws -> Int {
-        guard management?.manager == nil, !isShuttingDown, let accountID = account?.id else { throw GitHubError.notSignedIn }
+        guard management?.coordinator == nil, !isShuttingDown, let accountID = account?.id else { throw GitHubError.notSignedIn }
         guard let saved = configuration.repositories.first(where: { $0.id == repositoryID }) else {
-            throw HostSettingsError("The repository is no longer selected on the manager.")
+            throw HostSettingsError("The repository is no longer selected on the coordinator.")
         }
         guard !changedVisibility.contains(repositoryID), scope == nil || approvedScope(saved) == scope else {
             throw HostSettingsError("Select this repository again to authorize its current execution environment.")
@@ -1454,14 +1454,15 @@ extension GitHubHostSettings {
     func signingRepository(_ id: Int, publicVM: Bool) throws -> GitHubRepository {
         guard compilerScope(repository: id, isPublic: publicVM) != nil,
               let repo = repositories.first(where: { $0.id == id }) else {
-            throw HostSettingsError("Choose an active repository on the manager.")
+            throw HostSettingsError("Choose an active repository on the coordinator.")
         }
         return repo
     }
 
-    func workflowBranch(repository: Int) async throws -> String {
-        try await authorize(repository, scope: .privateRunners, accepting: false) { token in
-            try await client.workflowBranch(repository: repository, accessToken: token)
+    func workflowBranch(repository: GitHubRepository) async throws -> String {
+        let scope: RepositoryScope = repository.allowsNativeRunner ? .privateRunners : .publicRunners
+        return try await authorize(repository.id, scope: scope, accepting: false) { token in
+            try await client.workflowBranch(repository: repository.id, accessToken: token)
         }
     }
 
@@ -1530,7 +1531,7 @@ extension GitHubHostSettings {
             let policy = try VMNetworkPolicy.load(at: installation.hostRoot.appending(path: "PublicVM/Network/\(id).json"))
             if let policy {
                 guard entry.ownerID == policy.ownerID else {
-                    throw HostSettingsError("Check the owner ID in the manager’s network policy for repository \(id).")
+                    throw HostSettingsError("Check the owner ID in the coordinator’s network policy for repository \(id).")
                 }
                 guard ownerID == policy.ownerID else { throw HostSettingsError("The repository owner changed before VM dispatch.") }
             }
@@ -1568,7 +1569,7 @@ extension GitHubHostSettings {
     }
 
     private func operations(for jobs: GitHubJobDispatch) -> [Int: ScaleSetOperation] {
-        guard let management, management.manager == nil else { return [:] }
+        guard let management, management.coordinator == nil else { return [:] }
         var operations: [Int: ScaleSetOperation] = [:]
         let members = Set((pairedMacs?.macs.map(\.id) ?? []) + [management.hostID])
         if probe != nil, jobs.workload != nil {
@@ -1591,7 +1592,7 @@ extension GitHubHostSettings {
         }
         let registered = jobs.idleScaleSets
         let linked = savedRepositoryIDs
-        let name = PublicRunnerStatus.scaleSetName(manager: management.hostID, workload: jobs.workload)
+        let name = PublicRunnerStatus.scaleSetName(coordinator: management.hostID, workload: jobs.workload)
         for repository in repositories where operations[repository.id] == nil && registered[repository.id] == name {
             if jobs.workload != nil || !linked.contains(repository.id) { operations[repository.id] = .remove }
         }
@@ -1605,7 +1606,7 @@ extension GitHubHostSettings {
                 if jobs.workload != nil {
                     jobs.runnerOrder = { [weak self] in
                         guard let host = self?.management?.settings else { return [] }
-                        return host.operations.githubRunnerOrder(peers: host.managedMacs.macs, manager: host.management.hostID)
+                        return host.operations.githubRunnerOrder(peers: host.managedMacs.macs, coordinator: host.management.hostID)
                     }
                 }
                 group.addTask { await self.listen(for: jobs, timeline: timeline) }
@@ -1618,7 +1619,7 @@ extension GitHubHostSettings {
         while !Task.isCancelled {
             do {
                 try dispatch.restoreIfNeeded(in: installation.hostRoot)
-                if dispatch.workload != nil, let management, management.manager == nil, management.errorMessage == nil,
+                if dispatch.workload != nil, let management, management.coordinator == nil, management.errorMessage == nil,
                    let pairedMacs, pairedMacs.pairingMessage == nil {
                     dispatch.discardUnpairedMacs(keeping: Set(pairedMacs.macs.map(\.id) + [management.hostID]))
                 }
@@ -1651,7 +1652,7 @@ extension GitHubHostSettings {
             do {
                 if probe == nil { try management.prepareLocalSubmission() }
                 let workload = dispatch.workload
-                let name = PublicRunnerStatus.scaleSetName(manager: management.hostID, workload: workload)
+                let name = PublicRunnerStatus.scaleSetName(coordinator: management.hostID, workload: workload)
                 guard case .listen(let labels) = operation else {
                     try await removeScaleSet(name, repositoryID: id, jobs: dispatch)
                     try dispatch.updateScaleSetRegistration(for: id, name: nil)
@@ -1694,7 +1695,7 @@ extension GitHubHostSettings {
     }
 
     private func readCompletedRuns(in repository: Int, token: String, quota: GitHubClient.QueueQuota) {
-        guard !isShuttingDown, management?.manager == nil, management?.settings != nil, completionTasks[repository] == nil else { return }
+        guard !isShuttingDown, management?.coordinator == nil, management?.settings != nil, completionTasks[repository] == nil else { return }
         let history = completedRuns[repository] ?? CompletedRuns()
         completedRuns[repository] = history
         // Use the token that just authorized the job. A background failure must not refresh or invalidate it.
@@ -1775,25 +1776,25 @@ extension GitHubHostSettings {
         return max(startedAt.advanced(by: .seconds(interval)), queueNow().advanced(by: .seconds(10)))
     }
 
-    /// The paired runner receives only the Git response. GitHub authorizes the manager on each request.
+    /// The paired runner receives only the Git response. GitHub authorizes the coordinator on each request.
     func servePackage(
         _ fetch: PackageFetch, reply: @escaping @Sendable (HostLinkReply) async throws -> Void,
         next: @escaping @Sendable () async throws -> HostLinkRequest
     ) async throws {
         if let packageAccess, !(await packageAccess.isRunning) { await preparePackageAccess() }
-        guard management?.manager == nil, Checkout.validRepository(fetch.repository) else {
-            throw HostSettingsError("The manager cannot process this package request.")
+        guard management?.coordinator == nil, Checkout.validRepository(fetch.repository) else {
+            throw HostSettingsError("The coordinator cannot process this package request.")
         }
         struct Relay: Decodable { let port: UInt16; let authorization: String }
         let file = installation.packageGitConfiguration.deletingPathExtension().appendingPathExtension("json")
         let relay: Relay
         do { relay = try JSONDecoder().decode(Relay.self, from: Data(contentsOf: file)) }
         catch CocoaError.fileReadNoSuchFile {
-            // A relay that could not start is this manager's failure. A manager without a sign-in denies the fetch.
+            // A relay that could not start is this coordinator's failure. A coordinator without a sign-in denies the fetch.
             if let packageAccessError { throw HostSettingsError(packageAccessError) }
             try await reply(.completed)
             _ = try await fetch.receiveBody(next: next)
-            return try await fetch.sendDenial("Sign in to GitHub on the manager to fetch private packages.", reply: reply)
+            return try await fetch.sendDenial("Sign in to GitHub on the coordinator to fetch private packages.", reply: reply)
         }
         let base = URL(string: "http://127.0.0.1:\(relay.port)")!
         let repository = base.appending(path: fetch.repository + ".git")

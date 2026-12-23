@@ -13,7 +13,7 @@ extension RepositoryScope {
     }
 }
 
-/// Apply only the switches changed in this pane, against the manager's latest installation.
+/// Apply only the switches changed in this pane, against the coordinator's latest installation.
 struct RepositoryEdits: Codable, Sendable {
     let scope: RepositoryScope
     let login: String
@@ -22,7 +22,7 @@ struct RepositoryEdits: Codable, Sendable {
 
     func applying(to report: GitHubReport) throws -> Set<Int> {
         if let error = report.configurationReadError { throw HostSettingsError(error) }
-        guard report.accountLogin == login, report.managerName == nil else {
+        guard report.accountLogin == login, report.coordinatorName == nil else {
             throw HostSettingsError("The GitHub account changed. Review the repositories before saving.")
         }
         let eligible = Set(report.repositories(in: scope).map(\.id))
@@ -33,7 +33,7 @@ struct RepositoryEdits: Codable, Sendable {
     }
 }
 
-/// One repository's runners on a manager and the Macs it manages.
+/// One repository's runners on a coordinator and the Macs it manages.
 struct RepositoryRunnerReport: Codable, Equatable, Identifiable, Sendable {
     let id: Int
     let fullName: String
@@ -59,10 +59,10 @@ struct RepositoryRunnerReport: Codable, Equatable, Identifiable, Sendable {
     }
 }
 
-/// A manager's GitHub sign-in, repository selection, and runner counts, as its own window shows them and as it sends
-/// them to a dashboard. It holds neither a token nor the device code that completes a sign-in.
+/// A coordinator's GitHub sign-in, repository selection, and runner counts, as its own window shows them and as it sends
+/// them to a paired Mac. It holds neither a token nor the device code that completes a sign-in.
 struct GitHubReport: Codable, Equatable, Sendable {
-    /// What the person enters on GitHub's page while the manager waits for the sign-in.
+    /// What the person enters on GitHub's page while the coordinator waits for the sign-in.
     struct SignInCode: Codable, Equatable, Sendable {
         let userCode: String
         let verificationURI: URL
@@ -91,8 +91,8 @@ struct GitHubReport: Codable, Equatable, Sendable {
     let installationURL: URL
     /// The app's installation picker.
     let addOrganizationURL: URL
-    /// The manager responsible for registering runners on this Mac.
-    let managerName: String?
+    /// The coordinator responsible for registering runners on this Mac.
+    let coordinatorName: String?
     let managesMacs: Bool
 
     let ownerSettings: [String: URL]
@@ -116,12 +116,12 @@ struct GitHubReport: Codable, Equatable, Sendable {
     }
 
     var hasOtherRepositories: Bool {
-        guard managerName == nil, configurationReadError == nil else { return false }
+        guard coordinatorName == nil, configurationReadError == nil else { return false }
         return !displayedRepositories(in: .other).isEmpty || !unlistedRegistrations.isEmpty
     }
 
     func environmentRepositories(in scope: RepositoryScope) -> [GitHubRepository] {
-        guard managerName == nil, accountLogin != nil else { return [] }
+        guard coordinatorName == nil, accountLogin != nil else { return [] }
         return repositories(in: scope).filter { savedRepositoryIDs.contains($0.id) && !changedVisibility.contains($0.id) }
     }
 

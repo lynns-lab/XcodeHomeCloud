@@ -9,7 +9,7 @@ import XcodeRunnerHostSupport
     private let source: AuditObservation.Source
     private let fields: [String: String]
     private let installation: HostInstallation
-    private let manager: UUID?
+    private let coordinator: UUID?
     private let settings: HostSettingsModel?
     private let received = ProcessInfo.processInfo.systemUptime
     private var sequence = 0
@@ -26,14 +26,14 @@ import XcodeRunnerHostSupport
     var guestError = false
     var cleanupFailed = false
 
-    init(job: GitHubRunnerJob, slot: Int, workload: String? = nil, manager: UUID?,
+    init(job: GitHubRunnerJob, slot: Int, workload: String? = nil, coordinator: UUID?,
          installation: HostInstallation, settings: HostSettingsModel?) {
         dispatch = job.id
         repository = String(job.repositoryID)
         source = workload == nil ? .vm : .runner
         fields = ["dispatchID": job.id.uuidString, "attemptID": job.id.uuidString, "runnerID": String(job.runnerID),
                   "slot": String(slot), "workload": workload ?? "publicVM"]
-        self.manager = manager
+        self.coordinator = coordinator
         self.installation = installation
         self.settings = settings
         record("received", "pending")
@@ -115,8 +115,8 @@ import XcodeRunnerHostSupport
         values["sequence"] = String(sequence)
         let observation = AuditObservation(operation: dispatch, occurredAt: occurredAt, name: "runner." + stage, outcome: outcome, source: source,
                                            details: values, reason: reason, repository: repository)
-        if let manager {
-            do { try installation.auditQueue.enqueue(observation, for: manager) }
+        if let coordinator {
+            do { try installation.auditQueue.enqueue(observation, for: coordinator) }
             catch {
                 settings?.auditDeliveryError = true
                 Logger(subsystem: "lynnpd.xcodehomerunner", category: "Audit").error("Could not queue a runner observation.")

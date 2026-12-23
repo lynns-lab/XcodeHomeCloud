@@ -714,7 +714,7 @@ struct RunnerProvisionerTests {
         #expect(try RunnerDirectory(url: runners.appending(path: registered)).isRemoved())
         #expect(statuses.first?.hasFinishedRemoval == true)
 
-        // Selecting the repository again before the manager deletes the folder installs into another one.
+        // Selecting the repository again before the coordinator deletes the folder installs into another one.
         _ = try await provisioner.reconcile(repositories: [secondRepository], capacity: 1, token: "access-token")
         #expect(await client.installations.map(\.runnerName) == [
             RunnerProvisioner.runnerName(hostName: "CI Mac", repository: secondRepository, slot: 2),

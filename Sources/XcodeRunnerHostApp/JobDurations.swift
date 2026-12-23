@@ -25,12 +25,12 @@ final class JobDurations {
         var sampleCounts: [UUID: Int] = [:]
         var comparisons: [UUID: Int] = [:]
 
-        func ordered(_ runners: [PairedMac?], manager: UUID) -> [PairedMac?] {
+        func ordered(_ runners: [PairedMac?], coordinator: UUID) -> [PairedMac?] {
             let times = seconds.isEmpty ? ratios : seconds
-            let fastest = runners.compactMap { times[$0?.id ?? manager] }.min() ?? 0
+            let fastest = runners.compactMap { times[$0?.id ?? coordinator] }.min() ?? 0
             // Preserve the rotation among ties, including Macs with no basis for comparison.
             return runners.enumerated().sorted {
-                (times[$0.element?.id ?? manager] ?? fastest, $0.offset) < (times[$1.element?.id ?? manager] ?? fastest, $1.offset)
+                (times[$0.element?.id ?? coordinator] ?? fastest, $0.offset) < (times[$1.element?.id ?? coordinator] ?? fastest, $1.offset)
             }.map(\.element)
         }
     }
@@ -48,7 +48,7 @@ final class JobDurations {
             }
         } catch CocoaError.fileReadNoSuchFile {
         } catch {
-            readError = "The manager could not load job durations. New measurements will be available only until XcodeHomeRunner restarts."
+            readError = "The coordinator could not load job durations. New measurements will be available only until XcodeHomeRunner restarts."
         }
     }
 
@@ -108,7 +108,7 @@ final class JobDurations {
                 try JSONEncoder().encode(records).write(to: file, options: .atomic)
                 return nil
             } catch {
-                return "Could not save job durations. Check disk space and permissions on the manager."
+                return "Could not save job durations. Check disk space and permissions on the coordinator."
             }
         }
     }

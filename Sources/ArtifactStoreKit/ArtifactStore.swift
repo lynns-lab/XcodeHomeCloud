@@ -1,7 +1,7 @@
 import CryptoKit
 import Foundation
 
-/// The manager keeps one immutable zip per run. A missing file also counts as removed after a restart.
+/// The coordinator keeps one immutable zip per run. A missing file also counts as removed after a restart.
 package struct ArtifactStore: Sendable {
     private let directory: URL
 

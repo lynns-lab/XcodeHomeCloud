@@ -10,12 +10,16 @@ package struct ParameterStore: Sendable {
 
     /// The CLI reads the effective values for each job, including jobs taken directly from GitHub.
     package struct Snapshot: Codable, Sendable {
+        private enum CodingKeys: String, CodingKey {
+            case local, inherited
+            case coordinator = "manager"
+        }
         fileprivate var local = HostJobOptions()
-        fileprivate var manager: UUID?
+        fileprivate var coordinator: UUID?
         fileprivate var inherited = HostJobOptions()
         package func options(managedBy owner: UUID?) -> HostJobOptions {
             guard let owner else { return local }
-            return owner == manager ? inherited : HostJobOptions()
+            return owner == coordinator ? inherited : HostJobOptions()
         }
 
         package var hasEnabledEntries: Bool {
@@ -40,7 +44,7 @@ package struct ParameterStore: Sendable {
     @discardableResult
     package func update(_ edits: HostJobOptions.Edits) throws -> HostJobOptions {
         var snapshot = try read()
-        snapshot.manager = nil
+        snapshot.coordinator = nil
         snapshot.inherited = HostJobOptions()
         for (kind, entries) in edits {
             snapshot.local[kind] = entries
@@ -50,9 +54,9 @@ package struct ParameterStore: Sendable {
         return snapshot.local
     }
 
-    package func inherit(_ options: HostJobOptions, from manager: UUID) throws {
+    package func inherit(_ options: HostJobOptions, from coordinator: UUID) throws {
         var snapshot = try read()
-        snapshot.manager = manager
+        snapshot.coordinator = coordinator
         snapshot.inherited = options
         try save(snapshot)
     }

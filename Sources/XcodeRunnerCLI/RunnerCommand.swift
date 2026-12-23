@@ -20,7 +20,7 @@ struct RunnerCommand: AsyncParsableCommand {
             xcode-runner -workspace App.xcworkspace -scheme App test
             xcode-runner test --package . -scheme MyLibrary -only-testing:MyLibraryTests
 
-            The bundled CLI sends the working tree, including uncommitted edits, to the paired manager. \
+            The bundled CLI sends the working tree, including uncommitted edits, to the paired coordinator. \
             Use --local to stay on this Mac. Logs and result bundles go to XcodeRunnerOutput by default.
             """,
         version: version,
@@ -47,7 +47,7 @@ struct Workflow: AsyncParsableCommand {
         @Option(help: "Target branch for a pull request event (defaults to origin’s default branch).") var base: String?
         @Option(help: "Where this Mac receives the workflow log and artifacts.") var outputDirectory = "XcodeRunnerOutput"
 
-        @Option(help: "Use the manager’s secrets and variables for this trusted private checkout (OWNER/REPO).")
+        @Option(help: "Use the coordinator’s secrets and variables for this trusted private checkout (OWNER/REPO).")
         var repositoryEnvironment: String?
         @Flag(help: "Print a compact JSON result with the job outcomes and local artifact paths.") var json = false
         @Flag(help: "Stream every workflow step to the terminal.") var verbose = false
@@ -58,7 +58,7 @@ struct Workflow: AsyncParsableCommand {
                 throw ValidationError("Workflow runs need the CLI inside the paired XcodeHomeRunner.app.")
             }
             let command = ["workflow", file, event, base ?? "", json ? "json" : (verbose ? "verbose" : "concise")]
-            let arguments = DashboardCommand.run(command, outputDirectory: URL(filePath: outputDirectory).standardizedFileURL,
+            let arguments = ClientCommand.run(command, outputDirectory: URL(filePath: outputDirectory).standardizedFileURL,
                                                  repositoryEnvironment: repositoryEnvironment)
             try HostApp.replaceProcess(with: [app.path(percentEncoded: false)] + arguments)
         }

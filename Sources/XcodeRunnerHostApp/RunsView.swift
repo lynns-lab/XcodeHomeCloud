@@ -137,7 +137,7 @@ struct MacRunStatus {
     let transferStopped: Bool
     private let localTitle: String?
 
-    init(_ phase: DashboardJob.Phase) {
+    init(_ phase: ClientJob.Phase) {
         switch phase {
         case .running(let text):
             self.init(.running, active: true, title: text)
@@ -150,7 +150,7 @@ struct MacRunStatus {
         }
     }
 
-    init(_ run: HostRun, local: DashboardJob.Phase?) {
+    init(_ run: HostRun, local: ClientJob.Phase?) {
         // Only a finished local job can supersede an unfinished history record.
         let job = local.map(MacRunStatus.init)
         if run.finishedAt == nil, let job, !job.active {
@@ -232,23 +232,23 @@ final class RunBrowser {
     var openedRun: HostRun.ID?
     private(set) var results: [HostRun.ID: RunResults] = [:]
 
-    func readHistory(from manager: ManagerSource, jobs: DashboardJobs) async {
+    func readHistory(from coordinator: CoordinatorSource, jobs: ClientJobs) async {
         let requested = selection
         do {
-            let report = try await manager.history()
+            let report = try await coordinator.history()
             try Task.checkCancellation()
             show(report, selectionAtRequest: requested, jobs: jobs.jobs)
-            jobs.trimCompleted(for: manager.submitterID, report: report)
+            jobs.trimCompleted(for: coordinator.submitterID, report: report)
         } catch {
             if !Task.isCancelled { failure = error.localizedDescription }
         }
     }
 
-    func start(manager: ManagerSource, jobs: DashboardJobs) {
+    func start(coordinator: CoordinatorSource, jobs: ClientJobs) {
         guard observation == nil else { return }
         observation = WindowObservation { [weak self] in
-            guard manager.isCurrent else { return }
-            self?.update(manager: manager, local: jobs)
+            guard coordinator.isCurrent else { return }
+            self?.update(coordinator: coordinator, local: jobs)
         }
     }
 
@@ -287,9 +287,9 @@ final class RunBrowser {
         return page
     }
 
-    private func update(manager: ManagerSource, local: DashboardJobs) {
-        let available = ActionsView.Source.selected(in: manager.github)
-        let history = history(in: available, jobs: local.jobs, submitter: manager.submitterID)
+    private func update(coordinator: CoordinatorSource, local: ClientJobs) {
+        let available = ActionsView.Source.selected(in: coordinator.github)
+        let history = history(in: available, jobs: local.jobs, submitter: coordinator.submitterID)
         if history.selection != selection { selection = history.selection }
         let current: ActionPage?
         if let openedAction {
@@ -299,8 +299,8 @@ final class RunBrowser {
         } else {
             current = nil
         }
-        // A failed inventory read can mark the manager unreachable even when it answers Actions requests.
-        let hasEndpoint = manager.location != nil
+        // A failed inventory read can mark the coordinator unreachable even when it answers Actions requests.
+        let hasEndpoint = coordinator.location != nil
         let requested = !hasEndpoint || (source == .mac && current == nil) ? [] : available
         let ids = Set(available.map(\.id))
         for (key, page) in actionPages {
@@ -315,7 +315,7 @@ final class RunBrowser {
             if !requested.isEmpty {
                 lists.start { [weak self] in
                     await self?.watchActions(requested) { repository in
-                        try await manager.actions(in: repository, attempt: nil)
+                        try await coordinator.actions(in: repository, attempt: nil)
                     }
                 }
             }
@@ -323,7 +323,7 @@ final class RunBrowser {
         // Stopping the old batch can publish pending replies. Keep only the repositories
         // still selected, even when the Mac filter or a missing endpoint pauses reads.
         keepActions(for: ids)
-        updateResults(manager: manager, local: local, current: history.current)
+        updateResults(coordinator: coordinator, local: local, current: history.current)
         var changed = false
         if let current, let latest = actions[current.selection.source.id]?.runs.first(where: { $0.id == current.selection.run.id }),
            latest != current.selection.run {
@@ -344,14 +344,14 @@ final class RunBrowser {
             let repository = current.selection.source.repository.id
             await current.details.watch(attempt: run.runAttempt) { number in
                 let attempt = ActionAttempt(run: run.id, number: number, startedAt: current.selection.run.runStartedAt)
-                return try await manager.actions(in: repository, attempt: attempt)
+                return try await coordinator.actions(in: repository, attempt: attempt)
             }
             guard !Task.isCancelled else { return }
             // A shared log download can outlive this selection. Let the next jobs read start immediately.
             self?.summary = Task {
                 var refresh = false
                 await current.details.loadSummary(for: current.selection.run) { attempt in
-                    let summary = try await manager.actionSummary(in: repository, attempt: attempt, refresh: refresh)
+                    let summary = try await coordinator.actionSummary(in: repository, attempt: attempt, refresh: refresh)
                     refresh = true
                     return summary
                 }
@@ -359,11 +359,11 @@ final class RunBrowser {
         }
     }
 
-    private func updateResults(manager: ManagerSource, local: DashboardJobs, current: Item?) {
+    private func updateResults(coordinator: CoordinatorSource, local: ClientJobs, current: Item?) {
         var visible = Set<HostRun.ID>()
-        func include(_ id: HostRun.ID, failed: Bool, finished: Bool, job: DashboardJob?) {
-            guard id.dashboard == manager.submitterID, visible.insert(id).inserted else { return }
-            let result = results[id] ?? manager.results(for: id)
+        func include(_ id: HostRun.ID, failed: Bool, finished: Bool, job: ClientJob?) {
+            guard id.client == coordinator.submitterID, visible.insert(id).inserted else { return }
+            let result = results[id] ?? coordinator.results(for: id)
             if results[id] == nil { results[id] = result }
             result.update(failed: failed, finished: finished, running: job?.task != nil,
                           revision: job == nil ? local.indexRevision : 0)
@@ -371,7 +371,7 @@ final class RunBrowser {
         for job in local.jobs where job.task == nil && report?.runs.contains(where: { $0.id == job.id }) != true {
             include(job.id, failed: MacRunStatus(job.phase).state == .failed, finished: true, job: job)
         }
-        func includeRun(_ run: HostRun, job: DashboardJob?) {
+        func includeRun(_ run: HostRun, job: ClientJob?) {
             let status = MacRunStatus(run, local: job?.phase)
             include(run.id, failed: status.state == .failed, finished: !status.active, job: job)
         }
@@ -479,8 +479,8 @@ final class RunBrowser {
 
     enum Item: Identifiable {
         case distribution(DistributionRun)
-        case pending(DashboardJob)
-        case mac(HostRun, job: DashboardJob?)
+        case pending(ClientJob)
+        case mac(HostRun, job: ClientJob?)
         case github(ActionsView.Selection)
 
         var id: ID {
@@ -516,7 +516,7 @@ final class RunBrowser {
                            context: status, issue: job.issue, isUnopenedFailure: job.isUnopenedFailure)
             case .mac(let run, let job):
                 return Row(status: MacRunStatus(run, local: job?.phase).title, title: run.title, repository: run.project,
-                           context: [run.dashboard, run.runner].compactMap { $0 }.joined(separator: " → "),
+                           context: [run.client, run.runner].compactMap { $0 }.joined(separator: " → "),
                            duration: RunBrowser.duration(of: run),
                            issue: job?.issue,
                            isUnopenedFailure: job?.isUnopenedFailure == true)
@@ -584,7 +584,7 @@ final class RunBrowser {
         }
     }
 
-    func history(in sources: [ActionsView.Source], jobs: [DashboardJob] = [], submitter: UUID? = nil) -> History {
+    func history(in sources: [ActionsView.Source], jobs: [ClientJob] = [], submitter: UUID? = nil) -> History {
         let local = Dictionary(uniqueKeysWithValues: jobs.map { ($0.id, $0) })
         var items = (report?.distributions ?? []).map(Item.distribution)
         for run in report?.runs ?? [] {
@@ -594,7 +594,7 @@ final class RunBrowser {
             items += (actions[source.id]?.runs ?? []).map { .github(.init(source: source, run: $0)) }
         }
         let reported = Set(report?.runs.map(\.id) ?? [])
-        let pending = jobs.filter { $0.id.dashboard == submitter && !reported.contains($0.id) }.map(Item.pending)
+        let pending = jobs.filter { $0.id.client == submitter && !reported.contains($0.id) }.map(Item.pending)
         func matchesFilter(_ item: Item) -> Bool {
             (source == .all || item.source == source) && filter.includes(item) && item.matches(search)
         }
@@ -624,7 +624,7 @@ final class RunBrowser {
 
         let submissionMessage: String?
         if case .submitted = resolved, current == nil {
-            submissionMessage = "Run details will appear when the manager reports this run."
+            submissionMessage = "Run details will appear when the coordinator reports this run."
         } else {
             submissionMessage = nil
         }
@@ -632,7 +632,7 @@ final class RunBrowser {
                        selection: resolved, submissionMessage: submissionMessage)
     }
 
-    func show(_ report: RunReport, selectionAtRequest: Selection, jobs: [DashboardJob] = [], at date: Date = .now) {
+    func show(_ report: RunReport, selectionAtRequest: Selection, jobs: [ClientJob] = [], at date: Date = .now) {
         self.report = report
         lastUpdated = date
         failure = nil
@@ -812,15 +812,15 @@ final class RunBrowser {
 
 struct RunsList: View {
     @State private var cancellationIssue: String?
-    let model: DashboardWindowModel
-    let manager: ManagerSource
+    let model: ClientWindowModel
+    let coordinator: CoordinatorSource
     let browser: RunBrowser
     let showRun: (HostRun.ID) -> Void
     let showAction: (ActionsView.Selection) -> Void
 
     var body: some View {
-        let sources = ActionsView.Source.selected(in: manager.github)
-        let history = browser.history(in: sources, jobs: model.pairing.dashboardJobs.jobs, submitter: manager.submitterID)
+        let sources = ActionsView.Source.selected(in: coordinator.github)
+        let history = browser.history(in: sources, jobs: model.pairing.clientJobs.jobs, submitter: coordinator.submitterID)
         let rows = history.rows
         let visibleID = history.visibleID
         List(selection: Binding(get: { visibleID }, set: { id in
@@ -839,9 +839,9 @@ struct RunsList: View {
                                     Button("Cancel", role: .destructive) {
                                         Task {
                                             do {
-                                                switch manager {
-                                                case .local(let host): try host.keyJobs.cancel(job.id, from: manager.submitterID)
-                                                case .remote(let hosts, let host): _ = try await hosts.dashboardReply(.cancelKeyJob(job.id), from: host)
+                                                switch coordinator {
+                                                case .local(let host): try host.keyJobs.cancel(job.id, from: coordinator.submitterID)
+                                                case .remote(let hosts, let host): _ = try await hosts.clientReply(.cancelKeyJob(job.id), from: host)
                                                 }
                                                 cancellationIssue = nil
                                             } catch { cancellationIssue = error.localizedDescription }
@@ -867,7 +867,7 @@ struct RunsList: View {
                 }
             }
             if browser.source == .github && sources.isEmpty && history.current != nil {
-                WorkflowSetup(model: model, manager: manager).selectionDisabled()
+                WorkflowSetup(model: model, coordinator: coordinator).selectionDisabled()
             }
         }
         .listStyle(.inset)
@@ -958,7 +958,7 @@ struct RunsList: View {
 }
 
 private struct RunsStatus: View {
-    let model: DashboardWindowModel
+    let model: ClientWindowModel
     let browser: RunBrowser
     let sources: [ActionsView.Source]
     let showsActions: Bool
@@ -987,18 +987,18 @@ private struct RunsStatus: View {
 }
 
 private struct WorkflowSetup: View {
-    let model: DashboardWindowModel
-    let manager: ManagerSource
+    let model: ClientWindowModel
+    let coordinator: CoordinatorSource
 
     var body: some View {
         let report = model.workflowSettings
-        if let manager = report?.managerName {
-            ContentUnavailableView("Managed by \(manager)", systemImage: "desktopcomputer")
+        if let coordinator = report?.coordinatorName {
+            ContentUnavailableView("Managed by \(coordinator)", systemImage: "desktopcomputer")
         } else if report == nil {
             if model.connectionFailure != nil {
                 ContentUnavailableView("GitHub Actions unavailable", systemImage: "network.slash")
             } else {
-                ContentUnavailableView("Waiting for \(manager.name)", systemImage: "network")
+                ContentUnavailableView("Waiting for \(coordinator.name)", systemImage: "network")
             }
         } else if report?.accountLogin == nil {
             ContentUnavailableView {
@@ -1019,12 +1019,12 @@ private struct WorkflowSetup: View {
 }
 
 struct RunsView: View {
-    let model: DashboardWindowModel
-    let manager: ManagerSource
+    let model: ClientWindowModel
+    let coordinator: CoordinatorSource
     let browser: RunBrowser
     let selection: HostRun.ID?
     let present: (RunPlan) -> Void
-    private var jobs: DashboardJobs { model.pairing.dashboardJobs }
+    private var jobs: ClientJobs { model.pairing.clientJobs }
     private var report: RunReport? { browser.report }
 
     private func cacheSummary(for id: HostRun.ID, active: Bool) -> String {
@@ -1037,7 +1037,7 @@ struct RunsView: View {
         return active || folders.contains(where: { $0.result == nil }) ? "Pending" : "Not measured"
     }
 
-    private func pendingJob(_ job: DashboardJob) -> some View {
+    private func pendingJob(_ job: ClientJob) -> some View {
         let status = MacRunStatus(job.phase)
         return Form {
             Section {
@@ -1093,18 +1093,18 @@ struct RunsView: View {
     }
 
     @ViewBuilder private var history: some View {
-        let sources = ActionsView.Source.selected(in: manager.github)
-        let history = browser.history(in: sources, jobs: jobs.jobs, submitter: manager.submitterID)
+        let sources = ActionsView.Source.selected(in: coordinator.github)
+        let history = browser.history(in: sources, jobs: jobs.jobs, submitter: coordinator.submitterID)
         let range = browser.source.historyRange
         if let current = history.current {
             switch current {
             case .distribution(let run):
-                DistributionDetail(run: run, model: model, manager: manager, present: present).id(run.id)
+                DistributionDetail(run: run, model: model, coordinator: coordinator, present: present).id(run.id)
             case .pending(let job): pendingJob(job).id(job.id)
             case .mac(let run, _): detail(run).id(run.id)
             case .github:
                 if let page = browser.actionPages[current.id] {
-                    ActionsView(model: model, manager: manager, page: page).id(current.id)
+                    ActionsView(model: model, coordinator: coordinator, page: page).id(current.id)
                 }
             }
         } else if let message = history.submissionMessage {
@@ -1113,28 +1113,28 @@ struct RunsView: View {
             ContentUnavailableView("Select a run", systemImage: "play.rectangle")
         } else if model.loadingRuns(in: sources) {
             EmptyView()
-        } else if model.waitingForManager {
-            ContentUnavailableView("Waiting for \(manager.name)", systemImage: "network")
+        } else if model.waitingForCoordinator {
+            ContentUnavailableView("Waiting for \(coordinator.name)", systemImage: "network")
         } else if browser.source == .github && sources.isEmpty {
-            WorkflowSetup(model: model, manager: manager)
+            WorkflowSetup(model: model, coordinator: coordinator)
         } else if !browser.search.isEmpty {
             ContentUnavailableView("No results for “\(browser.search)”", systemImage: "magnifyingglass",
                 description: Text("Try another search. \(range)"))
         } else {
             ContentUnavailableView("No matching runs", systemImage: "play.rectangle",
                 description: browser.source == .github ? Text("Change the filters or refresh to check GitHub. \(range)") :
-                    manager.managedBy != nil ? Text("Change the filters to see other runs. \(range)") :
+                    coordinator.managedBy != nil ? Text("Change the filters to see other runs. \(range)") :
                     Text("Change the filters or press ⌘N to start a run. \(range)"))
         }
     }
 
     private func detail(_ run: HostRun) -> some View {
-        let forwarded = manager.receivedFromManager(run)
+        let forwarded = coordinator.receivedFromCoordinator(run)
         let job = jobs.jobs.first { $0.id == run.id }
         let status = MacRunStatus(run, local: job?.phase)
         return Form {
             Section {
-                let mac = run.submittingMac(for: manager.submitterID)
+                let mac = run.submittingMac(for: coordinator.submitterID)
                 let live = status.active && browser.staleSince == nil
                 WorkflowOverview(
                     title: run.title, subtitle: run.project == run.target ? nil : run.project,
@@ -1143,7 +1143,7 @@ struct RunsView: View {
                     status: status.label, cache: run.compilationCache?.summary ?? cacheSummary(for: run.id, active: status.active)
                 )
                 LabeledContent("Submission ID", value: run.id.submission.uuidString)
-                if !forwarded { LabeledContent("Dashboard ID", value: run.id.dashboard.uuidString) }
+                if !forwarded { LabeledContent("Client ID", value: run.id.client.uuidString) }
                 if let runner = run.runner { LabeledContent("Runner", value: runner) }
                 if let code = status.visibleExitCode { LabeledContent("Exit code", value: String(code)) }
                 if run.cleanupWarning == true {
@@ -1151,14 +1151,14 @@ struct RunsView: View {
                 }
             }
             if !forwarded {
-                RunResultsView(run: run, submitter: manager.submitterID, job: job, result: browser.results[run.id],
+                RunResultsView(run: run, submitter: coordinator.submitterID, job: job, result: browser.results[run.id],
                                transferStopped: status.transferStopped)
             }
         }.formStyle(.grouped).textSelection(.enabled)
     }
 }
 
-/// A run can return files before this dashboard receives its first history report.
+/// A run can return files before this Mac receives its first history report.
 private struct PendingResults: View {
     let result: RunResults
 

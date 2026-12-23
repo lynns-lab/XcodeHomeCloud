@@ -26,6 +26,10 @@ package struct RepositoryEnvironmentRequest: Codable, Sendable {
     package let repository: GitHubRepository
     package let kind: RepositoryKeyKind
     package let action: Action
+    package var isChange: Bool {
+        if case .list = action { return false }
+        return true
+    }
 
     package init(repository: GitHubRepository, kind: RepositoryKeyKind, action: Action) {
         self.repository = repository

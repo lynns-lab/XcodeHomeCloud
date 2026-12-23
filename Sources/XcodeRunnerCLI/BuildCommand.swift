@@ -141,7 +141,7 @@ struct BuildOptions: ParsableArguments {
     @Option(help: "Parent folder for logs and result bundles.") var outputDirectory: String?
     @Option(help: "Include a path relative to the current directory in the remote checkout, even if Git ignores it. May be repeated.")
     var includePath: [String] = []
-    @Option(help: "Use the manager’s secrets and variables for this trusted private checkout (OWNER/REPO).")
+    @Option(help: "Use the coordinator’s secrets and variables for this trusted private checkout (OWNER/REPO).")
     var repositoryEnvironment: String?
     @Option(help: "Reuse a local DerivedData folder (-derivedDataPath).") var derivedData: String?
     @Option(help: "Xcode Contents/Developer directory on the executing Mac.") var developerDirectory: String?
@@ -186,10 +186,10 @@ struct BuildOptions: ParsableArguments {
             try runRemotely(action)
         }
         guard repositoryEnvironment == nil else {
-            throw ValidationError("--repository-environment requires a remote build or test from a paired dashboard.")
+            throw ValidationError("--repository-environment requires a remote build or test from a paired client.")
         }
         guard includePath.isEmpty else {
-            throw ValidationError("--include-path requires a remote build or test from the dashboard.")
+            throw ValidationError("--include-path requires a remote build or test from the paired Mac.")
         }
         let sources: [XcodeBuildSource] = [
             workspace.map { .workspace(Self.url($0)) },
@@ -211,17 +211,17 @@ struct BuildOptions: ParsableArguments {
             outputDirectory: outputDirectory.map(Self.url) ?? defaultOutput ?? Self.url("XcodeRunnerOutput")
         )
         request.derivedDataDirectory = derivedData.map(Self.url)
-        let dashboardCheckout = host == nil ? nil : processEnvironment["XCODE_RUNNER_DASHBOARD_CHECKOUT"]
-        let isDashboardJob = dashboardCheckout != nil || host?.isWorkflow == true
-        let dashboardNamespace = isDashboardJob ? processEnvironment["XCODE_RUNNER_DASHBOARD_CACHE_NAMESPACE"] : nil
-        // The namespace isolates repositories. Remap paths within each namespace, including private dashboard checkouts.
+        let clientCheckout = host == nil ? nil : processEnvironment["XCODE_RUNNER_CLIENT_CHECKOUT"]
+        let isClientJob = clientCheckout != nil || host?.isWorkflow == true
+        let clientNamespace = isClientJob ? processEnvironment["XCODE_RUNNER_CLIENT_CACHE_NAMESPACE"] : nil
+        // The namespace isolates repositories. Remap paths within each namespace, including private client checkouts.
         let publicCache = processEnvironment["XCODE_RUNNER_PUBLIC_CACHE"]
         let socket = processEnvironment["XCODE_RUNNER_CACHE_SOCKET"]
         let usesPublicCache = host == nil && publicCache != nil && (compilationCache == nil || compilationCache == publicCache)
-        let usesRepositoryMapping = isDashboardJob ? dashboardNamespace != nil : host != nil || usesPublicCache
+        let usesRepositoryMapping = isClientJob ? clientNamespace != nil : host != nil || usesPublicCache
         let checkoutRoot: URL?
-        if let dashboardCheckout {
-            checkoutRoot = Self.url(dashboardCheckout)
+        if let clientCheckout {
+            checkoutRoot = Self.url(clientCheckout)
         } else if let workspace = processEnvironment["GITHUB_WORKSPACE"].map(Self.url),
                   (usesRepositoryMapping && mapSourceDirectory == nil) || testSourceRootVariable != nil {
             checkoutRoot = try await Self.checkoutRoot(for: source, in: workspace)
@@ -231,8 +231,8 @@ struct BuildOptions: ParsableArguments {
         let cache: CompilationCache?
         if let compilationCache {
             cache = CompilationCache(directory: Self.url(compilationCache))
-        } else if let host, let dashboardNamespace {
-            cache = CompilationCache(directory: host.cacheStorage.compilationCacheDirectory, namespace: dashboardNamespace)
+        } else if let host, let clientNamespace {
+            cache = CompilationCache(directory: host.cacheStorage.compilationCacheDirectory, namespace: clientNamespace)
         } else if let host, host.isWorkflow {
             cache = CompilationCache(directory: host.cacheStorage.compilationCacheDirectory.appending(path: "remote"))
         } else if let host {
@@ -268,7 +268,7 @@ struct BuildOptions: ParsableArguments {
         }
         request.environment = try Self.assignments(environment)
         // The worker provides the same default Xcode as its routing labels. Workflow and CLI overrides
-        // still apply, even if the manager's job defaults changed after it registered the labels.
+        // still apply, even if the coordinator's job defaults changed after it registered the labels.
         let pinsXcode = ProcessInfo.processInfo.environment["XCODE_RUNNER_GITHUB_XCODE_PINNED"] == "1"
         let explicitXcode = request.environment["DEVELOPER_DIR"]
         request.buildSettings = try Self.assignments(settings)
@@ -293,11 +293,11 @@ struct BuildOptions: ParsableArguments {
                 output: .bytes(limit: 1024), error: .string(limit: 4096)
             )
             guard owner.terminationStatus.isSuccess else { throw ValidationError(owner.standardError) }
-            let manager = try JSONDecoder().decode(UUID?.self, from: Data(owner.standardOutput))
-            try host.jobOptions.options(managedBy: manager).apply(to: &request)
+            let coordinator = try JSONDecoder().decode(UUID?.self, from: Data(owner.standardOutput))
+            try host.jobOptions.options(managedBy: coordinator).apply(to: &request)
             if pinsXcode { request.environment["DEVELOPER_DIR"] = explicitXcode }
         }
-        if dashboardCheckout != nil, processEnvironment["XCODE_RUNNER_REPOSITORY_INPUT"] == "1" {
+        if clientCheckout != nil, processEnvironment["XCODE_RUNNER_REPOSITORY_INPUT"] == "1" {
             unsetenv("XCODE_RUNNER_REPOSITORY_INPUT")
             let input = try FileHandle.standardInput.readToEnd() ?? Data()
             let values = try JSONDecoder().decode(RepositoryValues.self, from: input)
@@ -308,7 +308,7 @@ struct BuildOptions: ParsableArguments {
                 throw ValidationError("--test-source-root-variable requires an environment variable name.")
             }
             guard let checkoutRoot else {
-                throw ValidationError("--test-source-root-variable requires a dashboard or GitHub Actions checkout.")
+                throw ValidationError("--test-source-root-variable requires a paired Mac or GitHub Actions checkout.")
             }
             request.environment["TEST_RUNNER_" + testSourceRootVariable] = checkoutRoot.path(percentEncoded: false)
         }
@@ -457,9 +457,9 @@ struct BuildOptions: ParsableArguments {
         try await task.value
     }
 
-    /// Replaces this process with the app, which sends the checkout to the manager and shows the operation's output.
+    /// Replaces this process with the app, which sends the checkout to the coordinator and shows the operation's output.
     ///
-    /// The pairings with managers are in the app's Keychain item, and macOS gives it to the app alone.
+    /// The pairings with coordinators are in the app's Keychain item, and macOS gives it to the app alone.
     private func runRemotely(_ action: XcodeBuildAction) throws -> Never {
         let localFolders = [
             ("--derived-data", derivedData), ("--compilation-cache", compilationCache), ("--pool-directory", poolDirectory),
@@ -483,7 +483,7 @@ struct BuildOptions: ParsableArguments {
         guard let app = HostApp.executable() else {
             throw ValidationError("Remote builds need the xcode-runner inside XcodeHomeRunner.app, at Contents/Helpers/xcode-runner.")
         }
-        let arguments = DashboardCommand.run([action.rawValue] + hostArguments, outputDirectory: Self.url(outputDirectory ?? "XcodeRunnerOutput"),
+        let arguments = ClientCommand.run([action.rawValue] + hostArguments, outputDirectory: Self.url(outputDirectory ?? "XcodeRunnerOutput"),
                                              repositoryEnvironment: repositoryEnvironment, includePaths: includePath)
         try HostApp.replaceProcess(with: [app.path(percentEncoded: false)] + arguments)
     }

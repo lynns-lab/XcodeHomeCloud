@@ -133,7 +133,7 @@ final class GitHubJobDispatch {
         func priority(of mac: UUID) -> Int { macs.firstIndex(of: mac) ?? -1 }
     }
 
-    // The manager can restart while a remote runner still owns the job. Never save the JIT or policy.
+    // The coordinator can restart while a remote runner still owns the job. Never save the JIT or policy.
     private struct Registration: Codable {
         let id: UUID
         let repository: Int
@@ -300,7 +300,7 @@ final class GitHubJobDispatch {
         scaleSets = saved.scaleSets
         labels = saved.labels ?? [:]
         registrations = file
-        // Anchor the fallback deadline even if the manager restarts before opening the queue.
+        // Anchor the fallback deadline even if the coordinator restarts before opening the queue.
         if saved.running.values.contains(where: { $0.deliveredAt == nil }) {
             do { try saveRegistrations() }
             catch { registrations = nil; throw error }
@@ -506,7 +506,7 @@ final class GitHubJobDispatch {
             intake.pending.append(Demand(event: nil, time: now, pollID: pollID))
         }
         recordWait(intake)
-        // Compare all responses already queued on the manager before committing the free slot.
+        // Compare all responses already queued on the coordinator before committing the free slot.
         if !waiting.isEmpty && !intake.pending.isEmpty {
             Task { schedule() }
         }
@@ -672,7 +672,7 @@ final class GitHubJobDispatch {
         if workload == nil, let error { guestErrors[slot] = (run.repository, error) }
         var saveError: (any Error)?
         if let usage, let runner = run.runner, let registrations {
-            // The manager assigned this one-job registration. Never let a guest select another job.
+            // The coordinator assigned this one-job registration. Never let a guest select another job.
             do {
                 try ActionCacheHistory(root: registrations.deletingLastPathComponent())
                     .save(usage, repository: run.repository, runner: runner)
@@ -707,7 +707,7 @@ final class GitHubJobDispatch {
             if let runner = run.runner {
                 do {
                     guard let intake = intakes[repository] ?? run.intake else {
-                        throw HostSettingsError("Waiting for the manager to reconnect to repository \(repository) for cleanup.")
+                        throw HostSettingsError("Waiting for the coordinator to reconnect to repository \(repository) for cleanup.")
                     }
                     try await intake.set.removeRunner(runner)
                 } catch {
@@ -868,7 +868,7 @@ extension GitHubJobDispatch {
         fields["macID"] = slot?.mac.uuidString
         let remote = slot.flatMap { $0.mac == host?.management.hostID ? nil : $0.mac }
         audit.record(AuditEvent(operationID: (run?.id ?? demand?.id ?? UUID()).uuidString,
-                                actor: "manager", source: "github", mac: remote?.uuidString ?? "manager",
+                                actor: "coordinator", source: "github", mac: remote?.uuidString ?? "coordinator",
                                 macName: remote.flatMap { host?.managedMacs.mac($0)?.name } ?? (remote == nil ? host?.management.name : nil),
                                 repository: String(repository), category: "dispatch", event: "dispatch." + name,
                                 outcome: outcome, reason: reason, details: fields))

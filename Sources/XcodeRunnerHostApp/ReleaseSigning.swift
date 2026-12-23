@@ -5,7 +5,7 @@ import XcodeRunnerHostProtocol
 import XcodeRunnerHostSupport
 import XcodeRunnerVM
 
-/// One request per connection. Only the enrolled job's runner opens the connection to the manager.
+/// One request per connection. Only the enrolled job's runner opens the connection to the coordinator.
 struct ReleaseSigning: Sendable {
     let repository: Int
     let runner: Int
@@ -21,10 +21,10 @@ struct ReleaseSigning: Sendable {
         audit.record("request", "requested")
         @MainActor func checkJob() throws {
             try Task.checkCancellation()
-            guard host.management.manager == nil, host.hostState != .stopping,
+            guard host.management.coordinator == nil, host.hostState != .stopping,
                   !paired || host.managedMacs.mac(mac) != nil else {
                 audit.revoked = true
-                audit.reason = "managerOrPairingChanged"
+                audit.reason = "coordinatorOrPairingChanged"
                 throw HostLinkError.rejected
             }
             let queues = publicVM ? [host.github.dispatch] : Array(host.github.native.values)
@@ -194,7 +194,7 @@ struct ReleaseSigning: Sendable {
         } catch {
             audit.failed(error)
             // Never reflect GitHub responses, token contents or local paths into Actions logs.
-            try await send(SigningFrame(error: (error as? HostSettingsError)?.message ?? "The manager could not authorize or complete signing.", done: true))
+            try await send(SigningFrame(error: (error as? HostSettingsError)?.message ?? "The coordinator could not authorize or complete signing.", done: true))
         }
     }
 
@@ -230,7 +230,7 @@ struct ReleaseSigning: Sendable {
             // filesystem allocation are reflected in the actual available space.
             total += Int64(bytes.count)
             guard try CacheVolume.read(file).available - Int64(bytes.count) >= total else {
-                throw HostSettingsError("Not enough room for the release package on the manager’s build volume.")
+                throw HostSettingsError("Not enough room for the release package on the coordinator’s build volume.")
             }
             if bytes.isEmpty { break }
             digest.update(data: bytes)
@@ -253,7 +253,7 @@ struct ReleaseSigning: Sendable {
     }
 
     @MainActor
-    func serve(_ wire: VMWire, manager: HostPairing?, settings: HostSettingsModel?, localVM: UUID? = nil) async {
+    func serve(_ wire: VMWire, coordinator: HostPairing?, settings: HostSettingsModel?, localVM: UUID? = nil) async {
         let send: Send = { try await wire.send($0, limit: VMWire.cacheLimit) }
         let receive: Receive = {
             let frame = try await wire.receive(SigningFrame.self, timeout: publicVM ? nil : .seconds(120), limit: VMWire.cacheLimit)
@@ -264,9 +264,9 @@ struct ReleaseSigning: Sendable {
             repeat {
                 let request = try await wire.receive(SigningFrame.self, timeout: nil, limit: VMWire.cacheLimit)
                 do {
-                    if let manager {
-                        try await HostLink.exchange(with: manager.managerEndpoint, key: manager.managerKey,
-                                                    identity: manager.id.uuidString) { connection in
+                    if let coordinator {
+                        try await HostLink.exchange(with: coordinator.coordinatorEndpoint, key: coordinator.coordinatorKey,
+                                                    identity: coordinator.id.uuidString) { connection in
                             try await connection.send(.signingJob(repository: repository, runner: runner, publicVM: publicVM, request: request))
                             while true {
                                 guard case .signingFrame(let response) = try await connection.receive() else { throw HostLinkError.rejected }
@@ -315,7 +315,7 @@ final class NativeSigningSocket: Sendable {
 
     deinit { try? FileManager.default.removeItem(at: directory) }
 
-    @MainActor func serve(job: GitHubRunnerJob, manager: HostPairing?, settings: HostSettingsModel) async {
+    @MainActor func serve(job: GitHubRunnerJob, coordinator: HostPairing?, settings: HostSettingsModel) async {
         while !Task.isCancelled {
             let fd = accept(socket.fileDescriptor, nil, nil)
             if fd < 0 {
@@ -326,7 +326,7 @@ final class NativeSigningSocket: Sendable {
             defer { close(fd) }
             guard let wire = try? VMWire(fd) else { continue }
             let signing = ReleaseSigning(repository: job.repositoryID, runner: job.runnerID, publicVM: false)
-            await signing.serve(wire, manager: manager, settings: settings)
+            await signing.serve(wire, coordinator: coordinator, settings: settings)
         }
     }
 }

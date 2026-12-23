@@ -6,7 +6,7 @@ import SecretsManagerKit
 import XcodeRunnerHostProtocol
 import XcodeRunnerHostSupport
 
-/// This Mac's pairings with its manager and with the dashboards that show it, and the connections they
+/// This Mac's pairings with its coordinator and with the paired Macs that show it, and the connections they
 /// make.
 @MainActor @Observable
 final class HostManagement {
@@ -36,6 +36,7 @@ final class HostManagement {
         /// The request's connection.
         let id: UUID
         let requesterName: String
+        let access: MacAccess
         /// `nil` until the Macs exchange keys.
         var code: String?
         var isAllowed = false
@@ -43,13 +44,19 @@ final class HostManagement {
 
     /// What this Mac keeps about the Macs paired with it.
     struct Record: Codable {
+        private enum CodingKeys: String, CodingKey {
+            case hostID, nativeGeneration, administrators
+            case coordinator = "manager"
+            case clients = "dashboards"
+            case clientGrant = "dashboardGrant"
+        }
         /// Identifies this Mac to the Macs that pair with it, across pairings.
         let hostID: UUID
-        var manager: HostPairing?
-        var dashboards: [HostPairing] = []
-        var keyAdministrators: [UUID: Data]?
-        var dashboardGrant: DashboardGrant?
-        // A dedicated service can start and stop while the manager is unreachable.
+        var coordinator: HostPairing?
+        var clients: [HostPairing] = []
+        var administrators: [UUID: Data]?
+        var clientGrant: ClientGrant?
+        // A dedicated service can start and stop while the coordinator is unreachable.
         var nativeGeneration: UUID?
     }
 
@@ -59,78 +66,110 @@ final class HostManagement {
     private let listeningEndpoint: NWEndpoint?
     private let version: Int
     private(set) var hostID = UUID()
-    private(set) var manager: HostPairing?
+    private(set) var coordinator: HostPairing?
     private(set) var isStoppingManagement = false
-    @ObservationIgnored private weak var dashboardClient: PairedMacs?
-    private(set) var dashboardGrant: DashboardGrant?
+    @ObservationIgnored private weak var clientPairing: PairedMacs?
+    private(set) var clientGrant: ClientGrant?
     private var nativeGeneration: UUID?
     private var hasReadPairings = false
     private var hasStoredIdentity = false
     /// The Macs that show this Mac in their window. They change its settings and leave its runners to this Mac or
-    /// its manager.
-    private(set) var dashboards: [HostPairing] = []
-    private var keyAdministrators: [UUID: Data] = [:] {
+    /// its coordinator.
+    private(set) var clients: [HostPairing] = []
+    private var administrators: [UUID: Data] = [:] {
         didSet {
             guard hasReadPairings else { return }
-            for id in Set(oldValue.keys).union(keyAdministrators.keys) where oldValue[id] != keyAdministrators[id] {
-                settings?.recordKeyAccess(keyAdministrators[id] == nil ? "revokeAdministrator" : "grantAdministrator",
-                                          "succeeded", dashboard: id)
+            for id in Set(oldValue.keys).union(administrators.keys) where oldValue[id] != administrators[id] {
+                if administrators[id] == nil { settings?.managedMacsRelay.stopPairing(from: id) }
+                settings?.recordKeyAccess(administrators[id] == nil ? "revokeAdministrator" : "grantAdministrator",
+                                          "succeeded", client: id)
             }
         }
     }
 
-    func mayManageKeys(_ dashboard: HostPairing) -> Bool {
-        guard let key = dashboard.key, !dashboard.needsPairing else { return false }
-        return keyAdministrators[dashboard.id] == Data(SHA256.hash(data: key))
+    func isAdmin(_ client: HostPairing) -> Bool {
+        guard let key = client.key, !client.needsPairing else { return false }
+        return administrators[client.id] == Data(SHA256.hash(data: key))
     }
 
-    var availableKeyAdministrators: [HostPairing] {
-        (dashboards + (settings?.managedMacs.runnerDashboards ?? [])).filter { !$0.needsPairing }
+    var pairedMacsForAccess: [HostPairing] {
+        (clients + (settings?.managedMacs.runnerClients ?? [])).filter { !$0.needsPairing }
     }
 
-    func requireKeyReapproval() throws -> (@MainActor @Sendable () throws -> Void)? {
-        guard !keyAdministrators.isEmpty else { return nil }
-        let previous = keyAdministrators
+    func resetAdminAccess() throws -> (@MainActor @Sendable () throws -> Void)? {
+        guard !administrators.isEmpty else { return nil }
+        let previous = administrators
         var record = try recordForChange()
-        record.keyAdministrators = nil
+        record.administrators = nil
         try store.write(JSONEncoder().encode(record))
-        keyAdministrators = [:]
+        administrators = [:]
         return { [self] in
             var outcome = "failed"
             defer { settings?.recordChange("keys.approvalRollback", outcome, restricted: true) }
             var current = try recordForChange()
-            let candidates = availableKeyAdministrators
+            let candidates = pairedMacsForAccess
             let unchanged = previous.filter { id, digest in
                 guard let key = candidates.first(where: { $0.id == id })?.key else { return false }
                 return digest == Data(SHA256.hash(data: key))
             }
-            let restored = unchanged.merging(keyAdministrators) { _, new in new }
-            current.keyAdministrators = restored
+            let restored = unchanged.merging(administrators) { _, new in new }
+            current.administrators = restored
             try store.write(JSONEncoder().encode(current))
-            keyAdministrators = restored
+            administrators = restored
             outcome = unchanged.count == previous.count ? "succeeded" : "partial"
         }
     }
 
-    // Local UI only. A new pairing or runner dashboard grant has a different ID.
-    func allowKeyAdministration(_ allow: Bool, for id: UUID) throws {
+    func access(_ request: AccessRequest, from requester: HostPairing? = nil) throws -> AccessReport {
+        try restorePairingsIfNeeded()
+        guard coordinator == nil else { throw HostSettingsError("Manage access on the coordinator.") }
+        if let requester, client(requester.id) != requester { throw HostLinkError.rejected }
+        let admin = requester.map(isAdmin) ?? true
+        if case .set(let id, let access) = request {
+            var context = AuditOperation.current ?? AuditOperation()
+            context.requester = requester?.id
+            context.requesterName = requester?.name
+            try AuditOperation.$current.withValue(context) {
+                guard admin, id != requester?.id else {
+                    settings?.recordKeyAccess(access == .admin ? "grantAdministrator" : "revokeAdministrator", "refused", client: id)
+                    throw HostSettingsError("Only an Admin can change another Mac’s access.")
+                }
+                try setAdmin(access == .admin, for: id)
+            }
+        }
+        return accessReport(admin: admin)
+    }
+
+    func accessReport(admin: Bool) -> AccessReport {
+        let macs = admin ? pairedMacsForAccess.map {
+            AccessReport.Mac(id: $0.id, name: $0.name, access: isAdmin($0) ? .admin : .developer)
+        } : []
+        return AccessReport(access: admin ? .admin : .developer, macs: macs)
+    }
+
+    func accessReply(_ request: AccessRequest, from requester: HostPairing? = nil) -> HostLinkReply {
+        do { return .access(try access(request, from: requester)) }
+        catch { return .refused(error.localizedDescription) }
+    }
+
+    func setAdmin(_ allow: Bool, for id: UUID) throws {
         var saved = false
         defer {
             if !saved {
-                settings?.recordKeyAccess(allow ? "grantAdministrator" : "revokeAdministrator", "failed", dashboard: id)
+                settings?.recordKeyAccess(allow ? "grantAdministrator" : "revokeAdministrator", "failed", client: id)
             }
         }
         try restorePairingsIfNeeded()
-        let candidates = availableKeyAdministrators
-        guard manager == nil, let key = candidates.first(where: { $0.id == id })?.key else {
-            throw HostSettingsError("Select a current dashboard on the manager.")
+        let candidates = pairedMacsForAccess
+        guard coordinator == nil, let key = candidates.first(where: { $0.id == id })?.key else {
+            throw HostSettingsError("Select a Mac paired with this coordinator.")
         }
         var record = try recordForChange()
-        var approved = keyAdministrators.filter { id, _ in candidates.contains { $0.id == id && mayManageKeys($0) } }
+        var approved = administrators.filter { id, _ in candidates.contains { $0.id == id && isAdmin($0) } }
         approved[id] = allow ? Data(SHA256.hash(data: key)) : nil
-        record.keyAdministrators = approved
+        record.administrators = approved
         try store.write(JSONEncoder().encode(record))
-        keyAdministrators = approved
+        administrators = approved
         saved = true
     }
 
@@ -160,7 +199,7 @@ final class HostManagement {
         var errors: [String] = []
         if let pairingError, role == nil || role == pairingError.role { errors.append(pairingError.message) }
         errors += listeningErrors.compactMap { id, message in
-            let listenerRole: PairingRole = id == manager?.id ? .manager : .dashboard
+            let listenerRole: PairingRole = id == coordinator?.id ? .coordinator : .client
             return role == nil || role == listenerRole ? message : nil
         }.sorted()
         return errors.isEmpty ? nil : errors.joined(separator: "\n")
@@ -173,8 +212,8 @@ final class HostManagement {
     private var decision: (request: UUID, continuation: CheckedContinuation<Void, any Error>)?
     private var listeners: [HostPairing.ID: Task<Void, Never>] = [:]
 
-    /// The manager's listening port.
-    var managementPort: NWEndpoint.Port? { manager.flatMap { ports[$0.id] } }
+    /// The coordinator's listening port.
+    var managementPort: NWEndpoint.Port? { coordinator.flatMap { ports[$0.id] } }
 
     /// - Parameters:
     ///   - advertises: Whether listeners register Bonjour services. Tests connect to the listening ports instead.
@@ -189,19 +228,19 @@ final class HostManagement {
         self.listeningEndpoint = listeningEndpoint
         self.version = version
         do { try readPairings() }
-        catch { pairingError = (.manager, "Could not read this Mac's pairing: \(error.localizedDescription)") }
+        catch { pairingError = (.coordinator, "Could not read this Mac's pairing: \(error.localizedDescription)") }
     }
 
     private func readPairings() throws {
         let record = try store.read().map { try JSONDecoder().decode(Record.self, from: $0) }
         if let record { hostID = record.hostID }
         hasStoredIdentity = record != nil
-        manager = record?.manager
-        dashboardGrant = record?.dashboardGrant
+        coordinator = record?.coordinator
+        clientGrant = record?.clientGrant
         nativeGeneration = record?.nativeGeneration
-        dashboards = record?.dashboards ?? []
-        keyAdministrators = record?.keyAdministrators ?? [:]
-        dashboardClient?.useGrant(grantedHost)
+        clients = record?.clients ?? []
+        administrators = record?.administrators ?? [:]
+        clientPairing?.useGrant(grantedHost)
         hasReadPairings = true
         pairingError = nil
     }
@@ -209,9 +248,9 @@ final class HostManagement {
     private func recordForChange() throws -> Record {
         if let data = try store.read() {
             let record = try JSONDecoder().decode(Record.self, from: data)
-            guard record.hostID == hostID, record.manager == manager, record.dashboards == dashboards,
-                  (record.keyAdministrators ?? [:]) == keyAdministrators,
-                  record.dashboardGrant == dashboardGrant, record.nativeGeneration == nativeGeneration else {
+            guard record.hostID == hostID, record.coordinator == coordinator, record.clients == clients,
+                  (record.administrators ?? [:]) == administrators,
+                  record.clientGrant == clientGrant, record.nativeGeneration == nativeGeneration else {
                 throw HostSettingsError("This Mac’s pairings changed. Reopen XcodeHomeRunner.")
             }
             return record
@@ -221,48 +260,48 @@ final class HostManagement {
     }
 
     /// The dedicated service owns the installation lock before it touches the record or starts a guest.
-    static func dedicatedManager(in store: any SecretStore) throws -> HostPairing {
-        guard let data = try store.read() else { throw HostSettingsError("Pair this Mac with a manager first.") }
+    static func dedicatedCoordinator(in store: any SecretStore) throws -> HostPairing {
+        guard let data = try store.read() else { throw HostSettingsError("Pair this Mac with a coordinator first.") }
         var record = try JSONDecoder().decode(Record.self, from: data)
-        guard let manager = record.manager else { throw HostSettingsError("Pair this Mac with a manager first.") }
-        if record.dashboardGrant != nil {
-            record.dashboardGrant = nil
+        guard let coordinator = record.coordinator else { throw HostSettingsError("Pair this Mac with a coordinator first.") }
+        if record.clientGrant != nil {
+            record.clientGrant = nil
             record.nativeGeneration = UUID()
             do { try store.write(JSONEncoder().encode(record)) }
-            catch { throw HostSettingsError("Cannot start public VMs until dashboard access is cleared. \(error.localizedDescription)") }
+            catch { throw HostSettingsError("Cannot start public VMs until client access is cleared. \(error.localizedDescription)") }
         }
-        return manager
+        return coordinator
     }
 
-    func attachDashboard(_ client: PairedMacs) {
-        dashboardClient = client
-        client.dashboardJobs.localService = self
+    func attachClient(_ client: PairedMacs) {
+        clientPairing = client
+        client.clientJobs.localService = self
         client.useGrant(grantedHost)
     }
 
     var grantedHost: PairedMac? {
-        guard let manager, !manager.needsPairing, let grant = dashboardGrant,
-              grant.managementID == manager.id, grant.generation == nativeGeneration, grant.key.count == 32 else { return nil }
-        return PairedMac(pairing: grant.pairing(named: manager.name), hostID: grant.managerID)
+        guard let coordinator, !coordinator.needsPairing, let grant = clientGrant,
+              grant.managementID == coordinator.id, grant.generation == nativeGeneration, grant.key.count == 32 else { return nil }
+        return PairedMac(pairing: grant.pairing(named: coordinator.name), hostID: grant.coordinatorID)
     }
 
-    private func install(_ grant: DashboardGrant, from pairing: HostPairing) throws {
-        guard !isStoppingManagement, manager == pairing, grant.managementID == pairing.id, grant.generation == nativeGeneration,
+    private func install(_ grant: ClientGrant, from pairing: HostPairing) throws {
+        guard !isStoppingManagement, coordinator == pairing, grant.managementID == pairing.id, grant.generation == nativeGeneration,
               grant.id != pairing.id, grant.key.count == 32, grant.key != pairing.key else {
             throw HostSettingsError("This grant does not belong to the current management pairing.")
         }
-        if dashboardGrant == grant { return }
+        if clientGrant == grant { return }
         var record = try recordForChange()
-        record.dashboardGrant = grant
+        record.clientGrant = grant
         try store.write(JSONEncoder().encode(record))
-        dashboardGrant = grant
-        dashboardClient?.useGrant(grantedHost)
+        clientGrant = grant
+        clientPairing?.useGrant(grantedHost)
     }
 
-    /// A local submission uses the same identity after relaunch even on a manager that has never paired.
+    /// A local submission uses the same identity after relaunch even on a coordinator that has never paired.
     func prepareLocalSubmission() throws {
         try restorePairingsIfNeeded()
-        guard manager == nil else { throw HostSettingsError("Start a run on the manager.") }
+        guard coordinator == nil else { throw HostSettingsError("Start a run on the coordinator.") }
         if !hasStoredIdentity {
             try store.insert(JSONEncoder().encode(Record(hostID: hostID)))
             hasStoredIdentity = true
@@ -270,13 +309,13 @@ final class HostManagement {
     }
 
     /// A submitter is identified by its listener, never by a field in a request.
-    func dashboard(_ id: UUID) -> HostPairing? {
-        if id == hostID, manager == nil, hasStoredIdentity {
+    func client(_ id: UUID) -> HostPairing? {
+        if id == hostID, coordinator == nil, hasStoredIdentity {
             return HostPairing(id: hostID, name: name, key: nil)
         }
-        if let paired = dashboards.first(where: { $0.id == id }) { return paired }
-        guard manager == nil else { return nil }
-        return settings?.managedMacs.runnerDashboards.first { $0.id == id }
+        if let paired = clients.first(where: { $0.id == id }) { return paired }
+        guard coordinator == nil else { return nil }
+        return settings?.managedMacs.runnerClients.first { $0.id == id }
     }
 
     /// Keychain may first become available after the service starts.
@@ -290,7 +329,7 @@ final class HostManagement {
     /// Accepts the connections of the Macs paired with this Mac.
     private func managementChanged() {
         if settings?.auditDelivery != nil { settings?.bindAuditDestination() }
-        dashboardClient?.useGrant(grantedHost)
+        clientPairing?.useGrant(grantedHost)
         settings?.refreshJobOptions()
         settings?.github.managementChanged()
         updateGrantedListeners()
@@ -301,37 +340,37 @@ final class HostManagement {
 
     func updateGrantedListeners() {
         guard started else { return }
-        let current = manager == nil ? settings?.managedMacs.runnerDashboards ?? [] : []
+        let current = coordinator == nil ? settings?.managedMacs.runnerClients ?? [] : []
         for (id, pairing) in grantedListeners where !current.contains(pairing) {
-            if mayManageKeys(pairing) { settings?.recordKeyAccess("administratorUnavailable", "succeeded", dashboard: id) }
+            if isAdmin(pairing) { settings?.recordKeyAccess("administratorUnavailable", "succeeded", client: id) }
             stopListening(to: id)
             grantedListeners[id] = nil
             settings?.managedMacsRelay.stopPairing(from: id)
         }
         for pairing in current where listeners[pairing.id] == nil && pairing.id != hostID {
             grantedListeners[pairing.id] = pairing
-            listen(to: pairing, as: .dashboard)
+            listen(to: pairing, as: .client)
         }
     }
 
     func start() {
         started = true
-        if let manager { listen(to: manager, as: .manager) }
-        for dashboard in dashboards { listen(to: dashboard, as: .dashboard) }
+        if let coordinator { listen(to: coordinator, as: .coordinator) }
+        for client in clients { listen(to: client, as: .client) }
         updateGrantedListeners()
     }
 
     private func nativeSettings(_ settings: HostSettingsModel) async -> HostLinkReply {
         let answer = await settings.answer(.read)
         guard case .settings(let report) = answer else { return answer }
-        return .nativeSettings(report, hostID: hostID, generation: nativeGeneration, installed: dashboardGrant?.id)
+        return .nativeSettings(report, hostID: hostID, generation: nativeGeneration, installed: clientGrant?.id)
     }
 
     private func accepts(_ pairing: HostPairing, as role: PairingRole) -> Bool {
         guard listeners[pairing.id] != nil else { return false }
         switch role {
-        case .manager: return manager == pairing && !isStoppingManagement
-        case .dashboard: return dashboard(pairing.id) == pairing
+        case .coordinator: return coordinator == pairing && !isStoppingManagement
+        case .client: return client(pairing.id) == pairing
         }
     }
 
@@ -343,7 +382,7 @@ final class HostManagement {
         }
         let txtRecord = NWTXTRecord([HostLink.pairingKeyName: pairing.id.uuidString, HostLink.versionKeyName: String(version)])
         // This Mac advertises one service for each pairing, and a service name has to be its only one of that type.
-        let serviceName = role == .manager ? name : pairing.id.uuidString
+        let serviceName = role == .coordinator ? name : pairing.id.uuidString
         listeners[pairing.id] = Task {
             await HostLink.maintainService(onFailure: { error in
                 showListeningFailure(error, for: pairing)
@@ -357,14 +396,18 @@ final class HostManagement {
                     connected: { version in await self.connected(pairing.id, version: version) }
                 ) { request, reply, next in
                     guard await self.accepts(pairing, as: role) else { throw HostLinkError.rejected }
+                    if role == .client, request.requiresAdmin, await !self.isAdmin(pairing) {
+                        await self.settings?.recordAdminRefusal(request, from: pairing.id)
+                        return try await reply(.refused("Admin access is required to change these settings."))
+                    }
                     switch request {
-                    case .installDashboardGrant(let grant):
-                        guard role == .manager else { return try await reply(.refused("Only the manager can grant dashboard access.")) }
+                    case .installClientGrant(let grant):
+                        guard role == .coordinator else { return try await reply(.refused("Only the coordinator can grant client access.")) }
                         do { try await self.install(grant, from: pairing) }
                         catch { return try await reply(.refused(error.localizedDescription)) }
                         try await reply(.completed)
                     case .simulatorRuntimes(let request, let mac):
-                        guard let settings = await self.settings, mac == nil || role == .dashboard else {
+                        guard let settings = await self.settings, mac == nil || role == .client else {
                             try await reply(.refused("This Mac cannot manage runtimes on the requested runner."))
                             return
                         }
@@ -375,8 +418,8 @@ final class HostManagement {
                             return
                         }
                         if let mac {
-                            guard role == .dashboard else {
-                                try await reply(.refused("You need dashboard access to view the runners on \(self.name)."))
+                            guard role == .client else {
+                                try await reply(.refused("Pair this Mac with the coordinator to view the runners on \(self.name)."))
                                 return
                             }
                             let answer: HostLinkReply
@@ -387,9 +430,9 @@ final class HostManagement {
                             try await reply(.activity(await settings.resourceHistory.samples(after: clock)))
                         }
                     case .nativeReport, .nativeReady, .nativePrepared, .nativeFinished, .publicRepositories, .publicVMReady, .runnerReceived, .publicVMFinished, .publicRunnerReport, .fetchPackage, .packageData, .packageEnd, .compilerCache, .signingJob, .signingFrame:
-                        try await reply(.refused("Use the manager’s package service."))
+                        try await reply(.refused("Use the coordinator’s package service."))
                     case .deliverAudit(let batch):
-                        guard role == .dashboard, let settings = await self.settings else { throw HostLinkError.rejected }
+                        guard role == .client, let settings = await self.settings else { throw HostLinkError.rejected }
                         try await settings.receiveActionsAudit(batch, from: pairing)
                         try await reply(.completed)
                     case .runnerSlots:
@@ -400,8 +443,8 @@ final class HostManagement {
                         let slots = await settings.readRunnerSlots()
                         try await reply(.runnerSlots(slots, publicVM: await settings.publicVM))
                     case .syncJobOptions(let options):
-                        guard role == .manager, let settings = await self.settings else {
-                            try await reply(.refused("Only the manager can supply job defaults."))
+                        guard role == .coordinator, let settings = await self.settings else {
+                            try await reply(.refused("Only the coordinator can supply job defaults."))
                             return
                         }
                         do {
@@ -409,10 +452,10 @@ final class HostManagement {
                             try await reply(.settings(await HostSettingsReport(settings)))
                         } catch { try await reply(.refused(error.localizedDescription)) }
                     case .applySettings(let request, let operation):
-                        guard role == .manager, let settings = await self.settings, request.isChange else {
-                            return try await reply(.refused("Only the manager can forward an edit."))
+                        guard role == .coordinator, let settings = await self.settings, request.isChange else {
+                            return try await reply(.refused("Only the coordinator can forward an edit."))
                         }
-                        if case .saveJobOptions = request { return try await reply(.refused("Edit job defaults on the manager.")) }
+                        if case .saveJobOptions = request { return try await reply(.refused("Edit job defaults on the coordinator.")) }
                         try await AuditOperation.$current.withValue(.init(id: operation, requester: pairing.id, requesterName: pairing.name)) {
                             let answer = await settings.answer(request, requester: pairing.id)
                             let status = if case .refused = answer { "refused" } else { "acknowledged" }
@@ -427,11 +470,11 @@ final class HostManagement {
                             try await reply(.refused("\(self.name) cannot share its settings."))
                             return
                         }
-                        if case .saveJobOptions = request, role != .dashboard {
-                            try await reply(.refused("Edit job defaults on the manager."))
+                        if case .saveJobOptions = request, role != .client {
+                            try await reply(.refused("Edit job defaults on the coordinator."))
                             return
                         }
-                        if role == .manager, case .read = request {
+                        if role == .coordinator, case .read = request {
                             try await reply(self.nativeSettings(settings))
                             return
                         }
@@ -441,17 +484,17 @@ final class HostManagement {
                             let delivery: Result<Void, any Error>
                             do { delivery = .success(try await reply(answer)) } catch { delivery = .failure(error) }
                             if request.isChange { await settings.recordDelivery(delivery) }
-                            // The manager updates GitHub registrations after changing a runner’s limit or labels.
-                            // For dashboard requests, this Mac handles the update as it would for a local edit.
-                            await settings.finish(request, answeredWith: answer, registersRunners: role == .dashboard)
+                            // The coordinator updates GitHub registrations after changing a runner’s limit or labels.
+                            // For client requests, this Mac handles the update as it would for a local edit.
+                            await settings.finish(request, answeredWith: answer, registersRunners: role == .client)
                             try delivery.get()
                         }
                     case .github(let request):
-                        // A manager registers this Mac's runners from its own sign-in and selection.
-                        guard role == .dashboard, let github = await self.settings?.github else {
-                            try await reply(.refused(role == .dashboard
+                        // A coordinator registers this Mac's runners from its own sign-in and selection.
+                        guard role == .client, let github = await self.settings?.github else {
+                            try await reply(.refused(role == .client
                                 ? "\(self.name) cannot share its GitHub settings."
-                                : "\(self.name) shares its GitHub settings only with a dashboard."))
+                                : "\(self.name) shares its GitHub settings only with a paired Mac."))
                             return
                         }
                         try await AuditOperation.$current.withValue(.init(requester: pairing.id, requesterName: pairing.name)) {
@@ -464,11 +507,11 @@ final class HostManagement {
                             try delivery.get()
                         }
                     case .macs(let request):
-                        // The manager relays dashboard requests to its runners.
-                        guard role == .dashboard, let settings = await self.settings else {
-                            try await reply(.refused(role == .dashboard
+                        // The coordinator relays client requests to its runners.
+                        guard role == .client, let settings = await self.settings else {
+                            try await reply(.refused(role == .client
                                 ? "\(self.name) cannot share its runner list."
-                                : "You need dashboard access to view the runners on \(self.name)."))
+                                : "Pair this Mac with the coordinator to view the runners on \(self.name)."))
                             return
                         }
                         try await AuditOperation.$current.withValue(.init(requester: pairing.id, requesterName: pairing.name)) {
@@ -481,14 +524,14 @@ final class HostManagement {
                             try delivery.get()
                         }
                     case .actions(let repository, let attempt):
-                        guard role == .dashboard, let settings = await self.settings else {
-                            try await reply(.refused("You need dashboard access to view GitHub Actions."))
+                        guard role == .client, let settings = await self.settings else {
+                            try await reply(.refused("Pair this Mac with the coordinator to view GitHub Actions."))
                             return
                         }
                         try await reply(settings.github.actions(in: repository, attempt: attempt))
                     case .actionSummary(let repository, let attempt, let refresh):
-                        guard role == .dashboard, let settings = await self.settings else {
-                            try await reply(.refused("You need dashboard access to view GitHub Actions."))
+                        guard role == .client, let settings = await self.settings else {
+                            try await reply(.refused("Pair this Mac with the coordinator to view GitHub Actions."))
                             return
                         }
                         try await withThrowingTaskGroup(of: Void.self) { group in
@@ -508,28 +551,29 @@ final class HostManagement {
                     case .archiveChunk:
                         try await reply(.refused("Start an archive first."))
                     case .buildArchive(let job):
-                        guard role == .manager, let settings = await self.settings, await settings.management.manager?.id == pairing.id else {
-                            try await reply(.refused("Only the manager can schedule an archive."))
+                        guard role == .coordinator, let settings = await self.settings, await settings.management.coordinator?.id == pairing.id else {
+                            try await reply(.refused("Only the coordinator can schedule an archive."))
                             return
                         }
                         try await settings.acceptArchive(job, next: next, reply: reply)
-                    case .releaseKeys:
-                        try await reply(.refused("Update XcodeHomeRunner to manage keys on this manager."))
+                    case .access(let request):
+                        guard role == .client else { throw HostLinkError.rejected }
+                        try await reply(self.accessReply(request, from: pairing))
                     case .keyRequest(let id, let request):
-                        guard role == .dashboard, let settings = await self.settings else { return try await reply(.refused("Dashboard required.")) }
-                        try await reply(settings.keyJobs.reply(id, request: request, dashboard: pairing.id, on: settings))
+                        guard role == .client, let settings = await self.settings else { return try await reply(.refused("Pair this Mac with the coordinator first.")) }
+                        try await reply(settings.keyJobs.reply(id, request: request, client: pairing.id, on: settings))
                     case .cancelPreparation(let id):
-                        guard role == .dashboard, let settings = await self.settings else { return try await reply(.refused("Dashboard required.")) }
-                        try await reply(settings.keyJobs.cancelPreparation(id, dashboard: pairing.id, on: settings))
+                        guard role == .client, let settings = await self.settings else { return try await reply(.refused("Pair this Mac with the coordinator first.")) }
+                        try await reply(settings.keyJobs.cancelPreparation(id, client: pairing.id, on: settings))
                     case .cancelKeyJob(let id):
-                        guard role == .dashboard, let settings = await self.settings else { return try await reply(.refused("Dashboard required.")) }
+                        guard role == .client, let settings = await self.settings else { return try await reply(.refused("Pair this Mac with the coordinator first.")) }
                         do {
                             try await settings.keyJobs.cancel(id, from: pairing.id)
                             try await reply(.runs(settings.runReport(for: pairing.id)))
                         } catch { try await reply(.refused(error.localizedDescription)) }
                     case .repositoryEntries(let request):
-                        guard role == .dashboard, let settings = await self.settings else {
-                            try await reply(.refused("You need dashboard access to edit repository settings."))
+                        guard role == .client, let settings = await self.settings else {
+                            try await reply(.refused("You need Admin access to edit repository settings."))
                             return
                         }
                         let answer: HostLinkReply
@@ -537,8 +581,8 @@ final class HostManagement {
                         catch { answer = .refused(error.localizedDescription) }
                         try await reply(answer)
                     case .distribution(let request):
-                        guard role == .dashboard, let settings = await self.settings, await settings.management.manager == nil else {
-                            try await reply(.refused("You need dashboard access to the manager to request distribution."))
+                        guard role == .client, let settings = await self.settings, await settings.management.coordinator == nil else {
+                            try await reply(.refused("Pair this Mac with the coordinator to request distribution."))
                             return
                         }
                         let answer: HostLinkReply
@@ -552,21 +596,21 @@ final class HostManagement {
                         catch { answer = .refused(error.localizedDescription) }
                         try await reply(answer)
                     case .audit(let request):
-                        guard role == .dashboard, let settings = await self.settings else {
-                            return try await reply(.refused("Only a dashboard can query the manager’s audit log."))
+                        guard role == .client, let settings = await self.settings else {
+                            return try await reply(.refused("Only a paired Mac can query the coordinator’s audit log."))
                         }
                         try await reply(settings.answerAudit(request, from: pairing.id))
                     case .runs:
-                        guard role == .dashboard, let settings = await self.settings else {
-                            try await reply(.refused("You need dashboard access to read run history."))
+                        guard role == .client, let settings = await self.settings else {
+                            try await reply(.refused("Pair this Mac with the coordinator to read run history."))
                             return
                         }
                         try await reply(.runs(settings.runReport(for: pairing.id)))
                     case .runners(let request):
-                        guard role == .manager, let github = await self.settings?.github else {
-                            try await reply(.refused(role == .manager
+                        guard role == .coordinator, let github = await self.settings?.github else {
+                            try await reply(.refused(role == .coordinator
                                 ? "\(self.name) cannot share its runners."
-                                : "\(self.name) changes its runners only for its manager."))
+                                : "\(self.name) changes its runners only for its coordinator."))
                             return
                         }
                         try await reply(await github.answer(request))
@@ -577,8 +621,8 @@ final class HostManagement {
                         }
                         try await settings.operations.holdSubmission(id, from: pairing.id, token: token, next: next, reply: reply)
                     case .operation(.start(let operation)):
-                        guard operation.repositoryEnvironment == nil, case .xcode(let build) = operation.command, role == .dashboard, let settings = await self.settings else {
-                            try await reply(.refused("\(self.name) runs builds only for a dashboard."))
+                        guard operation.repositoryEnvironment == nil, case .xcode(let build) = operation.command, role == .client, let settings = await self.settings else {
+                            try await reply(.refused("\(self.name) runs builds only for a paired Mac."))
                             return
                         }
                         guard await !settings.isPaused else {
@@ -590,7 +634,7 @@ final class HostManagement {
                             return
                         }
                         let cacheRepositoryID = await settings.github.compilationCacheRepositoryID(for: operation.githubRepository)
-                        let run = HostRun(operation: operation, dashboard: pairing)
+                        let run = HostRun(operation: operation, client: pairing)
                         let history = await settings.operations.history
                         let send = await history.tracking(run, reply: reply)
                         do {
@@ -605,7 +649,7 @@ final class HostManagement {
                             throw error
                         }
                     case .operation(.workflow(let operation, let dispatch)):
-                        guard case .workflow = operation.command, role == (dispatch ? .dashboard : .manager),
+                        guard case .workflow = operation.command, role == (dispatch ? .client : .coordinator),
                               let settings = await self.settings else {
                             try await reply(.refused("This pairing cannot start that workflow."))
                             return
@@ -616,7 +660,7 @@ final class HostManagement {
                     case .operation(.dispatch(let operation, let allowDownload)), .operation(.startIfAvailable(let operation, let allowDownload)):
                         let dispatch: Bool
                         if case .operation(.dispatch) = request { dispatch = true } else { dispatch = false }
-                        guard case .xcode = operation.command, role == (dispatch ? .dashboard : .manager),
+                        guard case .xcode = operation.command, role == (dispatch ? .client : .coordinator),
                               let settings = await self.settings else {
                             try await reply(.refused("\(self.name) cannot accept this operation from this pairing."))
                             return
@@ -630,7 +674,7 @@ final class HostManagement {
                         // These follow a start that this Mac took, on its connection.
                         try await reply(.refused("\(self.name) has no operation that this message belongs to."))
                     case .unpair:
-                        if role == .dashboard, await !self.dashboards.contains(pairing) {
+                        if role == .client, await !self.clients.contains(pairing) {
                             return try await AuditOperation.$current.withValue(.init(requester: pairing.id, requesterName: pairing.name)) {
                                 try await self.revokeGrant(authenticatedBy: pairing, reply: reply)
                             }
@@ -682,11 +726,11 @@ final class HostManagement {
         await auditDelivery?.value
     }
 
-    /// Waits for a manager to ask to pair.
-    func allowManagement() { allow(.manager) }
+    /// Waits for a coordinator to ask to pair.
+    func allowManagement() { allow(.coordinator) }
 
-    /// Waits for a dashboard to ask to pair.
-    func allowDashboard() { allow(.dashboard) }
+    /// Waits for a paired Mac to ask to pair.
+    func allowClient() { allow(.client) }
 
     private func allow(_ role: PairingRole) {
         do { try waitToPair(as: role) }
@@ -699,15 +743,15 @@ final class HostManagement {
         }
         do { try restorePairingsIfNeeded() }
         catch { throw HostSettingsError("Could not read this Mac's pairing: \(error.localizedDescription)") }
-        if role == .manager, let manager {
-            throw HostSettingsError("\(HostPane.macName) is managed by \(manager.name). Stop that management first.")
+        if role == .coordinator, let coordinator {
+            throw HostSettingsError("\(HostPane.macName) is managed by \(coordinator.name). Stop that management first.")
         }
         // A window that closed when the Macs paired or the person refused may still be sending its last reply.
         pairingTask?.task.cancel()
         let window = PairingWindow(role: role, expiresAt: .now.addingTimeInterval(Self.pairingDuration))
         pairingWindow = window
         pairingOutcome = nil
-        let txtRecord = NWTXTRecord([HostLink.roleKeyName: role.rawValue, HostLink.versionKeyName: String(version)])
+        let txtRecord = NWTXTRecord([HostLink.roleKeyName: role.discoveryID, HostLink.versionKeyName: String(version)])
         let task = Task {
             do {
                 try await withThrowingTaskGroup { group in
@@ -717,8 +761,8 @@ final class HostManagement {
                             advertising: self.advertises
                                 ? .bonjour(name: self.name, type: HostLink.pairingService, txtRecord: txtRecord) : nil,
                             ready: { port in await self.pairingListenerIsReady(port, window: window.id) },
-                            begin: { request, requesterName in
-                                try await self.takeRequest(request, from: requesterName, window: window.id)
+                            begin: { request, requesterName, access in
+                                try await self.takeRequest(request, from: requesterName, access: access, window: window.id)
                             },
                             allow: { request, code in try await self.askToAllow(request, code: code) },
                             save: { pairing in try await self.pair(with: pairing, window: window.id) },
@@ -728,7 +772,7 @@ final class HostManagement {
                     group.addTask {
                         try await Task.sleep(for: .seconds(Self.pairingDuration))
                         await self.closePairingWindow(
-                            window.id, message: role == .manager ? "No manager paired in time." : "No dashboard paired in time."
+                            window.id, message: role == .coordinator ? "No coordinator paired in time." : "No Mac paired in time."
                         )
                     }
                     try await group.next()
@@ -761,7 +805,7 @@ final class HostManagement {
         // The listener stops once the asking Mac gets the refusal.
         pairingWindow = nil
         endedPairing = EndedPairing(window: window.id, paired: nil)
-        let message = window.role == .manager
+        let message = window.role == .coordinator
             ? "You did not allow \(request.requesterName) to manage this Mac."
             : "You did not allow \(request.requesterName) to show this Mac."
         pairingOutcome = (window.role, message)
@@ -770,63 +814,66 @@ final class HostManagement {
     }
 
     var stopManagementConsequence: String {
-        let pairing = "This Mac will become a manager. Its current manager won’t be able to reconnect until you pair the Macs again."
-        let submitted = dashboardClient?.dashboardJobs.activeJobs.filter { $0.id.dashboard == dashboardGrant?.id } ?? []
-        var work = settings?.workFromManager(excluding: submitted.map(\.id.submission)) ?? InterruptedWork()
+        let pairing = "This Mac will become a coordinator. Its current coordinator won’t be able to reconnect until you pair the Macs again."
+        let submitted = clientPairing?.clientJobs.activeJobs.filter { $0.id.client == clientGrant?.id } ?? []
+        var work = settings?.workFromCoordinator(excluding: submitted.map(\.id.submission)) ?? InterruptedWork()
         work.runs += submitted.count(where: \.canStop)
         work.transfers += submitted.count { $0.stage == .receiving && $0.task?.isCancelled == false }
         return [work.message(), pairing].compactMap { $0 }.joined(separator: " ")
     }
 
-    private var hasRunnerDashboards: Bool {
-        manager == nil && settings?.managedMacs.runnerDashboards.isEmpty == false
+    private var hasRunnerClients: Bool {
+        coordinator == nil && settings?.managedMacs.runnerClients.isEmpty == false
     }
 
-    func removalConsequence(of dashboard: HostPairing) -> String {
+    func removalConsequence(of client: HostPairing) -> String {
         var work = InterruptedWork()
         if let settings {
-            for run in settings.operations.history.unfinishedRuns where run.id.dashboard == dashboard.id {
+            for run in settings.operations.history.unfinishedRuns where run.id.client == client.id {
                 work.include(run)
             }
-            work.archives = settings.distribution.preparingArchiveCount(for: dashboard.id)
-            if settings.distribution.pendingUploadDashboard == dashboard.id { work.uploads = 1 }
+            work.archives = settings.distribution.preparingArchiveCount(for: client.id)
+            if settings.distribution.pendingUploadClient == client.id { work.uploads = 1 }
         }
-        let pairing = if hasRunnerDashboards {
-            "This dashboard pairing will stop working. Pair the Macs again to show this Mac on \(dashboard.name). If \(dashboard.name) is also a runner managed by this Mac, it can still show this group until you remove the runner."
+        let pairing = if hasRunnerClients {
+            "This Mac pairing will stop working. Pair the Macs again to show this Mac on \(client.name). If \(client.name) is also a runner managed by this Mac, it can still show this group until you remove the runner."
         } else {
-            "\(dashboard.name) can no longer connect to this Mac. To show this Mac there again, pair the Macs again."
+            "\(client.name) can no longer connect to this Mac. To show this Mac there again, pair the Macs again."
         }
         return [work.message(), pairing].compactMap { $0 }.joined(separator: " ")
     }
 
-    /// Forgets the manager. It can no longer connect until the Macs pair again.
+    /// Forgets the coordinator. It can no longer connect until the Macs pair again.
     func stopManagement() async {
-        guard let manager, !isStoppingManagement else { return }
+        guard let coordinator, !isStoppingManagement else { return }
         isStoppingManagement = true
         defer { isStoppingManagement = false }
         var notice: String?
-        if let grant = grantedHost, let dashboardClient {
-            do { try await dashboardClient.unpair(grant) }
+        if let grant = grantedHost, let clientPairing {
+            do { try await clientPairing.unpair(grant) }
             catch {
-                notice = "Couldn’t confirm the end of dashboard access on \(manager.name). Remove this runner there. \(error.localizedDescription)"
+                notice = "Couldn’t confirm the end of client access on \(coordinator.name). Remove this runner there. \(error.localizedDescription)"
             }
         }
-        guard self.manager == manager, case .success = forget(manager.id) else { return }
-        stopListening(to: manager.id)
-        pairingOutcome = notice.map { (.manager, $0) }
+        guard self.coordinator == coordinator, case .success = forget(coordinator.id) else { return }
+        stopListening(to: coordinator.id)
+        pairingOutcome = notice.map { (.coordinator, $0) }
     }
 
-    /// Forgets a dashboard. It can no longer connect until the Macs pair again.
-    func removeDashboard(_ id: HostPairing.ID) {
-        guard dashboards.contains(where: { $0.id == id }), case .success = forget(id) else { return }
+    /// Forgets a paired Mac. It can no longer connect until the Macs pair again.
+    func removeClient(_ id: HostPairing.ID) {
+        guard clients.contains(where: { $0.id == id }), case .success = forget(id) else { return }
         stopListening(to: id)
     }
 
     /// Takes one request at a time, because each request lets the asking Mac try for a matching code.
-    private func takeRequest(_ request: UUID, from requesterName: String, window: UUID) throws {
+    private func takeRequest(_ request: UUID, from requesterName: String, access: MacAccess, window: UUID) throws {
+        if access == .admin && (pairingWindow?.role != .client || coordinator != nil) {
+            throw PairingRefusal("Only the coordinator can approve Admin access.")
+        }
         guard pairingWindow?.id == window else { throw PairingRefusal("\(name) is no longer waiting to pair.") }
         guard pairingWindow?.request == nil else { throw PairingRefusal("\(name) is confirming another pairing.") }
-        pairingWindow?.request = PairingPrompt(id: request, requesterName: requesterName)
+        pairingWindow?.request = PairingPrompt(id: request, requesterName: requesterName, access: access)
         settings?.recordChange("pairing.requested", "requested", operation: request)
     }
 
@@ -856,25 +903,32 @@ final class HostManagement {
     private func pair(with pairing: HostPairing, window: UUID) throws {
         // Closing the window here lets only one Mac pair through it.
         guard let open = pairingWindow, open.id == window else { throw PairingRefusal("\(name) is no longer waiting to pair.") }
-        guard pairing.id != hostID, pairing.id != manager?.id, dashboard(pairing.id) == nil else {
+        guard pairing.id != hostID, pairing.id != coordinator?.id, client(pairing.id) == nil else {
             throw PairingRefusal("This pairing ID is already in use.")
         }
         var record = try recordForChange()
-        // The pairings that this one replaces. A Mac has one manager. A dashboard pairs only while it keeps no
+        // The pairings that this one replaces. A Mac has one coordinator. A client pairs only while it keeps no
         // pairing, so its earlier one here is one that it removed without reaching this Mac, and whose key it deleted.
         let replaced: [HostPairing]
         switch open.role {
-        case .manager:
-            replaced = [manager].compactMap { $0 }
-            record.manager = pairing
-            record.dashboardGrant = nil
+        case .coordinator:
+            replaced = [coordinator].compactMap { $0 }
+            record.coordinator = pairing
+            record.clientGrant = nil
             record.nativeGeneration = nil
-        case .dashboard:
-            replaced = pairing.dashboardID.map { id in dashboards.filter { $0.dashboardID == id } } ?? []
-            record.dashboards.removeAll { replaced.contains($0) }
-            record.dashboards.append(pairing)
-            for old in replaced { record.keyAdministrators?[old.id] = nil }
-            record.keyAdministrators?[pairing.id] = nil
+        case .client:
+            replaced = pairing.clientID.map { id in clients.filter { $0.clientID == id } } ?? []
+            record.clients.removeAll { replaced.contains($0) }
+            record.clients.append(pairing)
+            for old in replaced { record.administrators?[old.id] = nil }
+            if open.request?.access == .admin {
+                guard coordinator == nil, let key = pairing.key else { throw HostLinkError.rejected }
+                var approved = record.administrators ?? [:]
+                approved[pairing.id] = Data(SHA256.hash(data: key))
+                record.administrators = approved
+            } else {
+                record.administrators?[pairing.id] = nil
+            }
         }
         do {
             try store.write(JSONEncoder().encode(record))
@@ -888,12 +942,12 @@ final class HostManagement {
         pairingWindow = nil
         endedPairing = EndedPairing(window: window, paired: pairing.id)
         for previous in replaced { stopListening(to: previous.id) }
-        manager = record.manager
-        dashboardGrant = record.dashboardGrant
+        coordinator = record.coordinator
+        clientGrant = record.clientGrant
         nativeGeneration = record.nativeGeneration
-        dashboards = record.dashboards
-        keyAdministrators = record.keyAdministrators ?? [:]
-        if open.role == .manager { managementChanged() }
+        clients = record.clients
+        administrators = record.administrators ?? [:]
+        if open.role == .coordinator { managementChanged() }
         listen(to: pairing, as: open.role)
     }
 
@@ -913,28 +967,28 @@ final class HostManagement {
         var record: Record
         do {
             record = try recordForChange()
-            if record.manager?.id == id {
-                record.manager = nil
-                record.dashboardGrant = nil
+            if record.coordinator?.id == id {
+                record.coordinator = nil
+                record.clientGrant = nil
                 record.nativeGeneration = nil
             }
-            record.dashboards.removeAll { $0.id == id }
-            record.keyAdministrators?[id] = nil
-            guard record.manager != manager || record.dashboards != dashboards else { return .success(()) }
+            record.clients.removeAll { $0.id == id }
+            record.administrators?[id] = nil
+            guard record.coordinator != coordinator || record.clients != clients else { return .success(()) }
             try store.write(JSONEncoder().encode(record))
             hasStoredIdentity = true
         } catch {
-            pairingError = (id == manager?.id ? .manager : .dashboard, "Could not remove the pairing: \(error.localizedDescription)")
+            pairingError = (id == coordinator?.id ? .coordinator : .client, "Could not remove the pairing: \(error.localizedDescription)")
             return .failure(error)
         }
         settings?.recordChange("pairing.removed", details: ["pairingID": id.uuidString])
-        let managerChanged = manager?.id != record.manager?.id
-        manager = record.manager
-        dashboardGrant = record.dashboardGrant
+        let coordinatorChanged = coordinator?.id != record.coordinator?.id
+        coordinator = record.coordinator
+        clientGrant = record.clientGrant
         nativeGeneration = record.nativeGeneration
-        dashboards = record.dashboards
-        keyAdministrators = record.keyAdministrators ?? [:]
-        if managerChanged { managementChanged() }
+        clients = record.clients
+        administrators = record.administrators ?? [:]
+        if coordinatorChanged { managementChanged() }
         pairingError = nil
         return .success(())
     }

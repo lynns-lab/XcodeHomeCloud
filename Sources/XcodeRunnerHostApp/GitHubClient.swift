@@ -590,7 +590,7 @@ struct GitHubClient: Sendable {
         ])
     }
 
-    /// Device-flow tokens refresh without a client secret, so the manager never stores one.
+    /// Device-flow tokens refresh without a client secret, so the coordinator never stores one.
     func refreshToken(clientID: String, refreshToken: String) async throws -> GitHubTokenResponse {
         try await oauth(path: "login/oauth/access_token", values: [
             "client_id": clientID, "refresh_token": refreshToken, "grant_type": "refresh_token",
@@ -725,7 +725,7 @@ struct GitHubClient: Sendable {
             let branch: Branch = try await load("\(base)/branches/\(repo.default_branch)")
             guard branch.name == repo.default_branch, !scope.isPublic || branch.protected else { return .read }
             // GitHub reports only a short name for a push. If a tag has the same name as
-            // the branch, the manager cannot independently disambiguate the run.
+            // the branch, the coordinator cannot independently disambiguate the run.
             let tags: [Reference] = try await load("\(base)/git/matching-refs/tags/\(repo.default_branch)")
             guard !tags.contains(where: { $0.ref == "refs/tags/\(repo.default_branch)" }) else { return .read }
             if run.head_sha != branch.commit.sha {
@@ -810,7 +810,7 @@ struct GitHubClient: Sendable {
         case decoding = "The workflow file couldn’t be decoded."
         case unsupported = "The workflow file uses an unsupported or invalid job definition."
         case paused = "GitHub’s rate limit paused the workflow file request."
-        case unavailable = "The manager couldn’t read the workflow file from GitHub."
+        case unavailable = "The coordinator couldn’t read the workflow file from GitHub."
     }
 
     func workflowJobs(in repository: Int, file: WorkflowFile, accessToken: String,
@@ -880,7 +880,7 @@ struct GitHubClient: Sendable {
     @concurrent static func cacheUsage(inLogs file: URL, archived: Bool = true) async throws -> CompilationCacheUsage? {
         if !archived { return try CompilationCacheNotes.read(file, githubTimestamps: true) }
         // The ZIP repeats job output in per-step subfolders. Stream only top-level
-        // job transcripts, keeping credentials and other log content off the dashboard.
+        // job transcripts, keeping credentials and other log content off the paired Mac.
         let result = try await Subprocess.run(.path("/usr/bin/tar"),
             arguments: .init(["-xOf", file.path, "--exclude", "*/*", "*.txt"]), input: .none, output: .sequence, error: .discarded
         ) { execution in

@@ -12,7 +12,7 @@ final class GitHubJobTimeline: Sendable {
         case offerReceived, assignmentReceived, jobStarted, jobCompleted
         case admissionQueued, slotAcquired
         case runnerDispatched, runnerLaunched, workerObserved, admissionEnded
-        case dashboardOperationStopped, storagePreparationDelayed
+        case clientOperationStopped, storagePreparationDelayed
     }
 
     struct Listener: Encodable, Sendable {

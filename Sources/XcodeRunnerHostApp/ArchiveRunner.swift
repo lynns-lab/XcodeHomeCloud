@@ -17,27 +17,27 @@ enum ArchiveEvent: Codable, Sendable {
 struct LocalDistributionService: DistributionService {
     unowned let settings: HostSettingsModel
 
-    private func authorized<T>(_ env: SigningEnvironment, upload: Bool, dashboard: UUID?,
+    private func authorized<T>(_ env: SigningEnvironment, upload: Bool, client: UUID?,
                                succeeded: (T) -> Bool = { _ in true },
                                perform: @MainActor (AppStoreConnect) async throws -> T) async throws -> T {
         let host = settings
         @MainActor @Sendable func current(_ branch: String? = nil) async throws -> KeyAccess {
             try Task.checkCancellation()
             guard let actor = host.github.account?.id, let repo = host.github.selectedPrivateRepository(env.id),
-                  host.isRunning, host.canDistribute(env), !upload || dashboard != nil,
-                  dashboard.map({ host.mayRequest(env, from: $0) }) ?? true,
+                  host.isRunning, host.canDistribute(env), !upload || client != nil,
+                  client.map({ host.mayRequest(env, from: $0) }) ?? true,
                   host.distribution.ledger.environments.contains(where: { $0.id == env.id && $0.revision == env.revision }) else {
                 throw HostSettingsError("Review the repository, connected GitHub account and Allowed Macs in TestFlight.")
             }
             return try await host.releaseKeys.access(env, upload: upload, repository: repo, actor: actor, workflowBranch: branch)
         }
-        _ = try await current()
-        let branch = try await host.github.workflowBranch(repository: env.id)
+        let accessRepository = try await current().grant.repository
+        let branch = try await host.github.workflowBranch(repository: accessRepository)
         let access = try await current(branch)
         @MainActor @Sendable func validate() async throws {
             guard try await current(branch) == access else { throw HostSettingsError("Key permissions changed.") }
         }
-        let job = try await host.keyJobs.begin(access, on: host, dashboard: dashboard, validate: validate)
+        let job = try await host.keyJobs.begin(access, on: host, client: client, validate: validate)
         defer { host.keyJobs.finish(job, on: host) }
         let store = try await host.releaseKeys.store(for: env, access: access) {
             try await host.keyJobs.check(job)
@@ -48,13 +48,13 @@ struct LocalDistributionService: DistributionService {
         return result
     }
 
-    func latest(_ environment: SigningEnvironment, dashboard: UUID) async throws -> Int {
-        try await authorized(environment, upload: false, dashboard: dashboard) { try await $0.latest(environment) }
+    func latest(_ environment: SigningEnvironment, client: UUID) async throws -> Int {
+        try await authorized(environment, upload: false, client: client) { try await $0.latest(environment) }
     }
 
-    func statuses(_ plans: [ArchivePlan], dashboard: UUID?) async throws -> [UUID: Result<TestFlightStatus?, any Error>] {
+    func statuses(_ plans: [ArchivePlan], client: UUID?) async throws -> [UUID: Result<TestFlightStatus?, any Error>] {
         guard let first = plans.first else { return [:] }
-        return try await authorized(first.environment, upload: false, dashboard: dashboard, succeeded: { results in
+        return try await authorized(first.environment, upload: false, client: client, succeeded: { results in
             results.values.allSatisfy { if case .success = $0 { return true } else { return false } }
         }) { store in
             var results: [UUID: Result<TestFlightStatus?, any Error>] = [:]
@@ -83,13 +83,13 @@ struct LocalDistributionService: DistributionService {
         let requireDispatch: @MainActor @Sendable () throws -> Void = { [settings] in
             try Task.checkCancellation()
             guard settings.hostState == .running, settings.github.canDistribute(plan.environment) else {
-                throw HostSettingsError("The manager stopped or the repository is no longer selected.")
+                throw HostSettingsError("The coordinator stopped or the repository is no longer selected.")
             }
         }
         while true {
             var busy = false
             var reasons: [String] = []
-            for mac in settings.operations.archiveOrder(peers: peers.nativeMacs, manager: settings.management.hostID) {
+            for mac in settings.operations.archiveOrder(peers: peers.nativeMacs, coordinator: settings.management.hostID) {
                 try requireDispatch()
                 if let mac {
                     guard let endpoint = peers.endpoint(for: mac) else {
@@ -224,9 +224,9 @@ struct LocalDistributionService: DistributionService {
         }
     }
 
-    func upload(_ plan: ArchivePlan, file: URL, digest: String, dashboard: UUID, willSend: BeginTransfer) async throws {
+    func upload(_ plan: ArchivePlan, file: URL, digest: String, client: UUID, willSend: BeginTransfer) async throws {
         let developer = try settings.distributionDeveloperDirectory()
-        try await authorized(plan.environment, upload: true, dashboard: dashboard) { store in
+        try await authorized(plan.environment, upload: true, client: client) { store in
             try await settings.operations.withArchiveWorkspace { work, lease in
                 try await ArchiveTools(root: work, developer: developer, lease: lease)
                     .deliver(plan, archive: file, digest: digest, store: store, willSend: willSend)
@@ -237,15 +237,17 @@ struct LocalDistributionService: DistributionService {
 
 extension HostSettingsModel: DistributionHost {
     func recordDistribution(_ change: DistributionEvent) {
-        let dashboard = change.dashboard == management.hostID ? nil : change.dashboard
-        var event = auditEvent("distribution." + change.action, category: "distribution", requester: dashboard,
+        let client = change.client == management.hostID ? nil : change.client
+        let category = change.restricted ? "keys" : "distribution"
+        var event = auditEvent(category + "." + change.action, category: category, requester: client,
                                mac: change.runner, outcome: change.outcome)
-        if let run = change.runID { event.operationID = run.uuidString }
-        if change.dashboard == nil && ["appleStatus", "recovery", "saveProgress"].contains(change.action) {
+        if let operation = change.operationID { event.operationID = operation.uuidString }
+        if change.client == nil && ["appleStatus", "recovery", "saveProgress"].contains(change.action) {
             event.actor = "system"
             event.actorName = nil
             event.source = "system"
         }
+        event.restricted = change.restricted
         event.details = change.details
         event.repository = change.repository.map(String.init)
         event.reason = change.reason
@@ -254,16 +256,16 @@ extension HostSettingsModel: DistributionHost {
 
     var isRunning: Bool { hostState == .running }
 
-    func requireKeyAdministrator(_ dashboard: UUID) throws {
-        guard authorizesDashboard(dashboard), dashboard == management.hostID ||
-                management.dashboard(dashboard).map(management.mayManageKeys) == true else {
-            throw HostSettingsError("Ask a Key Administrator to change the distribution settings.")
+    func requireAdmin(_ client: UUID) throws {
+        guard authorizesClient(client), client == management.hostID ||
+                management.client(client).map(management.isAdmin) == true else {
+            throw HostSettingsError("Ask an Admin to change the distribution settings.")
         }
     }
 
     func approvedMacs(_ proposed: [UUID: Data]) throws -> [UUID: Data] {
         for (id, digest) in proposed {
-            guard let key = management.dashboard(id)?.key, key.count == 32,
+            guard let key = management.client(id)?.key, key.count == 32,
                   Data(SHA256.hash(data: key)) == digest else {
                 throw HostSettingsError("The pairing changed. Select the allowed Macs again.")
             }
@@ -271,15 +273,15 @@ extension HostSettingsModel: DistributionHost {
         return proposed
     }
 
-    func mayRequest(_ env: SigningEnvironment, from dashboard: UUID) -> Bool {
-        guard authorizesDashboard(dashboard) else { return false }
-        if dashboard == management.hostID { return true }
-        guard let key = management.dashboard(dashboard)?.key, key.count == 32 else { return false }
-        return env.allowedMacs?[dashboard] == Data(SHA256.hash(data: key))
+    func mayRequest(_ env: SigningEnvironment, from client: UUID) -> Bool {
+        guard authorizesClient(client) else { return false }
+        if client == management.hostID { return true }
+        guard let key = management.client(client)?.key, key.count == 32 else { return false }
+        return env.allowedMacs?[client] == Data(SHA256.hash(data: key))
     }
 
-    func authorizesDashboard(_ id: UUID) -> Bool {
-        management.manager == nil && hostState != .stopping && management.dashboard(id) != nil
+    func authorizesClient(_ id: UUID) -> Bool {
+        management.coordinator == nil && hostState != .stopping && management.client(id) != nil
     }
 
     func hasPrivateRepository(_ id: Int) -> Bool { github.selectedPrivateRepository(id) != nil }
@@ -334,8 +336,8 @@ extension HostSettingsModel {
             defer { group.cancelAll() }
             let response: HostLinkReply
             var accepted = false
-            // The manager needs the final digest even after the workspace has been cleaned up.
-            defer { if accepted { archivesFromManager -= 1 } }
+            // The coordinator needs the final digest even after the workspace has been cleaned up.
+            defer { if accepted { archivesFromCoordinator -= 1 } }
             do {
                 let slot = try await archiveSlot()
                 let digest = try await operations.withArchiveWorkspace { folder, _ in
@@ -344,7 +346,7 @@ extension HostSettingsModel {
                     let output = try ArtifactStore.output(source)
                     try await reply(.archiveEvent(.accepted))
                     accepted = true
-                    archivesFromManager += 1
+                    archivesFromCoordinator += 1
                     while true {
                         let request = try await HostLink.within(.seconds(60), next)
                         if case .distribution(.cancel(let id)) = request, id == job.runID { throw CancellationError() }
@@ -360,7 +362,7 @@ extension HostSettingsModel {
                         return digest
                     }
                     group.addTask {
-                        // The manager sends nothing else after the checkout except cancellation.
+                        // The coordinator sends nothing else after the checkout except cancellation.
                         while case .distribution(.cancel(let id)) = try? await next(), id != job.runID { continue }
                         return nil
                     }

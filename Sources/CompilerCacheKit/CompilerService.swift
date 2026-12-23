@@ -79,7 +79,7 @@ package struct CacheMessage: Codable, Sendable {
 package typealias CacheExchange = @Sendable (CacheMessage) async -> Data?
 
 /// GitHub can hand a registered listener a different job than the one that caused it to launch.
-/// This hook supplies a lookup hint only. The manager verifies contributions against GitHub.
+/// This hook supplies a lookup hint only. The coordinator verifies contributions against GitHub.
 private actor Pickup {
     private let file: URL
     private var job: (run: Int64, branchPush: Bool)?

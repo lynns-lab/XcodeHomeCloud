@@ -3,15 +3,15 @@ import SwiftUI
 import XcodeRunnerKit
 
 struct RunnersView: View {
-    let model: DashboardWindowModel
-    let manager: ManagerSource
+    let model: ClientWindowModel
+    let coordinator: CoordinatorSource
 
     var body: some View {
         Group {
-            if let inventory = model.inventory(for: manager.pairingID) {
-                RunnerTable(model: model, manager: manager, inventory: inventory)
-            } else if model.waitingForManager {
-                ContentUnavailableView("Waiting for \(manager.name)", systemImage: "network")
+            if let inventory = model.inventory(for: coordinator.pairingID) {
+                RunnerTable(model: model, coordinator: coordinator, inventory: inventory)
+            } else if model.waitingForCoordinator {
+                ContentUnavailableView("Waiting for \(coordinator.name)", systemImage: "network")
             } else if model.loadingInventory {
                 ProgressView("Reading runner capacity…").frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
@@ -29,16 +29,16 @@ extension RunnerSlots.Workload {
 }
 
 private struct RunnerTable: View {
-    let model: DashboardWindowModel
-    let manager: ManagerSource
+    let model: ClientWindowModel
+    let coordinator: CoordinatorSource
     let inventory: [RunnerMacStatus]
     @State private var selection: RunnerMacStatus.ID?
 
     var body: some View {
         Table(inventory, selection: $selection) {
             TableColumn("Runner") { mac in
-                let activity = mac.id.map { model.runnerActivity($0, sample: mac, managed: manager.managedMacs) }
-                    ?? manager.activity(sample: mac)
+                let activity = mac.id.map { model.runnerActivity($0, sample: mac, managed: coordinator.managedMacs) }
+                    ?? coordinator.activity(sample: mac)
                 LabeledContent(mac.name) {
                     if let detail = activity.runnerDetail {
                         Text(detail).foregroundStyle(.secondary).monospacedDigit().help(detail)

@@ -109,7 +109,7 @@ package final class GitHubBuildCache: Sendable {
 
         // The environment xcconfig outranks even command-line assignments. Inherit
         // explicit settings, including NO. Only the wrapper can tell whether a
-        // command selected a custom CAS and must stay off the manager's socket.
+        // command selected a custom CAS and must stay off the coordinator's socket.
         let config = directory.appending(component: "Defaults.xcconfig")
         let defaults = """
         COMPILATION_CACHE_ENABLE_CACHING = $(inherited:default=YES)
