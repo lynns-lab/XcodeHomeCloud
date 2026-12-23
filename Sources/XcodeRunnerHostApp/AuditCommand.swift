@@ -5,7 +5,7 @@ import XcodeRunnerHostProtocol
 extension HostControl {
     struct Audit: AsyncParsableCommand {
         static let configuration = CommandConfiguration(
-            abstract: "Read the manager’s audit log.", subcommands: [List.self, Trace.self, Retention.self]
+            abstract: "Read the manager’s audit log.", subcommands: [List.self, Trace.self, Summary.self, Retention.self]
         )
 
         @MainActor static func page(_ request: AuditRequest, on host: LocalHostOption) async throws -> AuditPage {
@@ -15,8 +15,7 @@ extension HostControl {
             return report
         }
 
-        struct List: AsyncParsableCommand {
-            static let configuration = CommandConfiguration(abstract: "List events in reverse recording order.")
+        struct Filters: ParsableArguments {
             @Option(help: "Inclusive ISO 8601 time or age such as 24h or 7d.") var since: String?
             @Option(help: "Exclusive ISO 8601 time or age.") var until: String?
             @Option(help: "Target Mac name or pairing ID.") var mac: String?
@@ -25,6 +24,20 @@ extension HostControl {
             @Option var category: String?
             @Option var event: String?
             @Option var outcome: String?
+            @OptionGroup var host: LocalHostOption
+
+            func query() throws -> AuditQuery {
+                let now = Date()
+                return try AuditQuery(since: since.map { try List.bound($0, now: now) },
+                                      until: until.map { try List.bound($0, now: now) },
+                                      mac: mac, actor: actor, repository: repository, category: category,
+                                      event: event, outcome: outcome)
+            }
+        }
+
+        struct List: AsyncParsableCommand {
+            static let configuration = CommandConfiguration(abstract: "List events in reverse recording order.")
+            @OptionGroup var filters: Filters
             @Option var limit = 100
             @Option(help: "Continue after the previous page’s nextCursor.") var cursor: String?
             @Option(help: "Comma-separated event fields for JSON.") var fields: String?
@@ -57,14 +70,11 @@ extension HostControl {
                 throw ValidationError("Use an ISO 8601 timestamp or a duration such as 30m, 24h or 7d.")
             }
 
-            @OptionGroup var host: LocalHostOption
             @MainActor func run() async throws {
-                let now = Date()
-                let query = try AuditQuery(since: since.map { try Self.bound($0, now: now) },
-                                           until: until.map { try Self.bound($0, now: now) },
-                                           mac: mac, actor: actor, repository: repository, category: category,
-                                           event: event, outcome: outcome, limit: limit, cursor: cursor)
-                let report = try await Audit.page(.list(query), on: host)
+                var query = try filters.query()
+                query.limit = limit
+                query.cursor = cursor
+                let report = try await Audit.page(.list(query), on: filters.host)
                 if json || fields != nil {
                     let encoder = JSONEncoder()
                     encoder.dateEncodingStrategy = .custom { date, encoder in
@@ -93,6 +103,38 @@ extension HostControl {
                 for warning in report.warnings {
                     try FileHandle.standardError.write(contentsOf: Data((warning + "\n").utf8))
                 }
+            }
+        }
+
+        struct Summary: AsyncParsableCommand {
+            static let configuration = CommandConfiguration(abstract: "Summarize the full matching interval on the manager.")
+            @OptionGroup var filters: Filters
+            @Option(help: "Group by mac, repository or reason.") var groupBy = "mac"
+            @Flag var json = false
+
+            @MainActor func run() async throws {
+                var query = try filters.query()
+                guard let grouping = AuditGrouping(rawValue: groupBy) else {
+                    throw ValidationError("Choose --group-by mac, repository or reason.")
+                }
+                query.groupBy = grouping
+                let report = try await Audit.page(.list(query), on: filters.host)
+                guard let summary = report.summary else { throw HostControl.unexpectedAnswer }
+                if json { return try HostControl.write(report) }
+                for group in summary.groups {
+                    print(group.macName ?? group.key, "events", group.events, "jobs", group.jobs,
+                          "dispatches", group.dispatchAttempts, "submissions", group.submissionAttempts,
+                          "retries", group.retries, "failed", "\(group.failures)/\(group.denominator)", "unknown", group.unknown)
+                    for key in group.durations.keys.sorted() {
+                        guard let timing = group.durations[key] else { continue }
+                        print("  ", key, "median ms", timing.medianMS.map { String($0) } ?? "-",
+                              "p95 ms", timing.p95MS.map { String($0) } ?? "-", "samples", timing.samples, "missing", timing.missing)
+                    }
+                    for example in group.examples {
+                        print("  ", example.eventID, example.dispatchID ?? example.submissionID ?? example.operationID, example.outcome)
+                    }
+                }
+                for gap in report.coverage.gaps { print("Gap", gap) }
             }
         }
 

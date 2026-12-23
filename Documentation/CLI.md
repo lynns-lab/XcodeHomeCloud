@@ -51,6 +51,20 @@ Use `--actor` for a pairing ID or name and `--mac` for the target. Filter by `--
 
 The manager also accepts local changes reported by its runners. A runner keeps unsent events until the same manager acknowledges them. Check `coverage.gaps` for unavailable, unreadable or pending reports. The original event time can precede the recording time after reconnection. For a runner report, `actor` identifies the paired Mac. If a dashboard contacted that Mac directly, `details.initiator` identifies the dashboard on that Mac. A `runner.settingsAcknowledged` event shares the operation ID of the manager's request. After unpairing, `runnerRemoved` marks the interval between the last complete report and removal because the runner can no longer confirm delivery. A `beforeRunnerCollection` gap indicates that the query includes manager history from before runners began reporting. The manager records access to the log. By default it keeps events until you set a retention period. On the manager or a dashboard authorized to manage keys, `host audit retention --days 90` deletes older events and keeps the latest 90 days. The service removes expired rows on writes, at startup and hourly while running. Use `host audit retention --unlimited` to stop expiry. It cannot restore deleted events.
 
+### Compare audit periods
+
+```sh
+xcode-runner host audit summary --since 7d --group-by mac --json
+xcode-runner host audit summary --since 14d --until 7d --group-by repository --json
+xcode-runner host audit summary --since 7d --group-by reason --json
+```
+
+The manager aggregates the full matching interval after applying the same access rules and event filters as `list`. Use fixed UTC bounds and the same filters to compare adjacent periods. Read `coverage.gaps` before comparing `summary.groups`. The event count includes candidate decisions. An excluded candidate does not create an attempt. The attempt belongs to the selected Mac and the reason on its result, or `(none)` if absent. A filter that omits the terminal event can leave an outcome unknown.
+
+`jobs` counts distinct dashboard submissions and one-job GitHub dispatches with observed pickup or a job result. `submissionAttempts` and `dispatchAttempts` include attempts that failed before startup. A retry counts again. `failureRate` divides failed attempts by `denominator` (successes plus failures). It is absent without a denominator. Cancelled, interrupted, skipped and unknown attempts stay outside it. Listener completion alone cannot establish GitHub success.
+
+Each duration reports its sample count, missing count, median and nearest-rank p95 in milliseconds. Missing includes stages that do not apply. One attempt contributes at most one sample per stage. For execution, prefer a runner measurement to the Actions duration. Groups contain example event IDs and trace IDs. Follow a failed example with `host audit trace --dispatch ID --json` or `--submission ID`, then check configuration events on the same Mac around that time. Cite the event IDs and distinguish a coincident change from a demonstrated cause.
+
 ### Trace a settings change
 
 Use `xcode-runner host audit list --category configuration --json` to find an `operationID`. Pass it to `xcode-runner host audit trace --operation ID --json` to read the events in recording order. Use `--local` on the manager when that Mac also has a dashboard pairing.
