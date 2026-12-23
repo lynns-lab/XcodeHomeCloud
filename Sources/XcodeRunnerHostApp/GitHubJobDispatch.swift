@@ -541,7 +541,7 @@ final class GitHubJobDispatch {
             let offer = waiting.remove(at: index)
             let run = Reservation(intake, intake.pending.removeFirst(), service: offer.service)
             if let retry = retries[intake.repository]?.first {
-                run.previousDispatch = run.previousDispatch ?? retry.previousDispatch
+                run.previousDispatch = retry.previousDispatch ?? run.previousDispatch
                 run.history = retry
                 retries[intake.repository]?.removeFirst()
                 if retries[intake.repository]?.isEmpty == true { retries[intake.repository] = nil }
@@ -726,7 +726,9 @@ final class GitHubJobDispatch {
             if let intake = intakes[repository] {
                 if !run.delivered {
                     var demand = run.demand
-                    demand.previousDispatch = run.id
+                    // A failed pickup retry already returns to the retry queue with
+                    // its own ancestry. That queue can serve several demands.
+                    demand.previousDispatch = run.history.macs.isEmpty ? run.id : nil
                     intake.pending.insert(demand, at: 0)
                 }
                 reconcileDemand(in: intake)

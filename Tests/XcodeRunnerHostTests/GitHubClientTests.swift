@@ -665,6 +665,15 @@ struct GitHubClientTests {
         var latePickup = actual
         latePickup.event = "dispatch.jobCompleted"
         #expect(AuditTrace(events: [timeout, retry, latePickup], gaps: [], dispatchID: retry.operationID).summary.outcome == "pending")
+        var replacementJob = retry
+        replacementJob.event = "dispatch.actionsJob"
+        replacementJob.outcome = "success"
+        replacementJob.details["conclusion"] = "success"
+        latePickup.event = "dispatch.actionsJob"
+        latePickup.outcome = "failure"
+        latePickup.details["conclusion"] = "failure"
+        let delivered = AuditTrace(events: [timeout, retry, replacementJob, latePickup], gaps: [], dispatchID: retry.operationID)
+        #expect(delivered.summary.outcome == "success")
         var failed = actual
         failed.event = "dispatch.listenerExit"
         failed.outcome = "failed"

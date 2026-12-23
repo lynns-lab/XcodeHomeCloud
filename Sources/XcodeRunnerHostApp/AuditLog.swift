@@ -243,6 +243,7 @@ private actor AuditStore {
                     entry.id = nil
                     entry.eventID = id
                     entry.event = "dispatch.actionsJob"
+                    entry.reason = nil
                     entry.occurredAt = time
                     entry.recordedAt = time
                     entry.details["githubRunID"] = String(run)
