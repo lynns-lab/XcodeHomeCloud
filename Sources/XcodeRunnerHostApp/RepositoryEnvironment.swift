@@ -204,8 +204,14 @@ extension HostSettingsModel {
             result.branchIssue = branchIssue
             result.connectedAccountID = github.account?.id
             if let connected {
-                guard connected.id == result.connectedAccountID else { throw GitHubError.authenticationChanged }
-                result.account = connected
+                if connected.id == result.connectedAccountID {
+                    result.account = connected
+                } else if case .allowDistribution = request {
+                    result.workflowBranch = nil
+                    result.branchIssue = "Permissions were saved for @\(connected.login). The connected account changed. Refresh to review the current account."
+                } else {
+                    throw GitHubError.authenticationChanged
+                }
             }
             result.testedIdentity = tested
             result.environments = distribution.ledger.environments

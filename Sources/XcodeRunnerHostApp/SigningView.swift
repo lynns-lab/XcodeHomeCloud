@@ -22,7 +22,9 @@ struct SigningView: View {
     @State private var reviewAfterSave = false
 
     private var existing: SigningEnvironment? {
-        settings?.distribution.ledger.environments.first { $0.id == repository.id } ?? remote
+        if let settings { return settings.distribution.ledger.environments.first { $0.id == repository.id } }
+        if let environments = registry?.environments { return environments.first { $0.id == repository.id } }
+        return remote
     }
 
     private var archives: [DistributionRun] {
@@ -97,10 +99,8 @@ struct SigningView: View {
                                           refresh: { await loadRegistry(keepVisible: true) })
                                 .id([branch] + files)
                         }
-                        Button("Refresh Permissions") { Task { await loadRegistry() } }
                     } else if let issue = registry?.branchIssue {
-                        ErrorText("Could not check TestFlight permissions. " + issue)
-                        Button("Retry") { Task { await loadRegistry() } }
+                        ErrorText(issue)
                     }
                     if let registry, let selected = registry.keys.first(where: { $0.id == env.apiKey }),
                        case .notarization(let id, let issuer) = selected.kind,
@@ -121,6 +121,7 @@ struct SigningView: View {
                                         if let settings { try settings.distribution.remove(env) }
                                         else { try await send(.remove(env.id, env.revision)) }
                                         issue = nil
+                                        await loadRegistry()
                                     } catch { issue = error.localizedDescription }
                                 }
                             }
@@ -142,6 +143,8 @@ struct SigningView: View {
             } else if let administratorError {
                 Text(administratorError).foregroundStyle(.secondary)
                 Button("Retry") { Task { await loadRegistry() } }
+            } else if registry != nil {
+                Button("Refresh Permissions") { Task { await loadRegistry() } }
             }
             if let error = issue ?? settings?.distribution.issue { ErrorText(error) }
         }
