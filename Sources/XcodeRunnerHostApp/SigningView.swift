@@ -47,7 +47,7 @@ struct SigningView: View {
                 Button(existing == nil ? "Set Up Signing…" : "Edit Signing…") {
                     editing = existing ?? SigningEnvironment(id: repository.id, repository: repository.fullName)
                 }
-                .disabled(registry == nil)
+                .disabled(!coordinator.canAdminister || registry == nil)
             }
             if let env = existing {
                 Section("Signing · Coordinator") {
@@ -81,7 +81,7 @@ struct SigningView: View {
                         LabeledContent(key, value: env.profiles[key] ?? "")
                     }
                     Button("Remove Signing…", role: .destructive) { confirmRemove = true }
-                        .disabled(registry == nil)
+                        .disabled(!coordinator.canAdminister)
                         .confirmationDialog("Remove signing settings? Shared keys, installed certificates and profiles will stay on the coordinator.", isPresented: $confirmRemove) {
                             Button("Remove", role: .destructive) {
                                 removing = true

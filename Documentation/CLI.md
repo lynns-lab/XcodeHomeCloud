@@ -2,7 +2,14 @@
 
 ## Pair a Mac and manage access
 
-Run `xcode-runner host pairing allow mac` on the coordinator. On the other Mac, run `xcode-runner host pairing request "Mac name" --access admin` with the coordinator’s name. Confirm the code on the coordinator with `xcode-runner host pairing confirm CODE --access admin`. Both commands default to `developer`. To add a runner, use `host pairing allow coordinator` on the runner and `host macs pair` on the coordinator.
+To pair a Mac with Admin access, keep a terminal open on each Mac.
+
+1. On the coordinator, run `xcode-runner host pairing allow mac`.
+2. On the other Mac, run `xcode-runner host pairing request "Coordinator name" --access admin`. Leave this command running.
+3. On the coordinator, run `xcode-runner host pairing status`. Compare its code with the code printed by `request`. If they match, type the coordinator’s code into the waiting `request` command and press Return.
+4. On the coordinator, run `xcode-runner host pairing confirm CODE --access admin` using the code from the other Mac. Omit `--access admin` from both commands for Developer access.
+
+To add a runner, run `xcode-runner host pairing allow coordinator` on the runner and `xcode-runner host macs pair "Runner name"` on the coordinator. Read the runner’s code with `xcode-runner host pairing status`. If the codes match, type the runner’s code into the waiting `macs pair` command, then run `xcode-runner host pairing confirm CODE` on the runner with the coordinator’s code.
 
 Run `xcode-runner host pairing access` to read your access. Admins also receive the names, pairing IDs and access levels of the paired Macs. Use `--local` to address the coordinator service on this Mac. Change another Mac’s access by its pairing ID.
 
