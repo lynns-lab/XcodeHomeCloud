@@ -254,7 +254,7 @@ private actor AuditStore {
                         entry.details["executionMS"] = String(Int(end.timeIntervalSince(start) * 1000))
                     }
                     entry.outcome = job.conclusion ?? job.status
-                    try AuditEvent.insert { entry }.execute(db)
+                    try Self.insertReport(entry, in: db, cutoff: cutoff)
                 }
             }
         } catch { markMissing(time) }
@@ -355,6 +355,31 @@ private actor AuditStore {
         entry.details["match"] = match.details["dispatchID"] == nil ? "unresolved" : "runner"
     }
 
+    private static func insertReport(_ entry: AuditEvent, in db: Database, cutoff: Date) throws {
+        try AuditEvent.insert { entry }.execute(db)
+        // Completion can precede the first report that names the runner.
+        let related = try Self.related(to: entry, in: db, cutoff: cutoff)
+        var checked = Set<String>()
+        for var orphan in related where orphan.details["dispatchID"] == nil {
+            let id = orphan.operationID
+            guard id != entry.operationID, checked.insert(id).inserted else { continue }
+            let group = try AuditEvent.where {
+                $0.operationID.eq(id) && $0.category.eq("dispatch") && $0.occurredAt.gte(cutoff)
+            }.fetchAll(db)
+            for report in group {
+                for key in Self.identityKeys where orphan.details[key] == nil {
+                    orphan.details[key] = report.details[key]
+                }
+            }
+            try Self.resolve(&orphan, in: db, cutoff: cutoff)
+            guard orphan.operationID == entry.operationID else { continue }
+            for var report in group {
+                Self.attach(&report, to: orphan)
+                try AuditEvent.update(report).execute(db)
+            }
+        }
+    }
+
     func append(_ event: AuditEvent) throws {
         var entry = event
         entry.recordedAt = now()
@@ -367,30 +392,7 @@ private actor AuditStore {
                     if entry.details["dispatchID"] == nil {
                         try Self.resolve(&entry, in: db, cutoff: cutoff)
                     }
-                    try AuditEvent.insert { entry }.execute(db)
-                    if entry.details["dispatchID"] != nil {
-                        // Completion can precede the first report that names the runner.
-                        let related = try Self.related(to: entry, in: db, cutoff: cutoff)
-                        var checked = Set<String>()
-                        for var orphan in related where orphan.details["dispatchID"] == nil {
-                            let id = orphan.operationID
-                            guard checked.insert(id).inserted else { continue }
-                            let group = try AuditEvent.where {
-                                $0.operationID.eq(id) && $0.category.eq("dispatch") && $0.occurredAt.gte(cutoff)
-                            }.fetchAll(db)
-                            for report in group {
-                                for key in Self.identityKeys where orphan.details[key] == nil {
-                                    orphan.details[key] = report.details[key]
-                                }
-                            }
-                            try Self.resolve(&orphan, in: db, cutoff: cutoff)
-                            guard orphan.details["dispatchID"] != nil else { continue }
-                            for var report in group {
-                                Self.attach(&report, to: orphan)
-                                try AuditEvent.update(report).execute(db)
-                            }
-                        }
-                    }
+                    try Self.insertReport(entry, in: db, cutoff: cutoff)
                 } else {
                     try AuditEvent.insert { entry }.execute(db)
                 }

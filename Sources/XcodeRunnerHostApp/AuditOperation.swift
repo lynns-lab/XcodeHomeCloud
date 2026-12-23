@@ -186,7 +186,7 @@ struct AuditTrace: Encodable {
         if outcomes.contains("failure") || outcomes.contains("failed") { return "failed" }
         if outcomes.contains("unknown") { return "unknown" }
         if let outcome = outcomes.first { return outcomes.allSatisfy { $0 == outcome } ? outcome : "completed" }
-        if let last = decisions.last(where: { ["dispatch.delivery", "dispatch.withdrawn", "dispatch.dispatched"].contains($0.event) }) {
+        if let last = decisions.last(where: { ["dispatch.reserved", "dispatch.delivery", "dispatch.withdrawn", "dispatch.dispatched"].contains($0.event) }) {
             if last.event == "dispatch.dispatched", let exit = decisions.last(where: {
                 $0.event == "dispatch.listenerExit" && $0.operationID == last.operationID
             }) { return exit.outcome == "failed" ? "failed" : "unknown" }

@@ -652,6 +652,16 @@ struct GitHubClientTests {
                              statistics: .init(totalAssignedJobs: 0, totalAvailableJobs: 0), pollID: UUID(), in: a)
         let late = try await trace(.init(dispatchID: newer.id.uuidString))
         #expect(late.events.first?.event == "dispatch.jobCompleted" && late.events.first?.details["runnerID"] == "9")
+        var timeout = actual
+        timeout.event = "dispatch.withdrawn"
+        timeout.outcome = "cancelled"
+        var retry = timeout
+        retry.event = "dispatch.reserved"
+        retry.outcome = "pending"
+        retry.operationID = UUID().uuidString
+        retry.details["previousDispatchID"] = timeout.operationID
+        retry.details["dispatchID"] = retry.operationID
+        #expect(AuditTrace(events: [timeout, retry], gaps: []).summary.outcome == "pending")
         var failed = actual
         failed.event = "dispatch.listenerExit"
         failed.outcome = "failed"
