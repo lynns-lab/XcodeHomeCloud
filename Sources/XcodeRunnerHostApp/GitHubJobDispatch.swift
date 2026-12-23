@@ -154,6 +154,7 @@ final class GitHubJobDispatch {
         var history: PickupRetry
         var pickedUp: JobIdentity?
         var completed = false
+        var observedFields: [String: [String: String]] = [:]
         var deliveredAt: Date?
         var delivered: Bool { deliveredAt != nil }
         var removal: Task<Void, any Error>?
@@ -455,16 +456,19 @@ final class GitHubJobDispatch {
             }
             let slot = active.first { $0.value === run }?.key
             let started = event.messageType == "JobStarted"
-            if run == nil || (started ? run?.pickedUp?.matches(event) != true : run?.completed != true) {
-                var fields = [String: String]()
-                fields["githubRunID"] = event.details?.workflowRunId.map(String.init)
-                fields["scaleSetJobID"] = event.details?.jobId?.uuidString
-                fields["runnerID"] = event.runnerId.flatMap { $0 == 0 ? nil : String($0) }
-                fields["runnerRequestID"] = event.runnerRequestId.flatMap { $0 == 0 ? nil : String($0) }
-                fields["attempt"] = event.details?.workflowRunAttempt.map(String.init)
+            var fields = [String: String]()
+            fields["githubRunID"] = event.details?.workflowRunId.map(String.init)
+            fields["scaleSetJobID"] = event.details?.jobId?.uuidString
+            fields["runnerID"] = event.runnerId.flatMap { $0 == 0 ? nil : String($0) } ?? run?.runner.map(String.init)
+            fields["runnerRequestID"] = event.runnerRequestId.flatMap { $0 == 0 ? nil : String($0) }
+            fields["attempt"] = event.details?.workflowRunAttempt.map(String.init)
+            let name = started ? "jobStarted" : "jobCompleted"
+            let previous = run?.observedFields[name]
+            if previous == nil || fields.contains(where: { previous?[$0.key] != $0.value }) {
+                run?.observedFields[name, default: [:]].merge(fields) { _, new in new }
                 fields["pollID"] = pollID?.uuidString
                 fields["match"] = run == nil ? "unresolved" : "runner"
-                observe(started ? "jobStarted" : "jobCompleted", started ? "running" : "completed",
+                observe(name, started ? "running" : "completed",
                         run: run, slot: slot, intake: intake, details: fields)
             }
             guard let run else { continue }

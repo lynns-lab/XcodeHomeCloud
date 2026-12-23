@@ -591,12 +591,20 @@ struct GitHubClientTests {
         let jit = try JSONDecoder().decode([String: String].self, from: data)
         #expect(jit["name"] == (native ? "native-2" : second.name))
         let picked = UUID()
+        let pickup = #"[{"messageType":"JobStarted","runnerId":9,"runnerRequestId":77}]"#
+        try dispatch.receive(JSONDecoder().decode([GitHubRunnerScaleSet.Offer].self, from: Data(pickup.utf8)),
+                             statistics: .init(totalAssignedJobs: 1, totalAvailableJobs: 0), pollID: UUID(), in: a)
         let started = #"[{"messageType":"JobStarted","workflowRunId":302,"jobId":"\#(picked)","runnerId":9,"runnerRequestId":77}]"#
         try dispatch.receive(JSONDecoder().decode([GitHubRunnerScaleSet.Offer].self, from: Data(started.utf8)),
                          statistics: .init(totalAssignedJobs: 1, totalAvailableJobs: 0), pollID: UUID(), in: a)
         let done = #"[{"messageType":"JobCompleted","runnerRequestId":77}]"#
         try dispatch.receive(JSONDecoder().decode([GitHubRunnerScaleSet.Offer].self, from: Data(done.utf8)),
                          statistics: .init(totalAssignedJobs: 0, totalAvailableJobs: 0), pollID: UUID(), in: a)
+        let enriched = #"[{"messageType":"JobCompleted","runnerRequestId":77,"workflowRunId":302}]"#
+        for _ in 0..<2 {
+            try dispatch.receive(JSONDecoder().decode([GitHubRunnerScaleSet.Offer].self, from: Data(enriched.utf8)),
+                                 statistics: .init(totalAssignedJobs: 0, totalAvailableJobs: 0), pollID: UUID(), in: a)
+        }
         #expect(dispatch.plan([], for: second.mac).completed == [newer.id])
         #expect(dispatch.plan([], for: first.mac).completed.isEmpty)
         try await dispatch.finish(second, id: newer.id, error: nil)
@@ -613,6 +621,7 @@ struct GitHubClientTests {
             return try await audit.answer(.list(query), administrator: false, access: access) { true }
         }
         let initial = try await trace(.init(dispatchID: newer.id.uuidString))
+        #expect(initial.events.filter { $0.event == "dispatch.jobCompleted" && $0.details["githubRunID"] == "302" }.count == 1)
         let actual = try #require(initial.events.first { $0.event == "dispatch.jobStarted" })
         #expect(actual.details["scaleSetJobID"] == picked.uuidString && actual.details["demandRunID"] == "301")
         #expect(actual.details["githubRunID"] == "302" && actual.details["demandJobID"] != picked.uuidString)
@@ -716,6 +725,15 @@ struct GitHubClientTests {
         completion.details["runnerID"] = nil
         completion.operationID = UUID().uuidString
         #expect(AuditTrace(events: [completion, old, last, partial], gaps: []).summary.outcome == "running")
+        var replacement = actual
+        replacement.details["githubRunID"] = "310"
+        replacement.details["attempt"] = "1"
+        replacement.details["runnerID"] = "43"
+        replacement.operationID = UUID().uuidString
+        replacement.details["dispatchID"] = replacement.operationID
+        #expect(AuditTrace(events: [last, replacement], gaps: []).summary.outcome == "running")
+        replacement.details["githubRunID"] = last.details["githubRunID"]
+        #expect(AuditTrace(events: [last, replacement], gaps: []).summary.outcome == "completed")
         #expect(result.events.contains { $0.event == "dispatch.reserved" })
         #expect(try await trace(.init(githubRunID: "302", githubAttempt: 1)).events.isEmpty)
     }

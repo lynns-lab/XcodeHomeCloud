@@ -140,12 +140,23 @@ struct AuditTrace: Encodable {
             }
             return identifier
         }
-        let latest = jobs.values.compactMap { group in
+        func runID(_ group: [AuditEvent]) -> String? {
+            guard let repository = group.first?.repository,
+                  let run = group.lazy.compactMap({ $0.details["githubRunID"] }).first else { return nil }
+            return repository + "/" + run
+        }
+        func attempt(_ group: [AuditEvent]) -> Int? {
             group.compactMap { $0.details["attempt"].flatMap(Int.init) }.max()
-        }.max()
+        }
+        var latest = [String: Int]()
+        for group in jobs.values {
+            if let id = runID(group), let number = attempt(group) {
+                latest[id] = max(latest[id] ?? number, number)
+            }
+        }
         let outcomes = jobs.values.compactMap { group -> String? in
-            if let latest, let number = group.compactMap({ $0.details["attempt"].flatMap(Int.init) }).max(),
-               number < latest { return nil }
+            if let id = runID(group), let number = attempt(group), let mostRecent = latest[id],
+               number < mostRecent { return nil }
             if let confirmed = group.last(where: { $0.event == "dispatch.actionsJob" && $0.details["conclusion"] != nil }) {
                 return confirmed.outcome
             }
