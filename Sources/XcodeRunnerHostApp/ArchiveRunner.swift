@@ -1,4 +1,5 @@
 import ArtifactStoreKit
+import CryptoKit
 import DistributionKit
 import Foundation
 import Network
@@ -16,12 +17,54 @@ enum ArchiveEvent: Codable, Sendable {
 struct LocalDistributionService: DistributionService {
     unowned let settings: HostSettingsModel
 
-    func latest(_ environment: SigningEnvironment) async throws -> Int {
-        try await AppStoreConnect(environment, root: settings.installation.hostRoot).latest(environment)
+    private func authorized<T>(_ env: SigningEnvironment, upload: Bool, dashboard: UUID?,
+                               succeeded: (T) -> Bool = { _ in true },
+                               perform: @MainActor (AppStoreConnect) async throws -> T) async throws -> T {
+        let host = settings
+        @MainActor @Sendable func current(_ branch: String? = nil) async throws -> KeyAccess {
+            try Task.checkCancellation()
+            guard let actor = host.github.account?.id, let repo = host.github.selectedPrivateRepository(env.id),
+                  host.isRunning, host.canDistribute(env), !upload || dashboard != nil,
+                  dashboard.map({ host.mayRequest(env, from: $0) }) ?? true,
+                  host.distribution.ledger.environments.contains(where: { $0.id == env.id && $0.revision == env.revision }) else {
+                throw HostSettingsError("Review the repository, connected GitHub account and Allowed Macs in TestFlight.")
+            }
+            return try await host.releaseKeys.access(env, upload: upload, repository: repo, actor: actor, workflowBranch: branch)
+        }
+        _ = try await current()
+        let branch = try await host.github.workflowBranch(repository: env.id)
+        let access = try await current(branch)
+        @MainActor @Sendable func validate() async throws {
+            guard try await current(branch) == access else { throw HostSettingsError("Key permissions changed.") }
+        }
+        let job = try await host.keyJobs.begin(access, on: host, dashboard: dashboard, validate: validate)
+        defer { host.keyJobs.finish(job, on: host) }
+        let store = try await host.releaseKeys.store(for: env, access: access) {
+            try await host.keyJobs.check(job)
+            try await validate()
+        }
+        let result = try await perform(store)
+        job.success = succeeded(result)
+        return result
     }
 
-    func status(_ plan: ArchivePlan) async throws -> TestFlightStatus? {
-        try await AppStoreConnect(plan.environment, root: settings.installation.hostRoot).status(plan)
+    func latest(_ environment: SigningEnvironment, dashboard: UUID) async throws -> Int {
+        try await authorized(environment, upload: false, dashboard: dashboard) { try await $0.latest(environment) }
+    }
+
+    func statuses(_ plans: [ArchivePlan], dashboard: UUID?) async throws -> [UUID: Result<TestFlightStatus?, any Error>] {
+        guard let first = plans.first else { return [:] }
+        return try await authorized(first.environment, upload: false, dashboard: dashboard, succeeded: { results in
+            results.values.allSatisfy { if case .success = $0 { return true } else { return false } }
+        }) { store in
+            var results: [UUID: Result<TestFlightStatus?, any Error>] = [:]
+            for plan in plans {
+                do {
+                    results[plan.id] = .success(try await store.status(plan))
+                } catch { results[plan.id] = .failure(error) }
+            }
+            return results
+        }
     }
 
     func build(_ plan: ArchivePlan, to file: URL,
@@ -181,12 +224,13 @@ struct LocalDistributionService: DistributionService {
         }
     }
 
-    func upload(_ plan: ArchivePlan, file: URL, digest: String, willSend: @MainActor () async throws -> Void) async throws {
-        let store = try AppStoreConnect(plan.environment, root: settings.installation.hostRoot)
+    func upload(_ plan: ArchivePlan, file: URL, digest: String, dashboard: UUID, willSend: BeginTransfer) async throws {
         let developer = try settings.distributionDeveloperDirectory()
-        try await settings.operations.withArchiveWorkspace { work, lease in
-            try await ArchiveTools(root: work, developer: developer, lease: lease)
-                .deliver(plan, archive: file, digest: digest, store: store, willSend: willSend)
+        try await authorized(plan.environment, upload: true, dashboard: dashboard) { store in
+            try await settings.operations.withArchiveWorkspace { work, lease in
+                try await ArchiveTools(root: work, developer: developer, lease: lease)
+                    .deliver(plan, archive: file, digest: digest, store: store, willSend: willSend)
+            }
         }
     }
 }
@@ -209,6 +253,30 @@ extension HostSettingsModel: DistributionHost {
     }
 
     var isRunning: Bool { hostState == .running }
+
+    func requireKeyAdministrator(_ dashboard: UUID) throws {
+        guard authorizesDashboard(dashboard), dashboard == management.hostID ||
+                management.dashboard(dashboard).map(management.mayManageKeys) == true else {
+            throw HostSettingsError("Ask a Key Administrator to change the distribution settings.")
+        }
+    }
+
+    func approvedMacs(_ proposed: [UUID: Data]) throws -> [UUID: Data] {
+        for (id, digest) in proposed {
+            guard let key = management.dashboard(id)?.key, key.count == 32,
+                  Data(SHA256.hash(data: key)) == digest else {
+                throw HostSettingsError("The pairing changed. Select the allowed Macs again.")
+            }
+        }
+        return proposed
+    }
+
+    func mayRequest(_ env: SigningEnvironment, from dashboard: UUID) -> Bool {
+        guard authorizesDashboard(dashboard) else { return false }
+        if dashboard == management.hostID { return true }
+        guard let key = management.dashboard(dashboard)?.key, key.count == 32 else { return false }
+        return env.allowedMacs?[dashboard] == Data(SHA256.hash(data: key))
+    }
 
     func authorizesDashboard(_ id: UUID) -> Bool {
         management.manager == nil && hostState != .stopping && management.dashboard(id) != nil

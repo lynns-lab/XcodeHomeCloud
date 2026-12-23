@@ -25,6 +25,10 @@ package struct KeychainSecretStore: SecretStore {
         Self(service: "lynnpd.xcodehomerunner.repository", hostRoot: hostRoot, name: String(id))
     }
 
+    package static func localKeys(hostRoot: URL) -> Self {
+        Self(service: "lynnpd.xcodehomerunner.managed-keys", hostRoot: hostRoot, name: "local")
+    }
+
     package static func releaseKeys(hostRoot: URL) -> Self {
         Self(service: "lynnpd.xcodehomerunner.release-keys", hostRoot: hostRoot, name: "keys")
     }

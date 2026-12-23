@@ -8,7 +8,7 @@ struct Host: AsyncParsableCommand {
         abstract: "Configure the paired manager, its runners, and the local XcodeHomeRunner service.",
         subcommands: [
             Status.self, Audit.self, Runs.self, Runners.self, Runtimes.self, Configure.self, Pause.self, Resume.self, Restart.self, Labels.self, GitHub.self, Repositories.self, Secrets.self, Pairing.self,
-            Macs.self, VM.self, Storage.self, BuildService.self, Settings.self, InstallXcode.self,
+            Macs.self, AuthorizeKey.self, SharedSecret.self, VM.self, Storage.self, BuildService.self, Settings.self, InstallXcode.self,
         ]
     )
 

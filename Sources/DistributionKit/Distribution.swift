@@ -1,5 +1,7 @@
 import ArtifactStoreKit
+import CryptoKit
 import Foundation
+import SecretsManagerKit
 import Observation
 import XcodeRunnerHostProtocol
 
@@ -15,6 +17,9 @@ package struct SigningEnvironment: Codable, Equatable, Sendable, Identifiable {
     package var bundleID = ""
     package var teamID = ""
     package var appID = ""
+    package var apiKey: UUID?
+    package var distributionIdentity: UUID?
+    package var allowedMacs: [UUID: Data]?
     package var fingerprint = ""
     package var keyID = ""
     package var issuerID = ""
@@ -106,6 +111,7 @@ package struct DistributionRun: Codable, Identifiable, Sendable {
     package var runner: String?
     package var digest: String?
     package var attempts = 0
+    package var checkedAt: Date?
     package var appleID: String?
     package var message: String?
     package var output: ArchiveOutput?
@@ -137,6 +143,13 @@ package struct DistributionRun: Codable, Identifiable, Sendable {
         }
         var result = plan
         result.environment.revision = current.revision
+        if !forUpload {
+            result.environment.repository = current.repository
+            result.environment.branch = current.branch
+        }
+        result.environment.apiKey = current.apiKey
+        result.environment.distributionIdentity = current.distributionIdentity
+        result.environment.allowedMacs = current.allowedMacs
         result.environment.keyID = current.keyID
         result.environment.issuerID = current.issuerID
         result.environment.fingerprint = current.fingerprint
@@ -170,6 +183,22 @@ package enum DistributionRequest: Codable, Sendable {
     case check(UUID)
 }
 
+package struct KeyJobStatus: Codable, Sendable, Identifiable {
+    package let id: UUID
+    package let repository: Int
+    package let operation: String
+    package var canCancel = false
+    package var run: URL?
+    package var state: String
+
+    package init(id: UUID, grant: KeyGrant) {
+        self.id = id
+        repository = grant.repository.id
+        operation = grant.operation.rawValue
+        state = "Starting GitHub Actions"
+    }
+}
+
 package struct DistributionReport: Codable, Sendable {
     package var environments: [SigningEnvironment]
     package var runs: [DistributionRun]
@@ -180,6 +209,7 @@ package struct DistributionReport: Codable, Sendable {
 
 package struct DistributionLedger: Codable {
     package var environments: [SigningEnvironment] = []
+    var migratedCredentials: [Int: Data]?
     package var runs: [DistributionRun] = []
 
     func nextNumber(for environment: SigningEnvironment, latest: Int) throws -> Int {
@@ -223,13 +253,26 @@ package final class DistributionManager {
     package private(set) var ledger = DistributionLedger()
     private(set) var readFailure: String?
     private(set) var warning: String?
-    package var issue: String? { readFailure ?? warning }
+    package var issue: String? { readFailure ?? setupWarning ?? warning }
     @ObservationIgnored private var active: (id: UUID, dashboard: UUID, task: Task<Void, Never>)?
     @ObservationIgnored private var cancelling = false
     @ObservationIgnored private var checking: Set<UUID> = []
+    @ObservationIgnored private var postUpload: [UUID: Task<Void, Never>] = [:]
+    @ObservationIgnored private var statusChecks: [Int: Task<Void, Never>] = [:]
     @ObservationIgnored private var offers: [UUID: (ArchivePlan, Date)] = [:]
     @ObservationIgnored private var starting: [UUID: (plan: UUID, dashboard: UUID)] = [:]
     private let service: any DistributionService
+    private let keys: ReleaseKeychain?
+    private let legacyStore: (Int) -> any SecretStore
+    private var migrationIssues: [Int: String] = [:]
+    package var setupWarning: String? {
+        migrationIssues.isEmpty ? nil : migrationIssues.sorted { $0.key < $1.key }.map(\.value).joined(separator: "\n")
+    }
+    package func issue(visibleTo settings: any DistributionHost) -> String? {
+        let visible = migrationIssues.filter { settings.hasPrivateRepository($0.key) }
+        return readFailure ?? (visible.isEmpty ? warning : visible.sorted { $0.key < $1.key }.map(\.value).joined(separator: "\n"))
+    }
+
     private let audit: @MainActor (DistributionEvent) -> Void
 
     /// A start still needs its dashboard while the manager checks the commit and build number.
@@ -246,7 +289,10 @@ package final class DistributionManager {
         return active.dashboard
     }
 
-    package init(root: URL, service: any DistributionService, audit: @escaping @MainActor (DistributionEvent) -> Void = { _ in }) {
+    package init(root: URL, service: any DistributionService, keys: ReleaseKeychain? = nil,
+                 legacyStore: ((Int) -> any SecretStore)? = nil, audit: @escaping @MainActor (DistributionEvent) -> Void = { _ in }) {
+        self.keys = keys
+        self.legacyStore = legacyStore ?? { StoreCredentials.store(for: $0, root: root.deletingLastPathComponent()) }
         self.audit = audit
         self.root = root
         self.artifacts = ArtifactStore(directory: root)
@@ -282,6 +328,47 @@ package final class DistributionManager {
         warning = nil
     }
 
+    package func migrateKeys() async {
+        guard let keys, readFailure == nil else { return }
+        for env in ledger.environments where env.apiKey == nil || env.distributionIdentity == nil {
+            do {
+                let bytes = try env.apiKey == nil ? legacyStore(env.id).read() : nil
+                var updated = try await keys.migrate(env, data: bytes)
+                guard let index = ledger.environments.firstIndex(of: env) else { continue }
+                updated.revision = UUID()
+                var next = ledger
+                next.environments[index] = updated
+                if let bytes {
+                    var migrated = next.migratedCredentials ?? [:]
+                    migrated[env.id] = Data(SHA256.hash(data: bytes))
+                    next.migratedCredentials = migrated
+                }
+                try save(next)
+                migrationIssues[env.id] = nil
+                audit(.init("migrateKeys", "succeeded", dashboard: nil, repository: env.id))
+            } catch {
+                guard ledger.environments.contains(env) else { continue }
+                migrationIssues[env.id] = "\(env.repository) needs setup. \(error.localizedDescription)"
+                audit(.init("migrateKeys", "failed", dashboard: nil, repository: env.id))
+            }
+        }
+        // Remove a duplicate only after the new registry and ledger are durable.
+        // A replaced legacy credential belongs to a different write and must survive.
+        for (id, digest) in ledger.migratedCredentials ?? [:] {
+            do {
+                try await keys.cleanUpLegacyKey(id, digest: digest, ledger: file, store: legacyStore(id))
+                guard ledger.migratedCredentials?[id] == digest else { continue }
+                var next = ledger
+                next.migratedCredentials?[id] = nil
+                try save(next)
+                migrationIssues[id] = nil
+            } catch {
+                migrationIssues[id] = "Migrated repository \(id). Could not finish legacy key cleanup. \(error.localizedDescription)"
+                audit(.init("cleanupLegacyKey", "failed", dashboard: nil, repository: id))
+            }
+        }
+    }
+
     package func apply(_ proposed: SigningEnvironment, update: SigningUpdate, settings: any DistributionHost, dashboard: UUID? = nil) async throws {
         var outcome = "failed"
         defer {
@@ -294,62 +381,50 @@ package final class DistributionManager {
         guard settings.canDistribute(proposed) else { throw HostSettingsError("Save a verified private repository first.") }
         let old = ledger.environments.first { $0.id == proposed.id }
         guard old == nil || old?.revision == proposed.revision else { throw HostSettingsError("Reload the updated environment.") }
-        let (entry, profiles) = try await update.prepare(proposed, previous: old)
+        if let dashboard { try settings.requireKeyAdministrator(dashboard) }
+        var (entry, profiles) = try await update.prepare(proposed, previous: old)
         _ = try await settings.releaseCommit(entry)
         if let dashboard { try requireDashboard(dashboard, settings: settings) }
         guard active == nil, settings.canDistribute(entry),
               ledger.environments.first(where: { $0.id == proposed.id }) == old else {
             throw HostSettingsError("The release is busy or settings changed. Refresh and try again.")
         }
-        let store = StoreCredentials.store(for: entry.id, root: root.deletingLastPathComponent())
-        let backup = try store.read()
-        do {
-            try update.install(profiles)
-            if let pem = update.apiKey, let issuer = UUID(uuidString: entry.issuerID) {
-                try store.write(JSONEncoder().encode(StoreCredentials(app: entry.appID, key: entry.keyID, issuer: issuer, pem: pem)))
-            }
-            try configure(entry)
-            outcome = "succeeded"
-        } catch {
-            let message = "\(error.localizedDescription) Check for imported identities and profiles on the manager."
-            if update.apiKey != nil {
-                do {
-                    if let backup { try store.write(backup) } else { try store.remove() }
-                } catch { throw HostSettingsError("\(message) Could not restore the API key: \(error.localizedDescription)") }
-            }
-            throw HostSettingsError(message)
+        guard let keys else { throw HostSettingsError("Manager Keychain is unavailable.") }
+        if let dashboard { try settings.requireKeyAdministrator(dashboard) }
+        entry.allowedMacs = try settings.approvedMacs(entry.allowedMacs ?? [:])
+        try update.install(profiles)
+        entry = try await keys.register(entry, update: update)
+        if let dashboard { try settings.requireKeyAdministrator(dashboard) }
+        guard settings.canDistribute(entry), ledger.environments.first(where: { $0.id == entry.id }) == old else {
+            throw HostSettingsError("Keys were registered. Refresh the environment before saving.")
         }
+        try configure(entry)
+        outcome = "succeeded"
     }
 
     package func remove(_ entry: SigningEnvironment, dashboard: UUID? = nil) throws {
         var outcome = "failed"
         defer { audit(.init("removeEnvironment", outcome, dashboard: dashboard, repository: entry.id)) }
         guard try ledger.environment(entry.id).revision == entry.revision else { throw HostSettingsError("Refresh the environment.") }
-        let store = StoreCredentials.store(for: entry.id, root: root.deletingLastPathComponent())
-        let backup = try store.read()
-        try store.remove()
-        do { try configure(entry, remove: true); outcome = "succeeded" }
-        catch {
-            let original = error
-            if let backup {
-                do { try store.write(backup) }
-                catch { throw HostSettingsError("\(original.localizedDescription) Could not restore the API key: \(error.localizedDescription)") }
-            }
-            throw original
-        }
+        try configure(entry, remove: true)
+        outcome = "succeeded"
     }
 
     private func configure(_ environment: SigningEnvironment, remove: Bool = false) throws {
         guard active == nil else { throw HostSettingsError("Wait for the active distribution to finish.") }
         var next = ledger
         next.environments.removeAll { $0.id == environment.id }
-        if !remove {
+        if remove {
+            // Without a saved reference we can no longer prove which copy to remove.
+            next.migratedCredentials?[environment.id] = nil
+        } else {
             try environment.validate()
             var entry = environment
             entry.revision = UUID()
             next.environments.append(entry)
         }
         try save(next)
+        migrationIssues[environment.id] = nil
     }
 
     private func store(_ run: DistributionRun, dashboard: UUID? = nil, runner: UUID? = nil,
@@ -391,13 +466,23 @@ package final class DistributionManager {
     private func authorize(_ env: SigningEnvironment, operatorID: UUID, settings: any DistributionHost) throws {
         try requireDashboard(operatorID, settings: settings)
         guard try ledger.environment(env.id).revision == env.revision,
-              settings.canDistribute(env) else {
+              settings.canDistribute(env), settings.mayRequest(env, from: operatorID) else {
             throw HostSettingsError("The private repository, dashboard authorization or signing environment changed.")
         }
     }
 
+    private func verifySource(_ plan: ArchivePlan, dashboard: UUID, settings: any DistributionHost) async throws {
+        guard try await settings.releaseCommit(plan.environment) == plan.commit else {
+            throw HostSettingsError("The branch moved. Refresh the commit and review it again.")
+        }
+        try Task.checkCancellation()
+        try authorize(plan.environment, operatorID: dashboard, settings: settings)
+    }
+
     package func answer(_ request: DistributionRequest, from id: UUID, settings: any DistributionHost) async throws -> DistributionReport {
         if let readFailure { throw HostSettingsError(readFailure) }
+        try requireDashboard(id, settings: settings)
+        await migrateKeys()
         try requireDashboard(id, settings: settings)
         var offer: ArchivePlan?
         switch request {
@@ -405,6 +490,7 @@ package final class DistributionManager {
         case .save(let env, let update):
             try await apply(env, update: update, settings: settings, dashboard: id)
         case .remove(let repository, let revision):
+            try settings.requireKeyAdministrator(id)
             let env = try ledger.environment(repository)
             guard env.revision == revision else { throw HostSettingsError("Refresh the environment before removing it.") }
             try remove(env, dashboard: id)
@@ -413,7 +499,10 @@ package final class DistributionManager {
             let env = try ledger.environment(repository)
             try authorize(env, operatorID: id, settings: settings)
             let commit = try await settings.releaseCommit(env)
-            let latest = try await service.latest(env)
+            try Task.checkCancellation()
+            try authorize(env, operatorID: id, settings: settings)
+            let latest = try await service.latest(env, dashboard: id)
+            try Task.checkCancellation()
             try authorize(env, operatorID: id, settings: settings)
             let plan = ArchivePlan(environment: env, commit: commit, number: try ledger.nextNumber(for: env, latest: latest), delivery: .archive)
             offers[id] = (plan, Date())
@@ -439,11 +528,9 @@ package final class DistributionManager {
             starting[requestID] = (plan.id, id)
             defer { starting[requestID] = nil }
             try await begin(settings: settings, dashboard: id) {
-                guard try await settings.releaseCommit(plan.environment) == plan.commit else {
-                    throw HostSettingsError("The branch moved. Refresh the commit and review it again.")
-                }
-                let latest = try await service.latest(plan.environment)
-                try authorize(plan.environment, operatorID: id, settings: settings)
+                try await verifySource(plan, dashboard: id, settings: settings)
+                let latest = try await service.latest(plan.environment, dashboard: id)
+                try await verifySource(plan, dashboard: id, settings: settings)
                 guard try ledger.nextNumber(for: plan.environment, latest: latest) == plan.number else {
                     throw HostSettingsError("The build number changed. Refresh the archive plan.")
                 }
@@ -487,7 +574,7 @@ package final class DistributionManager {
         }
         let visible = ledger.environments.filter { settings.hasPrivateRepository($0.id) }
         return DistributionReport(environments: visible, runs: ledger.history(for: Set(visible.map(\.id))),
-                                  plan: offer, warning: warning)
+                                  plan: offer, warning: issue(visibleTo: settings))
     }
 
     package func history(settings: any DistributionHost) -> [DistributionRun] {
@@ -512,6 +599,12 @@ package final class DistributionManager {
         guard let active, active.id == id, let run = history(settings: settings).first(where: { $0.id == id }), run.canCancel else {
             throw HostSettingsError("This archive can no longer be cancelled. Refresh Runs.")
         }
+        if let dashboard {
+            let environment = try ledger.environment(run.plan.environment.id)
+            guard settings.mayRequest(environment, from: dashboard) else {
+                throw HostSettingsError("This Mac cannot cancel a distribution for this repository.")
+            }
+        }
         accepted = true
         cancelling = true
         active.task.cancel()
@@ -524,6 +617,7 @@ package final class DistributionManager {
         let run: DistributionRun
         do {
             run = try await prepare()
+            try Task.checkCancellation()
             guard active == nil, settings.isRunning else {
                 throw HostSettingsError("The release runner is busy or unavailable. Try again when it is ready.")
             }
@@ -615,9 +709,10 @@ package final class DistributionManager {
                 throw HostSettingsError("The archived file changed. Create a new archive.")
             }
             try Task.checkCancellation()
-            try await service.upload(run.plan, file: path, digest: digest) {
+            try await service.upload(run.plan, file: path, digest: digest, dashboard: active?.dashboard ?? run.operatorID) { authorizeJob in
                 try Task.checkCancellation()
                 try await authorize(env)
+                try await authorizeJob()
                 try Task.checkCancellation()
                 var sending = run
                 sending.stage = .sending
@@ -640,21 +735,51 @@ package final class DistributionManager {
             run.stage = .unknown
         }
         try store(run)
-        await check(run, dashboard: active?.dashboard)
+        let dashboard = active?.dashboard
+        postUpload[run.id] = Task { [run] in
+            defer { postUpload[run.id] = nil }
+            guard !Task.isCancelled, let latest = ledger.runs.first(where: { $0.id == run.id }),
+                  latest.stage.checksApple else { return }
+            await check(latest, dashboard: dashboard)
+        }
     }
 
     func check(_ run: DistributionRun, dashboard: UUID? = nil) async {
-        guard checking.insert(run.id).inserted else { return }
-        defer { checking.remove(run.id) }
+        await check([run], dashboard: dashboard)
+    }
+
+    private func check(_ candidates: [DistributionRun], dashboard: UUID?) async {
+        var plans: [ArchivePlan] = []
+        var available: [DistributionRun] = []
+        for run in candidates where !checking.contains(run.id) {
+            do {
+                let current = try ledger.environment(run.plan.environment.id)
+                plans.append(try run.resumed(with: current, forUpload: false))
+                available.append(run)
+                checking.insert(run.id)
+            } catch { recordStatus(run, plan: nil, result: .failure(error), dashboard: dashboard) }
+        }
+        guard !plans.isEmpty else { return }
+        defer { checking.subtract(available.map(\.id)) }
+        let results: [UUID: Result<TestFlightStatus?, any Error>]
+        do { results = try await service.statuses(plans, dashboard: dashboard) }
+        catch {
+            for (run, plan) in zip(available, plans) { recordStatus(run, plan: plan, result: .failure(error), dashboard: dashboard) }
+            return
+        }
+        for (run, plan) in zip(available, plans) {
+            recordStatus(run, plan: plan, result: results[run.id] ?? .failure(HostSettingsError("Missing Apple response.")), dashboard: dashboard)
+        }
+    }
+
+    private func recordStatus(_ run: DistributionRun, plan checked: ArchivePlan?, result: Result<TestFlightStatus?, any Error>, dashboard: UUID?) {
         var next = run
         var outcome = "pending"
         var reason: String? = "notVisibleYet"
-        var checked: ArchivePlan?
         do {
-            let current = try ledger.environment(run.plan.environment.id)
-            let plan = try run.resumed(with: current, forUpload: false)
-            checked = plan
-            if let result = try await service.status(plan) {
+            let status = try result.get()
+            next.checkedAt = Date()
+            if let result = status {
                 guard run.appleID == nil || run.appleID == result.id else {
                     throw HostSettingsError("Apple returned a different build. Verify it in App Store Connect.")
                 }
@@ -663,6 +788,8 @@ package final class DistributionManager {
                 next.message = result.message
                 outcome = next.auditOutcome
                 reason = nil
+            } else if next.message?.hasPrefix("Could not check App Store Connect.") == true {
+                next.message = nil
             }
         } catch {
             outcome = "failed"
@@ -679,11 +806,25 @@ package final class DistributionManager {
     package func shutdown() async {
         active?.task.cancel()
         await active?.task.value
+        let pending = Array(postUpload.values) + statusChecks.values
+        for task in pending { task.cancel() }
+        for task in pending { await task.value }
     }
 
     package func maintain() async {
+        await migrateKeys()
+        // Each repository can have one scheduled authorization in flight. A queued job
+        // cannot delay archive cleanup or the next maintenance pass.
+        for env in ledger.environments where statusChecks[env.id] == nil && !Task.isCancelled {
+            guard ledger.runs.contains(where: { $0.plan.environment.id == env.id && $0.stage.checksApple && $0.expires > Date() }) else { continue }
+            statusChecks[env.id] = Task {
+                defer { statusChecks[env.id] = nil }
+                guard !Task.isCancelled else { return }
+                let waiting = ledger.runs.filter { $0.plan.environment.id == env.id && $0.stage.checksApple && $0.expires > Date() }
+                await check(waiting, dashboard: nil)
+            }
+        }
         for run in ledger.runs where !Task.isCancelled {
-            if run.stage.checksApple && run.expires > Date() && ledger.environments.contains(where: { $0.id == run.plan.environment.id }) { await check(run) }
             guard run.expires <= Date(), !run.removed, active == nil, !checking.contains(run.id),
                   var item = ledger.runs.first(where: { $0.id == run.id }) else { continue }
             item.output = nil

@@ -133,20 +133,23 @@ func release() async throws {
         if let error = response.error { throw Failure(error) }
         return response
     }
-    guard let audience = try exchange(Frame(team: team, digest: digest)).challenge,
-          audience.hasPrefix("urn:xcodehomecloud:sign:"), audience.hasSuffix(":\(team):\(digest)") else {
-        throw Failure("Invalid signing challenge.")
-    }
-    var request = URLRequest(url: base.appending(queryItems: [.init(name: "audience", value: audience)]))
-    request.setValue("Bearer " + bearer, forHTTPHeaderField: "Authorization")
     let configuration = URLSessionConfiguration.ephemeral
     if path == nil { configuration.connectionProxyDictionary = ["HTTPSEnable": 1, "HTTPSProxy": "127.0.0.1", "HTTPSPort": 8744] }
     let session = URLSession(configuration: configuration)
     defer { session.invalidateAndCancel() }
-    let (data, response) = try await session.data(for: request)
-    struct Token: Decodable { let value: String }
-    guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw Failure("GitHub declined the OIDC request.") }
-    _ = try exchange(Frame(token: JSONDecoder().decode(Token.self, from: data).value))
+    func token(for audience: String?) async throws -> Frame {
+        guard let audience, audience.hasPrefix("urn:xcodehomecloud:sign:"), audience.hasSuffix(":\(team):\(digest)") else {
+            throw Failure("Invalid signing challenge.")
+        }
+        var request = URLRequest(url: base.appending(queryItems: [.init(name: "audience", value: audience)]))
+        request.setValue("Bearer " + bearer, forHTTPHeaderField: "Authorization")
+        let (data, response) = try await session.data(for: request)
+        struct Token: Decodable { let value: String }
+        guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw Failure("GitHub declined the OIDC request.") }
+        return Frame(token: try JSONDecoder().decode(Token.self, from: data).value)
+    }
+    let challenge = try exchange(Frame(team: team, digest: digest)).challenge
+    _ = try await exchange(token(for: challenge))
     let source = try FileHandle(forReadingFrom: input)
     try files.removeItem(at: input)
     while let bytes = try source.read(upToCount: 1024 * 1024), !bytes.isEmpty { _ = try exchange(Frame(bytes: bytes)) }
@@ -159,7 +162,8 @@ func release() async throws {
     let file = try FileHandle(forWritingTo: pending)
     while let bytes = frame.bytes {
         try file.write(contentsOf: bytes)
-        frame = try exchange(Frame())
+        if let challenge = frame.challenge { frame = try await exchange(token(for: challenge)) }
+        else { frame = try exchange(Frame()) }
     }
     try file.close()
     guard frame.done == true else { throw Failure("Incomplete release.") }

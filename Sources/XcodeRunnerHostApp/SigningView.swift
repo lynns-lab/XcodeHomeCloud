@@ -8,6 +8,9 @@ struct SigningView: View {
     let repository: GitHubRepository
     let settings: HostSettingsModel?
     let remote: SigningEnvironment?
+    let manager: ManagerSource
+    @State private var registry: ReleaseKeyReport?
+    @State private var administratorError: String?
     let send: (DistributionRequest) async throws -> Void
     @State private var editing: SigningEnvironment?
     @State private var issue: String?
@@ -52,11 +55,32 @@ struct SigningView: View {
                     LabeledContent("App Store Connect ID", value: env.appID)
                     LabeledContent("Apple Distribution", value: String(env.fingerprint.suffix(12)))
                     LabeledContent("API Key ID", value: env.keyID)
+                    Label("GitHub OIDC Required", systemImage: "lock.fill")
+                    if let registry, let branch = registry.workflowBranch {
+                        let upload = KeyAccess.testFlight(env, upload: true, repository: repository,
+                                                          actor: registry.connectedAccountID, keys: registry.keys, workflowBranch: branch)
+                        LabeledContent("Workflow branch", value: branch)
+                        ForEach([KeyGrant.Operation.read, .export, .upload], id: \.self) { action in
+                            let options = KeyAccess.permissions(action, for: env, repository: repository,
+                                                               actor: registry.connectedAccountID, keys: registry.keys, workflowBranch: branch)
+                            LabeledContent(action.rawValue, value: options.isEmpty ? "Needs Setup" : "Granted")
+                        }
+                        if upload == nil {
+                            Text("Signing and upload need the same workflow, environment and account. Review both permissions.")
+                        }
+                    } else if let issue = registry?.branchIssue {
+                        ErrorText("Could not check the workflow branch. " + issue)
+                    }
+                    if let registry, let selected = registry.keys.first(where: { $0.id == env.apiKey }),
+                       case .notarization(let id, let issuer) = selected.kind,
+                       id != env.keyID || issuer != UUID(uuidString: env.issuerID) {
+                        Text("The API key changed. Open Edit Signing and save the updated key and issuer IDs.")
+                    }
                     ForEach(env.profiles.keys.sorted(), id: \.self) { key in
                         LabeledContent(key, value: env.profiles[key] ?? "")
                     }
                     Button("Remove Signing…", role: .destructive) { confirmRemove = true }
-                        .confirmationDialog("Remove signing settings and the API key? Secrets, variables, installed certificates and profiles stay in place.", isPresented: $confirmRemove) {
+                        .confirmationDialog("Remove signing settings? Shared keys, installed certificates and profiles will stay on the manager.", isPresented: $confirmRemove) {
                             Button("Remove", role: .destructive) {
                                 removing = true
                                 Task {
@@ -80,6 +104,7 @@ struct SigningView: View {
                     }
                 }
             }
+            if let administratorError { Text(administratorError).foregroundStyle(.secondary) }
             if let error = issue ?? settings?.distribution.issue { ErrorText(error) }
         }
         .formStyle(.grouped).textSelection(.enabled).disabled(removing)
@@ -99,10 +124,16 @@ struct SigningView: View {
                 Button("Done") { selected = nil }.keyboardShortcut(.defaultAction)
             }.padding().frame(width: 500, height: 500)
         }
+        .task {
+            do { registry = try await manager.releaseKeys(.testFlight(repository.id)) }
+            catch { administratorError = error.localizedDescription }
+        }
         .sheet(item: $editing) { entry in
-            SigningEditor(repository: repository, entry: entry) { proposed, update in
+            SigningEditor(repository: repository, registry: registry, entry: entry) { proposed, update in
                 if let settings { try await settings.distribution.apply(proposed, update: update, settings: settings) }
                 else { try await send(.save(proposed, update)) }
+                do { registry = try await manager.releaseKeys(.testFlight(repository.id)) }
+                catch { administratorError = "Settings saved. Refresh Manager Keychain. " + error.localizedDescription }
             }
         }
     }
@@ -110,6 +141,7 @@ struct SigningView: View {
 
 private struct SigningEditor: View {
     let repository: GitHubRepository
+    let registry: ReleaseKeyReport?
     @State var entry: SigningEnvironment
     let apply: (SigningEnvironment, SigningUpdate) async throws -> Void
     @State private var error: String?
@@ -134,9 +166,20 @@ private struct SigningEditor: View {
                 Section("Manual Signing") {
                     TextField("Team ID", text: $entry.teamID)
                     TextField("Bundle ID", text: $entry.bundleID)
+                    Picker("Signing Identity", selection: $entry.distributionIdentity) {
+                        Text("Import a certificate…").tag(UUID?.none)
+                        ForEach(registry?.keys ?? []) { key in
+                            if case .distribution = key.kind { Text(key.name).tag(Optional(key.id)) }
+                        }
+                    }.onChange(of: entry.distributionIdentity, initial: true) {
+                        guard let key = registry?.keys.first(where: { $0.id == entry.distributionIdentity }),
+                              case .distribution(let fingerprint) = key.kind else { return }
+                        changes.certificate = nil
+                        entry.fingerprint = fingerprint
+                    }
                     LabeledContent("Apple Distribution (.p12)") {
                         Button(changes.certificate == nil ? (entry.fingerprint.isEmpty ? "Choose…" : "Replace…") : "Selected") {
-                            choose("p12") { changes.certificate = $0.first }
+                            choose("p12") { changes.certificate = $0.first; entry.distributionIdentity = nil }
                         }
                     }
                     if changes.certificate != nil { SecureField("Certificate password", text: $changes.password) }
@@ -149,16 +192,36 @@ private struct SigningEditor: View {
                 }
                 Section("App Store Connect") {
                     TextField("App ID", text: $entry.appID, prompt: Text("Numeric Apple ID"))
-                    TextField("Issuer ID", text: $entry.issuerID)
-                    TextField("Key ID", text: $entry.keyID)
+                    Picker("API Key", selection: $entry.apiKey) {
+                        Text("Import an API key…").tag(UUID?.none)
+                        ForEach(registry?.keys ?? []) { key in
+                            if case .notarization = key.kind { Text(key.name).tag(Optional(key.id)) }
+                        }
+                    }.onChange(of: entry.apiKey, initial: true) {
+                        guard let key = registry?.keys.first(where: { $0.id == entry.apiKey }),
+                              case .notarization(let id, let issuer) = key.kind else { return }
+                        changes.apiKey = nil
+                        entry.keyID = id
+                        entry.issuerID = issuer.uuidString
+                    }
+                    TextField("Issuer ID", text: $entry.issuerID).disabled(entry.apiKey != nil)
+                    TextField("Key ID", text: $entry.keyID).disabled(entry.apiKey != nil)
                     LabeledContent("Team API key (.p8)") {
                         Button(changes.apiKey == nil ? (entry.fingerprint.isEmpty ? "Choose…" : "Replace…") : "Selected") {
-                            choose("p8") { changes.apiKey = $0.first }
+                            choose("p8") { changes.apiKey = $0.first; entry.apiKey = nil }
                         }
                     }
                 }
-                Section {
-                    Text("Save installs the identity and profiles on the manager and stores the API key in its Keychain. Every paired dashboard can update these settings and submit releases. Use only trusted Macs.")
+                Section("Allowed Macs") {
+                    Label("Manager", systemImage: "checkmark")
+                    ForEach(registry?.macs ?? []) { mac in
+                        Toggle(mac.name, isOn: Binding(get: { entry.allowedMacs?[mac.id] == mac.fingerprint }, set: { allowed in
+                            var approved = entry.allowedMacs ?? [:]
+                            approved[mac.id] = allowed ? mac.fingerprint : nil
+                            entry.allowedMacs = approved
+                        }))
+                    }
+                    Text("Allowed Macs can request TestFlight operations. Set permissions on each key in Manager Keychain.")
                 }
             }.formStyle(.grouped)
             if let error { ErrorText(error).lineLimit(4).help(error) }
@@ -169,7 +232,12 @@ private struct SigningEditor: View {
                 Button("Save") { save() }.keyboardShortcut(.defaultAction)
             }
         }.padding().frame(width: 510, height: 560).disabled(saving).interactiveDismissDisabled(saving)
-        .onAppear { number = entry.buildNumber.map(String.init) ?? "" }
+        .onAppear {
+            number = entry.buildNumber.map(String.init) ?? ""
+            if let macs = registry?.macs {
+                entry.allowedMacs = entry.allowedMacs?.filter { id, key in macs.contains { $0.id == id && $0.fingerprint == key } }
+            }
+        }
     }
 
     private func choose(_ ext: String, multiple: Bool = false, use: ([Data]) -> Void) {

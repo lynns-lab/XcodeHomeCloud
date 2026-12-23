@@ -13,7 +13,7 @@ final class ArchiveModel {
                 read.stop()
                 issue = nil
             } else {
-                refresh()
+                refresh(fetchNumber: false)
             }
         }
     }
@@ -32,9 +32,9 @@ final class ArchiveModel {
         self.manager = manager
     }
 
-    func refresh() {
+    func refresh(fetchNumber: Bool = true) {
         guard let repository else { return }
-        read.start { [weak self] in await self?.prepare(repository) }
+        read.start { [weak self] in await self?.prepare(repository, fetchNumber: fetchNumber) }
     }
 
     func stop() { repository = nil }
@@ -53,7 +53,7 @@ final class ArchiveModel {
         UserDefaults.standard.set(proposal.delivery.rawValue, forKey: preference(proposal.environment.id))
     }
 
-    private func prepare(_ repository: Int) async {
+    private func prepare(_ repository: Int, fetchNumber: Bool) async {
         issue = nil
         let mode = UserDefaults.standard.string(forKey: preference(repository))
         upload = mode == Delivery.internalOnly.rawValue || mode == Delivery.standard.rawValue
@@ -72,6 +72,7 @@ final class ArchiveModel {
             issue = "Choose Set Up Signing to configure iOS Release."
             return
         }
+        guard fetchNumber else { return }
         do {
             let prepared = try await manager.distribution(.prepare(repository))
             try Task.checkCancellation()
@@ -93,6 +94,7 @@ struct ArchiveComposer: View {
     var initial: Int?
     @State private var confirmation: ArchivePlan?
     @State private var setup = false
+    @State private var starting: Task<Void, Never>?
 
     private var repositories: [GitHubRepository] {
         guard let github = model.manager.currentGitHub, github.managerName == nil else { return [] }
@@ -128,10 +130,10 @@ struct ArchiveComposer: View {
                     Button(model.environment == nil ? "Set Up Signing…" : "View Signing…") { setup = true }
                         .sheet(isPresented: $setup) {
                             VStack {
-                                SigningView(repository: selection, settings: nil, remote: model.environment) { request in
+                                SigningView(repository: selection, settings: nil, remote: model.environment, manager: model.manager) { request in
                                     try await model.changeSigning(request, for: selection.id)
                                 }
-                                Button("Done") { setup = false; model.refresh() }.keyboardShortcut(.defaultAction)
+                                Button("Done") { setup = false; model.refresh(fetchNumber: false) }.keyboardShortcut(.defaultAction)
                             }.padding().frame(width: 440, height: 450)
                         }
                 }
@@ -153,7 +155,7 @@ struct ArchiveComposer: View {
                     LabeledContent("Signing Mac", value: model.manager.name)
                 }
             }
-            if model.fetching && model.plan == nil { ProgressView("Checking the commit and build number…") }
+            if model.fetching && model.plan == nil { ProgressView("Loading release information…") }
             if let issue = model.issue { ErrorText(issue) }
         }
         .formStyle(.grouped).frame(height: 420).disabled(busy)
@@ -168,9 +170,11 @@ struct ArchiveComposer: View {
             }
         }
         HStack {
-            Button("Refresh", systemImage: "arrow.clockwise") { model.refresh() }.disabled(busy || model.fetching)
+            Button("Get Build Number", systemImage: "arrow.clockwise") { model.refresh() }.disabled(busy || model.fetching)
             Spacer()
-            Button("Cancel", role: .cancel) { finish(nil) }.keyboardShortcut(.cancelAction).disabled(busy)
+            Button("Cancel", role: .cancel) {
+                if let starting { starting.cancel() } else { finish(nil) }
+            }.keyboardShortcut(.cancelAction).disabled(busy && starting == nil)
             Button(model.upload ? "Archive & Upload…" : "Create Archive") {
                 guard var proposal = model.plan else { return }
                 proposal.delivery = destination
@@ -184,11 +188,13 @@ struct ArchiveComposer: View {
     private func start(_ proposal: ArchivePlan) {
         guard !busy else { return }
         busy = true
-        Task {
-            defer { busy = false }
+        starting = Task {
+            defer { busy = false; starting = nil }
             do {
                 try await model.start(proposal)
                 finish(proposal.id)
+            } catch is CancellationError {
+                finish(nil)
             } catch { model.issue = error.localizedDescription + " Check Runs before starting a new archive." }
         }
     }
@@ -308,6 +314,7 @@ struct ArchiveDetails: View {
         let env = run.plan.environment
         Section(run.title) {
             LabeledContent("Status", value: run.status)
+            if let date = run.checkedAt { LabeledContent("Last checked", value: date.formatted()) }
             if let reasons = run.waitingReasons, !reasons.isEmpty {
                 Text(reasons.joined(separator: "\n")).foregroundStyle(.secondary)
             }

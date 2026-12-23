@@ -266,7 +266,8 @@ struct ReleaseSigner {
         guard result.terminationStatus.isSuccess else { throw HostSettingsError("\(step) failed on the manager (\(result.terminationStatus)).") }
     }
 
-    func signTargets(_ product: Product, keychain: URL) async throws {
+    func signTargets(_ product: Product, keychain: URL,
+                     before: @MainActor @Sendable (ReleaseSigningStep) async throws -> Void) async throws {
         for target in product.targets {
             if try target.resourceValues(forKeys: [.isDirectoryKey]).isDirectory == true {
                 let bundle = Bundle(url: target)
@@ -275,6 +276,7 @@ struct ReleaseSigner {
                     throw HostSettingsError("Invalid executable in the release bundle.")
                 }
             }
+            try await before(.sign)
             try await ReleaseIdentity.codesign(target, selector: identity, keychain: keychain, image: product.isDiskImage, lease: lease)
             try await run("/usr/bin/codesign", ["--verify", "--strict", target.path], step: "Signature verification")
         }
@@ -289,7 +291,7 @@ struct ReleaseSigner {
         let app = product.url.pathExtension.lowercased() == "app"
         try await before(.sign)
         try await archive.withSigningKeychain(in: root) { keychain in
-            try await signTargets(product, keychain: keychain)
+            try await signTargets(product, keychain: keychain, before: before)
             await progress(.signed)
         }
 
@@ -313,6 +315,7 @@ struct ReleaseSigner {
         if image {
             // Stapling changes the bytes covered by Apple's submission digest.
             let log = root.appending(path: "notary-log.json")
+            try await before(.notarize)
             _ = try await notaryTool(["log", result.id.uuidString.lowercased(), log.path])
             try Self.verifyNotaryLog(Data(contentsOf: log, options: .mappedIfSafe), submissionID: result.id, image: submission)
         }

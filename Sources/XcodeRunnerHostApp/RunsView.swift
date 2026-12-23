@@ -811,6 +811,7 @@ final class RunBrowser {
 }
 
 struct RunsList: View {
+    @State private var cancellationIssue: String?
     let model: DashboardWindowModel
     let manager: ManagerSource
     let browser: RunBrowser
@@ -825,6 +826,33 @@ struct RunsList: View {
         List(selection: Binding(get: { visibleID }, set: { id in
             if let id { browser.selection = .run(id) }
         })) {
+            if let jobs = browser.report?.authorizations, !jobs.isEmpty {
+                Section("GitHub Authorization") {
+                    if let cancellationIssue { ErrorText(cancellationIssue) }
+                    ForEach(jobs) { job in
+                        VStack(alignment: .leading) {
+                            Text(job.operation).fontWeight(.medium)
+                            Text(job.state).foregroundStyle(.secondary)
+                            HStack {
+                                if let url = job.run { Link("Open GitHub Run", destination: url) }
+                                if job.canCancel {
+                                    Button("Cancel", role: .destructive) {
+                                        Task {
+                                            do {
+                                                switch manager {
+                                                case .local(let host): try host.keyJobs.cancel(job.id, from: manager.submitterID)
+                                                case .remote(let hosts, let host): _ = try await hosts.dashboardReply(.cancelKeyJob(job.id), from: host)
+                                                }
+                                                cancellationIssue = nil
+                                            } catch { cancellationIssue = error.localizedDescription }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             ForEach(history.pending, content: row)
             if history.inProgress.isEmpty {
                 ForEach(history.remaining, content: row)

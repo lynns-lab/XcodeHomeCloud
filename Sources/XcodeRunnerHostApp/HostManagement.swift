@@ -513,14 +513,20 @@ final class HostManagement {
                             return
                         }
                         try await settings.acceptArchive(job, next: next, reply: reply)
-                    case .releaseKeys(let request):
-                        guard role == .dashboard, let settings = await self.settings else {
-                            return try await reply(.refused("Only a dashboard can manage release keys."))
-                        }
-                        let answer: HostLinkReply
-                        do { answer = .releaseKeys(try await settings.manageReleaseKeys(request, from: pairing.id)) }
-                        catch { answer = .refused(error.localizedDescription) }
-                        try await reply(answer)
+                    case .releaseKeys:
+                        try await reply(.refused("Update XcodeHomeRunner to manage keys on this manager."))
+                    case .keyRequest(let id, let request):
+                        guard role == .dashboard, let settings = await self.settings else { return try await reply(.refused("Dashboard required.")) }
+                        try await reply(settings.keyJobs.reply(id, request: request, dashboard: pairing.id, on: settings))
+                    case .cancelPreparation(let id):
+                        guard role == .dashboard, let settings = await self.settings else { return try await reply(.refused("Dashboard required.")) }
+                        try await reply(settings.keyJobs.cancelPreparation(id, dashboard: pairing.id, on: settings))
+                    case .cancelKeyJob(let id):
+                        guard role == .dashboard, let settings = await self.settings else { return try await reply(.refused("Dashboard required.")) }
+                        do {
+                            try await settings.keyJobs.cancel(id, from: pairing.id)
+                            try await reply(.runs(settings.runReport(for: pairing.id)))
+                        } catch { try await reply(.refused(error.localizedDescription)) }
                     case .repositoryEntries(let request):
                         guard role == .dashboard, let settings = await self.settings else {
                             try await reply(.refused("You need dashboard access to edit repository settings."))
@@ -536,7 +542,13 @@ final class HostManagement {
                             return
                         }
                         let answer: HostLinkReply
-                        do { answer = .distribution(try await settings.distribution.answer(request, from: pairing.id, settings: settings)) }
+                        do {
+                            switch request {
+                            case .list, .output, .cancel:
+                                answer = .distribution(try await settings.distribution.answer(request, from: pairing.id, settings: settings))
+                            default: answer = .refused("Update XcodeHomeRunner before requesting distribution.")
+                            }
+                        }
                         catch { answer = .refused(error.localizedDescription) }
                         try await reply(answer)
                     case .audit(let request):
@@ -549,7 +561,7 @@ final class HostManagement {
                             try await reply(.refused("You need dashboard access to read run history."))
                             return
                         }
-                        try await reply(.runs(settings.runReport()))
+                        try await reply(.runs(settings.runReport(for: pairing.id)))
                     case .runners(let request):
                         guard role == .manager, let github = await self.settings?.github else {
                             try await reply(.refused(role == .manager

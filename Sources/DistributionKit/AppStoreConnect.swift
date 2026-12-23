@@ -52,21 +52,23 @@ struct StoreCredentials: Codable {
 
 package struct AppStoreConnect {
     let credentials: StoreCredentials
+    let target: SigningEnvironment
+    let operation: KeyGrant.Operation
     let session: URLSession
 
-    package init(_ env: SigningEnvironment, root: URL) throws {
-        guard let data = try StoreCredentials.store(for: env.id, root: root).read() else {
-            throw HostSettingsError("Register an App Store Connect key on the manager.")
+    let authorize: @MainActor @Sendable () async throws -> Void
+
+    func requireUpload(for environment: SigningEnvironment) throws {
+        guard operation == .upload, target == environment else {
+            throw HostSettingsError("Request upload permission for this TestFlight build.")
         }
-        credentials = try JSONDecoder().decode(StoreCredentials.self, from: data)
-        guard credentials.app == env.appID, credentials.key == env.keyID, credentials.issuer == UUID(uuidString: env.issuerID) else { throw HostSettingsError("The saved key does not match this app.") }
-        session = URLSession(configuration: .ephemeral)
     }
 
     private func get<T: Decodable>(_ path: String, _ parameters: [String: String] = [:]) async throws -> T {
         let url = URL(string: "https://api.appstoreconnect.apple.com/v1/")!.appending(path: path)
             .appending(queryItems: parameters.map { .init(name: $0.key, value: $0.value) })
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 30)
+        try await authorize()
         request.setValue(try "Bearer " + credentials.token(), forHTTPHeaderField: "Authorization")
         let (data, response) = try await session.data(for: request)
         guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
@@ -89,6 +91,7 @@ package struct AppStoreConnect {
     }
 
     package func latest(_ env: SigningEnvironment) async throws -> Int {
+        guard env == target else { throw HostSettingsError("Request access to this TestFlight app.") }
         struct App: Decodable {
             struct Entry: Decodable {
                 struct Attributes: Decodable { let bundleId: String }
@@ -116,6 +119,11 @@ package struct AppStoreConnect {
     }
 
     package func status(_ plan: ArchivePlan) async throws -> TestFlightStatus? {
+        let environment = plan.environment
+        guard environment.id == target.id, environment.appID == target.appID,
+              environment.revision == target.revision, environment.apiKey == target.apiKey else {
+            throw HostSettingsError("Request access to this TestFlight app.")
+        }
         struct Details: Decodable {
             struct Entry: Decodable {
                 struct Attributes: Decodable { let internalBuildState: String? }
@@ -137,5 +145,22 @@ package struct AppStoreConnect {
             beta = detail.data?.attributes.internalBuildState
         }
         return TestFlightStatus(id: build.id, processing: build.attributes.processingState, beta: beta)
+    }
+}
+
+extension ReleaseKeychain {
+    package func store(for env: SigningEnvironment, access: KeyAccess,
+                       authorize: @escaping @MainActor @Sendable () async throws -> Void) async throws -> AppStoreConnect {
+        try await authorize()
+        guard let issuer = UUID(uuidString: env.issuerID), let user = access.grant.user,
+              [.read, .upload].contains(access.grant.operation),
+              try self.access(env, upload: access.grant.operation == .upload,
+                              repository: access.grant.repository, actor: user.id, workflowBranch: access.grant.branch) == access,
+              let first = access.keys.first, let raw = try (registry().entries + localKeys()).first(where: { $0.key == first })?.privateKey
+        else { throw HostSettingsError("App Store Connect permissions changed.") }
+        let pem = try P256.Signing.PrivateKey(rawRepresentation: raw).pemRepresentation
+        let credentials = StoreCredentials(app: env.appID, key: env.keyID, issuer: issuer, pem: Data(pem.utf8))
+        return AppStoreConnect(credentials: credentials, target: env, operation: access.grant.operation,
+                               session: URLSession(configuration: .ephemeral), authorize: authorize)
     }
 }

@@ -1,0 +1,301 @@
+import CryptoKit
+import Foundation
+import SecretsManagerKit
+import Security
+import XcodeRunnerHostProtocol
+
+package struct KeyGrant: Codable, Equatable, Identifiable, Sendable {
+    package enum Operation: String, Codable, Sendable {
+        case sign = "Sign Release"
+        case notarize = "Notarize Release"
+        case read = "View TestFlight Builds"
+        case upload = "Upload to TestFlight"
+        case export = "Sign for TestFlight"
+        case test = "Test Signing"
+        case secret = "GitHub Actions"
+        case privateRun = "Private XcodeHomeRunner Runs"
+
+        package var workflow: String {
+            switch self {
+            case .read: "testflight-read"
+            case .upload, .export: "testflight-upload"
+            case .test: "test-signing"
+            case .sign, .notarize, .secret: "release"
+            case .privateRun: ""
+            }
+        }
+    }
+
+    package let id: UUID
+    package let operation: Operation
+    package let repository: GitHubRepository
+    package var team: String?
+    package let app: String?
+    package let bundle: String?
+    package let source: String?
+    package var workflow: String
+    package var environment: String
+    package var branch: String
+    package var user: SigningUser?
+    package var alias: String?
+
+    package init(_ operation: Operation, repository: GitHubRepository, target: SigningEnvironment? = nil) {
+        id = UUID()
+        self.operation = operation
+        self.repository = repository
+        team = target?.teamID
+        app = target?.appID
+        bundle = target?.bundleID
+        source = target?.branch
+        workflow = operation.workflow + ".yml"
+        environment = operation == .sign || operation == .notarize ? "release-signing" : operation.workflow
+        branch = operation == .sign || operation == .notarize ? "Default branch or release tag" : "main"
+    }
+
+    func validate(for key: ReleaseKey) throws {
+        switch (key.kind, operation) {
+        case (.notarization, .read), (.notarization, .upload), (.distribution, .export):
+            guard repository.allowsNativeRunner, team != nil, app != nil, bundle != nil, source != nil else {
+                throw HostSettingsError("Select a private app and release branch.")
+            }
+        case (.developerID, .sign), (.notarization, .notarize):
+            guard team != nil, workflow == "release.yml", environment == "release-signing",
+                  branch == "Default branch or release tag" else { throw HostSettingsError("Choose a release team.") }
+        case (.developerID, .test): break
+        case (.shared, .privateRun), (.shared, .secret):
+            guard let alias, try RepositoryEnvironmentRequest.executionName(alias) == alias,
+                  operation != .privateRun || repository.allowsNativeRunner else {
+                throw HostSettingsError("Choose a valid secret name and execution environment.")
+            }
+            if operation == .privateRun { return }
+        default: throw HostSettingsError("This key cannot perform the requested operation.")
+        }
+        guard !branch.isEmpty, !environment.isEmpty, !workflow.contains("/"),
+              workflow.hasSuffix(".yml") || workflow.hasSuffix(".yaml") else {
+            throw HostSettingsError("Specify the workflow filename, branch and GitHub Environment.")
+        }
+    }
+
+    package func matches(_ target: SigningEnvironment) -> Bool {
+        repository.id == target.id && repository.fullName == target.repository && app == target.appID
+            && team == target.teamID && bundle == target.bundleID && source?.utf8.elementsEqual(target.branch.utf8) == true
+    }
+
+    func sameJob(as other: Self) -> Bool {
+        repository == other.repository && user?.id == other.user?.id && workflow.utf8.elementsEqual(other.workflow.utf8)
+            && environment.utf8.elementsEqual(other.environment.utf8) && branch.utf8.elementsEqual(other.branch.utf8)
+    }
+}
+
+/// Captured before dispatch. Any edit or removal invalidates the entire request.
+package struct KeyAccess: Equatable, Sendable {
+    package init(key: ReleaseKey, test: KeyGrant) {
+        self.keys = [key]
+        self.grant = test
+    }
+
+    init(keys: [ReleaseKey], grant: KeyGrant) {
+        self.keys = keys
+        self.grant = grant
+    }
+
+    package let keys: [ReleaseKey]
+    package let grant: KeyGrant
+    package static func permissions(_ operation: KeyGrant.Operation, for environment: SigningEnvironment,
+                                    repository: GitHubRepository, actor: Int?, keys: [ReleaseKey],
+                                    workflowBranch: String?) -> [KeyAccess] {
+        guard let actor, let key = keys.first(where: {
+            $0.id == (operation == .export ? environment.distributionIdentity : environment.apiKey)
+        }) else { return [] }
+        switch (operation, key.kind) {
+        case (.read, .notarization(let id, let issuer)), (.upload, .notarization(let id, let issuer)):
+            guard id == environment.keyID, issuer == UUID(uuidString: environment.issuerID) else { return [] }
+        case (.export, .distribution(let fingerprint)):
+            guard fingerprint == environment.fingerprint else { return [] }
+        default: return []
+        }
+        return key.permissions.compactMap { grant in
+            guard grant.operation == operation, grant.matches(environment), grant.repository == repository,
+                  grant.user?.id == actor, workflowBranch?.utf8.elementsEqual(grant.branch.utf8) != false else { return nil }
+            return KeyAccess(keys: [key], grant: grant)
+        }
+    }
+
+    package static func testFlight(_ environment: SigningEnvironment, upload: Bool, repository: GitHubRepository,
+                                   actor: Int?, keys: [ReleaseKey], workflowBranch: String?) -> KeyAccess? {
+        func candidates(_ operation: KeyGrant.Operation) -> [KeyAccess] {
+            permissions(operation, for: environment, repository: repository, actor: actor,
+                        keys: keys, workflowBranch: workflowBranch)
+        }
+        if !upload { return candidates(.read).first }
+        let identities = candidates(.export)
+        for api in candidates(.upload) {
+            if let identity = identities.first(where: { api.grant.sameJob(as: $0.grant) }) {
+                return KeyAccess(keys: api.keys + identity.keys, grant: api.grant)
+            }
+        }
+        return nil
+    }
+
+    package var policy: AutomaticSigning {
+        AutomaticSigning(teamID: grant.team ?? "", users: [grant.user].compactMap { $0 })
+    }
+}
+
+package struct AllowedMac: Codable, Identifiable, Sendable {
+    package let id: UUID
+    package let name: String
+    package let fingerprint: Data
+
+    package init(id: UUID, name: String, key: Data) {
+        self.id = id
+        self.name = name
+        fingerprint = Data(SHA256.hash(data: key))
+    }
+}
+
+extension ReleaseKeychain {
+    func localKeys() throws -> [Entry] {
+        guard let data = try localStore?.read() else { return [] }
+        return try JSONDecoder().decode([Entry].self, from: data)
+    }
+
+    func saveLocal(_ entries: [Entry]) throws {
+        guard let localStore else { throw HostSettingsError("Local Manager Keychain is unavailable.") }
+        let data = try JSONEncoder().encode(entries)
+        try localStore.write(data)
+        generation = UUID()
+        guard try localStore.read() == data else { throw HostSettingsError("Could not verify local keys. Refresh and retry.") }
+    }
+
+    private func allEntries() throws -> [Entry] { try registry().entries + localKeys() }
+
+    // Legacy TestFlight keys stay local, including when the release registry syncs with iCloud.
+    package func register(_ proposed: SigningEnvironment, update: SigningUpdate) throws -> SigningEnvironment {
+        var entry = proposed
+        let existing = try allEntries()
+        var additions: [Entry] = []
+        func register(_ kind: ReleaseKey.Kind, secret: Data?, label: String) throws -> UUID {
+            if let match = existing.first(where: { $0.key.kind == kind }) {
+                guard match.privateKey == secret else {
+                    throw HostSettingsError("The key ID matches a different private key. Review Apple Services.")
+                }
+                return match.key.id
+            }
+            if let secret, existing.contains(where: { $0.key.kind != .shared && $0.privateKey == secret }) {
+                throw HostSettingsError("This private key has different identifiers in Apple Services.")
+            }
+            var name = label
+            if existing.contains(where: { $0.key.name == name }) { name += " · " + entry.repository }
+            var key = ReleaseKey(id: UUID(), revision: UUID(), name: name, kind: kind)
+            key.localOnly = true
+            additions.append(Entry(key: key, privateKey: secret))
+            return key.id
+        }
+        if let pem = update.apiKey, let issuer = UUID(uuidString: entry.issuerID) {
+            let secret = try P256.Signing.PrivateKey(pemRepresentation: String(decoding: pem, as: UTF8.self))
+            entry.apiKey = try register(.notarization(keyID: entry.keyID, issuerID: issuer),
+                                        secret: secret.rawRepresentation, label: "App Store Connect · " + entry.keyID)
+        }
+        if entry.distributionIdentity == nil || update.certificate != nil {
+            entry.distributionIdentity = try register(.distribution(fingerprint: entry.fingerprint),
+                secret: nil, label: "Apple Distribution · " + entry.fingerprint.suffix(10))
+        }
+        _ = try Self.selected(entry, in: existing + additions, signing: true)
+        guard try distributionIdentities().contains(entry.fingerprint) else {
+            throw HostSettingsError("Install the matching Apple Distribution identity on the manager and retry.")
+        }
+        if !additions.isEmpty { try saveLocal(localKeys() + additions) }
+        return entry
+    }
+
+    func migrate(_ environment: SigningEnvironment, data: Data?) throws -> SigningEnvironment {
+        var update = SigningUpdate()
+        if environment.apiKey == nil {
+            guard let data else { throw HostSettingsError("Register the missing App Store Connect key.") }
+            let old = try JSONDecoder().decode(StoreCredentials.self, from: data)
+            guard old.app == environment.appID, old.key == environment.keyID, old.issuer == UUID(uuidString: environment.issuerID)
+            else { throw HostSettingsError("Check the original app and App Store Connect key IDs.") }
+            update.apiKey = old.pem
+        }
+        return try register(environment, update: update)
+    }
+
+    func cleanUpLegacyKey(_ id: Int, digest: Data, ledger file: URL, store: any SecretStore) throws {
+        guard let bytes = try store.read() else { return }
+        guard Data(SHA256.hash(data: bytes)) == digest else {
+            throw HostSettingsError("A different legacy key is present. Stop the older manager and review this repository.")
+        }
+        let persisted = try JSONDecoder().decode(DistributionLedger.self, from: Data(contentsOf: file))
+        let old = try JSONDecoder().decode(StoreCredentials.self, from: bytes)
+        let secret = try P256.Signing.PrivateKey(pemRepresentation: String(decoding: old.pem, as: UTF8.self))
+        guard persisted.migratedCredentials?[id] == digest,
+              let env = persisted.environments.first(where: { $0.id == id }),
+              env.appID == old.app, env.keyID == old.key, UUID(uuidString: env.issuerID) == old.issuer,
+              try Self.selected(env, in: allEntries(), signing: false).first?.privateKey == secret.rawRepresentation else {
+            throw HostSettingsError("The migrated key changed. Review the original key in TestFlight.")
+        }
+        try store.remove()
+    }
+
+    private static func selected(_ env: SigningEnvironment, in entries: [Entry], signing: Bool) throws -> [Entry] {
+        guard let api = entries.first(where: { $0.key.id == env.apiKey }),
+              case .notarization(let id, let issuer) = api.key.kind, id == env.keyID,
+              issuer == UUID(uuidString: env.issuerID), api.privateKey != nil else {
+            throw HostSettingsError("Select the App Store Connect API key again in TestFlight.")
+        }
+        guard signing else { return [api] }
+        guard let identity = entries.first(where: { $0.key.id == env.distributionIdentity }),
+              identity.key.kind == .distribution(fingerprint: env.fingerprint) else {
+            throw HostSettingsError("Select the Apple Distribution identity and matching profiles again.")
+        }
+        return [api, identity]
+    }
+
+    package func access(_ environment: SigningEnvironment, upload: Bool, repository: GitHubRepository,
+                        actor: Int, workflowBranch: String? = nil) throws -> KeyAccess {
+        let selected = try Self.selected(environment, in: allEntries(), signing: upload)
+        if upload, try !distributionIdentities().contains(environment.fingerprint) {
+            throw HostSettingsError("The selected Apple Distribution identity is no longer installed.")
+        }
+        if let access = KeyAccess.testFlight(environment, upload: upload, repository: repository,
+                                              actor: actor, keys: selected.map(\.key), workflowBranch: workflowBranch) { return access }
+        throw HostSettingsError(upload
+            ? "Allow Upload to TestFlight and Sign for TestFlight for the same GitHub job and account."
+            : "Allow View TestFlight Builds for this app and the connected GitHub account in Apple Services.")
+    }
+
+    package func shared(_ repository: GitHubRepository, alias: String) throws -> [KeyAccess] {
+        try allEntries().filter { $0.key.kind == .shared }.flatMap { entry in
+            entry.key.permissions.filter { $0.operation == .secret && $0.repository == repository && $0.alias == alias }
+                .map { KeyAccess(keys: [entry.key], grant: $0) }
+        }
+    }
+
+    package func value(for access: KeyAccess) throws -> Data {
+        guard access.grant.operation == .secret, let entry = try allEntries().first(where: { [$0.key] == access.keys }),
+              entry.key.kind == .shared, entry.key.permissions.contains(access.grant), let value = entry.privateKey else {
+            throw HostSettingsError("Shared secret access changed.")
+        }
+        return value
+    }
+
+    package func addingSecrets(to values: RepositoryValues, for repository: GitHubRepository) throws -> RepositoryValues {
+        var result = values
+        guard repository.allowsNativeRunner else { return result }
+        for entry in try localKeys() where entry.key.kind == .shared {
+            for grant in entry.key.permissions where grant.repository == repository && grant.operation == .privateRun {
+                guard let name = grant.alias, let bytes = entry.privateKey, let value = String(data: bytes, encoding: .utf8),
+                      result.secrets[name] == nil, result.variables[name] == nil else {
+                    throw HostSettingsError("Check for missing or duplicate shared secrets in Manager Keychain.")
+                }
+                result.secrets[name] = value
+            }
+        }
+        if result.secrets.count != values.secrets.count {
+            // Do not issue secrets when the administrator cannot revoke them.
+            _ = try registry()
+        }
+        return result
+    }
+}

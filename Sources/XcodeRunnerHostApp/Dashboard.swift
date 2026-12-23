@@ -1222,11 +1222,11 @@ final class DashboardSplitViewController: PaneSplitViewController, NavigationSta
     private func updateEnvironmentTools(_ pane: OverviewModel?) {
         let environment = pane?.selectedRepositoryEnvironment
         let connected = pane?.connection == nil
-        storage.isHidden = environment == nil
-        entries.isHidden = environment == nil
+        storage.isHidden = environment?.section != .entries
+        entries.isHidden = environment?.section != .entries
         signing.isHidden = environment?.repository.allowsNativeRunner != true
         signing.isEnabled = connected
-        addEntry.isHidden = pane?.showsSave != true && environment == nil
+        addEntry.isHidden = environment.map { $0.section != .entries } ?? (pane?.showsSave != true)
         storage.isEnabled = connected
         entries.isEnabled = connected
         if let environment {
@@ -1276,7 +1276,7 @@ final class DashboardSplitViewController: PaneSplitViewController, NavigationSta
     @objc private func addEnvironmentEntry() { environmentPane?.addEnvironmentEntry() }
     @objc private func showSigning() {
         guard let pane = environmentPane else { return }
-        pane.selectedRepositoryEnvironment?.signing = SigningModel(pane)
+        pane.selectedRepositoryEnvironment?.section = .testFlight
     }
 
     override var navigationItems: [NSToolbarItem] { [back, forward] }

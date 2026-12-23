@@ -5,6 +5,8 @@ import Virtualization
 import XcodeRunnerHostProtocol
 
 package struct SigningFrame: Codable, Sendable {
+    package var authorization: UUID?
+    package var secret: String?
     package var team: String?
     package var digest: String?
     package var challenge: String?

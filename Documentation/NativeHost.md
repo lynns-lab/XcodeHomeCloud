@@ -119,11 +119,17 @@ On the manager or an approved dashboard, click **Add Key…**. Give the key a na
 - **Manager Keychain** lists Developer ID Application identities already on the manager. Use the fingerprint to distinguish certificates with the same name.
 - **Developer ID on This Mac** lets an approved dashboard send a selected identity to the manager over its paired connection. You do not need to export a file. macOS may ask you to allow access to the private key.
 - **Developer ID Application (.p12)** installs a signing identity on the manager. Select the file and enter its password.
-- **App Store Connect (.p8)** saves a team API key for notarization. Select the private key file, then enter the issuer ID and key ID.
+- **Apple Distribution (.p12)** installs a TestFlight signing identity on the manager.
+- **App Store Connect (.p8)** registers one team API key for notarization, TestFlight, or both. Select the private key file and enter the issuer ID and key ID.
+- **Shared Secret** stores a token or UTF-8 file locally on the manager. Jobs receive the value. Use the dedicated Apple key types for signing and distribution.
 
-New keys have no repository permissions. Select a key and check the saved private or public repositories under **Allowed Repositories**. Each change takes effect in the registry immediately. To see the keys assigned to a repository, select the repository and expand **Manager Keychain**. You can revoke a permission even after the repository leaves the selection.
+New keys start without permissions. **Configured In** shows which settings reference the key. Under **Permissions**, choose **Add Permission…**, a repository, an operation and a GitHub account. The manager resolves the account to its numeric ID. Each permission applies to one operation under the specified workflow, branch and environment. You can revoke it even if the repository leaves the selection.
 
-Use **Edit Key…** to replace a key for all its repositories. **Remove Key…** clears its permissions and deletes a saved notarization key. Signing identities stay installed because other apps may use them. Keep the original .p8 safe until you verify recovery.
+A shared secret uses the name you give it in each repository. Grant **GitHub Actions** for a push or manual dispatch on the selected branch. Give the job `id-token: write` and the selected GitHub Environment. Run `"$XCODE_RUNNER_HOST_ROOT/bin/xcode-runner" host shared-secret DEPLOY_TOKEN --output "$RUNNER_TEMP/token"` in the job. The command creates a new file accessible only to the current user. Remove the file when finished. Avoid printing or uploading it. In public VMs, use `/Applications/XcodeHomeRunner.app/Contents/Helpers/xcode-runner` from an updated VM template.
+
+Choose **Private XcodeHomeRunner Runs** only if you trust private jobs that use this repository’s environment to receive the secret without OIDC. The manager keeps shared secrets, TestFlight imports and Apple Distribution references local.
+
+Use **Edit Key…** to replace a key for all its repositories. After replacing an App Store Connect key or distribution certificate, open each app under **TestFlight → Edit Signing…**, review the updated IDs and save. For a new certificate, select matching provisioning profiles for every bundle. **Remove Key…** clears its permissions and deletes the stored key material. Signing identities stay installed because other apps may use them. Keep the original .p8 safe until you verify recovery.
 
 The manager returns only key details and permissions. Registration leaves GitHub secrets, release workflows and TestFlight settings unchanged.
 
@@ -138,7 +144,7 @@ Changes and removals sync to other devices using the same Apple Account. Deliver
 To restore after a clean install:
 
 1. Stop the old manager, if available. Start the service on the replacement manager, sign in to the same Apple Account and turn on iCloud Keychain.
-2. Open **iCloud Keychain…** on the replacement manager. Refresh, expand the previous manager's entry and check the date, keys and grants. Choose **Restore on This Mac**. This installs the identities in the login keychain for certificate selection and tests automatic signing with temporary keychains. Other Macs do not install keys automatically.
+2. Open **iCloud Keychain…** on the replacement manager. Refresh, expand the previous manager's entry and check the date, keys and grants. Choose **Restore on This Mac**. This installs the identities in the login keychain and preserves the selected certificate. Run a signing test separately if needed. Other Macs do not install keys automatically.
 3. Reconnect GitHub and select the matching repositories. Review the restored grants before running a release. Pair dashboards again as needed and approve each one under **Key Administrators**.
 
 If the previous registry has not arrived, check your Apple Account and refresh. To start over, choose the option shown on this Mac. You can still restore a registry that arrives later while the new registry is empty.
@@ -150,9 +156,9 @@ Restoring changes which manager owns the registry. The previous manager loses ac
 
 ### Automatically sign and notarize macOS releases
 
-1. Install an exportable Developer ID Application identity with its private key and the matching [Apple intermediate certificate](https://www.apple.com/certificateauthority/) on the manager. You can use an existing identity without registering it separately.
-2. Select the team's **App Store Connect** notarization key. Under **Automatic Signing**, enable the matching team. Setup selects the valid identity with the latest expiration date and tests access with a local codesign dry run. Allow the export on the manager if asked. For existing installations and certificate renewals, use **Prepare and Test Signing** to repeat setup without clearing grants. This test does not contact the notary service.
-3. Under **Allowed GitHub Accounts**, enter each person's username. The manager looks up their GitHub ID. Under **Allowed Repositories**, check each repository that those people can release. All selected accounts can sign for all selected repositories. An empty list denies access. Disabling automatic signing clears the accounts.
+1. Install an exportable Developer ID Application identity with its private key and the matching [Apple intermediate certificate](https://www.apple.com/certificateauthority/) on the manager. Register it under **Manager Keychain → Signing Identities** if it is not listed yet.
+2. In **Apple Services**, select the team's API key and choose the registered Developer ID under **Automatic Signing**. Allow export if macOS prompts. Select the replacement explicitly after renewal.
+3. In **Permissions**, grant **Sign Release** on the identity and **Notarize Release** on the API key for the same repository and accounts. To sign the manager's fixed test sample, grant **Test Signing** and install [test-signing.yml](Workflows/test-signing.yml). The GitHub App and connected account need [Actions write access](https://docs.github.com/en/rest/actions/workflows#create-a-workflow-dispatch-event) to dispatch signing tests. For a public repository use `xcode-runnerkit-public` and the VM CLI path above. A key administrator can explicitly allow local sample tests on a Developer ID identity.
 4. Give the manager’s GitHub App [Actions read access](https://docs.github.com/en/rest/actions/workflow-jobs#list-jobs-for-a-workflow-run-attempt) on selected repositories and [Contents read access](https://docs.github.com/en/rest/commits/commits#compare-two-commits) for tag releases. Protect the default branch and the **release-signing** environment. Review who can change the workflow, inputs, dependencies and artifacts. Restrict deployment branches and tags, and require approval for releases. Grant `id-token: write` only to the signing job in `.github/workflows/release.yml`. Run it on a private native runner or a public XcodeHomeCloud VM. Use a manual dispatch on the default branch or push a tag at a commit in that branch’s history.
 5. Make [sign-release.swift](../Scripts/sign-release.swift) from a reviewed XcodeHomeCloud revision available to the job. Run it after building the product. Pass the team ID, product path, a new output path and any nested signing targets relative to the product.
 
@@ -170,24 +176,37 @@ The manager reuses the identity stored in iCloud Keychain. With local storage, i
 
 These checks govern the signing service. Native jobs under the manager’s macOS account can use installed signing identities independently of the service. Run only trusted native jobs on that Mac and keep its public VM limit at zero.
 
+### Upgrade an existing manager
+
+Stop older managers and update the app, dashboards and runners together. Update [sign-release.swift](../Scripts/sign-release.swift) in each release workflow. Custom clients must answer a new OIDC challenge if the previous token is about to expire during a long signing or notarization job.
+
+Open Manager Keychain on the active manager. Existing automatic signing registrations keep their prepared certificate fingerprint. An unregistered prepared certificate becomes a signing identity. When a registered identity has narrower repository access, review the missing permissions on both keys. A missing certificate needs setup. Restoring a keychain never runs a signing test.
+
+The manager matches existing TestFlight registrations by issuer, key ID and key material. It retains signing profiles, build history, archives and unconfirmed uploads. It removes the old local credential only after reading back the matching key and saved configuration. If cleanup fails, the manager shows a warning and retries. If the original key is unavailable, or the ID belongs to different material, review the affected repository and select the correct key. Migrating a key grants no TestFlight access. Complete the GitHub setup below before your next release. Keep the old manager stopped. GitHub secrets are independent copies. Register the original files and retire any workflow access to the old copies after verifying the new setup.
+
 ## Archive a private iOS app for TestFlight
 
-Update XcodeHomeRunner on the dashboard, manager and private runners. The GitHub App needs **Contents: Read** on the selected private repository. Give at least one private runner an iOS slot under **Simulator jobs**. Public VM slots never take archive requests. Use compatible Xcode versions on the runner and the manager.
+Update XcodeHomeRunner on the dashboard, manager and private runners. The GitHub App and connected user need **Contents** read and **Actions** write access on the selected private repository. Give at least one private runner an iOS slot under **Simulator jobs**. Public VM slots never take archive requests. Use compatible Xcode versions on the runner and the manager.
+
+### Set up authorization
+
+Copy [testflight-read.yml](Workflows/testflight-read.yml) and [testflight-upload.yml](Workflows/testflight-upload.yml) to `.github/workflows` on the protected default branch of the app repository. Each job uses a private runner without checking out the app. It answers a one-time GitHub OIDC challenge. The manager checks the dispatch receipt, workflow, commit, actor, original attempt and live runner before using either key.
+
+Create the **testflight-read** and **testflight-upload** GitHub Environments and restrict them to the default branch. To require a human decision before distribution, configure required reviewers on **testflight-upload**. Leave reads unattended for automatic status checks. OIDC verifies a job. GitHub enforces the environment’s approval rules separately.
 
 ### Set up signing
 
-1. Save the repository under **Repositories → Private**. In **Environments**, select the repository, click **Signing & TestFlight…** in the toolbar and choose **Set Up Signing…**. You can do this from a paired dashboard or on the manager.
+1. Save the repository under **Repositories → Private**. In **Environments**, select the repository, open **TestFlight** and choose **Set Up Signing…**. Use the manager or a dashboard approved as a Key Administrator.
 2. Enter a trusted branch, the path to the project or workspace from the repository root, the shared scheme and the marketing version. The scheme must archive an iOS app in Release. Leave the build number blank to allocate the next integer. The app and its extensions must use the supplied `CURRENT_PROJECT_VERSION`.
 3. Enter the team ID and bundle ID. Choose the Apple Distribution identity and private key in a password-protected .p12 and select the App Store provisioning profiles for all bundles together. Replacing a certificate requires matching profiles.
-4. Enter the numeric Apple ID from App Store Connect, the team API key ID and issuer ID. Select the .p8 and save. The key needs permission to read build status and upload the app.
+4. Enter the numeric Apple ID and select a registered App Store Connect key, or import the .p8 with its issuer and key IDs. Select **Allowed Macs** and save. After pairing a dashboard again, approve its new pairing.
+5. Grant **View TestFlight Builds** on the API key to the manager's connected GitHub account for the read workflow. For uploads, grant **Upload to TestFlight** on that key and **Sign for TestFlight** on the Apple Distribution identity to the same account for the upload workflow. Select the app's repository and the default workflow branch on each grant.
 
-The paired connection carries replacements to the manager. That Mac installs the signing identity in the login Keychain and the profiles in Xcode’s provisioning profile directory. It stores the API key in a separate Keychain item per repository. The first signing operation can prompt for Keychain access on that Mac. Removing an environment deletes its API key from the Keychain. It leaves the installed signing identities and profiles in place because other apps may use them.
-
-Every paired dashboard and managed native runner can change the configuration and submit releases. Pair only Macs you trust with these permissions. Treat all native jobs on the manager and its runners as trusted. A process running as the same macOS user can access that user’s files and may be able to use installed signing identities. Repository settings select a key for a build and do not isolate processes running under the same user.
+Removing the distribution settings leaves the registered keys and installed profiles available to other apps. Treat all native jobs on the manager and its runners as trusted. A process running as the same macOS user can access that user’s files and may be able to use installed signing identities. Repository settings select a key for a build and do not isolate processes running under the same user.
 
 ### Archive and upload
 
-Choose **Runs → + → Archive**, select the repository and review the branch, commit, team and build number. The manager downloads the pinned GitHub source archive. Local edits, Git history and submodule contents are absent. The selected private runner must be able to resolve the app’s dependencies.
+Choose **Runs → + → Archive**, select the repository, choose **Get Build Number** and review the branch, commit, team and build number. Starting the archive checks the number again. Follow pending authorizations in **Runs**. Each upload and each batch of status checks requests fresh authorization. The manager downloads the pinned GitHub source archive. Local edits, Git history and submodule contents are absent. The selected private runner must be able to resolve the app’s dependencies.
 
 On a dashboard, open the run in **Runs**. On the manager, select the repository in **Environments**, click **Signing & TestFlight…** in the toolbar and open the run under **Archives**. **Waiting for a runner** changes to **Archiving** when a runner accepts the job. The details show which Mac took it. Choose **Cancel Archive** while waiting or building. During **Preparing upload**, choose **Cancel Upload** to keep the archive for a later retry. Once **Uploading** appears, you can no longer cancel.
 

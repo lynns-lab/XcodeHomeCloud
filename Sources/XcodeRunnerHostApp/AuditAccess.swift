@@ -110,7 +110,13 @@ extension PairedMacs {
 extension ReleaseKeyRequest {
     func auditFields() -> (event: String, key: UUID?, repository: Int?, fields: [String: String])? {
         switch self {
-        case .list, .identities: nil
+        case .list, .testFlight, .identities: nil
+        case .pin(let key, _, let identity): ("keys.selectIdentity", key, nil, ["identity": identity.uuidString])
+        case .test(let key, _, let grant): ("keys.test", key, grant?.repository.id, ["grant": grant?.id.uuidString ?? "local"])
+        case .localTest(let key, _, let allow): ("keys.allowLocalTest", key, nil, ["allow": String(allow)])
+        case .grant(let key, _, let grant, _):
+            ("keys.grant", key, grant.repository.id, ["operation": grant.operation.rawValue, "grant": grant.id.uuidString])
+        case .revoke(let key, _, let grant): ("keys.revoke", key, nil, ["grant": grant.uuidString])
         case .add: ("keys.add", nil, nil, [:])
         case .edit(let key, _, _, let replacement): (replacement == nil ? "keys.rename" : "keys.replace", key, nil, [:])
         case .remove(let key, _): ("keys.remove", key, nil, [:])
@@ -126,13 +132,17 @@ extension ReleaseKeyRequest {
 extension ReleaseKey {
     var auditFields: [String: String] {
         var fields = ["keyID": id.uuidString, "revision": revision.uuidString,
-                      "repositories": repositories.map { String($0.id) }.sorted().joined(separator: ","),
-                      "users": (signing?.users ?? []).map { String($0.id) }.sorted().joined(separator: ",")]
+                      "repositories": Set(permissions.map { String($0.repository.id) }).sorted().joined(separator: ","),
+                      "users": Set(permissions.compactMap { $0.user.map { String($0.id) } }).sorted().joined(separator: ",")]
         fields["teamID"] = signing?.teamID
         switch kind {
         case .developerID(let identity):
             fields["type"] = "developerID"
             fields["fingerprint"] = identity.id
+        case .shared: fields["type"] = "shared"
+        case .distribution(let fingerprint):
+            fields["type"] = "distribution"
+            fields["fingerprint"] = fingerprint
         case .notarization: fields["type"] = "notarization"
         }
         return fields
