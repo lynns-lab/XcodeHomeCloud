@@ -690,6 +690,27 @@ struct GitHubClientTests {
         #expect(AuditTrace(events: rerun.events.reversed(), gaps: []).summary.outcome == "running")
         let earlier = try await trace(.init(githubRunID: "308"))
         #expect(earlier.events.contains { $0.event == "dispatch.jobCompleted" })
+        var partial = orphan
+        partial.details["runnerID"] = "42"
+        partial.operationID = UUID().uuidString
+        var resumed = completion
+        resumed.details["runnerID"] = "42"
+        resumed.details["attempt"] = "2"
+        var old = completion
+        old.operationID = UUID().uuidString
+        old.details["attempt"] = "1"
+        old.details["runnerID"] = "35"
+        #expect(AuditTrace(events: [old, partial, resumed], gaps: []).summary.outcome == "completed")
+        old.details["runnerID"] = nil
+        resumed.details["runnerID"] = nil
+        resumed.event = "dispatch.jobStarted"
+        resumed.outcome = "running"
+        #expect(AuditTrace(events: [old, partial, resumed], gaps: []).summary.outcome == "running")
+        var last = resumed
+        last.event = "dispatch.jobCompleted"
+        last.operationID = UUID().uuidString
+        last.details["runnerID"] = "42"
+        #expect(AuditTrace(events: [old, resumed, last], gaps: []).summary.outcome == "completed")
         #expect(result.events.contains { $0.event == "dispatch.reserved" })
         #expect(try await trace(.init(githubRunID: "302", githubAttempt: 1)).events.isEmpty)
     }

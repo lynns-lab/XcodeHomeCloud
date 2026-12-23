@@ -261,7 +261,9 @@ private actor AuditStore {
                     func compatible(_ candidates: [AuditEvent]) throws -> AuditEvent? {
                         for candidate in candidates where candidate.occurredAt >= cutoff {
                             guard checked.insert(candidate.operationID).inserted else { continue }
-                            let linked = try AuditEvent.where { $0.operationID.eq(candidate.operationID) }.fetchAll(db)
+                            let linked = try AuditEvent.where {
+                                $0.operationID.eq(candidate.operationID) && $0.occurredAt.gte(cutoff)
+                            }.fetchAll(db)
                             let reports = linked.filter {
                                 ["dispatch.jobStarted", "dispatch.jobCompleted", "dispatch.actionsJob"].contains($0.event)
                             }

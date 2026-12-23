@@ -101,12 +101,34 @@ struct AuditTrace: Encodable {
             else { job = group.first?.operationID ?? "" }
             return (job, field("runnerID"), field("dispatchID"), field("githubRunID"), field("attempt"))
         }
-        let matches = Dictionary(grouping: identities.values, by: \.job).mapValues { group in
+        // Each JIT registration serves one job, even if the queue reuses a request ID
+        // on another attempt. A report without a runner needs an unambiguous match.
+        let byRunner = Dictionary(grouping: identities.values.filter { $0.runner != nil }, by: { $0.runner })
+        let grouped = Dictionary(grouping: identities.values, by: \.job)
+        let matches = grouped.mapValues { group in
             (runners: Set(group.compactMap(\.runner)), dispatches: Set(group.compactMap(\.dispatch)),
              runs: Set(group.compactMap(\.run)), attempts: Set(group.compactMap(\.attempt)))
         }
         let jobs = Dictionary(grouping: reports) { event -> String in
             guard let key = identities[event.operationID], let known = matches[key.job] else { return event.operationID }
+            let inferred: String?
+            if key.runner == nil {
+                let candidates = grouped[key.job, default: []].filter { peer in
+                    if known.attempts.count > 1 && peer.attempt != key.attempt { return false }
+                    if known.runs.count > 1 && peer.run != key.run { return false }
+                    if known.dispatches.count > 1 && peer.dispatch != key.dispatch { return false }
+                    return true
+                }
+                let runners = Set(candidates.compactMap(\.runner))
+                inferred = runners.count == 1 ? runners.first : nil
+            } else { inferred = nil }
+            if let runner = key.runner ?? inferred,
+               let peers = byRunner[runner], peers.allSatisfy({ peer in
+                   (peer.run == nil || key.run == nil || peer.run == key.run) &&
+                   (peer.attempt == nil || key.attempt == nil || peer.attempt == key.attempt)
+               }) {
+                return (event.repository ?? "") + "/runner/" + runner
+            }
             var identifier = key.job
             if known.runs.count > 1 { identifier += "/run/" + (key.run ?? event.operationID) }
             if known.attempts.count > 1 { identifier += "/attempt/" + (key.attempt ?? event.operationID) }
