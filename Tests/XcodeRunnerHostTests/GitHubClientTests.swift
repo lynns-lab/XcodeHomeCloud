@@ -711,6 +711,11 @@ struct GitHubClientTests {
         last.operationID = UUID().uuidString
         last.details["runnerID"] = "42"
         #expect(AuditTrace(events: [old, resumed, last], gaps: []).summary.outcome == "completed")
+        old.details["runnerID"] = "35"
+        last.details["runnerID"] = "36"
+        completion.details["runnerID"] = nil
+        completion.operationID = UUID().uuidString
+        #expect(AuditTrace(events: [completion, old, last, partial], gaps: []).summary.outcome == "running")
         #expect(result.events.contains { $0.event == "dispatch.reserved" })
         #expect(try await trace(.init(githubRunID: "302", githubAttempt: 1)).events.isEmpty)
     }

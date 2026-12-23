@@ -112,7 +112,8 @@ struct AuditTrace: Encodable {
         let jobs = Dictionary(grouping: reports) { event -> String in
             guard let key = identities[event.operationID], let known = matches[key.job] else { return event.operationID }
             let inferred: String?
-            if key.runner == nil {
+            if key.runner == nil, known.attempts.count <= 1 || key.attempt != nil,
+               known.runs.count <= 1 || key.run != nil, known.dispatches.count <= 1 || key.dispatch != nil {
                 let candidates = grouped[key.job, default: []].filter { peer in
                     if known.attempts.count > 1 && peer.attempt != key.attempt { return false }
                     if known.runs.count > 1 && peer.run != key.run { return false }
