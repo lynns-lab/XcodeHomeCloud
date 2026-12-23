@@ -269,7 +269,7 @@ final class PublicRunnerControls {
         }
     }
 
-    func monitor(_ job: GitHubRunnerJob, started: () -> Bool, observed: () -> Void) async throws {
+    func monitor(_ job: GitHubRunnerJob, audit: RunnerAudit? = nil, started: () -> Bool, observed: () -> Void) async throws {
         var running = false
         defer { if !running && started() { observed() } }
         while true {
@@ -282,7 +282,10 @@ final class PublicRunnerControls {
                 try await Task.sleep(for: .seconds(10))
                 return
             }
-            if !running && controls.plan?.withdrawn.contains(job.id) == true { return }
+            if !running && controls.plan?.withdrawn.contains(job.id) == true {
+                audit?.withdrew()
+                return
+            }
             try await Task.sleep(for: .milliseconds(250))
         }
     }
@@ -636,7 +639,7 @@ extension VMImage {
                                         return await cache.open(repository: job.repositoryID, isPublic: true, job: identity)
                                     }
                                 }, measured: { usage = $0 }, audit: audit, launched: { record(.runnerLaunched) }, monitor: {
-                                    try await slot.monitor(job, started: { listener.workerStarted }) {
+                                    try await slot.monitor(job, audit: audit, started: { listener.workerStarted }) {
                                         audit.workerObserved()
                                         record(.workerObserved)
                                     }
@@ -753,7 +756,10 @@ extension VMImage {
                         launched()
                     }
                     try await wire.send(true)
-                    return try await wire.receive(VMReport.self, timeout: .seconds(6 * 24 * 3600))
+                    let result = try await wire.receive(VMReport.self, timeout: .seconds(6 * 24 * 3600))
+                    let time = ProcessInfo.processInfo.systemUptime
+                    await audit?.listenerStopped(at: time)
+                    return result
                 }
                 group.addTask { try await monitor(); return nil }
                 defer { group.cancelAll() }
@@ -778,7 +784,6 @@ extension VMImage {
                 throw HostSettingsError("The guest Actions listener ended with status \(status).")
             }
         } cleanup: {
-            audit?.listenerStopped()
             do { try await retire() }
             catch { audit?.cleanupFailed = true; throw error }
         }

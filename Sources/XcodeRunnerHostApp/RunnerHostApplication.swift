@@ -532,7 +532,11 @@ extension NativeReport {
             guard let reservation else { throw CancellationError() }
             try await reservation.withDescriptor { slot in
                 try await reservation.waitUntilReady()
-                try await Self.monitor(withdrawn: withdrawn, worker: worker, observed: {
+                try await Self.monitor(withdrawn: {
+                    let decision = withdrawn()
+                    if decision { audit?.withdrew() }
+                    return decision
+                }, worker: worker, observed: {
                     audit?.workerObserved()
                     observed()
                 }) {

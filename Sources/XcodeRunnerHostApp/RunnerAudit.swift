@@ -16,6 +16,7 @@ import XcodeRunnerHostSupport
     private var launchedAt: TimeInterval?
     private var workerAt: TimeInterval?
     private var exitedAt: TimeInterval?
+    private var withdrawalObserved = false
     var exitStatus: Int32?
     var signal: Int32?
     var guestStatus: Int32?
@@ -53,6 +54,8 @@ import XcodeRunnerHostSupport
         record("workerObserved", "running", details: ["startupMS": milliseconds(received, now)])
     }
 
+    func withdrew() { withdrawalObserved = true }
+
     func listenerStopped(at time: TimeInterval = ProcessInfo.processInfo.systemUptime) {
         exitedAt = time
     }
@@ -66,19 +69,27 @@ import XcodeRunnerHostSupport
             details["listenerMS"] = launchedAt.map { milliseconds($0, now) }
             if let workerAt, workerAt <= now { details["executionMS"] = milliseconds(workerAt, now) }
         }
-        details["exitStatus"] = exitStatus.map(String.init)
-        details["signal"] = signal.map(String.init)
+        if source == .runner {
+            details["process"] = "runsvc.sh"
+            details["serviceExitStatus"] = exitStatus.map(String.init)
+            details["serviceSignal"] = signal.map(String.init)
+            details["listenerStatus"] = "unknown"
+        } else {
+            details["process"] = "Runner.Listener"
+            details["exitStatus"] = exitStatus.map(String.init)
+            details["signal"] = signal.map(String.init)
+        }
         details["guestStatus"] = guestStatus.map(String.init)
         details["helperSignal"] = helperSignal.map(String.init)
         details["helperStatus"] = helperStatus.map(String.init)
         let confirmedExit = status == 0 && (source == .vm || workerAt != nil)
         let result: (String, String?)
-        if withdrawn && workerAt == nil { result = ("cancelled", "withdrawn") }
+        if (withdrawalObserved || withdrawn) && workerAt == nil { result = ("cancelled", "withdrawn") }
         else if cancelled { result = ("cancelled", "cancelled") }
         else if source == .vm && launchedAt != nil && !guestError && exitStatus == nil && signal == nil && guestStatus == nil {
             result = ("unknown", "guestStatusMissing")
         } else if guestError || signal != nil || (status ?? 0) != 0 || (failed && !confirmedExit) {
-            result = ("failed", workerAt == nil ? "startupFailed" : "listenerFailed")
+            result = ("failed", workerAt == nil ? "startupFailed" : source == .runner ? "serviceFailed" : "listenerFailed")
         } else if workerAt == nil { result = ("unknown", "workerNotObserved") }
         else if exitStatus == nil && guestStatus == nil { result = ("unknown", "listenerStatusMissing") }
         else { result = ("finished", nil) }

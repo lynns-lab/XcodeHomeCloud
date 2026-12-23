@@ -1655,7 +1655,7 @@ struct HostPairingTests {
         }
         let trace = AuditTrace(events: launch.events, gaps: [], dispatchID: first.id.uuidString)
         #expect(trace.events.map(\.event) == ["runner.received", "runner.launched", "runner.listenerExit", "runner.cleanup"])
-        #expect(trace.events.first { $0.event == "runner.listenerExit" }?.details["signal"] == "9")
+        #expect(trace.events.first { $0.event == "runner.listenerExit" }?.details["serviceSignal"] == "9")
         #expect(trace.events.allSatisfy { $0.mac == id.uuidString })
         #expect(trace.events.suffix(2).map(\.reason) == ["startupFailed", "cleanupFailed"])
         let exit = try #require(trace.events.first { $0.event == "runner.listenerExit" })
