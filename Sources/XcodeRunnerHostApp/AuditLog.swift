@@ -229,10 +229,11 @@ private actor AuditStore {
                     let number = attempt.map(String.init)
                     let id = "actions/\(repo)/\(run)/\(number ?? "unknown")/\(job.id)/\(job.conclusion ?? job.status)"
                     let matches = AuditEvent.where {
-                        $0.repository.eq(repo) && $0.occurredAt.gte(cutoff) && $0.event.in(["dispatch.jobStarted", "dispatch.jobCompleted", "dispatch.dispatched"]) &&
+                        $0.repository.eq(repo) && $0.occurredAt.gte(cutoff) && $0.event.in(["dispatch.jobStarted", "dispatch.jobCompleted", "dispatch.dispatched", "dispatch.actionsJob"]) &&
                         #sql("json_extract(\($0.details), '$.runnerID')", as: String?.self).eq(key)
                     }
                     let candidates = try matches.order { $0.id.desc() }.fetchAll(db).filter { candidate in
+                        if let known = candidate.details["actionsJobID"], known != String(job.id) { return false }
                         if let known = candidate.details["githubRunID"], known != String(run) { return false }
                         if let known = candidate.details["attempt"], let number, known != number { return false }
                         return true
@@ -310,10 +311,30 @@ private actor AuditStore {
                 guard let existing = candidate.details[key], let incoming = entry.details[key] else { return false }
                 return existing != incoming
             }) else { continue }
+            if let id = candidate.details["dispatchID"] {
+                // Restricted evidence can rule out a match. Never copy signing fields
+                // into an operational event visible to dashboards.
+                let authorizations = try AuditEvent.where {
+                    $0.category.eq("signing") && $0.occurredAt.gte(cutoff) &&
+                    #sql("json_extract(\($0.details), '$.dispatchID')", as: String?.self).eq(id)
+                }.fetchAll(db)
+                if authorizations.contains(where: { report in
+                    report.identifiesWorkflowJob && keys.contains { key in
+                        guard let existing = report.details[key], let incoming = entry.details[key] else { return false }
+                        return existing != incoming
+                    }
+                }) { continue }
+            }
             matches.append(candidate)
         }
         // A request ID can recur across workflow attempts. Prefer an explicit runner
         // or job match and leave an ambiguous observation unattached.
+        // A report carrying both a request and a job UUID can connect an
+        // unresolved group to one dispatch. All known identifiers must agree.
+        if matches.count > 1, matches.count(where: { $0.details["dispatchID"] != nil }) == 1,
+           keys.allSatisfy({ key in Set(matches.compactMap { $0.details[key] }).count <= 1 }) {
+            matches.removeAll { $0.details["dispatchID"] == nil }
+        }
         for key in keys {
             if let value = entry.details[key], matches.contains(where: { $0.details[key] == value }) {
                 matches.removeAll { $0.details[key] != value }

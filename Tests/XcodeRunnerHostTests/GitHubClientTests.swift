@@ -744,6 +744,7 @@ struct GitHubClientTests {
         verified.event = "signing.authorization"
         verified.outcome = "succeeded"
         verified.details["attempt"] = "2"
+        #expect(AuditTrace(events: [verified], gaps: [], workflow: true).summary.outcome == "unknown")
         var previous = old
         previous.event = "dispatch.actionsJob"
         previous.details["conclusion"] = "failure"

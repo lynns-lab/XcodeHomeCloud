@@ -20,7 +20,10 @@ struct AuditTrace: Encodable {
     let events: [AuditEvent]
     let gaps: [String]
 
-    init(events: [AuditEvent], gaps: [String]) {
+    private let workflow: Bool
+
+    init(events: [AuditEvent], gaps: [String], workflow: Bool = false) {
+        self.workflow = workflow
         self.gaps = gaps
         // A runner may send an earlier step in a later batch. Order only its submission
         // events by the source sequence, leaving unrelated events in recording order.
@@ -51,6 +54,9 @@ struct AuditTrace: Encodable {
     }
 
     var summary: Summary {
+        if workflow && !events.contains(where: { $0.category == "dispatch" }) {
+            return Summary(outcome: "unknown", steps: events.count)
+        }
         if let latest = events.last(where: { $0.category == "submission" }) {
             return Summary(outcome: latest.event == "submission.finished" ? latest.outcome : "pending", steps: events.count)
         }
