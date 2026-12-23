@@ -351,6 +351,7 @@ struct ReleaseKeyEditorDraft: Identifiable {
 struct ReleaseKeyEditor: View {
     let model: OverviewModel
     @State var draft: ReleaseKeyEditorDraft
+    var stage: ((String, ReleaseKeyRequest.Material, String?) -> Void)? = nil
     @State private var identities: [DeveloperIdentity] = []
     @State private var exporting = false
     @State private var loading = false
@@ -360,14 +361,14 @@ struct ReleaseKeyEditor: View {
     var body: some View {
         VStack {
             Form {
-                Section(draft.key == nil ? "Add Key" : "Edit Key") {
+                Section(stage != nil ? (draft.source == .notarization ? "App Store Connect API Key" : "Developer ID Application") : (draft.key == nil ? "Add Key" : "Edit Key")) {
                     TextField("Name", text: $draft.name)
                     Picker("Source", selection: $draft.source) {
                         if case .shared = draft.key?.kind {
                             Text("Shared Secret").tag(ReleaseKeyEditorDraft.Source.shared)
                         } else if case .distribution = draft.key?.kind {
                             Text("Apple Distribution (.p12)").tag(ReleaseKeyEditorDraft.Source.distribution)
-                        } else if case .notarization = draft.key?.kind {
+                        } else if draft.source == .notarization && (draft.key != nil || stage != nil) {
                             Text("App Store Connect (.p8)").tag(ReleaseKeyEditorDraft.Source.notarization)
                         } else {
                             Text("Coordinator Keychain").tag(ReleaseKeyEditorDraft.Source.installed)
@@ -375,7 +376,7 @@ struct ReleaseKeyEditor: View {
                                 Text("Developer ID on This Mac").tag(ReleaseKeyEditorDraft.Source.thisMac)
                             }
                             Text("Developer ID Application (.p12)").tag(ReleaseKeyEditorDraft.Source.certificate)
-                            if draft.key == nil {
+                            if draft.key == nil && stage == nil {
                                 Text("Shared Secret").tag(ReleaseKeyEditorDraft.Source.shared)
                                 Text("Apple Distribution (.p12)").tag(ReleaseKeyEditorDraft.Source.distribution)
                                 Text("App Store Connect (.p8)").tag(ReleaseKeyEditorDraft.Source.notarization)
@@ -429,7 +430,9 @@ struct ReleaseKeyEditor: View {
                     } else if model.keychain.sync != nil {
                         Text("The coordinator saves release keys and permissions in iCloud Keychain.")
                     }
-                    if let key = draft.key {
+                    if stage != nil {
+                        Text("The key will be registered when you confirm the distribution permissions.")
+                    } else if let key = draft.key {
                         Text("Replacement keeps \(key.permissions.count) permissions.")
                     } else {
                         Text("New keys start without repository access.")
@@ -440,7 +443,8 @@ struct ReleaseKeyEditor: View {
             HStack {
                 Spacer()
                 Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
-                Button("Save") { save() }.keyboardShortcut(.defaultAction)
+                Button(stage == nil ? "Save" : "Use Key") { save() }.keyboardShortcut(.defaultAction)
+                    .disabled(draft.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
         }
         .padding().frame(width: 490, height: 420)
@@ -500,7 +504,19 @@ struct ReleaseKeyEditor: View {
                     }
                     local = try await DeveloperIdentity.registration(draft.identity)
                 } else { local = nil }
-                try await model.keychain.save(draft.request(local: local), using: model)
+                let request = try draft.request(local: local)
+                if let stage, case .add(let name, let material) = request {
+                    let team: String?
+                    switch material {
+                    case .installed(let id): team = identities.first { $0.id == id }?.teamID
+                    case .certificate(let data, let password):
+                        team = try await DeveloperIdentity.teamID(in: data, password: password)
+                    default: team = nil
+                    }
+                    stage(name, material, team)
+                } else {
+                    try await model.keychain.save(request, using: model)
+                }
                 dismiss()
             } catch { issue = error.localizedDescription }
         }

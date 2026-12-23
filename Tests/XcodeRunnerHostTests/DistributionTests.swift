@@ -1433,6 +1433,118 @@ struct DistributionTests {
         #expect(removed.keys.isEmpty && store.read() == nil)
     }
 
+    @Test func repositoryDistributionRegistersAndGrantsTogetherAndCompletesPartialAccess() async throws {
+        let store = MemorySecretStore()
+        let repo = GitHubRepository(id: 1, fullName: "owner/App", isPrivate: false, visibility: "public")
+        let user = SigningUser(id: 7, login: "owner", type: "User")
+        let certificate = try JSONDecoder().decode(DeveloperIdentity.self, from: Data(
+            #"{"id":"a","name":"Developer ID","selector":"a","teamID":"TEAM","expiration":100}"#.utf8))
+        let keys = ReleaseKeychain(store: store, cloud: MemoryReleaseCloud(), identities: { [certificate] },
+            transfer: { ReleaseIdentity(data: Data($0.utf8), password: "fixture") },
+            install: { _, _ in Issue.record("Already installed.") })
+        let api = ReleaseKeyRequest.Material.notarization(keyID: "TEST", issuerID: UUID(),
+            pem: Data(P256.Signing.PrivateKey().pemRepresentation.utf8))
+        let fresh = DistributionAccess(repository: repo, account: user, destination: .release(
+            identity: .register(name: "Developer ID", material: .installed(fingerprint: "a")),
+            api: .register(name: "API", material: api)))
+        let request = try JSONDecoder().decode(ReleaseKeyRequest.self, from: JSONEncoder().encode(ReleaseKeyRequest.allowDistribution(fresh)))
+        await #expect(throws: HostSettingsError.self) {
+            try await keys.answer(request, resolve: { _ in user }) { [] }
+        }
+        await #expect(throws: HostSettingsError.self) {
+            try await keys.answer(request, resolve: { SigningUser(id: 9, login: $0, type: "User") }) { [repo] }
+        }
+        #expect(store.read() == nil)
+        let report = try await keys.answer(request, resolve: { _ in user }) { [repo] }
+        let identity = try #require(report.keys.first { $0.name == "Developer ID" })
+        let notary = try #require(report.keys.first { $0.name == "API" })
+        let grant = try #require(identity.permissions.first)
+        #expect(try await keys.signingKey(for: repo, team: "TEAM").signing?.users == [user])
+        func complete(_ identity: ReleaseKey) async throws -> ReleaseKeyReport {
+            let access = DistributionAccess(repository: repo, account: user, destination: .release(
+                identity: .existing(id: identity.id, revision: identity.revision),
+                api: .existing(id: notary.id, revision: notary.revision)))
+            return try await keys.answer(.allowDistribution(access), resolve: { _ in user }) { [repo] }
+        }
+        let partial = try await keys.answer(.revoke(identity.id, identity.revision, grant.id)) { [repo] }
+        await #expect(throws: HostSettingsError.self) { try await complete(identity) }
+        await #expect(throws: HostSettingsError.self) { try await keys.signingKey(for: repo, team: "TEAM") }
+        let current = try #require(partial.keys.first { $0.id == identity.id })
+        let updated = try await complete(current)
+        #expect(updated.keys.contains(notary))
+        let restored = try #require(updated.keys.first { $0.id == identity.id })
+        #expect(restored.permissions.count == 1)
+        #expect(try await complete(restored).keys == updated.keys)
+        #expect(try await keys.signingKey(for: repo, team: "TEAM").signing?.users == [user])
+        let disabled = try await keys.answer(.automatic(id: notary.id, revision: notary.revision, team: nil)) { [repo] }
+        let unpaired = try #require(disabled.keys.first { $0.id == notary.id })
+        #expect(unpaired.signing == nil)
+        #expect(unpaired.releasePermissions(with: restored, team: "TEAM").map(\.repository) == [repo])
+        #expect(unpaired.releasePermissions(with: current, team: "TEAM").isEmpty)
+        let restore = DistributionAccess(repository: repo, account: user, destination: .release(
+            identity: .existing(id: restored.id, revision: restored.revision),
+            api: .existing(id: unpaired.id, revision: unpaired.revision)))
+        let resumed = try await keys.answer(.allowDistribution(restore), resolve: { _ in user }) { [repo] }
+        #expect(resumed.keys.contains(restored))
+        #expect(resumed.keys.filter { restore.references($0.id) }.count == 2)
+        let events = resumed.keys.flatMap { $0.restoredPermissionDetails(previous: disabled.keys) }
+        #expect(events.count == 1)
+        #expect(events.first?["repositoryID"] == "1" && events.first?["userID"] == "7")
+        #expect(events.first?["api"] == notary.id.uuidString && events.first?["identity"] == restored.id.uuidString)
+    }
+
+    @Test func repositoryTestFlightGrantsUseTheReviewedAppAndDefaultBranch() async throws {
+        let env = environment()
+        let repo = GitHubRepository(id: env.id, fullName: env.repository, isPrivate: true, visibility: "private")
+        let user = SigningUser(id: 42, login: "owner", type: "User")
+        let keys = ReleaseKeychain(store: MemorySecretStore(), localStore: MemorySecretStore(),
+                                   cloud: MemoryReleaseCloud(), distributionIdentities: { [env.fingerprint] })
+        var update = SigningUpdate()
+        update.apiKey = Data(P256.Signing.PrivateKey().pemRepresentation.utf8)
+        let target = try await keys.register(env, update: update)
+        let initial = try await keys.answer(.list) { [repo] }
+        let signing = try #require(initial.keys.first { $0.id == target.distributionIdentity })
+        var custom = KeyGrant(.export, repository: repo, target: target)
+        custom.workflow = "ios.yaml"
+        custom.environment = "ios-distribution"
+        custom.branch = "stable"
+        let report = try await keys.answer(.grant(signing.id, signing.revision, custom, login: user.login),
+                                           resolve: { _ in user }) { [repo] }
+        let identity = try #require(report.keys.first { $0.id == target.distributionIdentity })
+        let api = try #require(report.keys.first { $0.id == target.apiKey })
+        #expect(api.matches(target) && identity.matches(target))
+        var replaced = target
+        replaced.fingerprint = "other"
+        replaced.keyID = "OTHER"
+        #expect(!api.matches(replaced) && !identity.matches(replaced))
+        let access = DistributionAccess(repository: repo, account: user, destination: .testFlight(
+            target, branch: "stable", identityRevision: identity.revision, apiRevision: api.revision))
+        var conflicting = api
+        var upload = KeyGrant(.upload, repository: repo, target: target)
+        upload.branch = "stable"
+        upload.user = user
+        conflicting.grants = [upload]
+        #expect(throws: HostSettingsError.self) { try access.grants(team: target.teamID, keys: [identity, conflicting]) }
+        let saved = try await keys.answer(.allowDistribution(access), resolve: { _ in user }) { [repo] }
+        #expect(saved.keys.flatMap(\.permissions).count == 3)
+        #expect(saved.keys.contains(identity))
+        let savedAPI = try #require(saved.keys.first { $0.id == api.id })
+        let changes = savedAPI.addedPermissionDetails(since: api)
+        #expect(changes.count == 2)
+        #expect(changes.contains { $0["workflow"] == "ios.yaml" && $0["environment"] == "ios-distribution" &&
+            $0["branch"] == "stable" && $0["userID"] == "42" && $0["keyID"] == api.id.uuidString })
+        #expect(identity.addedPermissionDetails(since: identity).isEmpty)
+        for upload in [false, true] {
+            let allowed = try await keys.access(target, upload: upload, repository: repo, actor: user.id, workflowBranch: "stable")
+            #expect(allowed.grant.operation == (upload ? .upload : .read))
+            #expect(allowed.grant.workflow == (upload ? "ios.yaml" : "testflight-read.yml"))
+            #expect(allowed.grant.environment == (upload ? "ios-distribution" : "testflight-read"))
+            await #expect(throws: HostSettingsError.self) {
+                try await keys.access(target, upload: upload, repository: repo, actor: user.id, workflowBranch: "main")
+            }
+        }
+    }
+
     @Test func automaticSigningUsesOneTeamKeyAndCurrentAccountGrants() async throws {
         let store = MemorySecretStore()
         let repository = GitHubRepository(id: 1, fullName: "owner/Tool", isPrivate: false, visibility: "public")

@@ -65,6 +65,8 @@ extension HostSettingsModel {
         return try await AuditOperation.$current.withValue(.init(requester: client)) {
             let change = request.auditFields()
             let saved = Mutex<[String: String]>([:])
+            let addedGrants = Mutex<[[String: String]]>([])
+            let restoredGrants = Mutex<[[String: String]]>([])
             let installed = Mutex<String?>(nil)
             var outcome = "refused"
             defer {
@@ -76,6 +78,13 @@ extension HostSettingsModel {
                     fields["keyID"] = change.key?.uuidString
                     fields.merge(saved.withLock { $0 }) { _, value in value }
                     let repository = fields["repositoryID"].flatMap(Int.init) ?? change.repository
+                    for grant in addedGrants.withLock({ $0 }) {
+                        recordChange("keys.grant", outcome, details: grant, repository: repository, restricted: true)
+                    }
+                    for grant in restoredGrants.withLock({ $0 }) {
+                        recordChange("keys.permissionRestored", outcome, details: grant,
+                                     repository: grant["repositoryID"].flatMap(Int.init), restricted: true)
+                    }
                     recordChange(change.event, outcome, details: fields, repository: repository, restricted: true)
                 }
             }
@@ -85,9 +94,21 @@ extension HostSettingsModel {
             var operation = request
             var tested: String?
             var workflowBranch: String?
+            var connected: SigningUser?
             var branchIssue: String?
             var environment: RepositoryEnvironment?
             switch request {
+            case .checkWorkflows(let repository, let files, let branch):
+                workflowBranch = try await github.checkWorkflows(repository: repository, files: files, branch: branch)
+            case .allowDistribution(let access):
+                if case .testFlight(_, let branch, _, _) = access.destination {
+                    connected = access.account
+                    let current = try await github.workflowBranch(repository: access.repository)
+                    guard branch.utf8.elementsEqual(current.utf8) else {
+                        throw HostSettingsError("The default branch changed. Review TestFlight permissions again.")
+                    }
+                    workflowBranch = current
+                }
             case .grant(_, _, let grant, _):
                 if grant.operation.requiresDefaultBranch {
                     let branch = try await github.workflowBranch(repository: grant.repository)
@@ -97,8 +118,11 @@ extension HostSettingsModel {
                 } else if grant.operation == .privateRun {
                     environment = RepositoryEnvironment(store: repositoryStore(grant.repository.id))
                 }
-            case .workflowBranch(let repository):
-                do { workflowBranch = try await github.workflowBranch(repository: repository) }
+            case .workflowBranch(let repository, let includeAccount):
+                do {
+                    if includeAccount { connected = try await github.connectedSigningUser() }
+                    workflowBranch = try await github.workflowBranch(repository: repository)
+                }
                 catch { branchIssue = error.localizedDescription }
             case .access, .addUser, .removeUser:
                 throw HostSettingsError("Update XcodeHomeRunner to manage permissions.")
@@ -133,6 +157,23 @@ extension HostSettingsModel {
             var result = try await releaseKeys.answer(operation, resolve: { login in
                 try await self.github.signingUser(login)
             }, environment: environment, installed: { fingerprint in installed.withLock { $0 = fingerprint } }, committed: { previous, current in
+                if case .allowDistribution(let access) = request {
+                    var fields: [String: String] = [:]
+                    for key in current where access.references(key.id) || !previous.contains(key) {
+                        let old = previous.first { $0.id == key.id }
+                        let role = if case .notarization = key.kind { "api" } else { "identity" }
+                        fields[role] = key.id.uuidString
+                        fields[role + "Revision"] = key.revision.uuidString
+                        if let pairing = key.signing, old?.signing == nil {
+                            fields["teamID"] = pairing.teamID
+                            fields["paired"] = "true"
+                            restoredGrants.withLock { $0 = key.restoredPermissionDetails(previous: previous) }
+                        }
+                        addedGrants.withLock { $0 += key.addedPermissionDetails(since: old) }
+                    }
+                    saved.withLock { $0 = fields }
+                    return
+                }
                 let id = change?.key ?? current.first(where: { key in !previous.contains { $0.id == key.id } })?.id
                 guard let id else { return }
                 let old = previous.first { $0.id == id }
@@ -143,17 +184,18 @@ extension HostSettingsModel {
                 }
                 if let grantID = change?.fields["grant"].flatMap(UUID.init(uuidString:)),
                    let grant = (new?.permissions.first { $0.id == grantID } ?? old?.permissions.first { $0.id == grantID }) {
-                    fields["repositoryID"] = String(grant.repository.id)
-                    fields["operation"] = grant.operation.rawValue
-                    fields["userID"] = grant.user.map { String($0.id) }
-                    fields["workflow"] = grant.workflow
-                    fields["environment"] = grant.environment
-                    fields["branch"] = grant.branch
+                    fields.merge(grant.auditFields) { _, value in value }
                 }
                 saved.withLock { $0 = fields }
             }) {
                 do { try checkAccess() }
                 catch { outcome = "refused"; throw error }
+                if case .allowDistribution(let access) = request,
+                   case .testFlight(let target, _, _, _) = access.destination {
+                    guard self.github.account?.id == access.account.id, self.distribution.ledger.environments.contains(target) else {
+                        throw HostSettingsError("The connected account or TestFlight app changed. Refresh signing settings.")
+                    }
+                }
                 let report = self.github.report
                 guard report.configurationReadError == nil else { return [] }
                 return report.environmentRepositories(in: .privateRunners) + report.environmentRepositories(in: .publicRunners)
@@ -161,6 +203,10 @@ extension HostSettingsModel {
             result.workflowBranch = workflowBranch
             result.branchIssue = branchIssue
             result.connectedAccountID = github.account?.id
+            if let connected {
+                guard connected.id == result.connectedAccountID else { throw GitHubError.authenticationChanged }
+                result.account = connected
+            }
             result.testedIdentity = tested
             result.environments = distribution.ledger.environments
             result.macs = management.pairedMacsForAccess.compactMap { pairing in

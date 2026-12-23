@@ -278,6 +278,8 @@ struct EnvironmentsList: View {
     var body: some View {
         @Bindable var model = model
         List(selection: $model.selectedEnvironment) {
+            repositorySection(isPrivate: true)
+            repositorySection(isPrivate: false)
             if model.github?.coordinatorName == nil {
                 Section("Coordinator Keychain") {
                     if let report = model.coordinator.accessReport {
@@ -323,8 +325,6 @@ struct EnvironmentsList: View {
                 Label("Build Settings", systemImage: "hammer").tag(Selection.shared(.buildSettings))
                 Label("Environment Variables", systemImage: "terminal").tag(Selection.shared(.environment))
             }
-            repositorySection(isPrivate: true)
-            repositorySection(isPrivate: false)
         }
         .listStyle(.inset)
     }
@@ -353,7 +353,8 @@ struct EnvironmentsView: View {
                 if case .shared = model.selectedEnvironment {
                     ContentUnavailableView("Shared Settings Unavailable", systemImage: "key")
                 } else if model.selectedEnvironment == nil {
-                    ContentUnavailableView("Select an Environment", systemImage: "key")
+                    ContentUnavailableView("Select a Repository", systemImage: "shippingbox",
+                        description: Text("Choose a repository to set up app distribution, secrets and variables."))
                 }
             }
         }

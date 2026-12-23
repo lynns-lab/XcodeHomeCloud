@@ -1217,14 +1217,14 @@ final class ClientSplitViewController: PaneSplitViewController, NavigationStackC
         selectionMode: .selectOne, labels: nil, target: self, action: #selector(selectEntries)
     )
     private lazy var addEntry = button("add-environment", "Add…", "plus", #selector(addEnvironmentEntry), priority: .high)
-    private lazy var signing = button("signing", "Signing & TestFlight…", "signature", #selector(showSigning), priority: .low)
+    private lazy var signing = button("signing", "App Distribution", "signature", #selector(showSigning), priority: .low)
 
     private func updateEnvironmentTools(_ pane: OverviewModel?) {
         let environment = pane?.selectedRepositoryEnvironment
         let connected = pane?.connection == nil
         storage.isHidden = environment?.section != .entries
         entries.isHidden = environment?.section != .entries
-        signing.isHidden = environment?.repository.allowsNativeRunner != true
+        signing.isHidden = environment?.section != .entries
         signing.isEnabled = connected
         addEntry.isHidden = environment.map { $0.section != .entries } ?? (pane?.showsSave != true)
         storage.isEnabled = connected
@@ -1276,7 +1276,7 @@ final class ClientSplitViewController: PaneSplitViewController, NavigationStackC
     @objc private func addEnvironmentEntry() { environmentPane?.addEnvironmentEntry() }
     @objc private func showSigning() {
         guard let pane = environmentPane else { return }
-        pane.selectedRepositoryEnvironment?.section = .testFlight
+        pane.selectedRepositoryEnvironment?.section = .distribution
     }
 
     override var navigationItems: [NSToolbarItem] { [back, forward] }

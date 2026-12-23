@@ -6710,6 +6710,7 @@ struct HostPairingTests {
         await pairing.checkStatus(of: shown.id, at: server.endpoint)
         let model = OverviewModel(coordinator: .remote(pairing, shown), pane: .environments)
         let environment = RepositoryEnvironmentModel(repository: repository, login: "owner")
+        environment.section = .entries
         environment.kind = .variable
         environment.update(using: model)
         let entries = try #require(environment.entries)
@@ -6966,6 +6967,7 @@ struct HostPairingTests {
         let transport = GitHubTestTransport([
             .init(path: "/user/installations", body: #"{"installations":[{"id":10}]}"#),
             .init(path: "/user/installations/10/repositories", body: "{\"repositories\":[\(record)]}"),
+            .init(path: "/user", body: #"{"id":1,"login":"RenamedOwner"}"#),
             .init(path: "/repositories/101", body: #"{"default_branch":"develop"}"#),
             .init(path: "/repositories/101", body: #"{"default_branch":"develop"}"#),
             .init(path: "/repositories/101", body: record),
@@ -6991,7 +6993,8 @@ struct HostPairingTests {
             })
         await host.github.restore()
         host.releaseKeys = ReleaseKeychain(store: MemorySecretStore(), localStore: MemorySecretStore())
-        let info = try await host.manageReleaseKeys(.workflowBranch(repository))
+        let info = try await host.manageReleaseKeys(.workflowBranch(repository, includeAccount: true))
+        #expect(info.account?.login == "RenamedOwner" && info.account?.id == 1)
         #expect(info.workflowBranch == "develop")
         let staleGrant = KeyGrant(.test, repository: repository)
         let branchFailure = await #expect(throws: HostSettingsError.self) {
@@ -7045,10 +7048,18 @@ struct HostPairingTests {
         let environments = try #require(window.panes?.environments)
         environments.selectedEnvironment = .repository(repository.id)
         window.start()
-        try await waitUntil { environments.repositoryEnvironment?.entries?.loaded == true }
+        try await waitUntil { environments.repositoryEnvironment != nil }
         #expect(closedPanes.environments.repositoryEnvironment == nil)
         #expect(window.title == repository.fullName)
         let detail = try #require(environments.repositoryEnvironment)
+        #expect(detail.section == .distribution)
+        #expect(detail.entries == nil)
+        let chosen = UUID()
+        detail.preferredKey = chosen
+        #expect(detail.takePreferredKey() == chosen)
+        #expect(detail.takePreferredKey() == nil)
+        detail.section = .entries
+        try await waitUntil { detail.entries?.loaded == true }
         detail.kind = .variable
         try await waitUntil { detail.entries?.entries.first?.value == "test-region" }
         detail.entries?.selection = "REGION"

@@ -38,13 +38,25 @@ package struct DeveloperIdentity: Codable, Equatable, Identifiable, Sendable {
         selector = Insecure.SHA1.hash(data: der).map { String(format: "%02X", $0) }.joined()
         let fields = [kSecOIDX509V1SubjectName, kSecOIDX509V1ValidityNotAfter] as CFArray
         if let values = SecCertificateCopyValues(certificate, fields, nil) as? [String: [String: Any]] {
-            let subject = values[kSecOIDX509V1SubjectName as String]?[kSecPropertyKeyValue as String] as? [[String: Any]]
-            let unit = subject?.first { $0[kSecPropertyKeyLabel as String] as? String == kSecOIDOrganizationalUnitName as String }
-            teamID = unit?[kSecPropertyKeyValue as String] as? String
+            teamID = Self.teamID(in: values)
             if let time = values[kSecOIDX509V1ValidityNotAfter as String]?[kSecPropertyKeyValue as String] as? Double {
                 expiration = Date(timeIntervalSinceReferenceDate: time)
             }
         }
+    }
+
+    @concurrent package static func teamID(in data: Data, password: String) async throws -> String? {
+        let chain = try SigningUpdate.importIdentity(data, password: password, install: false, type: "Developer ID Application")
+        guard let leaf = chain.first,
+              let values = SecCertificateCopyValues(leaf, [kSecOIDX509V1SubjectName] as CFArray, nil) as? [String: [String: Any]]
+        else { return nil }
+        return teamID(in: values)
+    }
+
+    private static func teamID(in values: [String: [String: Any]]) -> String? {
+        let subject = values[kSecOIDX509V1SubjectName as String]?[kSecPropertyKeyValue as String] as? [[String: Any]]
+        let unit = subject?.first { $0[kSecPropertyKeyLabel as String] as? String == kSecOIDOrganizationalUnitName as String }
+        return unit?[kSecPropertyKeyValue as String] as? String
     }
 
     package static func preferred(for team: String, in identities: [Self]) -> Self? {
@@ -136,6 +148,12 @@ package struct SigningUser: Codable, Identifiable, Equatable, Sendable {
     package let id: Int
     package let login: String
     package let type: String
+
+    package init(id: Int, login: String, type: String) {
+        self.id = id
+        self.login = login
+        self.type = type
+    }
 }
 
 package struct AutomaticSigning: Codable, Equatable, Sendable {
@@ -186,7 +204,10 @@ package enum ReleaseKeyRequest: Codable, Sendable {
     }
 
     case list
-    case workflowBranch(GitHubRepository)
+    case workflowBranch(GitHubRepository, includeAccount: Bool = false)
+    case lookupAccount(String)
+    case checkWorkflows(GitHubRepository, files: [String], branch: String?)
+    case allowDistribution(DistributionAccess)
     case grant(UUID, UUID, KeyGrant, login: String)
     case revoke(UUID, UUID, UUID)
     case pin(UUID, UUID, identity: UUID)
@@ -212,6 +233,7 @@ package struct ReleaseKeyReport: Codable, Sendable {
     package var warning: String?
     package var testedIdentity: String?
     package var connectedAccountID: Int?
+    package var account: SigningUser?
     package var workflowBranch: String?
     package var branchIssue: String?
 }
@@ -320,9 +342,72 @@ package actor ReleaseKeychain {
         }
 
         switch request {
-        case .list, .workflowBranch, .identities:
+        case .list, .workflowBranch, .identities, .checkWorkflows:
             _ = try await authorize()
             return ReleaseKeyReport(keys: entries.map(\.key), sync: current.cloud?.summary)
+        case .lookupAccount(let login):
+            let account = try await resolve(login)
+            guard account.type == "User" else { throw HostSettingsError("Choose a personal GitHub account.") }
+            _ = try await authorize()
+            return ReleaseKeyReport(account: account)
+        case .allowDistribution(let access):
+            let account = try await resolve(access.account.login)
+            guard account.type == "User", account == access.account else {
+                throw HostSettingsError("The GitHub account changed. Review the account again.")
+            }
+            func select(_ selection: DistributionAccess.Selection) throws -> Int {
+                switch selection {
+                case .existing(let id, let revision): return try index(id, revision)
+                case .register(let name, let material):
+                    let entry = try makeEntry(name, material: material, excluding: nil, entries: entries, install: &install)
+                    entries.append(entry)
+                    if case .developerID(let identity) = entry.key.kind { certificate = identity }
+                    return entries.count - 1
+                }
+            }
+            let identity: Int
+            let api: Int
+            let team: String
+            switch access.destination {
+            case .release(let identityChoice, let apiChoice):
+                identity = try select(identityChoice)
+                api = try select(apiChoice)
+                guard case .developerID(let selected) = entries[identity].key.kind, let teamID = selected.teamID,
+                      case .notarization = entries[api].key.kind else {
+                    throw HostSettingsError("Choose a Developer ID Application certificate and an App Store Connect key.")
+                }
+                team = teamID
+                let pin = entries[api].key.signing
+                guard pin == nil || (pin?.teamID == team && pin?.identity == entries[identity].key.id),
+                      !entries.contains(where: { $0.key.id != entries[api].key.id && $0.key.signing?.teamID == team }) else {
+                    throw HostSettingsError("This team already uses another key or signing identity. Review Automatic Signing in Coordinator Keychain.")
+                }
+                if pin == nil {
+                    entries[api].key.signing = AutomaticSigning(teamID: team, identity: entries[identity].key.id)
+                }
+                let prepared = entries[api].localIdentity?.fingerprint ?? current.cloud?.automatic[team]
+                if pin == nil || prepared != selected.id {
+                    entries[api].key.revision = UUID()
+                    prepareTeam = team
+                }
+            case .testFlight(let target, _, let identityRevision, let apiRevision):
+                guard target.id == access.repository.id, target.repository == access.repository.fullName,
+                      let signingID = target.distributionIdentity, let apiID = target.apiKey else {
+                    throw HostSettingsError("Review the app and signing keys in TestFlight.")
+                }
+                identity = try index(signingID, identityRevision)
+                api = try index(apiID, apiRevision)
+                _ = try Self.selected(target, in: entries, signing: true)
+                team = target.teamID
+            }
+            for grant in try access.grants(team: team, keys: [entries[identity].key, entries[api].key]) {
+                let i = grant.operation == .sign || grant.operation == .export ? identity : api
+                try grant.validate(for: entries[i].key)
+                if !entries[i].key.permits(grant) {
+                    entries[i].key.grants = entries[i].key.permissions + [grant]
+                    entries[i].key.revision = UUID()
+                }
+            }
         case .test:
             throw HostSettingsError("Request a signing test from the coordinator.")
         case .localTest(let id, let revision, let allow):
@@ -440,6 +525,9 @@ package actor ReleaseKeychain {
         func validate(_ repositories: [GitHubRepository]) throws {
             try Task.checkCancellation()
             guard generation == base else { throw HostSettingsError("Release keys changed. Refresh and try again.") }
+            if case .allowDistribution(let access) = request, !repositories.contains(access.repository) {
+                throw HostSettingsError("The repository changed or is no longer selected. Refresh and try again.")
+            }
             if case .grant(_, _, let grant, _) = request, !repositories.contains(grant.repository) {
                 throw HostSettingsError("Select this repository on the coordinator first.")
             }
@@ -463,21 +551,21 @@ package actor ReleaseKeychain {
         if case .distribution(let data, let password) = install {
             installed(try SigningUpdate.fingerprint(of: data, password: password, install: true))
         }
-        if let team = prepareTeam, let index = entries.firstIndex(where: { $0.key.signing?.teamID == team }),
-           current.cloud == nil || entries[index].key.localOnly == true {
-            let identity = try signingIdentity(for: entries[index].key, in: entries)
-            let archive = try await Self.localArchive(entries[index].localIdentity, for: identity.id, transfer: transfer)
-            entries[index].localIdentity = LocalIdentity(fingerprint: identity.id, archive: archive)
-            if certificate != nil { entries[index].key.revision = UUID() }
-            try validate(await authorize())
-        }
-        let local = entries.filter { $0.key.localOnly == true }
-        entries.removeAll { $0.key.localOnly == true }
         var sync = current.cloud?.summary
-        let previousLocal = previous.filter { $0.key.localOnly == true }
-        let localChanged = local.map(\.key) != previousLocal.map(\.key)
-        let registryChanged = entries.map(\.key) != current.entries.map(\.key)
         do {
+            if let team = prepareTeam, let index = entries.firstIndex(where: { $0.key.signing?.teamID == team }),
+               current.cloud == nil || entries[index].key.localOnly == true {
+                let identity = try signingIdentity(for: entries[index].key, in: entries)
+                let archive = try await Self.localArchive(entries[index].localIdentity, for: identity.id, transfer: transfer)
+                entries[index].localIdentity = LocalIdentity(fingerprint: identity.id, archive: archive)
+                if certificate != nil { entries[index].key.revision = UUID() }
+                try validate(await authorize())
+            }
+            let local = entries.filter { $0.key.localOnly == true }
+            entries.removeAll { $0.key.localOnly == true }
+            let previousLocal = previous.filter { $0.key.localOnly == true }
+            let localChanged = local.map(\.key) != previousLocal.map(\.key)
+            let registryChanged = entries.map(\.key) != current.entries.map(\.key)
             var record = current.cloud
             if registryChanged, var updated = record {
                 updated.entries = entries
@@ -507,12 +595,12 @@ package actor ReleaseKeychain {
                 }
             }
             generation = UUID()
+            entries += local
         } catch where install != nil {
             let retry = if case .distribution = install { "Select the .p12 file again to retry." }
                         else { "Select it from the coordinator’s Keychain to retry." }
             throw HostSettingsError("The identity is installed, but registration failed. \(retry) \(error.localizedDescription)")
         }
-        entries += local
         committed(previous.map(\.key), entries.map(\.key))
         return ReleaseKeyReport(keys: entries.map(\.key), saved: saved, sync: sync)
     }
@@ -535,13 +623,8 @@ package actor ReleaseKeychain {
                 return .failure(HostSettingsError("Review the team, repository and GitHub accounts in Coordinator Keychain."))
             }
             var authorized = entry.key
-            let users = entry.key.permissions.compactMap { grant -> SigningUser? in
-                guard grant.operation == .notarize, grant.team == team, grant.repository == repository,
-                      identity.key.permissions.contains(where: {
-                          $0.operation == .sign && $0.team == team && $0.sameJob(as: grant)
-                      }) else { return nil }
-                return grant.user
-            }
+            let users = entry.key.releasePermissions(with: identity.key, team: team)
+                .filter { $0.repository == repository }.compactMap(\.user)
             guard !users.isEmpty else { return .failure(HostSettingsError("Allow Sign Release and Notarize Release for the same job and account.")) }
             authorized.signing?.identityRevision = identity.key.revision
             authorized.signing?.users = users
