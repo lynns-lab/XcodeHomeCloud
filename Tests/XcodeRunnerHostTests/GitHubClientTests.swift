@@ -1796,6 +1796,15 @@ struct GitHubClientTests {
         await #expect(throws: HostSettingsError.self) { try await check(sha: "different") }
         await #expect(throws: HostSettingsError.self) { try await check(environment: "testflight-upload") }
         try await check()
+        let cancellation = GitHubTestTransport([
+            .init(path: "/repositories/12/actions/runs/8", body: #"{"run_attempt":1,"status":"waiting"}"#),
+            .init(path: "/repositories/12/actions/runs/8/cancel", body: "", status: 202),
+            .init(path: "/repositories/12/actions/runs/8", body: #"{"run_attempt":2,"status":"in_progress"}"#)
+        ])
+        let api = await cancellation.client
+        try await api.cancelAuthorization(receipt, repository: repo.id, accessToken: "test")
+        try await api.cancelAuthorization(receipt, repository: repo.id, accessToken: "test")
+        #expect(await cancellation.requests.map(\.httpMethod) == ["GET", "POST", "GET"])
     }
 
     @Test func signingChecksBothAccountsAndTheCurrentJobAttempt() async throws {

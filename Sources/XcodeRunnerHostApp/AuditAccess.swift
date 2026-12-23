@@ -132,8 +132,8 @@ extension ReleaseKeyRequest {
 extension ReleaseKey {
     var auditFields: [String: String] {
         var fields = ["keyID": id.uuidString, "revision": revision.uuidString,
-                      "repositories": repositories.map { String($0.id) }.sorted().joined(separator: ","),
-                      "users": (signing?.users ?? []).map { String($0.id) }.sorted().joined(separator: ",")]
+                      "repositories": Set(permissions.map { String($0.repository.id) }).sorted().joined(separator: ","),
+                      "users": Set(permissions.compactMap { $0.user.map { String($0.id) } }).sorted().joined(separator: ",")]
         fields["teamID"] = signing?.teamID
         switch kind {
         case .developerID(let identity):

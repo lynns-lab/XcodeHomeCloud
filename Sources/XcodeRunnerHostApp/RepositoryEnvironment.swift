@@ -75,7 +75,8 @@ extension HostSettingsModel {
                     var fields = change.fields
                     fields["keyID"] = change.key?.uuidString
                     fields.merge(saved.withLock { $0 }) { _, value in value }
-                    recordChange(change.event, outcome, details: fields, repository: change.repository, restricted: true)
+                    let repository = fields["repositoryID"].flatMap(Int.init) ?? change.repository
+                    recordChange(change.event, outcome, details: fields, repository: repository, restricted: true)
                 }
             }
             try checkAccess()
@@ -126,6 +127,15 @@ extension HostSettingsModel {
                 var fields = new?.auditFields ?? ["keyID": id.uuidString]
                 if let old {
                     for (key, value) in old.auditFields where fields[key] != value { fields["before." + key] = value }
+                }
+                if let grantID = change?.fields["grant"].flatMap(UUID.init(uuidString:)),
+                   let grant = (new?.permissions.first { $0.id == grantID } ?? old?.permissions.first { $0.id == grantID }) {
+                    fields["repositoryID"] = String(grant.repository.id)
+                    fields["operation"] = grant.operation.rawValue
+                    fields["userID"] = grant.user.map { String($0.id) }
+                    fields["workflow"] = grant.workflow
+                    fields["environment"] = grant.environment
+                    fields["branch"] = grant.branch
                 }
                 saved.withLock { $0 = fields }
             }) {

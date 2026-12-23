@@ -207,7 +207,7 @@ extension HostSettingsModel {
         managedMacs.identifySubmitters(in: &report)
         let deliveries = distribution.history(settings: self)
         if !deliveries.isEmpty { report.distributions = deliveries }
-        if let warning = distribution.issue {
+        if let warning = distribution.issue(visibleTo: self) {
             report.warning = [report.warning, warning].compactMap { $0 }.joined(separator: " ")
         }
         return report

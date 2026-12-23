@@ -103,7 +103,9 @@ final class KeyJobs {
         jobs[id] = job
         do {
             let grant = access.grant
-            let receipt = try await host.github.dispatch(grant, requestID: id)
+            try Task.checkCancellation()
+            // A local cancellation still needs the dispatch receipt to retire the pending workflow.
+            let receipt = try await Task { try await host.github.dispatch(grant, requestID: id) }.value
             job.receipt = receipt
             job.status.run = URL(string: "https://github.com/\(grant.repository.fullName)/actions/runs/\(receipt.id)")
             job.status.state = "Waiting for the GitHub Actions job"
@@ -124,9 +126,21 @@ final class KeyJobs {
                 try await Task.sleep(for: .milliseconds(250))
             }
             return job
-        } catch {
+        } catch let failure {
             finish(job, on: host)
-            throw error
+            if let receipt = job.receipt, !job.claimed {
+                do {
+                    try await Task { try await host.github.cancelAuthorization(receipt, grant: access.grant) }.value
+                } catch {
+                    var event = host.auditEvent("keys.cancelWorkflow", category: "signing", requester: dashboard, outcome: "failed")
+                    event.repository = String(access.grant.repository.id)
+                    event.details["githubRunID"] = String(receipt.id)
+                    event.restricted = true
+                    host.audit.record(event)
+                    throw HostSettingsError("\(failure.localizedDescription) Could not cancel GitHub run \(receipt.id). \(error.localizedDescription)")
+                }
+            }
+            throw failure
         }
     }
 

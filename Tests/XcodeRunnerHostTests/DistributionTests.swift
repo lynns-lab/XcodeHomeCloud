@@ -1236,6 +1236,7 @@ struct DistributionTests {
         #expect(reopened.ledger.runs.last?.canUpload == true)
         #expect(local.writeCount == 1)
         #expect(service.checked == [[first.id, other.id]])
+        #expect(reopened.ledger.runs.first?.checkedAt != nil)
 
         // Simulate a restart after committing the new references but before cleanup.
         var pending = reopened.ledger
@@ -1247,6 +1248,9 @@ struct DistributionTests {
         await interrupted.migrateKeys()
         #expect(legacy.read() == Data("replacement".utf8))
         #expect(interrupted.setupWarning != nil)
+        let host = Host()
+        host.visible = false
+        #expect(interrupted.issue(visibleTo: host) == nil)
         try legacy.write(bytes)
         let original = try #require(local.read())
         local.remove()
@@ -1418,7 +1422,12 @@ struct DistributionTests {
         #expect(updated.first?.localIdentity?.fingerprint == "b")
         #expect(try await registry.signingKey(for: repository, team: "TEAM").signing?.identity == signing.id)
         let permission = try #require(key.permissions.first)
-        _ = try await change(.revoke(id, key.revision, permission.id))
+        let latest = try #require(updated.first?.key)
+        _ = try await change(.revoke(id, latest.revision, permission.id))
+        let renewed = try #require(updated.last?.key)
+        _ = try await change(.remove(id: renewed.id, revision: renewed.revision))
+        let remaining = try JSONDecoder().decode([ReleaseKeychain.Entry].self, from: #require(store.read()))
+        #expect(remaining.first?.localIdentity == nil && remaining.first?.key.signing == nil)
         await #expect(throws: HostSettingsError.self) { try await registry.signingKey(for: repository, team: "TEAM") }
     }
 
@@ -1636,8 +1645,12 @@ struct DistributionTests {
         let passing = try await replacement.configureCloud(.restore(failed), manager: "New") { nil }
         #expect(passing.sync?.problems.isEmpty == true)
         #expect(try await replacement.answer(.list, authorize: { [] }).sync == passing.sync)
-        let revoked = try await replacement.answer(.remove(id: restored.id, revision: restored.revision), authorize: { [repo] })
-        #expect(revoked.keys.map(\.kind) == [.developerID(certificate)])
+        let beforeRemoval = try await replacement.answer(.list) { [repo] }
+        let pinned = try #require(beforeRemoval.keys.first { $0.id == restored.signing?.identity })
+        let revoked = try await replacement.answer(.remove(id: pinned.id, revision: pinned.revision), authorize: { [repo] })
+        #expect(revoked.keys.count == 1 && revoked.keys.first?.signing == nil)
+        let cleaned = try PropertyListDecoder().decode(CloudReleases.self, from: #require(cloud.read(first.id)))
+        #expect(cleaned.certificates.isEmpty && cleaned.automatic.isEmpty)
         await #expect(throws: HostSettingsError.self) { try await replacement.signingKey(for: repo, team: "TEAM") }
     }
 

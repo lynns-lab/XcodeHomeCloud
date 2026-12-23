@@ -422,6 +422,16 @@ package actor ReleaseKeychain {
             entries[i].key.revision = UUID()
         case .remove(let id, let revision):
             let i = try index(id, revision)
+            if case .developerID(let identity) = entries[i].key.kind {
+                for target in entries.indices {
+                    guard let signing = entries[target].key.signing else { continue }
+                    let prepared = entries[target].localIdentity?.fingerprint ?? current.cloud?.automatic[signing.teamID]
+                    guard signing.identity == id || (signing.identity == nil && prepared == identity.id) else { continue }
+                    entries[target].key.signing = nil
+                    entries[target].key.revision = UUID()
+                    entries[target].localIdentity = nil
+                }
+            }
             entries.remove(at: i)
         }
 
@@ -449,41 +459,46 @@ package actor ReleaseKeychain {
             let identity = try signingIdentity(for: entries[index].key, in: entries)
             let archive = try await Self.localArchive(entries[index].localIdentity, for: identity.id, transfer: transfer)
             entries[index].localIdentity = LocalIdentity(fingerprint: identity.id, archive: archive)
+            if certificate != nil { entries[index].key.revision = UUID() }
             try validate(await authorize())
         }
         let local = entries.filter { $0.key.localOnly == true }
         entries.removeAll { $0.key.localOnly == true }
-        let sync: ReleaseSync?
+        var sync = current.cloud?.summary
+        let previousLocal = previous.filter { $0.key.localOnly == true }
+        let localChanged = local.map(\.key) != previousLocal.map(\.key)
+        let registryChanged = entries.map(\.key) != current.entries.map(\.key)
         do {
-            if local.map(\.key) != previous.filter({ $0.key.localOnly == true }).map(\.key) {
-                try saveLocal(local)
-                sync = current.cloud?.summary
-            } else if var record = current.cloud {
-                record.entries = entries
-                await record.updateIdentities(replacing: current.cloud, team: prepareTeam, certificate: certificate?.id,
-                                              installed: identities, transfer: transfer)
-                if let prepareTeam {
-                    if let problem = record.problems[prepareTeam] { throw HostSettingsError(problem) }
-                }
+            var record = current.cloud
+            if registryChanged, var updated = record {
+                updated.entries = entries
+                await updated.updateIdentities(replacing: current.cloud, team: prepareTeam, certificate: certificate?.id,
+                                               installed: identities, transfer: transfer)
+                if let prepareTeam, let problem = updated.problems[prepareTeam] { throw HostSettingsError(problem) }
                 // A Keychain export prompt can outlive the dashboard's approval.
                 try validate(await authorize())
-                sync = try saveChanges(&record)
-            } else {
-                if entries.isEmpty { try store.remove() }
-                else { try store.write(JSONEncoder().encode(entries)) }
-                sync = nil
+                record = updated
             }
-            if let certificate, let prepareTeam,
-               local.contains(where: { $0.key.signing?.teamID == prepareTeam && $0.localIdentity?.fingerprint == certificate.id }) {
-                // A TestFlight import can also be paired with a synced Developer ID.
-                generation = UUID()
-                do { try saveLocal(local) }
-                catch {
-                    throw HostSettingsError("The certificate was replaced. Select it again in Automatic Signing to update the local key. " + error.localizedDescription)
+            // A synced Developer ID may be pinned by a local TestFlight import.
+            // Keep the two writes together with no suspension between them.
+            if localChanged { try saveLocal(local) }
+            if registryChanged {
+                do {
+                    if var record { sync = try saveChanges(&record) }
+                    else if entries.isEmpty { try store.remove() }
+                    else { try store.write(JSONEncoder().encode(entries)) }
+                } catch let failure {
+                    if localChanged {
+                        do { try saveLocal(previousLocal) }
+                        catch {
+                            throw HostSettingsError("Could not update the registry. \(failure.localizedDescription) Could not restore local signing settings. \(error.localizedDescription)")
+                        }
+                    }
+                    throw failure
                 }
             }
             generation = UUID()
-        } catch where install != nil && generation == base {
+        } catch where install != nil {
             throw HostSettingsError("The identity is installed, but registration failed. Select it from the manager’s Keychain to retry. \(error.localizedDescription)")
         }
         entries += local
@@ -570,6 +585,8 @@ package actor ReleaseKeychain {
         guard case .developerID(let identity) = key.kind, let selector = identity.selector,
               grant.map({ $0.operation == .test && key.permissions.contains($0) }) ?? (key.localTest == true),
               try registry().entries.contains(where: { $0.key == key }) else { throw HostSettingsError("Review Test Signing permissions.") }
+        try await authorize()
+        guard try registry().entries.contains(where: { $0.key == key }) else { throw HostSettingsError("Signing access changed.") }
         let archive = try await Self.localArchive(nil, for: identity.id, transfer: transfer)
         try await authorize()
         guard try registry().entries.contains(where: { $0.key == key }) else { throw HostSettingsError("Signing access changed.") }

@@ -425,6 +425,21 @@ struct GitHubClient: Sendable {
         return AuthorizationRun(id: receipt.workflow_run_id, sha: branch.commit.sha)
     }
 
+    func cancelAuthorization(_ run: AuthorizationRun, repository: Int, accessToken: String) async throws {
+        struct Attempt: Decodable { let run_attempt: Int; let status: String }
+        let path = "repositories/\(repository)/actions/runs/\(run.id)"
+        let current: Attempt = try await api(path: path, accessToken: accessToken, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData)
+        guard current.run_attempt == 1, current.status != "completed" else { return }
+        let url = URL(string: "https://api.github.com/")!.appending(path: path + "/cancel")
+        var post = apiRequest(url: url, accessToken: accessToken)
+        post.httpMethod = "POST"
+        do { _ = try await request(post) }
+        catch GitHubError.response(status: 409, message: _) {
+            guard try await authorizationState(run, repository: repository, accessToken: accessToken) == "completed"
+            else { throw HostSettingsError("GitHub could not cancel the authorization workflow.") }
+        }
+    }
+
     func authorizationState(_ run: AuthorizationRun, repository: Int, accessToken: String) async throws -> String {
         struct Run: Decodable { let status: String }
         let state: Run = try await api(path: "repositories/\(repository)/actions/runs/\(run.id)", accessToken: accessToken,

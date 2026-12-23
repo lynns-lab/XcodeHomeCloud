@@ -1475,6 +1475,14 @@ extension GitHubHostSettings {
         }
     }
 
+    func cancelAuthorization(_ run: GitHubClient.AuthorizationRun, grant: KeyGrant) async throws {
+        let repo = grant.repository
+        guard grant.user?.id == account?.id else { throw GitHubError.authenticationChanged }
+        try await authorize(repo.id, scope: repo.allowsNativeRunner ? .privateRunners : .publicRunners, accepting: false) { token in
+            try await client.cancelAuthorization(run, repository: repo.id, accessToken: token)
+        }
+    }
+
     func authorizationState(_ run: GitHubClient.AuthorizationRun, repository: GitHubRepository) async throws -> String {
         try await authorize(repository.id, scope: repository.allowsNativeRunner ? .privateRunners : .publicRunners, accepting: false) { token in
             try await client.authorizationState(run, repository: repository.id, accessToken: token)

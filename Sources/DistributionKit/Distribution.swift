@@ -268,6 +268,11 @@ package final class DistributionManager {
     package var setupWarning: String? {
         migrationIssues.isEmpty ? nil : migrationIssues.sorted { $0.key < $1.key }.map(\.value).joined(separator: "\n")
     }
+    package func issue(visibleTo settings: any DistributionHost) -> String? {
+        let visible = migrationIssues.filter { settings.hasPrivateRepository($0.key) }
+        return readFailure ?? (visible.isEmpty ? warning : visible.sorted { $0.key < $1.key }.map(\.value).joined(separator: "\n"))
+    }
+
     private let audit: @MainActor (DistributionEvent) -> Void
 
     /// A start still needs its dashboard while the manager checks the commit and build number.
@@ -561,7 +566,7 @@ package final class DistributionManager {
         }
         let visible = ledger.environments.filter { settings.hasPrivateRepository($0.id) }
         return DistributionReport(environments: visible, runs: ledger.history(for: Set(visible.map(\.id))),
-                                  plan: offer, warning: setupWarning ?? warning)
+                                  plan: offer, warning: issue(visibleTo: settings))
     }
 
     package func history(settings: any DistributionHost) -> [DistributionRun] {
@@ -764,16 +769,19 @@ package final class DistributionManager {
         var outcome = "pending"
         var reason: String? = "notVisibleYet"
         do {
-            if let result = try result.get() {
+            let status = try result.get()
+            next.checkedAt = Date()
+            if let result = status {
                 guard run.appleID == nil || run.appleID == result.id else {
                     throw HostSettingsError("Apple returned a different build. Verify it in App Store Connect.")
                 }
-                next.checkedAt = Date()
                 next.appleID = result.id
                 next.stage = result.stage
                 next.message = result.message
                 outcome = next.auditOutcome
                 reason = nil
+            } else if next.message?.hasPrefix("Could not check App Store Connect.") == true {
+                next.message = nil
             }
         } catch {
             outcome = "failed"
