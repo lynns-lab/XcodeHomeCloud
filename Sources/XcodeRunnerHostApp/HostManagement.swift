@@ -518,6 +518,9 @@ final class HostManagement {
                     case .keyRequest(let id, let request):
                         guard role == .dashboard, let settings = await self.settings else { return try await reply(.refused("Dashboard required.")) }
                         try await reply(settings.keyJobs.reply(id, request: request, dashboard: pairing.id, on: settings))
+                    case .cancelPreparation(let id):
+                        guard role == .dashboard, let settings = await self.settings else { return try await reply(.refused("Dashboard required.")) }
+                        try await reply(settings.keyJobs.cancelPreparation(id, dashboard: pairing.id, on: settings))
                     case .cancelKeyJob(let id):
                         guard role == .dashboard, let settings = await self.settings else { return try await reply(.refused("Dashboard required.")) }
                         do {

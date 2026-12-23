@@ -20,7 +20,7 @@ struct LocalDistributionService: DistributionService {
     private func authorized<T>(_ env: SigningEnvironment, upload: Bool, dashboard: UUID?,
                                perform: @MainActor (AppStoreConnect) async throws -> T) async throws -> T {
         let host = settings
-        @MainActor @Sendable func current() async throws -> KeyAccess {
+        @MainActor @Sendable func current(_ branch: String? = nil) async throws -> KeyAccess {
             try Task.checkCancellation()
             guard let actor = host.github.account?.id, let repo = host.github.selectedPrivateRepository(env.id),
                   host.isRunning, host.canDistribute(env), !upload || dashboard != nil,
@@ -28,14 +28,16 @@ struct LocalDistributionService: DistributionService {
                   host.distribution.ledger.environments.contains(where: { $0.id == env.id && $0.revision == env.revision }) else {
                 throw HostSettingsError("Review the repository, connected GitHub account and Allowed Macs in TestFlight.")
             }
-            return try await host.releaseKeys.access(env, upload: upload, repository: repo, actor: actor)
+            return try await host.releaseKeys.access(env, upload: upload, repository: repo, actor: actor, workflowBranch: branch)
         }
-        let access = try await current()
+        _ = try await current()
+        let branch = try await host.github.workflowBranch(repository: env.id)
+        let access = try await current(branch)
         let job = try await host.keyJobs.begin(access, on: host, dashboard: dashboard)
         defer { host.keyJobs.finish(job, on: host) }
         let store = try await host.releaseKeys.store(for: env, access: access) {
             try await host.keyJobs.check(job)
-            guard try await current() == access else { throw HostSettingsError("Key permissions changed.") }
+            guard try await current(branch) == access else { throw HostSettingsError("Key permissions changed.") }
         }
         let result = try await perform(store)
         job.success = true

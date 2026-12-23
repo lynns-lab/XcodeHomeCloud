@@ -63,7 +63,10 @@ struct ReleaseSigning: Sendable {
                 guard claims.exp > Date().timeIntervalSince1970,
                       try host.github.signingRepository(repository, publicVM: publicVM) == repo else { throw HostLinkError.rejected }
                 for key in access.keys { audit.allowed(key: key.id) }
+                audit.stage = "receipt"
+                audit.reason = "receiptSendFailed"
                 try await send(SigningFrame(bytes: value, done: true))
+                audit.record("receipt")
                 return
             }
             guard let team = request.team, let digest = request.digest, digest.count == 64,

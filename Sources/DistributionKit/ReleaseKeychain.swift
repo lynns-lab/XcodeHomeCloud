@@ -372,7 +372,16 @@ package actor ReleaseKeychain {
                 var updated = try makeEntry(name, material: replacement, excluding: entries[i].key, entries: entries, install: &install)
                 updated.localIdentity = entries[i].localIdentity
                 entries[i] = updated
-                if case .developerID(let identity) = updated.key.kind { certificate = identity }
+                if case .developerID(let identity) = updated.key.kind {
+                    certificate = identity
+                    if let dependent = entries.first(where: { $0.key.signing?.identity == id }),
+                       let team = dependent.key.signing?.teamID {
+                        guard identity.teamID == team else {
+                            throw HostSettingsError("Choose a replacement from the same team or turn off Automatic Signing first.")
+                        }
+                        prepareTeam = team
+                    }
+                }
             } else {
                 let name = try checkedName(name, excluding: id, entries: entries)
                 entries[i].key.name = name
@@ -461,8 +470,17 @@ package actor ReleaseKeychain {
                 else { try store.write(JSONEncoder().encode(entries)) }
                 sync = nil
             }
+            if let certificate, let prepareTeam,
+               local.contains(where: { $0.key.signing?.teamID == prepareTeam && $0.localIdentity?.fingerprint == certificate.id }) {
+                // A TestFlight import can also be paired with a synced Developer ID.
+                generation = UUID()
+                do { try saveLocal(local) }
+                catch {
+                    throw HostSettingsError("The certificate was replaced. Select it again in Automatic Signing to update the local key. " + error.localizedDescription)
+                }
+            }
             generation = UUID()
-        } catch where install != nil {
+        } catch where install != nil && generation == base {
             throw HostSettingsError("The identity is installed, but registration failed. Select it from the manager’s Keychain to retry. \(error.localizedDescription)")
         }
         entries += local

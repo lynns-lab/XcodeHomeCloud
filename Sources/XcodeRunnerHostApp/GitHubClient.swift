@@ -391,8 +391,14 @@ struct GitHubClient: Sendable {
         let sha: String
     }
 
-    func dispatch(_ grant: KeyGrant, requestID: UUID, accessToken: String) async throws -> AuthorizationRun {
+    func workflowBranch(repository: Int, accessToken: String) async throws -> String {
         struct Repository: Decodable { let default_branch: String }
+        let repo: Repository = try await api(path: "repositories/\(repository)", accessToken: accessToken,
+                                              cachePolicy: .reloadIgnoringLocalAndRemoteCacheData)
+        return repo.default_branch
+    }
+
+    func dispatch(_ grant: KeyGrant, requestID: UUID, accessToken: String) async throws -> AuthorizationRun {
         struct Branch: Decodable {
             struct Commit: Decodable { let sha: String }
             let name: String
@@ -402,11 +408,10 @@ struct GitHubClient: Sendable {
         struct Receipt: Decodable { let workflow_run_id: Int64 }
         let root = "repositories/\(grant.repository.id)"
         let fresh = URLRequest.CachePolicy.reloadIgnoringLocalAndRemoteCacheData
-        let repo: Repository = try await api(path: root, accessToken: accessToken, cachePolicy: fresh)
-        guard repo.default_branch == grant.branch else {
+        guard try await workflowBranch(repository: grant.repository.id, accessToken: accessToken) == grant.branch else {
             throw HostSettingsError("Choose the default branch for the authorization workflow.")
         }
-        let branch: Branch = try await api(path: "\(root)/branches/\(repo.default_branch)", accessToken: accessToken, cachePolicy: fresh)
+        let branch: Branch = try await api(path: "\(root)/branches/\(grant.branch)", accessToken: accessToken, cachePolicy: fresh)
         guard branch.name == grant.branch, branch.protected else {
             throw HostSettingsError("Protect the default branch before authorizing this key.")
         }

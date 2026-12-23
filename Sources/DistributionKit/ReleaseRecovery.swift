@@ -218,11 +218,18 @@ extension ReleaseKeychain {
             guard let signing = entries[index].key.signing, signing.identity == nil,
                   let fingerprint = automatic[signing.teamID] ?? entries[index].localIdentity?.fingerprint else { continue }
             let id: UUID
-            if let key = entries.first(where: { entry in
-                if case .developerID(let item) = entry.key.kind { return item.id == fingerprint && item.teamID == signing.teamID }
+            if let existing = entries.firstIndex(where: { entry in
+                if case .developerID(let item) = entry.key.kind { return item.id == fingerprint }
                 return false
             }) {
-                id = key.key.id
+                // Early registrations only stored the fingerprint and name.
+                guard case .developerID(let item) = entries[existing].key.kind else { continue }
+                if item.teamID == nil || item.selector == nil {
+                    guard let installed = try identities().first(where: { $0.id == fingerprint && $0.teamID == signing.teamID })
+                    else { continue }
+                    entries[existing].key.kind = .developerID(installed)
+                } else if item.teamID != signing.teamID { continue }
+                id = entries[existing].key.id
             } else {
                 guard let identity = try identities().first(where: { $0.id == fingerprint && $0.teamID == signing.teamID }) else { continue }
                 id = UUID()

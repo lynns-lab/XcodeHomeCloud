@@ -155,7 +155,7 @@ extension ReleaseKeychain {
         guard let issuer = UUID(uuidString: env.issuerID), let user = access.grant.user,
               [.read, .upload].contains(access.grant.operation),
               try self.access(env, upload: access.grant.operation == .upload,
-                              repository: access.grant.repository, actor: user.id) == access,
+                              repository: access.grant.repository, actor: user.id, workflowBranch: access.grant.branch) == access,
               let first = access.keys.first, let raw = try (registry().entries + localKeys()).first(where: { $0.key == first })?.privateKey
         else { throw HostSettingsError("App Store Connect permissions changed.") }
         let pem = try P256.Signing.PrivateKey(rawRepresentation: raw).pemRepresentation

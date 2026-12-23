@@ -28,6 +28,7 @@ final class KeyJobs {
     private struct Request {
         let dashboard: UUID
         let requiresAdministrator: Bool
+        var preparation: Task<Void, Never>?
         var result: HostLinkReply?
         var completed: Date?
     }
@@ -51,7 +52,7 @@ final class KeyJobs {
         default: false
         }
         requests[id] = Request(dashboard: dashboard, requiresAdministrator: requiresAdministrator)
-        Task {
+        let task = Task {
             let result: HostLinkReply
             do {
                 switch request {
@@ -61,9 +62,23 @@ final class KeyJobs {
                     result = .distribution(try await host.distribution.answer(action, from: dashboard, settings: host))
                 }
             } catch { result = .refused(error.localizedDescription) }
+            requests[id]?.preparation = nil
             requests[id]?.completed = Date()
             requests[id]?.result = result
         }
+        switch request {
+        case .distribution(.prepare), .distribution(.start): requests[id]?.preparation = task
+        default: break
+        }
+        return .pendingKeyRequest(id)
+    }
+
+    func cancelPreparation(_ id: UUID, dashboard: UUID, on host: HostSettingsModel) -> HostLinkReply {
+        guard host.authorizesDashboard(dashboard), let request = requests[id], request.dashboard == dashboard,
+              !request.requiresAdministrator else { return .refused("Check the manager and refresh Runs.") }
+        if let result = request.result { return result }
+        guard let task = request.preparation else { return .refused("Check Runs before cancelling this operation.") }
+        task.cancel()
         return .pendingKeyRequest(id)
     }
 
@@ -152,8 +167,7 @@ final class KeyJobs {
         // A fast runner may connect while the dispatch receipt is still in flight.
         while job.receipt == nil && !job.finished { try await Task.sleep(for: .milliseconds(100)) }
         guard !job.claimed, !job.finished, let receipt = job.receipt else { throw HostLinkError.rejected }
-        job.claimed = true
-        job.status.state = "Verifying GitHub OIDC"
+        var ownsJob = false
         do {
             var proof: ReleaseClaims?
             while !job.finished {
@@ -169,6 +183,9 @@ final class KeyJobs {
                         guard claims.exp > Date().timeIntervalSince1970 else { throw HostLinkError.rejected }
                     }
                     try await verify()
+                    guard !job.finished, job.failure == nil, ownsJob || !job.claimed else { throw HostLinkError.rejected }
+                    job.claimed = true
+                    ownsJob = true
                     proof = claims
                     job.verify = verify
                     job.status.state = "Authorized by GitHub"
@@ -180,11 +197,15 @@ final class KeyJobs {
                 job.heartbeat += 1
                 try await Task.sleep(for: .seconds(1))
             }
+            guard ownsJob else { throw HostLinkError.rejected }
             job.verify = nil
             try await send(SigningFrame(error: job.success ? nil : "The manager stopped the operation.", done: true))
+            audit.record("receipt", job.success ? "succeeded" : "failed")
         } catch {
-            job.failure = error
-            job.verify = nil
+            if ownsJob {
+                job.failure = error
+                job.verify = nil
+            }
             throw error
         }
     }

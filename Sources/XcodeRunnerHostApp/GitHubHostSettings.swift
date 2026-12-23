@@ -1459,6 +1459,12 @@ extension GitHubHostSettings {
         return repo
     }
 
+    func workflowBranch(repository: Int) async throws -> String {
+        try await authorize(repository, scope: .privateRunners, accepting: false) { token in
+            try await client.workflowBranch(repository: repository, accessToken: token)
+        }
+    }
+
     func dispatch(_ grant: KeyGrant, requestID: UUID) async throws -> GitHubClient.AuthorizationRun {
         let repo = grant.repository
         guard grant.user?.id == account?.id, try signingRepository(repo.id, publicVM: !repo.allowsNativeRunner) == repo else {

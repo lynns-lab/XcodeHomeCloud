@@ -86,7 +86,7 @@ struct AuditTrace: Encodable {
             return Summary(outcome: latest.outcome, steps: events.count)
         }
         if let last = events.last, last.category == "signing", !events.contains(where: { $0.category == "dispatch" }) {
-            let complete = last.event == "signing.receipt" || !["requested", "succeeded"].contains(last.outcome)
+            let complete = ["signing.receipt", "keys.authorization"].contains(last.event) || !["requested", "succeeded"].contains(last.outcome)
             return Summary(outcome: complete ? last.outcome : "pending", steps: events.count)
         }
         if events.contains(where: { $0.category == "dispatch" }) {

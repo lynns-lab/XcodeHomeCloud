@@ -1011,13 +1011,14 @@ struct DistributionTests {
         try FileManager.default.moveItem(at: file, to: original)
         try FileManager.default.createDirectory(at: file, withIntermediateDirectories: false)
         await restored.maintain()
-        #expect(restored.issue != nil)
+        try await waitUntil { restored.issue != nil }
         guard case .audit(let failed) = await settingsHost.answerAudit(.list(filter)) else { throw HostLinkError.unexpectedReply }
         #expect(failed.events.first?.event == "distribution.saveProgress" && failed.events.first?.actor == "system")
         #expect(restored.ledger.runs.first?.stage == .compliance)
         try FileManager.default.removeItem(at: file)
         try FileManager.default.moveItem(at: original, to: file)
         await restored.maintain()
+        try await waitUntil { restored.ledger.runs.first?.stage == .ready }
         #expect(restored.issue == nil)
         #expect(restored.ledger.runs.first?.stage == .ready)
         #expect(service.builds == 1 && service.uploads == 1)
@@ -1219,7 +1220,12 @@ struct DistributionTests {
         let current = try #require(manager.ledger.environments.first)
         #expect(current.apiKey != nil && current.distributionIdentity != nil)
         let reopened = DistributionManager(root: root, service: service, keys: keys, legacyStore: { _ in legacy })
+        service.pause = .checking
         await reopened.maintain()
+        try await waitUntil { service.paused }
+        await reopened.maintain()
+        service.pause = nil
+        try await waitUntil { !service.paused }
         #expect(reopened.ledger.environments == [current])
         #expect(reopened.ledger.runs.map(\.stage) == [.unknown, .processing, .archived])
         #expect(reopened.ledger.runs.first?.plan.delivery == .internalOnly)
@@ -1267,8 +1273,10 @@ struct DistributionTests {
             _ = try await keys.answer(.grant(key.id, key.revision, grant, login: "user"),
                                       resolve: { SigningUser(id: actor, login: $0, type: "User") }) { [repo] }
         }
+        try await allow(.read, branch: "previous-default")
         try await allow(.read)
-        let read = try await keys.access(target, upload: false, repository: repo, actor: 42)
+        let read = try await keys.access(target, upload: false, repository: repo, actor: 42, workflowBranch: "main")
+        #expect(read.grant.branch == "main")
         #expect(read.keys.count == 1)
         let readSession = try await keys.store(for: target, access: read) {}
         #expect(throws: HostSettingsError.self) { try readSession.requireUpload(for: target) }
@@ -1398,6 +1406,13 @@ struct DistributionTests {
         await #expect(throws: HostSettingsError.self) { try await registry.signingKey(for: repository, team: "OTHER") }
         let renamed = GitHubRepository(id: 1, fullName: "other/Tool", isPrivate: false, visibility: "public")
         await #expect(throws: HostSettingsError.self) { try await registry.signingKey(for: renamed, team: "TEAM") }
+        let current = try await registry.answer(.list) { [repository] }
+        let signing = try #require(current.keys.first { $0.id == identity.id })
+        _ = try await change(.edit(id: signing.id, revision: signing.revision, name: signing.name,
+                                   replacement: .installed(fingerprint: "b")))
+        let updated = try JSONDecoder().decode([ReleaseKeychain.Entry].self, from: #require(store.read()))
+        #expect(updated.first?.localIdentity?.fingerprint == "b")
+        #expect(try await registry.signingKey(for: repository, team: "TEAM").signing?.identity == signing.id)
         let permission = try #require(key.permissions.first)
         _ = try await change(.revoke(id, key.revision, permission.id))
         await #expect(throws: HostSettingsError.self) { try await registry.signingKey(for: repository, team: "TEAM") }
@@ -1518,6 +1533,26 @@ struct DistributionTests {
             let localIdentity: ReleaseKeychain.LocalIdentity
         }
         let legacy = LegacyEntry(key: key, privateKey: privateKey.rawRepresentation, localIdentity: prepared)
+        let restricted = GitHubRepository(id: 8, fullName: "owner/other", isPrivate: true, visibility: "private")
+        let original = try JSONDecoder().decode(DeveloperIdentity.self, from: Data(#"{"id":"one","name":"Test"}"#.utf8))
+        let identity = ReleaseKey(id: UUID(), revision: UUID(), name: "Signing", kind: .developerID(original), repositories: [repo])
+        var broader = key
+        broader.repositories.append(restricted)
+        struct OldEntry: Encodable {
+            let key: ReleaseKey
+            var privateKey: Data?
+            var localIdentity: ReleaseKeychain.LocalIdentity?
+        }
+        try old.write(JSONEncoder().encode([
+            OldEntry(key: broader, privateKey: legacy.privateKey, localIdentity: prepared),
+            OldEntry(key: identity)
+        ]))
+        let migrated = try await registered.answer(.list) { [repo, restricted] }
+        #expect(migrated.keys.count == 2)
+        #expect(migrated.keys.first?.signing?.identity == identity.id)
+        #expect(migrated.keys.last?.kind == .developerID(certificate))
+        _ = try await registered.signingKey(for: repo, team: "TEAM")
+        await #expect(throws: HostSettingsError.self) { try await registered.signingKey(for: restricted, team: "TEAM") }
         try old.write(JSONEncoder().encode([legacy]))
         key = try await change(.list)
         #expect(key.signing?.identity != nil)

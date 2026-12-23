@@ -7,7 +7,8 @@ struct KeyPermissions: View {
     let key: ReleaseKey
     @State private var adding = false
     @State private var confirmTest = false
-    @State private var tested = false
+    @State private var testedRevision: UUID?
+    @State private var testedFingerprint: String?
 
     private var configurations: [SigningEnvironment] {
         model.keychain.environments.filter { $0.apiKey == key.id || $0.distributionIdentity == key.id }
@@ -52,7 +53,9 @@ struct KeyPermissions: View {
                     Button("Allow Local Tests") { model.keychain.change(.localTest(key.id, key.revision, allow: true), using: model) }
                 }
                 if key.localTest == true { Button("Test Signing Locally") { runTest(nil) } }
-                if tested { Label("Signing test passed", systemImage: "checkmark.circle") }
+                if case .developerID(let identity) = key.kind, key.revision == testedRevision, identity.id == testedFingerprint {
+                    Label("Signing test passed", systemImage: "checkmark.circle")
+                }
             }
         }
         Section("Configured In") {
@@ -81,11 +84,12 @@ struct KeyPermissions: View {
     }
 
     private func runTest(_ grant: KeyGrant?) {
-        tested = false
+        testedRevision = nil
         Task {
             do {
                 let report = try await model.keychain.save(.test(key.id, key.revision, grant: grant), using: model)
-                tested = report.testedIdentity != nil
+                testedFingerprint = report.testedIdentity
+                testedRevision = key.revision
             } catch { model.keychain.changeError = error.localizedDescription }
         }
     }

@@ -94,6 +94,7 @@ struct ArchiveComposer: View {
     var initial: Int?
     @State private var confirmation: ArchivePlan?
     @State private var setup = false
+    @State private var starting: Task<Void, Never>?
 
     private var repositories: [GitHubRepository] {
         guard let github = model.manager.currentGitHub, github.managerName == nil else { return [] }
@@ -171,7 +172,9 @@ struct ArchiveComposer: View {
         HStack {
             Button("Get Build Number", systemImage: "arrow.clockwise") { model.refresh() }.disabled(busy || model.fetching)
             Spacer()
-            Button("Cancel", role: .cancel) { finish(nil) }.keyboardShortcut(.cancelAction).disabled(busy)
+            Button("Cancel", role: .cancel) {
+                if let starting { starting.cancel() } else { finish(nil) }
+            }.keyboardShortcut(.cancelAction).disabled(busy && starting == nil)
             Button(model.upload ? "Archive & Upload…" : "Create Archive") {
                 guard var proposal = model.plan else { return }
                 proposal.delivery = destination
@@ -185,11 +188,13 @@ struct ArchiveComposer: View {
     private func start(_ proposal: ArchivePlan) {
         guard !busy else { return }
         busy = true
-        Task {
-            defer { busy = false }
+        starting = Task {
+            defer { busy = false; starting = nil }
             do {
                 try await model.start(proposal)
                 finish(proposal.id)
+            } catch is CancellationError {
+                finish(nil)
             } catch { model.issue = error.localizedDescription + " Check Runs before starting a new archive." }
         }
     }

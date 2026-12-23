@@ -99,6 +99,7 @@ enum HostLinkRequest: Codable, Sendable {
     case repositoryEntries(RepositoryEnvironmentRequest)
     case releaseKeys(ReleaseKeyRequest)
     case keyRequest(UUID, KeyRequest?)
+    case cancelPreparation(UUID)
     case cancelKeyJob(UUID)
     case distribution(DistributionRequest)
     case buildArchive(ArchiveJob)

@@ -102,12 +102,13 @@ package struct KeyAccess: Equatable, Sendable {
     package let keys: [ReleaseKey]
     package let grant: KeyGrant
     package static func testFlight(_ environment: SigningEnvironment, upload: Bool, repository: GitHubRepository,
-                                   actor: Int?, keys: [ReleaseKey]) -> KeyAccess? {
+                                   actor: Int?, keys: [ReleaseKey], workflowBranch: String? = nil) -> KeyAccess? {
         guard let actor, let api = keys.first(where: { $0.id == environment.apiKey }),
               case .notarization(let id, let issuer) = api.kind, id == environment.keyID,
               issuer == UUID(uuidString: environment.issuerID) else { return nil }
         func allows(_ grant: KeyGrant, _ operation: KeyGrant.Operation) -> Bool {
             grant.operation == operation && grant.matches(environment) && grant.repository == repository && grant.user?.id == actor
+                && (workflowBranch == nil || workflowBranch == grant.branch)
         }
         for grant in api.permissions where allows(grant, upload ? .upload : .read) {
             if !upload { return KeyAccess(keys: [api], grant: grant) }
@@ -234,13 +235,14 @@ extension ReleaseKeychain {
         return [api, identity]
     }
 
-    package func access(_ environment: SigningEnvironment, upload: Bool, repository: GitHubRepository, actor: Int) throws -> KeyAccess {
+    package func access(_ environment: SigningEnvironment, upload: Bool, repository: GitHubRepository,
+                        actor: Int, workflowBranch: String? = nil) throws -> KeyAccess {
         let selected = try Self.selected(environment, in: allEntries(), signing: upload)
         if upload, try !distributionIdentities().contains(environment.fingerprint) {
             throw HostSettingsError("The selected Apple Distribution identity is no longer installed.")
         }
         if let access = KeyAccess.testFlight(environment, upload: upload, repository: repository,
-                                              actor: actor, keys: selected.map(\.key)) { return access }
+                                              actor: actor, keys: selected.map(\.key), workflowBranch: workflowBranch) { return access }
         throw HostSettingsError(upload
             ? "Allow Upload to TestFlight and Sign for TestFlight for the same GitHub job and account."
             : "Allow View TestFlight Builds for this app and the connected GitHub account in Apple Services.")

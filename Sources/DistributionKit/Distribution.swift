@@ -258,6 +258,7 @@ package final class DistributionManager {
     @ObservationIgnored private var cancelling = false
     @ObservationIgnored private var checking: Set<UUID> = []
     @ObservationIgnored private var postUpload: [UUID: Task<Void, Never>] = [:]
+    @ObservationIgnored private var statusChecks: [Int: Task<Void, Never>] = [:]
     @ObservationIgnored private var offers: [UUID: (ArchivePlan, Date)] = [:]
     @ObservationIgnored private var starting: [UUID: (plan: UUID, dashboard: UUID)] = [:]
     private let service: any DistributionService
@@ -483,6 +484,7 @@ package final class DistributionManager {
             try authorize(env, operatorID: id, settings: settings)
             let commit = try await settings.releaseCommit(env)
             let latest = try await service.latest(env, dashboard: id)
+            try Task.checkCancellation()
             try authorize(env, operatorID: id, settings: settings)
             let plan = ArchivePlan(environment: env, commit: commit, number: try ledger.nextNumber(for: env, latest: latest), delivery: .archive)
             offers[id] = (plan, Date())
@@ -593,6 +595,7 @@ package final class DistributionManager {
         let run: DistributionRun
         do {
             run = try await prepare()
+            try Task.checkCancellation()
             guard active == nil, settings.isRunning else {
                 throw HostSettingsError("The release runner is busy or unavailable. Try again when it is ready.")
             }
@@ -778,17 +781,23 @@ package final class DistributionManager {
     package func shutdown() async {
         active?.task.cancel()
         await active?.task.value
-        let pending = postUpload.values
+        let pending = Array(postUpload.values) + statusChecks.values
         for task in pending { task.cancel() }
         for task in pending { await task.value }
     }
 
     package func maintain() async {
         await migrateKeys()
-        let waiting = ledger.runs.filter { $0.stage.checksApple && $0.expires > Date() }
-        for (repository, runs) in Dictionary(grouping: waiting, by: { $0.plan.environment.id }) where !Task.isCancelled {
-            guard ledger.environments.contains(where: { $0.id == repository }) else { continue }
-            await check(runs, dashboard: nil)
+        // Each repository can have one scheduled authorization in flight. A queued job
+        // cannot delay archive cleanup or the next maintenance pass.
+        for env in ledger.environments where statusChecks[env.id] == nil && !Task.isCancelled {
+            guard ledger.runs.contains(where: { $0.plan.environment.id == env.id && $0.stage.checksApple && $0.expires > Date() }) else { continue }
+            statusChecks[env.id] = Task {
+                defer { statusChecks[env.id] = nil }
+                guard !Task.isCancelled else { return }
+                let waiting = ledger.runs.filter { $0.plan.environment.id == env.id && $0.stage.checksApple && $0.expires > Date() }
+                await check(waiting, dashboard: nil)
+            }
         }
         for run in ledger.runs where !Task.isCancelled {
             guard run.expires <= Date(), !run.removed, active == nil, !checking.contains(run.id),
