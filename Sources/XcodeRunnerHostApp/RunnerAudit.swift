@@ -68,12 +68,13 @@ import XcodeRunnerHostSupport
         details["guestStatus"] = guestStatus.map(String.init)
         details["helperSignal"] = helperSignal.map(String.init)
         details["helperStatus"] = helperStatus.map(String.init)
+        let cleanupOnly = cleanupFailed && (exitStatus ?? guestStatus) == 0 && workerAt != nil
         let result: (String, String?)
         if withdrawn && workerAt == nil { result = ("cancelled", "withdrawn") }
         else if cancelled { result = ("cancelled", "cancelled") }
         else if source == .vm && launchedAt != nil && !guestError && exitStatus == nil && signal == nil && guestStatus == nil {
             result = ("unknown", "guestStatusMissing")
-        } else if guestError || signal != nil || (exitStatus ?? guestStatus ?? 0) != 0 || (failed && !cleanupFailed) {
+        } else if guestError || signal != nil || (exitStatus ?? guestStatus ?? 0) != 0 || (failed && !cleanupOnly) {
             result = ("failed", workerAt == nil ? "startupFailed" : "listenerFailed")
         } else if workerAt == nil { result = ("unknown", "workerNotObserved") }
         else if exitStatus == nil && guestStatus == nil { result = ("unknown", "listenerStatusMissing") }

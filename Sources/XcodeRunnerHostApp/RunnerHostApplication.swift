@@ -264,6 +264,32 @@ private extension Subprocess.PlatformOptions {
     }
 }
 
+// The helper exits with EXIT_FAILURE for both signals and marker release errors.
+// Preserve each observation independently on its private datagram socket.
+enum ListenerReport: Equatable {
+    case exited(Int32)
+    case signaled(Int32)
+    case cleanupFailed
+
+    func send(to descriptor: Int32) {
+        var value: Int32 = switch self {
+        case .exited(let code): code
+        case .signaled(let signal): -signal
+        case .cleanupFailed: .max
+        }
+        _ = Darwin.send(descriptor, &value, MemoryLayout<Int32>.size, MSG_DONTWAIT)
+    }
+
+    @MainActor static func read(from descriptor: Int32, into audit: RunnerAudit) {
+        var value: Int32 = 0
+        while recv(descriptor, &value, MemoryLayout<Int32>.size, MSG_DONTWAIT) == MemoryLayout<Int32>.size {
+            if value == .max { audit.cleanupFailed = true }
+            else if value < 0, value != .min { audit.signal = -value }
+            else { audit.exitStatus = value }
+        }
+    }
+}
+
 @MainActor
 private final class RunnerService {
     private let directory: URL
@@ -312,20 +338,20 @@ private final class RunnerService {
                         output: .currentStandardOutput,
                         error: .currentStandardError
                     ).terminationStatus
-                    // The helper itself exits with EXIT_FAILURE for a signal. Send the
-                    // service status before releasing the job marker can fail.
                     if let descriptor {
-                        var value: Int32 = switch result {
-                        case .exited(let code): code
-                        case .signaled(let signal): -signal
+                        switch result {
+                        case .exited(let code): ListenerReport.exited(code).send(to: descriptor)
+                        case .signaled(let signal): ListenerReport.signaled(signal).send(to: descriptor)
                         }
-                        _ = Darwin.send(descriptor, &value, MemoryLayout<Int32>.size, MSG_DONTWAIT)
                     }
                     return result
                 }
                 if case .exited(let code) = result { status = code }
                 print("Official runner service ended with \(result).")
             } catch {
+                if let descriptor, error is HostExecutionCleanupFailure {
+                    ListenerReport.cleanupFailed.send(to: descriptor)
+                }
                 print("Official runner service ended: \(error)")
             }
             // The service reaps this helper and cleans its group. If the service died, this helper owns cleanup.
@@ -1476,7 +1502,12 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
         // Helpers retain this same open-file lock until their services finish shutting down.
         var sockets: [Int32] = [-1, -1]
         let reporting = socketpair(AF_UNIX, SOCK_DGRAM, 0, &sockets) == 0
-        defer { if reporting { for socket in sockets { close(socket) } } }
+        defer {
+            if reporting {
+                ListenerReport.read(from: sockets[0], into: audit)
+                for socket in sockets { close(socket) }
+            }
+        }
         if reporting {
             options.inheritOwnership(lockDescriptor, slot, sockets[1])
         } else {
@@ -1547,16 +1578,10 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
             do { try await Self.cleanUpServiceGroupAfterExit(group) }
             catch { audit.cleanupFailed = true; throw error }
         }
-        var listener: Int32 = 0
-        if reporting, recv(sockets[0], &listener, MemoryLayout<Int32>.size, MSG_DONTWAIT) == MemoryLayout<Int32>.size {
-            if listener < 0 { audit.signal = -listener }
-            else { audit.exitStatus = listener }
-        }
         switch result.terminationStatus {
         case .exited(let status): audit.helperStatus = status
         case .signaled(let signal): audit.helperSignal = signal
         }
-        if audit.exitStatus == 0, result.terminationStatus != .exited(0) { audit.cleanupFailed = true }
         guard result.terminationStatus == .exited(0) else {
             throw HostSettingsError("GitHub runner \(name) ended with \(result.terminationStatus). See \(log.path).")
         }
