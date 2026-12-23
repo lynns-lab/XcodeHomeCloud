@@ -459,7 +459,7 @@ final class GitHubJobDispatch {
             var fields = [String: String]()
             fields["githubRunID"] = event.details?.workflowRunId.map(String.init)
             fields["scaleSetJobID"] = event.details?.jobId?.uuidString
-            fields["runnerID"] = event.runnerId.flatMap { $0 == 0 ? nil : String($0) } ?? run?.runner.map(String.init)
+            fields["runnerID"] = event.runnerId.flatMap { $0 == 0 ? nil : String($0) }
             fields["runnerRequestID"] = event.runnerRequestId.flatMap { $0 == 0 ? nil : String($0) }
             fields["attempt"] = event.details?.workflowRunAttempt.map(String.init)
             let name = started ? "jobStarted" : "jobCompleted"
@@ -467,9 +467,12 @@ final class GitHubJobDispatch {
             if previous == nil || fields.contains(where: { previous?[$0.key] != $0.value }) {
                 run?.observedFields[name, default: [:]].merge(fields) { _, new in new }
                 fields["pollID"] = pollID?.uuidString
-                fields["match"] = run == nil ? "unresolved" : "runner"
+                // The scheduler only knows active reservations. A late report can refer to
+                // a prior attempt, so leave request-only matches to the retained audit history.
+                let matched = fields["runnerID"] != nil && run != nil
+                fields["match"] = matched ? "runner" : "unresolved"
                 observe(name, started ? "running" : "completed",
-                        run: run, slot: slot, intake: intake, details: fields)
+                        run: matched ? run : nil, slot: matched ? slot : nil, intake: intake, details: fields)
             }
             guard let run else { continue }
             if event.messageType == "JobStarted" {
@@ -545,9 +548,12 @@ final class GitHubJobDispatch {
             active[offer.slot] = run
             if audit != nil {
                 let order = eligible.map { options[$0].slot.mac }
+                let ranked = eligible.sorted {
+                    (times[options[$0].slot.mac] ?? fastest) < (times[options[$1].slot.mac] ?? fastest)
+                }
                 for candidate in options.indices {
                     let slot = options[candidate].slot
-                    let rank = eligible.firstIndex(of: candidate)
+                    let rank = ranked.firstIndex(of: candidate)
                     var fields = (estimates ?? .init()).auditFields(for: slot.mac, rotation: order, rank: rank ?? -1, slots: nil, xcode: nil)
                     fields["available"] = String(eligible.count { options[$0].slot.mac == slot.mac })
                     fields["capacity"] = "offered"

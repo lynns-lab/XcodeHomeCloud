@@ -161,9 +161,12 @@ struct AuditTrace: Encodable {
                 return confirmed.outcome
             }
             if group.contains(where: { $0.event == "dispatch.jobCompleted" || $0.outcome == "completed" }) { return "completed" }
-            if let dispatch = group.compactMap({ $0.details["dispatchID"] }).first,
-               let exit = decisions.last(where: { $0.event == "dispatch.listenerExit" && $0.details["dispatchID"] == dispatch }) {
-                return exit.outcome == "failed" ? "failed" : "unknown"
+            if let dispatch = group.compactMap({ $0.details["dispatchID"] }).first {
+                let history = decisions.filter { $0.details["dispatchID"] == dispatch }
+                if let exit = history.last(where: { $0.event == "dispatch.listenerExit" }) {
+                    return exit.outcome == "failed" ? "failed" : "unknown"
+                }
+                if history.contains(where: { $0.event == "dispatch.released" }) { return "unknown" }
             }
             return "running"
         }
@@ -175,6 +178,9 @@ struct AuditTrace: Encodable {
             if last.event == "dispatch.dispatched", let exit = decisions.last(where: {
                 $0.event == "dispatch.listenerExit" && $0.operationID == last.operationID
             }) { return exit.outcome == "failed" ? "failed" : "unknown" }
+            if last.event == "dispatch.dispatched", decisions.contains(where: {
+                $0.event == "dispatch.released" && $0.operationID == last.operationID
+            }) { return "unknown" }
             return last.outcome
         }
         return "pending"
