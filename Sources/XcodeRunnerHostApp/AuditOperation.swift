@@ -85,7 +85,7 @@ struct AuditTrace: Encodable {
         // A --dispatch trace includes prior attempts for context, but only the
         // last reservation determines its outcome. Workflow traces aggregate jobs.
         let reservation = dispatchID.map { id in
-            let predecessors = Set(events.compactMap { $0.details["previousDispatchID"] })
+            let predecessors = Set(events.flatMap { [$0.details["previousDispatchID"], $0.details["failedDeliveryID"]].compactMap { $0 } })
             let latest = events.last { event in
                 guard event.category == "dispatch", let current = event.details["dispatchID"] else { return false }
                 return !predecessors.contains(current)
@@ -205,11 +205,12 @@ struct AuditTrace: Encodable {
     }
 
     private func deliveryOutcome(_ decisions: [AuditEvent]) -> String {
-        if let last = decisions.last(where: { ["dispatch.reserved", "dispatch.delivery", "dispatch.withdrawn", "dispatch.dispatched"].contains($0.event) }) {
-            if last.event == "dispatch.dispatched", let exit = decisions.last(where: {
+        let states = ["dispatch.reserved", "dispatch.delivery", "dispatch.withdrawn", "dispatch.dispatched", "dispatch.withdrawalRescinded"]
+        if let last = decisions.last(where: { states.contains($0.event) }) {
+            if last.outcome == "delivered", let exit = decisions.last(where: {
                 $0.event == "dispatch.listenerExit" && $0.operationID == last.operationID
             }) { return exit.outcome == "failed" ? "failed" : "unknown" }
-            if last.event == "dispatch.dispatched", decisions.contains(where: {
+            if last.outcome == "delivered", decisions.contains(where: {
                 $0.event == "dispatch.released" && $0.operationID == last.operationID
             }) { return "unknown" }
             return last.outcome

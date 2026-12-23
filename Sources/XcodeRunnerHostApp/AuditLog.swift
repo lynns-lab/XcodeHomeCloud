@@ -201,6 +201,7 @@ private actor AuditStore {
             try #sql("CREATE INDEX auditRunner ON auditEvents(repository, json_extract(details, '$.runnerID'))").execute(db)
             try #sql("CREATE INDEX auditDispatch ON auditEvents(json_extract(details, '$.dispatchID'))").execute(db)
             try #sql("CREATE INDEX auditPreviousDispatch ON auditEvents(json_extract(details, '$.previousDispatchID'))").execute(db)
+            try #sql("CREATE INDEX auditFailedDelivery ON auditEvents(json_extract(details, '$.failedDeliveryID'))").execute(db)
             try #sql("CREATE INDEX auditJobIdentity ON auditEvents(repository, json_extract(details, '$.scaleSetJobID'))").execute(db)
             try #sql("CREATE INDEX auditRequestIdentity ON auditEvents(repository, json_extract(details, '$.runnerRequestID'))").execute(db)
             try #sql("CREATE INDEX auditGitHubRun ON auditEvents(json_extract(details, '$.githubRunID'))").execute(db)
@@ -351,7 +352,7 @@ private actor AuditStore {
         entry.mac = match.mac
         entry.macName = match.macName
         entry.operationID = match.operationID
-        for key in ["dispatchID", "previousDispatchID", "attemptID", "macID", "slot", "demandID", "demandRunID", "demandJobID"] {
+        for key in ["dispatchID", "previousDispatchID", "failedDeliveryID", "attemptID", "macID", "slot", "demandID", "demandRunID", "demandJobID"] {
             entry.details[key] = match.details[key]
         }
         entry.details["match"] = match.details["dispatchID"] == nil ? "unresolved" : "runner"
@@ -374,7 +375,7 @@ private actor AuditStore {
                 }
             }
             try Self.resolve(&orphan, in: db, cutoff: cutoff)
-            guard orphan.operationID == entry.operationID else { continue }
+            guard orphan.operationID == entry.operationID || orphan.details["dispatchID"] != nil else { continue }
             for var report in group {
                 Self.attach(&report, to: orphan)
                 try AuditEvent.update(report).execute(db)
@@ -552,6 +553,7 @@ private actor AuditStore {
                     let matches = try rows.where {
                         $0.event.neq("dispatch.candidate") && (
                         #sql("json_extract(\($0.details), '$.dispatchID')", as: String?.self).in(batch) ||
+                        #sql("json_extract(\($0.details), '$.failedDeliveryID')", as: String?.self).in(batch) ||
                         #sql("json_extract(\($0.details), '$.previousDispatchID')", as: String?.self).in(batch))
                     }.fetchAll(db)
                     for match in matches {
@@ -560,7 +562,8 @@ private actor AuditStore {
                         if let demand = match.details["demandID"], let id = match.details["dispatchID"] {
                             demandByDispatch[id] = demand
                         }
-                        for id in [match.details["previousDispatchID"], match.details["dispatchID"]].compactMap({ $0 }) {
+                        let linked = ["previousDispatchID", "failedDeliveryID", "dispatchID"]
+                        for id in linked.compactMap({ match.details[$0] }) {
                             if ids.insert(id).inserted { remaining.insert(id) }
                         }
                     }

@@ -340,7 +340,14 @@ final class GitHubJobDispatch {
         let time = now()
         let withdrawn = runs.filter { shouldWithdraw($0, at: time) }
         for (slot, run) in active where slot.mac == mac {
-            guard withdrawn.contains(where: { $0 === run }) else { run.withdrawal = nil; continue }
+            guard withdrawn.contains(where: { $0 === run }) else {
+                if run.withdrawal == "surplus", run.pickedUp == nil, !run.completed {
+                    observe("withdrawalRescinded", run.delivered ? "delivered" : "pending",
+                            run: run, slot: slot, reason: "demandChanged")
+                }
+                run.withdrawal = nil
+                continue
+            }
             let reason = run.pickupTimedOut(at: time) ? "pickupTimeout" : "surplus"
             if run.withdrawal != reason {
                 run.withdrawal = reason
@@ -851,6 +858,9 @@ extension GitHubJobDispatch {
             fields["dispatchID"] = run.id.uuidString
             fields["attemptID"] = run.id.uuidString
             fields["previousDispatchID"] = run.previousDispatch?.uuidString
+            if run.demand.previousDispatch != run.previousDispatch {
+                fields["failedDeliveryID"] = run.demand.previousDispatch?.uuidString
+            }
             fields["runnerID"] = fields["runnerID"] ?? run.runner.map(String.init)
             fields["match"] = fields["match"] ?? (run.pickedUp == nil ? "unresolved" : "runner")
         }
