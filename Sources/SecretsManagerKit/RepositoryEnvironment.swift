@@ -24,12 +24,7 @@ package struct RepositoryEnvironment {
         switch action {
         case .list: break
         case .set(let name, let value, let replacing):
-            let key = try RepositoryEnvironmentRequest.normalized(name)
-            guard !["PATH", "HOME", "TMPDIR", "LANG", "DEVELOPER_DIR", "BASH_ENV", "ENV", "SHELL", "GIT_EXEC_PATH",
-                    "SWBBUILDSERVICE_PATH", "XCODE_XCCONFIG_FILE"].contains(key),
-                  !["DYLD_", "XCODE_RUNNER_", "TEST_RUNNER_"].contains(where: key.hasPrefix) else {
-                throw HostSettingsError("The runner manages this name. Choose a different name.")
-            }
+            let key = try RepositoryEnvironmentRequest.executionName(name)
             guard !value.isEmpty, !value.utf8.contains(0) else {
                 throw HostSettingsError("Enter a nonempty text value without NUL characters.")
             }
@@ -49,5 +44,17 @@ package struct RepositoryEnvironment {
         return values[keyPath: field].keys.sorted().map {
             RepositoryEntry(name: $0, value: isSecret ? nil : values.variables[$0])
         }
+    }
+}
+
+extension RepositoryEnvironmentRequest {
+    package static func executionName(_ name: String) throws -> String {
+        let key = try normalized(name)
+        guard !["PATH", "HOME", "TMPDIR", "LANG", "DEVELOPER_DIR", "BASH_ENV", "ENV", "SHELL", "GIT_EXEC_PATH",
+                "SWBBUILDSERVICE_PATH", "XCODE_XCCONFIG_FILE"].contains(key),
+              !["DYLD_", "XCODE_RUNNER_", "TEST_RUNNER_"].contains(where: key.hasPrefix) else {
+            throw HostSettingsError("The runner manages this name. Choose a different name.")
+        }
+        return key
     }
 }

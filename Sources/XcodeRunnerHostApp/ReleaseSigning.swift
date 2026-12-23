@@ -43,6 +43,29 @@ struct ReleaseSigning: Sendable {
             audit.reason = "repositoryUnavailable"
             let repo = try host.github.signingRepository(repository, publicVM: publicVM)
             audit.reason = "invalidRequest"
+            if let id = request.authorization {
+                try await host.keyJobs.connect(id, repository: repo, host: host, runner: runner, audit: audit,
+                                               send: send, receive: receive, assignment: checkJob)
+                return
+            }
+            if let alias = request.secret {
+                let claims = try await Self.proof(for: alias, send: send, receive: receive)
+                let options = try await host.releaseKeys.shared(repo, alias: alias)
+                guard let access = options.first(where: {
+                    $0.grant.user.map { String($0.id) } == claims.actor_id && $0.grant.environment == claims.environment
+                        && "refs/heads/" + $0.grant.branch == claims.ref
+                        && "\(repo.fullName)/.github/workflows/\($0.grant.workflow)@\(claims.ref)" == claims.workflow_ref
+                }) else { throw HostLinkError.rejected }
+                try await host.github.checkSigningRun(claims, repository: repo, runner: runner, policy: access.policy,
+                                                      grant: access.grant, verified: audit.verified)
+                let value = try await host.releaseKeys.value(for: access)
+                try checkJob()
+                guard claims.exp > Date().timeIntervalSince1970,
+                      try host.github.signingRepository(repository, publicVM: publicVM) == repo else { throw HostLinkError.rejected }
+                for key in access.keys { audit.allowed(key: key.id) }
+                try await send(SigningFrame(bytes: value, done: true))
+                return
+            }
             guard let team = request.team, let digest = request.digest, digest.count == 64,
                   digest.allSatisfy({ $0.isASCII && $0.isHexDigit }) else { throw HostLinkError.rejected }
             audit.reason = "keyUnavailable"
@@ -60,7 +83,7 @@ struct ReleaseSigning: Sendable {
             let (keys, response) = try await URLSession.shared.data(from: keysURL)
             guard (response as? HTTPURLResponse)?.statusCode == 200, response.url == keysURL else { throw HostLinkError.rejected }
             audit.reason = "claimsNotVerified"
-            let claims = try ReleaseClaims.verify(token, audience: audience, keys: keys, now: Date())
+            var claims = try ReleaseClaims.verify(token, audience: audience, keys: keys, now: Date())
 
             @MainActor func checkAccess() async throws {
                 let current: Result<ReleaseKey, HostSettingsError>
@@ -86,6 +109,7 @@ struct ReleaseSigning: Sendable {
                 try await host.github.checkSigningRun(claims, repository: repo, runner: runner, policy: policy,
                                                       verified: audit.verified)
                 try await checkAccess()
+                guard claims.exp > Date().timeIntervalSince1970 else { throw HostLinkError.rejected }
                 audit.allowed(key: key.id)
             }
             try await authorize()
@@ -113,8 +137,21 @@ struct ReleaseSigning: Sendable {
                     try checkJob()
                     if let pending { return try await pending.value }
                     let pulse = Task {
-                        try await send(SigningFrame(bytes: Data()))
-                        _ = try await receive()
+                        if claims.exp < Date().timeIntervalSince1970 + 30 {
+                            let challenge = "urn:xcodehomecloud:sign:\(UUID().uuidString):\(team):\(digest)"
+                            try await send(SigningFrame(challenge: challenge, bytes: Data()))
+                            guard let response = try await receive().token else {
+                                throw HostSettingsError("Update sign-release.swift to renew GitHub OIDC authorization.")
+                            }
+                            let fresh = try ReleaseClaims.verify(response, audience: challenge, keys: keys, now: Date())
+                            guard fresh.run_id == claims.run_id, fresh.run_attempt == claims.run_attempt,
+                                  fresh.sha == claims.sha, fresh.actor_id == claims.actor_id else { throw HostLinkError.rejected }
+                            claims = fresh
+                            try await authorize()
+                        } else {
+                            try await send(SigningFrame(bytes: Data()))
+                            _ = try await receive()
+                        }
                     }
                     pending = pulse
                     defer { pending = nil }
@@ -123,6 +160,7 @@ struct ReleaseSigning: Sendable {
                 let output = try await Self.whileAssigned(confirm) {
                     try await registry.sign(input, with: key, in: root, lease: lease, progress: audit.progress) { step in
                         try await confirm()
+                        if step == .sign, claims.exp <= Date().timeIntervalSince1970 { throw HostLinkError.rejected }
                         if step == .notarize {
                             audit.stage = "recheck"
                             try await authorize()

@@ -98,6 +98,8 @@ enum HostLinkRequest: Codable, Sendable {
     case deliverAudit(AuditDelivery)
     case repositoryEntries(RepositoryEnvironmentRequest)
     case releaseKeys(ReleaseKeyRequest)
+    case keyRequest(UUID, KeyRequest?)
+    case cancelKeyJob(UUID)
     case distribution(DistributionRequest)
     case buildArchive(ArchiveJob)
     case archiveChunk(Data)
@@ -355,7 +357,13 @@ enum RemoteOperationEvent: Codable, Sendable {
     case finished(cleanupWarning: String? = nil)
 }
 
+enum KeyRequest: Codable, Sendable {
+    case keys(ReleaseKeyRequest)
+    case distribution(DistributionRequest)
+}
+
 enum HostLinkReply: Codable, Sendable {
+    case pendingKeyRequest(UUID)
     case signingFrame(SigningFrame)
     case compilerCache(CompilerReply)
     case nativePlan(NativePlan)

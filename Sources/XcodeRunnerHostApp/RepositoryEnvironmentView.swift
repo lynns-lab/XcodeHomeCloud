@@ -14,6 +14,8 @@ extension RepositoryKeyKind {
 final class RepositoryEnvironmentModel {
     let repository: GitHubRepository
     let login: String
+    enum Section { case entries, signing, testFlight }
+    var section = Section.entries
     var signing: SigningModel?
     var github = false
     var kind = RepositoryKeyKind.secret
@@ -71,21 +73,64 @@ struct RepositoryEnvironmentView: View {
     private var repository: GitHubRepository { environment.repository }
 
     var body: some View {
-        if let entries = environment.entries {
-            RepositoryEntriesView(model: model, data: entries)
-                .id(ObjectIdentifier(entries))
-                .safeAreaBar(edge: .top, alignment: .leading) {
-                    RepositoryReleaseKeys(model: model, repository: repository)
+        VStack(spacing: 0) {
+            Picker("Settings", selection: $environment.section) {
+                Text("Secrets & Variables").tag(RepositoryEnvironmentModel.Section.entries)
+                Text("Code Signing").tag(RepositoryEnvironmentModel.Section.signing)
+                if repository.allowsNativeRunner {
+                    Text("TestFlight").tag(RepositoryEnvironmentModel.Section.testFlight)
                 }
-                .safeAreaBar(edge: .bottom, alignment: .leading) {
-                    if !environment.actions {
-                        Text("Saved in the Keychain on \(model.manager.mac.object).")
-                            .foregroundStyle(.secondary).padding()
+            }.labelsHidden().pickerStyle(.segmented).padding()
+            Divider()
+            switch environment.section {
+            case .entries:
+                if let entries = environment.entries {
+                    RepositoryEntriesView(model: model, data: entries)
+                        .id(ObjectIdentifier(entries))
+                        .safeAreaBar(edge: .top, alignment: .leading) {
+                            RepositoryReleaseKeys(model: model, repository: repository)
+                        }
+                        .safeAreaBar(edge: .bottom, alignment: .leading) {
+                            if !environment.actions {
+                                Text("Saved in the Keychain on \(model.manager.mac.object).")
+                                    .foregroundStyle(.secondary).padding()
+                            }
+                        }
+                }
+            case .signing:
+                Form {
+                    Section("Automatic Signing") {
+                        Label("GitHub OIDC Required", systemImage: "lock.fill")
+                        Text("Choose a team’s API key to set its Developer ID identity and review permissions for release.yml.")
+                        ForEach(model.keychain.keys) { api in
+                            if case .notarization = api.kind {
+                                let identity = model.keychain.keys.first { $0.id == api.signing?.identity }
+                                let allowed = api.permissions.contains { permission in
+                                    permission.operation == .notarize && permission.repository == repository &&
+                                    permission.team == api.signing?.teamID && identity?.permissions.contains {
+                                        $0.operation == .sign && $0.repository == repository && $0.team == permission.team &&
+                                        $0.user?.id == permission.user?.id
+                                    } == true
+                                }
+                                Button { model.selectedEnvironment = .releaseKey(api.id) } label: {
+                                    LabeledContent(api.name, value: allowed ? "Configured" : "Needs Setup")
+                                }
+                                if let identity {
+                                    Button(identity.name) { model.selectedEnvironment = .releaseKey(identity.id) }
+                                }
+                            }
+                        }
+                        Button("Add Key…") { model.keychain.editor = ReleaseKeyEditorDraft() }
                     }
-                }
-                .sheet(item: $environment.signing) {
-                    RepositorySigningView(model: model, repository: repository, signing: $0)
-                }
+                    if let issue = model.keychain.issue { ErrorText(issue) }
+                }.formStyle(.grouped)
+            case .testFlight:
+                if let signing = environment.signing {
+                    RepositorySigningView(model: model, repository: repository, signing: signing)
+                } else { ProgressView() }
+            }
+        }.onChange(of: environment.section, initial: true) {
+            if environment.section == .testFlight { environment.signing = SigningModel(model) }
         }
     }
 }
@@ -314,24 +359,16 @@ private struct RepositorySigningView: View {
     let model: OverviewModel
     let repository: GitHubRepository
     let signing: SigningModel
-    @Environment(\.dismiss) private var dismiss
-
     var body: some View {
         VStack(alignment: .leading) {
-            Text("Signing & TestFlight").font(.title2.bold())
             if let error = signing.error { ErrorText(error) }
             else if model.localManager != nil || signing.remote != nil {
                 SigningView(repository: repository, settings: model.localManager,
-                            remote: signing.remote?.environments.first { $0.id == repository.id }) { request in
+                            remote: signing.remote?.environments.first { $0.id == repository.id }, manager: model.manager) { request in
                     signing.remote = try await model.manager.distribution(request)
                 }
             }
-            Spacer()
-            HStack {
-                Spacer()
-                Button("Done") { dismiss() }.keyboardShortcut(.defaultAction)
-            }
         }
-        .padding().frame(width: 500, height: 470)
+        .onDisappear { Task { await model.keychain.refresh(model.manager) } }
     }
 }

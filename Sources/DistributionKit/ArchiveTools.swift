@@ -146,7 +146,8 @@ package struct ArchiveTools {
         ], format: .xml, options: 0)
     }
 
-    func prepareUpload(_ plan: ArchivePlan, zip: URL) async throws -> URL {
+    func prepareUpload(_ plan: ArchivePlan, zip: URL,
+                       authorize: @MainActor @Sendable () async throws -> Void) async throws -> URL {
         let input = root.appending(path: "Input")
         try FileManager.default.createDirectory(at: input, withIntermediateDirectories: false)
         _ = try await command("/usr/bin/ditto", ["-x", "-k", zip.path, input.path], step: "Open archive")
@@ -154,6 +155,7 @@ package struct ArchiveTools {
         try await verify(ArchiveJob(plan), applications: archive.appending(path: "Products/Applications"), signed: false)
         try Self.exportOptions(plan).write(to: options, options: .withoutOverwriting)
         let output = root.appending(path: "Export")
+        try await authorize()
         _ = try await command("/usr/bin/xcodebuild", ["-exportArchive", "-archivePath", archive.path,
             "-exportOptionsPlist", options.path, "-exportPath", output.path], step: "Sign and export")
         let packages = try FileManager.default.contentsOfDirectory(at: output, includingPropertiesForKeys: nil).filter { $0.pathExtension == "ipa" }
@@ -195,11 +197,16 @@ extension ArchiveTools {
     @MainActor
     package func deliver(_ plan: ArchivePlan, archive: URL, digest: String, store: AppStoreConnect,
                          willSend: @MainActor () async throws -> Void) async throws {
+        try store.requireUpload(for: plan.environment)
         let copy = root.appending(path: "Archive.zip")
         try await Self.copyArchive(archive, to: copy, expected: digest)
-        let package = try await prepareUpload(plan, zip: copy)
+        let package = try await prepareUpload(plan, zip: copy, authorize: store.authorize)
         try Task.checkCancellation()
         guard try await store.status(plan) == nil else { throw HostSettingsError("The build is already on App Store Connect.") }
-        try await upload(package, credentials: store.credentials, willSend: willSend)
+        try await store.authorize()
+        try await upload(package, credentials: store.credentials) {
+            try await willSend()
+            try await store.authorize()
+        }
     }
 }

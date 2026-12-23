@@ -1,0 +1,189 @@
+import DistributionKit
+import SwiftUI
+import XcodeRunnerHostProtocol
+
+struct KeyPermissions: View {
+    let model: OverviewModel
+    let key: ReleaseKey
+    @State private var adding = false
+    @State private var confirmTest = false
+    @State private var tested = false
+
+    private var configurations: [SigningEnvironment] {
+        model.keychain.environments.filter { $0.apiKey == key.id || $0.distributionIdentity == key.id }
+    }
+
+    private var automatic: [ReleaseKey] {
+        model.keychain.keys.filter { $0.signing != nil && ($0.id == key.id || $0.signing?.identity == key.id) }
+    }
+
+    var body: some View {
+        Section("Permissions") {
+            if key.permissions.isEmpty { Text("No workflows have access.").foregroundStyle(.secondary) }
+            ForEach(key.permissions) { grant in
+                HStack {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(grant.operation.rawValue).fontWeight(.medium)
+                        Text([grant.repository.fullName, grant.alias, grant.bundle, grant.team].compactMap { $0 }.joined(separator: " · "))
+                        if let user = grant.user {
+                            Text("\(grant.workflow) · \(grant.environment) · \(grant.branch) · @\(user.login)")
+                                .foregroundStyle(.secondary)
+                        } else { Text("Without GitHub OIDC").foregroundStyle(.orange) }
+                    }
+                    Spacer()
+                    if grant.operation == .test {
+                        Button("Test Signing") { runTest(grant.repository) }
+                    }
+                    Button("Revoke", role: .destructive) {
+                        model.keychain.change(.revoke(key.id, key.revision, grant.id), using: model)
+                    }
+                }
+            }
+            Button("Add Permission…") { adding = true }
+                .disabled(model.environmentRepositories.isEmpty)
+                .sheet(isPresented: $adding) { GrantEditor(model: model, key: key) }
+            if case .developerID = key.kind {
+                Toggle("Allow local signing tests", isOn: Binding(get: { key.localTest == true }, set: { allow in
+                    if allow { confirmTest = true }
+                    else { model.keychain.change(.localTest(key.id, key.revision, allow: false), using: model) }
+                }))
+                .confirmationDialog("Allow Key Administrators to sign the manager’s test sample without GitHub OIDC?",
+                                    isPresented: $confirmTest) {
+                    Button("Allow Local Tests") { model.keychain.change(.localTest(key.id, key.revision, allow: true), using: model) }
+                }
+                if key.localTest == true { Button("Test Signing Locally") { runTest(nil) } }
+                if tested { Label("Signing test passed", systemImage: "checkmark.circle") }
+            }
+        }
+        Section("Configured In") {
+            ForEach(configurations) { env in
+                LabeledContent("\(env.repository) · \(env.bundleID)") {
+                    Button("Open TestFlight") {
+                        model.selectedEnvironment = .repository(env.id)
+                        model.updateEnvironment(visible: true)
+                        model.selectedRepositoryEnvironment?.section = .testFlight
+                    }
+                }
+            }
+            ForEach(automatic) { api in
+                LabeledContent("Automatic Signing · \(api.signing?.teamID ?? "")") {
+                    Button(api.name) { model.selectedEnvironment = .releaseKey(api.id) }.buttonStyle(.link)
+                }
+            }
+            if key.kind == .shared {
+                ForEach(key.permissions) { grant in
+                    LabeledContent(grant.repository.fullName, value: grant.alias ?? "")
+                }
+            } else if configurations.isEmpty && automatic.isEmpty {
+                Text("No signing or distribution settings reference this key.").foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private func runTest(_ repository: GitHubRepository?) {
+        tested = false
+        Task {
+            do {
+                let report = try await model.keychain.save(.test(key.id, key.revision, repository: repository), using: model)
+                tested = report.testedIdentity != nil
+            } catch { model.keychain.changeError = error.localizedDescription }
+        }
+    }
+}
+
+private struct GrantEditor: View {
+    let model: OverviewModel
+    let key: ReleaseKey
+    @State private var repositoryID: Int?
+    @State private var operation: KeyGrant.Operation?
+    @State private var login = ""
+    @State private var branch = "main"
+    @State private var alias = ""
+    @State private var workflow = ""
+    @State private var environment = ""
+    @State private var confirmation = false
+    @State private var issue: String?
+    @Environment(\.dismiss) private var dismiss
+
+    private var repo: GitHubRepository? { model.environmentRepositories.first { $0.id == repositoryID } }
+    private var target: SigningEnvironment? { model.keychain.environments.first { $0.id == repositoryID } }
+    private var operations: [KeyGrant.Operation] {
+        switch key.kind {
+        case .shared: repo?.allowsNativeRunner == true ? [.secret, .privateRun] : [.secret]
+        case .distribution: [.export]
+        case .developerID: [.sign, .test]
+        case .notarization: [.read, .upload, .notarize]
+        }
+    }
+    private var testFlight: Bool { operation == .read || operation == .upload || operation == .export }
+    private var release: Bool { operation == .sign || operation == .notarize }
+
+    var body: some View {
+        VStack(alignment: .leading) {
+            Text("Add Permission").font(.title2.bold())
+            Text(key.name).foregroundStyle(.secondary)
+            Form {
+                Picker("Repository", selection: $repositoryID) {
+                    Text("Choose…").tag(Int?.none)
+                    ForEach(model.environmentRepositories) { Text($0.fullName).tag(Optional($0.id)) }
+                }
+                Picker("Operation", selection: $operation) {
+                    Text("Choose…").tag(KeyGrant.Operation?.none)
+                    ForEach(operations, id: \.self) { Text($0.rawValue).tag(Optional($0)) }
+                }
+                if testFlight {
+                    if let target {
+                        LabeledContent("App", value: "\(target.bundleID) · \(target.appID)")
+                        LabeledContent("Release branch", value: target.branch)
+                    } else { Text("Set up TestFlight for this private repository first.") }
+                }
+                if key.kind == .shared { TextField("Secret name in job", text: $alias) }
+                if operation == .privateRun {
+                    Label("Private runs receive this value without GitHub OIDC.", systemImage: "exclamationmark.triangle")
+                } else {
+                    TextField("GitHub username", text: $login)
+                    TextField("Workflow", text: $workflow).disabled(release)
+                    TextField("Environment", text: $environment).disabled(release)
+                    TextField("Workflow branch", text: $branch).disabled(release)
+                    Label("GitHub OIDC Required", systemImage: "lock.fill")
+                }
+            }.formStyle(.grouped)
+            if let issue { ErrorText(issue) }
+            HStack {
+                Spacer()
+                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("Allow") {
+                    if operation == .privateRun { confirmation = true } else { save() }
+                }.keyboardShortcut(.defaultAction)
+                    .disabled(repo == nil || operation == nil || (testFlight && target == nil))
+                    .confirmationDialog("Share this secret with private runs without GitHub OIDC?", isPresented: $confirmation) {
+                        Button("Allow Without OIDC") { save() }
+                    }
+            }
+        }
+        .padding().frame(width: 480, height: 470).disabled(model.keychain.saving)
+        .onChange(of: repositoryID) { operation = operations.first }
+        .onChange(of: operation) {
+            guard let operation, let repo else { return }
+            let rule = KeyGrant(operation, repository: repo)
+            workflow = rule.workflow
+            environment = rule.environment
+            branch = rule.branch
+        }
+    }
+
+    private func save() {
+        guard let operation, let repo else { return }
+        var grant = KeyGrant(operation, repository: repo, target: testFlight ? target : nil)
+        grant.workflow = workflow
+        grant.environment = environment
+        grant.branch = branch
+        if key.kind == .shared { grant.alias = alias.uppercased() }
+        Task {
+            do {
+                try await model.keychain.save(.grant(key.id, key.revision, grant, login: login), using: model)
+                dismiss()
+            } catch { issue = error.localizedDescription }
+        }
+    }
+}

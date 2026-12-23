@@ -1757,6 +1757,47 @@ struct GitHubClientTests {
         await service
     }
 
+    @Test func keyDispatchBindsTheReceiptToTheFirstAttemptAndProtectedCommit() async throws {
+        let repo = GitHubRepository(id: 12, fullName: "owner/repo", isPrivate: true, visibility: "private")
+        let user = SigningUser(id: 2, login: "alice", type: "User")
+        var grant = KeyGrant(.read, repository: repo)
+        grant.user = user
+        let id = UUID()
+        let transport = GitHubTestTransport([
+            .init(path: "/repositories/12", body: #"{"default_branch":"main"}"#),
+            .init(path: "/repositories/12/branches/main", body: #"{"name":"main","protected":true,"commit":{"sha":"abc"}}"#),
+            .init(path: "/repositories/12/actions/workflows/testflight-read.yml/dispatches", body: #"{"workflow_run_id":8}"#),
+            .init(path: "/repositories/12", body: #"{"id":12,"owner":{"id":42},"full_name":"owner/repo","default_branch":"main","visibility":"private"}"#),
+            .init(path: "/repositories/12/actions/runs/8", body: """
+            {"id":8,"run_attempt":1,"status":"in_progress","head_sha":"abc","head_repository":{"id":12},
+             "actor":{"id":2,"login":"alice","type":"User"},"triggering_actor":{"id":2,"login":"alice","type":"User"},
+             "path":".github/workflows/testflight-read.yml","event":"workflow_dispatch"}
+            """),
+            .init(path: "/repositories/12/actions/runs/8/attempts/1/jobs", body: #"{"jobs":[{"runner_id":27,"status":"in_progress"}]}"#)
+        ])
+        let client = await transport.client
+        let receipt = try await client.dispatch(grant, requestID: id, accessToken: "test")
+        let post = try #require(await transport.requests.last)
+        #expect(post.httpMethod == "POST")
+        let body = try JSONSerialization.jsonObject(with: #require(post.httpBody)) as? [String: Any]
+        #expect(body?["inputs"] as? [String: String] == ["request_id": id.uuidString])
+        func check(run: Int = 8, attempt: Int = 1, sha: String = "abc", environment: String = "testflight-read") async throws {
+            let claims = try JSONDecoder().decode(ReleaseClaims.self, from: Data("""
+            {"iss":"github","aud":"guest","nbf":100,"exp":200,"repository":"owner/repo","repository_id":"12",
+             "repository_owner_id":"42","repository_visibility":"private","actor_id":"2","run_id":"\(run)","run_attempt":"\(attempt)",
+             "event_name":"workflow_dispatch","ref":"refs/heads/main","runner_environment":"self-hosted","environment":"\(environment)",
+             "workflow_ref":"owner/repo/.github/workflows/testflight-read.yml@refs/heads/main","workflow_sha":"\(sha)","sha":"\(sha)"}
+            """.utf8))
+            try await client.checkSigningRun(claims, repository: repo, owner: 42, runner: 27,
+                policy: AutomaticSigning(teamID: "", users: [user]), accessToken: "test", grant: grant, expected: receipt)
+        }
+        await #expect(throws: HostSettingsError.self) { try await check(run: 9) }
+        await #expect(throws: HostSettingsError.self) { try await check(attempt: 2) }
+        await #expect(throws: HostSettingsError.self) { try await check(sha: "different") }
+        await #expect(throws: HostSettingsError.self) { try await check(environment: "testflight-upload") }
+        try await check()
+    }
+
     @Test func signingChecksBothAccountsAndTheCurrentJobAttempt() async throws {
         let repo = GitHubRepository(id: 12, fullName: "owner/repo", isPrivate: false, visibility: "public")
         let actor = SigningUser(id: 2, login: "alice", type: "User")

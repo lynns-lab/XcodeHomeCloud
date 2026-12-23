@@ -299,14 +299,13 @@ struct EnvironmentsList: View {
                     if let problems = model.keychain.sync?.problems, !problems.isEmpty {
                         ErrorText("Some signing identities need attention. Open iCloud Keychain for details.")
                     }
-                    ForEach(model.keychain.keys) { key in
-                        Label {
-                            Text(key.name)
-                            Text(key.typeName)
-                        } icon: {
-                            Image(systemName: key.symbol)
+                    if let warning = model.keychain.warning { ErrorText(warning) }
+                    ForEach(["Shared Secrets", "Signing Identities", "Apple Services"], id: \.self) { group in
+                        DisclosureGroup(group) {
+                            ForEach(model.keychain.keys.filter { $0.group == group }) { key in
+                                Label(key.name, systemImage: key.symbol).tag(Selection.releaseKey(key.id))
+                            }
                         }
-                        .tag(Selection.releaseKey(key.id))
                     }
                     Button("Add Key…", systemImage: "plus") { model.keychain.editor = ReleaseKeyEditorDraft() }
                         .disabled(model.connection != nil || model.keychain.saving || model.keychain.issue != nil)

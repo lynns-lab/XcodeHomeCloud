@@ -30,6 +30,25 @@ package enum ReleaseCloudAction: Sendable {
 struct ReleaseActivation: Codable, Equatable, Sendable {
     let id: UUID
     let owner: UUID
+
+    init(id: UUID, owner: UUID) {
+        self.id = id
+        self.owner = owner
+    }
+
+    private enum CodingKeys: CodingKey { case id, owner, activeManager }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(UUID.self, forKey: .id)
+        owner = try container.decode(UUID.self, forKey: container.contains(.activeManager) ? .activeManager : .owner)
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(id, forKey: .id)
+        try container.encode(owner, forKey: .activeManager)
+    }
 }
 
 struct ReleaseBinding: Codable {
@@ -79,8 +98,7 @@ struct CloudReleases: Codable, Sendable {
     @concurrent mutating func updateIdentities(
         replacing previous: Self? = nil, team: String? = nil, certificate: String? = nil,
         installed: @Sendable () throws -> [DeveloperIdentity],
-        transfer: (@Sendable (String) throws -> ReleaseIdentity)? = nil,
-        checkSigning: @Sendable (ReleaseIdentity, String) async throws -> Void
+        transfer: (@Sendable (String) throws -> ReleaseIdentity)? = nil
     ) async {
         let teams = teams
         let registered = registered
@@ -96,7 +114,9 @@ struct CloudReleases: Codable, Sendable {
             do {
                 let available = try installed()
                 for team in refresh.sorted() {
-                    if let identity = DeveloperIdentity.preferred(for: team, in: available) {
+                    let selected = keys.first { $0.signing?.teamID == team }?.signing?.identity
+                    if let key = keys.first(where: { $0.id == selected }), case .developerID(let identity) = key.kind,
+                       identity.teamID == team, available.contains(identity) {
                         preferred[team] = identity
                         required.insert(identity.id)
                     } else {
@@ -121,18 +141,9 @@ struct CloudReleases: Codable, Sendable {
                 for (team, identity) in preferred where identity.id == id { problems[team] = message }
             }
         }
-        // Keep the last working archive until its replacement signs successfully.
-        for (team, identity) in preferred {
-            guard let material = certificates[identity.id], let selector = identity.selector else { continue }
-            do {
-                try await checkSigning(material, selector)
-                automatic[team] = identity.id
-                problems[identity.id] = nil
-            } catch {
-                // A failed renewal does not invalidate a different, working certificate.
-                if automatic[team] == identity.id { problems[identity.id] = error.localizedDescription }
-                problems[team] = error.localizedDescription
-            }
+        for (team, identity) in preferred where certificates[identity.id] != nil {
+            automatic[team] = identity.id
+            problems[identity.id] = nil
         }
         let retained = registered.union(automatic.values)
         certificates = certificates.filter { retained.contains($0.key) }
@@ -174,15 +185,68 @@ extension ReleaseKeychain {
 
     func registryAccess() throws -> Result<Registry, HostSettingsError> {
         let local = try local()
-        guard let binding = local.binding else { return .success((local.entries, nil)) }
+        guard let binding = local.binding else {
+            var entries = local.entries
+            if try pinLegacy(&entries, automatic: [:]) {
+                let bytes = try JSONEncoder().encode(entries)
+                try store.write(bytes)
+                guard try store.read() == bytes else { throw HostSettingsError("Could not verify migrated signing keys.") }
+            }
+            return .success((entries, nil))
+        }
         guard try binding.installation == cloud.installationID() else {
             return .failure(HostSettingsError("To use the migrated release keys, open iCloud Keychain and choose Restore on This Mac."))
         }
-        let record = try synchronized(binding.activation.id)
+        var record = try synchronized(binding.activation.id)
         guard record.activation == binding.activation else {
             return .failure(HostSettingsError("This release keychain was restored on another manager. Review iCloud Keychain on the manager."))
         }
+        if try pinLegacy(&record.entries, automatic: record.automatic) {
+            _ = try saveChanges(&record)
+            guard try synchronized(record.activation.id).revision == record.revision else {
+                throw HostSettingsError("Could not verify the migrated iCloud keychain. Refresh and retry.")
+            }
+        }
         return .success((record.entries, record))
+    }
+
+    /// Older managers prepared an identity per team, sometimes without registering it.
+    /// Bind only the prepared fingerprint. A registered identity retains its own narrower grants.
+    private func pinLegacy(_ entries: inout [Entry], automatic: [String: String]) throws -> Bool {
+        var changed = false
+        for index in entries.indices {
+            guard let signing = entries[index].key.signing, signing.identity == nil,
+                  let fingerprint = automatic[signing.teamID] ?? entries[index].localIdentity?.fingerprint else { continue }
+            let id: UUID
+            if let key = entries.first(where: { entry in
+                if case .developerID(let item) = entry.key.kind { return item.id == fingerprint && item.teamID == signing.teamID }
+                return false
+            }) {
+                id = key.key.id
+            } else {
+                guard let identity = try identities().first(where: { $0.id == fingerprint && $0.teamID == signing.teamID }) else { continue }
+                id = UUID()
+                entries.append(Entry(key: ReleaseKey(id: id, revision: UUID(), name: "\(identity.name) · \(fingerprint.suffix(12))",
+                                                     kind: .developerID(identity), repositories: entries[index].key.repositories)))
+            }
+            guard let selected = entries.firstIndex(where: { $0.key.id == id }) else { continue }
+            for repository in entries[index].key.repositories where entries[selected].key.allows(repository) {
+                for user in signing.users {
+                    for (target, operation) in [(index, KeyGrant.Operation.notarize), (selected, .sign)] {
+                        var grant = KeyGrant(operation, repository: repository)
+                        grant.user = user
+                        grant.team = signing.teamID
+                        entries[target].key.grants = entries[target].key.permissions + [grant]
+                    }
+                }
+            }
+            entries[index].key.signing?.identity = id
+            entries[index].key.signing?.users = []
+            entries[selected].key.revision = UUID()
+            entries[index].key.revision = UUID()
+            changed = true
+        }
+        return changed
     }
 
     private func write(_ record: CloudReleases, replacing previous: UUID?) throws {
@@ -251,10 +315,11 @@ extension ReleaseKeychain {
                 }
                 record.entries[i].localIdentity = nil
             }
-            await record.updateIdentities(installed: identities, transfer: transfer, checkSigning: checkSigning)
+            _ = try pinLegacy(&record.entries, automatic: record.automatic)
+            await record.updateIdentities(installed: identities, transfer: transfer)
         case .refresh:
             guard var active = try registry().cloud else { throw HostSettingsError("Enable iCloud Keychain first.") }
-            await active.updateIdentities(installed: identities, transfer: transfer, checkSigning: checkSigning)
+            await active.updateIdentities(installed: identities, transfer: transfer)
             _ = try await authorize()
             try Task.checkCancellation()
             guard base == generation else { throw HostSettingsError("Release keys changed. Refresh and try again.") }
@@ -304,23 +369,7 @@ extension ReleaseKeychain {
         generation = UUID()
         if previous != nil {
             try restoreIdentities(record)
-            let restored = generation
-            let previousProblems = record.problems
-            let previousIdentities = record.automatic
-            // A restore may select a newer registered certificate. Only use received
-            // archives here. Export from the login keychain requires explicit setup.
-            await record.updateIdentities(installed: identities, checkSigning: checkSigning)
-            guard restored == generation else {
-                throw HostSettingsError("Release keys changed during the signing test. Refresh the manager’s signing identities.")
-            }
-            if record.problems != previousProblems || record.automatic != previousIdentities {
-                do {
-                    _ = try saveChanges(&record)
-                    generation = UUID()
-                } catch {
-                    throw HostSettingsError("Restored the release keychain, but could not save the signing test results. \(error.localizedDescription)")
-                }
-            }
+            if try pinLegacy(&record.entries, automatic: record.automatic) { _ = try saveChanges(&record) }
             let issues = record.problems.filter { record.teams.contains($0.key) }
             if !issues.isEmpty {
                 throw HostSettingsError("Restored the release keychain. " + issues.values.sorted().joined(separator: "\n"))
@@ -335,6 +384,9 @@ extension ReleaseKeychain {
         let binding = try encoder.encode(ReleaseBinding(activation: record.activation, installation: cloud.installationID()))
         try write(record, replacing: previous?.revision)
         do {
+            guard try synchronized(record.activation.id).revision == record.revision else {
+                throw HostSettingsError("The iCloud keychain changed during activation.")
+            }
             try store.write(binding)
         } catch let failure {
             // Do not leave the previous manager displaced if local activation fails.

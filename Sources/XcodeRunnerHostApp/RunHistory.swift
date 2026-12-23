@@ -130,6 +130,7 @@ struct HostRun: Codable, Identifiable, Sendable {
 struct RunReport: Codable, Sendable {
     var runs: [HostRun]
     var distributions: [DistributionRun]?
+    var authorizations: [KeyJobStatus]?
     var warning: String?
 
     func work(on runner: ListedMac) -> InterruptedWork {
@@ -200,8 +201,9 @@ struct InterruptedWork {
 }
 
 extension HostSettingsModel {
-    func runReport() async -> RunReport {
+    func runReport(for dashboard: UUID? = nil) async -> RunReport {
         var report = await operations.history.report()
+        report.authorizations = keyJobs.statuses(for: dashboard ?? management.hostID)
         managedMacs.identifySubmitters(in: &report)
         let deliveries = distribution.history(settings: self)
         if !deliveries.isEmpty { report.distributions = deliveries }

@@ -1,0 +1,203 @@
+import DistributionKit
+import Foundation
+import XcodeRunnerHostProtocol
+import XcodeRunnerVM
+
+/// This object never crosses the host link. One dispatch authorizes exactly one manager task.
+@MainActor
+final class KeyJobs {
+    @MainActor final class Job {
+        let access: KeyAccess
+        let dashboard: UUID?
+        var status: KeyJobStatus
+        var receipt: GitHubClient.AuthorizationRun?
+        var failure: (any Error)?
+        var verify: (@MainActor @Sendable () async throws -> Void)?
+        var heartbeat = 0
+        var claimed = false
+        var finished = false
+        var success = false
+
+        init(_ access: KeyAccess, dashboard: UUID?) {
+            self.access = access
+            self.dashboard = dashboard
+            status = KeyJobStatus(id: UUID(), grant: access.grant)
+        }
+    }
+
+    private struct Request {
+        let dashboard: UUID
+        let requiresAdministrator: Bool
+        var result: HostLinkReply?
+        var completed: Date?
+    }
+
+    private var requests: [UUID: Request] = [:]
+
+    func reply(_ id: UUID, request: KeyRequest?, dashboard: UUID, on host: HostSettingsModel) -> HostLinkReply {
+        guard host.authorizesDashboard(dashboard) else { return .refused("Dashboard pairing changed.") }
+        requests = requests.filter { $0.value.completed.map { Date().timeIntervalSince($0) < 900 } ?? true }
+        if let current = requests[id] {
+            guard current.dashboard == dashboard else { return .refused("Request belongs to another dashboard.") }
+            if current.requiresAdministrator {
+                do { try host.requireKeyAdministrator(dashboard) }
+                catch { return .refused(error.localizedDescription) }
+            }
+            return current.result ?? .pendingKeyRequest(id)
+        }
+        guard let request else { return .refused("Request expired. Refresh Runs before trying again.") }
+        let requiresAdministrator: Bool = switch request {
+        case .keys, .distribution(.save), .distribution(.remove): true
+        default: false
+        }
+        requests[id] = Request(dashboard: dashboard, requiresAdministrator: requiresAdministrator)
+        Task {
+            let result: HostLinkReply
+            do {
+                switch request {
+                case .keys(let action):
+                    result = .releaseKeys(try await host.manageReleaseKeys(action, from: dashboard))
+                case .distribution(let action):
+                    result = .distribution(try await host.distribution.answer(action, from: dashboard, settings: host))
+                }
+            } catch { result = .refused(error.localizedDescription) }
+            requests[id]?.completed = Date()
+            requests[id]?.result = result
+        }
+        return .pendingKeyRequest(id)
+    }
+
+    private var jobs: [UUID: Job] = [:]
+
+    func statuses(for dashboard: UUID?) -> [KeyJobStatus] {
+        jobs.values.filter { $0.dashboard == dashboard || $0.dashboard == nil }.map {
+            var status = $0.status
+            status.canCancel = $0.dashboard != nil && $0.verify == nil
+            return status
+        }
+    }
+
+    func cancel(_ id: UUID, from dashboard: UUID) throws {
+        guard let job = jobs[id], job.dashboard == dashboard, job.verify == nil else { throw HostLinkError.rejected }
+        job.failure = CancellationError()
+    }
+
+    func begin(_ access: KeyAccess, on host: HostSettingsModel, dashboard: UUID?) async throws -> Job {
+        let job = Job(access, dashboard: dashboard)
+        let id = job.status.id
+        jobs[id] = job
+        do {
+            let grant = access.grant
+            let receipt = try await host.github.dispatch(grant, requestID: id)
+            job.receipt = receipt
+            job.status.run = URL(string: "https://github.com/\(grant.repository.fullName)/actions/runs/\(receipt.id)")
+            job.status.state = "Waiting for the GitHub Actions job"
+            var nextPoll = Date()
+            let deadline = ContinuousClock.now.advanced(by: .seconds(3600))
+            while job.verify == nil {
+                try Task.checkCancellation()
+                if let failure = job.failure { throw failure }
+                guard ContinuousClock.now < deadline, host.isRunning else {
+                    throw HostSettingsError("Authorization timed out or the manager stopped. Retry the request.")
+                }
+                if !job.claimed && nextPoll <= Date() {
+                    let state = try await host.github.authorizationState(receipt, repository: grant.repository)
+                    if state == "completed" { throw HostSettingsError("The authorization workflow ended. Check its run on GitHub.") }
+                    if state == "waiting" { job.status.state = "Waiting for approval on GitHub" }
+                    nextPoll = Date().addingTimeInterval(15)
+                }
+                try await Task.sleep(for: .milliseconds(250))
+            }
+            return job
+        } catch {
+            finish(job, on: host)
+            throw error
+        }
+    }
+
+    func finish(_ job: Job, on host: HostSettingsModel) {
+        job.finished = true
+        job.verify = nil
+        jobs[job.status.id] = nil
+        var event = host.auditEvent("keys.authorization", category: "signing", requester: job.dashboard,
+                                    outcome: job.success ? "succeeded" : "failed")
+        event.operationID = job.status.id.uuidString
+        event.repository = String(job.status.repository)
+        event.details = ["operation": job.status.operation, "keys": job.access.keys.map { $0.id.uuidString }.joined(separator: ","),
+                         "phase": job.status.state, "actorID": String(job.access.grant.user?.id ?? 0)]
+        event.details["githubRunID"] = job.receipt.map { String($0.id) }
+        if job.dashboard == nil { event.actor = "system"; event.source = "system" }
+        event.restricted = true
+        host.audit.record(event)
+    }
+
+    func check(_ job: Job) async throws {
+        try Task.checkCancellation()
+        if let failure = job.failure { throw failure }
+        guard jobs[job.status.id] === job, let verify = job.verify else { throw HostLinkError.rejected }
+        let previous = job.heartbeat
+        try await verify()
+        while job.heartbeat == previous && job.failure == nil && !job.finished {
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        if let failure = job.failure { throw failure }
+        guard !job.finished else { throw HostLinkError.rejected }
+        try Task.checkCancellation()
+    }
+
+    func connect(_ id: UUID, repository: GitHubRepository, host: HostSettingsModel, runner: Int, audit: SigningAudit,
+                 send: @escaping ReleaseSigning.Send, receive: @escaping ReleaseSigning.Receive,
+                 assignment: @escaping @MainActor @Sendable () throws -> Void) async throws {
+        guard let job = jobs[id], !job.claimed, job.access.grant.repository == repository else { throw HostLinkError.rejected }
+        // A fast runner may connect while the dispatch receipt is still in flight.
+        while job.receipt == nil && !job.finished { try await Task.sleep(for: .milliseconds(100)) }
+        guard !job.claimed, !job.finished, let receipt = job.receipt else { throw HostLinkError.rejected }
+        job.claimed = true
+        job.status.state = "Verifying GitHub OIDC"
+        do {
+            var proof: ReleaseClaims?
+            while !job.finished {
+                try assignment()
+                if let failure = job.failure { throw failure }
+                if (proof?.exp ?? 0) < Date().timeIntervalSince1970 + 45 {
+                    let claims = try await ReleaseSigning.proof(for: id.uuidString, send: send, receive: receive)
+                    let verify: @MainActor @Sendable () async throws -> Void = {
+                        try assignment()
+                        try await host.github.checkSigningRun(claims, repository: repository, runner: runner,
+                            policy: job.access.policy, grant: job.access.grant, expected: receipt, verified: audit.verified)
+                        try assignment()
+                        guard claims.exp > Date().timeIntervalSince1970 else { throw HostLinkError.rejected }
+                    }
+                    try await verify()
+                    proof = claims
+                    job.verify = verify
+                    job.status.state = "Authorized by GitHub"
+                    for key in job.access.keys { audit.allowed(key: key.id) }
+                } else {
+                    try await send(SigningFrame(bytes: Data()))
+                    _ = try await receive()
+                }
+                job.heartbeat += 1
+                try await Task.sleep(for: .seconds(1))
+            }
+            job.verify = nil
+            try await send(SigningFrame(error: job.success ? nil : "The manager stopped the operation.", done: true))
+        } catch {
+            job.failure = error
+            job.verify = nil
+            throw error
+        }
+    }
+}
+
+extension ReleaseSigning {
+    static func proof(for subject: String, send: Send, receive: Receive) async throws -> ReleaseClaims {
+        let audience = "urn:xcodehomecloud:keys:\(UUID().uuidString):\(subject)"
+        try await send(SigningFrame(challenge: audience))
+        guard let token = try await receive().token else { throw HostLinkError.rejected }
+        let url = URL(string: "https://token.actions.githubusercontent.com/.well-known/jwks")!
+        let (data, response) = try await URLSession.shared.data(from: url)
+        guard (response as? HTTPURLResponse)?.statusCode == 200, response.url == url else { throw HostLinkError.rejected }
+        return try ReleaseClaims.verify(token, audience: audience, keys: data, now: Date())
+    }
+}

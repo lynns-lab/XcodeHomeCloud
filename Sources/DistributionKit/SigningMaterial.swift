@@ -28,6 +28,29 @@ package struct SigningUpdate: Codable, Sendable {
         return certificates
     }
 
+    static func distributionIdentities() throws -> Set<String> {
+        let query: [CFString: Any] = [kSecClass: kSecClassIdentity, kSecMatchLimit: kSecMatchLimitAll, kSecReturnRef: true]
+        var result: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        if status == errSecItemNotFound { return [] }
+        guard status == errSecSuccess, let identities = result as? [SecIdentity] else {
+            throw HostSettingsError("Could not check Apple Distribution identities (OSStatus \(status)).")
+        }
+        var fingerprints = Set<String>()
+        for identity in identities {
+            var certificate: SecCertificate?
+            let status = SecIdentityCopyCertificate(identity, &certificate)
+            guard status == errSecSuccess, let certificate else {
+                throw HostSettingsError("Could not read a distribution certificate (OSStatus \(status)).")
+            }
+            if (SecCertificateCopySubjectSummary(certificate) as String?)?.hasPrefix("Apple Distribution:") == true {
+                let digest = Insecure.SHA1.hash(data: SecCertificateCopyData(certificate) as Data)
+                fingerprints.insert(digest.map { String(format: "%02X", $0) }.joined())
+            }
+        }
+        return fingerprints
+    }
+
     static func fingerprint(of data: Data, password: String, install: Bool) throws -> String {
         let certificate = try importIdentity(data, password: password, install: install, type: "Apple Distribution")[0]
         return Insecure.SHA1.hash(data: SecCertificateCopyData(certificate) as Data).map { String(format: "%02X", $0) }.joined()
@@ -64,12 +87,12 @@ package struct SigningUpdate: Codable, Sendable {
         var files: [UUID: Data] = [:]
         var entry = proposed
         if let certificate { entry.fingerprint = try Self.fingerprint(of: certificate, password: password, install: false) }
-        else if entry.fingerprint != previous?.fingerprint { throw HostSettingsError("Select an Apple Distribution .p12 file.") }
+        else if entry.distributionIdentity == nil && entry.fingerprint != previous?.fingerprint { throw HostSettingsError("Select an Apple Distribution .p12 file.") }
         if let apiKey {
             entry.keyID = entry.keyID.trimmingCharacters(in: .whitespaces)
-            guard let issuer = UUID(uuidString: entry.issuerID) else { throw HostSettingsError("Enter the issuer UUID.") }
-            _ = try StoreCredentials(app: entry.appID, key: entry.keyID, issuer: issuer, pem: apiKey).token()
-        } else if entry.keyID != previous?.keyID || entry.issuerID != previous?.issuerID || entry.appID != previous?.appID {
+            guard UUID(uuidString: entry.issuerID) != nil else { throw HostSettingsError("Enter the issuer UUID.") }
+            _ = try P256.Signing.PrivateKey(pemRepresentation: String(decoding: apiKey, as: UTF8.self))
+        } else if entry.apiKey == nil {
             throw HostSettingsError("Select an App Store Connect team key (.p8).")
         }
         if profiles.isEmpty {

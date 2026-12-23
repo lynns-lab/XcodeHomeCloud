@@ -594,10 +594,13 @@ final class HostSettingsModel {
     var archivesFromManager = 0
     let repositoryStore: (Int) -> any SecretStore
     @ObservationIgnored var signingRequests = 0
-    @ObservationIgnored lazy var releaseKeys = ReleaseKeychain(store: KeychainSecretStore.releaseKeys(hostRoot: installation.hostRoot))
+    @ObservationIgnored lazy var releaseKeys = ReleaseKeychain(store: KeychainSecretStore.releaseKeys(hostRoot: installation.hostRoot),
+                                                          localStore: KeychainSecretStore.localKeys(hostRoot: installation.hostRoot))
+    @ObservationIgnored let keyJobs = KeyJobs()
     @ObservationIgnored lazy var distribution = DistributionManager(
-        root: installation.hostRoot.appending(path: "Distribution"), service: LocalDistributionService(settings: self)
-    ) { [weak self] event in self?.recordDistribution(event) }
+        root: installation.hostRoot.appending(path: "Distribution"), service: LocalDistributionService(settings: self), keys: releaseKeys,
+        audit: { [weak self] event in self?.recordDistribution(event) }
+    )
 
     var activeRuns: RunReport {
         var report = RunReport(runs: operations.history.unfinishedRuns, distributions: distribution.ledger.runs.filter { $0.stage.inProgress })

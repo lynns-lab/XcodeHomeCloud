@@ -56,7 +56,7 @@ enum ManagerSource {
         switch self {
         case .local(let settings): return try await settings.manageReleaseKeys(request)
         case .remote(let hosts, let host):
-            guard case .releaseKeys(let result) = try await hosts.dashboardReply(.releaseKeys(request), from: host)
+            guard case .releaseKeys(let result) = try await hosts.keyReply(.keys(request), on: host)
             else { throw HostLinkError.unexpectedReply }
             return result
         }

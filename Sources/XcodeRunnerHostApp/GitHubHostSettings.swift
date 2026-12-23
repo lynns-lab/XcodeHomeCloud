@@ -1459,13 +1459,30 @@ extension GitHubHostSettings {
         return repo
     }
 
+    func dispatch(_ grant: KeyGrant, requestID: UUID) async throws -> GitHubClient.AuthorizationRun {
+        let repo = grant.repository
+        guard grant.user?.id == account?.id, try signingRepository(repo.id, publicVM: !repo.allowsNativeRunner) == repo else {
+            throw GitHubError.authenticationChanged
+        }
+        return try await authorize(repo.id, scope: repo.allowsNativeRunner ? .privateRunners : .publicRunners, accepting: false) { token in
+            try await client.dispatch(grant, requestID: requestID, accessToken: token)
+        }
+    }
+
+    func authorizationState(_ run: GitHubClient.AuthorizationRun, repository: GitHubRepository) async throws -> String {
+        try await authorize(repository.id, scope: repository.allowsNativeRunner ? .privateRunners : .publicRunners, accepting: false) { token in
+            try await client.authorizationState(run, repository: repository.id, accessToken: token)
+        }
+    }
+
     func checkSigningRun(_ claims: ReleaseClaims, repository: GitHubRepository, runner: Int,
-                         policy: AutomaticSigning, verified: @MainActor @Sendable (SigningRun) -> Void) async throws {
+                         policy: AutomaticSigning, grant: KeyGrant? = nil, expected: GitHubClient.AuthorizationRun? = nil,
+                         verified: @MainActor @Sendable (SigningRun) -> Void) async throws {
         let publicVM = !repository.allowsNativeRunner
         guard let owner = appAccess.repositoryOwnerIDs[repository.id] else { throw GitHubError.authenticationChanged }
         try await authorize(repository.id, scope: publicVM ? .publicRunners : .privateRunners, accepting: false) { token in
             try await client.checkSigningRun(claims, repository: repository, owner: owner, runner: runner,
-                                             policy: policy, accessToken: token, verified: verified)
+                                             policy: policy, accessToken: token, grant: grant, expected: expected, verified: verified)
         }
         guard try signingRepository(repository.id, publicVM: publicVM) == repository,
               appAccess.repositoryOwnerIDs[repository.id] == owner else { throw GitHubError.authenticationChanged }

@@ -52,11 +52,11 @@ package struct ArchiveFailure: LocalizedError, Codable, Sendable {
 
 @MainActor
 package protocol DistributionService {
-    func latest(_ environment: SigningEnvironment) async throws -> Int
+    func latest(_ environment: SigningEnvironment, dashboard: UUID) async throws -> Int
     func build(_ plan: ArchivePlan, to file: URL,
                progress: @escaping @MainActor @Sendable (ArchiveProgress) throws -> Void) async throws -> String
-    func upload(_ plan: ArchivePlan, file: URL, digest: String, willSend: @MainActor () async throws -> Void) async throws
-    func status(_ plan: ArchivePlan) async throws -> TestFlightStatus?
+    func upload(_ plan: ArchivePlan, file: URL, digest: String, dashboard: UUID, willSend: @MainActor () async throws -> Void) async throws
+    func statuses(_ plans: [ArchivePlan], dashboard: UUID?) async throws -> [UUID: Result<TestFlightStatus?, any Error>]
 }
 
 
@@ -65,6 +65,9 @@ package protocol DistributionService {
 package protocol DistributionHost: AnyObject {
     var beginActivity: @Sendable () -> () -> Void { get }
     var isRunning: Bool { get }
+    func requireKeyAdministrator(_ dashboard: UUID) throws
+    func approvedMacs(_ proposed: [UUID: Data]) throws -> [UUID: Data]
+    func mayRequest(_ env: SigningEnvironment, from dashboard: UUID) -> Bool
     func authorizesDashboard(_ id: UUID) -> Bool
     func hasPrivateRepository(_ id: Int) -> Bool
     func canDistribute(_ environment: SigningEnvironment) -> Bool

@@ -8,7 +8,17 @@ extension ReleaseKey {
     var typeName: String {
         switch kind {
         case .developerID: "Developer ID Application"
-        case .notarization: "Notarization key"
+        case .notarization: "App Store Connect API Key"
+        case .distribution: "Apple Distribution"
+        case .shared: "Shared Secret"
+        }
+    }
+
+    var group: String {
+        switch kind {
+        case .notarization: "Apple Services"
+        case .distribution, .developerID: "Signing Identities"
+        case .shared: "Shared Secrets"
         }
     }
 
@@ -16,6 +26,8 @@ extension ReleaseKey {
         switch kind {
         case .developerID: "signature"
         case .notarization: "key"
+        case .distribution: "signature"
+        case .shared: "lock"
         }
     }
 }
@@ -23,6 +35,8 @@ extension ReleaseKey {
 @MainActor @Observable
 final class ReleaseKeychainModel {
     private(set) var keys: [ReleaseKey] = []
+    private(set) var environments: [SigningEnvironment] = []
+    private(set) var warning: String?
     private(set) var issue: String?
     var changeError: String?
     private(set) var saving = false
@@ -53,6 +67,8 @@ final class ReleaseKeychainModel {
             let result = try await manager.releaseKeys(.list)
             try Task.checkCancellation()
             keys = result.keys
+            environments = result.environments ?? []
+            warning = result.warning
             sync = result.sync
             issue = nil
         } catch {
@@ -71,10 +87,8 @@ final class ReleaseKeychainModel {
         defer { saving = false }
         await read.stopAndWait()
         do {
-            let report = try await settings.configureReleaseCloud(action)
-            keys = report.keys
-            sync = report.sync
-            issue = nil
+            _ = try await settings.configureReleaseCloud(action)
+            await reload(.local(settings))
         } catch {
             active = false
             throw error
@@ -88,6 +102,8 @@ final class ReleaseKeychainModel {
         let report = try await model.manager.releaseKeys(request)
         await read.stopAndWait()
         keys = report.keys
+        environments = report.environments ?? environments
+        warning = report.warning
         sync = report.sync
         issue = nil
         if let id = report.saved { model.selectedEnvironment = .releaseKey(id) }
@@ -110,16 +126,18 @@ struct RepositoryReleaseKeys: View {
     let repository: GitHubRepository
 
     var body: some View {
-        let keys = model.keychain.keys.filter { $0.allows(repository) }
+        let keys = model.keychain.keys.filter { key in
+            key.kind == .shared && key.permissions.contains { $0.repository == repository }
+        }
         if !model.keychain.keys.isEmpty {
-            DisclosureGroup("Manager Keychain (\(keys.count))") {
-                if keys.isEmpty { Text("No keys allowed for this repository.") }
+            DisclosureGroup("Shared Secrets (\(keys.count))") {
+                if keys.isEmpty { Text("Add a Shared Secret in Manager Keychain and grant access to this repository.") }
                 ForEach(keys) { key in
                     Button {
                         model.selectedEnvironment = .releaseKey(key.id)
                     } label: {
                         LabeledContent {
-                            Text(key.typeName)
+                            Text(key.permissions.filter { $0.repository == repository }.compactMap(\.alias).joined(separator: ", "))
                         } label: {
                             Label(key.name, systemImage: key.symbol)
                         }
@@ -136,12 +154,14 @@ struct ReleaseKeyView: View {
     @State private var removing = false
 
     var body: some View {
-        let repositories = model.environmentRepositories
-        let inactive = key.repositories.filter { !repositories.contains($0) }
         Form {
             Section {
                 LabeledContent("Stored in", value: "\(model.manager.mac.subject) · Keychain")
                 switch key.kind {
+                case .shared:
+                    Text("Workflows receive the value under the name in Permissions. Replace the value in Edit Key.")
+                case .distribution(let fingerprint):
+                    LabeledContent("Certificate SHA-1", value: fingerprint).textSelection(.enabled)
                 case .developerID(let identity):
                     LabeledContent("Certificate", value: identity.name)
                     LabeledContent("SHA-256", value: identity.id).textSelection(.enabled)
@@ -149,6 +169,12 @@ struct ReleaseKeyView: View {
                     LabeledContent("Key ID", value: id)
                     LabeledContent("Issuer ID", value: issuer.uuidString).textSelection(.enabled)
                 }
+                if case .developerID = key.kind, key.localTest == true {
+                    Label("GitHub OIDC Required for Releases", systemImage: "lock.fill")
+                } else if key.kind != .shared {
+                    Label("GitHub OIDC Required", systemImage: "lock.fill")
+                }
+                if key.localOnly == true { Text("Stored only on this manager.").foregroundStyle(.secondary) }
                 Button("Edit Key…") { model.keychain.editor = ReleaseKeyEditorDraft(key: key) }
             } header: {
                 Label(key.typeName, systemImage: key.symbol)
@@ -156,43 +182,7 @@ struct ReleaseKeyView: View {
             if case .notarization = key.kind {
                 SigningAccess(model: model, key: key)
             }
-            Section {
-                if repositories.isEmpty {
-                    Text("Select repositories on the manager to allow access.")
-                }
-                ForEach(repositories) { repo in
-                    HStack {
-                        Toggle(isOn: Binding(get: { key.allows(repo) }, set: { change(repo, allow: $0) })) {
-                            Label(repo.fullName, systemImage: repo.allowsNativeRunner ? "lock" : "globe")
-                        }.toggleStyle(.checkbox)
-                        Spacer()
-                        Button("Show \(repo.fullName)", systemImage: "chevron.right") {
-                            model.selectedEnvironment = .repository(repo.id)
-                        }.labelStyle(.iconOnly).buttonStyle(.borderless)
-                    }
-                }
-            } header: {
-                Text("Allowed Repositories (\(repositories.filter(key.allows).count))")
-            } footer: {
-                if key.signing != nil {
-                    Text("Allowed accounts can sign for every selected repository through its release workflow.")
-                } else {
-                    Text("Registry access alone does not enable automatic signing.")
-                }
-            }
-            if !inactive.isEmpty {
-                Section {
-                    ForEach(inactive) { repo in
-                        LabeledContent(repo.fullName) {
-                            Button("Revoke", role: .destructive) { change(repo, allow: false) }
-                        }
-                    }
-                } header: {
-                    Text("Inactive Permissions")
-                } footer: {
-                    Text("These repositories are unavailable or have changed. A permission applies again if the original repository and visibility are restored.")
-                }
-            }
+            KeyPermissions(model: model, key: key)
             Section {
                 Button("Remove Key…", role: .destructive) { removing = true }
                     .confirmationDialog("Remove \(key.name) and all its repository permissions?", isPresented: $removing) {
@@ -201,7 +191,8 @@ struct ReleaseKeyView: View {
                         }
                     } message: {
                         switch key.kind {
-                        case .developerID: Text("The signing identity stays installed on the manager.")
+                        case .shared: Text("Jobs will lose access to this secret.")
+                        case .distribution, .developerID: Text("The signing identity stays installed on the manager.")
                         case .notarization: Text("This deletes the saved API key from the manager. Keep a backup of the .p8 file.")
                         }
                     }
@@ -211,116 +202,43 @@ struct ReleaseKeyView: View {
         .disabled(model.keychain.saving)
     }
 
-    private func change(_ repository: GitHubRepository, allow: Bool) {
-        model.keychain.change(.access(id: key.id, revision: key.revision, repository: repository, allow: allow), using: model)
-    }
 }
 
 private struct SigningAccess: View {
     let model: OverviewModel
     let key: ReleaseKey
-    @State private var identities: [DeveloperIdentity] = []
-    @State private var login = ""
-    @State private var issue: String?
-    @State private var loading = true
-    @State private var disabling = false
-    @State private var tested: (revision: UUID, identity: String, syncRevision: UUID?)?
 
     var body: some View {
-        Section {
+        Section("Automatic Signing") {
+            Picker("Developer ID Application", selection: Binding(
+                get: { key.signing?.identity },
+                set: { id in
+                    if let id { model.keychain.change(.pin(key.id, key.revision, identity: id), using: model) }
+                    else { model.keychain.change(.automatic(id: key.id, revision: key.revision, team: nil), using: model) }
+                }
+            )) {
+                Text("None").tag(UUID?.none)
+                ForEach(model.keychain.keys) { item in
+                    if case .developerID(let certificate) = item.kind {
+                        Text("\(item.name) · \(certificate.teamID ?? "") · \(certificate.id.suffix(10))").tag(Optional(item.id))
+                    }
+                }
+            }
             if let signing = key.signing {
                 LabeledContent("Team ID", value: signing.teamID)
-                if let identity = DeveloperIdentity.preferred(for: signing.teamID, in: identities) {
-                    LabeledContent("Developer ID", value: "\(identity.name) · \(identity.id.suffix(12))")
-                } else if !loading {
-                    Text("Install a valid Developer ID Application identity for this team on the manager.")
-                }
-                Button("Prepare and Test Signing") { prepare(signing.teamID) }
-                if let tested, tested.revision == key.revision, tested.syncRevision == model.keychain.sync?.revision,
-                   tested.identity == DeveloperIdentity.preferred(for: signing.teamID, in: identities)?.id {
-                    Label("Signing test passed on the manager", systemImage: "checkmark.circle")
-                }
-                Button("Disable Automatic Signing…", role: .destructive) { disabling = true }
-                    .confirmationDialog("Disable signing and remove the allowed accounts?", isPresented: $disabling) {
-                        Button("Disable", role: .destructive) {
-                            model.keychain.change(.automatic(id: key.id, revision: key.revision, team: nil), using: model)
-                        }
-                    }
-            } else if identities.isEmpty && !loading {
-                Text("Install a Developer ID Application identity on the manager to enable automatic signing.")
-            } else {
-                ForEach(Set(identities.compactMap(\.teamID)).sorted(), id: \.self) { team in
-                    Button("Enable for Team \(team)") { prepare(team) }
+                if !model.keychain.keys.contains(where: { $0.id == signing.identity }) {
+                    ErrorText("Choose the prepared Developer ID identity to resume release signing.")
                 }
             }
-            if loading { ProgressView().controlSize(.small) }
-            if let issue { ErrorText(issue) }
-            Button("Refresh Identities") { Task { await refresh() } }.disabled(loading)
-        } header: {
-            Text("Automatic Signing")
-        } footer: {
-            Text("Setup tests the team’s latest valid Developer ID identity. Allow key export on the manager if asked. Each approved job signs in a temporary keychain. After renewing a certificate, prepare signing again.")
-        }.task { await refresh() }
-        if let signing = key.signing {
-            Section {
-                ForEach(signing.users) { user in
-                    LabeledContent("@\(user.login) · \(String(user.id))") {
-                        Button("Revoke", role: .destructive) {
-                            model.keychain.change(.removeUser(id: key.id, revision: key.revision, user: user.id), using: model)
-                        }
-                    }
-                }
-                HStack {
-                    TextField("GitHub username", text: $login)
-                    Button("Allow") {
-                        let request = ReleaseKeyRequest.addUser(id: key.id, revision: key.revision, login: login)
-                        Task {
-                            do {
-                                try await model.keychain.save(request, using: model)
-                                login = ""
-                            } catch { model.keychain.changeError = error.localizedDescription }
-                        }
-                    }.disabled(login.isEmpty)
-                }
-            } header: {
-                Text("Allowed GitHub Accounts (\(signing.users.count))")
-            } footer: {
-                Text("Both the original actor and anyone who reruns release.yml must be allowed. An empty list blocks all signing requests.")
-            }
-        }
-    }
-
-    private func prepare(_ team: String) {
-        Task {
-            tested = nil
-            do {
-                let request = ReleaseKeyRequest.automatic(id: key.id, revision: key.revision, team: team)
-                let report = try await model.keychain.save(request, using: model)
-                await refresh()
-                guard let fingerprint = report.testedIdentity, let saved = report.keys.first(where: { $0.id == key.id }) else {
-                    issue = "The manager did not confirm a signing test. Update XcodeHomeRunner on the manager and retry."
-                    return
-                }
-                tested = (saved.revision, fingerprint, report.sync?.revision)
-            } catch { model.keychain.changeError = error.localizedDescription }
-        }
-    }
-
-    private func refresh() async {
-        loading = true
-        defer { loading = false }
-        do {
-            identities = try await model.manager.releaseKeys(.identities).identities
-            issue = nil
-        } catch {
-            identities = []
-            issue = error.localizedDescription
+            Text("Allow Sign Release and Notarize Release on both keys for the same repository and GitHub account.")
+                .foregroundStyle(.secondary)
         }
     }
 }
 
 struct ReleaseKeyEditorDraft: Identifiable {
-    enum Source { case installed, thisMac, certificate, notarization }
+    enum Source { case installed, thisMac, certificate, notarization, distribution, shared }
+    var secret = ""
     let id = UUID()
     let key: ReleaseKey?
     var name: String
@@ -338,6 +256,8 @@ struct ReleaseKeyEditorDraft: Identifiable {
         self.key = key
         name = key?.name ?? ""
         switch key?.kind {
+        case .distribution: source = .distribution
+        case .shared: source = .shared
         case .developerID(let existing): identity = existing.id
         case .notarization(let id, let issuerID):
             source = .notarization
@@ -362,6 +282,8 @@ struct ReleaseKeyEditorDraft: Identifiable {
     func request(local: ReleaseKeyRequest.Material? = nil) throws -> ReleaseKeyRequest {
         let material: ReleaseKeyRequest.Material?
         switch source {
+        case .shared: material = secret.isEmpty && key != nil ? nil : .shared(secret)
+        case .distribution: material = certificate.map { .distribution($0, password: password) }
         case .installed:
             if case .developerID(let existing) = key?.kind, existing.id == identity { material = nil }
             else {
@@ -406,7 +328,11 @@ struct ReleaseKeyEditor: View {
                 Section(draft.key == nil ? "Add Key" : "Edit Key") {
                     TextField("Name", text: $draft.name)
                     Picker("Source", selection: $draft.source) {
-                        if case .notarization = draft.key?.kind {
+                        if case .shared = draft.key?.kind {
+                            Text("Shared Secret").tag(ReleaseKeyEditorDraft.Source.shared)
+                        } else if case .distribution = draft.key?.kind {
+                            Text("Apple Distribution (.p12)").tag(ReleaseKeyEditorDraft.Source.distribution)
+                        } else if case .notarization = draft.key?.kind {
                             Text("App Store Connect (.p8)").tag(ReleaseKeyEditorDraft.Source.notarization)
                         } else {
                             Text("Manager Keychain").tag(ReleaseKeyEditorDraft.Source.installed)
@@ -415,6 +341,8 @@ struct ReleaseKeyEditor: View {
                             }
                             Text("Developer ID Application (.p12)").tag(ReleaseKeyEditorDraft.Source.certificate)
                             if draft.key == nil {
+                                Text("Shared Secret").tag(ReleaseKeyEditorDraft.Source.shared)
+                                Text("Apple Distribution (.p12)").tag(ReleaseKeyEditorDraft.Source.distribution)
                                 Text("App Store Connect (.p8)").tag(ReleaseKeyEditorDraft.Source.notarization)
                             }
                         }
@@ -442,8 +370,12 @@ struct ReleaseKeyEditor: View {
                         if draft.source == .thisMac {
                             Text("Save transfers the selected certificate and private key over the paired connection and installs them on \(model.manager.mac.object). Native jobs under the same macOS account may use this identity.")
                         }
-                    case .certificate:
-                        LabeledContent(draft.certificateName ?? "Developer ID Application (.p12)") {
+                    case .shared:
+                        SecureField(draft.key == nil ? "Secret" : "Replacement value", text: $draft.secret)
+                        Button("Import Text File…") { choose("pem") }
+                        Text("Jobs receive this value. Register Apple keys under Apple Services or Signing Identities.")
+                    case .certificate, .distribution:
+                        LabeledContent(draft.certificateName ?? "Certificate (.p12)") {
                             Button(draft.certificate == nil ? "Choose…" : "Replace…") { choose("p12") }
                         }
                         SecureField("Certificate password", text: $draft.password)
@@ -457,11 +389,13 @@ struct ReleaseKeyEditor: View {
                             .disabled(draft.key != nil && draft.apiKey == nil)
                     }
                 } footer: {
-                    if model.keychain.sync != nil {
+                    if draft.source == .shared || draft.source == .distribution || draft.key?.localOnly == true {
+                        Text("Stored only on this manager.")
+                    } else if model.keychain.sync != nil {
                         Text("The manager saves release keys and permissions in iCloud Keychain.")
                     }
                     if let key = draft.key {
-                        Text("Replacement keeps permissions for \(key.repositories.count) repositories.")
+                        Text("Replacement keeps \(key.permissions.count) permissions.")
                     } else {
                         Text("New keys start without repository access.")
                     }
@@ -503,9 +437,13 @@ struct ReleaseKeyEditor: View {
         panel.message = "Choose a .\(ext) file."
         guard panel.runModal() == .OK, let url = panel.url else { return }
         do {
-            guard url.pathExtension.lowercased() == ext else { throw HostSettingsError("Choose a .\(ext) file.") }
+            guard ext == "pem" || url.pathExtension.lowercased() == ext else { throw HostSettingsError("Choose a .\(ext) file.") }
             let data = try Data(contentsOf: url)
-            if ext == "p12" {
+            if ext == "pem" {
+                guard let secret = String(data: data, encoding: .utf8) else { throw HostSettingsError("Choose a UTF-8 text file.") }
+                draft.secret = secret
+            }
+            else if ext == "p12" {
                 draft.certificate = data
                 draft.certificateName = url.lastPathComponent
             } else {
@@ -580,7 +518,7 @@ struct ReleaseCloudView: View {
                             .confirmationDialog("Save this manager’s release keys in iCloud Keychain?", isPresented: $enabling) {
                                 Button("Enable") { configure(.enable, on: settings) }
                             } message: {
-                                Text("This includes registered and automatically selected Developer ID private keys, notarization keys and permissions. Changes and removals sync to your other Macs.")
+                                Text("Developer ID identities, API keys and permissions sync to your other Macs. Keys marked as local stay on this manager.")
                             }
                     }
                 } header: {
@@ -588,7 +526,7 @@ struct ReleaseCloudView: View {
                 } footer: {
                     Text("Turn on Passwords & Keychain in iCloud settings. Verify the latest change on an approved dashboard signed in to the same Apple Account before erasing this Mac.")
                 }
-                if model.manager.localSettings != nil && keychain.keys.isEmpty {
+                if model.manager.localSettings != nil && keychain.keys.allSatisfy({ $0.localOnly == true }) {
                     Section {
                         if choices.isEmpty && !loading && issue == nil && keychain.sync == nil {
                             Text("No release keychains received yet.")
@@ -601,7 +539,12 @@ struct ReleaseCloudView: View {
                                         Text("Team \(policy.teamID)")
                                         ForEach(policy.users) { user in Text("@\(user.login) · \(String(user.id))") }
                                     }
-                                    ForEach(key.repositories) { repo in Text(repo.fullName) }
+                                    if key.grants == nil {
+                                        ForEach(key.repositories) { repo in Text(repo.fullName) }
+                                    }
+                                    ForEach(key.permissions) { grant in
+                                        Text([grant.operation.rawValue, grant.repository.fullName, grant.user?.login].compactMap { $0 }.joined(separator: " · "))
+                                    }
                                 }
                                 ForEach(choice.sync.problems, id: \.self) { message in ErrorText(message) }
                                 Button("Restore on This Mac…") { restoring = choice.sync }
@@ -650,7 +593,7 @@ struct ReleaseCloudView: View {
         guard !Task.isCancelled else { return }
         do {
             if let settings = model.manager.localSettings {
-                if keychain.keys.isEmpty {
+                if keychain.keys.allSatisfy({ $0.localOnly == true }) {
                     let report = try await settings.releaseRecoveryChoices()
                     missing = report.missing
                     choices = report.choices.filter { $0.id != keychain.sync?.id }

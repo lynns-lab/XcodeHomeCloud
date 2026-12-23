@@ -43,6 +43,9 @@ struct DistributionTests {
         var visible = true
         var commit = "commit"
         var holdCommit = false
+        func requireKeyAdministrator(_ dashboard: UUID) throws {}
+        func approvedMacs(_ proposed: [UUID: Data]) throws -> [UUID: Data] { proposed }
+        func mayRequest(_ env: SigningEnvironment, from dashboard: UUID) -> Bool { paired.contains(dashboard) }
         func authorizesDashboard(_ id: UUID) -> Bool { paired.contains(id) }
         func hasPrivateRepository(_ id: Int) -> Bool { visible && id == 17 }
         func canDistribute(_ environment: SigningEnvironment) -> Bool { hasPrivateRepository(environment.id) }
@@ -72,7 +75,7 @@ struct DistributionTests {
         var refuse = false
         var observeProgress: (() -> Void)?
         var archive: ((ArchivePlan, URL) async throws -> String)?
-        func latest(_ environment: SigningEnvironment) async throws -> Int { 2 }
+        func latest(_ environment: SigningEnvironment, dashboard: UUID) async throws -> Int { 2 }
         func build(_ plan: ArchivePlan, to file: URL,
                    progress: @escaping @MainActor @Sendable (ArchiveProgress) throws -> Void) async throws -> String {
             builds += 1
@@ -87,7 +90,7 @@ struct DistributionTests {
             return try await ArtifactStore.digest(file)
         }
 
-        func upload(_ plan: ArchivePlan, file: URL, digest: String, willSend: @MainActor () async throws -> Void) async throws {
+        func upload(_ plan: ArchivePlan, file: URL, digest: String, dashboard: UUID, willSend: @MainActor () async throws -> Void) async throws {
             if refuse { throw HostSettingsError("No certificate") }
             try await wait(at: .preparing)
             try await willSend()
@@ -96,7 +99,11 @@ struct DistributionTests {
             if disconnect { throw HostLinkError.timedOut }
         }
 
-        func status(_ plan: ArchivePlan) async throws -> TestFlightStatus? { status }
+        var checked: [[UUID]] = []
+        func statuses(_ plans: [ArchivePlan], dashboard: UUID?) async throws -> [UUID: Result<TestFlightStatus?, any Error>] {
+            checked.append(plans.map(\.id))
+            return Dictionary(uniqueKeysWithValues: plans.map { ($0.id, .success(status)) })
+        }
     }
 
     private func environment() -> SigningEnvironment {
@@ -285,10 +292,10 @@ struct DistributionTests {
         let ledger = DistributionLedger(environments: [waiting.plan.environment], runs: [waiting, archived])
         try JSONEncoder().encode(ledger).write(to: root.appending(path: "Distribution.json"))
         var changes: [DistributionEvent] = []
-        let restored = DistributionManager(root: root, service: Service()) { changes.append($0) }
+        let restored = DistributionManager(root: root, service: Service(), audit: { changes.append($0) })
         #expect(changes.count == 1 && changes.first?.outcome == "interrupted")
         #expect(changes.first?.runID == waiting.id)
-        _ = DistributionManager(root: root, service: Service()) { changes.append($0) }
+        _ = DistributionManager(root: root, service: Service(), audit: { changes.append($0) })
         #expect(changes.count == 1)
         #expect(restored.issue == nil)
         #expect(restored.ledger.runs.map(\.status) == ["Archive interrupted", "Archived"])
@@ -368,7 +375,10 @@ struct DistributionTests {
         var hold = false
         var failed = false
         let (mac, endpoint, listener) = try await distributionListener { request, reply, _ in
-            guard case .distribution(let request) = request else { return try await reply(.refused("No settings")) }
+            let request: DistributionRequest = switch request {
+            case .distribution(let action), .keyRequest(_, .distribution(let action)): action
+            default: throw HostLinkError.unexpectedReply
+            }
             var report = DistributionReport(environments: [proposal.environment], runs: [])
             switch request {
             case .list: break
@@ -388,6 +398,9 @@ struct DistributionTests {
         await dashboard.checkStatus(of: mac.id, at: endpoint)
         let model = ArchiveModel(manager: .remote(dashboard, mac))
         model.repository = proposal.environment.id
+        try await waitUntil { model.environment != nil && !model.fetching }
+        #expect(!model.isPrepared)
+        model.refresh()
         try await waitUntil { model.isPrepared }
         #expect(model.plan == proposal)
 
@@ -486,7 +499,10 @@ struct DistributionTests {
         host.paired = [id]
         let activities = RunActivityCounter()
         let (mac, endpoint, listener) = try await distributionListener { request, reply, _ in
-            guard case .distribution(let request) = request else { throw HostLinkError.unexpectedReply }
+            let request: DistributionRequest = switch request {
+            case .distribution(let action), .keyRequest(_, .distribution(let action)): action
+            default: throw HostLinkError.unexpectedReply
+            }
             if case .start = request { #expect(activities.active == 1) }
             let answer: HostLinkReply
             do { answer = .distribution(try await manager.answer(request, from: id, settings: host)) }
@@ -879,7 +895,7 @@ struct DistributionTests {
             #expect(output.text?.isEmpty == false)
             #expect(!output.truncated)
         }
-        await #expect(throws: HostSettingsError.self) { try await tools.prepareUpload(plan, zip: source) }
+        await #expect(throws: HostSettingsError.self) { try await tools.prepareUpload(plan, zip: source) { Issue.record("Invalid archive reached signing.") } }
     }
 
     @Test func runnerRequestContainsNoSigningCredentialsOrProfiles() throws {
@@ -1123,6 +1139,163 @@ struct DistributionTests {
         #expect(TestFlightStatus(id: "1", processing: "VALID", beta: nil).stage == .processing)
     }
 
+    @Test func legacyTestFlightKeysMergeOnlyWithMatchingMaterialAndStartWithoutGrants() async throws {
+        let env = environment()
+        let repo = GitHubRepository(id: env.id, fullName: env.repository, isPrivate: true, visibility: "private")
+        let pem = Data(P256.Signing.PrivateKey().pemRepresentation.utf8)
+        let issuer = try #require(UUID(uuidString: env.issuerID))
+        let legacy = MemorySecretStore()
+        let primary = MemorySecretStore()
+        let local = MemorySecretStore()
+        let cloud = MemoryReleaseCloud()
+        let keys = ReleaseKeychain(store: primary, localStore: local, cloud: cloud, distributionIdentities: { [env.fingerprint] })
+        let original = try JSONEncoder().encode(StoreCredentials(app: env.appID, key: env.keyID, issuer: issuer, pem: pem))
+        try legacy.write(original)
+        let api = ReleaseKeyRequest.Material.notarization(keyID: env.keyID, issuerID: issuer, pem: pem)
+        let record = try await keys.answer(.add(name: "Public release", material: api)) { [repo] }
+        _ = try await keys.configureCloud(.enable, manager: "Manager") { nil }
+        let migrated = try await keys.migrate(env, data: legacy.read())
+        #expect(migrated.apiKey == record.saved)
+        #expect(migrated.profiles == env.profiles)
+        #expect(try await keys.migrate(env, data: legacy.read()) == migrated)
+        #expect(local.writeCount == 1)
+        #expect(legacy.read() == original)
+        let report = try await keys.answer(.list) { [repo] }
+        #expect(report.keys.count == 2)
+        #expect(report.keys.allSatisfy { $0.permissions.isEmpty })
+        await #expect(throws: HostSettingsError.self) { try await keys.access(migrated, upload: false, repository: repo, actor: 7) }
+        let conflict = StoreCredentials(app: env.appID, key: env.keyID, issuer: issuer, pem: Data(P256.Signing.PrivateKey().pemRepresentation.utf8))
+        try legacy.write(JSONEncoder().encode(conflict))
+        await #expect(throws: HostSettingsError.self) { try await keys.migrate(env, data: legacy.read()) }
+        #expect(local.writeCount == 1)
+        let failed = MemorySecretStore()
+        failed.failWrites(with: CocoaError(.fileWriteNoPermission))
+        let broken = ReleaseKeychain(store: MemorySecretStore(), localStore: failed, distributionIdentities: { [env.fingerprint] })
+        await #expect(throws: CocoaError.self) { try await broken.migrate(env, data: legacy.read()) }
+        #expect(try JSONDecoder().decode(StoreCredentials.self, from: #require(legacy.read())).pem == conflict.pem)
+    }
+
+    @Test func migratedHistorySurvivesRestartAndOnlyPendingBuildsShareAReadJob() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        var first = run()
+        first.stage = .sending
+        first.plan.delivery = .internalOnly
+        var other = first
+        other.plan.id = UUID()
+        other.stage = .processing
+        var archive = first
+        archive.plan.id = UUID()
+        archive.stage = .archived
+        archive.digest = "saved"
+        let env = first.plan.environment
+        let old = DistributionLedger(environments: [env], runs: [first, other, archive])
+        try JSONEncoder().encode(old).write(to: root.appending(path: "Distribution.json"))
+        let legacy = MemorySecretStore()
+        let credentials = StoreCredentials(app: env.appID, key: env.keyID, issuer: try #require(UUID(uuidString: env.issuerID)),
+                                           pem: Data(P256.Signing.PrivateKey().pemRepresentation.utf8))
+        let bytes = try JSONEncoder().encode(credentials)
+        try legacy.write(bytes)
+        let local = MemorySecretStore()
+        let keys = ReleaseKeychain(store: MemorySecretStore(), localStore: local, distributionIdentities: { [env.fingerprint] })
+        let service = Service()
+        let manager = DistributionManager(root: root, service: service, keys: keys, legacyStore: { _ in legacy })
+        await manager.migrateKeys()
+        #expect(legacy.read() == nil)
+        let current = try #require(manager.ledger.environments.first)
+        #expect(current.apiKey != nil && current.distributionIdentity != nil)
+        let reopened = DistributionManager(root: root, service: service, keys: keys, legacyStore: { _ in legacy })
+        await reopened.maintain()
+        #expect(reopened.ledger.environments == [current])
+        #expect(reopened.ledger.runs.map(\.stage) == [.unknown, .processing, .archived])
+        #expect(reopened.ledger.runs.first?.plan.delivery == .internalOnly)
+        #expect(reopened.ledger.runs.last?.canUpload == true)
+        #expect(local.writeCount == 1)
+        #expect(service.checked == [[first.id, other.id]])
+
+        // Simulate a restart after committing the new references but before cleanup.
+        var pending = reopened.ledger
+        pending.migratedCredentials = [env.id: Data(SHA256.hash(data: bytes))]
+        let file = root.appending(path: "Distribution.json")
+        try JSONEncoder().encode(pending).write(to: file)
+        try legacy.write(Data("replacement".utf8))
+        let interrupted = DistributionManager(root: root, service: service, keys: keys, legacyStore: { _ in legacy })
+        await interrupted.migrateKeys()
+        #expect(legacy.read() == Data("replacement".utf8))
+        #expect(interrupted.setupWarning != nil)
+        try legacy.write(bytes)
+        let original = try #require(local.read())
+        local.remove()
+        await interrupted.migrateKeys()
+        #expect(legacy.read() == bytes)
+        try local.write(original)
+        await interrupted.migrateKeys()
+        #expect(legacy.read() == nil)
+        #expect(interrupted.setupWarning == nil)
+    }
+
+    @Test func testFlightRequiresTheSameJobForBothKeysAndRechecksRevocation() async throws {
+        let env = environment()
+        let repo = GitHubRepository(id: env.id, fullName: env.repository, isPrivate: true, visibility: "private")
+        let local = MemorySecretStore()
+        let keys = ReleaseKeychain(store: MemorySecretStore(), localStore: local, cloud: MemoryReleaseCloud(), distributionIdentities: { [env.fingerprint] })
+        var update = SigningUpdate()
+        update.apiKey = Data(P256.Signing.PrivateKey().pemRepresentation.utf8)
+        let target = try await keys.register(env, update: update)
+        let enabled = try await keys.configureCloud(.enable, manager: "Manager") { nil }
+        #expect(enabled.keys.isEmpty)
+        func allow(_ operation: KeyGrant.Operation, branch: String = "main", actor: Int = 42) async throws {
+            let report = try await keys.answer(.list) { [repo] }
+            let id = operation == .export ? target.distributionIdentity : target.apiKey
+            let key = try #require(report.keys.first { $0.id == id })
+            var grant = KeyGrant(operation, repository: repo, target: target)
+            grant.branch = branch
+            _ = try await keys.answer(.grant(key.id, key.revision, grant, login: "user"),
+                                      resolve: { SigningUser(id: actor, login: $0, type: "User") }) { [repo] }
+        }
+        try await allow(.read)
+        let read = try await keys.access(target, upload: false, repository: repo, actor: 42)
+        #expect(read.keys.count == 1)
+        let readSession = try await keys.store(for: target, access: read) {}
+        #expect(throws: HostSettingsError.self) { try readSession.requireUpload(for: target) }
+        await #expect(throws: HostSettingsError.self) { try await keys.value(for: read) }
+        try await allow(.upload)
+        try await allow(.export, branch: "other")
+        try await allow(.export, actor: 7)
+        await #expect(throws: HostSettingsError.self) { try await keys.access(target, upload: true, repository: repo, actor: 42) }
+        try await allow(.export)
+        let allowed = try await keys.access(target, upload: true, repository: repo, actor: 42)
+        #expect(allowed.keys.count == 2)
+        await #expect(throws: CancellationError.self) {
+            try await keys.store(for: target, access: allowed) { throw CancellationError() }
+        }
+        let api = try #require(allowed.keys.first)
+        _ = try await keys.answer(.revoke(api.id, api.revision, allowed.grant.id)) { [repo] }
+        await #expect(throws: HostSettingsError.self) { try await keys.store(for: target, access: allowed) {} }
+        _ = try await keys.access(target, upload: false, repository: repo, actor: 42)
+    }
+
+    @Test func sharedSecretReportsAreWriteOnlyAndPrivateRunsRequireExplicitAccess() async throws {
+        let repo = GitHubRepository(id: 1, fullName: "org/app", isPrivate: true, visibility: "private")
+        let publicRepo = GitHubRepository(id: 2, fullName: "org/tool", isPrivate: false, visibility: "public")
+        let keys = ReleaseKeychain(store: MemorySecretStore(), localStore: MemorySecretStore())
+        let report = try await keys.answer(.add(name: "CI", material: .shared("private-test-value"))) { [repo] }
+        let key = try #require(report.keys.first)
+        #expect(!String(decoding: try JSONEncoder().encode(report), as: UTF8.self).contains("private-test-value"))
+        #expect(try await keys.addingSecrets(to: RepositoryValues(), for: repo).secrets.isEmpty)
+        var grant = KeyGrant(.privateRun, repository: publicRepo)
+        grant.alias = "DEPLOY_TOKEN"
+        await #expect(throws: HostSettingsError.self) {
+            try await keys.answer(.grant(key.id, key.revision, grant, login: "")) { [publicRepo] }
+        }
+        var local = KeyGrant(.privateRun, repository: repo)
+        local.alias = "DEPLOY_TOKEN"
+        _ = try await keys.answer(.grant(key.id, key.revision, local, login: "")) { [repo] }
+        #expect(try await keys.addingSecrets(to: RepositoryValues(), for: repo).secrets["DEPLOY_TOKEN"] == "private-test-value")
+        #expect(try await keys.shared(repo, alias: "DEPLOY_TOKEN").isEmpty)
+    }
+
     @Test func releaseKeysShareOneRegistrationAndPreserveGrantsAcrossRotation() async throws {
         let store = MemorySecretStore()
         let registry = ReleaseKeychain(store: store)
@@ -1193,27 +1366,22 @@ struct DistributionTests {
         let revision = key.revision
         let id = key.id
         await #expect(throws: HostSettingsError.self) { try await change(.automatic(id: id, revision: revision, team: "TEAM")) }
-        canSign.withLock { $0 = true }
-        key = try await change(.automatic(id: key.id, revision: key.revision, team: "TEAM"))
+        let report = try await registry.answer(.add(name: "Selected", material: .installed(fingerprint: "a")), authorize: { [repository] })
+        let identity = try #require(report.keys.last)
+        key = try await change(.pin(id, revision, identity: identity.id))
+        #expect(key.signing?.identity == identity.id)
+        let entries = try JSONDecoder().decode([ReleaseKeychain.Entry].self, from: #require(store.read()))
+        #expect(entries.first?.localIdentity?.fingerprint == "a")
+        key = try await change(.grant(id, key.revision, KeyGrant(.notarize, repository: repository), login: "owner"))
         await #expect(throws: HostSettingsError.self) { try await registry.signingKey(for: repository, team: "TEAM") }
-        key = try await change(.addUser(id: key.id, revision: key.revision, login: "owner"))
+        _ = try await change(.grant(identity.id, identity.revision, KeyGrant(.sign, repository: repository), login: "owner"))
         let restored = try await ReleaseKeychain(store: store).signingKey(for: repository, team: "TEAM")
         #expect(restored.signing?.users.map(\.id) == [7])
-        // Earlier local registries stored the notarization key and grants only.
-        let entries = try JSONDecoder().decode([ReleaseKeychain.Entry].self, from: #require(store.read()))
-        let old = entries.map { ReleaseKeychain.Entry(key: $0.key, privateKey: $0.privateKey) }
-        try store.write(JSONEncoder().encode(old))
-        let prepared = try await change(.automatic(id: key.id, revision: key.revision, team: "TEAM"))
-        #expect(prepared.signing == key.signing && prepared.repositories == key.repositories)
-        key = prepared
-        let updated = try JSONDecoder().decode([ReleaseKeychain.Entry].self, from: #require(store.read()))
-        #expect(updated.first?.localIdentity?.fingerprint == "b")
-        let retested = try await change(.automatic(id: key.id, revision: key.revision, team: "TEAM"))
-        #expect(retested == prepared)
         await #expect(throws: HostSettingsError.self) { try await registry.signingKey(for: repository, team: "OTHER") }
         let renamed = GitHubRepository(id: 1, fullName: "other/Tool", isPrivate: false, visibility: "public")
         await #expect(throws: HostSettingsError.self) { try await registry.signingKey(for: renamed, team: "TEAM") }
-        _ = try await change(.removeUser(id: key.id, revision: key.revision, user: 7))
+        let permission = try #require(key.permissions.first)
+        _ = try await change(.revoke(id, key.revision, permission.id))
         await #expect(throws: HostSettingsError.self) { try await registry.signingKey(for: repository, team: "TEAM") }
     }
 
@@ -1323,9 +1491,18 @@ struct DistributionTests {
         }
         var key = try await change(.add(name: "Notary", material: material))
         key = try await change(.access(id: key.id, revision: key.revision, repository: repo, allow: true))
-        key = try await change(.automatic(id: key.id, revision: key.revision, team: "TEAM"))
-        key = try await change(.addUser(id: key.id, revision: key.revision, login: "owner"))
-        _ = try await change(.add(name: "Developer ID", material: .installed(fingerprint: certificate.id)))
+        // This is the old on-disk shape, including the prepared but unregistered identity.
+        key.signing = AutomaticSigning(teamID: "TEAM", users: [SigningUser(id: 42, login: "owner", type: "User")])
+        let prepared = ReleaseKeychain.LocalIdentity(fingerprint: certificate.id, archive: ReleaseIdentity(data: Data([1, 2]), password: "fixture"))
+        struct LegacyEntry: Encodable {
+            let key: ReleaseKey
+            let privateKey: Data
+            let localIdentity: ReleaseKeychain.LocalIdentity
+        }
+        let legacy = LegacyEntry(key: key, privateKey: privateKey.rawRepresentation, localIdentity: prepared)
+        try old.write(JSONEncoder().encode([legacy]))
+        key = try await change(.list)
+        #expect(key.signing?.identity != nil)
         let registry = ReleaseKeychain(store: old, cloud: cloud, identities: { [certificate] },
             transfer: { _ in throw CocoaError(.fileReadNoPermission) },
             install: { _, _ in Issue.record("Enrollment should use the installed identity.") }, checkSigning: { _, _ in })
@@ -1388,17 +1565,14 @@ struct DistributionTests {
             transfer: { _ in throw CocoaError(.fileReadNoPermission) }, install: { _, _ in },
             checkSigning: { _, _ in throw HostSettingsError("Failed signing test.") })
         let selection = try #require(result.sync)
-        await #expect(throws: HostSettingsError.self) {
-            try await failing.configureCloud(.restore(selection), manager: "New") { nil }
-        }
-        let retry = try await replacement.answer(.list, authorize: { [] })
-        let failed = try #require(retry.sync)
-        #expect(failed.problems == ["Failed signing test."])
+        let recovered = try await failing.configureCloud(.restore(selection), manager: "New") { nil }
+        let failed = try #require(recovered.sync)
+        #expect(failed.problems.isEmpty)
         let passing = try await replacement.configureCloud(.restore(failed), manager: "New") { nil }
         #expect(passing.sync?.problems.isEmpty == true)
         #expect(try await replacement.answer(.list, authorize: { [] }).sync == passing.sync)
         let revoked = try await replacement.answer(.remove(id: restored.id, revision: restored.revision), authorize: { [repo] })
-        #expect(revoked.keys.map(\.name) == ["Developer ID"])
+        #expect(revoked.keys.map(\.kind) == [.developerID(certificate)])
         await #expect(throws: HostSettingsError.self) { try await replacement.signingKey(for: repo, team: "TEAM") }
     }
 
@@ -1524,45 +1698,31 @@ struct DistributionTests {
             pem: Data(P256.Signing.PrivateKey().pemRepresentation.utf8))
         let added = try await registry.answer(.add(name: "Test", material: material), authorize: { [] })
         let key = try #require(added.keys.first)
-        let setup = try await registry.answer(.automatic(id: key.id, revision: key.revision, team: "TEAM"), authorize: { [] })
-        #expect(setup.testedIdentity == "old")
+        let list = try await registry.answer(.add(name: "Original", material: .installed(fingerprint: "old")), authorize: { [] })
+        let original = try #require(list.keys.last)
+        let setup = try await registry.answer(.pin(key.id, key.revision, identity: original.id), authorize: { [] })
+        let selected = try #require(setup.keys.first)
         let enabled = try await registry.configureCloud(.enable, manager: "Mac") { nil }
         let sync = try #require(enabled.sync)
-        func savedIDs() throws -> [String] {
-            let record = try PropertyListDecoder().decode(CloudReleases.self, from: #require(cloud.read(sync.id)))
-            return Array(record.certificates.keys)
+        func record() throws -> CloudReleases {
+            try PropertyListDecoder().decode(CloudReleases.self, from: #require(cloud.read(sync.id)))
         }
-        #expect(try savedIDs() == ["old"])
+        #expect(try record().automatic["TEAM"] == "old")
         renewed.withLock { $0 = true }
-        let failed = try await registry.configureCloud(.refresh, manager: "Mac") { nil }
-        #expect(failed.sync?.problems.count == 1)
-        #expect(try savedIDs() == ["old"])
-        let prior = try #require(failed.keys.first)
-        let repo = GitHubRepository(id: 7, fullName: "owner/app", isPrivate: true, visibility: "private")
-        let permissions = try await registry.answer(.access(id: prior.id, revision: prior.revision, repository: repo, allow: false),
-                                                    authorize: { [] })
-        #expect(permissions.sync?.problems == failed.sync?.problems)
-        #expect(attempts.withLock { $0 } == 2)
+        _ = try await registry.configureCloud(.refresh, manager: "Mac") { nil }
+        #expect(try record().automatic["TEAM"] == "old")
+        let addedNew = try await registry.answer(.add(name: "Renewal", material: .installed(fingerprint: "new")), authorize: { [] })
+        let replacement = try #require(addedNew.keys.last)
+        let pin = ReleaseKeyRequest.pin(key.id, selected.revision, identity: replacement.id)
+        await #expect(throws: HostSettingsError.self) { try await registry.answer(pin, authorize: { [] }) }
+        #expect(try record().automatic["TEAM"] == "old")
         available.withLock { $0 = true }
-        let unverified = try await registry.configureCloud(.refresh, manager: "Mac") { nil }
-        #expect(unverified.sync?.problems == ["Cannot sign."])
-        #expect(try savedIDs() == ["old"])
-        let failedRenewal = try PropertyListDecoder().decode(CloudReleases.self, from: #require(cloud.read(sync.id)))
-        #expect(failedRenewal.preparedIdentity(for: "TEAM", fingerprint: "old")?.data == Data("old".utf8))
-        let oldMaterial = ReleaseKeyRequest.Material.installed(fingerprint: "old")
-        let addedOld = try await registry.answer(.add(name: "Previous", material: oldMaterial), authorize: { [] })
-        let previous = try #require(addedOld.keys.last)
-        _ = try await registry.answer(.remove(id: previous.id, revision: previous.revision), authorize: { [] })
-        canUseRenewal.withLock { $0 = true }
-        let updated = try await registry.configureCloud(.refresh, manager: "Mac") { nil }
-        #expect(updated.sync?.problems.isEmpty == true)
-        #expect(try savedIDs() == ["new"])
-        let current = try #require(updated.keys.first)
-        _ = try await registry.answer(.remove(id: current.id, revision: current.revision), authorize: { [] })
-        #expect(try savedIDs().isEmpty)
+        _ = try await registry.answer(pin, authorize: { [] })
+        #expect(try record().automatic["TEAM"] == "new")
+        #expect(try record().certificates["old"] != nil)
     }
 
-    @Test func restoreOnlyPromotesARegisteredRenewalThatPassesSigning() async throws {
+    @Test func restoreKeepsThePreparedFingerprintWithoutSigning() async throws {
         let identities = try JSONDecoder().decode([DeveloperIdentity].self, from: Data("""
         [{"id":"old","name":"Old","selector":"a","teamID":"TEAM","expiration":100},
          {"id":"new","name":"New","selector":"b","teamID":"TEAM","expiration":200}]
@@ -1589,18 +1749,13 @@ struct DistributionTests {
         func received() throws -> CloudReleases {
             try PropertyListDecoder().decode(CloudReleases.self, from: #require(cloud.read(id)))
         }
-        await #expect(throws: HostSettingsError.self) {
-            try await registry.configureCloud(.restore(previous.summary), manager: "New") { nil }
-        }
-        let failed = try received()
-        #expect(failed.certificates["new"] != nil)
-        #expect(failed.preparedIdentity(for: "TEAM", fingerprint: "new") == nil)
-        #expect(failed.automatic["TEAM"] == "old")
-        allowed.withLock { $0 = true }
-        let restored = try await registry.configureCloud(.restore(failed.summary), manager: "New") { nil }
-        #expect(restored.sync?.problems.isEmpty == true)
-        _ = try await registry.answer(.remove(id: registration.id, revision: registration.revision), authorize: { [] })
-        #expect(try received().preparedIdentity(for: "TEAM", fingerprint: "new")?.data == new.data)
+        _ = try await registry.configureCloud(.restore(previous.summary), manager: "New") { nil }
+        let restored = try received()
+        #expect(restored.certificates["new"] != nil)
+        #expect(restored.automatic["TEAM"] == "old")
+        #expect(restored.preparedIdentity(for: "TEAM", fingerprint: "new") == nil)
+        #expect(restored.entries.first?.key.signing?.identity == restored.entries.last?.key.id)
+        #expect(restored.problems["old"] != nil)
     }
 
     @Test func failedCloudActivationLeavesTheOriginalRegistryAvailable() async throws {
@@ -1699,7 +1854,7 @@ struct DistributionTests {
         let lease = try FileHandle(forReadingFrom: entitlements)
         defer { try? lease.close() }
         let signer = ReleaseSigner(root: root, lease: lease.fileDescriptor, identity: "-", keyID: "", issuer: UUID(), privateKey: Data())
-        try await signer.signTargets(.init(url: app, targets: [app]), keychain: root.appending(path: "adhoc.keychain-db"))
+        try await signer.signTargets(.init(url: app, targets: [app]), keychain: root.appending(path: "adhoc.keychain-db")) { _ in }
         try codesign(["--verify", "--strict", "-R",
                       #"=identifier "org.example.signed" and entitlement["com.apple.security.cs.allow-dyld-environment-variables"] exists"#])
     }
@@ -1725,7 +1880,7 @@ struct DistributionTests {
         let lease = try FileHandle(forReadingFrom: file)
         defer { try? lease.close() }
         let signer = ReleaseSigner(root: root, lease: lease.fileDescriptor, identity: "-", keyID: "", issuer: UUID(), privateKey: Data())
-        try await signer.signTargets(.init(url: image, targets: [image]), keychain: root.appending(path: "adhoc.keychain-db"))
+        try await signer.signTargets(.init(url: image, targets: [image]), keychain: root.appending(path: "adhoc.keychain-db")) { _ in }
         try run("/usr/bin/codesign", ["--verify", "--strict", "-R", #"=identifier "org.example.signed.dmg""#])
     }
 

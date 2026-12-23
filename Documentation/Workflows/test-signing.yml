@@ -1,0 +1,24 @@
+name: Test Developer ID signing
+run-name: Test Developer ID signing · ${{ inputs.request_id }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      request_id:
+        description: Request ID from XcodeHomeRunner
+        required: true
+        type: string
+
+permissions: {}
+
+jobs:
+  authorize:
+    runs-on: xcode-runnerkit-simulator
+    environment: test-signing
+    permissions:
+      id-token: write
+    steps:
+      - name: Authorize the pending manager request
+        env:
+          REQUEST_ID: ${{ inputs.request_id }}
+        run: exec "$XCODE_RUNNER_HOST_ROOT/bin/xcode-runner" host authorize-key "$REQUEST_ID"

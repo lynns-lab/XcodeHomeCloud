@@ -54,7 +54,7 @@ extension HostSettingsModel {
     }
 
     func manageReleaseKeys(_ request: ReleaseKeyRequest, from dashboard: UUID? = nil) async throws -> ReleaseKeyReport {
-        func checkAccess() throws {
+        @MainActor func checkAccess() throws {
             try management.restorePairingsIfNeeded()
             guard management.manager == nil, dashboard.map({ id in
                 hostState != .stopping && management.dashboard(id).map(management.mayManageKeys) == true
@@ -80,7 +80,36 @@ extension HostSettingsModel {
             }
             try checkAccess()
             outcome = "failed"
-            let result = try await releaseKeys.answer(request, resolve: { login in
+            await distribution.migrateKeys()
+            var operation = request
+            var tested: String?
+            switch request {
+            case .access, .addUser, .removeUser:
+                throw HostSettingsError("Update XcodeHomeRunner to manage permissions.")
+            case .test(let id, let revision, let repository):
+                let report = try await releaseKeys.answer(.list) { try checkAccess(); return [] }
+                guard let key = report.keys.first(where: { $0.id == id && $0.revision == revision }) else {
+                    throw HostSettingsError("Refresh signing identities.")
+                }
+                if let repository {
+                    guard let actor = github.account?.id, let grant = key.permissions.first(where: {
+                        $0.operation == .test && $0.repository == repository && $0.user?.id == actor
+                    }) else { throw HostSettingsError("Allow Test Signing for the connected account.") }
+                    let job = try await keyJobs.begin(KeyAccess(key: key, test: grant), on: self,
+                                                      dashboard: dashboard ?? management.hostID)
+                    defer { keyJobs.finish(job, on: self) }
+                    tested = try await releaseKeys.testIdentity(key, grant: grant) {
+                        try await self.keyJobs.check(job)
+                        try checkAccess()
+                    }
+                    job.success = true
+                } else {
+                    tested = try await releaseKeys.testIdentity(key, grant: nil) { try checkAccess() }
+                }
+                operation = .list
+            default: break
+            }
+            var result = try await releaseKeys.answer(operation, resolve: { login in
                 try await self.github.signingUser(login)
             }, installed: { fingerprint in installed.withLock { $0 = fingerprint } }, committed: { previous, current in
                 let id = change?.key ?? current.first(where: { key in !previous.contains { $0.id == key.id } })?.id
@@ -99,6 +128,13 @@ extension HostSettingsModel {
                 guard report.configurationReadError == nil else { return [] }
                 return report.environmentRepositories(in: .privateRunners) + report.environmentRepositories(in: .publicRunners)
             }
+            result.testedIdentity = tested
+            result.environments = distribution.ledger.environments
+            result.macs = management.availableKeyAdministrators.compactMap { pairing in
+                guard let data = pairing.key else { return nil }
+                return AllowedMac(id: pairing.id, name: pairing.name, key: data)
+            }
+            result.warning = distribution.setupWarning
             outcome = "succeeded"
             return result
         }
@@ -162,6 +198,8 @@ extension HostSettingsModel {
         if let workflow = operation.workflow, workflow.planningVariables != values.variables {
             throw HostSettingsError("Repository variables changed during workflow planning. Start the run again.")
         }
-        return values
+        let resolved = try await releaseKeys.addingSecrets(to: values, for: repository)
+        guard try environmentRepository(for: operation) == repository else { throw HostLinkError.rejected }
+        return resolved
     }
 }

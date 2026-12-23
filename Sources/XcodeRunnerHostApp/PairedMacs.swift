@@ -1734,6 +1734,17 @@ final class PairedMacs: MacList {
         )
     }
 
+    func keyReply(_ action: KeyRequest, on host: PairedMac) async throws -> HostLinkReply {
+        let id = UUID()
+        var result = try await dashboardReply(.keyRequest(id, action), from: host)
+        while case .pendingKeyRequest(let pending) = result {
+            guard id == pending else { throw HostLinkError.unexpectedReply }
+            try await Task.sleep(for: .seconds(1))
+            result = try await dashboardReply(.keyRequest(id, nil), from: host)
+        }
+        return result
+    }
+
     func distribution(_ request: DistributionRequest, on host: PairedMac,
                       beginActivity: RunActivity.Begin = RunActivity.begin) async throws -> DistributionReport {
         let endActivity: (() -> Void)? = switch request {
@@ -1741,7 +1752,11 @@ final class PairedMacs: MacList {
         default: nil
         }
         defer { endActivity?() }
-        guard case .distribution(let report) = try await dashboardReply(.distribution(request), from: host) else {
+        let answer: HostLinkReply = switch request {
+        case .list, .cancel, .output: try await dashboardReply(.distribution(request), from: host)
+        default: try await keyReply(.distribution(request), on: host)
+        }
+        guard case .distribution(let report) = answer else {
             throw HostLinkError.unexpectedReply
         }
         // A log reply carries no history.
@@ -2102,7 +2117,7 @@ extension HostLinkRequest {
         case .applySettings, .deliverAudit, .audit(.retention): PairedMacs.changeTimeout
         case .audit(.list), .runs, .settings(.read), .installDashboardGrant, .github(.read):
             HostLink.requestTimeout
-        case .releaseKeys, .repositoryEntries, .distribution, .buildArchive, .archiveChunk, .actions, .actionSummary, .settings, .syncJobOptions, .github, .nativeReport, .nativeReady, .nativePrepared, .nativeFinished, .publicRepositories, .publicVMReady, .runnerReceived, .publicVMFinished, .publicRunnerReport, .fetchPackage, .packageData, .packageEnd, .compilerCache, .signingJob, .signingFrame:
+        case .keyRequest, .cancelKeyJob, .releaseKeys, .repositoryEntries, .distribution, .buildArchive, .archiveChunk, .actions, .actionSummary, .settings, .syncJobOptions, .github, .nativeReport, .nativeReady, .nativePrepared, .nativeFinished, .publicRepositories, .publicVMReady, .runnerReceived, .publicVMFinished, .publicRunnerReport, .fetchPackage, .packageData, .packageEnd, .compilerCache, .signingJob, .signingFrame:
             PairedMacs.changeTimeout
         case .macs(let request):
             // The manager reads or changes one of its Macs before it answers, within its own time limits.
