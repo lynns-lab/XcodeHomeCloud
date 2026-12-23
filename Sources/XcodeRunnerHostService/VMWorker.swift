@@ -126,13 +126,13 @@ import XcodeRunnerVM
 
     /// The bookmark grants access only to disposable APFS clones. No credential or template directory is shared.
     package static func withGuest(
-        image: VMImage, slot: Int, cleanedUp: @escaping @MainActor (Bool) -> Void = { _ in },
+        image: VMImage, slot: Int, cleanedUp: @escaping @MainActor (Bool?) -> Void = { _ in },
         perform: @MainActor (VMWire, VMWorker) async throws -> Void
     ) async throws {
         let folder = image.root.appending(path: VMGuestInfo.directoryName(slot), directoryHint: .isDirectory)
         try image.discardInterruptedGuest(slot: slot)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
-        var retired = false
+        var retired: Bool? = false
         try await VMImage.withCleanup {
             for source in try VMFiles.guestSources(in: image.root) {
                 let name = source.lastPathComponent
@@ -146,7 +146,13 @@ import XcodeRunnerVM
                 try await perform(worker.wire, worker)
             } cleanup: {
                 try await worker.retire()
-                retired = true
+                if worker.process.terminationReason == .exit {
+                    switch worker.process.terminationStatus {
+                    case 0: retired = true
+                    case VMWorkerMain.cleanupFailure: retired = false
+                    default: retired = nil
+                    }
+                } else { retired = nil }
             }
         } cleanup: {
             do { try VMFiles.discardGuest(at: folder) }

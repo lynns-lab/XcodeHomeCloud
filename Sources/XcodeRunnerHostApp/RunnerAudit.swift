@@ -83,12 +83,13 @@ import XcodeRunnerHostSupport
         record("listenerExit", result.0, reason: result.1, details: details, occurredAt: occurredAt)
     }
 
-    func cleanedUp() {
+    func cleanedUp(confirmed: Bool = true) {
         let now = ProcessInfo.processInfo.systemUptime
         var details = [String: String]()
         details["cleanupMS"] = exitedAt.map { milliseconds($0, now) }
-        record("cleanup", cleanupFailed ? "failed" : "succeeded",
-               reason: cleanupFailed ? "cleanupFailed" : nil, details: details)
+        let outcome = cleanupFailed ? "failed" : confirmed ? "succeeded" : "unknown"
+        let reason = cleanupFailed ? "cleanupFailed" : confirmed ? nil : "cleanupUnconfirmed"
+        record("cleanup", outcome, reason: reason, details: details)
     }
 
     private func record(_ stage: String, _ outcome: String, reason: String? = nil, details: [String: String] = [:],

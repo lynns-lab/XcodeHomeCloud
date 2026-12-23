@@ -6,6 +6,8 @@ import XcodeRunnerHostProtocol
 /// A private socket inherited at launch carries one job. The helper has no service endpoint.
 @available(macOS 27, *)
 @MainActor public enum VMWorkerMain {
+    package static let cleanupFailure: Int32 = 2
+
     public static func run() async {
         do {
             let parent = getppid()
@@ -23,6 +25,7 @@ import XcodeRunnerHostProtocol
             let cacheWire = cacheFD >= 0 && redirected ? try? VMWire(cacheFD) : nil
             let control = try VMWire(STDIN_FILENO)
             var awaitingGuestReport = false
+            var sentResult = false
             do {
                 let folder = try await control.receive(VMFiles.GuestFolder.self, timeout: .seconds(30))
                 let root = try folder.resolve()
@@ -58,6 +61,12 @@ import XcodeRunnerHostProtocol
                         relay = cache == true ? cacheWire : nil
                         try await wire.send(VMTask.run(jit: jit, cache: relay != nil))
                         awaitingGuestReport = true
+                        // The control stream expects one response per request. Wait for
+                        // the receipt before writing a potentially immediate exit report.
+                        var forwarded = VMReport()
+                        forwarded.forwarded = true
+                        try await control.send(forwarded)
+                        guard try await control.receive(Bool.self, timeout: nil) else { return }
                     case .writeMarkers, .checkIsolation:
                         relay = nil
                         try await wire.send(task)
@@ -68,8 +77,10 @@ import XcodeRunnerHostProtocol
 
                     let result = try await wire.receive(VMReport.self, timeout: .seconds(6 * 24 * 3600))
                     try await control.send(result)
+                    sentResult = true
                 }
             } catch {
+                if sentResult { exit(cleanupFailure) }
                 var report = VMReport(error: String(error.localizedDescription.prefix(512)))
                 report.lostGuestReport = awaitingGuestReport
                 try await control.send(report)

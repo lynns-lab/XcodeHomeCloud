@@ -585,8 +585,8 @@ extension VMImage {
                     try await slot.runIfAvailable {
                         var admission: RunnerAudit?
                         try await VMWorker.withGuest(image: image, slot: slot.number, cleanedUp: { success in
-                            if !success { admission?.cleanupFailed = true }
-                            admission?.cleanedUp()
+                            if success == false { admission?.cleanupFailed = true }
+                            admission?.cleanedUp(confirmed: success != nil)
                         }) { wire, listener in
                             slot.worker = listener
                             slot.failure = nil
@@ -730,7 +730,7 @@ extension VMImage {
         on wire: VMWire, job: GitHubRunnerJob,
         cacheWire: VMWire? = nil, openCache: @MainActor (Int) async -> CompilerJobSession? = { _ in nil },
         measured: (CompilationCacheUsage) -> Void = { _ in }, audit: RunnerAudit? = nil,
-        launched: () -> Void, monitor: @escaping @MainActor @Sendable () async throws -> Void,
+        launched: @escaping @MainActor @Sendable () -> Void, monitor: @escaping @MainActor @Sendable () async throws -> Void,
         retire: @escaping @MainActor @Sendable () async throws -> Void
     ) async throws {
         try await withCleanup {
@@ -743,11 +743,18 @@ extension VMImage {
             } else {
                 try await wire.send(VMTask.run(jit: job.jit, cache: access))
             }
-            audit?.launched()
-            launched()
             // GitHub permits five days of execution in addition to listener startup and pickup.
             let outcome = try await withThrowingTaskGroup(of: VMReport?.self) { group in
-                group.addTask { try await wire.receive(VMReport.self, timeout: .seconds(6 * 24 * 3600)) }
+                group.addTask {
+                    let first = try await wire.receive(VMReport.self, timeout: .seconds(6 * 24 * 3600))
+                    guard first.forwarded == true else { return first }
+                    await MainActor.run {
+                        audit?.launched()
+                        launched()
+                    }
+                    try await wire.send(true)
+                    return try await wire.receive(VMReport.self, timeout: .seconds(6 * 24 * 3600))
+                }
                 group.addTask { try await monitor(); return nil }
                 defer { group.cancelAll() }
                 return try await group.next() ?? nil

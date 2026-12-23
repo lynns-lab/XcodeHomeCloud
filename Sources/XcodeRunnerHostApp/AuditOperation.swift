@@ -92,6 +92,9 @@ struct AuditTrace: Encodable {
         if events.contains(where: { $0.category == "dispatch" }) {
             return Summary(outcome: dispatchOutcome, steps: events.count)
         }
+        if let listener = events.last(where: { $0.event == "runner.listenerExit" }) {
+            return Summary(outcome: listener.outcome, steps: events.count)
+        }
         let results = Set(events.map(\.outcome))
         let outcome = ["failed", "refused", "unknown", "pending", "cancelled", "superseded"].first(where: results.contains)
             ?? events.last?.outcome ?? "unknown"

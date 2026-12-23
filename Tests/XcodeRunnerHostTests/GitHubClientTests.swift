@@ -1623,6 +1623,12 @@ struct GitHubClientTests {
             defer { shutdown(guest.fd, SHUT_WR) }
             let job = try await guest.receive(VMTask.self, timeout: .seconds(5))
             guard case .run("one-job", let access) = job else { throw HostLinkError.unexpectedReply }
+            if report.error == nil || report.lostGuestReport == true {
+                var forwarded = VMReport()
+                forwarded.forwarded = true
+                try await guest.send(forwarded)
+                #expect(try await guest.receive(Bool.self, timeout: .seconds(5)))
+            }
             if report.error == nil {
                 #expect(access == true)
                 try await cacheGuest.send(VMCacheRequest.exchange(CacheMessage(.read(key), runID: 18)))
@@ -1681,6 +1687,7 @@ struct GitHubClientTests {
         let observations = try installation.auditQueue.delivery(for: manager).reports
         let result = try #require(observations.first { $0.name == "runner.listenerExit" })
         #expect(result.source == .vm && result.operation == job.id)
+        #expect(observations.contains { $0.name == "runner.launched" } == (report.error == nil || report.lostGuestReport == true))
         #expect(result.details["guestStatus"] == report.exitStatus.map(String.init))
         if report.exitStatus == 0 {
             #expect(result.reason == "workerNotObserved")
