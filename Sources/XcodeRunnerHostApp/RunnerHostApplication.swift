@@ -266,7 +266,8 @@ private extension Subprocess.PlatformOptions {
 
 // The helper exits with EXIT_FAILURE for both signals and marker release errors.
 // Preserve each observation independently on its private datagram socket.
-enum ListenerReport: Equatable {
+enum ListenerReport {
+    case launched
     case exited(Int32)
     case signaled(Int32)
     case cleanupFailed
@@ -283,6 +284,7 @@ enum ListenerReport: Equatable {
         case .exited(let code): code
         case .signaled(let signal): -signal
         case .cleanupFailed: .max
+        case .launched: .min
         }
         var message = Message(uptime: time, value: Int64(value))
         _ = Darwin.send(descriptor, &message, MemoryLayout<Message>.size, MSG_DONTWAIT)
@@ -293,8 +295,9 @@ enum ListenerReport: Equatable {
         while recv(descriptor, &message, MemoryLayout<Message>.size, MSG_DONTWAIT) == MemoryLayout<Message>.size {
             guard let value = Int32(exactly: message.value) else { continue }
             if value == .max { audit.cleanupFailed = true; continue }
+            if value == .min { audit.launched(at: message.uptime); continue }
             audit.listenerStopped(at: message.uptime)
-            if value < 0, value != .min { audit.signal = -value }
+            if value < 0 { audit.signal = -value }
             else { audit.exitStatus = value }
         }
     }
@@ -345,9 +348,12 @@ private final class RunnerService {
                         environment: .inherit.updating(["ACTIONS_RUNNER_SVC": "1", "XCODE_RUNNER_GITHUB_JOB": .init(job)]),
                         workingDirectory: .init(directory.path(percentEncoded: false)),
                         platformOptions: serviceOptions,
+                        input: .none,
                         output: .currentStandardOutput,
                         error: .currentStandardError
-                    ).terminationStatus
+                    ) { _ in
+                        if let descriptor { ListenerReport.launched.send(to: descriptor) }
+                    }.terminationStatus
                     if let descriptor {
                         switch result {
                         case .exited(let code): ListenerReport.exited(code).send(to: descriptor)
@@ -536,7 +542,12 @@ extension NativeReport {
                     let decision = withdrawn()
                     if decision { audit?.withdrew() }
                     return decision
-                }, worker: worker, observed: {
+                }, worker: {
+                    if let audit, let descriptor = audit.statusDescriptor {
+                        ListenerReport.read(from: descriptor, into: audit)
+                    }
+                    return try worker()
+                }, observed: {
                     audit?.workerObserved()
                     observed()
                 }) {
@@ -1303,7 +1314,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
                 try await self.launchJob(runtime, name: directory.name, configuration: job.jit, jobStorage: slot.jobStorage,
                                          slot: descriptor, cache: service, signing: signing?.path, pinnedDeveloperDirectory: pinned,
                                          measurements: measurements, repository: job.repositoryID,
-                                         audit: audit, launched: { audit.launched(); record(.runnerLaunched) })
+                                         audit: audit, launched: { record(.runnerLaunched) })
             }
             record(.admissionEnded, .finished)
         } catch {
@@ -1518,11 +1529,13 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
         let reporting = socketpair(AF_UNIX, SOCK_DGRAM, 0, &sockets) == 0
         defer {
             if reporting {
+                audit.statusDescriptor = nil
                 ListenerReport.read(from: sockets[0], into: audit)
                 for socket in sockets { close(socket) }
             }
         }
         if reporting {
+            audit.statusDescriptor = sockets[0]
             options.inheritOwnership(lockDescriptor, slot, sockets[1])
         } else {
             options.inheritOwnership(lockDescriptor, slot)

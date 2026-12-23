@@ -10,7 +10,7 @@ import XcodeRunnerVM
     private let process = Process()
     private let started: FileHandle
     package let signingWire: VMWire
-    private var observedStart = false
+    package private(set) var workerStartedAt: TimeInterval?
     private let socket: FileHandle
     private let cacheSocket: FileHandle?
     package let cacheWire: VMWire?
@@ -19,11 +19,13 @@ import XcodeRunnerVM
     private var waiting = false
 
     package var workerStarted: Bool {
-        if !observedStart {
+        if workerStartedAt == nil {
             var marker: UInt8 = 0
-            observedStart = recv(signingWire.fd, &marker, 1, MSG_DONTWAIT) == 1 && marker == 1
+            if recv(signingWire.fd, &marker, 1, MSG_DONTWAIT) == 1 && marker == 1 {
+                workerStartedAt = ProcessInfo.processInfo.systemUptime
+            }
         }
-        return observedStart
+        return workerStartedAt != nil
     }
 
     package static func executable() throws -> URL {

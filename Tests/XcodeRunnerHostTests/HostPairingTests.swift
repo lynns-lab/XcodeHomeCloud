@@ -1635,10 +1635,10 @@ struct HostPairingTests {
         let first = GitHubRunnerJob(id: UUID(), repositoryID: 1, repository: "org/project", runnerID: 2, jit: "one-job", policy: nil)
         let audit = RunnerAudit(job: first, slot: 1, workload: "macOS", manager: id,
                                 installation: restored, settings: worker)
-        audit.launched()
         var channel: [Int32] = [-1, -1]
         try #require(socketpair(AF_UNIX, SOCK_DGRAM, 0, &channel) == 0)
         defer { for fd in channel { close(fd) } }
+        ListenerReport.launched.send(to: channel[1])
         let stopped = ProcessInfo.processInfo.systemUptime
         ListenerReport.signaled(9).send(to: channel[1], at: stopped)
         try await Task.sleep(for: .milliseconds(20))

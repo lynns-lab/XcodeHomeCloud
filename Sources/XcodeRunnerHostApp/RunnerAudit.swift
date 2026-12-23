@@ -17,6 +17,7 @@ import XcodeRunnerHostSupport
     private var workerAt: TimeInterval?
     private var exitedAt: TimeInterval?
     private var withdrawalObserved = false
+    var statusDescriptor: Int32?
     var exitStatus: Int32?
     var signal: Int32?
     var guestStatus: Int32?
@@ -42,22 +43,22 @@ import XcodeRunnerHostSupport
         String(Int((end - start) * 1000))
     }
 
-    func launched() {
-        let now = ProcessInfo.processInfo.systemUptime
+    func launched(at now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
         launchedAt = now
-        record("launched", "pending", details: ["launchMS": milliseconds(received, now)])
+        record("launched", "pending", details: ["launchMS": milliseconds(received, now)],
+               occurredAt: Date.now.addingTimeInterval(now - ProcessInfo.processInfo.systemUptime))
     }
 
-    func workerObserved() {
-        let now = ProcessInfo.processInfo.systemUptime
+    func workerObserved(at now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
         workerAt = now
-        record("workerObserved", "running", details: ["startupMS": milliseconds(received, now)])
+        record("workerObserved", "running", details: ["startupMS": milliseconds(received, now)],
+               occurredAt: Date.now.addingTimeInterval(now - ProcessInfo.processInfo.systemUptime))
     }
 
     func withdrew() { withdrawalObserved = true }
 
     func listenerStopped(at time: TimeInterval = ProcessInfo.processInfo.systemUptime) {
-        exitedAt = time
+        if exitedAt == nil { exitedAt = time }
     }
 
     func ended(failed: Bool, withdrawn: Bool, cancelled: Bool) {

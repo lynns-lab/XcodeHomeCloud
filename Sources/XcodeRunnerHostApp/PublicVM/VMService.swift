@@ -640,7 +640,7 @@ extension VMImage {
                                     }
                                 }, measured: { usage = $0 }, audit: audit, launched: { record(.runnerLaunched) }, monitor: {
                                     try await slot.monitor(job, audit: audit, started: { listener.workerStarted }) {
-                                        audit.workerObserved()
+                                        if let time = listener.workerStartedAt { audit.workerObserved(at: time) }
                                         record(.workerObserved)
                                     }
                                 }, retire: { try await listener.retire() })
@@ -783,6 +783,7 @@ extension VMImage {
                 throw HostSettingsError("The guest Actions listener ended with status \(status).")
             }
         } cleanup: {
+            audit?.listenerStopped()
             do { try await retire() }
             catch { audit?.cleanupFailed = true; throw error }
         }
