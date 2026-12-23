@@ -42,9 +42,32 @@ private struct AuditCursor: Codable {
     let eventID: String
     let since: Date?
     let until: Date?
+    // Every descending page carries the same snapshot boundary for a later forward read.
+    var resumeID: String?
+
+    func encoded() throws -> String {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .sortedKeys
+        return try encoder.encode(self).base64EncodedString()
+    }
+
+    init(eventID: String, since: Date?, until: Date?, resumeID: String? = nil) {
+        self.eventID = eventID
+        self.since = since
+        self.until = until
+        self.resumeID = resumeID
+    }
+
+    init(_ value: String) throws {
+        guard let bytes = Data(base64Encoded: value),
+              let decoded = try? JSONDecoder().decode(Self.self, from: bytes) else {
+            throw HostSettingsError("Invalid audit cursor. Use a cursor returned by the manager.")
+        }
+        self = decoded
+    }
 }
 
-struct AuditQuery: Codable, Sendable {
+struct AuditQuery: Codable, Sendable, Equatable {
     var since: Date?
     var until: Date?
     var mac: String?
@@ -60,6 +83,7 @@ struct AuditQuery: Codable, Sendable {
     var githubRunID: String?
     var githubAttempt: Int?
     var groupBy: AuditGrouping?
+    var streamID: UUID?
     var limit = 100
     var cursor: String?
 }
@@ -81,6 +105,16 @@ struct AuditPage: Codable, Sendable {
     var summary: AuditSummary?
     var events: [AuditEvent]
     var nextCursor: String?
+    var resumeCursor: String?
+    var streamFinished: Bool?
+
+    func cursor(after event: AuditEvent) throws -> String {
+        guard let resumeCursor else { throw HostSettingsError("Missing audit resume cursor.") }
+        let bounds = try AuditCursor(resumeCursor)
+        return try AuditCursor(eventID: event.eventID, since: bounds.since, until: bounds.until,
+                               resumeID: event.eventID).encoded()
+    }
+
     var coverage: Coverage
     var warnings: [String]
     var retentionDays: Int?
@@ -207,6 +241,9 @@ private actor AuditStore {
             try #sql("CREATE INDEX auditJobIdentity ON auditEvents(repository, json_extract(details, '$.scaleSetJobID'))").execute(db)
             try #sql("CREATE INDEX auditRequestIdentity ON auditEvents(repository, json_extract(details, '$.runnerRequestID'))").execute(db)
             try #sql("CREATE INDEX auditGitHubRun ON auditEvents(json_extract(details, '$.githubRunID'))").execute(db)
+        }
+        migrator.registerMigration("Index audit event kinds") { db in
+            try #sql("CREATE INDEX auditKind ON auditEvents(event)").execute(db)
         }
         try migrator.migrate(queue)
         database = queue
@@ -494,23 +531,21 @@ private actor AuditStore {
         }
     }
 
-    func list(_ query: AuditQuery, administrator: Bool, distributions: Set<String>?) throws -> AuditPage {
+    func list(_ query: AuditQuery, administrator: Bool, distributions: Set<String>?, excluding receipt: String?) throws -> AuditPage {
         guard query.limit > 0 else { throw HostSettingsError("Use a positive audit page size.") }
         // Bound memory per HostLink reply. The cursor continues the same search without dropping rows.
         let limit = min(query.limit, 1000)
         let now = now()
-        var bounds = AuditCursor(eventID: "", since: query.since, until: query.until)
-        if let cursor = query.cursor {
-            guard let bytes = Data(base64Encoded: cursor),
-                  let decoded = try? JSONDecoder().decode(AuditCursor.self, from: bytes) else {
-                throw HostSettingsError("Invalid audit cursor. Use nextCursor from the previous page.")
-            }
-            bounds = decoded
+        let following = query.streamID != nil
+        let bounds = try query.cursor.map(AuditCursor.init) ?? AuditCursor(eventID: "", since: query.since, until: query.until)
+        if following, query.cursor != nil, bounds.resumeID == nil {
+            throw HostSettingsError("Use a resume cursor from a current audit list or tail command.")
         }
+        if following, query.groupBy != nil { throw HostSettingsError("Cannot follow an audit summary.") }
         return try open().read { db in
             var settings = try Self.state(db)
             includeFailures(in: &settings)
-            var rows = AuditEvent.order { $0.id.desc() }
+            var rows = AuditEvent.all
             if !administrator { rows = rows.where { !$0.restricted } }
             if let distributions {
                 let visible = distributions.map(Optional.some)
@@ -519,6 +554,10 @@ private actor AuditStore {
             if let cutoff = settings.cutoff(at: now) {
                 rows = rows.where { $0.occurredAt.gte(cutoff) }
             }
+            // Capture the boundary in the same read transaction as the page. Never
+            // put a private event ID or an internal sequence number in the token.
+            let head = try bounds.resumeID ?? rows.order { $0.id.desc() }.fetchOne(db)?.eventID ?? ""
+            let visibleRows = rows
             var traceGaps: [String] = []
             if query.githubRunID != nil || query.dispatchID != nil {
                 var ids = Set([query.dispatchID].compactMap { $0 })
@@ -582,12 +621,18 @@ private actor AuditStore {
                     #sql("json_extract(\($0.details), '$.dispatchID')", as: String?.self).in(dispatches) || $0.operationID.in(other)
                 }
             }
-            if query.cursor != nil {
-                guard let boundary = try rows.where({ $0.eventID.eq(bounds.eventID) }).fetchOne(db)?.id else {
-                    throw HostSettingsError("This audit cursor is no longer available. Start a new search.")
+            let liveOnly = following && query.cursor == nil && bounds.since == nil && bounds.until == nil
+            if query.cursor != nil || liveOnly {
+                let anchor = following ? head : bounds.eventID
+                if !anchor.isEmpty || !following {
+                    guard let boundary = try rows.where({ $0.eventID.eq(anchor) }).fetchOne(db)?.id else {
+                        throw HostSettingsError("This audit cursor is no longer available. Start a new search.")
+                    }
+                    if following { rows = rows.where { $0.id.gt(Optional(boundary)) } }
+                    else { rows = rows.where { $0.id.lt(Optional(boundary)) } }
                 }
-                rows = rows.where { $0.id.lt(Optional(boundary)) }
             }
+            if let receipt { rows = rows.where { $0.eventID.neq(receipt) } }
             if let since = bounds.since { rows = rows.where { $0.occurredAt.gte(since) } }
             if let until = bounds.until { rows = rows.where { $0.occurredAt.lt(until) } }
             if let mac = query.mac {
@@ -610,31 +655,38 @@ private actor AuditStore {
             }
             if let outcome = query.outcome { rows = rows.where { $0.outcome.eq(outcome) } }
 
+            var ordered = rows.order { following ? $0.id.asc() : $0.id.desc() }
             var summary: AuditSummary?
             var events: [AuditEvent] = []
             if let groupBy = query.groupBy {
-                let filtered = rows
+                let filtered = ordered
                 var aggregation = AuditAggregation(groupBy: groupBy)
                 while true {
-                    let batch = try rows.limit(500).fetchAll(db)
+                    let batch = try ordered.limit(500).fetchAll(db)
                     for event in batch { aggregation.add(event) }
                     guard batch.count == 500, let last = batch.last?.id else { break }
-                    rows = filtered.where { $0.id.lt(Optional(last)) }
+                    ordered = filtered.where { $0.id.lt(Optional(last)) }
                 }
                 summary = aggregation.finish()
             } else {
-                events = try rows.limit(limit + 1).fetchAll(db)
+                events = try ordered.limit(limit + 1).fetchAll(db)
             }
             var next: String?
             if events.count > limit {
                 events.removeLast()
                 if let last = events.last {
-                    let cursor = AuditCursor(eventID: last.eventID, since: bounds.since, until: bounds.until)
-                    next = try JSONEncoder().encode(cursor).base64EncodedString()
+                    next = try AuditCursor(eventID: last.eventID, since: bounds.since, until: bounds.until,
+                                           resumeID: following ? last.eventID : head).encoded()
                 }
             }
             for index in events.indices { events[index].id = nil }
             var page = settings.page(events, cursor: next, start: bounds.since, end: bounds.until, now: now)
+            if summary == nil {
+                let anchor = try following ? events.last?.eventID ?? visibleRows.order { $0.id.desc() }.fetchOne(db)?.eventID ?? "" : head
+                page.resumeCursor = try AuditCursor(eventID: anchor, since: bounds.since, until: bounds.until,
+                                                    resumeID: anchor).encoded()
+                if following { page.streamFinished = next == nil && bounds.until.map { $0 <= now } == true }
+            }
             page.summary = summary
             page.coverage.gaps += traceGaps
             var losses = AuditEvent.where { $0.event.eq("audit.runnerRemovedWithGap") || $0.event.eq("audit.missing") }
@@ -672,6 +724,14 @@ final class AuditLog {
             await store.identify(jobs, repository: repository, run: run, attempt: attempt)
         }
     }
+    private struct Follower {
+        let actor: String
+        let receipt: String
+        let next: AuditQuery
+        let lastRead: ContinuousClock.Instant
+    }
+
+    private var followers: [UUID: Follower] = [:]
     private var activeRequests = 0
     private var drainWaiters: [CheckedContinuation<Void, Never>] = []
     var isWaitingForRequests: Bool { !drainWaiters.isEmpty }
@@ -735,10 +795,28 @@ final class AuditLog {
         do {
             switch request {
             case .list(let query):
-                let page = try await store.list(query, administrator: administrator, distributions: distributions)
+                // Each successful page authorizes only its exact continuation. Record
+                // the opening read once, including when a dashboard reconnects.
+                let follower = query.streamID.flatMap { followers[$0] }
+                let continuing = follower?.actor == access.actor && follower?.next == query
+                let receipt = continuing ? follower?.receipt : nil
+                let page = try await store.list(query, administrator: administrator, distributions: distributions, excluding: receipt)
                 guard authorized() else {
                     result.outcome = "refused"
                     throw HostSettingsError("Audit access changed. Repeat the request.")
+                }
+                if let stream = query.streamID {
+                    recorded = continuing
+                    result.details["command"] = "tail"
+                    let now = ContinuousClock.now
+                    followers = followers.filter { $0.value.lastRead.duration(to: now) < .seconds(60) }
+                    if page.streamFinished == true {
+                        followers[stream] = nil
+                    } else {
+                        var next = query
+                        next.cursor = page.resumeCursor
+                        followers[stream] = Follower(actor: access.actor, receipt: receipt ?? access.eventID, next: next, lastRead: now)
+                    }
                 }
                 return page
             case .retention(let days):

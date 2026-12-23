@@ -1768,6 +1768,97 @@ struct HostPairingTests {
         await host.audit.flush()
     }
 
+    @Test func auditTailContinuesFromAListSnapshotAndResumesAfterEachLine() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let host = managedMac(at: root)
+        defer { await host.audit.flush() }
+        let time = Date()
+        func emit(_ offset: TimeInterval) -> String {
+            var event = host.pauseEvent(true)
+            event.occurredAt = time.addingTimeInterval(offset)
+            host.audit.record(event)
+            return event.eventID
+        }
+        func page(_ query: AuditQuery) async throws -> AuditPage {
+            guard case .audit(let result) = await host.answerAudit(.list(query)) else { throw HostLinkError.unexpectedReply }
+            return result
+        }
+        let old = emit(0)
+        let current = emit(0)
+        var list = AuditQuery(category: "configuration", limit: 1)
+        let first = try await page(list)
+        #expect(first.events.map(\.eventID) == [current])
+        list.cursor = try #require(first.nextCursor)
+        let next = emit(0)
+        let second = try await page(list)
+        #expect(second.events.map(\.eventID) == [old])
+        #expect(first.resumeCursor == second.resumeCursor)
+        let late = emit(-300)
+        var follow = AuditQuery(category: "configuration", streamID: UUID(), limit: 2, cursor: second.resumeCursor)
+        let batch = try await page(follow)
+        #expect(batch.events.map(\.eventID) == [next, late])
+        let record = try #require(batch.events.first)
+        let line = try HostControl.Audit.Tail.line(record, page: batch, fields: "event", jsonl: true)
+        #expect(line.filter { $0 == 10 }.count == 1)
+        let object = try #require(try JSONSerialization.jsonObject(with: line) as? [String: Any])
+        #expect(Set(object.keys) == ["eventID", "schemaVersion", "resumeCursor", "event"])
+        #expect(object["eventID"] as? String == next)
+        follow.cursor = try #require(object["resumeCursor"] as? String)
+        follow.streamID = UUID()
+        let resumed = try await page(follow)
+        #expect(resumed.events.map(\.eventID) == [late])
+        follow.cursor = resumed.resumeCursor
+        #expect(try await page(follow).events.isEmpty)
+        let newest = emit(-60)
+        follow.cursor = first.nextCursor
+        #expect(try await page(follow).events.map(\.eventID) == [next, late])
+        var replay = AuditQuery(since: time.addingTimeInterval(-600), until: time.addingTimeInterval(1),
+                                category: "configuration", streamID: UUID(), limit: 2)
+        var ids = [String]()
+        repeat {
+            let chunk = try await page(replay)
+            ids += chunk.events.map(\.eventID)
+            replay.cursor = chunk.nextCursor
+        } while replay.cursor != nil
+        #expect(ids == [old, current, next, late, newest])
+    }
+
+    @Test func auditTailStartsLiveWithoutAnAccessLoopAndRechecksPermissions() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let host = managedMac(at: root)
+        defer { await host.audit.flush() }
+        var query = AuditQuery(streamID: UUID())
+        func read(_ administrator: Bool = true) async throws -> AuditPage {
+            let access = host.auditEvent("audit.read", category: "audit", source: "cli")
+            return try await host.audit.answer(.list(query), administrator: administrator, access: access) { true }
+        }
+        host.audit.record(host.pauseEvent(false))
+        for _ in 0..<4 {
+            let result = try await read()
+            #expect(result.events.isEmpty)
+            query.cursor = result.resumeCursor
+        }
+        let access = host.auditEvent("audit.read", category: "audit", source: "cli")
+        let reads = try await host.audit.answer(.list(.init(event: "audit.read")), administrator: true, access: access) { true }
+        #expect(reads.events.count == 1)
+        var restricted = host.pauseEvent(true)
+        restricted.restricted = true
+        host.audit.record(restricted)
+        let visible = host.pauseEvent(false)
+        host.audit.record(visible)
+        let response = try await read(false)
+        #expect(response.events.map(\.eventID) == [access.eventID, visible.eventID])
+        query.cursor = response.resumeCursor
+        await #expect(throws: HostSettingsError.self) {
+            let denied = host.auditEvent("audit.read", category: "audit", source: "cli")
+            _ = try await host.audit.answer(.list(query), administrator: false, access: denied) { false }
+        }
+        query.cursor = "invalid"
+        await #expect(throws: HostSettingsError.self) { _ = try await read() }
+    }
+
     @Test func auditSummaryCountsAttemptsAcrossPagesAndKeepsUnknownResultsSeparate() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -1929,7 +2020,14 @@ struct HostPairingTests {
             Issue.record("Could not set retention")
             return
         }
+        guard case .audit(let initial) = await host.answerAudit(.list(.init())) else { throw HostLinkError.unexpectedReply }
+        let stream = AuditQuery(streamID: UUID(), cursor: try #require(initial.resumeCursor))
         clock.withLock { $0 = start.addingTimeInterval(2 * 86400) }
+        guard case .refused(let error) = await host.answerAudit(.list(stream)) else {
+            Issue.record("Expired cursor silently resumed")
+            return
+        }
+        #expect(error.contains("cursor"))
         guard case .audit = await host.answerAudit(.retention(days: nil)),
               case .audit(let page) = await host.answerAudit(.list(.init(since: start))) else {
             Issue.record("Could not read history")
