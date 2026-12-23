@@ -28,6 +28,16 @@ struct AuditEvent: Codable, Sendable {
     var retentionDays: Int?
 }
 
+extension AuditEvent {
+    var identifiesWorkflowJob: Bool {
+        switch event {
+        case "dispatch.jobStarted", "dispatch.jobCompleted", "dispatch.actionsJob": true
+        case "signing.authorization", "signing.recheck": outcome == "succeeded" && details["dispatchID"] != nil
+        default: false
+        }
+    }
+}
+
 private struct AuditCursor: Codable {
     let eventID: String
     let since: Date?
@@ -281,8 +291,10 @@ private actor AuditStore {
         return candidates.filter { seen.insert($0.eventID).inserted }
     }
 
+    private static let identityKeys = ["runnerID", "scaleSetJobID", "runnerRequestID", "githubRunID", "attempt"]
+
     private static func resolve(_ entry: inout AuditEvent, in db: Database, cutoff: Date) throws {
-        let keys = ["runnerID", "scaleSetJobID", "runnerRequestID", "githubRunID", "attempt"]
+        let keys = identityKeys
         let candidates = try related(to: entry, in: db, cutoff: cutoff)
         var matches = [AuditEvent]()
         var checked = Set([entry.operationID])
@@ -342,11 +354,16 @@ private actor AuditStore {
                         for var orphan in related where orphan.details["dispatchID"] == nil {
                             let id = orphan.operationID
                             guard checked.insert(id).inserted else { continue }
-                            try Self.resolve(&orphan, in: db, cutoff: cutoff)
-                            guard orphan.details["dispatchID"] != nil else { continue }
                             let group = try AuditEvent.where {
                                 $0.operationID.eq(id) && $0.category.eq("dispatch") && $0.occurredAt.gte(cutoff)
                             }.fetchAll(db)
+                            for report in group {
+                                for key in Self.identityKeys where orphan.details[key] == nil {
+                                    orphan.details[key] = report.details[key]
+                                }
+                            }
+                            try Self.resolve(&orphan, in: db, cutoff: cutoff)
+                            guard orphan.details["dispatchID"] != nil else { continue }
                             for var report in group {
                                 Self.attach(&report, to: orphan)
                                 try AuditEvent.update(report).execute(db)
@@ -482,10 +499,7 @@ private actor AuditStore {
                     let matches = try rows.where {
                         #sql("json_extract(\($0.details), '$.githubRunID')", as: String?.self).eq(run)
                     }.fetchAll(db)
-                    let evidence = matches.filter {
-                        $0.category == "dispatch" ||
-                            (["signing.authorization", "signing.recheck"].contains($0.event) && $0.outcome == "succeeded")
-                    }
+                    let evidence = matches.filter(\.identifiesWorkflowJob)
                     let operations = Array(Set(evidence.map { $0.details["dispatchID"] ?? $0.operationID }))
                     let reports = try rows.where { $0.operationID.in(operations) && $0.category.eq("dispatch") }.fetchAll(db)
                     let verified = evidence.filter { $0.category == "signing" }
@@ -500,7 +514,8 @@ private actor AuditStore {
                     }
                 }
                 let confirmed = ids
-                var demands = Set<String>()
+                var demandByDispatch = [String: String]()
+                var pickedUp = Set<String>()
                 var remaining = ids
                 while !remaining.isEmpty {
                     let batch = remaining.map(Optional.some)
@@ -509,8 +524,12 @@ private actor AuditStore {
                         #sql("json_extract(\($0.details), '$.dispatchID')", as: String?.self).in(batch) ||
                         #sql("json_extract(\($0.details), '$.previousDispatchID')", as: String?.self).in(batch)
                     }.fetchAll(db)
-                    for match in matches where match.category == "dispatch" {
-                        if let demand = match.details["demandID"] { demands.insert(demand) }
+                    for match in matches {
+                        if match.identifiesWorkflowJob, let id = match.details["dispatchID"] { pickedUp.insert(id) }
+                        guard match.category == "dispatch" else { continue }
+                        if let demand = match.details["demandID"], let id = match.details["dispatchID"] {
+                            demandByDispatch[id] = demand
+                        }
                         for id in [match.details["previousDispatchID"], match.details["dispatchID"]].compactMap({ $0 }) {
                             if ids.insert(id).inserted { remaining.insert(id) }
                         }
@@ -519,15 +538,9 @@ private actor AuditStore {
                 if query.githubRunID != nil {
                     // Keep retries which never picked up a job. Only confirmed pickups
                     // contribute job outcomes to a workflow or attempt trace.
-                    let retries = Array(ids.subtracting(confirmed))
-                    let reports = try rows.where {
-                        $0.operationID.in(retries) && $0.event.in(Self.pickupEvents + ["dispatch.actionsJob"])
-                    }.fetchAll(db)
-                    for record in reports {
-                        ids.remove(record.operationID)
-                        if let demand = record.details["demandID"] { demands.remove(demand) }
-                    }
+                    ids.subtract(pickedUp.subtracting(confirmed))
                 }
+                let demands = Set(ids.compactMap { demandByDispatch[$0] })
                 let dispatches = ids.map(Optional.some)
                 let other = Array(demands.union(unresolved))
                 rows = rows.where {

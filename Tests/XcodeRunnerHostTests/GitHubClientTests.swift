@@ -606,7 +606,7 @@ struct GitHubClientTests {
         let done = #"[{"messageType":"JobCompleted","runnerRequestId":77}]"#
         try dispatch.receive(JSONDecoder().decode([GitHubRunnerScaleSet.Offer].self, from: Data(done.utf8)),
                          statistics: .init(totalAssignedJobs: 0, totalAvailableJobs: 0), pollID: UUID(), in: a)
-        let enriched = #"[{"messageType":"JobCompleted","runnerRequestId":77,"workflowRunId":302}]"#
+        let enriched = #"[{"messageType":"JobCompleted","runnerId":9,"runnerRequestId":77,"workflowRunId":302}]"#
         for _ in 0..<2 {
             try dispatch.receive(JSONDecoder().decode([GitHubRunnerScaleSet.Offer].self, from: Data(enriched.utf8)),
                                  statistics: .init(totalAssignedJobs: 0, totalAvailableJobs: 0), pollID: UUID(), in: a)
@@ -738,6 +738,19 @@ struct GitHubClientTests {
         completion.details["runnerID"] = nil
         completion.operationID = UUID().uuidString
         #expect(AuditTrace(events: [completion, old, last, partial], gaps: []).summary.outcome == "running")
+        var verified = actual
+        verified.operationID = UUID().uuidString
+        verified.category = "signing"
+        verified.event = "signing.authorization"
+        verified.outcome = "succeeded"
+        verified.details["attempt"] = "2"
+        var previous = old
+        previous.event = "dispatch.actionsJob"
+        previous.details["conclusion"] = "failure"
+        previous.outcome = "failure"
+        var finished = actual
+        finished.event = "dispatch.jobCompleted"
+        #expect(AuditTrace(events: [previous, finished, verified], gaps: []).summary.outcome == "completed")
         var replacement = actual
         replacement.details["githubRunID"] = "310"
         replacement.details["attempt"] = "1"
@@ -763,7 +776,9 @@ struct GitHubClientTests {
         replacement.details["attempt"] = "1"
         audit.record(replacement)
         let scoped = try await trace(.init(githubRunID: "310", githubAttempt: 1))
-        #expect(scoped.events.count == 2 && scoped.coverage.gaps.isEmpty)
+        #expect(scoped.events.filter { $0.event == "dispatch.jobStarted" }.count == 2)
+        #expect(scoped.coverage.gaps.isEmpty)
+        #expect(!scoped.events.contains { $0.details["dispatchID"] == newer.id.uuidString })
         #expect(result.events.contains { $0.event == "dispatch.reserved" })
         #expect(try await trace(.init(githubRunID: "302", githubAttempt: 1)).events.isEmpty)
     }

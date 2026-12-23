@@ -75,8 +75,13 @@ struct AuditTrace: Encodable {
 
     private var dispatchOutcome: String {
         let decisions = events.filter { $0.category == "dispatch" }
-        let reports = decisions.filter {
-            ["dispatch.jobStarted", "dispatch.jobCompleted", "dispatch.actionsJob"].contains($0.event)
+        let reports = events.filter(\.identifiesWorkflowJob).map { event in
+            guard event.category == "signing", let id = event.details["dispatchID"] else { return event }
+            // Keep the signing operation intact in the raw trace. Only use its
+            // verified assignment as pickup evidence when computing the summary.
+            var evidence = event
+            evidence.operationID = id
+            return evidence
         }
         let operations = Dictionary(grouping: reports, by: \.operationID)
         // A repeated start can fill in a job UUID or runner ID that an earlier message omitted.

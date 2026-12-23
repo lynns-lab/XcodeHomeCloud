@@ -463,16 +463,15 @@ final class GitHubJobDispatch {
             fields["runnerRequestID"] = event.runnerRequestId.flatMap { $0 == 0 ? nil : String($0) }
             fields["attempt"] = event.details?.workflowRunAttempt.map(String.init)
             let name = started ? "jobStarted" : "jobCompleted"
-            let previous = run?.observedFields[name]
+            // A request-only report can belong to an older reservation.
+            let observed = fields["runnerID"] == nil ? nil : run
+            let previous = observed?.observedFields[name]
             if previous == nil || fields.contains(where: { previous?[$0.key] != $0.value }) {
-                run?.observedFields[name, default: [:]].merge(fields) { _, new in new }
+                observed?.observedFields[name, default: [:]].merge(fields) { _, new in new }
                 fields["pollID"] = pollID?.uuidString
-                // The scheduler only knows active reservations. A late report can refer to
-                // a prior attempt, so leave request-only matches to the retained audit history.
-                let matched = fields["runnerID"] != nil && run != nil
-                fields["match"] = matched ? "runner" : "unresolved"
+                fields["match"] = observed == nil ? "unresolved" : "runner"
                 observe(name, started ? "running" : "completed",
-                        run: matched ? run : nil, slot: matched ? slot : nil, intake: intake, details: fields)
+                        run: observed, slot: observed == nil ? nil : slot, intake: intake, details: fields)
             }
             guard let run else { continue }
             if event.messageType == "JobStarted" {
