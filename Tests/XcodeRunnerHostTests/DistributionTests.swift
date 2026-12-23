@@ -40,12 +40,13 @@ struct DistributionTests {
         var beginActivity: RunActivity.Begin { activities.begin }
         var isRunning = true
         var paired: Set<UUID> = []
+        var excluded: UUID?
         var visible = true
         var commit = "commit"
         var holdCommit = false
         func requireKeyAdministrator(_ dashboard: UUID) throws {}
         func approvedMacs(_ proposed: [UUID: Data]) throws -> [UUID: Data] { proposed }
-        func mayRequest(_ env: SigningEnvironment, from dashboard: UUID) -> Bool { paired.contains(dashboard) }
+        func mayRequest(_ env: SigningEnvironment, from dashboard: UUID) -> Bool { paired.contains(dashboard) && dashboard != excluded }
         func authorizesDashboard(_ id: UUID) -> Bool { paired.contains(id) }
         func hasPrivateRepository(_ id: Int) -> Bool { visible && id == 17 }
         func canDistribute(_ environment: SigningEnvironment) -> Bool { hasPrivateRepository(environment.id) }
@@ -343,6 +344,9 @@ struct DistributionTests {
             #expect(host.activities.started == 1 && host.activities.active == 0)
             return
         }
+        host.excluded = other
+        await #expect(throws: HostSettingsError.self) { try await manager.answer(request, from: other, settings: host) }
+        host.excluded = nil
         let reply = try await manager.answer(request, from: other, settings: host)
         let cancelled = try #require(reply.runs.first)
         #expect(cancelled.status == (pause == .preparing ? "Upload cancelled" : "Archive cancelled"))
@@ -1543,6 +1547,14 @@ struct DistributionTests {
             var privateKey: Data?
             var localIdentity: ReleaseKeychain.LocalIdentity?
         }
+        try old.write(JSONEncoder().encode([OldEntry(key: identity)]))
+        let standalone = try await registered.answer(.list) { [repo] }
+        guard case .developerID(let upgraded) = standalone.keys.first?.kind else {
+            Issue.record("Missing standalone Developer ID registration")
+            return
+        }
+        #expect(upgraded.teamID == certificate.teamID && upgraded.selector == certificate.selector)
+        #expect(standalone.keys.first?.permissions.isEmpty == true)
         try old.write(JSONEncoder().encode([
             OldEntry(key: broader, privateKey: legacy.privateKey, localIdentity: prepared),
             OldEntry(key: identity)

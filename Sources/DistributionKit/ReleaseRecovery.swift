@@ -214,6 +214,16 @@ extension ReleaseKeychain {
     /// Bind only the prepared fingerprint. A registered identity retains its own narrower grants.
     private func pinLegacy(_ entries: inout [Entry], automatic: [String: String]) throws -> Bool {
         var changed = false
+        var installed: [DeveloperIdentity]?
+        for index in entries.indices {
+            guard case .developerID(let item) = entries[index].key.kind, item.teamID == nil || item.selector == nil else { continue }
+            if installed == nil { installed = try identities() }
+            guard let complete = installed?.first(where: { $0.id == item.id }),
+                  complete.teamID != nil, complete.selector != nil else { continue }
+            entries[index].key.kind = .developerID(complete)
+            entries[index].key.revision = UUID()
+            changed = true
+        }
         for index in entries.indices {
             guard let signing = entries[index].key.signing, signing.identity == nil,
                   let fingerprint = automatic[signing.teamID] ?? entries[index].localIdentity?.fingerprint else { continue }
@@ -222,13 +232,8 @@ extension ReleaseKeychain {
                 if case .developerID(let item) = entry.key.kind { return item.id == fingerprint }
                 return false
             }) {
-                // Early registrations only stored the fingerprint and name.
-                guard case .developerID(let item) = entries[existing].key.kind else { continue }
-                if item.teamID == nil || item.selector == nil {
-                    guard let installed = try identities().first(where: { $0.id == fingerprint && $0.teamID == signing.teamID })
-                    else { continue }
-                    entries[existing].key.kind = .developerID(installed)
-                } else if item.teamID != signing.teamID { continue }
+                guard case .developerID(let item) = entries[existing].key.kind,
+                      item.teamID == signing.teamID, item.selector != nil else { continue }
                 id = entries[existing].key.id
             } else {
                 guard let identity = try identities().first(where: { $0.id == fingerprint && $0.teamID == signing.teamID }) else { continue }

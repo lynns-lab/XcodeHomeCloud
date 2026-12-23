@@ -129,7 +129,7 @@ A shared secret uses the name you give it in each repository. Grant **GitHub Act
 
 Choose **Private XcodeHomeRunner Runs** only if you trust private jobs that use this repository’s environment to receive the secret without OIDC. The manager keeps shared secrets, TestFlight imports and Apple Distribution references local.
 
-Use **Edit Key…** to replace a key for all its repositories. **Remove Key…** clears its permissions and deletes a saved notarization key. Signing identities stay installed because other apps may use them. Keep the original .p8 safe until you verify recovery.
+Use **Edit Key…** to replace a key for all its repositories. After replacing an App Store Connect key or distribution certificate, open each app under **TestFlight → Edit Signing…**, review the updated IDs and save. For a new certificate, select matching provisioning profiles for every bundle. **Remove Key…** clears its permissions and deletes the stored key material. Signing identities stay installed because other apps may use them. Keep the original .p8 safe until you verify recovery.
 
 The manager returns only key details and permissions. Registration leaves GitHub secrets, release workflows and TestFlight settings unchanged.
 

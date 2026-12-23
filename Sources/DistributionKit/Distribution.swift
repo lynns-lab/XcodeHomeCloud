@@ -409,7 +409,10 @@ package final class DistributionManager {
         guard active == nil else { throw HostSettingsError("Wait for the active distribution to finish.") }
         var next = ledger
         next.environments.removeAll { $0.id == environment.id }
-        if !remove {
+        if remove {
+            // Without a saved reference we can no longer prove which copy to remove.
+            next.migratedCredentials?[environment.id] = nil
+        } else {
             try environment.validate()
             var entry = environment
             entry.revision = UUID()
@@ -582,6 +585,12 @@ package final class DistributionManager {
         }
         guard let active, active.id == id, let run = history(settings: settings).first(where: { $0.id == id }), run.canCancel else {
             throw HostSettingsError("This archive can no longer be cancelled. Refresh Runs.")
+        }
+        if let dashboard {
+            let environment = try ledger.environment(run.plan.environment.id)
+            guard settings.mayRequest(environment, from: dashboard) else {
+                throw HostSettingsError("This Mac cannot cancel a distribution for this repository.")
+            }
         }
         accepted = true
         cancelling = true

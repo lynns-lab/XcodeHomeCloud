@@ -18,6 +18,7 @@ struct LocalDistributionService: DistributionService {
     unowned let settings: HostSettingsModel
 
     private func authorized<T>(_ env: SigningEnvironment, upload: Bool, dashboard: UUID?,
+                               succeeded: (T) -> Bool = { _ in true },
                                perform: @MainActor (AppStoreConnect) async throws -> T) async throws -> T {
         let host = settings
         @MainActor @Sendable func current(_ branch: String? = nil) async throws -> KeyAccess {
@@ -40,7 +41,7 @@ struct LocalDistributionService: DistributionService {
             guard try await current(branch) == access else { throw HostSettingsError("Key permissions changed.") }
         }
         let result = try await perform(store)
-        job.success = true
+        job.success = succeeded(result)
         return result
     }
 
@@ -50,7 +51,9 @@ struct LocalDistributionService: DistributionService {
 
     func statuses(_ plans: [ArchivePlan], dashboard: UUID?) async throws -> [UUID: Result<TestFlightStatus?, any Error>] {
         guard let first = plans.first else { return [:] }
-        return try await authorized(first.environment, upload: false, dashboard: dashboard) { store in
+        return try await authorized(first.environment, upload: false, dashboard: dashboard, succeeded: { results in
+            results.values.allSatisfy { if case .success = $0 { return true } else { return false } }
+        }) { store in
             var results: [UUID: Result<TestFlightStatus?, any Error>] = [:]
             for plan in plans {
                 do {

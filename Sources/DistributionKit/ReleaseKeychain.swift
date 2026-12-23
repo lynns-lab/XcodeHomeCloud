@@ -186,6 +186,7 @@ package enum ReleaseKeyRequest: Codable, Sendable {
     }
 
     case list
+    case testFlight(Int)
     case grant(UUID, UUID, KeyGrant, login: String)
     case revoke(UUID, UUID, UUID)
     case pin(UUID, UUID, identity: UUID)
@@ -211,6 +212,8 @@ package struct ReleaseKeyReport: Codable, Sendable {
     package var warning: String?
     package var testedIdentity: String?
     package var connectedAccountID: Int?
+    package var workflowBranch: String?
+    package var branchIssue: String?
 }
 
 /// Serialize the read, revision check and write across all windows and paired Macs.
@@ -315,7 +318,7 @@ package actor ReleaseKeychain {
         }
 
         switch request {
-        case .list, .identities:
+        case .list, .testFlight, .identities:
             _ = try await authorize()
             return ReleaseKeyReport(keys: entries.map(\.key), sync: current.cloud?.summary)
         case .test:
@@ -567,7 +570,7 @@ package actor ReleaseKeychain {
         guard case .developerID(let identity) = key.kind, let selector = identity.selector,
               grant.map({ $0.operation == .test && key.permissions.contains($0) }) ?? (key.localTest == true),
               try registry().entries.contains(where: { $0.key == key }) else { throw HostSettingsError("Review Test Signing permissions.") }
-        let archive = try transfer(identity.id)
+        let archive = try await Self.localArchive(nil, for: identity.id, transfer: transfer)
         try await authorize()
         guard try registry().entries.contains(where: { $0.key == key }) else { throw HostSettingsError("Signing access changed.") }
         try await checkSigning(archive, selector)

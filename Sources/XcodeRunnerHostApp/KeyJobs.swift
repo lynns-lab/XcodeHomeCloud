@@ -182,7 +182,9 @@ final class KeyJobs {
                         try assignment()
                         guard claims.exp > Date().timeIntervalSince1970 else { throw HostLinkError.rejected }
                     }
-                    try await verify()
+                    do { try await verify() }
+                    catch where ownsJob && job.finished { break }
+                    if ownsJob && job.finished { break }
                     guard !job.finished, job.failure == nil, ownsJob || !job.claimed else { throw HostLinkError.rejected }
                     job.claimed = true
                     ownsJob = true

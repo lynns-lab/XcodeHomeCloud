@@ -56,12 +56,25 @@ struct SigningView: View {
                     LabeledContent("Apple Distribution", value: String(env.fingerprint.suffix(12)))
                     LabeledContent("API Key ID", value: env.keyID)
                     Label("GitHub OIDC Required", systemImage: "lock.fill")
-                    if let registry {
+                    if let registry, let branch = registry.workflowBranch {
+                        let upload = KeyAccess.testFlight(env, upload: true, repository: repository,
+                                                          actor: registry.connectedAccountID, keys: registry.keys, workflowBranch: branch)
+                        LabeledContent("Workflow branch", value: branch)
                         ForEach([KeyGrant.Operation.read, .export, .upload], id: \.self) { action in
-                            let ready = KeyAccess.testFlight(env, upload: action != .read, repository: repository,
-                                                             actor: registry.connectedAccountID, keys: registry.keys) != nil
-                            LabeledContent(action.rawValue, value: ready ? "Configured" : "Needs Setup")
+                            let options = KeyAccess.permissions(action, for: env, repository: repository,
+                                                               actor: registry.connectedAccountID, keys: registry.keys, workflowBranch: branch)
+                            LabeledContent(action.rawValue, value: options.isEmpty ? "Needs Setup" : "Granted")
                         }
+                        if upload == nil {
+                            Text("Signing and upload need the same workflow, environment and account. Review both permissions.")
+                        }
+                    } else if let issue = registry?.branchIssue {
+                        ErrorText("Could not check the workflow branch. " + issue)
+                    }
+                    if let registry, let selected = registry.keys.first(where: { $0.id == env.apiKey }),
+                       case .notarization(let id, let issuer) = selected.kind,
+                       id != env.keyID || issuer != UUID(uuidString: env.issuerID) {
+                        Text("The API key changed. Open Edit Signing and save the updated key and issuer IDs.")
                     }
                     ForEach(env.profiles.keys.sorted(), id: \.self) { key in
                         LabeledContent(key, value: env.profiles[key] ?? "")
@@ -112,14 +125,14 @@ struct SigningView: View {
             }.padding().frame(width: 500, height: 500)
         }
         .task {
-            do { registry = try await manager.releaseKeys(.list) }
+            do { registry = try await manager.releaseKeys(.testFlight(repository.id)) }
             catch { administratorError = error.localizedDescription }
         }
         .sheet(item: $editing) { entry in
             SigningEditor(repository: repository, registry: registry, entry: entry) { proposed, update in
                 if let settings { try await settings.distribution.apply(proposed, update: update, settings: settings) }
                 else { try await send(.save(proposed, update)) }
-                do { registry = try await manager.releaseKeys(.list) }
+                do { registry = try await manager.releaseKeys(.testFlight(repository.id)) }
                 catch { administratorError = "Settings saved. Refresh Manager Keychain. " + error.localizedDescription }
             }
         }
@@ -158,7 +171,7 @@ private struct SigningEditor: View {
                         ForEach(registry?.keys ?? []) { key in
                             if case .distribution = key.kind { Text(key.name).tag(Optional(key.id)) }
                         }
-                    }.onChange(of: entry.distributionIdentity) {
+                    }.onChange(of: entry.distributionIdentity, initial: true) {
                         guard let key = registry?.keys.first(where: { $0.id == entry.distributionIdentity }),
                               case .distribution(let fingerprint) = key.kind else { return }
                         changes.certificate = nil
@@ -184,7 +197,7 @@ private struct SigningEditor: View {
                         ForEach(registry?.keys ?? []) { key in
                             if case .notarization = key.kind { Text(key.name).tag(Optional(key.id)) }
                         }
-                    }.onChange(of: entry.apiKey) {
+                    }.onChange(of: entry.apiKey, initial: true) {
                         guard let key = registry?.keys.first(where: { $0.id == entry.apiKey }),
                               case .notarization(let id, let issuer) = key.kind else { return }
                         changes.apiKey = nil

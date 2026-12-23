@@ -101,21 +101,38 @@ package struct KeyAccess: Equatable, Sendable {
 
     package let keys: [ReleaseKey]
     package let grant: KeyGrant
-    package static func testFlight(_ environment: SigningEnvironment, upload: Bool, repository: GitHubRepository,
-                                   actor: Int?, keys: [ReleaseKey], workflowBranch: String? = nil) -> KeyAccess? {
-        guard let actor, let api = keys.first(where: { $0.id == environment.apiKey }),
-              case .notarization(let id, let issuer) = api.kind, id == environment.keyID,
-              issuer == UUID(uuidString: environment.issuerID) else { return nil }
-        func allows(_ grant: KeyGrant, _ operation: KeyGrant.Operation) -> Bool {
-            grant.operation == operation && grant.matches(environment) && grant.repository == repository && grant.user?.id == actor
-                && (workflowBranch == nil || workflowBranch == grant.branch)
+    package static func permissions(_ operation: KeyGrant.Operation, for environment: SigningEnvironment,
+                                    repository: GitHubRepository, actor: Int?, keys: [ReleaseKey],
+                                    workflowBranch: String?) -> [KeyAccess] {
+        guard let actor, let key = keys.first(where: {
+            $0.id == (operation == .export ? environment.distributionIdentity : environment.apiKey)
+        }) else { return [] }
+        switch (operation, key.kind) {
+        case (.read, .notarization(let id, let issuer)), (.upload, .notarization(let id, let issuer)):
+            guard id == environment.keyID, issuer == UUID(uuidString: environment.issuerID) else { return [] }
+        case (.export, .distribution(let fingerprint)):
+            guard fingerprint == environment.fingerprint else { return [] }
+        default: return []
         }
-        for grant in api.permissions where allows(grant, upload ? .upload : .read) {
-            if !upload { return KeyAccess(keys: [api], grant: grant) }
-            guard let identity = keys.first(where: { $0.id == environment.distributionIdentity }),
-                  identity.kind == .distribution(fingerprint: environment.fingerprint),
-                  identity.permissions.contains(where: { allows($0, .export) && grant.sameJob(as: $0) }) else { continue }
-            return KeyAccess(keys: [api, identity], grant: grant)
+        return key.permissions.compactMap { grant in
+            guard grant.operation == operation, grant.matches(environment), grant.repository == repository,
+                  grant.user?.id == actor, workflowBranch == nil || workflowBranch == grant.branch else { return nil }
+            return KeyAccess(keys: [key], grant: grant)
+        }
+    }
+
+    package static func testFlight(_ environment: SigningEnvironment, upload: Bool, repository: GitHubRepository,
+                                   actor: Int?, keys: [ReleaseKey], workflowBranch: String?) -> KeyAccess? {
+        func candidates(_ operation: KeyGrant.Operation) -> [KeyAccess] {
+            permissions(operation, for: environment, repository: repository, actor: actor,
+                        keys: keys, workflowBranch: workflowBranch)
+        }
+        if !upload { return candidates(.read).first }
+        let identities = candidates(.export)
+        for api in candidates(.upload) {
+            if let identity = identities.first(where: { api.grant.sameJob(as: $0.grant) }) {
+                return KeyAccess(keys: api.keys + identity.keys, grant: api.grant)
+            }
         }
         return nil
     }

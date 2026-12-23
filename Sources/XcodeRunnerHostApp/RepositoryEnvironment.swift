@@ -83,7 +83,12 @@ extension HostSettingsModel {
             await distribution.migrateKeys()
             var operation = request
             var tested: String?
+            var workflowBranch: String?
+            var branchIssue: String?
             switch request {
+            case .testFlight(let id):
+                do { workflowBranch = try await github.workflowBranch(repository: id) }
+                catch { branchIssue = error.localizedDescription }
             case .access, .addUser, .removeUser:
                 throw HostSettingsError("Update XcodeHomeRunner to manage permissions.")
             case .test(let id, let revision, let grant):
@@ -130,6 +135,8 @@ extension HostSettingsModel {
                 guard report.configurationReadError == nil else { return [] }
                 return report.environmentRepositories(in: .privateRunners) + report.environmentRepositories(in: .publicRunners)
             }
+            result.workflowBranch = workflowBranch
+            result.branchIssue = branchIssue
             result.connectedAccountID = github.account?.id
             result.testedIdentity = tested
             result.environments = distribution.ledger.environments
