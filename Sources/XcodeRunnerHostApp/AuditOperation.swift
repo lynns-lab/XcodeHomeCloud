@@ -31,7 +31,7 @@ struct AuditTrace: Encodable {
         for (id, group) in dispatches where self.workflow {
             guard let id, group.contains(where: { $0.event == "dispatch.listenerExit" }) ||
                 (group.contains(where: { $0.event == "dispatch.released" }) &&
-                 group.contains(where: { $0.event == "dispatch.dispatched" || $0.event == "runner.received" })) else { continue }
+                 group.contains(where: { $0.event == "dispatch.dispatched" || $0.category == "runner" || $0.identifiesWorkflowJob })) else { continue }
             for stage in ["listenerExit", "cleanup"] where !group.contains(where: { $0.event == "runner." + stage }) {
                 missing.insert("missingRunnerReport/" + id + "/" + stage)
             }

@@ -647,7 +647,8 @@ extension VMImage {
                                 result = nil
                             } catch { result = error }
                             audit.ended(failed: result != nil, withdrawn: false,
-                                        cancelled: result is CancellationError)
+                                        cancelled: result is CancellationError || (Task.isCancelled && result != nil &&
+                                            audit.exitStatus == nil && audit.guestStatus == nil && audit.signal == nil && !audit.guestError))
                             record(.admissionEnded, result == nil ? .finished : .failed)
                             try await Self.withCleanup {
                                 if let result { throw result }
