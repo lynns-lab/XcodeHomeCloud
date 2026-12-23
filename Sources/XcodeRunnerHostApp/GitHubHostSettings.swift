@@ -1180,8 +1180,9 @@ final class GitHubHostSettings {
                 guard current() else { throw GitHubError.authenticationChanged }
                 result = CachedActions(snapshot: snapshot, checked: queueNow())
                 if case .jobs(let jobs, let attempt, _) = snapshot {
-                    if let run = key.attempt?.run, let number = key.attempt?.number ?? attempt.contents.runAttempt {
-                        management?.settings?.audit.identify(jobs, repository: key.repository, run: run, attempt: number)
+                    if let run = key.attempt?.run {
+                        management?.settings?.audit.identify(jobs, repository: key.repository, run: run,
+                                                             attempt: key.attempt?.number ?? attempt.contents.runAttempt)
                     }
                     record(GitHubClient.JobTiming.successes(in: jobs, workflow: attempt.contents.path), in: key.repository)
                 }
