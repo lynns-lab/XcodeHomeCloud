@@ -351,7 +351,7 @@ private actor AuditStore {
         entry.mac = match.mac
         entry.macName = match.macName
         entry.operationID = match.operationID
-        for key in ["dispatchID", "attemptID", "macID", "slot", "demandID", "demandRunID", "demandJobID"] {
+        for key in ["dispatchID", "previousDispatchID", "attemptID", "macID", "slot", "demandID", "demandRunID", "demandJobID"] {
             entry.details[key] = match.details[key]
         }
         entry.details["match"] = match.details["dispatchID"] == nil ? "unresolved" : "runner"

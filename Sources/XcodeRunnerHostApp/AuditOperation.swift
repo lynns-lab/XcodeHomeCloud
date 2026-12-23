@@ -84,8 +84,13 @@ struct AuditTrace: Encodable {
     private var dispatchOutcome: String {
         // A --dispatch trace includes prior attempts for context, but only the
         // last reservation determines its outcome. Workflow traces aggregate jobs.
-        let reservation = dispatchID.flatMap { id in
-            events.last { $0.event == "dispatch.reserved" }?.operationID ?? id
+        let reservation = dispatchID.map { id in
+            let predecessors = Set(events.compactMap { $0.details["previousDispatchID"] })
+            let latest = events.last { event in
+                guard event.category == "dispatch", let current = event.details["dispatchID"] else { return false }
+                return !predecessors.contains(current)
+            }
+            return latest?.details["dispatchID"] ?? id
         }
         let history = reservation.map { id in events.filter { $0.details["dispatchID"] == id } } ?? events
         let decisions = history.filter { $0.category == "dispatch" }

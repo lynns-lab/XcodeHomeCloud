@@ -843,6 +843,7 @@ extension GitHubJobDispatch {
             fields["demandRunID"] = demand.event?.details?.workflowRunId.map(String.init)
             fields["demandJobID"] = demand.event?.details?.jobId?.uuidString
             fields["demandRequestID"] = demand.event?.runnerRequestId.flatMap { $0 == 0 ? nil : String($0) }
+            fields["priorityTime"] = demand.time.ISO8601Format(.iso8601(timeZone: .gmt, includingFractionalSeconds: true))
             fields["assignmentTime"] = GitHubRunnerScaleSet.serverTime(demand.event?.details?.scaleSetAssignTime)?.ISO8601Format()
             fields["pollID"] = fields["pollID"] ?? demand.pollID?.uuidString
         }
