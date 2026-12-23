@@ -680,6 +680,10 @@ struct GitHubClientTests {
         failed.outcome = "failed"
         #expect(AuditTrace(events: [actual, failed], gaps: []).summary.outcome == "failed")
         #expect(AuditTrace(events: [failed], gaps: []).summary.outcome == "failed")
+        var restored = failed
+        restored.event = "dispatch.reserved"
+        restored.outcome = "pending"
+        #expect(AuditTrace(events: [restored, failed], gaps: []).summary.outcome == "failed")
         failed.event = "dispatch.released"
         #expect(AuditTrace(events: [actual, failed], gaps: []).summary.outcome == "unknown")
         var orphan = actual

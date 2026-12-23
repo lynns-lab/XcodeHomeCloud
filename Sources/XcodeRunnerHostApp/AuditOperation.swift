@@ -207,10 +207,10 @@ struct AuditTrace: Encodable {
     private func deliveryOutcome(_ decisions: [AuditEvent]) -> String {
         let states = ["dispatch.reserved", "dispatch.delivery", "dispatch.withdrawn", "dispatch.dispatched", "dispatch.withdrawalRescinded"]
         if let last = decisions.last(where: { states.contains($0.event) }) {
-            if last.outcome == "delivered", let exit = decisions.last(where: {
+            if ["delivered", "pending"].contains(last.outcome), let exit = decisions.last(where: {
                 $0.event == "dispatch.listenerExit" && $0.operationID == last.operationID
             }) { return exit.outcome == "failed" ? "failed" : "unknown" }
-            if last.outcome == "delivered", decisions.contains(where: {
+            if ["delivered", "pending"].contains(last.outcome), decisions.contains(where: {
                 $0.event == "dispatch.released" && $0.operationID == last.operationID
             }) { return "unknown" }
             return last.outcome
