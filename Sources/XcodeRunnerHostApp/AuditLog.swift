@@ -59,6 +59,7 @@ struct AuditQuery: Codable, Sendable {
     var dispatchID: String?
     var githubRunID: String?
     var githubAttempt: Int?
+    var groupBy: AuditGrouping?
     var limit = 100
     var cursor: String?
 }
@@ -77,6 +78,7 @@ struct AuditPage: Codable, Sendable {
     }
 
     var schemaVersion = 1
+    var summary: AuditSummary?
     var events: [AuditEvent]
     var nextCursor: String?
     var coverage: Coverage
@@ -608,7 +610,21 @@ private actor AuditStore {
             }
             if let outcome = query.outcome { rows = rows.where { $0.outcome.eq(outcome) } }
 
-            var events = try rows.limit(limit + 1).fetchAll(db)
+            var summary: AuditSummary?
+            var events: [AuditEvent] = []
+            if let groupBy = query.groupBy {
+                let filtered = rows
+                var aggregation = AuditAggregation(groupBy: groupBy)
+                while true {
+                    let batch = try rows.limit(500).fetchAll(db)
+                    for event in batch { aggregation.add(event) }
+                    guard batch.count == 500, let last = batch.last?.id else { break }
+                    rows = filtered.where { $0.id.lt(Optional(last)) }
+                }
+                summary = aggregation.finish()
+            } else {
+                events = try rows.limit(limit + 1).fetchAll(db)
+            }
             var next: String?
             if events.count > limit {
                 events.removeLast()
@@ -619,6 +635,7 @@ private actor AuditStore {
             }
             for index in events.indices { events[index].id = nil }
             var page = settings.page(events, cursor: next, start: bounds.since, end: bounds.until, now: now)
+            page.summary = summary
             page.coverage.gaps += traceGaps
             var losses = AuditEvent.where { $0.event.eq("audit.runnerRemovedWithGap") || $0.event.eq("audit.missing") }
             if !administrator { losses = losses.where { !$0.restricted } }

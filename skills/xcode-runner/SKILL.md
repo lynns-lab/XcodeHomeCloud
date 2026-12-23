@@ -103,6 +103,21 @@ If a private GitHub dependency fails to resolve, check the manager's
 GitHub sign-in and the GitHub App installation's **Contents: read** permission
 on the dependency.
 
+## Investigate delays and failures
+
+Start with `xcode-runner host audit summary --since 7d --group-by mac --json`. Check
+`coverage.gaps` and each group's `denominator` and missing samples before comparing
+failure rates, medians or p95. Repeat with `--since 14d --until 7d` and the same filters.
+Use fixed UTC bounds for reproducible comparisons. Group by `repository` or `reason` to
+narrow the search. A job may have multiple attempts. A failed launch can precede a
+successful retry.
+
+Take an example from `summary.groups[].examples`. Use `host audit trace --dispatch ID --json`
+or `host audit trace --submission ID --json`. Check earlier attempts, worker observations
+and the confirmed job result. Query `host audit list --mac ID --category configuration`
+with time bounds around the delay. Cite event IDs and timestamps. A nearby change alone
+does not establish the cause.
+
 ## Limits
 
 Workflows run directly on the runner. GitHub-stored secrets and GitHub-generated pull request payloads are unavailable. When the user requests XcodeHomeRunner repository values for a trusted private checkout, pass `--repository-environment OWNER/REPO` to a remote build, test or workflow run. Runs with secrets return masked logs and omit result bundles and workflow artifacts. The runner keeps its files between jobs, so trust a pull request's source before sending it.

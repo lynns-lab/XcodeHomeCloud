@@ -1632,6 +1632,12 @@ struct HostPairingTests {
         #expect(Set(history.events.map(\.operationID)).count == 1)
         #expect(AuditTrace(events: history.events, gaps: []).summary.outcome == "interrupted")
         #expect(history.events.allSatisfy { $0.details["target"] == "manager" })
+        var aggregate = filter
+        aggregate.groupBy = .mac
+        guard case .audit(let totals) = await reopened.answerAudit(.list(aggregate)) else { throw HostLinkError.unexpectedReply }
+        let dashboardJobs = try #require(totals.summary?.groups.first)
+        #expect(dashboardJobs.jobs == 1 && dashboardJobs.submissionAttempts == 1)
+        #expect(dashboardJobs.cancelled == 1 && dashboardJobs.denominator == 0)
         let first = GitHubRunnerJob(id: UUID(), repositoryID: 1, repository: "org/project", runnerID: 2, jit: "one-job", policy: nil)
         let audit = RunnerAudit(job: first, slot: 1, workload: "macOS", manager: id,
                                 installation: restored, settings: worker)
@@ -1736,6 +1742,12 @@ struct HostPairingTests {
         }
         #expect(first.events.first?.restricted == false)
         #expect(first.events.first?.actor == pairing.id.uuidString)
+        var summary = query
+        summary.groupBy = .mac
+        guard case .audit(let visible) = await host.answerAudit(.list(summary), from: pairing.id) else {
+            throw HostLinkError.unexpectedReply
+        }
+        #expect(visible.summary?.groups.first?.events == 2)
         query.cursor = try #require(first.nextCursor)
         query.since = .distantFuture
         guard case .audit(let second) = await host.answerAudit(.list(query), from: pairing.id) else {
@@ -1754,6 +1766,79 @@ struct HostPairingTests {
         }
         #expect(all.events.count == 3)
         await host.audit.flush()
+    }
+
+    @Test func auditSummaryCountsAttemptsAcrossPagesAndKeepsUnknownResultsSeparate() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let host = managedMac(at: root)
+        defer { await host.audit.flush() }
+        let first = UUID().uuidString
+        let retry = UUID().uuidString
+        let missing = UUID().uuidString
+        func record(_ id: String, _ name: String, _ outcome: String, _ fields: [String: String], reason: String? = nil) {
+            var details = fields
+            details["attemptID"] = id
+            details["dispatchID"] = id
+            if id == retry { details["previousDispatchID"] = first }
+            host.audit.record(AuditEvent(operationID: id, actor: "manager", source: "github", mac: "manager",
+                                         repository: "42", category: String(name.prefix { $0 != "." }),
+                                         event: name, outcome: outcome, reason: reason, details: details))
+        }
+        record(first, "dispatch.reserved", "pending", ["queueMS": "20"])
+        record(first, "runner.listenerExit", "failed", [:], reason: "startupFailed")
+        for _ in 0..<501 { record(retry, "dispatch.candidate", "excluded", [:]) }
+        record(retry, "dispatch.reserved", "pending", ["queueMS": "40"])
+        record(retry, "runner.workerObserved", "running", ["startupMS": "60"])
+        record(retry, "runner.listenerExit", "finished", ["executionMS": "90"])
+        record(retry, "dispatch.actionsJob", "success", ["executionMS": "35", "conclusion": "success"])
+        record(missing, "dispatch.dispatched", "delivered", [:])
+        record(missing, "dispatch.listenerExit", "failed", [:])
+        record(missing, "runner.listenerExit", "unknown", [:], reason: "guestStatusMissing")
+        let query = AuditQuery(repository: "42", groupBy: .repository, limit: 1)
+        guard case .audit(let report) = await host.answerAudit(.list(query)) else { throw HostLinkError.unexpectedReply }
+        let group = try #require(report.summary?.groups.first)
+        #expect(report.nextCursor == nil && report.events.isEmpty)
+        #expect(group.events == 510 && group.jobs == 1 && group.dispatchAttempts == 3 && group.retries == 1)
+        #expect(group.failures == 1 && group.denominator == 2 && group.failureRate == 0.5 && group.unknown == 1)
+        #expect(group.examples.contains { $0.dispatchID == first && $0.reason == "startupFailed" })
+        #expect(group.durations["queue"]?.medianMS == 30 && group.durations["queue"]?.p95MS == 40)
+        #expect(group.durations["queue"]?.missing == 1)
+        #expect(group.durations["execution"]?.samples == 1 && group.durations["execution"]?.medianMS == 90)
+        #expect(group.durations["transfer"]?.missing == 3)
+        let filtered = AuditQuery(repository: "42", event: "runner.listenerExit", groupBy: .reason)
+        guard case .audit(let reasons) = await host.answerAudit(.list(filtered)) else { throw HostLinkError.unexpectedReply }
+        let unknown = try #require(reasons.summary?.groups.first { $0.key == "guestStatusMissing" })
+        #expect(unknown.unknown == 1 && unknown.failureRate == nil)
+
+        let selected = UUID().uuidString
+        let submission = UUID().uuidString
+        let fields = ["attemptID": UUID().uuidString, "submissionID": submission]
+        var event = AuditEvent(operationID: submission, actor: "local", source: "app", mac: selected,
+                               category: "submission", event: "submission.candidate", outcome: "selected", details: fields)
+        host.audit.record(event)
+        event.eventID = UUID().uuidString
+        event.mac = "manager"
+        event.event = "submission.exit"
+        event.outcome = "failed"
+        host.audit.record(event)
+        event.eventID = UUID().uuidString
+        event.event = "submission.finished"
+        event.outcome = "interrupted"
+        host.audit.record(event)
+        let command = AuditQuery(category: "submission", groupBy: .mac)
+        guard case .audit(let submissions) = await host.answerAudit(.list(command)) else { throw HostLinkError.unexpectedReply }
+        let worker = try #require(submissions.summary?.groups.first { $0.key == selected })
+        #expect(worker.submissionAttempts == 1 && worker.cancelled == 1 && worker.denominator == 0)
+        let signing = UUID().uuidString
+        var verified = AuditEvent(actor: "local", source: "app", mac: selected, category: "signing",
+                                  event: "signing.authorization", outcome: "succeeded", details: ["dispatchID": signing])
+        verified.restricted = true
+        host.audit.record(verified)
+        guard case .audit(let authorized) = await host.answerAudit(.list(.init(category: "signing", groupBy: .mac))) else {
+            throw HostLinkError.unexpectedReply
+        }
+        #expect(authorized.summary?.groups.first?.jobs == 1 && authorized.summary?.groups.first?.unknown == 1)
     }
 
     @Test func auditReportsExpiredHistoryAndRecoversAfterAWriteFailure() async throws {
