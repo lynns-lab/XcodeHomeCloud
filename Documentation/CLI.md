@@ -51,6 +51,28 @@ Use `--actor` for a pairing ID or name and `--mac` for the target. Filter by `--
 
 The manager also accepts local changes reported by its runners. A runner keeps unsent events until the same manager acknowledges them. Check `coverage.gaps` for unavailable, unreadable or pending reports. The original event time can precede the recording time after reconnection. For a runner report, `actor` identifies the paired Mac. If a dashboard contacted that Mac directly, `details.initiator` identifies the dashboard on that Mac. A `runner.settingsAcknowledged` event shares the operation ID of the manager's request. After unpairing, `runnerRemoved` marks the interval between the last complete report and removal because the runner can no longer confirm delivery. A `beforeRunnerCollection` gap indicates that the query includes manager history from before runners began reporting. The manager records access to the log. By default it keeps events until you set a retention period. On the manager or a dashboard authorized to manage keys, `host audit retention --days 90` deletes older events and keeps the latest 90 days. The service removes expired rows on writes, at startup and hourly while running. Use `host audit retention --unlimited` to stop expiry. It cannot restore deleted events.
 
+### Follow events during a run
+
+```sh
+xcode-runner host audit tail --mac mini --category runner
+xcode-runner host audit tail --since 10m --category dispatch --jsonl
+xcode-runner host audit tail --category runner --fields event,occurredAt,details --jsonl
+```
+
+By default, `tail` starts with new records. Pass `--since` to replay matching history and keep following. The manager orders records by arrival, so an older observation can arrive after a new one. Time filters still apply to the observation time. With `--until`, the command exits once the manager has reached that time and the matching backlog has been delivered.
+
+If the manager identifies the Mac for an earlier GitHub start or completion, it records a separate `dispatch.attributed` event with `details.originalEventID` and `details.originalEvent`. A Mac-filtered stream also returns that correction when filtering for the original start or completion. Follow the link to update the original observation without counting another job.
+
+Save the last complete JSON line before interrupting with Control-C. Each line includes `schemaVersion`, `eventID` and `resumeCursor`, even with `--fields`. Keep standard error separate for gap diagnostics. Continue with the same filters and `--cursor`. The cursor retains the original time bounds. Use `eventID` to recognize a replay if the consumer stopped before saving its cursor.
+
+```sh
+page=$(xcode-runner host audit list --category runner --json)
+cursor=$(printf '%s' "$page" | jq -r '.resumeCursor')
+xcode-runner host audit tail --category runner --cursor "$cursor" --jsonl
+```
+
+`nextCursor` pages backward in stored history. Every page from the same search has the same `resumeCursor`, which starts after the newest visible record at the start of that search. Each stream record advances its own cursor. If the anchor expired or is no longer visible, start a new search and check coverage before combining results. The manager checks access on every batch and records the opening read. Reading the stream never triggers a new read for each event.
+
 ### Compare audit periods
 
 ```sh

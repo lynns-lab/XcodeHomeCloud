@@ -5,7 +5,7 @@ import XcodeRunnerHostProtocol
 extension HostControl {
     struct Audit: AsyncParsableCommand {
         static let configuration = CommandConfiguration(
-            abstract: "Read the manager’s audit log.", subcommands: [List.self, Trace.self, Summary.self, Retention.self]
+            abstract: "Read the manager’s audit log.", subcommands: [List.self, Trace.self, Summary.self, Tail.self, Retention.self]
         )
 
         @MainActor static func page(_ request: AuditRequest, on host: LocalHostOption) async throws -> AuditPage {
@@ -13,6 +13,22 @@ extension HostControl {
                 throw HostControl.unexpectedAnswer
             }
             return report
+        }
+
+        static func encoder() -> JSONEncoder {
+            let encoder = JSONEncoder()
+            encoder.dateEncodingStrategy = .custom { date, encoder in
+                var value = encoder.singleValueContainer()
+                let millis = (date.timeIntervalSince1970 * 1000).rounded()
+                let second = floor(millis / 1000)
+                let base = Date(timeIntervalSince1970: second).ISO8601Format().dropLast()
+                try value.encode(String(base) + String(format: ".%03dZ", Int(millis - second * 1000)))
+            }
+            return encoder
+        }
+
+        static func selectedFields(_ fields: String) -> Set<String> {
+            Set(fields.split(separator: ",").map(String.init))
         }
 
         struct Filters: ParsableArguments {
@@ -76,17 +92,10 @@ extension HostControl {
                 query.cursor = cursor
                 let report = try await Audit.page(.list(query), on: filters.host)
                 if json || fields != nil {
-                    let encoder = JSONEncoder()
-                    encoder.dateEncodingStrategy = .custom { date, encoder in
-                        var value = encoder.singleValueContainer()
-                        let millis = (date.timeIntervalSince1970 * 1000).rounded()
-                        let second = floor(millis / 1000)
-                        let base = Date(timeIntervalSince1970: second).ISO8601Format().dropLast()
-                        try value.encode(String(base) + String(format: ".%03dZ", Int(millis - second * 1000)))
-                    }
+                    let encoder = Audit.encoder()
                     var data = try encoder.encode(report)
                     if let fields {
-                        let selected = Set(fields.split(separator: ",").map(String.init))
+                        let selected = Audit.selectedFields(fields)
                         guard var object = try JSONSerialization.jsonObject(with: data) as? [String: Any],
                               let entries = object["events"] as? [[String: Any]] else { throw HostControl.unexpectedAnswer }
                         object["events"] = entries.map { $0.filter { selected.contains($0.key) } }
@@ -100,9 +109,70 @@ extension HostControl {
                           "→", event.macName ?? event.mac, event.outcome, event.reason ?? "")
                 }
                 if let cursor = report.nextCursor { print("Next page: --cursor \(cursor)") }
+                if let cursor = report.resumeCursor { print("Repeat the same filters and destination with audit tail --cursor \(cursor)") }
                 for warning in report.warnings {
                     try FileHandle.standardError.write(contentsOf: Data((warning + "\n").utf8))
                 }
+            }
+        }
+
+        struct Tail: AsyncParsableCommand {
+            static let configuration = CommandConfiguration(abstract: "Follow manager recording order. Use --since to replay history first.")
+            @OptionGroup var filters: Filters
+            @Option(help: "Resume from a list page or stream record.") var cursor: String?
+            @Option(help: "Comma-separated event fields. Keeps eventID and resumeCursor.") var fields: String?
+            @Flag var jsonl = false
+
+            static func line(_ event: AuditEvent, page: AuditPage, fields: String?, jsonl: Bool) throws -> Data {
+                let resume = try page.cursor(after: event)
+                if jsonl || fields != nil {
+                    let encoded = try Audit.encoder().encode(event)
+                    guard var object = try JSONSerialization.jsonObject(with: encoded) as? [String: Any] else {
+                        throw HostControl.unexpectedAnswer
+                    }
+                    if let fields {
+                        let selected = Audit.selectedFields(fields)
+                        object = object.filter { selected.contains($0.key) }
+                    }
+                    object["eventID"] = event.eventID
+                    object["schemaVersion"] = page.schemaVersion
+                    object["resumeCursor"] = resume
+                    return try JSONSerialization.data(withJSONObject: object, options: .sortedKeys) + Data([10])
+                }
+                let text = [event.occurredAt.ISO8601Format(), event.eventID, event.operationID, event.event,
+                            event.actorName ?? event.actor, "→", event.macName ?? event.mac, event.outcome, event.reason,
+                            "--cursor", resume].compactMap { $0 }.joined(separator: " ")
+                return Data((text + "\n").utf8)
+            }
+
+            @concurrent private static func output(_ page: AuditPage, fields: String?, jsonl: Bool) async throws {
+                for event in page.events {
+                    try Task.checkCancellation()
+                    try FileHandle.standardOutput.write(contentsOf: line(event, page: page, fields: fields, jsonl: jsonl))
+                }
+            }
+
+            @MainActor func run() async throws {
+                let target = try filters.host.destination()
+                var query = try filters.query()
+                query.streamID = UUID()
+                query.cursor = cursor
+                var diagnostics = Set<String>()
+                do {
+                    while !Task.isCancelled {
+                        guard case .audit(let report) = try await HostControl.reply(to: .audit(.list(query)), on: target),
+                              let next = report.resumeCursor else { throw HostControl.unexpectedAnswer }
+                        let current = Set(report.coverage.gaps.map { "Gap: " + $0 } + report.warnings)
+                        for note in current.subtracting(diagnostics).sorted() {
+                            try FileHandle.standardError.write(contentsOf: Data((note + "\n").utf8))
+                        }
+                        diagnostics = current
+                        try await Self.output(report, fields: fields, jsonl: jsonl)
+                        query.cursor = next
+                        if report.streamFinished == true { return }
+                        if report.nextCursor == nil { try await Task.sleep(for: .seconds(1)) }
+                    }
+                } catch is CancellationError where Task.isCancelled { return }
             }
         }
 

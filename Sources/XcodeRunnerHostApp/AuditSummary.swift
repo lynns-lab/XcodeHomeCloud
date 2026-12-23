@@ -194,7 +194,8 @@ struct AuditAggregation {
         buckets[group, default: Bucket(group)].group.events += 1
         if buckets[group]?.latest == nil { buckets[group]?.latest = .init(event) }
         if groupBy == .mac, buckets[group]?.group.macName == nil { buckets[group]?.group.macName = event.macName }
-        guard ["submission", "dispatch", "runner"].contains(event.category) || event.identifiesWorkflowJob,
+        guard event.event != "dispatch.attributed",
+              ["submission", "dispatch", "runner"].contains(event.category) || event.identifiesWorkflowJob,
               event.event != "submission.candidate" || event.outcome == "selected", event.event != "dispatch.candidate",
               let id = event.details["attemptID"] ?? event.details["dispatchID"] else { return }
         let scope = event.category == "submission" ? event.operationID : "dispatch"

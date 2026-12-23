@@ -118,6 +118,16 @@ and the confirmed job result. Query `host audit list --mac ID --category configu
 with time bounds around the delay. Cite event IDs and timestamps. A nearby change alone
 does not establish the cause.
 
+## Follow an incident
+
+Run `xcode-runner host audit tail --mac RUNNER_ID --category runner --jsonl`
+for new events. Add `--since 10m` for recent history first. Keep diagnostics on
+standard error and process one complete JSON line at a time. Record the last
+processed `eventID` and `resumeCursor`. Interrupt with Control-C. Resume with
+the same filters and `--cursor CURSOR`. To switch from `host audit list --json`,
+use the page's `resumeCursor`. A late report can have an earlier `occurredAt`.
+Check reported gaps and restart with a new list if the cursor expired.
+
 ## Limits
 
 Workflows run directly on the runner. GitHub-stored secrets and GitHub-generated pull request payloads are unavailable. When the user requests XcodeHomeRunner repository values for a trusted private checkout, pass `--repository-environment OWNER/REPO` to a remote build, test or workflow run. Runs with secrets return masked logs and omit result bundles and workflow artifacts. The runner keeps its files between jobs, so trust a pull request's source before sending it.
