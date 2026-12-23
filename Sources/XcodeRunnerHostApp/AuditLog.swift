@@ -244,6 +244,12 @@ private actor AuditStore {
         }
         migrator.registerMigration("Index audit event kinds") { db in
             try #sql("CREATE INDEX auditKind ON auditEvents(event)").execute(db)
+            try #sql("""
+                CREATE INDEX auditStreamKind ON auditEvents(
+                    CASE WHEN event = 'dispatch.attributed'
+                    THEN json_extract(details, '$.originalEvent') ELSE event END
+                )
+                """).execute(db)
         }
         try migrator.migrate(queue)
         database = queue
