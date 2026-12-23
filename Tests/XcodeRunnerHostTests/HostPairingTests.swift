@@ -1810,6 +1810,35 @@ struct HostPairingTests {
         guard case .audit(let reasons) = await host.answerAudit(.list(filtered)) else { throw HostLinkError.unexpectedReply }
         let unknown = try #require(reasons.summary?.groups.first { $0.key == "guestStatusMissing" })
         #expect(unknown.unknown == 1 && unknown.failureRate == nil)
+
+        let selected = UUID().uuidString
+        let submission = UUID().uuidString
+        let fields = ["attemptID": UUID().uuidString, "submissionID": submission]
+        var event = AuditEvent(operationID: submission, actor: "local", source: "app", mac: selected,
+                               category: "submission", event: "submission.candidate", outcome: "selected", details: fields)
+        host.audit.record(event)
+        event.eventID = UUID().uuidString
+        event.mac = "manager"
+        event.event = "submission.exit"
+        event.outcome = "failed"
+        host.audit.record(event)
+        event.eventID = UUID().uuidString
+        event.event = "submission.finished"
+        event.outcome = "interrupted"
+        host.audit.record(event)
+        let command = AuditQuery(category: "submission", groupBy: .mac)
+        guard case .audit(let submissions) = await host.answerAudit(.list(command)) else { throw HostLinkError.unexpectedReply }
+        let worker = try #require(submissions.summary?.groups.first { $0.key == selected })
+        #expect(worker.submissionAttempts == 1 && worker.cancelled == 1 && worker.denominator == 0)
+        let signing = UUID().uuidString
+        var verified = AuditEvent(actor: "local", source: "app", mac: selected, category: "signing",
+                                  event: "signing.authorization", outcome: "succeeded", details: ["dispatchID": signing])
+        verified.restricted = true
+        host.audit.record(verified)
+        guard case .audit(let authorized) = await host.answerAudit(.list(.init(category: "signing", groupBy: .mac))) else {
+            throw HostLinkError.unexpectedReply
+        }
+        #expect(authorized.summary?.groups.first?.jobs == 1 && authorized.summary?.groups.first?.unknown == 1)
     }
 
     @Test func auditReportsExpiredHistoryAndRecoversAfterAWriteFailure() async throws {

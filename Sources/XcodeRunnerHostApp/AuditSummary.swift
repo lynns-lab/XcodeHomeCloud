@@ -97,7 +97,12 @@ struct AuditAggregation {
                 }
                 retry = retry || fields["previousDispatchID"] != nil || fields["failedDeliveryID"] != nil
             }
-            if event.event == "dispatch.reserved" || event.event == "submission.finished" { selected = event }
+            if event.event == "dispatch.reserved" || (event.event == "submission.finished" && event.mac != "manager") {
+                selected = event
+            } else if event.event == "submission.candidate" && selected?.event != "submission.finished" {
+                let sequence = fields["sequence"].flatMap(Int.init) ?? 0
+                if selected == nil || sequence > (selected?.details["sequence"].flatMap(Int.init) ?? 0) { selected = event }
+            }
             if event.event == "dispatch.actionsJob", fields["conclusion"] != nil, conclusion == nil { conclusion = event }
             if event.event == "runner.listenerExit" { runnerExit = event }
             if ["submission.finished", "dispatch.delivery"].contains(event.event), terminal == nil { terminal = event }
@@ -113,7 +118,10 @@ struct AuditAggregation {
             }
         }
 
-        var result: AuditEvent { conclusion ?? runnerExit ?? failure ?? terminal ?? latest }
+        var result: AuditEvent {
+            if let terminal, terminal.event == "submission.finished" { return terminal }
+            return conclusion ?? runnerExit ?? failure ?? terminal ?? latest
+        }
     }
 
     private struct Bucket {
@@ -186,8 +194,8 @@ struct AuditAggregation {
         buckets[group, default: Bucket(group)].group.events += 1
         if buckets[group]?.latest == nil { buckets[group]?.latest = .init(event) }
         if groupBy == .mac, buckets[group]?.group.macName == nil { buckets[group]?.group.macName = event.macName }
-        guard ["submission", "dispatch", "runner"].contains(event.category),
-              event.event != "submission.candidate", event.event != "dispatch.candidate",
+        guard ["submission", "dispatch", "runner"].contains(event.category) || event.identifiesWorkflowJob,
+              event.event != "submission.candidate" || event.outcome == "selected", event.event != "dispatch.candidate",
               let id = event.details["attemptID"] ?? event.details["dispatchID"] else { return }
         let scope = event.category == "submission" ? event.operationID : "dispatch"
         attempts[scope + "/" + id, default: Attempt(latest: event)].add(event)
