@@ -148,7 +148,7 @@ import XcodeRunnerVM
                 try await worker.retire()
                 if worker.process.terminationReason == .exit {
                     switch worker.process.terminationStatus {
-                    case 0: retired = true
+                    case 0, VMWorkerMain.jobFailureAfterCleanup: retired = true
                     case VMWorkerMain.cleanupFailure: retired = false
                     default: retired = nil
                     }

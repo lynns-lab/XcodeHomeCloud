@@ -7,6 +7,7 @@ import XcodeRunnerHostProtocol
 @available(macOS 27, *)
 @MainActor public enum VMWorkerMain {
     package static let cleanupFailure: Int32 = 2
+    package static let jobFailureAfterCleanup: Int32 = 3
 
     public static func run() async {
         do {
@@ -88,8 +89,8 @@ import XcodeRunnerHostProtocol
                     try? await control.send(report)
                     exit(cleanupFailure)
                 }
-                try await control.send(report)
-                exit(1)
+                try? await control.send(report)
+                exit(jobFailureAfterCleanup)
             }
         } catch { exit(1) }
     }

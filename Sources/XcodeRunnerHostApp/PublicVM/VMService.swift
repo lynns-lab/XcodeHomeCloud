@@ -646,8 +646,8 @@ extension VMImage {
                                 }, retire: { try await listener.retire() })
                                 result = nil
                             } catch { result = error }
-                            audit.ended(failed: result != nil, withdrawn: controls.plan?.withdrawn.contains(job.id) == true,
-                                        cancelled: Task.isCancelled)
+                            audit.ended(failed: result != nil, withdrawn: false,
+                                        cancelled: result is CancellationError)
                             record(.admissionEnded, result == nil ? .finished : .failed)
                             try await Self.withCleanup {
                                 if let result { throw result }
@@ -747,25 +747,24 @@ extension VMImage {
                 try await wire.send(VMTask.run(jit: job.jit, cache: access))
             }
             // GitHub permits five days of execution in addition to listener startup and pickup.
-            let outcome = try await withThrowingTaskGroup(of: VMReport?.self) { group in
+            let outcome = try await withThrowingTaskGroup(of: (VMReport, TimeInterval)?.self) { group in
                 group.addTask {
                     let first = try await wire.receive(VMReport.self, timeout: .seconds(6 * 24 * 3600))
-                    guard first.forwarded == true else { return first }
+                    guard first.forwarded == true else { return (first, ProcessInfo.processInfo.systemUptime) }
                     await MainActor.run {
                         audit?.launched()
                         launched()
                     }
                     try await wire.send(true)
                     let result = try await wire.receive(VMReport.self, timeout: .seconds(6 * 24 * 3600))
-                    let time = ProcessInfo.processInfo.systemUptime
-                    await audit?.listenerStopped(at: time)
-                    return result
+                    return (result, ProcessInfo.processInfo.systemUptime)
                 }
                 group.addTask { try await monitor(); return nil }
                 defer { group.cancelAll() }
                 return try await group.next() ?? nil
             }
-            guard let outcome else { return }
+            guard let (outcome, time) = outcome else { return }
+            audit?.listenerStopped(at: time)
             if let message = outcome.error {
                 audit?.guestError = outcome.lostGuestReport != true
                 let description = String(message.unicodeScalars.prefix(512).filter { !CharacterSet.controlCharacters.contains($0) })
