@@ -68,7 +68,7 @@ import XcodeRunnerHostSupport
         details["guestStatus"] = guestStatus.map(String.init)
         details["helperSignal"] = helperSignal.map(String.init)
         details["helperStatus"] = helperStatus.map(String.init)
-        let cleanupOnly = cleanupFailed && (exitStatus ?? guestStatus) == 0 && workerAt != nil
+        let cleanupOnly = cleanupFailed && (exitStatus ?? guestStatus) == 0 && (source == .vm || workerAt != nil)
         let result: (String, String?)
         if withdrawn && workerAt == nil { result = ("cancelled", "withdrawn") }
         else if cancelled { result = ("cancelled", "cancelled") }

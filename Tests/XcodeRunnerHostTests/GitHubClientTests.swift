@@ -1675,12 +1675,17 @@ struct GitHubClientTests {
             #expect(error.message == expectedError)
         }
         try await agent.value
-        audit.ended(failed: expectedError != nil, withdrawn: false, cancelled: false)
+        if report.exitStatus == 0 { audit.cleanupFailed = true }
+        audit.ended(failed: expectedError != nil || audit.cleanupFailed, withdrawn: false, cancelled: false)
         audit.cleanedUp()
         let observations = try installation.auditQueue.delivery(for: manager).reports
         let result = try #require(observations.first { $0.name == "runner.listenerExit" })
         #expect(result.source == .vm && result.operation == job.id)
         #expect(result.details["guestStatus"] == report.exitStatus.map(String.init))
+        if report.exitStatus == 0 {
+            #expect(result.reason == "workerNotObserved")
+            #expect(observations.contains { $0.name == "runner.cleanup" && $0.outcome == "failed" })
+        }
         if report.lostGuestReport == true { #expect(result.reason == "guestStatusMissing") }
         else if report.error != nil { #expect(result.reason == "startupFailed") }
         if report.exitStatus == nil && report.error == nil { #expect(result.outcome == "unknown") }
