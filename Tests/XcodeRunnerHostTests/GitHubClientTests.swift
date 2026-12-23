@@ -73,6 +73,33 @@ async throws -> (GitHubJobDispatch.Intake, GitHubTestTransport) {
 }
 
 struct GitHubClientTests {
+    @Test func distributionChecksTheProtectedBranchAndEnabledWorkflowsWithoutDispatching() async throws {
+        let repo = GitHubRepository(id: 17, fullName: "owner/App", isPrivate: true, visibility: "private")
+        let branch = GitHubTestTransport.Reply(path: "/repositories/17", body: #"{"default_branch":"stable"}"#)
+        let protection = GitHubTestTransport.Reply(path: "/repositories/17/branches/stable", body: #"{"protected":true}"#)
+        let transport = GitHubTestTransport([
+            branch, protection,
+            .init(path: "/repositories/17/actions/workflows/release.yml", body: #"{"path":".github/workflows/release.yml","state":"active"}"#),
+            branch, protection,
+            .init(path: "/repositories/17/actions/workflows/testflight-read.yml", body: #"{"path":".github/workflows/testflight-read.yml","state":"active"}"#),
+            .init(path: "/repositories/17/actions/workflows/ios.yaml", body: #"{"path":".github/workflows/ios.yaml","state":"disabled_manually"}"#),
+            branch, .init(path: "/repositories/17/branches/stable", body: #"{"protected":false}"#),
+            branch, protection,
+            .init(path: "/repositories/17/actions/workflows/ios.yaml", body: "{}", status: 401)
+        ])
+        let client = await transport.client
+        #expect(try await client.checkWorkflows(repository: repo, files: ["release.yml"], branch: nil, accessToken: "token") == "stable")
+        for files in [["testflight-read.yml", "ios.yaml"], ["release.yml"]] {
+            await #expect(throws: HostSettingsError.self) {
+                try await client.checkWorkflows(repository: repo, files: files, branch: "stable", accessToken: "token")
+            }
+        }
+        await #expect(throws: GitHubError.self) {
+            try await client.checkWorkflows(repository: repo, files: ["ios.yaml"], branch: "stable", accessToken: "token")
+        }
+        #expect(await transport.requests.allSatisfy { $0.httpMethod == "GET" })
+    }
+
     @Test func compilerContributionsBelongToTheAuthenticatedMac() {
         let id = UUID()
         let job = CompilerJobID(run: 8, runner: 11, name: PublicRunnerStatus.listenerName(pairing: id, slot: 2))

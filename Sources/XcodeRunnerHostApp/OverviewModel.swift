@@ -275,6 +275,7 @@ final class OverviewModel: PaneSaving {
 
     var environmentMessages: [String] {
         if let current = selectedRepositoryEnvironment {
+            guard current.section == .entries else { return [] }
             return [current.actions ? current.scopeError : nil, current.entries?.error].compactMap { $0 }
         }
         guard case .shared = selectedEnvironment, let jobOptionsError else { return [] }

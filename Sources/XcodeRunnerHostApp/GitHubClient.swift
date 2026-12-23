@@ -408,6 +408,35 @@ struct GitHubClient: Sendable {
         return repo.default_branch
     }
 
+    func checkWorkflows(repository: GitHubRepository, files: [String], branch expected: String?, accessToken: String) async throws -> String {
+        struct Workflow: Decodable { let path, state: String }
+        struct Branch: Decodable { let protected: Bool }
+        let root = "repositories/\(repository.id)"
+        let fresh = URLRequest.CachePolicy.reloadIgnoringLocalAndRemoteCacheData
+        let branch = try await workflowBranch(repository: repository.id, accessToken: accessToken)
+        if let expected, !branch.utf8.elementsEqual(expected.utf8) {
+            throw HostSettingsError("The default branch is now \(branch). Review the workflow permissions again.")
+        }
+        let info: Branch = try await api(path: "\(root)/branches/\(branch)", accessToken: accessToken, cachePolicy: fresh)
+        guard info.protected else { throw HostSettingsError("Protect the default branch (\(branch)) on GitHub.") }
+        for file in files {
+            guard !file.contains("/"), file.hasSuffix(".yml") || file.hasSuffix(".yaml") else {
+                throw HostSettingsError("Specify a workflow filename.")
+            }
+            let workflow: Workflow
+            do {
+                workflow = try await api(path: "\(root)/actions/workflows/\(file)", accessToken: accessToken, cachePolicy: fresh)
+            } catch {
+                if case GitHubError.response(401, _) = error { throw error }
+                throw HostSettingsError("Could not check .github/workflows/\(file). \(error.localizedDescription)")
+            }
+            guard workflow.path.utf8.elementsEqual(".github/workflows/\(file)".utf8), workflow.state == "active" else {
+                throw HostSettingsError("Enable .github/workflows/\(file) on GitHub.")
+            }
+        }
+        return branch
+    }
+
     func dispatch(_ grant: KeyGrant, owner: Int, requestID: UUID, accessToken: String) async throws -> AuthorizationRun {
         struct Repository: Decodable {
             struct Owner: Decodable { let id: Int }

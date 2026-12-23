@@ -88,9 +88,113 @@ package struct KeyGrant: Codable, Equatable, Identifiable, Sendable {
             && team == target.teamID && bundle == target.bundleID && source?.utf8.elementsEqual(target.branch.utf8) == true
     }
 
-    func sameJob(as other: Self) -> Bool {
+    package func sameJob(as other: Self) -> Bool {
         repository == other.repository && user?.id == other.user?.id && workflow.utf8.elementsEqual(other.workflow.utf8)
             && environment.utf8.elementsEqual(other.environment.utf8) && branch.utf8.elementsEqual(other.branch.utf8)
+    }
+}
+
+/// Bind the change to the repository, account and key revisions shown at review.
+package struct DistributionAccess: Codable, Sendable, Identifiable {
+    package var id: Int { repository.id }
+    package enum Selection: Codable, Sendable {
+        case existing(id: UUID, revision: UUID)
+        case register(name: String, material: ReleaseKeyRequest.Material)
+    }
+
+    package enum Destination: Codable, Sendable {
+        case release(identity: Selection, api: Selection)
+        case testFlight(SigningEnvironment, branch: String, identityRevision: UUID, apiRevision: UUID)
+    }
+
+    package let repository: GitHubRepository
+    package let account: SigningUser
+    package let destination: Destination
+
+    package init(repository: GitHubRepository, account: SigningUser, destination: Destination) {
+        self.repository = repository
+        self.account = account
+        self.destination = destination
+    }
+
+    package func references(_ id: UUID) -> Bool {
+        switch destination {
+        case .release(let identity, let api):
+            return [identity, api].contains {
+                if case .existing(let key, _) = $0 { return key == id }
+                return false
+            }
+        case .testFlight(let target, _, _, _):
+            return target.distributionIdentity == id || target.apiKey == id
+        }
+    }
+
+    package func grants(team: String?, keys: [ReleaseKey]) throws -> [KeyGrant] {
+        switch destination {
+        case .release:
+            return [KeyGrant.Operation.sign, .notarize].map {
+                var grant = KeyGrant($0, repository: repository)
+                grant.team = team
+                grant.user = account
+                return grant
+            }
+        case .testFlight(let target, let branch, _, _):
+            let read = KeyAccess.testFlight(target, upload: false, repository: repository, actor: account.id,
+                                            keys: keys, workflowBranch: branch)?.grant
+            var upload = KeyAccess.testFlight(target, upload: true, repository: repository, actor: account.id,
+                                              keys: keys, workflowBranch: branch)?.grant
+            if upload == nil {
+                let partial = [KeyGrant.Operation.export, .upload].flatMap {
+                    KeyAccess.permissions($0, for: target, repository: repository, actor: account.id,
+                                          keys: keys, workflowBranch: branch)
+                }
+                if let first = partial.first {
+                    guard partial.allSatisfy({ $0.grant.sameJob(as: first.grant) }) else {
+                        throw HostSettingsError("Several TestFlight jobs have partial access. Use Custom Permission in Coordinator Keychain to complete the intended signing and upload pair.")
+                    }
+                    upload = first.grant
+                }
+            }
+            return [KeyGrant.Operation.read, .export, .upload].map {
+                var grant = KeyGrant($0, repository: repository, target: target)
+                grant.branch = branch
+                grant.user = account
+                if let current = $0 == .read ? read : upload {
+                    grant.workflow = current.workflow
+                    grant.environment = current.environment
+                }
+                return grant
+            }
+        }
+    }
+}
+
+extension ReleaseKey {
+    package func matches(_ target: SigningEnvironment) -> Bool {
+        switch kind {
+        case .distribution(let fingerprint):
+            return id == target.distributionIdentity && fingerprint == target.fingerprint
+        case .notarization(let keyID, let issuer):
+            return id == target.apiKey && keyID == target.keyID && issuer == UUID(uuidString: target.issuerID)
+        default: return false
+        }
+    }
+
+    package func releasePermissions(with identity: ReleaseKey, team: String) -> [KeyGrant] {
+        permissions.filter { grant in
+            grant.operation == .notarize && grant.team == team && grant.user != nil &&
+                identity.permissions.contains {
+                    $0.operation == .sign && $0.team == team && $0.sameJob(as: grant)
+                }
+        }
+    }
+
+    package func permits(_ grant: KeyGrant) -> Bool {
+        permissions.contains {
+            $0.operation == grant.operation && $0.sameJob(as: grant) && $0.team == grant.team &&
+            $0.app == grant.app && $0.bundle == grant.bundle &&
+            $0.source.map { Array($0.utf8) } == grant.source.map { Array($0.utf8) }
+        }
     }
 }
 
@@ -114,11 +218,9 @@ package struct KeyAccess: Equatable, Sendable {
         guard let actor, let key = keys.first(where: {
             $0.id == (operation == .export ? environment.distributionIdentity : environment.apiKey)
         }) else { return [] }
+        guard key.matches(environment) else { return [] }
         switch (operation, key.kind) {
-        case (.read, .notarization(let id, let issuer)), (.upload, .notarization(let id, let issuer)):
-            guard id == environment.keyID, issuer == UUID(uuidString: environment.issuerID) else { return [] }
-        case (.export, .distribution(let fingerprint)):
-            guard fingerprint == environment.fingerprint else { return [] }
+        case (.read, .notarization), (.upload, .notarization), (.export, .distribution): break
         default: return []
         }
         return key.permissions.compactMap { grant in
@@ -245,7 +347,7 @@ extension ReleaseKeychain {
         try store.remove()
     }
 
-    private static func selected(_ env: SigningEnvironment, in entries: [Entry], signing: Bool) throws -> [Entry] {
+    static func selected(_ env: SigningEnvironment, in entries: [Entry], signing: Bool) throws -> [Entry] {
         guard let api = entries.first(where: { $0.key.id == env.apiKey }),
               case .notarization(let id, let issuer) = api.key.kind, id == env.keyID,
               issuer == UUID(uuidString: env.issuerID), api.privateKey != nil else {

@@ -14,8 +14,10 @@ extension RepositoryKeyKind {
 final class RepositoryEnvironmentModel {
     let repository: GitHubRepository
     let login: String
-    enum Section { case entries, signing, testFlight }
-    var section = Section.entries
+    enum Section { case distribution, entries, testFlight }
+    var section = Section.distribution
+    var preferredKey: UUID?
+
     var signing: SigningModel?
     var github = false
     var kind = RepositoryKeyKind.secret
@@ -33,7 +35,16 @@ final class RepositoryEnvironmentModel {
 
     var actions: Bool { github || !repository.allowsNativeRunner }
 
+    func takePreferredKey() -> UUID? {
+        defer { preferredKey = nil }
+        return preferredKey
+    }
+
     func update(using model: OverviewModel, refresh: Bool = false) {
+        guard section == .entries else {
+            if active { stop() }
+            return
+        }
         let scope = actions ? environment : nil
         if refresh || !active || actions != (entries?.github != nil) {
             scopes.stop()
@@ -74,13 +85,17 @@ struct RepositoryEnvironmentView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            Picker("Settings", selection: $environment.section) {
-                Text("Secrets & Variables").tag(RepositoryEnvironmentModel.Section.entries)
-                Text("Code Signing").tag(RepositoryEnvironmentModel.Section.signing)
-                if repository.allowsNativeRunner {
-                    Text("TestFlight").tag(RepositoryEnvironmentModel.Section.testFlight)
-                }
-            }.labelsHidden().pickerStyle(.segmented).padding()
+            if environment.section == .testFlight {
+                HStack {
+                    Button("App Distribution", systemImage: "chevron.backward") { environment.section = .distribution }
+                    Spacer()
+                }.padding()
+            } else {
+                Picker("Settings", selection: $environment.section) {
+                    Text("App Distribution").tag(RepositoryEnvironmentModel.Section.distribution)
+                    Text("Secrets & Variables").tag(RepositoryEnvironmentModel.Section.entries)
+                }.labelsHidden().pickerStyle(.segmented).padding()
+            }
             Divider()
             switch environment.section {
             case .entries:
@@ -98,41 +113,302 @@ struct RepositoryEnvironmentView: View {
                             }
                         }
                 }
-            case .signing:
-                Form {
-                    Section("Automatic Signing") {
-                        Label("GitHub OIDC Required", systemImage: "lock.fill")
-                        Text("Choose a team’s API key to set its Developer ID identity and review permissions for release.yml.")
-                        ForEach(model.keychain.keys) { api in
-                            if case .notarization = api.kind {
-                                let identity = model.keychain.keys.first { $0.id == api.signing?.identity }
-                                let allowed = api.permissions.contains { permission in
-                                    permission.operation == .notarize && permission.repository == repository &&
-                                    permission.team == api.signing?.teamID && identity?.permissions.contains {
-                                        $0.operation == .sign && $0.repository == repository && $0.team == permission.team &&
-                                        $0.user?.id == permission.user?.id
-                                    } == true
-                                }
-                                Button { model.selectedEnvironment = .releaseKey(api.id) } label: {
-                                    LabeledContent(api.name, value: allowed ? "Configured" : "Needs Setup")
-                                }
-                                if let identity {
-                                    Button(identity.name) { model.selectedEnvironment = .releaseKey(identity.id) }
-                                }
-                            }
-                        }
-                        Button("Add Key…") { model.keychain.editor = ReleaseKeyEditorDraft() }
-                            .disabled(!model.keychain.canEdit)
-                    }
-                    if let issue = model.keychain.issue { ErrorText(issue) }
-                }.formStyle(.grouped)
+            case .distribution:
+                RepositoryDistributionView(model: model, environment: environment)
             case .testFlight:
                 if let signing = environment.signing {
-                    RepositorySigningView(model: model, repository: repository, signing: signing)
+                    RepositorySigningView(model: model, repository: repository, signing: signing, environment: environment)
                 } else { ProgressView() }
             }
         }.onChange(of: environment.section, initial: true) {
             if environment.section == .testFlight { environment.signing = SigningModel(model) }
+        }
+    }
+}
+
+private struct RepositoryDistributionView: View {
+    let model: OverviewModel
+    let environment: RepositoryEnvironmentModel
+    @State private var setup = false
+
+    private var repository: GitHubRepository { environment.repository }
+    private var keys: [ReleaseKey] { model.keychain.keys }
+    private var preferred: ReleaseKey? { keys.first { $0.id == environment.preferredKey } }
+    private var offersTestFlight: Bool {
+        if case .developerID = preferred?.kind { return false }
+        return repository.allowsNativeRunner
+    }
+
+    var body: some View {
+        Form {
+            if let preferred {
+                LabeledContent(preferred.name) {
+                    Button("Clear Selection") { environment.preferredKey = nil }
+                }
+            }
+            Section("How do you want to distribute this app?") {
+                if case .distribution = preferred?.kind {
+                    Text("Apple Distribution is used for TestFlight.")
+                } else {
+                    LabeledContent {
+                        Button("Set Up…") { setup = true }
+                            .disabled(!model.coordinator.canAdminister || !model.keychain.canEdit)
+                    } label: {
+                        Label("Distribute a Mac App Directly", systemImage: "globe")
+                        Text("Sign and notarize the app for downloads outside the Mac App Store.")
+                    }
+                }
+                if offersTestFlight {
+                    LabeledContent {
+                        Button(model.keychain.environments.contains { $0.id == repository.id } ? "View Settings…" : "Set Up…") {
+                            environment.section = .testFlight
+                        }
+                    } label: {
+                        Label("Distribute with TestFlight", systemImage: "paperplane")
+                        Text("Sign an iOS build and upload it to App Store Connect for testing.")
+                    }
+                }
+            }
+            if !model.coordinator.canAdminister {
+                Text("This Mac has Developer access. An Admin can configure distribution.")
+            } else if let issue = model.keychain.issue {
+                ErrorText(issue)
+                Button("Retry") { Task { await model.keychain.refresh(model.coordinator) } }
+            } else if !model.keychain.loaded {
+                ProgressView("Loading signing keys…")
+            } else {
+                ForEach(keys) { api in
+                    if let signing = api.signing,
+                       let identity = keys.first(where: { $0.id == signing.identity }) {
+                        ReleasePermissionsSection(repository: repository, api: api, identity: identity, team: signing.teamID)
+                    }
+                }
+                Section("GitHub Actions") {
+                    WorkflowCheck(coordinator: model.coordinator, repository: repository,
+                                  files: [KeyGrant(.sign, repository: repository).workflow], branch: nil)
+                }
+            }
+        }
+        .formStyle(.grouped)
+        .sheet(isPresented: $setup, onDismiss: { environment.preferredKey = nil }) {
+            ReleaseSetup(model: model, repository: repository, keys: keys, preferred: preferred)
+        }
+        .onChange(of: model.coordinator.canAdminister) { if !model.coordinator.canAdminister { setup = false } }
+    }
+}
+
+private struct ReleasePermissionsSection: View {
+    let repository: GitHubRepository
+    let api: ReleaseKey
+    let identity: ReleaseKey
+    let team: String
+
+    var body: some View {
+        let sign = identity.permissions.filter { $0.operation == .sign && $0.repository == repository && $0.team == team }
+        let notarize = api.permissions.filter { $0.operation == .notarize && $0.repository == repository && $0.team == team }
+        if !sign.isEmpty || !notarize.isEmpty {
+            Section("Direct Distribution · \(team)") {
+                LabeledContent("Signing", value: identity.name)
+                LabeledContent("Notarization", value: api.name)
+                ForEach(sign) { grant in
+                    if let user = grant.user {
+                        let both = notarize.contains { $0.sameJob(as: grant) }
+                        LabeledContent("@\(user.login)", value: both ? "Signing and notarization allowed" : "Needs notarization permission")
+                    }
+                }
+                ForEach(notarize) { grant in
+                    if let user = grant.user, !sign.contains(where: { $0.sameJob(as: grant) }) {
+                        LabeledContent("@\(user.login)", value: "Needs signing permission")
+                    }
+                }
+            }
+        }
+    }
+}
+
+private struct ReleaseSelection: Identifiable {
+    let id: UUID
+    let name: String
+    let selection: DistributionAccess.Selection
+    let registered: ReleaseKey?
+    let team: String?
+
+    init(_ key: ReleaseKey) {
+        id = key.id
+        name = key.name
+        selection = .existing(id: id, revision: key.revision)
+        registered = key
+        team = if case .developerID(let certificate) = key.kind { certificate.teamID } else { nil }
+    }
+
+    init(name: String, material: ReleaseKeyRequest.Material, team: String?) {
+        id = UUID()
+        self.name = name
+        self.team = team
+        selection = .register(name: name, material: material)
+        registered = nil
+    }
+}
+
+private struct ReleaseSetup: View {
+    let model: OverviewModel
+    let repository: GitHubRepository
+    @State private var useConnectedAccount = true
+    @State private var login = ""
+    let keys: [ReleaseKey]
+    let preferred: ReleaseKey?
+    @State private var identity: ReleaseSelection?
+    @State private var api: ReleaseSelection?
+    @State private var accountStep = false
+    @State private var review: DistributionAccess?
+    @State private var loading = false
+    @State private var issue: String?
+    @Environment(\.dismiss) private var dismiss
+
+    private var identities: [ReleaseKey] { keys.filter { if case .developerID = $0.kind { true } else { false } } }
+    private var apis: [ReleaseKey] { keys.filter { if case .notarization = $0.kind { true } else { false } } }
+    private var team: String? { identity?.team }
+    private var conflictingIdentity: Bool {
+        guard let pinned = api?.registered?.signing?.identity, let identity else { return false }
+        return pinned != identity.id
+    }
+
+    var body: some View {
+        VStack(alignment: .leading) {
+            Text("Distribute a Mac App Directly").font(.title2.bold())
+            Text(repository.fullName).foregroundStyle(.secondary)
+            Form {
+                if let review {
+                    DistributionReview(access: review, team: team, identity: identity?.registered, api: api?.registered,
+                                       identityName: identity?.name, apiName: api?.name)
+                } else if accountStep {
+                    Section("Who can run this release?") {
+                        Picker("GitHub account", selection: $useConnectedAccount) {
+                            Text("Coordinator’s connected account").tag(true)
+                            Text("Another account").tag(false)
+                        }
+                        if !useConnectedAccount {
+                            TextField("GitHub username", text: $login, prompt: Text("username"))
+                        }
+                        Text("Choose a personal account. GitHub verifies who started the workflow and who reruns it.")
+                    }
+                    Section("Release") {
+                        LabeledContent("Sign with", value: identity?.name ?? "")
+                        LabeledContent("Notarize with", value: api?.name ?? "")
+                    }
+                } else {
+                    ReleaseSelectionView(model: model, signing: true, keys: identities, selection: $identity)
+                    ReleaseSelectionView(model: model, signing: false, keys: apis, selection: $api)
+                    if let team { LabeledContent("Team ID", value: team) }
+                    if conflictingIdentity {
+                        ErrorText("This API key uses a different Developer ID. Choose the matching identity or change Automatic Signing in Coordinator Keychain.")
+                    } else {
+                        Text("Use a certificate and API key from the same team. New keys are registered only after you confirm.")
+                    }
+                }
+            }.formStyle(.grouped)
+            if let issue { ErrorText(issue) }
+            HStack {
+                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+                Spacer()
+                if loading || model.keychain.saving { ProgressView().controlSize(.small) }
+                if accountStep {
+                    Button("Back") {
+                        issue = nil
+                        if review != nil { review = nil } else { accountStep = false }
+                    }
+                }
+                if let review {
+                    Button("Allow Distribution") { save(review) }.keyboardShortcut(.defaultAction)
+                } else if accountStep {
+                    Button("Review Permissions") { prepare() }.keyboardShortcut(.defaultAction)
+                        .disabled(!useConnectedAccount && login.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                } else {
+                    Button("Choose Account") { accountStep = true }.keyboardShortcut(.defaultAction)
+                        .disabled(identity == nil || api == nil || conflictingIdentity)
+                }
+            }
+        }
+        .padding().frame(width: 540, height: 476)
+        .disabled(loading || model.keychain.saving || !model.coordinator.canAdminister)
+        .interactiveDismissDisabled(loading || model.keychain.saving)
+        .onAppear {
+            guard api == nil, identity == nil else { return }
+            let preferredAPI = apis.first { $0.id == preferred?.id }
+            let preferredIdentity = identities.first { $0.id == preferred?.id }
+            let pinned = apis.first { $0.signing?.identity != nil && $0.signing?.identity == preferredIdentity?.id }
+            let onlyAPI = apis.count == 1 && (preferredIdentity == nil || apis.first?.signing == nil) ? apis.first : nil
+            api = (preferredAPI ?? pinned ?? onlyAPI).map(ReleaseSelection.init)
+            identity = (preferredIdentity ?? (identities.count == 1 ? identities.first : nil)).map(ReleaseSelection.init)
+        }
+        .onChange(of: api?.id) {
+            if identity == nil, let id = api?.registered?.signing?.identity, let pinned = identities.first(where: { $0.id == id }) {
+                identity = ReleaseSelection(pinned)
+            }
+        }
+    }
+
+    private func prepare() {
+        guard let identity, let api else { return }
+        loading = true
+        issue = nil
+        Task {
+            defer { loading = false }
+            do {
+                let report = try await model.coordinator.releaseKeys(useConnectedAccount ? .connectedAccount : .lookupAccount(login))
+                guard let account = report.account else { throw HostSettingsError("Could not verify the GitHub account.") }
+                review = DistributionAccess(repository: repository, account: account,
+                                            destination: .release(identity: identity.selection, api: api.selection))
+            } catch { issue = error.localizedDescription }
+        }
+    }
+
+    private func save(_ access: DistributionAccess) {
+        issue = nil
+        loading = true
+        Task {
+            defer { loading = false }
+            do {
+                try await model.keychain.save(.allowDistribution(access), using: model)
+                dismiss()
+            } catch { issue = error.localizedDescription }
+        }
+    }
+}
+
+private struct ReleaseSelectionView: View {
+    let model: OverviewModel
+    let signing: Bool
+    let keys: [ReleaseKey]
+    @Binding var selection: ReleaseSelection?
+    @State private var editor: ReleaseKeyEditorDraft?
+
+    var body: some View {
+        Section(signing ? "Sign the App" : "Notarize with Apple") {
+            if !keys.isEmpty {
+                Picker(signing ? "Developer ID Application" : "App Store Connect API Key", selection: Binding(
+                    get: { selection?.id },
+                    set: { id in selection = keys.first { $0.id == id }.map(ReleaseSelection.init) }
+                )) {
+                    Text("Choose…").tag(UUID?.none)
+                    ForEach(keys) { key in Text(key.name).tag(Optional(key.id)) }
+                    if let selection, selection.registered == nil {
+                        Text("\(selection.name) · New").tag(Optional(selection.id))
+                    }
+                }
+            } else if let selection {
+                LabeledContent("Selected", value: selection.name)
+            }
+            Button(signing ? "Add Developer ID Application…" : "Add App Store Connect API Key…") {
+                var draft = ReleaseKeyEditorDraft()
+                draft.source = signing ? .installed : .notarization
+                editor = draft
+            }
+        }
+        .sheet(item: $editor) { draft in
+            ReleaseKeyEditor(model: model, draft: draft) { name, material, team in
+                selection = ReleaseSelection(name: name, material: material, team: team)
+            }
         }
     }
 }
@@ -361,12 +637,14 @@ private struct RepositorySigningView: View {
     let model: OverviewModel
     let repository: GitHubRepository
     let signing: SigningModel
+    let environment: RepositoryEnvironmentModel
     var body: some View {
         VStack(alignment: .leading) {
             if let error = signing.error { ErrorText(error) }
             else if model.localCoordinator != nil || signing.remote != nil {
                 SigningView(repository: repository, settings: model.localCoordinator,
-                            remote: signing.remote?.environments.first { $0.id == repository.id }, coordinator: model.coordinator) { request in
+                            remote: signing.remote?.environments.first { $0.id == repository.id }, coordinator: model.coordinator,
+                            takePreferredKey: environment.takePreferredKey) { request in
                     signing.remote = try await model.coordinator.distribution(request)
                 }
             }

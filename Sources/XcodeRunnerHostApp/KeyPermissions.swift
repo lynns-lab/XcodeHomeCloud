@@ -10,6 +10,11 @@ struct KeyPermissions: View {
     @State private var testedRevision: UUID?
     @State private var testedFingerprint: String?
 
+    private var requiresPrivateRepository: Bool {
+        if case .distribution = key.kind { return true }
+        return false
+    }
+
     private var configurations: [SigningEnvironment] {
         model.keychain.environments.filter { $0.apiKey == key.id || $0.distributionIdentity == key.id }
     }
@@ -40,7 +45,20 @@ struct KeyPermissions: View {
                     }
                 }
             }
-            Button("Add Permission…") { adding = true }
+            if key.kind != .shared {
+                Menu("Set Up in Repository") {
+                    ForEach(model.environmentRepositories) { repo in
+                        Button(repo.fullName) {
+                            model.selectedEnvironment = .repository(repo.id)
+                            model.updateEnvironment(visible: true)
+                            guard let environment = model.selectedRepositoryEnvironment else { return }
+                            environment.section = .distribution
+                            environment.preferredKey = key.id
+                        }.disabled(!repo.allowsNativeRunner && requiresPrivateRepository)
+                    }
+                }.disabled(model.environmentRepositories.isEmpty)
+            }
+            Button(key.kind == .shared ? "Add Permission…" : "Custom Permission…") { adding = true }
                 .disabled(model.environmentRepositories.isEmpty)
                 .sheet(isPresented: $adding) { GrantEditor(model: model, key: key) }
             if case .developerID = key.kind {
@@ -127,16 +145,18 @@ private struct GrantEditor: View {
 
     var body: some View {
         VStack(alignment: .leading) {
-            Text("Add Permission").font(.title2.bold())
+            Text(key.kind == .shared ? "Add Permission" : "Custom Permission").font(.title2.bold())
             Text(key.name).foregroundStyle(.secondary)
             Form {
                 Picker("Repository", selection: $repositoryID) {
                     Text("Choose…").tag(Int?.none)
                     ForEach(model.environmentRepositories) { Text($0.fullName).tag(Optional($0.id)) }
                 }
-                Picker("Operation", selection: $operation) {
-                    Text("Choose…").tag(KeyGrant.Operation?.none)
-                    ForEach(operations, id: \.self) { Text($0.rawValue).tag(Optional($0)) }
+                if repo != nil {
+                    Picker("Operation", selection: $operation) {
+                        Text("Choose…").tag(KeyGrant.Operation?.none)
+                        ForEach(operations, id: \.self) { Text($0.rawValue).tag(Optional($0)) }
+                    }
                 }
                 if testFlight {
                     if let target {
@@ -147,7 +167,7 @@ private struct GrantEditor: View {
                 if key.kind == .shared { TextField("Secret name in job", text: $alias) }
                 if operation == .privateRun {
                     Label("Private runs receive this value without GitHub OIDC.", systemImage: "exclamationmark.triangle")
-                } else {
+                } else if operation != nil {
                     TextField("GitHub username", text: $login)
                     TextField("Workflow", text: $workflow).disabled(release)
                     TextField("Environment", text: $environment).disabled(release)
@@ -185,7 +205,8 @@ private struct GrantEditor: View {
         }
         .padding().frame(width: 480, height: 470).disabled(model.keychain.saving)
         .onChange(of: repositoryID) {
-            if !operations.contains(where: { $0 == operation }) { operation = operations.first }
+            operation = operations.count == 1 ? operations.first : nil
+            login = ""
             loadDefaults()
         }
         .onChange(of: operation) { loadDefaults() }

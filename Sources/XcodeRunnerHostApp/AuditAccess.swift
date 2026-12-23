@@ -156,7 +156,9 @@ extension PairedMacs {
 extension ReleaseKeyRequest {
     func auditFields() -> (event: String, key: UUID?, repository: Int?, fields: [String: String])? {
         switch self {
-        case .list, .workflowBranch, .identities: nil
+        case .list, .workflowBranch, .identities, .lookupAccount, .connectedAccount, .checkWorkflows: nil
+        case .allowDistribution(let access):
+            ("keys.allowDistribution", nil, access.repository.id, ["userID": String(access.account.id)])
         case .pin(let key, _, let identity): ("keys.selectIdentity", key, nil, ["identity": identity.uuidString])
         case .test(let key, _, let grant): ("keys.test", key, grant?.repository.id, ["grant": grant?.id.uuidString ?? "local"])
         case .localTest(let key, _, let allow): ("keys.allowLocalTest", key, nil, ["allow": String(allow)])
@@ -175,7 +177,38 @@ extension ReleaseKeyRequest {
     }
 }
 
+extension KeyGrant {
+    var auditFields: [String: String] {
+        var fields = ["grant": id.uuidString, "operation": operation.rawValue, "workflow": workflow,
+                      "environment": environment, "branch": branch, "repositoryID": String(repository.id)]
+        fields["userID"] = user.map { String($0.id) }
+        return fields
+    }
+}
+
 extension ReleaseKey {
+    func restoredPermissionDetails(previous: [ReleaseKey]) -> [[String: String]] {
+        guard let signing, let api = previous.first(where: { $0.id == id }), api.signing == nil,
+              let identity = previous.first(where: { $0.id == signing.identity }) else { return [] }
+        return api.releasePermissions(with: identity, team: signing.teamID).map { grant in
+            var fields = grant.auditFields
+            fields["teamID"] = signing.teamID
+            fields["api"] = id.uuidString
+            fields["identity"] = identity.id.uuidString
+            return fields
+        }
+    }
+
+    func addedPermissionDetails(since previous: ReleaseKey?) -> [[String: String]] {
+        permissions.compactMap { grant in
+            guard previous?.permissions.contains(grant) != true else { return nil }
+            var details = grant.auditFields
+            details["keyID"] = id.uuidString
+            details["revision"] = revision.uuidString
+            return details
+        }
+    }
+
     var auditFields: [String: String] {
         var fields = ["keyID": id.uuidString, "revision": revision.uuidString,
                       "repositories": Set(permissions.map { String($0.repository.id) }).sorted().joined(separator: ","),

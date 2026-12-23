@@ -1466,6 +1466,16 @@ extension GitHubHostSettings {
         }
     }
 
+    func checkWorkflows(repository: GitHubRepository, files: [String], branch: String?) async throws -> String {
+        guard try signingRepository(repository.id, publicVM: !repository.allowsNativeRunner) == repository else {
+            throw GitHubError.authenticationChanged
+        }
+        let scope: RepositoryScope = repository.allowsNativeRunner ? .privateRunners : .publicRunners
+        return try await authorize(repository.id, scope: scope, accepting: false) { token in
+            try await client.checkWorkflows(repository: repository, files: files, branch: branch, accessToken: token)
+        }
+    }
+
     func dispatch(_ grant: KeyGrant, requestID: UUID) async throws -> GitHubClient.AuthorizationRun {
         let repo = grant.repository
         guard grant.user?.id == account?.id, let owner = appAccess.repositoryOwnerIDs[repo.id],
@@ -1502,6 +1512,12 @@ extension GitHubHostSettings {
         }
         guard try signingRepository(repository.id, publicVM: publicVM) == repository,
               appAccess.repositoryOwnerIDs[repository.id] == owner else { throw GitHubError.authenticationChanged }
+    }
+
+    func connectedSigningUser() async throws -> SigningUser {
+        let current = try await authenticated { token in try await client.currentAccount(accessToken: token) }
+        guard account?.id == current.id else { throw GitHubError.authenticationChanged }
+        return SigningUser(id: current.id, login: current.login, type: "User")
     }
 
     func signingUser(_ login: String) async throws -> SigningUser {
