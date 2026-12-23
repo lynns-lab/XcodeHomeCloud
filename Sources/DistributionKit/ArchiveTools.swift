@@ -196,7 +196,7 @@ extension ArchiveTools {
 
     @MainActor
     package func deliver(_ plan: ArchivePlan, archive: URL, digest: String, store: AppStoreConnect,
-                         willSend: @MainActor () async throws -> Void) async throws {
+                         willSend: BeginTransfer) async throws {
         try store.requireUpload(for: plan.environment)
         let copy = root.appending(path: "Archive.zip")
         try await Self.copyArchive(archive, to: copy, expected: digest)
@@ -205,8 +205,7 @@ extension ArchiveTools {
         guard try await store.status(plan) == nil else { throw HostSettingsError("The build is already on App Store Connect.") }
         try await store.authorize()
         try await upload(package, credentials: store.credentials) {
-            try await willSend()
-            try await store.authorize()
+            try await willSend(store.authorize)
         }
     }
 }

@@ -101,6 +101,24 @@ package struct KeyAccess: Equatable, Sendable {
 
     package let keys: [ReleaseKey]
     package let grant: KeyGrant
+    package static func testFlight(_ environment: SigningEnvironment, upload: Bool, repository: GitHubRepository,
+                                   actor: Int?, keys: [ReleaseKey]) -> KeyAccess? {
+        guard let actor, let api = keys.first(where: { $0.id == environment.apiKey }),
+              case .notarization(let id, let issuer) = api.kind, id == environment.keyID,
+              issuer == UUID(uuidString: environment.issuerID) else { return nil }
+        func allows(_ grant: KeyGrant, _ operation: KeyGrant.Operation) -> Bool {
+            grant.operation == operation && grant.matches(environment) && grant.repository == repository && grant.user?.id == actor
+        }
+        for grant in api.permissions where allows(grant, upload ? .upload : .read) {
+            if !upload { return KeyAccess(keys: [api], grant: grant) }
+            guard let identity = keys.first(where: { $0.id == environment.distributionIdentity }),
+                  identity.kind == .distribution(fingerprint: environment.fingerprint),
+                  identity.permissions.contains(where: { allows($0, .export) && grant.sameJob(as: $0) }) else { continue }
+            return KeyAccess(keys: [api, identity], grant: grant)
+        }
+        return nil
+    }
+
     package var policy: AutomaticSigning {
         AutomaticSigning(teamID: grant.team ?? "", users: [grant.user].compactMap { $0 })
     }
@@ -221,27 +239,22 @@ extension ReleaseKeychain {
         if upload, try !distributionIdentities().contains(environment.fingerprint) {
             throw HostSettingsError("The selected Apple Distribution identity is no longer installed.")
         }
-        func allows(_ grant: KeyGrant, _ operation: KeyGrant.Operation) -> Bool {
-            grant.operation == operation && grant.matches(environment) && grant.repository == repository && grant.user?.id == actor
-        }
-        for grant in selected[0].key.permissions where allows(grant, upload ? .upload : .read) {
-            if upload && !selected[1].key.permissions.contains(where: { allows($0, .export) && grant.sameJob(as: $0) }) { continue }
-            return KeyAccess(keys: selected.map(\.key), grant: grant)
-        }
+        if let access = KeyAccess.testFlight(environment, upload: upload, repository: repository,
+                                              actor: actor, keys: selected.map(\.key)) { return access }
         throw HostSettingsError(upload
             ? "Allow Upload to TestFlight and Sign for TestFlight for the same GitHub job and account."
             : "Allow View TestFlight Builds for this app and the connected GitHub account in Apple Services.")
     }
 
     package func shared(_ repository: GitHubRepository, alias: String) throws -> [KeyAccess] {
-        try localKeys().filter { $0.key.kind == .shared }.flatMap { entry in
+        try allEntries().filter { $0.key.kind == .shared }.flatMap { entry in
             entry.key.permissions.filter { $0.operation == .secret && $0.repository == repository && $0.alias == alias }
                 .map { KeyAccess(keys: [entry.key], grant: $0) }
         }
     }
 
     package func value(for access: KeyAccess) throws -> Data {
-        guard access.grant.operation == .secret, let entry = try localKeys().first(where: { [$0.key] == access.keys }),
+        guard access.grant.operation == .secret, let entry = try allEntries().first(where: { [$0.key] == access.keys }),
               entry.key.kind == .shared, entry.key.permissions.contains(access.grant), let value = entry.privateKey else {
             throw HostSettingsError("Shared secret access changed.")
         }
@@ -259,6 +272,10 @@ extension ReleaseKeychain {
                 }
                 result.secrets[name] = value
             }
+        }
+        if result.secrets.count != values.secrets.count {
+            // Do not issue secrets when the administrator cannot revoke them.
+            _ = try registry()
         }
         return result
     }

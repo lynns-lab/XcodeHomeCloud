@@ -86,20 +86,22 @@ extension HostSettingsModel {
             switch request {
             case .access, .addUser, .removeUser:
                 throw HostSettingsError("Update XcodeHomeRunner to manage permissions.")
-            case .test(let id, let revision, let repository):
+            case .test(let id, let revision, let grant):
                 let report = try await releaseKeys.answer(.list) { try checkAccess(); return [] }
                 guard let key = report.keys.first(where: { $0.id == id && $0.revision == revision }) else {
                     throw HostSettingsError("Refresh signing identities.")
                 }
-                if let repository {
-                    guard let actor = github.account?.id, let grant = key.permissions.first(where: {
-                        $0.operation == .test && $0.repository == repository && $0.user?.id == actor
-                    }) else { throw HostSettingsError("Allow Test Signing for the connected account.") }
+                if let grant {
+                    guard let actor = github.account?.id, grant.operation == .test, grant.user?.id == actor,
+                          key.permissions.contains(grant) else {
+                        throw HostSettingsError("Allow Test Signing for the connected account.")
+                    }
                     let job = try await keyJobs.begin(KeyAccess(key: key, test: grant), on: self,
                                                       dashboard: dashboard ?? management.hostID)
                     defer { keyJobs.finish(job, on: self) }
                     tested = try await releaseKeys.testIdentity(key, grant: grant) {
                         try await self.keyJobs.check(job)
+                        guard self.github.account?.id == actor else { throw HostLinkError.rejected }
                         try checkAccess()
                     }
                     job.success = true
@@ -128,6 +130,7 @@ extension HostSettingsModel {
                 guard report.configurationReadError == nil else { return [] }
                 return report.environmentRepositories(in: .privateRunners) + report.environmentRepositories(in: .publicRunners)
             }
+            result.connectedAccountID = github.account?.id
             result.testedIdentity = tested
             result.environments = distribution.ledger.environments
             result.macs = management.availableKeyAdministrators.compactMap { pairing in

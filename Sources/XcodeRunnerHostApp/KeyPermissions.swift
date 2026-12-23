@@ -32,7 +32,7 @@ struct KeyPermissions: View {
                     }
                     Spacer()
                     if grant.operation == .test {
-                        Button("Test Signing") { runTest(grant.repository) }
+                        Button("Test Signing") { runTest(grant) }
                     }
                     Button("Revoke", role: .destructive) {
                         model.keychain.change(.revoke(key.id, key.revision, grant.id), using: model)
@@ -80,11 +80,11 @@ struct KeyPermissions: View {
         }
     }
 
-    private func runTest(_ repository: GitHubRepository?) {
+    private func runTest(_ grant: KeyGrant?) {
         tested = false
         Task {
             do {
-                let report = try await model.keychain.save(.test(key.id, key.revision, repository: repository), using: model)
+                let report = try await model.keychain.save(.test(key.id, key.revision, grant: grant), using: model)
                 tested = report.testedIdentity != nil
             } catch { model.keychain.changeError = error.localizedDescription }
         }

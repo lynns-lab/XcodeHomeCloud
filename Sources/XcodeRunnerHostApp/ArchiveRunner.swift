@@ -216,7 +216,7 @@ struct LocalDistributionService: DistributionService {
         }
     }
 
-    func upload(_ plan: ArchivePlan, file: URL, digest: String, dashboard: UUID, willSend: @MainActor () async throws -> Void) async throws {
+    func upload(_ plan: ArchivePlan, file: URL, digest: String, dashboard: UUID, willSend: BeginTransfer) async throws {
         let developer = try settings.distributionDeveloperDirectory()
         try await authorized(plan.environment, upload: true, dashboard: dashboard) { store in
             try await settings.operations.withArchiveWorkspace { work, lease in

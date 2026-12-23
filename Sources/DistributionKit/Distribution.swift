@@ -257,6 +257,7 @@ package final class DistributionManager {
     @ObservationIgnored private var active: (id: UUID, dashboard: UUID, task: Task<Void, Never>)?
     @ObservationIgnored private var cancelling = false
     @ObservationIgnored private var checking: Set<UUID> = []
+    @ObservationIgnored private var postUpload: [UUID: Task<Void, Never>] = [:]
     @ObservationIgnored private var offers: [UUID: (ArchivePlan, Date)] = [:]
     @ObservationIgnored private var starting: [UUID: (plan: UUID, dashboard: UUID)] = [:]
     private let service: any DistributionService
@@ -683,9 +684,10 @@ package final class DistributionManager {
                 throw HostSettingsError("The archived file changed. Create a new archive.")
             }
             try Task.checkCancellation()
-            try await service.upload(run.plan, file: path, digest: digest, dashboard: active?.dashboard ?? run.operatorID) {
+            try await service.upload(run.plan, file: path, digest: digest, dashboard: active?.dashboard ?? run.operatorID) { authorizeJob in
                 try Task.checkCancellation()
                 try await authorize(env)
+                try await authorizeJob()
                 try Task.checkCancellation()
                 var sending = run
                 sending.stage = .sending
@@ -708,7 +710,13 @@ package final class DistributionManager {
             run.stage = .unknown
         }
         try store(run)
-        await check(run, dashboard: active?.dashboard)
+        let dashboard = active?.dashboard
+        postUpload[run.id] = Task { [run] in
+            defer { postUpload[run.id] = nil }
+            guard !Task.isCancelled, let latest = ledger.runs.first(where: { $0.id == run.id }),
+                  latest.stage.checksApple else { return }
+            await check(latest, dashboard: dashboard)
+        }
     }
 
     func check(_ run: DistributionRun, dashboard: UUID? = nil) async {
@@ -770,6 +778,9 @@ package final class DistributionManager {
     package func shutdown() async {
         active?.task.cancel()
         await active?.task.value
+        let pending = postUpload.values
+        for task in pending { task.cancel() }
+        for task in pending { await task.value }
     }
 
     package func maintain() async {

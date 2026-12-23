@@ -104,7 +104,18 @@ struct ReleaseSigning: Sendable {
                 }
                 try checkJob()
             }
-            @MainActor func authorize() async throws {
+            @MainActor func authorize(renew: Bool = false) async throws {
+                if renew, claims.exp < Date().timeIntervalSince1970 + 30 {
+                    let challenge = "urn:xcodehomecloud:sign:\(UUID().uuidString):\(team):\(digest)"
+                    try await send(SigningFrame(challenge: challenge, bytes: Data()))
+                    guard let response = try await receive().token else {
+                        throw HostSettingsError("Update sign-release.swift to renew GitHub OIDC authorization.")
+                    }
+                    let fresh = try ReleaseClaims.verify(response, audience: challenge, keys: keys, now: Date())
+                    guard fresh.run_id == claims.run_id, fresh.run_attempt == claims.run_attempt,
+                          fresh.sha == claims.sha, fresh.actor_id == claims.actor_id else { throw HostLinkError.rejected }
+                    claims = fresh
+                }
                 audit.reason = "githubAccessNotConfirmed"
                 try await host.github.checkSigningRun(claims, repository: repo, runner: runner, policy: policy,
                                                       verified: audit.verified)
@@ -127,7 +138,7 @@ struct ReleaseSigning: Sendable {
                 try await Self.upload(input, expected: digest, send: send, receive: receive, checkAccess: checkAccess)
                 audit.record("input")
                 audit.stage = "recheck"
-                try await authorize()
+                try await authorize(renew: true)
                 audit.stage = "sign"
                 audit.reason = "signingFailed"
                 // Both the periodic liveness check and stage changes can request an
@@ -138,16 +149,7 @@ struct ReleaseSigning: Sendable {
                     if let pending { return try await pending.value }
                     let pulse = Task {
                         if claims.exp < Date().timeIntervalSince1970 + 30 {
-                            let challenge = "urn:xcodehomecloud:sign:\(UUID().uuidString):\(team):\(digest)"
-                            try await send(SigningFrame(challenge: challenge, bytes: Data()))
-                            guard let response = try await receive().token else {
-                                throw HostSettingsError("Update sign-release.swift to renew GitHub OIDC authorization.")
-                            }
-                            let fresh = try ReleaseClaims.verify(response, audience: challenge, keys: keys, now: Date())
-                            guard fresh.run_id == claims.run_id, fresh.run_attempt == claims.run_attempt,
-                                  fresh.sha == claims.sha, fresh.actor_id == claims.actor_id else { throw HostLinkError.rejected }
-                            claims = fresh
-                            try await authorize()
+                            try await authorize(renew: true)
                         } else {
                             try await send(SigningFrame(bytes: Data()))
                             _ = try await receive()
@@ -176,7 +178,7 @@ struct ReleaseSigning: Sendable {
                     }
                 }
                 audit.stage = "recheck"
-                try await authorize()
+                try await authorize(renew: true)
                 audit.stage = "product"
                 audit.reason = "productTransferFailed"
                 try await Self.download(output.file, send: send, receive: receive, checkAccess: checkAccess)

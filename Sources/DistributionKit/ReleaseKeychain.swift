@@ -190,7 +190,7 @@ package enum ReleaseKeyRequest: Codable, Sendable {
     case revoke(UUID, UUID, UUID)
     case pin(UUID, UUID, identity: UUID)
     case localTest(UUID, UUID, allow: Bool)
-    case test(UUID, UUID, repository: GitHubRepository?)
+    case test(UUID, UUID, grant: KeyGrant?)
     case identities
     case add(name: String, material: Material)
     case edit(id: UUID, revision: UUID, name: String, replacement: Material?)
@@ -210,6 +210,7 @@ package struct ReleaseKeyReport: Codable, Sendable {
     package var macs: [AllowedMac]?
     package var warning: String?
     package var testedIdentity: String?
+    package var connectedAccountID: Int?
 }
 
 /// Serialize the read, revision check and write across all windows and paired Macs.
@@ -305,7 +306,6 @@ package actor ReleaseKeychain {
         var install: ReleaseKeyRequest.Material?
         var prepareTeam: String?
         var certificate: DeveloperIdentity?
-
 
         func index(_ id: UUID, _ revision: UUID) throws -> Int {
             guard let i = entries.firstIndex(where: { $0.key.id == id && $0.key.revision == revision }) else {

@@ -50,12 +50,15 @@ package struct ArchiveFailure: LocalizedError, Codable, Sendable {
     }
 }
 
+/// Check the live job after the repository check and before persisting the transfer boundary.
+package typealias BeginTransfer = @MainActor (_ authorizeJob: @MainActor () async throws -> Void) async throws -> Void
+
 @MainActor
 package protocol DistributionService {
     func latest(_ environment: SigningEnvironment, dashboard: UUID) async throws -> Int
     func build(_ plan: ArchivePlan, to file: URL,
                progress: @escaping @MainActor @Sendable (ArchiveProgress) throws -> Void) async throws -> String
-    func upload(_ plan: ArchivePlan, file: URL, digest: String, dashboard: UUID, willSend: @MainActor () async throws -> Void) async throws
+    func upload(_ plan: ArchivePlan, file: URL, digest: String, dashboard: UUID, willSend: BeginTransfer) async throws
     func statuses(_ plans: [ArchivePlan], dashboard: UUID?) async throws -> [UUID: Result<TestFlightStatus?, any Error>]
 }
 

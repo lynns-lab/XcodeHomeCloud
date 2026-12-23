@@ -56,7 +56,7 @@ struct DistributionTests {
     }
 
     private final class Service: DistributionService {
-        enum Pause { case waiting, building, preparing, sending }
+        enum Pause { case waiting, building, preparing, sending, checking }
         var pause: Pause?
         var paused = false
 
@@ -72,6 +72,7 @@ struct DistributionTests {
         var uploads = 0
         var status: TestFlightStatus?
         var disconnect = false
+        var denyTransfer = false
         var refuse = false
         var observeProgress: (() -> Void)?
         var archive: ((ArchivePlan, URL) async throws -> String)?
@@ -90,10 +91,12 @@ struct DistributionTests {
             return try await ArtifactStore.digest(file)
         }
 
-        func upload(_ plan: ArchivePlan, file: URL, digest: String, dashboard: UUID, willSend: @MainActor () async throws -> Void) async throws {
+        func upload(_ plan: ArchivePlan, file: URL, digest: String, dashboard: UUID, willSend: BeginTransfer) async throws {
             if refuse { throw HostSettingsError("No certificate") }
             try await wait(at: .preparing)
-            try await willSend()
+            try await willSend {
+                if self.denyTransfer { throw HostSettingsError("Job stopped") }
+            }
             uploads += 1
             try await wait(at: .sending)
             if disconnect { throw HostLinkError.timedOut }
@@ -102,6 +105,7 @@ struct DistributionTests {
         var checked: [[UUID]] = []
         func statuses(_ plans: [ArchivePlan], dashboard: UUID?) async throws -> [UUID: Result<TestFlightStatus?, any Error>] {
             checked.append(plans.map(\.id))
+            try await wait(at: .checking)
             return Dictionary(uniqueKeysWithValues: plans.map { ($0.id, .success(status)) })
         }
     }
@@ -976,9 +980,11 @@ struct DistributionTests {
         _ = try await manager.answer(upload, from: uploader, settings: host)
         try await waitUntil { service.paused }
         #expect(host.activities.started == 3 && host.activities.active == 1)
-        service.pause = nil
-        try await waitUntil { manager.ledger.runs.first?.stage == .unknown }
+        service.pause = .checking
+        try await waitUntil { manager.ledger.runs.first?.stage == .unknown && service.paused }
         #expect(host.activities.active == 0)
+        service.pause = nil
+        try await waitUntil { !service.paused }
         let restored = DistributionManager(root: root, service: service, audit: settingsHost.recordDistribution)
         let unknown = try #require(restored.ledger.runs.first)
         #expect(!unknown.canUpload && unknown.stage == .unknown)
@@ -1111,6 +1117,13 @@ struct DistributionTests {
         }
         #expect(manager.ledger.runs.first?.stage == .failed)
         #expect(manager.ledger.runs.first?.message == "Unpaired during export")
+        #expect(service.uploads == 0)
+        var retry = try #require(manager.ledger.runs.first)
+        retry.stage = .preparing
+        service.denyTransfer = true
+        try await manager.execute(retry) { _ in }
+        #expect(manager.ledger.runs.first?.canUpload == true)
+        #expect(manager.ledger.runs.first?.message == "Job stopped")
         #expect(service.uploads == 0)
     }
 
@@ -1279,7 +1292,8 @@ struct DistributionTests {
     @Test func sharedSecretReportsAreWriteOnlyAndPrivateRunsRequireExplicitAccess() async throws {
         let repo = GitHubRepository(id: 1, fullName: "org/app", isPrivate: true, visibility: "private")
         let publicRepo = GitHubRepository(id: 2, fullName: "org/tool", isPrivate: false, visibility: "public")
-        let keys = ReleaseKeychain(store: MemorySecretStore(), localStore: MemorySecretStore())
+        let cloud = MemoryReleaseCloud()
+        let keys = ReleaseKeychain(store: MemorySecretStore(), localStore: MemorySecretStore(), cloud: cloud)
         let report = try await keys.answer(.add(name: "CI", material: .shared("private-test-value"))) { [repo] }
         let key = try #require(report.keys.first)
         #expect(!String(decoding: try JSONEncoder().encode(report), as: UTF8.self).contains("private-test-value"))
@@ -1294,6 +1308,10 @@ struct DistributionTests {
         _ = try await keys.answer(.grant(key.id, key.revision, local, login: "")) { [repo] }
         #expect(try await keys.addingSecrets(to: RepositoryValues(), for: repo).secrets["DEPLOY_TOKEN"] == "private-test-value")
         #expect(try await keys.shared(repo, alias: "DEPLOY_TOKEN").isEmpty)
+        _ = try await keys.configureCloud(.enable, manager: "First") { nil }
+        cloud.installation.withLock { $0 = UUID() }
+        await #expect(throws: HostSettingsError.self) { try await keys.addingSecrets(to: RepositoryValues(), for: repo) }
+        #expect(try await keys.addingSecrets(to: RepositoryValues(), for: publicRepo).secrets.isEmpty)
     }
 
     @Test func releaseKeysShareOneRegistrationAndPreserveGrantsAcrossRotation() async throws {

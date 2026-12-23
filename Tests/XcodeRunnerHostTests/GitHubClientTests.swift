@@ -1771,7 +1771,7 @@ struct GitHubClientTests {
             .init(path: "/repositories/12/actions/runs/8", body: """
             {"id":8,"run_attempt":1,"status":"in_progress","head_sha":"abc","head_repository":{"id":12},
              "actor":{"id":2,"login":"alice","type":"User"},"triggering_actor":{"id":2,"login":"alice","type":"User"},
-             "path":".github/workflows/testflight-read.yml","event":"workflow_dispatch"}
+             "path":".github/workflows/testflight-read.yml@main","event":"workflow_dispatch"}
             """),
             .init(path: "/repositories/12/actions/runs/8/attempts/1/jobs", body: #"{"jobs":[{"runner_id":27,"status":"in_progress"}]}"#)
         ])

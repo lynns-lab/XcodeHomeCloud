@@ -475,7 +475,10 @@ struct GitHubClient: Sendable {
         guard current.id == repository.id, current.owner.id == owner, current.full_name == repository.fullName,
               current.visibility == repository.visibility else { throw denied }
         let run: Run = try await api(path: path, accessToken: accessToken, cachePolicy: fresh)
-        guard run.id == runID, run.run_attempt == attempt, run.status == "in_progress", run.path == workflow,
+        let shortRef = claims.ref.split(separator: "/", maxSplits: 2).last.map(String.init)
+        let paths = [workflow, workflow + "@" + claims.ref] + (shortRef.map { [workflow + "@" + $0] } ?? [])
+        guard run.id == runID, run.run_attempt == attempt, run.status == "in_progress",
+              paths.contains(where: { run.path.utf8.elementsEqual($0.utf8) }),
               run.head_repository?.id == repository.id, run.head_sha == claims.sha, run.event == claims.event_name,
               claims.actor_id == String(run.actor.id) else { throw denied }
         await verified(SigningRun(id: runID, attempt: attempt, sha: run.head_sha, actor: run.actor, triggeringActor: run.triggering_actor))

@@ -112,7 +112,7 @@ extension ReleaseKeyRequest {
         switch self {
         case .list, .identities: nil
         case .pin(let key, _, let identity): ("keys.selectIdentity", key, nil, ["identity": identity.uuidString])
-        case .test(let key, _, let repo): ("keys.test", key, repo?.id, [:])
+        case .test(let key, _, let grant): ("keys.test", key, grant?.repository.id, ["grant": grant?.id.uuidString ?? "local"])
         case .localTest(let key, _, let allow): ("keys.allowLocalTest", key, nil, ["allow": String(allow)])
         case .grant(let key, _, let grant, _):
             ("keys.grant", key, grant.repository.id, ["operation": grant.operation.rawValue, "grant": grant.id.uuidString])

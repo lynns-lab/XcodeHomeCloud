@@ -58,8 +58,8 @@ struct SigningView: View {
                     Label("GitHub OIDC Required", systemImage: "lock.fill")
                     if let registry {
                         ForEach([KeyGrant.Operation.read, .export, .upload], id: \.self) { action in
-                            let key = registry.keys.first { $0.id == (action == .export ? env.distributionIdentity : env.apiKey) }
-                            let ready = key?.permissions.contains { $0.operation == action && $0.matches(env) } == true
+                            let ready = KeyAccess.testFlight(env, upload: action != .read, repository: repository,
+                                                             actor: registry.connectedAccountID, keys: registry.keys) != nil
                             LabeledContent(action.rawValue, value: ready ? "Configured" : "Needs Setup")
                         }
                     }
