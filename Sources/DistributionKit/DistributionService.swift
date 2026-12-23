@@ -1,6 +1,6 @@
 import Foundation
 
-/// The only input that may cross the manager-to-runner link in addition to source bytes.
+/// The only input that may cross the coordinator-to-runner link in addition to source bytes.
 package struct ArchiveJob: Codable, Sendable {
     package let runID: UUID
     let project: String
@@ -55,11 +55,11 @@ package typealias BeginTransfer = @MainActor (_ authorizeJob: @MainActor () asyn
 
 @MainActor
 package protocol DistributionService {
-    func latest(_ environment: SigningEnvironment, dashboard: UUID) async throws -> Int
+    func latest(_ environment: SigningEnvironment, client: UUID) async throws -> Int
     func build(_ plan: ArchivePlan, to file: URL,
                progress: @escaping @MainActor @Sendable (ArchiveProgress) throws -> Void) async throws -> String
-    func upload(_ plan: ArchivePlan, file: URL, digest: String, dashboard: UUID, willSend: BeginTransfer) async throws
-    func statuses(_ plans: [ArchivePlan], dashboard: UUID?) async throws -> [UUID: Result<TestFlightStatus?, any Error>]
+    func upload(_ plan: ArchivePlan, file: URL, digest: String, client: UUID, willSend: BeginTransfer) async throws
+    func statuses(_ plans: [ArchivePlan], client: UUID?) async throws -> [UUID: Result<TestFlightStatus?, any Error>]
 }
 
 
@@ -68,10 +68,10 @@ package protocol DistributionService {
 package protocol DistributionHost: AnyObject {
     var beginActivity: @Sendable () -> () -> Void { get }
     var isRunning: Bool { get }
-    func requireKeyAdministrator(_ dashboard: UUID) throws
+    func requireAdmin(_ client: UUID) throws
     func approvedMacs(_ proposed: [UUID: Data]) throws -> [UUID: Data]
-    func mayRequest(_ env: SigningEnvironment, from dashboard: UUID) -> Bool
-    func authorizesDashboard(_ id: UUID) -> Bool
+    func mayRequest(_ env: SigningEnvironment, from client: UUID) -> Bool
+    func authorizesClient(_ id: UUID) -> Bool
     func hasPrivateRepository(_ id: Int) -> Bool
     func canDistribute(_ environment: SigningEnvironment) -> Bool
     func releaseCommit(_ environment: SigningEnvironment) async throws -> String

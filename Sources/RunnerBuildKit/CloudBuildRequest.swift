@@ -1,6 +1,6 @@
 import Foundation
 
-/// A build or test in a Git checkout on the dashboard.
+/// A build or test in a Git checkout on the paired Mac.
 public struct CloudBuildRequest: Sendable {
     public enum Action: String, Sendable { case build, test }
 
@@ -48,8 +48,8 @@ public struct CloudBuildRequest: Sendable {
     }
 }
 
-/// Arguments understood by the signed dashboard, including the explicit opt-in to a repository environment.
-package enum DashboardCommand {
+/// Arguments understood by the signed client, including the explicit opt-in to a repository environment.
+package enum ClientCommand {
     package static func run(_ command: [String], outputDirectory: URL, repositoryEnvironment: String?, includePaths: [String] = [], submissionID: UUID? = nil) -> [String] {
         var arguments = ["--run-on-host", "--output-directory", outputDirectory.path(percentEncoded: false)]
         if let submissionID { arguments.append("--submission-id=" + submissionID.uuidString) }

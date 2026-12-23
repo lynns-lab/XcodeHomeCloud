@@ -5,7 +5,7 @@ import SecretsManagerKit
 import XcodeRunnerHostProtocol
 import XcodeRunnerHostSupport
 
-/// Keeps the GitHub user token inside the manager and its bundled read-only Git relay.
+/// Keeps the GitHub user token inside the coordinator and its bundled read-only Git relay.
 actor GitHubPackageAccess {
     private let installation: HostInstallation
     private var config: URL { installation.packageGitConfiguration }
@@ -13,7 +13,7 @@ actor GitHubPackageAccess {
     private var requests: Task<Void, Never>?
     private var process: Process?
     var isRunning: Bool { process?.isRunning == true }
-    private var activeManager: UUID?
+    private var activeCoordinator: UUID?
     private var input: FileHandle?
 
     init(installation: HostInstallation, authentication: GitHubAuthentication) {
@@ -21,8 +21,8 @@ actor GitHubPackageAccess {
         self.installation = installation
     }
 
-    func start(manager: UUID? = nil) throws {
-        if isRunning, manager == activeManager { return }
+    func start(coordinator: UUID? = nil) throws {
+        if isRunning, coordinator == activeCoordinator { return }
         stop()
         guard let relay = Bundle.module.url(forResource: "github-package-access", withExtension: "py") else {
             throw CocoaError(.fileNoSuchFile)
@@ -31,9 +31,9 @@ actor GitHubPackageAccess {
         let child = Process()
         child.executableURL = URL(filePath: "/usr/bin/python3")
         child.arguments = ["-I", relay.path, config.path]
-        if let manager {
+        if let coordinator {
             guard let app = Bundle.main.executableURL else { throw CocoaError(.executableNotLoadable) }
-            child.arguments? += [manager.uuidString, app.path(percentEncoded: false)]
+            child.arguments? += [coordinator.uuidString, app.path(percentEncoded: false)]
         }
         child.currentDirectoryURL = URL(filePath: "/")
         child.environment = ["PATH": "/usr/bin:/bin"]
@@ -51,13 +51,13 @@ actor GitHubPackageAccess {
         replies.fileHandleForWriting.closeFile()
         events.fileHandleForWriting.closeFile()
         process = child
-        activeManager = manager
+        activeCoordinator = coordinator
         input = commands.fileHandleForWriting
         requests = Task {
             let reader = events.fileHandleForReading
             defer { reader.closeFile() }
             do {
-                for try await event in reader.bytes.lines where manager == nil && event == "credential" {
+                for try await event in reader.bytes.lines where coordinator == nil && event == "credential" {
                     let token = (try? await authentication.accessToken()) ?? ""
                     guard process === child, !Task.isCancelled else { return }
                     try commands.fileHandleForWriting.write(contentsOf: JSONEncoder().encode(["credential": token]) + Data([10]))
@@ -104,17 +104,17 @@ struct PackageFetch: Codable, Sendable {
     static func serviceName(_ pairing: UUID) -> String { "packages-" + pairing.uuidString }
 
     /// Git's loopback HTTP helper invokes the signed app so the pairing key stays in Keychain.
-    func run(manager id: UUID, root: URL, input: FileHandle, output: FileHandle) async throws {
+    func run(coordinator id: UUID, root: URL, input: FileHandle, output: FileHandle) async throws {
         let store = KeychainSecretStore.managingHost(hostRoot: root)
         guard let data = try store.read(),
-              let manager = try JSONDecoder().decode(HostManagement.Record.self, from: data).manager,
-              manager.id == id else { throw HostSettingsError("This Mac has lost its pairing with the manager providing package access.") }
+              let coordinator = try JSONDecoder().decode(HostManagement.Record.self, from: data).coordinator,
+              coordinator.id == id else { throw HostSettingsError("This Mac has lost its pairing with the coordinator providing package access.") }
         let endpoint = NWEndpoint.service(name: Self.serviceName(id), type: HostLink.managementService, domain: "local.", interface: nil)
-        try await transfer(to: endpoint, manager: manager, input: input, output: output)
+        try await transfer(to: endpoint, coordinator: coordinator, input: input, output: output)
     }
 
-    func transfer(to endpoint: NWEndpoint, manager: HostPairing, input: FileHandle, output: FileHandle) async throws {
-        try await HostLink.exchange(with: endpoint, key: manager.managerKey, identity: manager.id.uuidString) { connection in
+    func transfer(to endpoint: NWEndpoint, coordinator: HostPairing, input: FileHandle, output: FileHandle) async throws {
+        try await HostLink.exchange(with: endpoint, key: coordinator.coordinatorKey, identity: coordinator.id.uuidString) { connection in
             let exchange = HostLink.Exchange(
                 send: { message in try await HostLink.within(.seconds(Self.idleTimeout)) { try await connection.send(message) } },
                 receive: { try await HostLink.within(.seconds(Self.idleTimeout), connection.receive) }

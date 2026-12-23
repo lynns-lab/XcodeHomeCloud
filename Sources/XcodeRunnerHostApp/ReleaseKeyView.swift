@@ -34,6 +34,8 @@ extension ReleaseKey {
 
 @MainActor @Observable
 final class ReleaseKeychainModel {
+    private(set) var loaded = false
+    var canEdit: Bool { loaded && !saving }
     private(set) var keys: [ReleaseKey] = []
     private(set) var environments: [SigningEnvironment] = []
     private(set) var warning: String?
@@ -44,28 +46,43 @@ final class ReleaseKeychainModel {
     var showingCloud = false
     private(set) var sync: ReleaseSync?
     private let read = RefreshTask()
-    @ObservationIgnored private var active = false
+    @ObservationIgnored private var activeAdmin: Bool?
 
-    func update(_ manager: ManagerSource, visible: Bool, refresh: Bool) {
+    func update(_ coordinator: CoordinatorSource, visible: Bool, refresh: Bool) {
         guard visible else {
-            if active { read.stop() }
-            active = false
+            if activeAdmin != nil { read.stop() }
+            activeAdmin = nil
             return
         }
-        guard !saving, !active || refresh else { return }
-        active = true
-        read.start { [weak self] in await self?.reload(manager) }
+        let admin = coordinator.canAdminister
+        guard !saving, activeAdmin != admin || refresh else { return }
+        if !admin {
+            showingCloud = false
+            clearKeys()
+        }
+        activeAdmin = admin
+        read.start { [weak self] in await self?.reload(coordinator) }
     }
 
-    func refresh(_ manager: ManagerSource) async {
+    func refresh(_ coordinator: CoordinatorSource) async {
         await read.stopAndWait()
-        await reload(manager)
+        await reload(coordinator)
     }
 
-    private func reload(_ manager: ManagerSource) async {
+    private func reload(_ coordinator: CoordinatorSource) async {
         do {
-            let result = try await manager.releaseKeys(.list)
+            loaded = false
+            let report = try await coordinator.access(.list)
             try Task.checkCancellation()
+            guard report.access == .admin else {
+                showingCloud = false
+                clearKeys()
+                issue = nil
+                return
+            }
+            let result = try await coordinator.releaseKeys(.list)
+            try Task.checkCancellation()
+            loaded = true
             keys = result.keys
             environments = result.environments ?? []
             warning = result.warning
@@ -73,11 +90,28 @@ final class ReleaseKeychainModel {
             issue = nil
         } catch {
             if !Task.isCancelled {
-                keys = []
-                sync = nil
-                editor = nil
+                clearKeys()
                 issue = error.localizedDescription
             }
+        }
+    }
+
+    private func clearKeys() {
+        loaded = false
+        keys = []
+        environments = []
+        sync = nil
+        editor = nil
+        warning = nil
+    }
+
+    func setAccess(_ value: MacAccess, for id: UUID, using coordinator: CoordinatorSource) {
+        guard !saving, coordinator.canAdminister else { return }
+        saving = true
+        Task {
+            defer { saving = false }
+            do { _ = try await coordinator.access(.set(id, value)) }
+            catch { changeError = error.localizedDescription }
         }
     }
 
@@ -90,7 +124,7 @@ final class ReleaseKeychainModel {
             _ = try await settings.configureReleaseCloud(action)
             await reload(.local(settings))
         } catch {
-            active = false
+            activeAdmin = nil
             throw error
         }
     }
@@ -99,8 +133,9 @@ final class ReleaseKeychainModel {
         guard !saving else { throw HostSettingsError("Wait for the current change to finish.") }
         saving = true
         defer { saving = false }
-        let report = try await model.manager.releaseKeys(request)
+        let report = try await model.coordinator.releaseKeys(request)
         await read.stopAndWait()
+        loaded = true
         keys = report.keys
         environments = report.environments ?? environments
         warning = report.warning
@@ -131,7 +166,7 @@ struct RepositoryReleaseKeys: View {
         }
         if !model.keychain.keys.isEmpty {
             DisclosureGroup("Shared Secrets (\(keys.count))") {
-                if keys.isEmpty { Text("Add a Shared Secret in Manager Keychain and grant access to this repository.") }
+                if keys.isEmpty { Text("Add a Shared Secret in Coordinator Keychain and grant access to this repository.") }
                 ForEach(keys) { key in
                     Button {
                         model.selectedEnvironment = .releaseKey(key.id)
@@ -156,7 +191,7 @@ struct ReleaseKeyView: View {
     var body: some View {
         Form {
             Section {
-                LabeledContent("Stored in", value: "\(model.manager.mac.subject) · Keychain")
+                LabeledContent("Stored in", value: "\(model.coordinator.mac.subject) · Keychain")
                 switch key.kind {
                 case .shared:
                     Text("Workflows receive the value under the name in Permissions. Replace the value in Edit Key.")
@@ -174,7 +209,7 @@ struct ReleaseKeyView: View {
                 } else if key.kind != .shared {
                     Label("GitHub OIDC Required", systemImage: "lock.fill")
                 }
-                if key.localOnly == true { Text("Stored only on this manager.").foregroundStyle(.secondary) }
+                if key.localOnly == true { Text("Stored only on this coordinator.").foregroundStyle(.secondary) }
                 Button("Edit Key…") { model.keychain.editor = ReleaseKeyEditorDraft(key: key) }
             } header: {
                 Label(key.typeName, systemImage: key.symbol)
@@ -192,8 +227,8 @@ struct ReleaseKeyView: View {
                     } message: {
                         switch key.kind {
                         case .shared: Text("Jobs will lose access to this secret.")
-                        case .distribution, .developerID: Text("The signing identity stays installed on the manager.")
-                        case .notarization: Text("This deletes the saved API key from the manager. Keep a backup of the .p8 file.")
+                        case .distribution, .developerID: Text("The signing identity stays installed on the coordinator.")
+                        case .notarization: Text("This deletes the saved API key from the coordinator. Keep a backup of the .p8 file.")
                         }
                     }
             }
@@ -335,8 +370,8 @@ struct ReleaseKeyEditor: View {
                         } else if case .notarization = draft.key?.kind {
                             Text("App Store Connect (.p8)").tag(ReleaseKeyEditorDraft.Source.notarization)
                         } else {
-                            Text("Manager Keychain").tag(ReleaseKeyEditorDraft.Source.installed)
-                            if model.manager.localSettings == nil {
+                            Text("Coordinator Keychain").tag(ReleaseKeyEditorDraft.Source.installed)
+                            if model.coordinator.localSettings == nil {
                                 Text("Developer ID on This Mac").tag(ReleaseKeyEditorDraft.Source.thisMac)
                             }
                             Text("Developer ID Application (.p12)").tag(ReleaseKeyEditorDraft.Source.certificate)
@@ -353,7 +388,7 @@ struct ReleaseKeyEditor: View {
                     case .installed, .thisMac:
                         if loading { ProgressView().controlSize(.small) }
                         else if identities.isEmpty && draft.currentIdentity == nil {
-                            Text("No Developer ID Application identities found on \(draft.source == .thisMac ? "this Mac" : model.manager.mac.object).")
+                            Text("No Developer ID Application identities found on \(draft.source == .thisMac ? "this Mac" : model.coordinator.mac.object).")
                         }
                         else {
                             Picker("Identity", selection: $draft.identity) {
@@ -368,7 +403,7 @@ struct ReleaseKeyEditor: View {
                             }
                         }
                         if draft.source == .thisMac {
-                            Text("Save transfers the selected certificate and private key over the paired connection and installs them on \(model.manager.mac.object). Native jobs under the same macOS account may use this identity.")
+                            Text("Save transfers the selected certificate and private key over the paired connection and installs them on \(model.coordinator.mac.object). Native jobs under the same macOS account may use this identity.")
                         }
                     case .shared:
                         SecureField(draft.key == nil ? "Secret" : "Replacement value", text: $draft.secret)
@@ -379,7 +414,7 @@ struct ReleaseKeyEditor: View {
                             Button(draft.certificate == nil ? "Choose…" : "Replace…") { choose("p12") }
                         }
                         SecureField("Certificate password", text: $draft.password)
-                        Text("Save installs this identity on \(model.manager.mac.object). Native jobs under the same macOS account may use it independently of repository permissions.")
+                        Text("Save installs this identity on \(model.coordinator.mac.object). Native jobs under the same macOS account may use it independently of repository permissions.")
                     case .notarization:
                         LabeledContent(draft.apiKeyName ?? "Team API key (.p8)") {
                             Button(draft.apiKey == nil ? "Choose…" : "Replace…") { choose("p8") }
@@ -390,9 +425,9 @@ struct ReleaseKeyEditor: View {
                     }
                 } footer: {
                     if draft.source == .shared || draft.source == .distribution || draft.key?.localOnly == true {
-                        Text("Stored only on this manager.")
+                        Text("Stored only on this coordinator.")
                     } else if model.keychain.sync != nil {
-                        Text("The manager saves release keys and permissions in iCloud Keychain.")
+                        Text("The coordinator saves release keys and permissions in iCloud Keychain.")
                     }
                     if let key = draft.key {
                         Text("Replacement keeps \(key.permissions.count) permissions.")
@@ -420,7 +455,7 @@ struct ReleaseKeyEditor: View {
                 let available = if draft.source == .thisMac {
                     try await DeveloperIdentity.onThisMac()
                 } else {
-                    try await model.manager.releaseKeys(.identities).identities
+                    try await model.coordinator.releaseKeys(.identities).identities
                 }
                 guard !Task.isCancelled else { return }
                 identities = available
@@ -492,11 +527,11 @@ struct ReleaseCloudView: View {
             Form {
                 Section {
                     if let sync = keychain.sync {
-                        LabeledContent("Manager", value: sync.manager)
+                        LabeledContent("Coordinator", value: sync.coordinator)
                         LabeledContent("Last change", value: sync.updated.formatted())
                         LabeledContent("Signing identities saved", value: String(sync.identities))
                         ForEach(sync.problems, id: \.self) { message in ErrorText(message) }
-                        if let settings = model.manager.localSettings {
+                        if let settings = model.coordinator.localSettings {
                             Button("Update Signing Identities") { configure(.refresh, on: settings) }
                             Button("Restore on This Mac…") { restoring = sync }
                         } else if let received, checked == sync.revision {
@@ -505,28 +540,28 @@ struct ReleaseCloudView: View {
                         }
                     } else if let error = keychain.issue {
                         ErrorText(error)
-                        if missing, let settings = model.manager.localSettings {
+                        if missing, let settings = model.coordinator.localSettings {
                             Button("Start a New Release Keychain…") { startingNew = true }
                                 .confirmationDialog("Start a new release keychain?", isPresented: $startingNew) {
                                     Button("Start New") { configure(.startNew, on: settings) }
                                 } message: {
-                                    Text("This Mac will use an empty keychain. The previous iCloud record stays untouched. You’ll need to approve dashboards again. If you expect your keys to arrive, wait and refresh first.")
+                                    Text("This Mac will use an empty keychain. The previous iCloud record stays untouched. You’ll need to approve clients again. If you expect your keys to arrive, wait and refresh first.")
                                 }
                         }
-                    } else if let settings = model.manager.localSettings {
+                    } else if let settings = model.coordinator.localSettings {
                         Button("Enable iCloud Keychain…") { enabling = true }
-                            .confirmationDialog("Save this manager’s release keys in iCloud Keychain?", isPresented: $enabling) {
+                            .confirmationDialog("Save this coordinator’s release keys in iCloud Keychain?", isPresented: $enabling) {
                                 Button("Enable") { configure(.enable, on: settings) }
                             } message: {
-                                Text("Developer ID identities, API keys and permissions sync to your other Macs. Keys marked as local stay on this manager.")
+                                Text("Developer ID identities, API keys and permissions sync to your other Macs. Keys marked as local stay on this coordinator.")
                             }
                     }
                 } header: {
                     Label("iCloud Keychain", systemImage: "icloud")
                 } footer: {
-                    Text("Turn on Passwords & Keychain in iCloud settings. Verify the latest change on an approved dashboard signed in to the same Apple Account before erasing this Mac.")
+                    Text("Turn on Passwords & Keychain in iCloud settings. Verify the latest change on an approved client signed in to the same Apple Account before erasing this Mac.")
                 }
-                if model.manager.localSettings != nil && keychain.keys.allSatisfy({ $0.localOnly == true }) {
+                if model.coordinator.localSettings != nil && keychain.keys.allSatisfy({ $0.localOnly == true }) {
                     Section {
                         if choices.isEmpty && !loading && issue == nil && keychain.sync == nil {
                             Text("No release keychains received yet.")
@@ -549,14 +584,14 @@ struct ReleaseCloudView: View {
                                 ForEach(choice.sync.problems, id: \.self) { message in ErrorText(message) }
                                 Button("Restore on This Mac…") { restoring = choice.sync }
                             } label: {
-                                Text(choice.sync.manager)
+                                Text(choice.sync.coordinator)
                                 Text("\(choice.sync.updated.formatted()) · \(choice.sync.identities) signing identities")
                             }
                         }
                     } header: {
                         Text("Restore from iCloud Keychain")
                     } footer: {
-                        Text("Stop the previous manager and check the saved permissions before restoring. A restore installs private keys in this Mac’s login keychain. Only run trusted native jobs on this Mac.")
+                        Text("Stop the previous coordinator and check the saved permissions before restoring. A restore installs private keys in this Mac’s login keychain. Only run trusted native jobs on this Mac.")
                     }
                 }
                 if let issue { ErrorText(issue) }
@@ -575,10 +610,10 @@ struct ReleaseCloudView: View {
             get: { restoring != nil }, set: { if !$0 { restoring = nil } }
         ), presenting: restoring) { record in
             Button("Restore") {
-                if let settings = model.manager.localSettings { configure(.restore(record), on: settings) }
+                if let settings = model.coordinator.localSettings { configure(.restore(record), on: settings) }
             }
         } message: { record in
-            Text("This Mac will take over from \(record.manager). The previous manager loses access when the change arrives. Review repository and GitHub account permissions and approve each dashboard again.")
+            Text("This Mac will take over from \(record.coordinator). The previous coordinator loses access when the change arrives. Review repository and GitHub account permissions and approve each paired Mac again.")
         }
     }
 
@@ -589,10 +624,10 @@ struct ReleaseCloudView: View {
         received = nil
         choices = []
         missing = false
-        await keychain.refresh(model.manager)
+        await keychain.refresh(model.coordinator)
         guard !Task.isCancelled else { return }
         do {
-            if let settings = model.manager.localSettings {
+            if let settings = model.coordinator.localSettings {
                 if keychain.keys.allSatisfy({ $0.localOnly == true }) {
                     let report = try await settings.releaseRecoveryChoices()
                     missing = report.missing

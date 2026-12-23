@@ -6,18 +6,18 @@ import XcodeRunnerHostSupport
 import XcodeRunnerHostProtocol
 
 extension HostSettingsModel {
-    // Recovery has no HostLink request. It is available only in the manager's own window.
-    private func requireLocalManager() throws {
+    // Recovery has no HostLink request. It is available only in the coordinator's own window.
+    private func requireLocalCoordinator() throws {
         try management.restorePairingsIfNeeded()
-        guard management.manager == nil, hostState != .stopping else {
-            throw HostSettingsError("Open iCloud Keychain on the manager.")
+        guard management.coordinator == nil, hostState != .stopping else {
+            throw HostSettingsError("Open iCloud Keychain on the coordinator.")
         }
     }
 
     func releaseRecoveryChoices() async throws -> (choices: [ReleaseRecovery], problems: [String], missing: Bool) {
-        try requireLocalManager()
+        try requireLocalCoordinator()
         let choices = try await releaseKeys.recoveryChoices()
-        try requireLocalManager()
+        try requireLocalCoordinator()
         return choices
     }
 
@@ -37,14 +37,14 @@ extension HostSettingsModel {
                 }
                 recordChange(action.auditName, outcome, restricted: true)
             }
-            try requireLocalManager()
+            try requireLocalCoordinator()
             outcome = "failed"
-            let result = try await releaseKeys.configureCloud(action, manager: management.name, progress: { step in
+            let result = try await releaseKeys.configureCloud(action, coordinator: management.name, progress: { step in
                 steps.withLock { $0.append(step) }
             }) {
-                try self.requireLocalManager()
+                try self.requireLocalCoordinator()
                 switch action {
-                case .restore, .startNew: return try self.management.requireKeyReapproval()
+                case .restore, .startNew: return try self.management.resetAdminAccess()
                 case .enable, .refresh: return nil
                 }
             }
@@ -53,16 +53,16 @@ extension HostSettingsModel {
         }
     }
 
-    func manageReleaseKeys(_ request: ReleaseKeyRequest, from dashboard: UUID? = nil) async throws -> ReleaseKeyReport {
+    func manageReleaseKeys(_ request: ReleaseKeyRequest, from client: UUID? = nil) async throws -> ReleaseKeyReport {
         @MainActor func checkAccess() throws {
             try management.restorePairingsIfNeeded()
-            guard management.manager == nil, dashboard.map({ id in
-                hostState != .stopping && management.dashboard(id).map(management.mayManageKeys) == true
+            guard management.coordinator == nil, client.map({ id in
+                hostState != .stopping && management.client(id).map(management.isAdmin) == true
             }) ?? true else {
-                throw HostSettingsError("Ask an administrator to allow this dashboard under Manager Keychain on the manager.")
+                throw HostSettingsError("Ask an Admin to change this Mac’s access in Environments → Macs and Access.")
             }
         }
-        return try await AuditOperation.$current.withValue(.init(requester: dashboard)) {
+        return try await AuditOperation.$current.withValue(.init(requester: client)) {
             let change = request.auditFields()
             let saved = Mutex<[String: String]>([:])
             let installed = Mutex<String?>(nil)
@@ -86,9 +86,19 @@ extension HostSettingsModel {
             var tested: String?
             var workflowBranch: String?
             var branchIssue: String?
+            var environment: RepositoryEnvironment?
             switch request {
-            case .testFlight(let id):
-                do { workflowBranch = try await github.workflowBranch(repository: id) }
+            case .grant(_, _, let grant, _):
+                if grant.operation.requiresDefaultBranch {
+                    let branch = try await github.workflowBranch(repository: grant.repository)
+                    guard branch.utf8.elementsEqual(grant.branch.utf8) else {
+                        throw HostSettingsError("The default branch is \(branch). Reload this permission and try again.")
+                    }
+                } else if grant.operation == .privateRun {
+                    environment = RepositoryEnvironment(store: repositoryStore(grant.repository.id))
+                }
+            case .workflowBranch(let repository):
+                do { workflowBranch = try await github.workflowBranch(repository: repository) }
                 catch { branchIssue = error.localizedDescription }
             case .access, .addUser, .removeUser:
                 throw HostSettingsError("Update XcodeHomeRunner to manage permissions.")
@@ -103,7 +113,7 @@ extension HostSettingsModel {
                         throw HostSettingsError("Allow Test Signing for the connected account.")
                     }
                     let job = try await keyJobs.begin(KeyAccess(key: key, test: grant), on: self,
-                                                      dashboard: dashboard ?? management.hostID) {
+                                                      client: client ?? management.hostID) {
                         let current = try await self.releaseKeys.answer(.list) { try checkAccess(); return [] }
                         guard self.github.account?.id == actor, current.keys.contains(key) else { throw HostLinkError.rejected }
                     }
@@ -122,7 +132,7 @@ extension HostSettingsModel {
             }
             var result = try await releaseKeys.answer(operation, resolve: { login in
                 try await self.github.signingUser(login)
-            }, installed: { fingerprint in installed.withLock { $0 = fingerprint } }, committed: { previous, current in
+            }, environment: environment, installed: { fingerprint in installed.withLock { $0 = fingerprint } }, committed: { previous, current in
                 let id = change?.key ?? current.first(where: { key in !previous.contains { $0.id == key.id } })?.id
                 guard let id else { return }
                 let old = previous.first { $0.id == id }
@@ -153,7 +163,7 @@ extension HostSettingsModel {
             result.connectedAccountID = github.account?.id
             result.testedIdentity = tested
             result.environments = distribution.ledger.environments
-            result.macs = management.availableKeyAdministrators.compactMap { pairing in
+            result.macs = management.pairedMacsForAccess.compactMap { pairing in
                 guard let data = pairing.key else { return nil }
                 return AllowedMac(id: pairing.id, name: pairing.name, key: data)
             }
@@ -163,22 +173,23 @@ extension HostSettingsModel {
         }
     }
 
-    func repositoryEntries(_ request: RepositoryEnvironmentRequest, from dashboard: UUID? = nil) throws -> [RepositoryEntry] {
+    func repositoryEntries(_ request: RepositoryEnvironmentRequest, from client: UUID? = nil) async throws -> [RepositoryEntry] {
         var outcome = "refused"
         defer {
-            if let fields = request.action.audit(kind: request.kind, store: "manager") {
-                var event = auditEvent("secrets.change", category: "secrets", requester: dashboard, outcome: outcome)
+            if let fields = request.action.audit(kind: request.kind, store: "coordinator") {
+                var event = auditEvent("secrets.change", category: "secrets", requester: client, outcome: outcome)
                 event.repository = String(request.repository.id)
                 event.details = fields
                 event.restricted = true
                 submitAudit(event)
             }
         }
-        guard management.manager == nil, github.selectedPrivateRepository(request.repository.id) == request.repository else {
-            throw HostSettingsError("Select this private repository on the manager first.")
+        guard management.coordinator == nil, github.selectedPrivateRepository(request.repository.id) == request.repository else {
+            throw HostSettingsError("Select this private repository on the coordinator first.")
         }
         outcome = "failed"
-        let entries = try RepositoryEnvironment(store: repositoryStore(request.repository.id)).entries(of: request.kind, applying: request.action)
+        let environment = RepositoryEnvironment(store: repositoryStore(request.repository.id))
+        let entries = try await releaseKeys.repositoryEntries(request, in: environment)
         outcome = "succeeded"
         return entries
     }

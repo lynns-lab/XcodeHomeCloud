@@ -44,10 +44,10 @@ struct DistributionTests {
         var visible = true
         var commit = "commit"
         var holdCommit = false
-        func requireKeyAdministrator(_ dashboard: UUID) throws {}
+        func requireAdmin(_ client: UUID) throws {}
         func approvedMacs(_ proposed: [UUID: Data]) throws -> [UUID: Data] { proposed }
-        func mayRequest(_ env: SigningEnvironment, from dashboard: UUID) -> Bool { paired.contains(dashboard) && dashboard != excluded }
-        func authorizesDashboard(_ id: UUID) -> Bool { paired.contains(id) }
+        func mayRequest(_ env: SigningEnvironment, from client: UUID) -> Bool { paired.contains(client) && client != excluded }
+        func authorizesClient(_ id: UUID) -> Bool { paired.contains(id) }
         func hasPrivateRepository(_ id: Int) -> Bool { visible && id == 17 }
         func canDistribute(_ environment: SigningEnvironment) -> Bool { hasPrivateRepository(environment.id) }
         func releaseCommit(_ environment: SigningEnvironment) async throws -> String {
@@ -78,7 +78,7 @@ struct DistributionTests {
         var observeProgress: (() -> Void)?
         var archive: ((ArchivePlan, URL) async throws -> String)?
         var onRead: (() -> Void)?
-        func latest(_ environment: SigningEnvironment, dashboard: UUID) async throws -> Int {
+        func latest(_ environment: SigningEnvironment, client: UUID) async throws -> Int {
             onRead?()
             return 2
         }
@@ -96,7 +96,7 @@ struct DistributionTests {
             return try await ArtifactStore.digest(file)
         }
 
-        func upload(_ plan: ArchivePlan, file: URL, digest: String, dashboard: UUID, willSend: BeginTransfer) async throws {
+        func upload(_ plan: ArchivePlan, file: URL, digest: String, client: UUID, willSend: BeginTransfer) async throws {
             if refuse { throw HostSettingsError("No certificate") }
             try await wait(at: .preparing)
             try await willSend {
@@ -108,7 +108,7 @@ struct DistributionTests {
         }
 
         var checked: [[UUID]] = []
-        func statuses(_ plans: [ArchivePlan], dashboard: UUID?) async throws -> [UUID: Result<TestFlightStatus?, any Error>] {
+        func statuses(_ plans: [ArchivePlan], client: UUID?) async throws -> [UUID: Result<TestFlightStatus?, any Error>] {
             checked.append(plans.map(\.id))
             try await wait(at: .checking)
             return Dictionary(uniqueKeysWithValues: plans.map { ($0.id, .success(status)) })
@@ -200,12 +200,12 @@ struct DistributionTests {
         let second = ListedMac(id: UUID(), name: "Mini")
         var archive = run()
         archive.runner = first.name
-        let dashboard = HostPairing(id: UUID(), name: "Laptop", key: Data())
+        let client = HostPairing(id: UUID(), name: "Laptop", key: Data())
         let operation = RemoteOperation(repository: "App", name: "App", directory: "", command: .xcode(.init(.test)))
-        var legacy = HostRun(operation: operation, dashboard: dashboard)
+        var legacy = HostRun(operation: operation, client: client)
         legacy.state = .running
         legacy.runner = first.name
-        var assigned = HostRun(operation: operation, dashboard: dashboard)
+        var assigned = HostRun(operation: operation, client: client)
         assigned.state = .running
         assigned.runner = first.name
         assigned.runnerID = first.id
@@ -217,7 +217,7 @@ struct DistributionTests {
         #expect(report.work(on: ListedMac(id: UUID(), name: "Studio")).message() == nil)
     }
 
-    @Test func removingAManagerWarnsUntilTheTestFlightUploadStarts() async throws {
+    @Test func removingACoordinatorWarnsUntilTheTestFlightUploadStarts() async throws {
         var report = RunReport(runs: [])
         let (host, endpoint, listener) = try await distributionListener { request, reply, _ in
             guard case .runs = request else { throw HostLinkError.unexpectedReply }
@@ -227,18 +227,18 @@ struct DistributionTests {
         var archive = DistributionRun(plan: run().plan, operatorID: host.id)
         let store = MemorySecretStore()
         try store.write(JSONEncoder().encode([host]))
-        let dashboard = PairedMacs(store: store, name: "Laptop", role: .dashboard, browses: false)
-        await dashboard.checkStatus(of: host.id, at: endpoint)
+        let client = PairedMacs(store: store, name: "Laptop", role: .client, browses: false)
+        await client.checkStatus(of: host.id, at: endpoint)
         func impact(_ run: DistributionRun) async -> String? {
             report.distributions = [run]
-            return await dashboard.removalImpact(of: host.listed)
+            return await client.removalImpact(of: host.listed)
         }
 
         let warning = "1 TestFlight upload may stop."
         archive.runner = host.name
         #expect(await impact(archive) == nil)
         let runner = ListedMac(id: UUID(), name: host.name)
-        let relay = dashboard.macsManaged(by: host.id)
+        let relay = client.macsManaged(by: host.id)
         #expect(await relay.removalImpact(of: runner) == "1 archive on Studio may stop.")
         archive.plan.delivery = .standard
         #expect(await impact(archive) == warning)
@@ -250,29 +250,29 @@ struct DistributionTests {
         var other = run()
         other.plan.delivery = .internalOnly
         #expect(await impact(other) == nil)
-        // This dashboard can request an upload of another dashboard's archive, even on the first attempt.
+        // This Mac can request an upload of another Mac's archive, even on the first attempt.
         other.stage = .preparing
         #expect(await impact(other) == warning)
         other.attempts = 1
         #expect(await impact(other) == warning)
-        await dashboard.shutDown()
+        await client.shutDown()
     }
 
     @Test func archiveShowsWaitReasonsAndRunnerBeforeCompletion() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let service = Service()
-        let manager = DistributionManager(root: root, service: service)
+        let coordinator = DistributionManager(root: root, service: service)
         var snapshots: [DistributionRun] = []
-        service.observeProgress = { snapshots += manager.ledger.runs }
-        try await manager.execute(run()) { _ in }
+        service.observeProgress = { snapshots += coordinator.ledger.runs }
+        try await coordinator.execute(run()) { _ in }
         service.observeProgress = nil
         #expect(snapshots.map(\.status) == ["Waiting for a runner", "Archiving"])
         #expect(snapshots.first?.waitingReasons == ["Studio is offline."])
         #expect(snapshots.last?.waitingReasons == nil)
         #expect(snapshots.last?.runner == "Private Mac")
         #expect(snapshots.last?.digest == nil)
-        #expect(manager.ledger.runs.first?.status == "Archived")
+        #expect(coordinator.ledger.runs.first?.status == "Archived")
 
         let waiting = RunBrowser.Item.distribution(try #require(snapshots.first))
         #expect(RunBrowser.Filter.allCases.filter { $0.includes(waiting) } == [.all, .active])
@@ -321,37 +321,37 @@ struct DistributionTests {
         try JSONEncoder().encode(ledger).write(to: root.appending(path: "Distribution.json"))
         let service = Service()
         service.pause = pause
-        let manager = DistributionManager(root: root, service: service)
+        let coordinator = DistributionManager(root: root, service: service)
         let host = Host()
-        let dashboard = UUID()
+        let client = UUID()
         let other = UUID()
-        host.paired = [dashboard, other]
-        let offer = try await manager.answer(.prepare(17), from: dashboard, settings: host)
+        host.paired = [client, other]
+        let offer = try await coordinator.answer(.prepare(17), from: client, settings: host)
         #expect(host.activities.started == 0)
         var plan = try #require(offer.plan)
         plan.delivery = .standard
-        let started = try await manager.answer(.start(plan), from: dashboard, settings: host)
+        let started = try await coordinator.answer(.start(plan), from: client, settings: host)
         #expect(started.runs.first?.isWaiting == true)
         try await waitUntil { service.paused }
-        #expect(manager.pendingUploadDashboard == (pause == .sending ? nil : dashboard))
+        #expect(coordinator.pendingUploadClient == (pause == .sending ? nil : client))
         #expect(host.activities.active == 1)
         let request = DistributionRequest.cancel(plan.id)
-        await #expect(throws: HostSettingsError.self) { try await manager.answer(request, from: UUID(), settings: host) }
+        await #expect(throws: HostSettingsError.self) { try await coordinator.answer(request, from: UUID(), settings: host) }
         host.visible = false
-        await #expect(throws: HostSettingsError.self) { try await manager.answer(request, from: dashboard, settings: host) }
+        await #expect(throws: HostSettingsError.self) { try await coordinator.answer(request, from: client, settings: host) }
         host.visible = true
         if pause == .sending {
-            await #expect(throws: HostSettingsError.self) { try await manager.answer(request, from: dashboard, settings: host) }
+            await #expect(throws: HostSettingsError.self) { try await coordinator.answer(request, from: client, settings: host) }
             service.pause = nil
-            try await waitUntil { manager.ledger.runs.first?.stage == .processing }
+            try await waitUntil { coordinator.ledger.runs.first?.stage == .processing }
             #expect(service.uploads == 1)
             #expect(host.activities.started == 1 && host.activities.active == 0)
             return
         }
         host.excluded = other
-        await #expect(throws: HostSettingsError.self) { try await manager.answer(request, from: other, settings: host) }
+        await #expect(throws: HostSettingsError.self) { try await coordinator.answer(request, from: other, settings: host) }
         host.excluded = nil
-        let reply = try await manager.answer(request, from: other, settings: host)
+        let reply = try await coordinator.answer(request, from: other, settings: host)
         let cancelled = try #require(reply.runs.first)
         #expect(cancelled.status == (pause == .preparing ? "Upload cancelled" : "Archive cancelled"))
         #expect(cancelled.message?.contains("cancelled") == true)
@@ -364,20 +364,20 @@ struct DistributionTests {
         let restored = DistributionManager(root: root, service: service)
         #expect(restored.ledger.runs.first?.status == cancelled.status)
         service.pause = nil
-        let next = try await manager.answer(.prepare(17), from: dashboard, settings: host)
+        let next = try await coordinator.answer(.prepare(17), from: client, settings: host)
         let proposal = try #require(next.plan)
-        _ = try await manager.answer(.start(proposal), from: dashboard, settings: host)
-        try await waitUntil { manager.ledger.runs.first?.stage == .archived }
-        #expect(manager.ledger.runs.first?.id == proposal.id)
+        _ = try await coordinator.answer(.start(proposal), from: client, settings: host)
+        try await waitUntil { coordinator.ledger.runs.first?.stage == .archived }
+        #expect(coordinator.ledger.runs.first?.id == proposal.id)
         #expect(host.activities.started == 2 && host.activities.active == 0)
         if pause == .preparing {
             service.pause = .preparing
-            _ = try await manager.answer(.upload(proposal.id, .standard), from: other, settings: host)
+            _ = try await coordinator.answer(.upload(proposal.id, .standard), from: other, settings: host)
             try await waitUntil { service.paused }
-            #expect(manager.pendingUploadDashboard == other)
+            #expect(coordinator.pendingUploadClient == other)
             #expect(host.activities.started == 3 && host.activities.active == 1)
-            await manager.shutdown()
-            #expect(manager.pendingUploadDashboard == nil)
+            await coordinator.shutdown()
+            #expect(coordinator.pendingUploadClient == nil)
             #expect(host.activities.active == 0)
         }
     }
@@ -405,10 +405,10 @@ struct DistributionTests {
         }
         let store = MemorySecretStore()
         try store.write(JSONEncoder().encode([mac]))
-        let dashboard = PairedMacs(store: store, name: "Dashboard", role: .dashboard, browses: false)
-        defer { listener.cancel(); await dashboard.shutDown() }
-        await dashboard.checkStatus(of: mac.id, at: endpoint)
-        let model = ArchiveModel(manager: .remote(dashboard, mac))
+        let client = PairedMacs(store: store, name: "Client", role: .client, browses: false)
+        defer { listener.cancel(); await client.shutDown() }
+        await client.checkStatus(of: mac.id, at: endpoint)
+        let model = ArchiveModel(coordinator: .remote(client, mac))
         model.repository = proposal.environment.id
         try await waitUntil { model.environment != nil && !model.fetching }
         #expect(!model.isPrepared)
@@ -438,25 +438,25 @@ struct DistributionTests {
         #expect(model.environment == nil && model.plan == nil && !model.isPrepared)
     }
 
-    @Test func theLocalArchiveOperatorSurvivesRelaunchWithoutADashboardPairing() async throws {
+    @Test func theLocalArchiveOperatorSurvivesRelaunchWithoutAClientPairing() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let store = MemorySecretStore()
         func settings() -> HostSettingsModel {
             HostSettingsModel(installation: HostInstallation(homeDirectory: root),
-                management: HostManagement(store: store, name: "Manager", advertises: false),
-                managedMacs: PairedMacs(store: MemorySecretStore(), name: "Manager", role: .manager, browses: false),
+                management: HostManagement(store: store, name: "Coordinator", advertises: false),
+                managedMacs: PairedMacs(store: MemorySecretStore(), name: "Coordinator", role: .coordinator, browses: false),
                 installedXcodes: { [] })
         }
-        let manager = ManagerSource.local(settings())
-        _ = try await manager.distribution(.list)
+        let coordinator = CoordinatorSource.local(settings())
+        _ = try await coordinator.distribution(.list)
         let reopened = settings()
-        #expect(reopened.management.dashboards.isEmpty)
-        #expect(reopened.authorizesDashboard(manager.submitterID))
-        #expect(!reopened.authorizesDashboard(UUID()))
+        #expect(reopened.management.clients.isEmpty)
+        #expect(reopened.authorizesClient(coordinator.submitterID))
+        #expect(!reopened.authorizesClient(UUID()))
     }
 
-    @Test func archiveCountsOnceWhileTheManagerChecksTheStartRequest() async throws {
+    @Test func archiveCountsOnceWhileTheCoordinatorChecksTheStartRequest() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -466,38 +466,38 @@ struct DistributionTests {
         service.pause = .waiting
         let settings = HostSettingsModel(installation: HostInstallation(homeDirectory: root), installedXcodes: { [] })
         settings.distribution = DistributionManager(root: root, service: service)
-        let manager = settings.distribution
+        let coordinator = settings.distribution
         let host = Host()
-        let dashboard = HostPairing(id: UUID(), name: "Laptop", key: Data())
+        let client = HostPairing(id: UUID(), name: "Laptop", key: Data())
         let other = HostPairing(id: UUID(), name: "Other", key: Data())
-        host.paired = [dashboard.id, other.id]
-        let jobs = DashboardJobs()
-        let offer = try await manager.answer(.prepare(17), from: dashboard.id, settings: host)
+        host.paired = [client.id, other.id]
+        let jobs = ClientJobs()
+        let offer = try await coordinator.answer(.prepare(17), from: client.id, settings: host)
         var plan = try #require(offer.plan)
         plan.delivery = .standard
-        #expect(settings.quitConsequence(githubJobs: 0, dashboardJobs: jobs) == nil)
+        #expect(settings.quitConsequence(githubJobs: 0, clientJobs: jobs) == nil)
 
         host.holdCommit = true
-        let start = Task { try await manager.answer(.start(plan), from: dashboard.id, settings: host) }
-        let retry = Task { try await manager.answer(.start(plan), from: dashboard.id, settings: host) }
+        let start = Task { try await coordinator.answer(.start(plan), from: client.id, settings: host) }
+        let retry = Task { try await coordinator.answer(.start(plan), from: client.id, settings: host) }
         try await waitUntil { host.activities.active == 2 }
         let quitting = "1 archive will stop. Quitting stops runner services and public VMs on this Mac."
-        #expect(settings.quitConsequence(githubJobs: 0, dashboardJobs: jobs) == quitting)
-        #expect(settings.management.removalConsequence(of: dashboard).hasPrefix("1 archive will stop. Laptop"))
+        #expect(settings.quitConsequence(githubJobs: 0, clientJobs: jobs) == quitting)
+        #expect(settings.management.removalConsequence(of: client).hasPrefix("1 archive will stop. Laptop"))
         #expect(settings.management.removalConsequence(of: other).hasPrefix("Other can no longer connect"))
         retry.cancel()
         await #expect(throws: CancellationError.self) { try await retry.value }
-        #expect(settings.quitConsequence(githubJobs: 0, dashboardJobs: jobs) == quitting)
+        #expect(settings.quitConsequence(githubJobs: 0, clientJobs: jobs) == quitting)
         host.holdCommit = false
         _ = try await start.value
         try await waitUntil { service.paused }
-        #expect(settings.quitConsequence(githubJobs: 0, dashboardJobs: jobs) == quitting)
-        #expect(settings.management.removalConsequence(of: dashboard).hasPrefix("1 TestFlight upload will stop. Laptop"))
-        await manager.shutdown()
-        #expect(settings.quitConsequence(githubJobs: 0, dashboardJobs: jobs) == nil)
+        #expect(settings.quitConsequence(githubJobs: 0, clientJobs: jobs) == quitting)
+        #expect(settings.management.removalConsequence(of: client).hasPrefix("1 TestFlight upload will stop. Laptop"))
+        await coordinator.shutdown()
+        #expect(settings.quitConsequence(githubJobs: 0, clientJobs: jobs) == nil)
     }
 
-    @Test func archiveKeepsTheDashboardAwakeUntilTheReplyAndTheManagerUntilShutdown() async throws {
+    @Test func archiveKeepsTheClientAwakeUntilTheReplyAndTheCoordinatorUntilShutdown() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -505,7 +505,7 @@ struct DistributionTests {
         try JSONEncoder().encode(ledger).write(to: root.appending(path: "Distribution.json"))
         let service = Service()
         service.pause = .building
-        let manager = DistributionManager(root: root, service: service)
+        let coordinator = DistributionManager(root: root, service: service)
         let host = Host()
         let id = UUID()
         host.paired = [id]
@@ -517,42 +517,42 @@ struct DistributionTests {
             }
             if case .start = request { #expect(activities.active == 1) }
             let answer: HostLinkReply
-            do { answer = .distribution(try await manager.answer(request, from: id, settings: host)) }
+            do { answer = .distribution(try await coordinator.answer(request, from: id, settings: host)) }
             catch { answer = .refused(error.localizedDescription) }
             try await reply(answer)
         }
         defer { listener.cancel() }
         let store = MemorySecretStore()
         try store.write(JSONEncoder().encode([mac]))
-        let dashboard = PairedMacs(store: store, name: "Dashboard", role: .dashboard, browses: false)
-        await dashboard.checkStatus(of: mac.id, at: endpoint)
-        let offer = try await dashboard.distribution(.prepare(17), on: mac, beginActivity: activities.begin)
+        let client = PairedMacs(store: store, name: "Client", role: .client, browses: false)
+        await client.checkStatus(of: mac.id, at: endpoint)
+        let offer = try await client.distribution(.prepare(17), on: mac, beginActivity: activities.begin)
         let plan = try #require(offer.plan)
         #expect(activities.started == 0 && host.activities.started == 0)
 
         service.onRead = { host.commit = "changed" }
         await #expect(throws: HostSettingsError.self) {
-            try await dashboard.distribution(.start(plan), on: mac, beginActivity: activities.begin)
+            try await client.distribution(.start(plan), on: mac, beginActivity: activities.begin)
         }
         #expect(activities.started == 1 && activities.active == 0)
         #expect(host.activities.started == 1 && host.activities.active == 0)
         service.onRead = nil
         host.commit = plan.commit
-        _ = try await dashboard.distribution(.start(plan), on: mac, beginActivity: activities.begin)
-        let settings = try #require(dashboard.settings(of: mac.id))
+        _ = try await client.distribution(.start(plan), on: mac, beginActivity: activities.begin)
+        let settings = try #require(client.settings(of: mac.id))
         #expect(settings.lastRuns.distributions?.map(\.id) == [plan.id])
         try await waitUntil { service.paused }
-        _ = try await dashboard.distribution(.list, on: mac, beginActivity: activities.begin)
+        _ = try await client.distribution(.list, on: mac, beginActivity: activities.begin)
         #expect(settings.lastRuns.distributions?.first?.runner == "Private Mac")
         #expect(activities.started == 2 && activities.active == 0)
         #expect(host.activities.started == 2 && host.activities.active == 1)
-        await manager.shutdown()
+        await coordinator.shutdown()
         #expect(host.activities.active == 0)
-        _ = try await dashboard.distribution(.list, on: mac, beginActivity: activities.begin)
+        _ = try await client.distribution(.list, on: mac, beginActivity: activities.begin)
         #expect(settings.lastRuns.distributions?.isEmpty == true)
         let restored = DistributionManager(root: root, service: service)
         #expect(restored.ledger.runs.first?.status == "Archive interrupted")
-        await dashboard.shutDown()
+        await client.shutDown()
     }
 
     @Test func aRunnerCountsAnArchiveUntilItRepliesWithTheDigest() async throws {
@@ -572,7 +572,7 @@ struct DistributionTests {
         }
         EOF
         """) { runner in
-            confirmation = runner.quitConsequence(githubJobs: 0, dashboardJobs: DashboardJobs())
+            confirmation = runner.quitConsequence(githubJobs: 0, clientJobs: ClientJobs())
             #expect(runner.management.stopManagementConsequence.hasPrefix("1 archive will stop."))
         }
         defer { listener.cancel() }
@@ -588,7 +588,7 @@ struct DistributionTests {
         #expect(guest == nil)
         #expect(confirmation == "1 archive will stop. Quitting stops runner services and public VMs on this Mac.")
         try await waitUntil { activities.active == 0 }
-        #expect(runner.quitConsequence(githubJobs: 0, dashboardJobs: DashboardJobs()) == nil)
+        #expect(runner.quitConsequence(githubJobs: 0, clientJobs: ClientJobs()) == nil)
     }
 
     private func archiveRunner(at root: URL, activities: RunActivityCounter = RunActivityCounter(), script: String,
@@ -597,7 +597,7 @@ struct DistributionTests {
         let installation = HostInstallation(homeDirectory: root)
         let runner = HostSettingsModel(installation: installation,
             management: HostManagement(store: MemorySecretStore(), name: "Studio", advertises: false),
-            managedMacs: PairedMacs(store: MemorySecretStore(), name: "Studio", role: .manager, browses: false),
+            managedMacs: PairedMacs(store: MemorySecretStore(), name: "Studio", role: .coordinator, browses: false),
             installedXcodes: { [] }, beginActivity: activities.begin)
         runner.storageDidBecomeAvailable(try installation.initializeStorage())
         runner.hostState = .running
@@ -716,7 +716,7 @@ struct DistributionTests {
             try await reply(.archiveEvent(.accepted))
             guard case .archiveChunk(let data) = try await next(), !data.isEmpty else { throw HostLinkError.unexpectedReply }
             receivedChunk = true
-            // Keep the connection open without reading until the manager ends the transfer.
+            // Keep the connection open without reading until the coordinator ends the transfer.
             try await waitUntil { ended != nil }
         }
         defer { listener.cancel() }
@@ -731,7 +731,7 @@ struct DistributionTests {
         try #require(receivedChunk)
         let start = ContinuousClock.now
         build.cancel()
-        // Let the suite time limit interrupt the wait if the manager never stops the send.
+        // Let the suite time limit interrupt the wait if the coordinator never stops the send.
         try await waitUntil { ended != nil }
         do {
             _ = try await build.value
@@ -810,26 +810,26 @@ struct DistributionTests {
         let file = root.appending(path: "Distribution.json")
         try JSONEncoder().encode(ledger).write(to: file)
         let host = Host()
-        let dashboard = UUID()
-        host.paired = [dashboard]
+        let client = UUID()
+        host.paired = [client]
         let service = Service()
         service.archive = { plan, result in
             try await LocalDistributionService.remote(ArchiveJob(plan), source: source, to: result, mac: mac, endpoint: endpoint) {
                 #expect(host.activities.active == 1 && runnerActivity.active == 1)
             }
         }
-        let manager = DistributionManager(root: root, service: service)
-        let offer = try await manager.answer(.prepare(17), from: dashboard, settings: host)
+        let coordinator = DistributionManager(root: root, service: service)
+        let offer = try await coordinator.answer(.prepare(17), from: client, settings: host)
         let plan = try #require(offer.plan)
-        _ = try await manager.answer(.start(plan), from: dashboard, settings: host)
-        try await waitUntil { manager.ledger.runs.first?.stage == .buildFailed }
+        _ = try await coordinator.answer(.start(plan), from: client, settings: host)
+        try await waitUntil { coordinator.ledger.runs.first?.stage == .buildFailed }
         #expect(host.activities.started == 1 && host.activities.active == 0)
         try await waitUntil { runnerActivity.active == 0 }
         #expect(runnerActivity.started == 1)
         let path = try String(contentsOf: workspace, encoding: .utf8).trimmingCharacters(in: .newlines)
         #expect(!FileManager.default.fileExists(atPath: path))
         let restored = DistributionManager(root: root, service: service)
-        let list = try await restored.answer(.list, from: dashboard, settings: host)
+        let list = try await restored.answer(.list, from: client, settings: host)
         let failed = try #require(list.runs.first)
         #expect(failed.stage == .buildFailed && failed.message?.contains("Archive failed") == true)
         #expect(failed.output?.step == "Archive" && failed.output?.truncated == true)
@@ -838,7 +838,7 @@ struct DistributionTests {
         for data in try [JSONEncoder().encode(list), JSONEncoder().encode(history)] {
             #expect(!String(decoding: data, as: UTF8.self).contains("missing argument"))
         }
-        let reply = try await restored.answer(.output(failed.id), from: dashboard, settings: host)
+        let reply = try await restored.answer(.output(failed.id), from: client, settings: host)
         let output = try #require(reply.output)
         #expect(try restored.output(for: failed.id, settings: host) == output)
         #expect(output.contains("Building Project") && output.contains("Project.swift:12: error: missing argument"))
@@ -942,10 +942,10 @@ struct DistributionTests {
             .init(path: "/repositories/17", body: #"{"id":17,"full_name":"owner/Project","private":true,"visibility":"private"}"#),
             .init(path: "/repositories/17/branches/main", body: #"{"name":"main","commit":{"sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}"#)
         ])
-        let client = await transport.client
+        let githubClient = await transport.client
         let env = environment()
-        await #expect(throws: HostSettingsError.self) { _ = try await client.releaseCommit(env, accessToken: "token") }
-        let sha = try await client.releaseCommit(env, accessToken: "token")
+        await #expect(throws: HostSettingsError.self) { _ = try await githubClient.releaseCommit(env, accessToken: "token") }
+        let sha = try await githubClient.releaseCommit(env, accessToken: "token")
         #expect(sha == run().plan.commit)
         #expect(await transport.requests.count == 3)
     }
@@ -958,51 +958,51 @@ struct DistributionTests {
         let settings = DistributionLedger(environments: [environment()])
         try JSONEncoder().encode(settings).write(to: root.appending(path: "Distribution.json"))
         let settingsHost = HostSettingsModel(installation: HostInstallation(homeDirectory: root),
-            management: HostManagement(store: MemorySecretStore(), name: "Manager", advertises: false),
-            managedMacs: PairedMacs(store: MemorySecretStore(), name: "Manager", role: .manager, browses: false), installedXcodes: { [] })
+            management: HostManagement(store: MemorySecretStore(), name: "Coordinator", advertises: false),
+            managedMacs: PairedMacs(store: MemorySecretStore(), name: "Coordinator", role: .coordinator, browses: false), installedXcodes: { [] })
         defer { await settingsHost.audit.flush() }
-        let manager = DistributionManager(root: root, service: service, audit: settingsHost.recordDistribution)
+        let coordinator = DistributionManager(root: root, service: service, audit: settingsHost.recordDistribution)
         let host = Host()
-        let dashboard = UUID()
+        let client = UUID()
         let uploader = UUID()
-        host.paired = [dashboard, uploader]
-        let offer = try await manager.answer(.prepare(17), from: dashboard, settings: host)
+        host.paired = [client, uploader]
+        let offer = try await coordinator.answer(.prepare(17), from: client, settings: host)
         let plan = try #require(offer.plan)
-        _ = try await manager.answer(.start(plan), from: dashboard, settings: host)
-        try await waitUntil { manager.ledger.runs.first?.stage == .archived }
-        let archive = try #require(manager.ledger.runs.first)
+        _ = try await coordinator.answer(.start(plan), from: client, settings: host)
+        try await waitUntil { coordinator.ledger.runs.first?.stage == .archived }
+        let archive = try #require(coordinator.ledger.runs.first)
         #expect(archive.canUpload && archive.stage == .archived)
         #expect(host.activities.started == 1 && host.activities.active == 0)
         #expect(archive.runner == "Private Mac")
         #expect(service.uploads == 0)
-        #expect(try manager.ledger.nextNumber(for: plan.environment, latest: 2) == 4)
+        #expect(try coordinator.ledger.nextNumber(for: plan.environment, latest: 2) == 4)
         service.refuse = true
         let upload = DistributionRequest.upload(archive.id, .standard)
-        _ = try await manager.answer(upload, from: uploader, settings: host)
-        try await waitUntil { manager.ledger.runs.first?.stage == .failed }
-        let retry = try #require(manager.ledger.runs.first)
+        _ = try await coordinator.answer(upload, from: uploader, settings: host)
+        try await waitUntil { coordinator.ledger.runs.first?.stage == .failed }
+        let retry = try #require(coordinator.ledger.runs.first)
         #expect(retry.canUpload && retry.stage == .failed)
         #expect(host.activities.started == 2 && host.activities.active == 0)
         service.refuse = false
         service.disconnect = true
         service.pause = .sending
-        _ = try await manager.answer(upload, from: uploader, settings: host)
+        _ = try await coordinator.answer(upload, from: uploader, settings: host)
         try await waitUntil { service.paused }
         #expect(host.activities.started == 3 && host.activities.active == 1)
         service.pause = .checking
-        try await waitUntil { manager.ledger.runs.first?.stage == .unknown && service.paused }
+        try await waitUntil { coordinator.ledger.runs.first?.stage == .unknown && service.paused }
         #expect(host.activities.active == 0)
         service.pause = nil
         try await waitUntil { !service.paused }
         let restored = DistributionManager(root: root, service: service, audit: settingsHost.recordDistribution)
         let unknown = try #require(restored.ledger.runs.first)
         #expect(!unknown.canUpload && unknown.stage == .unknown)
-        await #expect(throws: HostSettingsError.self) { try await restored.answer(upload, from: dashboard, settings: host) }
+        await #expect(throws: HostSettingsError.self) { try await restored.answer(upload, from: client, settings: host) }
         let filter = AuditQuery(category: "distribution", operationID: archive.id.uuidString)
         guard case .audit(let pending) = await settingsHost.answerAudit(.list(filter)) else { throw HostLinkError.unexpectedReply }
         let trace = AuditTrace(events: pending.events.reversed(), gaps: pending.coverage.gaps)
         #expect(trace.attempts.count == 2 && trace.summary.outcome == "unknown")
-        #expect(trace.events.contains { $0.event == "distribution.runnerSelected" && $0.actor == dashboard.uuidString })
+        #expect(trace.events.contains { $0.event == "distribution.runnerSelected" && $0.actor == client.uuidString })
         #expect(trace.events.contains { $0.reason == "beforeTransfer" && $0.actor == uploader.uuidString })
         #expect(trace.events.contains { $0.reason == "transferUnconfirmed" && $0.details["attempt"] == "2" })
         let access = settingsHost.auditEvent("audit.read", category: "audit")
@@ -1059,15 +1059,15 @@ struct DistributionTests {
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
         let service = Service()
-        let manager = DistributionManager(root: root, service: service)
+        let coordinator = DistributionManager(root: root, service: service)
         let recent = run()
         var expired = run()
         expired.created = Date.distantPast
-        try await manager.execute(recent) { _ in }
-        try await manager.execute(expired) { _ in }
+        try await coordinator.execute(recent) { _ in }
+        try await coordinator.execute(expired) { _ in }
         let file = root.appending(path: "Distribution.json")
         let beforeCleanup = try Data(contentsOf: file)
-        await manager.maintain()
+        await coordinator.maintain()
         #expect(!FileManager.default.fileExists(atPath: root.appending(path: expired.id.uuidString + ".zip").path))
         #expect(try Data(contentsOf: root.appending(path: recent.id.uuidString + ".zip")) == Data(recent.plan.commit.utf8))
 
@@ -1096,16 +1096,16 @@ struct DistributionTests {
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
         let service = Service()
-        let manager = DistributionManager(root: root, service: service)
+        let coordinator = DistributionManager(root: root, service: service)
         let initial = run()
-        try await manager.execute(initial) { _ in }
+        try await coordinator.execute(initial) { _ in }
         try Data("replaced".utf8).write(to: root.appending(path: initial.id.uuidString + ".zip"))
-        var item = try #require(manager.ledger.runs.first)
+        var item = try #require(coordinator.ledger.runs.first)
         item.stage = .preparing
         item.plan.delivery = .standard
-        try await manager.execute(item) { _ in }
+        try await coordinator.execute(item) { _ in }
         #expect(service.uploads == 0)
-        #expect(manager.ledger.runs.first?.message?.contains("changed") == true)
+        #expect(coordinator.ledger.runs.first?.message?.contains("changed") == true)
     }
 
     @Test func releasePermissionIsCheckedAfterSigningAndBeforeTransfer() async throws {
@@ -1113,11 +1113,11 @@ struct DistributionTests {
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
         let service = Service()
-        let manager = DistributionManager(root: root, service: service)
+        let coordinator = DistributionManager(root: root, service: service)
         var initial = run()
         initial.plan.delivery = .standard
         var checks = 0
-        try await manager.execute(initial) { _ in
+        try await coordinator.execute(initial) { _ in
             checks += 1
             if checks == 3 {
                 let restored = DistributionManager(root: root, service: service)
@@ -1125,15 +1125,15 @@ struct DistributionTests {
                 throw HostSettingsError("Unpaired during export")
             }
         }
-        #expect(manager.ledger.runs.first?.stage == .failed)
-        #expect(manager.ledger.runs.first?.message == "Unpaired during export")
+        #expect(coordinator.ledger.runs.first?.stage == .failed)
+        #expect(coordinator.ledger.runs.first?.message == "Unpaired during export")
         #expect(service.uploads == 0)
-        var retry = try #require(manager.ledger.runs.first)
+        var retry = try #require(coordinator.ledger.runs.first)
         retry.stage = .preparing
         service.denyTransfer = true
-        try await manager.execute(retry) { _ in }
-        #expect(manager.ledger.runs.first?.canUpload == true)
-        #expect(manager.ledger.runs.first?.message == "Job stopped")
+        try await coordinator.execute(retry) { _ in }
+        #expect(coordinator.ledger.runs.first?.canUpload == true)
+        #expect(coordinator.ledger.runs.first?.message == "Job stopped")
         #expect(service.uploads == 0)
     }
 
@@ -1176,7 +1176,7 @@ struct DistributionTests {
         try legacy.write(original)
         let api = ReleaseKeyRequest.Material.notarization(keyID: env.keyID, issuerID: issuer, pem: pem)
         let record = try await keys.answer(.add(name: "Public release", material: api)) { [repo] }
-        _ = try await keys.configureCloud(.enable, manager: "Manager") { nil }
+        _ = try await keys.configureCloud(.enable, coordinator: "Coordinator") { nil }
         let migrated = try await keys.migrate(env, data: legacy.read())
         #expect(migrated.apiKey == record.saved)
         #expect(migrated.profiles == env.profiles)
@@ -1196,6 +1196,34 @@ struct DistributionTests {
         let broken = ReleaseKeychain(store: MemorySecretStore(), localStore: failed, distributionIdentities: { [env.fingerprint] })
         await #expect(throws: CocoaError.self) { try await broken.migrate(env, data: legacy.read()) }
         #expect(try JSONDecoder().decode(StoreCredentials.self, from: #require(legacy.read())).pem == conflict.pem)
+    }
+
+    @Test func testFlightAccessAuditFollowsCommittedChanges() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let original = environment()
+        let keys = ReleaseKeychain(store: MemorySecretStore(), localStore: MemorySecretStore(),
+                                   distributionIdentities: { [original.fingerprint] })
+        let credentials = StoreCredentials(app: original.appID, key: original.keyID, issuer: try #require(UUID(uuidString: original.issuerID)),
+                                           pem: Data(P256.Signing.PrivateKey().pemRepresentation.utf8))
+        var entry = try await keys.migrate(original, data: JSONEncoder().encode(credentials))
+        let file = root.appending(path: "Distribution.json")
+        try JSONEncoder().encode(DistributionLedger(environments: [entry])).write(to: file)
+        var events = [DistributionEvent]()
+        let app = DistributionManager(root: root, service: Service(), keys: keys, audit: { events.append($0) })
+        let paired = UUID(), admin = UUID()
+        let host = Host()
+        host.paired = [admin]
+        entry.allowedMacs = [paired: Data(repeating: 7, count: 32)]
+        try await app.apply(entry, update: SigningUpdate(), settings: host, client: admin)
+        await #expect(throws: HostSettingsError.self) {
+            try await app.apply(entry, update: SigningUpdate(), settings: host, client: admin)
+        }
+        try app.remove(#require(app.ledger.environments.first), client: admin)
+        let access = events.filter(\.restricted)
+        #expect(access.map(\.action) == ["grantTestFlight", "revokeTestFlight"])
+        #expect(access.allSatisfy { $0.client == admin && $0.repository == original.id && $0.details == ["clientID": paired.uuidString] })
     }
 
     @Test func migratedHistorySurvivesRestartAndOnlyPendingBuildsShareAReadJob() async throws {
@@ -1223,10 +1251,10 @@ struct DistributionTests {
         let local = MemorySecretStore()
         let keys = ReleaseKeychain(store: MemorySecretStore(), localStore: local, distributionIdentities: { [env.fingerprint] })
         let service = Service()
-        let manager = DistributionManager(root: root, service: service, keys: keys, legacyStore: { _ in legacy })
-        await manager.migrateKeys()
+        let coordinator = DistributionManager(root: root, service: service, keys: keys, legacyStore: { _ in legacy })
+        await coordinator.migrateKeys()
         #expect(legacy.read() == nil)
-        let current = try #require(manager.ledger.environments.first)
+        let current = try #require(coordinator.ledger.environments.first)
         #expect(current.apiKey != nil && current.distributionIdentity != nil)
         let reopened = DistributionManager(root: root, service: service, keys: keys, legacyStore: { _ in legacy })
         service.pause = .checking
@@ -1275,7 +1303,7 @@ struct DistributionTests {
         var update = SigningUpdate()
         update.apiKey = Data(P256.Signing.PrivateKey().pemRepresentation.utf8)
         let target = try await keys.register(env, update: update)
-        let enabled = try await keys.configureCloud(.enable, manager: "Manager") { nil }
+        let enabled = try await keys.configureCloud(.enable, coordinator: "Coordinator") { nil }
         #expect(enabled.keys.isEmpty)
         func allow(_ operation: KeyGrant.Operation, branch: String = "main", actor: Int = 42) async throws {
             let report = try await keys.answer(.list) { [repo] }
@@ -1331,10 +1359,23 @@ struct DistributionTests {
         }
         var local = KeyGrant(.privateRun, repository: repo)
         local.alias = "DEPLOY_TOKEN"
-        _ = try await keys.answer(.grant(key.id, key.revision, local, login: "")) { [repo] }
+        let environment = RepositoryEnvironment(store: MemorySecretStore())
+        for kind in [RepositoryKeyKind.secret, .variable] {
+            _ = try await keys.repositoryEntries(.init(repository: repo, kind: kind, action: .set("deploy_token", "value", replacing: false)), in: environment)
+            await #expect(throws: HostSettingsError.self) {
+                try await keys.answer(.grant(key.id, key.revision, local, login: ""), environment: environment) { [repo] }
+            }
+            _ = try await keys.repositoryEntries(.init(repository: repo, kind: kind, action: .remove("DEPLOY_TOKEN")), in: environment)
+        }
+        _ = try await keys.answer(.grant(key.id, key.revision, local, login: ""), environment: environment) { [repo] }
+        for kind in [RepositoryKeyKind.secret, .variable] {
+            await #expect(throws: HostSettingsError.self) {
+                try await keys.repositoryEntries(.init(repository: repo, kind: kind, action: .set("deploy_token", "value", replacing: false)), in: environment)
+            }
+        }
         #expect(try await keys.addingSecrets(to: RepositoryValues(), for: repo).secrets["DEPLOY_TOKEN"] == "private-test-value")
         #expect(try await keys.shared(repo, alias: "DEPLOY_TOKEN").isEmpty)
-        _ = try await keys.configureCloud(.enable, manager: "First") { nil }
+        _ = try await keys.configureCloud(.enable, coordinator: "First") { nil }
         cloud.installation.withLock { $0 = UUID() }
         await #expect(throws: HostSettingsError.self) { try await keys.addingSecrets(to: RepositoryValues(), for: repo) }
         #expect(try await keys.addingSecrets(to: RepositoryValues(), for: publicRepo).secrets.isEmpty)
@@ -1526,7 +1567,7 @@ struct DistributionTests {
         #expect(try FileManager.default.contentsOfDirectory(atPath: work.path).isEmpty)
     }
 
-    @Test func iCloudActivationRestoresSigningOnlyAfterManagerConfirmation() async throws {
+    @Test func iCloudActivationRestoresSigningOnlyAfterCoordinatorConfirmation() async throws {
         let cloud = MemoryReleaseCloud()
         let old = MemorySecretStore()
         let fresh = MemorySecretStore()
@@ -1590,7 +1631,7 @@ struct DistributionTests {
         let registry = ReleaseKeychain(store: old, cloud: cloud, identities: { [certificate] },
             transfer: { _ in throw CocoaError(.fileReadNoPermission) },
             install: { _, _ in Issue.record("Enrollment should use the installed identity.") }, checkSigning: { _, _ in })
-        let enabled = try await registry.configureCloud(.enable, manager: "Old") { nil }
+        let enabled = try await registry.configureCloud(.enable, coordinator: "Old") { nil }
         let first = try #require(enabled.sync)
         #expect(first.identities == 1 && first.problems.isEmpty)
         #expect(try PropertyListDecoder().decode(ReleaseBinding.self, from: #require(old.read())).activation.id == first.id)
@@ -1615,7 +1656,7 @@ struct DistributionTests {
                                                 authorize: { [repo] })
         let latest = try #require(updated.sync)
         await #expect(throws: HostSettingsError.self) {
-            try await replacement.configureCloud(.restore(first), manager: "New") { nil }
+            try await replacement.configureCloud(.restore(first), coordinator: "New") { nil }
         }
         #expect(fresh.read() == nil)
         try fresh.write(try #require(old.read()))
@@ -1627,7 +1668,7 @@ struct DistributionTests {
             return
         }
         #expect(migration.message.contains("Restore on This Mac"))
-        let result = try await replacement.configureCloud(.restore(latest), manager: "New") { nil }
+        let result = try await replacement.configureCloud(.restore(latest), coordinator: "New") { nil }
         #expect(installs.withLock { $0 } == [certificate.id])
         let restored = try await ReleaseKeychain(store: fresh, cloud: cloud).signingKey(for: repo, team: "TEAM")
         #expect(restored.name == "Updated" && restored.repositories == [repo] && restored.signing?.users.map(\.id) == [42])
@@ -1635,10 +1676,10 @@ struct DistributionTests {
         cloud.installation.withLock { $0 = originalMac }
         await #expect(throws: HostSettingsError.self) { try await registry.signingKey(for: repo, team: "TEAM") }
         guard case .failure(let failure) = try await registry.signingAuthorization(for: repo, team: "TEAM") else {
-            Issue.record("The old manager still has signing access.")
+            Issue.record("The old coordinator still has signing access.")
             return
         }
-        #expect(failure.message.contains("another manager"))
+        #expect(failure.message.contains("another coordinator"))
         cloud.installation.withLock { $0 = restoredMac }
         let bytes = try JSONEncoder().encode(result)
         #expect(!String(decoding: bytes, as: UTF8.self).contains("fixture"))
@@ -1649,10 +1690,10 @@ struct DistributionTests {
             transfer: { _ in throw CocoaError(.fileReadNoPermission) }, install: { _, _ in },
             checkSigning: { _, _ in throw HostSettingsError("Failed signing test.") })
         let selection = try #require(result.sync)
-        let recovered = try await failing.configureCloud(.restore(selection), manager: "New") { nil }
+        let recovered = try await failing.configureCloud(.restore(selection), coordinator: "New") { nil }
         let failed = try #require(recovered.sync)
         #expect(failed.problems.isEmpty)
-        let passing = try await replacement.configureCloud(.restore(failed), manager: "New") { nil }
+        let passing = try await replacement.configureCloud(.restore(failed), coordinator: "New") { nil }
         #expect(passing.sync?.problems.isEmpty == true)
         #expect(try await replacement.answer(.list, authorize: { [] }).sync == passing.sync)
         let beforeRemoval = try await replacement.answer(.list) { [repo] }
@@ -1667,20 +1708,20 @@ struct DistributionTests {
     @Test func laterDeliveryCanReplaceAnEmptyRegistryButNotNewKeys() async throws {
         let cloud = MemoryReleaseCloud()
         let replacement = ReleaseKeychain(store: MemorySecretStore(), cloud: cloud)
-        let empty = try await replacement.configureCloud(.enable, manager: "Replacement") { nil }
+        let empty = try await replacement.configureCloud(.enable, coordinator: "Replacement") { nil }
         let original = ReleaseKeychain(store: MemorySecretStore(), cloud: cloud)
         let material = ReleaseKeyRequest.Material.notarization(keyID: "KEY", issuerID: UUID(),
             pem: Data(P256.Signing.PrivateKey().pemRepresentation.utf8))
         let added = try await original.answer(.add(name: "Key", material: material), authorize: { [] })
-        let arrived = try await original.configureCloud(.enable, manager: "Previous") { nil }
+        let arrived = try await original.configureCloud(.enable, coordinator: "Previous") { nil }
         let selected = try #require(arrived.sync)
-        let restored = try await replacement.configureCloud(.restore(selected), manager: "Replacement") { nil }
+        let restored = try await replacement.configureCloud(.restore(selected), coordinator: "Replacement") { nil }
         #expect(restored.keys == added.keys)
         let other = try #require(empty.sync)
         await #expect(throws: HostSettingsError.self) {
-            try await replacement.configureCloud(.restore(other), manager: "Replacement") { nil }
+            try await replacement.configureCloud(.restore(other), coordinator: "Replacement") { nil }
         }
-        let switched = try await original.configureCloud(.restore(other), manager: "Previous") { nil }
+        let switched = try await original.configureCloud(.restore(other), coordinator: "Previous") { nil }
         #expect(switched.keys.isEmpty && switched.sync?.id == other.id)
         let key = try #require(restored.keys.first)
         let repo = GitHubRepository(id: 7, fullName: "owner/app", isPrivate: true, visibility: "private")
@@ -1703,13 +1744,13 @@ struct DistributionTests {
             install: { _, _ in Issue.record("Refresh should not install anything.") })
         let added = try await registry.answer(.add(name: "Certificate", material: .installed(fingerprint: identity.id)),
                                                authorize: { [] })
-        _ = try await registry.configureCloud(.enable, manager: "Manager") { nil }
-        let refreshed = try await registry.configureCloud(.refresh, manager: "Manager") { nil }
+        _ = try await registry.configureCloud(.enable, coordinator: "Coordinator") { nil }
+        let refreshed = try await registry.configureCloud(.refresh, coordinator: "Coordinator") { nil }
         #expect(refreshed.keys == added.keys)
         #expect(refreshed.sync?.identities == 0)
         #expect(refreshed.sync?.problems.first?.contains("expired") == true)
         let selection = try #require(refreshed.sync)
-        let restored = try await registry.configureCloud(.restore(selection), manager: "Manager") { nil }
+        let restored = try await registry.configureCloud(.restore(selection), coordinator: "Coordinator") { nil }
         #expect(restored.sync?.problems == selection.problems)
     }
 
@@ -1732,7 +1773,7 @@ struct DistributionTests {
         let allowed = try await registry.answer(.access(id: key.id, revision: key.revision, repository: repo, allow: true),
                                                 authorize: { [repo] })
         let grant = try #require(allowed.keys.first)
-        let enrollment = Task { try await registry.configureCloud(.enable, manager: "Manager") { nil } }
+        let enrollment = Task { try await registry.configureCloud(.enable, coordinator: "Coordinator") { nil } }
         try await waitUntil { exporting.withLock { $0 } }
         _ = try await registry.answer(.access(id: grant.id, revision: grant.revision, repository: repo, allow: false),
                                       authorize: { [repo] })
@@ -1752,7 +1793,7 @@ struct DistributionTests {
                 guard available.withLock({ $0 }) else { throw CocoaError(.fileReadNoPermission) }
                 return ReleaseIdentity(data: Data([1]), password: "fixture")
             }, install: { _, _ in Issue.record("Already installed.") })
-        _ = try await registry.configureCloud(.enable, manager: "Mac") { nil }
+        _ = try await registry.configureCloud(.enable, coordinator: "Mac") { nil }
         let material = ReleaseKeyRequest.Material.installed(fingerprint: identity.id)
         let added = try await registry.answer(.add(name: "Key", material: material), authorize: { [] })
         #expect(added.sync?.identities == 0)
@@ -1790,14 +1831,14 @@ struct DistributionTests {
         let original = try #require(list.keys.last)
         let setup = try await registry.answer(.pin(key.id, key.revision, identity: original.id), authorize: { [] })
         let selected = try #require(setup.keys.first)
-        let enabled = try await registry.configureCloud(.enable, manager: "Mac") { nil }
+        let enabled = try await registry.configureCloud(.enable, coordinator: "Mac") { nil }
         let sync = try #require(enabled.sync)
         func record() throws -> CloudReleases {
             try PropertyListDecoder().decode(CloudReleases.self, from: #require(cloud.read(sync.id)))
         }
         #expect(try record().automatic["TEAM"] == "old")
         renewed.withLock { $0 = true }
-        _ = try await registry.configureCloud(.refresh, manager: "Mac") { nil }
+        _ = try await registry.configureCloud(.refresh, coordinator: "Mac") { nil }
         #expect(try record().automatic["TEAM"] == "old")
         let addedNew = try await registry.answer(.add(name: "Renewal", material: .installed(fingerprint: "new")), authorize: { [] })
         let replacement = try #require(addedNew.keys.last)
@@ -1821,7 +1862,7 @@ struct DistributionTests {
         let key = ReleaseKey(id: UUID(), revision: UUID(), name: "Team", kind: .notarization(keyID: "KEY", issuerID: UUID()),
                              signing: AutomaticSigning(teamID: "TEAM"))
         let registration = ReleaseKey(id: UUID(), revision: UUID(), name: "New", kind: .developerID(identities[1]))
-        let previous = CloudReleases(activation: .init(id: UUID(), owner: UUID()), manager: "Old",
+        let previous = CloudReleases(activation: .init(id: UUID(), owner: UUID()), coordinator: "Old",
             entries: [.init(key: key), .init(key: registration)],
             certificates: ["old": old, "new": new], automatic: ["TEAM": "old"],
             problems: ["old": "Previous signing check failed."])
@@ -1837,7 +1878,7 @@ struct DistributionTests {
         func received() throws -> CloudReleases {
             try PropertyListDecoder().decode(CloudReleases.self, from: #require(cloud.read(id)))
         }
-        _ = try await registry.configureCloud(.restore(previous.summary), manager: "New") { nil }
+        _ = try await registry.configureCloud(.restore(previous.summary), coordinator: "New") { nil }
         let restored = try received()
         #expect(restored.certificates["new"] != nil)
         #expect(restored.automatic["TEAM"] == "old")
@@ -1854,33 +1895,33 @@ struct DistributionTests {
             pem: Data(P256.Signing.PrivateKey().pemRepresentation.utf8))
         let original = try await keys.answer(.add(name: "Key", material: material), authorize: { [] })
         local.failWrites(with: CocoaError(.fileWriteNoPermission))
-        await #expect(throws: CocoaError.self) { try await keys.configureCloud(.enable, manager: "Mac") { nil } }
+        await #expect(throws: CocoaError.self) { try await keys.configureCloud(.enable, coordinator: "Mac") { nil } }
         #expect(cloud.accounts().isEmpty)
         #expect(try await keys.answer(.list, authorize: { [] }).keys == original.keys)
         let healthy = MemorySecretStore()
         try healthy.write(try #require(local.read()))
         let reopened = ReleaseKeychain(store: healthy, cloud: cloud)
-        let enabled = try await reopened.configureCloud(.enable, manager: "Mac") { nil }
+        let enabled = try await reopened.configureCloud(.enable, coordinator: "Mac") { nil }
         let sync = try #require(enabled.sync)
         let destination = MemorySecretStore()
         destination.failWrites(with: CocoaError(.fileWriteNoPermission))
         let replacement = ReleaseKeychain(store: destination, cloud: cloud)
-        await #expect(throws: CocoaError.self) { try await replacement.configureCloud(.restore(sync), manager: "New") { nil } }
+        await #expect(throws: CocoaError.self) { try await replacement.configureCloud(.restore(sync), coordinator: "New") { nil } }
         #expect(try await reopened.answer(.list, authorize: { [] }).sync == sync)
         try cloud.remove(sync.id, revision: sync.revision)
         await #expect(throws: HostSettingsError.self) { try await reopened.answer(.list, authorize: { [] }) }
         let other = ReleaseKeychain(store: MemorySecretStore(), cloud: cloud)
-        let available = try await other.configureCloud(.enable, manager: "Other") { nil }
+        let available = try await other.configureCloud(.enable, coordinator: "Other") { nil }
         let selection = try #require(available.sync)
-        let recovered = try await reopened.configureCloud(.restore(selection), manager: "Mac") { nil }
+        let recovered = try await reopened.configureCloud(.restore(selection), coordinator: "Mac") { nil }
         #expect(recovered.sync?.id == selection.id)
         let active = try #require(recovered.sync)
         await #expect(throws: HostSettingsError.self) {
-            try await reopened.configureCloud(.startNew, manager: "Mac") { nil }
+            try await reopened.configureCloud(.startNew, coordinator: "Mac") { nil }
         }
         try cloud.remove(active.id, revision: active.revision)
         #expect(try await reopened.recoveryChoices().missing)
-        let replacementRegistry = try await reopened.configureCloud(.startNew, manager: "Mac") { nil }
+        let replacementRegistry = try await reopened.configureCloud(.startNew, coordinator: "Mac") { nil }
         #expect(replacementRegistry.keys.isEmpty && replacementRegistry.sync?.id != active.id)
         #expect(try await !reopened.recoveryChoices().missing)
     }
@@ -2025,7 +2066,7 @@ struct DistributionTests {
         }
         await #expect(throws: HostSettingsError.self) {
             try await registry.answer(.remove(id: key.id, revision: key.revision)) {
-                throw HostSettingsError("The requesting dashboard has been unpaired.")
+                throw HostSettingsError("The requesting client has been unpaired.")
             }
         }
         #expect(store.read() == data)

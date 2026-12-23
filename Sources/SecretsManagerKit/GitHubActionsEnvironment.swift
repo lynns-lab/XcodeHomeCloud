@@ -2,7 +2,7 @@ import Foundation
 import Subprocess
 import XcodeRunnerHostProtocol
 
-/// GitHub mutations use the dashboard user's gh login. No token or value is sent to the manager.
+/// GitHub mutations use the paired Mac user's gh login. No token or value is sent to the coordinator.
 package struct GitHubActionsEnvironment: Sendable {
     let repository: GitHubRepository
     package var environment: String?

@@ -3,8 +3,8 @@
 ## Update and verify a rollout
 
 1. Turn off **Take new jobs** and wait for running jobs and cleanup to finish.
-2. On runners that execute dashboard workflows, install the [engine matching the new app](Development.md#install-the-workflow-engine). Repeat the [service installation](NativeHost.md#install) with an app signed by the same team. Update the manager first, then its runners and dashboards. The installer keeps `XcodeHomeRunner.previous.app`. On a dashboard, replace the app in Applications.
-3. Compare the dashboard CLI’s `--version` with `.buildProvenance` in `host status` and `host status --mac NAME`. A null value means the build is unknown. A dirty build includes uncommitted changes beyond its reported commit.
+2. On runners that execute submitted workflows, install the [engine matching the new app](Development.md#install-the-workflow-engine). Repeat the [service installation](NativeHost.md#install) with an app signed by the same team. Update the coordinator first, then its runners and clients. The installer keeps `XcodeHomeRunner.previous.app`. On a paired Mac, replace the app in Applications.
+3. Compare the paired Mac CLI’s `--version` with `.buildProvenance` in `host status` and `host status --mac NAME`. A null value means the build is unknown. A dirty build includes uncommitted changes beyond its reported commit.
 4. Turn **Take new jobs** back on for each Mac you drained.
 
 If the XcodeHomeRunner service fails to start, check `launchctl print "gui/$(id -u)/lynnpd.xcodehomerunner"`. Service logs are under `~/Library/Application Support/XcodeRunnerKit/logs`. Check `runner-host.stderr.log` for startup failures, `runners/<runner-name>.log` for service output, and the runner installation’s `_diag` folder for GitHub diagnostics.
@@ -52,7 +52,7 @@ Drain jobs and stop other tools using the files, then choose **Restart to Apply�
 | `RemotePackages` | Swift package seeds and writable working copies |
 | `Runners` | GitHub runner installations and credentials |
 
-When Xcode can’t read external storage, the runner keeps macOS workspaces and build products in `Build/XcodeHomeRunner.asif` on the selected disk. The image grows as jobs write data. The runner mounts it at `~/Library/XcodeRunnerKit/JobVolume` and passes its `Jobs` folder to macOS jobs and dashboard workflows as `XCODE_RUNNER_HOST_STORAGE_DIRECTORY`. Existing files outside the image stay in place. The shared compiler cache and runner installations keep their original locations.
+When Xcode can’t read external storage, the runner keeps macOS workspaces and build products in `Build/XcodeHomeRunner.asif` on the selected disk. The image grows as jobs write data. The runner mounts it at `~/Library/XcodeRunnerKit/JobVolume` and passes its `Jobs` folder to macOS jobs and submitted workflows as `XCODE_RUNNER_HOST_STORAGE_DIRECTORY`. Existing files outside the image stay in place. The shared compiler cache and runner installations keep their original locations.
 
 The runner reuses the image on subsequent launches, even if Xcode later gains access to the disk. When you move storage to a larger disk, the runner increases the image’s capacity at the next mount. The runner ejects the image at shutdown. If another process keeps it open, the runner can reuse it at startup. Close tools using the image before moving storage.
 
@@ -62,7 +62,7 @@ The service stages obsolete compiler cache generations under `.obsolete-generati
 
 ## Diagnose a queued GitHub job
 
-Check the job’s `runs-on` labels against the runner’s current environment and workload limit. A paused Mac or a limit of zero accepts no new jobs for that queue. Check **General → GitHub** for sign-in errors and select **Repositories → Private** or **Repositories → Public** for repository permissions. The manager uses **Actions: read** for run history and job durations.
+Check the job’s `runs-on` labels against the runner’s current environment and workload limit. A paused Mac or a limit of zero accepts no new jobs for that queue. Check **General → GitHub** for sign-in errors and select **Repositories → Private** or **Repositories → Public** for repository permissions. The coordinator uses **Actions: read** for run history and job durations.
 
 If the macOS limit is above zero and Xcode can’t read job storage, the Mac’s status shows the volume name and `host status` reports it in `xcodeStorageAccessDeniedOnVolume`. The runner retries automatically. While it cannot prepare a readable job folder, it skips macOS jobs from GitHub and direct macOS tests but still accepts direct builds. Check that the disk is connected and has free space.
 
@@ -70,23 +70,23 @@ Timeline paths are relative to `~/Library/Application Support/XcodeRunnerKit`. E
 
 ### Public VM jobs
 
-1. On the manager, open `logs/github-job-timeline.jsonl`. Each selected repository has its own listener. All listeners on that manager use the name `xhr-public-manager-<hostID>`, where `hostID` is the manager's lowercase UUID. Filter by `repositoryID` and use `listener.sessionID` to distinguish sessions. Match `pollSent.capacity` to `pollResponded.assignedJobs` by `pollID`. Capacity includes runners already reserved for this repository and idle VMs that can take its jobs.
-2. Compare `assignmentReceived`, `slotAcquired` and `runnerDispatched` to see when the manager received work, chose a Mac (`macID`, `vmSlot`) and confirmed delivery. For demand reported only as a count, use `pollResponded` or `sessionOpened` and look for `source: assignmentCount`.
-3. On that Mac, including when the manager runs a VM, open `logs/runners/github-job-timeline.jsonl`. Match `dispatchID` to `runnerLaunched` (JIT sent to the VM), `workerObserved` (job start hook) and `admissionEnded` (listener exit).
-4. GitHub can give the runner a different job. Match `repositoryID` and `runnerID` on the manager’s `jobStarted` to the dispatch, then use that event’s `jobID` to find the actual assignment. Compare the timestamps for the same assignment attempt, using `scaleSetAssignTime` to distinguish retries. A zero `runnerRequestID` does not identify a job.
+1. On the coordinator, open `logs/github-job-timeline.jsonl`. Each selected repository has its own listener. All listeners on that coordinator use the name `xhr-public-manager-<hostID>`, where `hostID` is the coordinator's lowercase UUID. Filter by `repositoryID` and use `listener.sessionID` to distinguish sessions. Match `pollSent.capacity` to `pollResponded.assignedJobs` by `pollID`. Capacity includes runners already reserved for this repository and idle VMs that can take its jobs.
+2. Compare `assignmentReceived`, `slotAcquired` and `runnerDispatched` to see when the coordinator received work, chose a Mac (`macID`, `vmSlot`) and confirmed delivery. For demand reported only as a count, use `pollResponded` or `sessionOpened` and look for `source: assignmentCount`.
+3. On that Mac, including when the coordinator runs a VM, open `logs/runners/github-job-timeline.jsonl`. Match `dispatchID` to `runnerLaunched` (JIT sent to the VM), `workerObserved` (job start hook) and `admissionEnded` (listener exit).
+4. GitHub can give the runner a different job. Match `repositoryID` and `runnerID` on the coordinator’s `jobStarted` to the dispatch, then use that event’s `jobID` to find the actual assignment. Compare the timestamps for the same assignment attempt, using `scaleSetAssignTime` to distinguish retries. A zero `runnerRequestID` does not identify a job.
 
 ### Private jobs
 
-The manager opens one scale set per selected private repository and workload. Its name is `xhr-<workload>-manager-<hostID>`, where the workload is `simulator`, `macos` or `checks`. Each set advertises the workload label and the labels shared by all configured Macs for that repository and workload. A paused or sleeping Mac retains its labels but contributes no idle slots. A limit of zero removes that Mac from the label calculation.
+The coordinator opens one scale set per selected private repository and workload. Its name is `xhr-<workload>-manager-<hostID>`, where the workload is `simulator`, `macos` or `checks`. Each set advertises the workload label and the labels shared by all configured Macs for that repository and workload. A paused or sleeping Mac retains its labels but contributes no idle slots. A limit of zero removes that Mac from the label calculation.
 
-1. In the manager’s `logs/github-job-timeline.jsonl`, filter by `repositoryID` and `workload`. Check `sessionOpened` and match `pollSent.capacity` to `pollResponded.assignedJobs` by `pollID`. Capacity counts active reservations for the set and idle slots with an available runner folder. Slots needed by earlier pool waiters are excluded.
+1. In the coordinator’s `logs/github-job-timeline.jsonl`, filter by `repositoryID` and `workload`. Check `sessionOpened` and match `pollSent.capacity` to `pollResponded.assignedJobs` by `pollID`. Capacity counts active reservations for the set and idle slots with an available runner folder. Slots needed by earlier pool waiters are excluded.
 2. Look for `assignmentReceived`, `slotAcquired` and `runnerDispatched`. The latter two share a `dispatchID` and identify the Mac by `macID`. A dispatch based on statistics alone has `source: assignmentCount`.
-3. On that Mac, match the same `dispatchID` in `logs/github-job-timeline.jsonl` to `runnerLaunched`, `workerObserved` and `admissionEnded`. On the manager, use `repositoryID` and `runnerID` to find the actual job in `jobStarted` and `jobCompleted`. GitHub can give a runner any pending job in its set.
-4. For `listenerUnavailable`, check the manager’s `logs/runner-host.stderr.log`. On the manager, `xcode-runner host status` lists failures under `nativeListenerErrors[workload][repositoryID]` even when the manager has no local runner folders. In `xcode-runner host status --mac NAME`, find the row in `runners` by `jobRepositoryID` and `jobWorkload`, then read `state` and `configurationError`.
+3. On that Mac, match the same `dispatchID` in `logs/github-job-timeline.jsonl` to `runnerLaunched`, `workerObserved` and `admissionEnded`. On the coordinator, use `repositoryID` and `runnerID` to find the actual job in `jobStarted` and `jobCompleted`. GitHub can give a runner any pending job in its set.
+4. For `listenerUnavailable`, check the coordinator’s `logs/runner-host.stderr.log`. On the coordinator, `xcode-runner host status` lists failures under `nativeListenerErrors[workload][repositoryID]` even when the coordinator has no local runner folders. In `xcode-runner host status --mac NAME`, find the row in `runners` by `jobRepositoryID` and `jobWorkload`, then read `state` and `configurationError`.
 
-Direct submissions still record `admissionQueued` and `slotAcquired` with `prioritySource: dashboard`. Local CLI and direct submissions can reserve slots before a GitHub runner starts.
+Direct submissions still record `admissionQueued` and `slotAcquired` with `prioritySource: client`. Local CLI and direct submissions can reserve slots before a GitHub runner starts.
 
-Use `repositoryID`, `listener.scaleSetID` and a nonzero `runnerRequestID` to follow a request across sessions. A workflow run can have several jobs. Use `jobID` when the request ID is missing, or `pollID` for an aggregate assignment. Dashboard submissions use `submissionID`. For a stopped dashboard run, `dashboardOperationStopped` records the reason. Check the `GitHub job timeline` category in Console for write failures.
+Use `repositoryID`, `listener.scaleSetID` and a nonzero `runnerRequestID` to follow a request across sessions. A workflow run can have several jobs. Use `jobID` when the request ID is missing, or `pollID` for an aggregate assignment. Client submissions use `submissionID`. For a stopped client run, `clientOperationStopped` records the reason. Check the `GitHub job timeline` category in Console for write failures.
 
 ## Local settings and MCP
 
@@ -104,7 +104,7 @@ ssh -T ci-host 'exec "$HOME/Library/Application Support/XcodeRunnerKit/bin/xcode
 
 ## Register a runner manually
 
-Select the repository on the manager to accept jobs. For a manual registration, download the [macOS ARM64 runner archive](https://github.com/actions/runner/releases/tag/v2.338.0) and run the following from an authenticated `gh` session on the runner.
+Select the repository on the coordinator to accept jobs. For a manual registration, download the [macOS ARM64 runner archive](https://github.com/actions/runner/releases/tag/v2.338.0) and run the following from an authenticated `gh` session on the runner.
 
 ```sh
 setup="$HOME/Applications/XcodeHomeRunner.app/Contents/Resources/HostSetup"

@@ -2,11 +2,11 @@ import Foundation
 import SecretsManagerKit
 import XcodeRunnerHostProtocol
 
-/// Safe to send to an approved dashboard. The activation and key material never travel in a report.
+/// Safe to send to an approved client. The activation and key material never travel in a report.
 package struct ReleaseSync: Codable, Sendable, Equatable, Identifiable {
     package let id: UUID
     package let revision: UUID
-    package let manager: String
+    package let coordinator: String
     package let updated: Date
     package let identities: Int
     package let problems: [String]
@@ -57,9 +57,13 @@ struct ReleaseBinding: Codable {
 }
 
 struct CloudReleases: Codable, Sendable {
+    private enum CodingKeys: String, CodingKey {
+        case activation, revision, updated, entries, certificates, automatic, problems
+        case coordinator = "manager"
+    }
     var activation: ReleaseActivation
     var revision = UUID()
-    var manager: String
+    var coordinator: String
     var updated = Date()
     var entries: [ReleaseKeychain.Entry]
     var certificates: [String: ReleaseIdentity] = [:]
@@ -76,7 +80,7 @@ struct CloudReleases: Codable, Sendable {
         let expired = certificates.keys.filter { usable[$0] == nil }.map { id in
             "Developer ID \(id.suffix(12)) has expired. Replace it before restoring signing."
         }.sorted()
-        return ReleaseSync(id: activation.id, revision: revision, manager: manager, updated: updated,
+        return ReleaseSync(id: activation.id, revision: revision, coordinator: coordinator, updated: updated,
                            identities: usable.count, problems: Set(problems.values).sorted() + expired)
     }
 
@@ -120,7 +124,7 @@ struct CloudReleases: Codable, Sendable {
                         preferred[team] = identity
                         required.insert(identity.id)
                     } else {
-                        problems[team] = "No valid Developer ID identity for team \(team) on the manager."
+                        problems[team] = "No valid Developer ID identity for team \(team) on the coordinator."
                     }
                 }
             } catch {
@@ -132,7 +136,7 @@ struct CloudReleases: Codable, Sendable {
             problems[id] = nil
             do {
                 guard let transfer else {
-                    throw HostSettingsError("Install this identity on the manager, then choose Update Signing Identities in iCloud Keychain.")
+                    throw HostSettingsError("Install this identity on the coordinator, then choose Update Signing Identities in iCloud Keychain.")
                 }
                 certificates[id] = try transfer(id)
             } catch {
@@ -199,7 +203,7 @@ extension ReleaseKeychain {
         }
         var record = try synchronized(binding.activation.id)
         guard record.activation == binding.activation else {
-            return .failure(HostSettingsError("This release keychain was restored on another manager. Review iCloud Keychain on the manager."))
+            return .failure(HostSettingsError("This release keychain was restored on another coordinator. Review iCloud Keychain on the coordinator."))
         }
         if try pinLegacy(&record.entries, automatic: record.automatic) {
             _ = try saveChanges(&record)
@@ -210,7 +214,7 @@ extension ReleaseKeychain {
         return .success((record.entries, record))
     }
 
-    /// Older managers prepared an identity per team, sometimes without registering it.
+    /// Older coordinators prepared an identity per team, sometimes without registering it.
     /// Bind only the prepared fingerprint. A registered identity retains its own narrower grants.
     private func pinLegacy(_ entries: inout [Entry], automatic: [String: String]) throws -> Bool {
         var changed = false
@@ -275,7 +279,7 @@ extension ReleaseKeychain {
         return record.summary
     }
 
-    /// Called only by the local manager's recovery sheet. Listing never installs or activates an identity.
+    /// Called only by the local coordinator's recovery sheet. Listing never installs or activates an identity.
     package func recoveryChoices() throws -> (choices: [ReleaseRecovery], problems: [String], missing: Bool) {
         var choices: [ReleaseRecovery] = []
         var problems: [String] = []
@@ -299,7 +303,7 @@ extension ReleaseKeychain {
         case rolledBackCloud(Bool)
     }
 
-    package func configureCloud(_ action: ReleaseCloudAction, manager: String,
+    package func configureCloud(_ action: ReleaseCloudAction, coordinator: String,
                                 progress: @Sendable (RecoveryStep) -> Void = { _ in },
                                 authorize: @MainActor @Sendable () throws -> UndoApprovalChange?) async throws -> ReleaseKeyReport {
         guard !activating else { throw HostSettingsError("Wait for the current iCloud Keychain change to finish.") }
@@ -316,10 +320,10 @@ extension ReleaseKeychain {
                     throw HostSettingsError("The release keychain changed. Refresh and review it first.")
                 }
             } else if local.binding != nil {
-                throw HostSettingsError("This manager already uses iCloud Keychain.")
+                throw HostSettingsError("This coordinator already uses iCloud Keychain.")
             }
             previous = nil
-            record = CloudReleases(activation: .init(id: UUID(), owner: UUID()), manager: manager, entries: local.entries)
+            record = CloudReleases(activation: .init(id: UUID(), owner: UUID()), coordinator: coordinator, entries: local.entries)
             for i in record.entries.indices {
                 if let item = record.entries[i].localIdentity, let team = record.entries[i].key.signing?.teamID {
                     record.certificates[item.fingerprint] = item.archive
@@ -346,7 +350,7 @@ extension ReleaseKeychain {
                 existing = current.entries
             }
             guard existing.isEmpty else {
-                throw HostSettingsError("This manager already has a different release keychain. Restoring would replace it.")
+                throw HostSettingsError("This coordinator already has a different release keychain. Restoring would replace it.")
             }
             let selected = try synchronized(selection.id)
             guard selected.revision == selection.revision else {
@@ -356,7 +360,7 @@ extension ReleaseKeychain {
             record = selected
             record.activation = .init(id: selection.id, owner: UUID())
             record.revision = UUID()
-            record.manager = manager
+            record.coordinator = coordinator
             record.updated = Date()
         }
 
@@ -374,7 +378,7 @@ extension ReleaseKeychain {
         } catch let failure {
             do { try await undoApprovalChange?() }
             catch {
-                throw HostSettingsError("\(failure.localizedDescription) Could not restore dashboard approvals. \(error.localizedDescription)")
+                throw HostSettingsError("\(failure.localizedDescription) Could not restore client approvals. \(error.localizedDescription)")
             }
             throw failure
         }
@@ -401,7 +405,7 @@ extension ReleaseKeychain {
             }
             try store.write(binding)
         } catch let failure {
-            // Do not leave the previous manager displaced if local activation fails.
+            // Do not leave the previous coordinator displaced if local activation fails.
             do {
                 if let previous { try write(previous, replacing: record.revision) }
                 else { try cloud.remove(record.activation.id, revision: record.revision) }

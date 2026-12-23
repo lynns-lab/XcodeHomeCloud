@@ -9,7 +9,7 @@ import XcodeRunnerHostSupport
 final class OverviewViewController: NSHostingController<OverviewView>, SavingPaneViewController {
     let saving: any PaneSaving
 
-    init(model: OverviewModel, window: DashboardWindowModel) {
+    init(model: OverviewModel, window: ClientWindowModel) {
         saving = model
         super.init(rootView: OverviewView(model: model, window: window))
         // The split view and the window decide the pane's size.
@@ -22,7 +22,7 @@ final class OverviewViewController: NSHostingController<OverviewView>, SavingPan
 @MainActor
 struct OverviewView: View {
     @Bindable var model: OverviewModel
-    let window: DashboardWindowModel
+    let window: ClientWindowModel
     @State private var loginToDisconnect: String?
 
     var body: some View {
@@ -32,6 +32,7 @@ struct OverviewView: View {
             Color.clear
         } else if let github = model.github {
             repositories(github)
+                .disabled(!model.coordinator.canAdminister)
                 .alert(model.repositoryMessages.first ?? "", isPresented: $model.showingIssue) {
                     if model.needsPublicVM {
                         Button("All Runners") { window.pane = .settings(.runners) }
@@ -48,8 +49,8 @@ struct OverviewView: View {
     }
 
     @ViewBuilder private func repositories(_ github: GitHubReport) -> some View {
-        if let manager = github.managerName {
-            ContentUnavailableView("Managed by \(manager)", systemImage: "desktopcomputer")
+        if let coordinator = github.coordinatorName {
+            ContentUnavailableView("Managed by \(coordinator)", systemImage: "desktopcomputer")
         } else if github.configurationReadError != nil {
             ContentUnavailableView("Cannot Read Repository Settings", systemImage: "exclamationmark.triangle")
         } else if github.accountLogin == nil && github.runnerStatuses.isEmpty {
@@ -68,11 +69,11 @@ struct OverviewView: View {
     private var general: some View {
         Form {
             if let github = model.github, github.accountLogin != nil || github.isConnecting
-                || (github.hasRestored && github.managerName == nil) || !model.accountErrors.isEmpty {
+                || (github.hasRestored && github.coordinatorName == nil) || !model.accountErrors.isEmpty {
                 account(github)
             }
             if let service = window.service {
-                HostDashboardsSection(management: service.management)
+                HostClientsSection(management: service.management)
             }
             thisMac
         }
@@ -88,31 +89,35 @@ struct OverviewView: View {
             }
             if let login = window.login {
                 if let setup = login.setup { ThisMacSetupRow(setup: setup, window: window) }
-                DashboardLoginToggle(login: login)
+                ClientLoginToggle(login: login)
+            }
+            if case .remote(let hosts, let paired) = window.coordinator,
+               let access = hosts.settings(of: paired.id)?.report?.access {
+                LabeledContent("Access", value: access.title)
             }
             let grant = pairing.grantedHost
-            let host = pairing.dashboardHost
-            if let management = service?.management, let manager = management.manager {
+            let host = pairing.clientHost
+            if let management = service?.management, let coordinator = management.coordinator {
                 LabeledContent("Managed by") {
-                    Text(manager.name)
-                    if let mismatch = management.versionMismatches[manager.id] {
+                    Text(coordinator.name)
+                    if let mismatch = management.versionMismatches[coordinator.id] {
                         StatusDetails(title: "Update required", messages: [
-                            "\(mismatch.explanation(of: manager.name, for: .thisMac)) Until then, \(manager.name) cannot manage this Mac."
+                            "\(mismatch.explanation(of: coordinator.name, for: .thisMac)) Until then, \(coordinator.name) cannot manage this Mac."
                         ])
                     }
                     if let host, host.hostID == grant?.hostID {
-                        if window.manager?.pairingID != host.id {
+                        if window.coordinator?.pairingID != host.id {
                             Button("Show Group") { window.showPairedHost() }
                         }
                         DisconnectHostMenu(pairing: pairing)
-                    } else if let grant, window.manager?.remoteHost?.hostID != grant.hostID {
+                    } else if let grant, window.coordinator?.remoteHost?.hostID != grant.hostID {
                         Button("Show Group") { window.showGroup() }
                     }
                 }
             }
             if let host, host.hostID != grant?.hostID {
                 LabeledContent(host.name) {
-                    if window.manager?.pairingID != host.id {
+                    if window.coordinator?.pairingID != host.id {
                         Button("Show Group") { window.showPairedHost() }
                     } else if service != nil, grant == nil {
                         Button("Show This Mac Only") { window.showThisMac() }
@@ -122,16 +127,16 @@ struct OverviewView: View {
             }
         } header: {
             GeneralSectionHeader(title: "This Mac", messages: [
-                service?.management.pairingMessage(for: .manager), service?.management.errorMessage(for: .manager),
+                service?.management.pairingMessage(for: .coordinator), service?.management.errorMessage(for: .coordinator),
                 service?.managedMacs.pairingMessage, service?.pauseError, pairing.pairingMessage
             ].compactMap { $0 })
         }
     }
 
     /// A managed runner can sign out of an earlier account stored in its Keychain.
-    /// Only the manager needs to sign in.
+    /// Only the coordinator needs to sign in.
     private func account(_ github: GitHubReport) -> some View {
-        let showsConnect = github.hasRestored && github.managerName == nil && github.accountLogin == nil && !github.isConnecting
+        let showsConnect = github.hasRestored && github.coordinatorName == nil && github.accountLogin == nil && !github.isConnecting
         return Section {
             Group {
                 if let login = github.accountLogin {
@@ -140,21 +145,21 @@ struct OverviewView: View {
                         Button("Disconnect…", role: .destructive) { loginToDisconnect = login }
                             .disabled(!github.canDisconnect)
                             .alert(
-                                "Disconnect GitHub from \(model.manager.mac.object)?",
+                                "Disconnect GitHub from \(model.coordinator.mac.object)?",
                                 isPresented: Binding(get: { loginToDisconnect != nil }, set: { if !$0 { loginToDisconnect = nil } }),
                                 presenting: loginToDisconnect
                             ) { confirmedLogin in
                                 Button("Cancel", role: .cancel) {}
                                 Button("Disconnect", role: .destructive) { model.signOut(confirmedLogin: confirmedLogin) }
                             } message: { confirmedLogin in
-                                if let manager = github.managerName {
-                                    Text("This signs out \(confirmedLogin). \(manager) will continue managing this Mac’s runners.")
+                                if let coordinator = github.coordinatorName {
+                                    Text("This signs out \(confirmedLogin). \(coordinator) will continue managing this Mac’s runners.")
                                 } else {
                                     Text("Accepted jobs finish. New GitHub jobs stay queued until you reconnect \(confirmedLogin).")
                                 }
                             }
                     }
-                    if github.managerName == nil {
+                    if github.coordinatorName == nil {
                         Link("Add Organization…", destination: github.addOrganizationURL)
                             .accessibilityIdentifier("add-github-organization")
                     }
@@ -167,19 +172,19 @@ struct OverviewView: View {
                             .font(.callout).foregroundStyle(.secondary)
                         Link("Open GitHub", destination: code.verificationURI)
                     }
-                    Button("Cancel") { model.manager.cancelSignIn() }
+                    Button("Cancel") { model.coordinator.cancelSignIn() }
                 } else if showsConnect {
-                    Button("Connect GitHub…") { model.manager.signIn() }
+                    Button("Connect GitHub…") { model.coordinator.signIn() }
                         .disabled(github.isBusy)
                         .accessibilityIdentifier("github-sign-in")
                 }
             }
-            .disabled(model.connection != nil || model.manager.isWaitingForGitHub)
+            .disabled(!model.coordinator.canAdminister || model.connection != nil || model.coordinator.isWaitingForGitHub)
         } header: {
             GeneralSectionHeader(title: "GitHub", messages: model.accountErrors)
         } footer: {
             if showsConnect {
-                Text("GitHub credentials will be saved in the Keychain on \(model.manager.name).")
+                Text("GitHub credentials will be saved in the Keychain on \(model.coordinator.name).")
             }
         }
     }
@@ -188,7 +193,7 @@ struct OverviewView: View {
 private struct RepositoryList: View {
     let model: OverviewModel
     let github: GitHubReport
-    let window: DashboardWindowModel
+    let window: ClientWindowModel
 
     var body: some View {
         let rows = model.repositoryRows
@@ -234,7 +239,7 @@ private struct RepositoryList: View {
             if rows.isEmpty {
                 if !model.query.isEmpty || !model.selectedOwner.isEmpty {
                     ContentUnavailableView("No Matching Repositories", systemImage: "magnifyingglass")
-                } else if !github.isLoadingRepositories && !model.manager.isWaitingForGitHub && model.repositoryMessages.isEmpty {
+                } else if !github.isLoadingRepositories && !model.coordinator.isWaitingForGitHub && model.repositoryMessages.isEmpty {
                     ContentUnavailableView("No Repositories", systemImage: "folder")
                 }
             }
@@ -273,26 +278,25 @@ struct EnvironmentsList: View {
     var body: some View {
         @Bindable var model = model
         List(selection: $model.selectedEnvironment) {
-            if model.github?.managerName == nil {
-                Section("Manager Keychain") {
-                    if let settings = model.manager.localSettings {
-                        let management = settings.management
-                        DisclosureGroup("Key Administrators") {
-                            Text("This Mac").foregroundStyle(.secondary)
-                            ForEach(management.availableKeyAdministrators) { dashboard in
-                                Toggle(isOn: Binding(get: {
-                                    management.mayManageKeys(dashboard)
-                                }, set: { allow in
-                                    do { try management.allowKeyAdministration(allow, for: dashboard.id) }
-                                    catch { model.keychain.changeError = error.localizedDescription }
+            if model.github?.coordinatorName == nil {
+                Section("Coordinator Keychain") {
+                    if let report = model.coordinator.accessReport {
+                        DisclosureGroup("Macs and Access") {
+                            LabeledContent("This Mac", value: report.access.title)
+                            ForEach(report.macs.filter { $0.id != model.coordinator.submitterID }) { mac in
+                                Picker(selection: Binding(get: { mac.access }, set: { value in
+                                    model.keychain.setAccess(value, for: mac.id, using: model.coordinator)
                                 })) {
-                                    Text(dashboard.name)
-                                    Text(String(dashboard.id.uuidString.prefix(8)))
-                                }.toggleStyle(.checkbox)
+                                    ForEach(MacAccess.allCases, id: \.self) { Text($0.title).tag($0) }
+                                } label: {
+                                    Text(mac.name)
+                                    Text(String(mac.id.uuidString.prefix(8)))
+                                }
+                                .disabled(model.keychain.saving || model.connection != nil)
                             }
                         }
                     }
-                    if model.manager.localSettings != nil || model.keychain.sync != nil {
+                    if model.coordinator.localSettings != nil || model.keychain.sync != nil {
                         Button("iCloud Keychain…", systemImage: "icloud") { model.keychain.showingCloud = true }
                             .disabled(model.connection != nil || model.keychain.saving)
                     }
@@ -308,10 +312,10 @@ struct EnvironmentsList: View {
                         }
                     }
                     Button("Add Key…", systemImage: "plus") { model.keychain.editor = ReleaseKeyEditorDraft() }
-                        .disabled(model.connection != nil || model.keychain.saving || model.keychain.issue != nil)
+                        .disabled(model.connection != nil || !model.keychain.canEdit)
                     if let error = model.keychain.issue {
                         ErrorText(error)
-                        Button("Refresh") { model.keychain.update(model.manager, visible: true, refresh: true) }
+                        Button("Refresh") { model.keychain.update(model.coordinator, visible: true, refresh: true) }
                     }
                 }
             }
@@ -332,8 +336,8 @@ struct EnvironmentsView: View {
     var body: some View {
         @Bindable var keychain = model.keychain
         Group {
-            if let manager = model.github?.managerName {
-                ContentUnavailableView("Managed by \(manager)", systemImage: "desktopcomputer")
+            if let coordinator = model.github?.coordinatorName {
+                ContentUnavailableView("Managed by \(coordinator)", systemImage: "desktopcomputer")
             } else if case .releaseKey(let id) = model.selectedEnvironment {
                 if let key = model.keychain.keys.first(where: { $0.id == id }) {
                     ReleaseKeyView(model: model, key: key).id(key.id)
@@ -423,7 +427,7 @@ private struct JobOptionsSection: View {
             }
             .width(48)
         }
-        .disabled(model.isSavingJobOptions)
+        .disabled(model.isSavingJobOptions || !model.coordinator.canAdminister)
         .overlay {
             if rows.wrappedValue.isEmpty {
                 ContentUnavailableView("No \(model.environmentTitle)", systemImage: kind == .buildSettings ? "hammer" : "terminal")

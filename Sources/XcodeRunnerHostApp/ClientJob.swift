@@ -40,7 +40,7 @@ struct RunPlan: Codable, Sendable {
     }
 }
 
-/// A local index into the submitting Mac's results. No file names from the manager's shared history are opened.
+/// A local index into the submitting Mac's results. No file names from the coordinator's shared history are opened.
 struct LocalRun: Codable, Sendable {
     static let indexed = Notification.Name("lynnpd.xcodehomerunner.results-indexed")
     let folders: [URL]?
@@ -51,7 +51,7 @@ struct LocalRun: Codable, Sendable {
 
     static func file(for id: HostRun.ID, in installation: HostInstallation) -> URL {
         installation.homeDirectory.appending(path: "Library/Caches/XcodeHomeRunner/Runs")
-            .appending(component: id.dashboard.uuidString).appending(component: id.submission.uuidString + ".json")
+            .appending(component: id.client.uuidString).appending(component: id.submission.uuidString + ".json")
     }
 
     static func read(from url: URL) throws -> LocalRun? {
@@ -70,8 +70,8 @@ struct LocalRun: Codable, Sendable {
 
 /// The pairing owns the jobs across pane changes and window closures.
 @MainActor @Observable
-final class DashboardJobs: NSObject {
-    private(set) var jobs: [DashboardJob] = []
+final class ClientJobs: NSObject {
+    private(set) var jobs: [ClientJob] = []
     private(set) var indexRevision = 0
     @ObservationIgnored var notifications: RunNotifications?
     weak var localService: HostManagement?
@@ -87,28 +87,28 @@ final class DashboardJobs: NSObject {
 
     @discardableResult
     func submit(_ plan: RunPlan, to host: PairedMac, installation: HostInstallation = .init(),
-                endpoint: @escaping @Sendable (PairedMac) async throws -> NWEndpoint = RemoteOperationClient.find) -> DashboardJob {
-        let job = DashboardJob(plan: plan, host: host, notifications: notifications)
+                endpoint: @escaping @Sendable (PairedMac) async throws -> NWEndpoint = RemoteOperationClient.find) -> ClientJob {
+        let job = ClientJob(plan: plan, host: host, notifications: notifications)
         jobs.insert(job, at: 0)
         job.start(installation: installation, endpoint: endpoint)
         return job
     }
 
     @discardableResult
-    func submit(_ plan: RunPlan, on settings: HostSettingsModel) throws -> DashboardJob {
+    func submit(_ plan: RunPlan, on settings: HostSettingsModel) throws -> ClientJob {
         try settings.management.prepareLocalSubmission()
         let id = settings.management.hostID
         let key = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0) }
         let host = PairedMac(pairing: HostPairing(id: id, name: settings.management.name, key: key), hostID: id)
-        let job = DashboardJob(plan: plan, host: host, notifications: notifications)
+        let job = ClientJob(plan: plan, host: host, notifications: notifications)
         jobs.insert(job, at: 0)
         job.start(installation: settings.installation, local: settings)
         return job
     }
 
     func keepJobs(for submitters: Set<UUID>) {
-        removeJobs { !submitters.contains($0.id.dashboard) && $0.task == nil }
-        for job in jobs where !submitters.contains(job.id.dashboard) {
+        removeJobs { !submitters.contains($0.id.client) && $0.task == nil }
+        for job in jobs where !submitters.contains(job.id.client) {
             job.stop()
             Task { [weak self] in
                 await job.finish()
@@ -121,7 +121,7 @@ final class DashboardJobs: NSObject {
         let runMessage: String
 
         var message: String {
-            runMessage + "\n\nRuns started from the command line, GitHub Actions jobs and archives the manager has accepted keep going."
+            runMessage + "\n\nRuns started from the command line, GitHub Actions jobs and archives the coordinator has accepted keep going."
         }
 
         init?(stages: [RemoteOperationProgress.ResultStage?]) {
@@ -145,7 +145,7 @@ final class DashboardJobs: NSObject {
         }
     }
 
-    var activeJobs: [DashboardJob] { jobs.filter { $0.task != nil } }
+    var activeJobs: [ClientJob] { jobs.filter { $0.task != nil } }
 
     var quitConfirmation: QuitConfirmation? {
         QuitConfirmation(stages: activeJobs.map(\.stage))
@@ -160,7 +160,7 @@ final class DashboardJobs: NSObject {
     func trimCompleted(for submitter: UUID, report: RunReport) {
         let ids = Set(report.runs.map(\.id))
         removeJobs { job in
-            guard job.id.dashboard == submitter else { return false }
+            guard job.id.client == submitter else { return false }
             if ids.contains(job.id) {
                 job.appeared = true
                 return false
@@ -169,11 +169,11 @@ final class DashboardJobs: NSObject {
         }
     }
 
-    func dismiss(_ job: DashboardJob) {
+    func dismiss(_ job: ClientJob) {
         removeJobs { $0.id == job.id && $0.task == nil }
     }
 
-    private func removeJobs(where shouldRemove: (DashboardJob) -> Bool) {
+    private func removeJobs(where shouldRemove: (ClientJob) -> Bool) {
         jobs.removeAll { job in
             guard shouldRemove(job) else { return false }
             notifications?.remove(for: job.id)
@@ -183,7 +183,7 @@ final class DashboardJobs: NSObject {
 }
 
 @MainActor @Observable
-final class DashboardJob: Identifiable {
+final class ClientJob: Identifiable {
     let id: HostRun.ID
     let submittedAt = Date.now
     let plan: RunPlan
@@ -227,7 +227,7 @@ final class DashboardJob: Identifiable {
         self.plan = plan
         self.host = host
         self.notifications = notifications
-        id = HostRun.ID(dashboard: host.id, submission: UUID())
+        id = HostRun.ID(client: host.id, submission: UUID())
     }
 
     var output: String { console.withLock { String(decoding: $0, as: UTF8.self) } }
@@ -268,19 +268,19 @@ final class DashboardJob: Identifiable {
     private func listen(on settings: HostSettingsModel, ready: AsyncThrowingStream<NWEndpoint, any Error>.Continuation) async {
         do {
             try await HostLink.listen(
-                key: host.pairing.symmetricKey, identity: id.dashboard.uuidString, advertising: nil,
+                key: host.pairing.symmetricKey, identity: id.client.uuidString, advertising: nil,
                 localEndpoint: .hostPort(host: "127.0.0.1", port: .any),
                 ready: { ready.yield(.hostPort(host: "127.0.0.1", port: $0)) },
                 waiting: { ready.finish(throwing: $0) }, connected: { _ in }
             ) { [id] request, reply, next in
-                guard await settings.management.manager == nil, await settings.management.hostID == id.dashboard else {
-                    return try await reply(.refused("The manager changed."))
+                guard await settings.management.coordinator == nil, await settings.management.hostID == id.client else {
+                    return try await reply(.refused("The coordinator changed."))
                 }
                 let operation: RemoteOperation
                 let download: Bool
                 switch request {
                 case .operation(.monitorSubmission(let submission, let token)) where submission == id.submission:
-                    return try await settings.operations.holdSubmission(submission, from: id.dashboard, token: token, next: next, reply: reply)
+                    return try await settings.operations.holdSubmission(submission, from: id.client, token: token, next: next, reply: reply)
                 case .operation(.dispatch(let build, let allowDownload)) where build.submission?.id == id.submission:
                     guard case .xcode = build.command else { throw HostLinkError.unexpectedReply }
                     operation = build
@@ -293,7 +293,7 @@ final class DashboardJob: Identifiable {
                     return try await reply(.refused("This connection accepts only the local run."))
                 }
                 try await reply(.operation(.dispatching))
-                try await settings.dispatch(operation, from: id.dashboard, includingManagedMacs: true,
+                try await settings.dispatch(operation, from: id.client, includingManagedMacs: true,
                                             allowRuntimeDownload: download, next: next, reply: reply)
             }
             ready.finish()
@@ -383,7 +383,7 @@ struct NewRunView: View {
     @State private var error: String?
 
     private var environments: [RepositoryEnvironmentSelection] {
-        let repositories = archive.manager.currentGitHub?.environmentRepositories(in: .privateRunners) ?? []
+        let repositories = archive.coordinator.currentGitHub?.environmentRepositories(in: .privateRunners) ?? []
         return repositories.map(RepositoryEnvironmentSelection.init)
     }
 
@@ -446,7 +446,7 @@ struct NewRunView: View {
                     Text("Only use trusted code. The runner and checkout get this repository’s XcodeHomeRunner values. Runs with secrets return logs only, without result bundles or artifacts.")
                         .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
-                Text("This sends the current Git checkout, including uncommitted changes and unignored new files, to a runner managed by \(archive.manager.name).")
+                Text("This sends the current Git checkout, including uncommitted changes and unignored new files, to a runner managed by \(archive.coordinator.name).")
                     .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 if let error { Label(error, systemImage: "exclamationmark.triangle").foregroundStyle(.red) }
                 HStack {
@@ -488,7 +488,7 @@ struct NewRunView: View {
 }
 
 struct JobStatusView: View {
-    let job: DashboardJob
+    let job: ClientJob
     let run: HostRun?
     @State private var confirmingCancellation = false
 
@@ -529,18 +529,18 @@ struct JobStatusView: View {
 
 extension HostRun {
     func submittingMac(for pairingID: HostPairing.ID) -> String {
-        guard id.dashboard != pairingID else { return dashboard }
+        guard id.client != pairingID else { return client }
         // HostPane.macName uses "This Mac" when the submitting Mac has no name.
-        let name = dashboard.trimmingCharacters(in: .whitespacesAndNewlines)
-        return name.isEmpty || name == "This Mac" ? "another Mac" : dashboard
+        let name = client.trimmingCharacters(in: .whitespacesAndNewlines)
+        return name.isEmpty || name == "This Mac" ? "another Mac" : client
     }
 
-    func stopInstructions(for pairingID: HostPairing.ID, hasDashboardJob: Bool, local: LocalRun?) -> String? {
-        guard !hasDashboardJob, finishedAt == nil, state != .collecting else { return nil }
-        if id.dashboard != pairingID {
+    func stopInstructions(for pairingID: HostPairing.ID, hasClientJob: Bool, local: LocalRun?) -> String? {
+        guard !hasClientJob, finishedAt == nil, state != .collecting else { return nil }
+        if id.client != pairingID {
             return "This run started from \(submittingMac(for: pairingID)). To stop it, use that Mac."
         }
-        // A saved plan identifies a dashboard run. Results can arrive before the next history update.
+        // A saved plan identifies a paired Mac run. Results can arrive before the next history update.
         guard local == nil else { return nil }
         return "This run started outside the app on this Mac. To stop it, cancel the original command or task."
     }
@@ -633,7 +633,7 @@ final class ResultFolder {
 struct RunResultsView: View {
     let run: HostRun
     let submitter: UUID
-    let job: DashboardJob?
+    let job: ClientJob?
     let result: RunResults?
     let transferStopped: Bool
     private var local: LocalRun? { result?.local }
@@ -642,10 +642,10 @@ struct RunResultsView: View {
     var body: some View {
         Section("Results") {
             if transferStopped { Text("Transfer stopped") }
-            if error == nil, let instructions = run.stopInstructions(for: submitter, hasDashboardJob: job != nil, local: local) {
+            if error == nil, let instructions = run.stopInstructions(for: submitter, hasClientJob: job != nil, local: local) {
                 Text(instructions).foregroundStyle(.secondary)
             }
-            if run.id.dashboard != submitter {
+            if run.id.client != submitter {
                 Text("Logs and result files stay on \(run.submittingMac(for: submitter)).").foregroundStyle(.secondary)
             } else {
                 if let job {

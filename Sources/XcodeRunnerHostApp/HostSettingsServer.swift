@@ -94,10 +94,11 @@ final class HostSettingsRequestHandler: NSObject, HostSettingsBridgeProtocol {
     /// What this Mac does after an answer was sent.
     private typealias FollowUp = @MainActor () async -> Void
 
-    /// Answers a command's request as this Mac answers a dashboard's, with what follows the answer.
+    /// Answers a command's request as this Mac answers a paired Mac's, with what follows the answer.
     private func answer(_ request: HostLinkRequest) async -> (reply: HostLinkReply, followUp: FollowUp?) {
         let settings = settings
         switch request {
+        case .access(let request): return (settings.management.accessReply(request), nil)
         case .simulatorRuntimes(let request, let mac):
             return (await settings.answerRuntimes(request, mac: mac), nil)
         case .settings(let request):

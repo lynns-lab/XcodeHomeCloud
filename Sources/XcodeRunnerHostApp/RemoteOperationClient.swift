@@ -10,7 +10,7 @@ import XcodeRunnerHostSupport
 import XcodeRunnerKit
 
 extension Checkout {
-    /// Workflow conditions use the dashboard's repository and ref even though the manager receives only files.
+    /// Workflow conditions use the paired Mac's repository and ref even though the coordinator receives only files.
     func workflow(file: String, event: String, base: String = "") async throws -> WorkflowInvocation {
         let url = URL(filePath: file, relativeTo: root.appending(path: directory, directoryHint: .isDirectory))
             .standardizedFileURL.resolvingSymlinksInPath()
@@ -246,7 +246,7 @@ struct PathRewriter: Sendable {
     }
 }
 
-/// Reports one stage at a time while a dashboard waits for its job to start.
+/// Reports one stage at a time while a paired Mac waits for its job to start.
 final class RemoteOperationProgress: Sendable {
     enum Stage: Equatable {
         case connecting(String)
@@ -284,7 +284,7 @@ final class RemoteOperationProgress: Sendable {
     func show(_ stage: Stage) {
         currentStage.withLock { current in
             guard current?.stage != stage else { return }
-            // Keep counting the same wait while the manager checks each retry for a free slot.
+            // Keep counting the same wait while the coordinator checks each retry for a free slot.
             if current?.stage == .waitingForSlot, stage == .selectingRunner { return }
             current = (stage, .now)
             write(stage.message)
@@ -379,9 +379,9 @@ private final class RemoteOperationTerminalOutput: Sendable {
     }
 }
 
-/// Submits a checkout to the paired manager for a build or test.
+/// Submits a checkout to the paired coordinator for a build or test.
 enum RemoteOperationClient {
-    /// A submitter holds its place across discovery, checkout preparation and retries. A manager
+    /// A submitter holds its place across discovery, checkout preparation and retries. A coordinator
     /// holds one connection per runner while it routes the same submission.
     @MainActor final class SubmissionHold {
         private var connection: Task<Void, Never>?
@@ -412,7 +412,7 @@ enum RemoteOperationClient {
             return true
         }
 
-        /// Let the manager finish an acknowledged attempt. Only its admission result resets the retry deadline.
+        /// Let the coordinator finish an acknowledged attempt. Only its admission result resets the retry deadline.
         func didStartDispatch() {
             retryExpiry?.cancel()
             retryExpiry = nil
@@ -490,7 +490,7 @@ enum RemoteOperationClient {
             pendingAdmission?.yield(error)
         }
 
-        /// Loss of the hold is terminal while a manager is still looking for a runner. Once
+        /// Loss of the hold is terminal while a coordinator is still looking for a runner. Once
         /// acceptance is received, the operation has its own connection and liveness checks.
         func receiveAdmission(from link: HostLink.Exchange) async throws -> HostLinkReply {
             try check()
@@ -519,9 +519,9 @@ enum RemoteOperationClient {
         }
     }
 
-    /// Finds the service that a manager advertises for its pairing with this Mac.
+    /// Finds the service that a coordinator advertises for its pairing with this Mac.
     ///
-    /// Throws `HostLinkError.incompatible` when the manager runs a version of the app whose messages this Mac does not
+    /// Throws `HostLinkError.incompatible` when the coordinator runs a version of the app whose messages this Mac does not
     /// read.
     static func find(_ host: PairedMac) async throws -> NWEndpoint {
         let identifier = host.id.uuidString
@@ -589,7 +589,7 @@ enum RemoteOperationClient {
                     await admissionReply(false)
                     throw error
                 }
-                // The manager has answered and may now contact several runners, each with its own deadline.
+                // The coordinator has answered and may now contact several runners, each with its own deadline.
                 if request.dispatches, case .operation(.dispatching) = response {
                     await hold?.didStartDispatch()
                     progress?.show(.selectingRunner)
@@ -642,11 +642,11 @@ enum RemoteOperationClient {
         }
     }
 
-    /// Sends the checkout to the manager for a runner to execute the command. The log and result bundle are copied
+    /// Sends the checkout to the coordinator for a runner to execute the command. The log and result bundle are copied
     /// into a folder that the runner names, inside `outputDirectory`, and the log names this Mac's folders as the
     /// output does.
     ///
-    /// Cancelling the task ends the connection, and the manager then stops the command.
+    /// Cancelling the task ends the connection, and the coordinator then stops the command.
     ///
     /// - Parameters:
     ///   - command: The build or workflow to run in the checkout.
@@ -715,7 +715,7 @@ enum RemoteOperationClient {
             folders = try await unpackResults(in: folder, into: outputDirectory, rewriter: results.rewriter, workflow: workflow != nil)
         }
         do { try received(folders) }
-        catch { warning("Could not index local results for the dashboard. \(error.localizedDescription)") }
+        catch { warning("Could not index local results for the paired Mac. \(error.localizedDescription)") }
         if let workflow {
             guard let folder = folders.first, folders.count == 1 else {
                 throw RemoteOperationFailure("No workflow results were received. " + String(decoding: results.diagnostic, as: UTF8.self))
@@ -754,7 +754,7 @@ enum RemoteOperationClient {
             while true {
                 let reply = try await exchange.receive()
                 if let hold = waitingHold {
-                    // An operation event confirms the manager has finished sending acceptance and releasing competing waiters.
+                    // An operation event confirms the coordinator has finished sending acceptance and releasing competing waiters.
                     await hold.close()
                     waitingHold = nil
                 }
@@ -805,19 +805,19 @@ enum RemoteOperationClient {
     }
 
     @MainActor static func pairedHost(installation: HostInstallation) throws -> PairedMac? {
-        try pairedHost(in: PairedMacs(dashboardOf: installation, browses: false))
+        try pairedHost(in: PairedMacs(clientOf: installation, browses: false))
     }
 
-    @MainActor static func pairedHost(in dashboard: PairedMacs) throws -> PairedMac? {
-        if let message = dashboard.message { throw RemoteOperationFailure(message) }
-        return dashboard.dashboardHost
+    @MainActor static func pairedHost(in client: PairedMacs) throws -> PairedMac? {
+        if let message = client.message { throw RemoteOperationFailure(message) }
+        return client.clientHost
     }
 
-    /// Submits an `xcode-runner` command to the manager. The checkout is the one that contains the
+    /// Submits an `xcode-runner` command to the coordinator. The checkout is the one that contains the
     /// current directory, and the output goes to standard output.
     ///
     /// - Parameter command: The command and its options.
-    /// - Returns: The process's exit status, which is the command's unless this Mac or the manager could not run it.
+    /// - Returns: The process's exit status, which is the command's unless this Mac or the coordinator could not run it.
     @MainActor static func run(
         _ command: [String], installation: HostInstallation, outputDirectory: URL, includePaths: [String] = [],
         repositoryEnvironment: String? = nil, submissionID: UUID = UUID()
@@ -826,11 +826,11 @@ enum RemoteOperationClient {
         defer { terminal.finish() }
         do {
             guard let host = try pairedHost(installation: installation) else {
-                throw RemoteOperationFailure("Pair with a manager in XcodeHomeRunner to run this checkout, or pass --local.")
+                throw RemoteOperationFailure("Pair with a coordinator in XcodeHomeRunner to run this checkout, or pass --local.")
             }
             let checkout = try await Checkout.containing(.currentDirectory())
-            let id = HostRun.ID(dashboard: host.id, submission: submissionID)
-            let message = "Submission: \(submissionID.uuidString) (dashboard \(host.id.uuidString))\n"
+            let id = HostRun.ID(client: host.id, submission: submissionID)
+            let message = "Submission: \(submissionID.uuidString) (client \(host.id.uuidString))\n"
             try? FileHandle.standardError.write(contentsOf: Data(message.utf8))
             let file = LocalRun.file(for: id, in: installation)
             return try await run(

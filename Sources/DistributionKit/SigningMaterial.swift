@@ -115,8 +115,8 @@ package struct SigningUpdate: Codable, Sendable {
         return (entry, files)
     }
 
-    func install(_ files: [UUID: Data]) throws {
-        if let certificate { _ = try Self.fingerprint(of: certificate, password: password, install: true) }
+    func install(_ files: [UUID: Data], installed: (String) -> Void) throws {
+        if let certificate { installed(try Self.fingerprint(of: certificate, password: password, install: true)) }
         if !profiles.isEmpty {
             let root = URL.homeDirectory.appending(path: "Library/Developer/Xcode/UserData/Provisioning Profiles")
             try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)

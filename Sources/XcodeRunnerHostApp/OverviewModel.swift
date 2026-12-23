@@ -8,14 +8,39 @@ import XcodeRunnerHostProtocol
 import XcodeRunnerHostSupport
 
 /// A window's settings and runners. A remote source stays bound to one pairing even if a command
-/// replaces the dashboard's manager while a pane is saving.
+/// replaces the paired Mac's coordinator while a pane is saving.
 @MainActor
-enum ManagerSource {
+enum CoordinatorSource {
     case local(HostSettingsModel)
     case remote(PairedMacs, PairedMac)
 
     var localSettings: HostSettingsModel? {
         if case .local(let settings) = self { settings } else { nil }
+    }
+
+    var accessReport: AccessReport? {
+        switch self {
+        case .local(let settings): settings.management.accessReport(admin: true)
+        case .remote(let hosts, let host): hosts.settings(of: host.id)?.report?.accessReport
+        }
+    }
+
+    var canAdminister: Bool {
+        switch self {
+        case .local: true
+        case .remote(let hosts, let host): hosts.settings(of: host.id)?.report?.access == .admin
+        }
+    }
+
+    func access(_ request: AccessRequest) async throws -> AccessReport {
+        switch self {
+        case .local(let settings): return try settings.management.access(request)
+        case .remote(let hosts, let host):
+            guard case .access(let report) = try await hosts.clientReply(.access(request), from: host)
+            else { throw HostLinkError.unexpectedReply }
+            hosts.settings(of: host.id)?.updateAccess(report)
+            return report
+        }
     }
 
     var managedMacs: any MacList {
@@ -25,9 +50,10 @@ enum ManagerSource {
         }
     }
 
-    /// Only a manager can add runners.
+    /// Only a coordinator can add runners.
     var canAddManagedMac: Bool {
-        switch self {
+        guard canAdminister else { return false }
+        return switch self {
         case .local(let settings): settings.canAddMacs
         case .remote(let hosts, let host): hosts.macsManaged(by: host.id).canAddMacs
         }
@@ -44,9 +70,9 @@ enum ManagerSource {
 
     func repositoryEntries(_ request: RepositoryEnvironmentRequest) async throws -> [RepositoryEntry] {
         switch self {
-        case .local(let settings): return try settings.repositoryEntries(request)
+        case .local(let settings): return try await settings.repositoryEntries(request)
         case .remote(let hosts, let host):
-            guard case .repositoryEntries(let entries) = try await hosts.dashboardReply(.repositoryEntries(request), from: host)
+            guard case .repositoryEntries(let entries) = try await hosts.clientReply(.repositoryEntries(request), from: host)
             else { throw HostLinkError.unexpectedReply }
             return entries
         }
@@ -78,7 +104,7 @@ enum ManagerSource {
         }
     }
 
-    /// Keep repositories visible while the manager is unreachable.
+    /// Keep repositories visible while the coordinator is unreachable.
     var github: GitHubReport? {
         switch self {
         case .local(let settings): settings.github.report
@@ -112,7 +138,7 @@ enum ManagerSource {
         }
     }
 
-    /// Whether the GitHub controls wait: for a manager to answer a request, or for this Mac to apply a job limit, which
+    /// Whether the GitHub controls wait: for a coordinator to answer a request, or for this Mac to apply a job limit, which
     /// changes the runners that it registers.
     var isWaitingForGitHub: Bool {
         switch self {
@@ -136,7 +162,7 @@ enum ManagerSource {
         }
     }
 
-    /// Opens the page that chooses the GitHub App's repositories. A manager's page opens in this Mac's browser.
+    /// Opens the page that chooses the GitHub App's repositories. A coordinator's page opens in this Mac's browser.
     func addRepositories(organization: Bool = false) {
         switch self {
         case .local(let settings): settings.github.installApp(organization: organization)
@@ -153,8 +179,8 @@ enum ManagerSource {
 
     var jobOptions: HostJobOptions? {
         switch self {
-        case .local(let settings): settings.management.manager == nil ? settings.jobOptions : nil
-        case .remote(let hosts, let host): github?.managerName == nil ? hosts.settings(of: host.id)?.report?.jobOptions : nil
+        case .local(let settings): settings.management.coordinator == nil ? settings.jobOptions : nil
+        case .remote(let hosts, let host): github?.coordinatorName == nil ? hosts.settings(of: host.id)?.report?.jobOptions : nil
         }
     }
 
@@ -203,7 +229,7 @@ enum ManagerSource {
 /// General, the repository panes and Environments each keep their own selection in the window.
 @MainActor @Observable
 final class OverviewModel: PaneSaving {
-    let manager: ManagerSource
+    let coordinator: CoordinatorSource
     let pane: HostPane
 
     var scope: RepositoryScope? {
@@ -218,7 +244,7 @@ final class OverviewModel: PaneSaving {
 
     var selectedEnvironment: EnvironmentSelection? = .shared(.buildSettings)
     var editingOption: HostJobOptions.Entry? {
-        didSet { optionsAtEditStart = editingOption == nil ? nil : manager.jobOptions }
+        didSet { optionsAtEditStart = editingOption == nil ? nil : coordinator.jobOptions }
     }
     private var optionsAtEditStart: HostJobOptions?
     private(set) var repositoryEnvironment: RepositoryEnvironmentModel?
@@ -231,7 +257,7 @@ final class OverviewModel: PaneSaving {
 
     var environmentTitle: String {
         switch selectedEnvironment {
-        case .releaseKey(let id): keychain.keys.first { $0.id == id }?.name ?? "Manager Keychain"
+        case .releaseKey(let id): keychain.keys.first { $0.id == id }?.name ?? "Coordinator Keychain"
         case .shared(.buildSettings): "Build Settings"
         case .shared(.environment): "Environment Variables"
         case .repository(let id): environmentRepositories.first { $0.id == id }?.fullName ?? "Environments"
@@ -264,7 +290,7 @@ final class OverviewModel: PaneSaving {
     }
 
     func updateEnvironment(visible: Bool, refresh: Bool = false) {
-        keychain.update(manager, visible: visible && connection == nil && github?.managerName == nil, refresh: refresh)
+        keychain.update(coordinator, visible: visible && connection == nil && github?.coordinatorName == nil, refresh: refresh)
         if let current = repositoryEnvironment,
            current.login != github?.accountLogin || !environmentRepositories.contains(current.repository) {
             current.stop()
@@ -353,7 +379,7 @@ final class OverviewModel: PaneSaving {
 
     var repositoryMessages: [String] {
         guard let github else { return [] }
-        var messages = [manager.githubActionError, github.configurationReadError]
+        var messages = [coordinator.githubActionError, github.configurationReadError]
         // Saving can also return the individual registration errors together in the summary.
         let errors = github.runnerStatuses.compactMap(\.errorMessage).joined(separator: "\n")
         if let error = github.errorMessage, error != errors {
@@ -375,24 +401,24 @@ final class OverviewModel: PaneSaving {
         return errors
     }
 
-    init(manager: ManagerSource, pane: HostPane) {
-        self.manager = manager
+    init(coordinator: CoordinatorSource, pane: HostPane) {
+        self.coordinator = coordinator
         self.pane = pane
     }
 
-    var localManager: HostSettingsModel? {
-        guard let settings = manager.localSettings, settings.management.manager == nil else { return nil }
+    var localCoordinator: HostSettingsModel? {
+        guard let settings = coordinator.localSettings, settings.management.coordinator == nil else { return nil }
         return settings
     }
 
-    var github: GitHubReport? { manager.github }
-    var connection: MacConnection? { manager.connection }
+    var github: GitHubReport? { coordinator.github }
+    var connection: MacConnection? { coordinator.connection }
     var waitingForSettings: Bool {
-        if manager.awaitingFirstGroupReport { return true }
-        guard github == nil, connection?.status == .checking, manager.connectionFailure == nil else { return false }
+        if coordinator.awaitingFirstGroupReport { return true }
+        guard github == nil, connection?.status == .checking, coordinator.connectionFailure == nil else { return false }
         return pane != .environments || (jobOptions == nil && jobOptionsError == nil)
     }
-    var publicRunners: [PublicRunnerStatus]? { manager.publicRunners }
+    var publicRunners: [PublicRunnerStatus]? { coordinator.publicRunners }
 
     // MARK: GitHub
 
@@ -401,21 +427,21 @@ final class OverviewModel: PaneSaving {
 
     var accountErrors: [String] {
         guard let github else { return [] }
-        if github.accountLogin != nil && github.managerName == nil {
-            guard let disconnectError, disconnectError == manager.githubActionError || disconnectError == github.errorMessage else { return [] }
+        if github.accountLogin != nil && github.coordinatorName == nil {
+            guard let disconnectError, disconnectError == coordinator.githubActionError || disconnectError == github.errorMessage else { return [] }
             return [disconnectError]
         }
-        let error = manager.githubActionError
+        let error = coordinator.githubActionError
         return [error, github.errorMessage == error ? nil : github.errorMessage].compactMap { $0 }
     }
 
     func signOut(confirmedLogin: String) {
         Task {
-            switch manager {
+            switch coordinator {
             case .local(let settings): await settings.github.signOut(confirmedLogin: confirmedLogin)
             case .remote(let hosts, let host): await hosts.signOut(of: host.id, confirmedLogin: confirmedLogin)
             }
-            disconnectError = manager.githubActionError ?? github?.errorMessage
+            disconnectError = coordinator.githubActionError ?? github?.errorMessage
         }
     }
 
@@ -432,16 +458,16 @@ final class OverviewModel: PaneSaving {
     var savedSelection: Set<Int> { github?.savedRepositoryIDs.intersection(visibleIDs) ?? [] }
 
     var selection: Set<Int> {
-        get { manager.selectedRepositoryIDs.intersection(visibleIDs) }
+        get { coordinator.selectedRepositoryIDs.intersection(visibleIDs) }
         set {
             let visible = visibleIDs
-            manager.selectedRepositoryIDs = manager.selectedRepositoryIDs.subtracting(visible).union(newValue.intersection(visible))
+            coordinator.selectedRepositoryIDs = coordinator.selectedRepositoryIDs.subtracting(visible).union(newValue.intersection(visible))
         }
     }
 
     var canManageRepositories: Bool {
         guard scope != nil, let github else { return false }
-        return github.accountLogin != nil && github.managerName == nil && github.configurationReadError == nil
+        return github.accountLogin != nil && github.coordinatorName == nil && github.configurationReadError == nil
     }
 
     var showsRetryRegistration: Bool {
@@ -452,13 +478,13 @@ final class OverviewModel: PaneSaving {
     }
 
     var canRetryRegistration: Bool {
-        showsRetryRegistration && github?.canReloadRepositories == true && !isSaving &&
-            !manager.isWaitingForGitHub && selection == savedSelection
+        coordinator.canAdminister && showsRetryRegistration && github?.canReloadRepositories == true && !isSaving &&
+            !coordinator.isWaitingForGitHub && selection == savedSelection
     }
 
-    var jobOptions: HostJobOptions? { optionsAtEditStart ?? manager.jobOptions }
-    private var draft: HostSettingsDraft? { manager.draft }
-    var jobOptionsError: String? { manager.jobOptionsError }
+    var jobOptions: HostJobOptions? { optionsAtEditStart ?? coordinator.jobOptions }
+    private var draft: HostSettingsDraft? { coordinator.draft }
+    var jobOptionsError: String? { coordinator.jobOptionsError }
 
     subscript(jobOptions kind: HostJobOptions.Kind) -> [HostJobOptions.Entry] {
         get { draft?.jobOptions[kind] ?? jobOptions?[kind] ?? [] }
@@ -491,10 +517,10 @@ final class OverviewModel: PaneSaving {
     }
 
     var canSave: Bool {
-        guard showsSave, hasEdits, connection == nil, !isSaving else { return false }
+        guard coordinator.canAdminister, showsSave, hasEdits, connection == nil, !isSaving else { return false }
         if pane == .environments { return true }
         guard let github else { return false }
-        return !github.isBusy && !github.isLoadingRepositories && !manager.isWaitingForGitHub
+        return !github.isBusy && !github.isLoadingRepositories && !coordinator.isWaitingForGitHub
     }
 
     var isSavingJobOptions: Bool { draft?.save.pending.contains(.jobOptions) == true }
@@ -524,8 +550,8 @@ final class OverviewModel: PaneSaving {
     func save() {
         guard canSave, let draft else { return }
         if pane == .environments {
-            draft.save.start([.jobOptions]) { [manager] _ in
-                await draft.saveJobOptions { try await manager.saveJobOptions($0) }
+            draft.save.start([.jobOptions]) { [coordinator] _ in
+                await draft.saveJobOptions { try await coordinator.saveJobOptions($0) }
             }
         } else if let scope, let login = github?.accountLogin {
             let selected = selection
@@ -535,8 +561,8 @@ final class OverviewModel: PaneSaving {
     }
 
     private func apply(_ edits: RepositoryEdits?) {
-        draft?.save.start([.repositories]) { [manager] _ in
-            await manager.applyRepositorySelection(edits)
+        draft?.save.start([.repositories]) { [coordinator] _ in
+            await coordinator.applyRepositorySelection(edits)
         }
     }
 }

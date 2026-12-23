@@ -41,7 +41,7 @@ package struct KeychainSecretStore: SecretStore {
         Self(service: "lynnpd.xcodehomerunner.github", hostRoot: hostRoot, name: "credentials")
     }
 
-    /// This Mac's manager.
+    /// This Mac's coordinator.
     package static func managingHost(hostRoot: URL) -> Self {
         Self(service: "lynnpd.xcodehomerunner.pairing", hostRoot: hostRoot, name: "managing-host")
     }
@@ -51,8 +51,8 @@ package struct KeychainSecretStore: SecretStore {
         Self(service: "lynnpd.xcodehomerunner.pairing", hostRoot: hostRoot, name: "managed-macs")
     }
 
-    /// The dashboard’s manager. Keep the Keychain account used by earlier versions.
-    package static func dashboardHost(hostRoot: URL) -> Self {
+    /// The paired Mac’s coordinator. Keep the Keychain account used by earlier versions.
+    package static func clientHost(hostRoot: URL) -> Self {
         Self(service: "lynnpd.xcodehomerunner.pairing", hostRoot: hostRoot, name: "dashboard-hosts")
     }
 
@@ -82,7 +82,7 @@ package struct KeychainSecretStore: SecretStore {
         }
     }
 
-    /// Claims an empty dashboard pairing even when two processes finish pairing at the same time.
+    /// Claims an empty client pairing even when two processes finish pairing at the same time.
     package func insert(_ data: Data) throws {
         var item = baseQuery
         item[kSecValueData] = data
@@ -133,7 +133,7 @@ package struct ICloudReleaseStore: SynchronizedSecrets {
         return result
     }
 
-    /// A login keychain copied to another Mac must not activate the manager there.
+    /// A login keychain copied to another Mac must not activate the coordinator there.
     package func installationID() throws -> UUID {
         var item: [CFString: Any] = [
             kSecClass: kSecClassGenericPassword, kSecUseDataProtectionKeychain: true,
@@ -177,7 +177,7 @@ package struct ICloudReleaseStore: SynchronizedSecrets {
         return data
     }
 
-    /// A dashboard can check delivery of a particular revision without reading private data.
+    /// A client can check delivery of a particular revision without reading private data.
     package func received(_ id: UUID, revision: UUID) throws -> Bool {
         var search = query
         search[kSecAttrAccount] = id.uuidString

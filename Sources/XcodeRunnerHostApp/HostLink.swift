@@ -13,15 +13,36 @@ import XcodeRunnerHostSupport
 import XcodeRunnerKit
 import XcodeRunnerVM
 
+enum MacAccess: String, CaseIterable, Codable, Sendable {
+    case admin, developer
+
+    var title: String { self == .admin ? "Admin" : "Developer" }
+}
+
+enum AccessRequest: Codable, Sendable {
+    case list
+    case set(UUID, MacAccess)
+}
+
+struct AccessReport: Codable, Equatable, Sendable {
+    struct Mac: Codable, Equatable, Identifiable, Sendable {
+        let id: UUID
+        let name: String
+        let access: MacAccess
+    }
+    let access: MacAccess
+    let macs: [Mac]
+}
+
 /// What the Mac that asks to pair does with the other Mac.
 enum PairingRole: String, Codable, Sendable {
     /// Registers the Mac's runners and changes its settings.
-    case manager
+    case coordinator
     /// Shows the Mac's status and changes its settings from another Mac's window.
-    case dashboard
+    case client = "mac"
 }
 
-/// Both Macs store the pairing, whether a manager adds a runner or a dashboard connects to a Mac.
+/// Both Macs store the pairing, whether a coordinator adds a runner or a paired Mac connects to a Mac.
 struct HostPairing: Codable, Equatable, Identifiable, Sendable {
     /// Identifies this pairing in Bonjour and in both connection proofs.
     let id: UUID
@@ -29,10 +50,11 @@ struct HostPairing: Codable, Equatable, Identifiable, Sendable {
     let name: String
     /// Local submissions have no network credential.
     let key: Data?
-    /// The dashboard identity, when available, lets a manager recognize a new pairing from the same Mac.
-    var dashboardID: UUID?
+    /// The paired Mac identity, when available, lets a coordinator recognize a new pairing from the same Mac.
+    var clientID: UUID?
     private enum CodingKeys: String, CodingKey {
-        case id, name, dashboardID
+        case id, name
+        case clientID = "dashboardID"
         case key = "xWingKey"
     }
 
@@ -45,26 +67,30 @@ struct HostPairing: Codable, Equatable, Identifiable, Sendable {
         }
     }
 
-    /// The reverse service on the manager must not authenticate as the runner it manages.
-    var managerKey: SymmetricKey {
+    /// The reverse service on the coordinator must not authenticate as the runner it manages.
+    var coordinatorKey: SymmetricKey {
         get throws {
             try HKDF<SHA256>.deriveKey(inputKeyMaterial: symmetricKey, info: Data("XcodeHomeRunner to manager".utf8), outputByteCount: 32)
         }
     }
 
-    var managerEndpoint: NWEndpoint {
+    var coordinatorEndpoint: NWEndpoint {
         .service(name: PackageFetch.serviceName(id), type: HostLink.managementService, domain: "local.", interface: nil)
     }
 
-    func sendToManager(_ request: HostLinkRequest, timeout: Duration = HostLink.requestTimeout) async throws -> HostLinkReply {
-        try await HostLink.send(request, to: managerEndpoint, key: managerKey, identity: id.uuidString, timeout: timeout)
+    func sendToCoordinator(_ request: HostLinkRequest, timeout: Duration = HostLink.requestTimeout) async throws -> HostLinkReply {
+        try await HostLink.send(request, to: coordinatorEndpoint, key: coordinatorKey, identity: id.uuidString, timeout: timeout)
     }
 }
 
 /// Stored alongside one management pairing. Neither direction of that pairing uses this key.
-struct DashboardGrant: Codable, Equatable, Sendable {
+struct ClientGrant: Codable, Equatable, Sendable {
+    private enum CodingKeys: String, CodingKey {
+        case managementID, generation, id, key
+        case coordinatorID = "managerID"
+    }
     let managementID: UUID
-    let managerID: UUID
+    let coordinatorID: UUID
     let generation: UUID?
     let id: UUID
     let key: Data
@@ -74,7 +100,7 @@ struct DashboardGrant: Codable, Equatable, Sendable {
     }
 }
 
-/// A request from a manager or a dashboard to a Mac paired with it.
+/// A request from a coordinator or a paired Mac to a Mac paired with it.
 enum HostLinkRequest: Codable, Sendable {
     case signingJob(repository: Int, runner: Int, publicVM: Bool, request: SigningFrame)
     case signingFrame(SigningFrame)
@@ -97,7 +123,7 @@ enum HostLinkRequest: Codable, Sendable {
     case audit(AuditRequest)
     case deliverAudit(AuditDelivery)
     case repositoryEntries(RepositoryEnvironmentRequest)
-    case releaseKeys(ReleaseKeyRequest)
+    case access(AccessRequest)
     case keyRequest(UUID, KeyRequest?)
     case cancelPreparation(UUID)
     case cancelKeyJob(UUID)
@@ -105,19 +131,30 @@ enum HostLinkRequest: Codable, Sendable {
     case buildArchive(ArchiveJob)
     case archiveChunk(Data)
     case runnerSlots
-    /// Reads this runner's activity, or a runner reached through its manager.
+    /// Reads this runner's activity, or a runner reached through its coordinator.
     case activity(mac: HostPairing.ID?, after: RunnerMetricSample.SampleClock?)
     case simulatorRuntimes(SimulatorRuntimeRequest, mac: HostPairing.ID?)
     case settings(HostSettingsRequest)
     case applySettings(HostSettingsRequest, operation: UUID)
     case syncJobOptions(HostJobOptions)
-    case installDashboardGrant(DashboardGrant)
+    case installClientGrant(ClientGrant)
     case github(GitHubRequest)
     case macs(ManagedMacsRequest)
     case runners(RunnerRequest)
     case operation(RemoteOperationRequest)
     /// Asks the Mac to forget this pairing.
     case unpair
+
+    var requiresAdmin: Bool {
+        switch self {
+        case .settings(let change): change.isChange
+        case .macs(.read), .macs(.listRunners), .github(.read): false
+        case .macs, .github, .simulatorRuntimes(.install, _): true
+        case .repositoryEntries(let request):
+            if case .list = request.action { false } else { true }
+        default: false
+        }
+    }
 
     var isChunk: Bool {
         switch self {
@@ -147,7 +184,7 @@ enum HostSettingsRequest: Codable, Sendable {
     /// puts them on the runners afterwards.
     case saveRunnerLabels([String])
     /// Pauses or resumes the Mac. While paused, it stops its runner services once their jobs finish, starts none,
-    /// and refuses a dashboard's builds. Its runners stay registered.
+    /// and refuses a paired Mac's builds. Its runners stay registered.
     case setPaused(Bool)
     /// Restarts XcodeHomeRunner after sending the reply. The restart applies a saved storage folder
     /// and temporarily stops runner services.
@@ -155,11 +192,11 @@ enum HostSettingsRequest: Codable, Sendable {
     case restartStoppingVMs
 }
 
-/// Reads or changes a manager's GitHub sign-in and repository selection. The manager answers with its GitHub state
+/// Reads or changes a coordinator's GitHub sign-in and repository selection. The coordinator answers with its GitHub state
 /// afterwards, and keeps its tokens.
 enum GitHubRequest: Codable, Sendable {
     case read
-    /// Starts the device flow on the manager. A later read carries the code for the person to enter on GitHub's page.
+    /// Starts the device flow on the coordinator. A later read carries the code for the person to enter on GitHub's page.
     case signIn
     case cancelSignIn
     case signOut
@@ -167,7 +204,7 @@ enum GitHubRequest: Codable, Sendable {
     case reloadRepositories
     case selectRepositoriesWithPrivateRunners(Set<Int>)
     case editRepositories(RepositoryEdits)
-    /// Reconciles the manager's current saved selection without writing repositories from a dashboard's last read.
+    /// Reconciles the coordinator's current saved selection without writing repositories from a paired Mac's last read.
     case retryPrivateRunnerRegistration
 
     var updatesRunnerRegistrations: Bool {
@@ -178,8 +215,8 @@ enum GitHubRequest: Codable, Sendable {
     }
 }
 
-/// Reads or changes a managed runner's registration folders. The manager compares them with GitHub and makes the GitHub
-/// requests, so only registration tokens leave it. A Mac refuses these requests from a dashboard.
+/// Reads or changes a managed runner's registration folders. The coordinator compares them with GitHub and makes the GitHub
+/// requests, so only registration tokens leave it. A Mac refuses these requests from a paired Mac.
 enum RunnerRequest: Codable, Sendable {
     case hostName
     case inventory
@@ -192,16 +229,16 @@ enum RunnerRequest: Codable, Sendable {
     case markLabelsApplied([String])
 }
 
-/// Submits the dashboard's checkout to the manager for a build or test. One operation's messages share a connection: the
-/// dashboard sends `start`, the checkout's files, and `filesEnd`, and the manager answers with `RemoteOperationEvent`s
-/// until `finished`. The manager stops the operation when the connection ends before the dashboard sends `received`.
+/// Submits the paired Mac's checkout to the coordinator for a build or test. One operation's messages share a connection: the
+/// client sends `start`, the checkout's files, and `filesEnd`, and the coordinator answers with `RemoteOperationEvent`s
+/// until `finished`. The coordinator stops the operation when the connection ends before the paired Mac sends `received`.
 enum RemoteOperationRequest: Codable, Sendable {
     /// Hold a submission whose client sends keepalives until a runner accepts it.
     case monitorSubmission(UUID, hold: UUID)
     case start(RemoteOperation)
-    /// Reserve a free execution slot before the dashboard sends its checkout.
+    /// Reserve a free execution slot before the paired Mac sends its checkout.
     case startIfAvailable(RemoteOperation, allowRuntimeDownload: Bool)
-    /// Ask a paired manager to choose among its own execution pool and its managed runners.
+    /// Ask a paired coordinator to choose among its own execution pool and its managed runners.
     case dispatch(RemoteOperation, allowRuntimeDownload: Bool)
     /// A workflow reserves one slot for its jobs on the selected Mac.
     case workflow(RemoteOperation, dispatch: Bool)
@@ -213,18 +250,18 @@ enum RemoteOperationRequest: Codable, Sendable {
         }
     }
 
-    /// Only the manager sends this, after a runner accepts the job.
+    /// Only the coordinator sends this, after a runner accepts the job.
     case repositoryValues(RepositoryValues)
     /// A piece of a tar archive of the checkout's files.
     case files(Data)
     case filesEnd
-    /// Check that a waiting submission or accepted operation can still reach its dashboard.
+    /// Check that a waiting submission or accepted operation can still reach its client.
     case keepalive
-    /// The dashboard has every event up to `finished`.
+    /// The paired Mac has every event up to `finished`.
     case received
 }
 
-/// Saved dashboard runs pin the repository ID. The CLI names a repository at invocation time.
+/// Saved client runs pin the repository ID. The CLI names a repository at invocation time.
 struct RepositoryEnvironmentSelection: Codable, Hashable, Sendable {
     let name: String
     let id: Int?
@@ -240,7 +277,7 @@ struct RepositoryEnvironmentSelection: Codable, Hashable, Sendable {
     }
 }
 
-/// An operation that a dashboard asks a manager to run with a snapshot of its checkout.
+/// An operation that a paired Mac asks a coordinator to run with a snapshot of its checkout.
 struct RemoteOperation: Codable, Equatable, Sendable {
     static let keepaliveInterval = Duration.seconds(5)
     static let keepaliveTimeout = Duration.seconds(60)
@@ -270,7 +307,7 @@ struct RemoteOperation: Codable, Equatable, Sendable {
     var submissionHold: UUID? = nil
     var githubRepository: String? = nil
     var repositoryEnvironment: RepositoryEnvironmentSelection? = nil
-    /// Set only by the manager when forwarding to a runner.
+    /// Set only by the coordinator when forwarding to a runner.
     var cacheRepositoryID: Int? = nil
 }
 
@@ -300,7 +337,7 @@ struct WorkflowInvocation: Codable, Equatable, Sendable {
         let ownerID: Int?
         let isPrivate: Bool?
     }
-    /// The manager supplies the same GitHub metadata to every candidate runner.
+    /// The coordinator supplies the same GitHub metadata to every candidate runner.
     var repositoryContext: RepositoryContext?
     struct Routing: Codable, Equatable, Sendable {
         let axes: [[String]]
@@ -348,7 +385,7 @@ enum RemoteOperationEvent: Codable, Sendable {
     case unavailable(String)
     /// The runner takes the operation. Its output names the checkout and the operation's output by these folders.
     case accepted(checkoutDirectory: String, outputDirectory: String, runner: String)
-    /// A start announcement carries the runner separately so a dashboard can show it outside command output.
+    /// A start announcement carries the runner separately so a paired Mac can show it outside command output.
     case output(Data, startedOn: String? = nil)
     /// The command's exit status. The log and result bundle follow.
     case exited(Int32, workflowSkipped: Bool? = nil, compilationCache: CompilationCacheUsage? = nil)
@@ -364,6 +401,7 @@ enum KeyRequest: Codable, Sendable {
 }
 
 enum HostLinkReply: Codable, Sendable {
+    case access(AccessReport)
     case pendingKeyRequest(UUID)
     case signingFrame(SigningFrame)
     case compilerCache(CompilerReply)
@@ -389,7 +427,7 @@ enum HostLinkReply: Codable, Sendable {
     case packageData(Data)
     case packageEnd
     case settings(HostSettingsReport)
-    /// Only a native runner answers its manager with this receipt. It is not part of a settings report.
+    /// Only a native runner answers its coordinator with this receipt. It is not part of a settings report.
     case nativeSettings(HostSettingsReport, hostID: UUID, generation: UUID?, installed: UUID?)
     case github(GitHubReport)
     case macs(ManagedMacsReport)
@@ -414,14 +452,14 @@ enum HostLinkReply: Codable, Sendable {
 enum PairingRequest: Codable, Sendable {
     /// The requester commits to a random nonce before seeing the Mac's encapsulation. Neither Mac can
     /// choose its contribution after learning all the inputs to the six-digit code.
-    case begin(publicKey: Data, commitment: Data, pairingID: UUID, requesterName: String, role: PairingRole, version: Int)
+    case begin(publicKey: Data, commitment: Data, pairingID: UUID, requesterName: String, role: PairingRole, version: Int, access: MacAccess = .developer)
     case reveal(nonce: Data)
     /// Sent after the person confirms on the asking Mac that both Macs show the same code.
     ///
-    /// `dashboardID` stays the same when a dashboard pairs again, so the manager replaces the dashboard's earlier
+    /// `clientID` stays the same when a paired Mac pairs again, so the coordinator replaces the paired Mac's earlier
     /// pairing. It comes only now, so that a Mac learns it once the person confirmed that Mac's code. A Mac that has
     /// not updated sends none and ignores it, so it is no input to the proof.
-    case confirm(Data, dashboardID: UUID? = nil)
+    case confirm(Data, clientID: UUID? = nil)
 }
 
 enum PairingReply: Codable, Sendable {
@@ -506,11 +544,11 @@ struct PairingAgreement: Sendable {
 
     init(
         secret: SymmetricKey, binding: Data, publicKey: Data, nonce: Data, encapsulation: Data,
-        pairingID: UUID, requesterName: String, role: PairingRole, version: Int, macName: String, hostID: UUID
+        pairingID: UUID, requesterName: String, role: PairingRole, version: Int, macName: String, hostID: UUID, access: MacAccess = .developer
     ) {
         let parts = [
             binding, publicKey, nonce, encapsulation, Data(pairingID.uuidString.utf8), Data(requesterName.utf8),
-            Data(role.rawValue.utf8), Data(String(version).utf8), Data(macName.utf8), Data(hostID.uuidString.utf8),
+            Data(role.rawValue.utf8), Data(access.rawValue.utf8), Data(String(version).utf8), Data(macName.utf8), Data(hostID.uuidString.utf8),
         ]
         var transcript = SHA256()
         for part in parts {
@@ -539,7 +577,7 @@ struct PairingAgreement: Sendable {
     }
 }
 
-/// Connections between paired Macs: a manager and the Macs it manages, or a dashboard and the managers it shows.
+/// Connections between paired Macs: a coordinator and the Macs it manages, or a paired Mac and the coordinators it shows.
 enum HostLink {
     /// Advertised by a Mac for each Mac paired with it. The app's `NSBonjourServices` lists both types.
     static let managementService = "_xcrunner._tcp"
@@ -553,7 +591,7 @@ enum HostLink {
     /// The TXT record key of both services holding `version`, so a Mac can tell before it connects.
     static let versionKeyName = "version"
     /// Increment whenever the protocol changes. Each connection requires an exact match.
-    static let version = 69
+    static let version = 70
 
     private struct Greeting: Codable, Sendable {
         let version: Int
@@ -850,13 +888,13 @@ enum HostLink {
     ///
     /// - Parameters:
     ///   - role: What this Mac does with the Mac. The Mac refuses a role that it does not wait for.
-    ///   - dashboardID: Identifies this Mac's dashboard to the Mac, which replaces the dashboard's earlier pairing. It
+    ///   - clientID: Identifies this Mac's client to the Mac, which replaces the paired Mac's earlier pairing. It
     ///     is sent once the person confirmed the Mac's code.
     ///   - confirm: Shows the code and returns once the person confirms that the Mac shows the same code.
     /// - Returns: The pairing and the Mac's installation ID.
     static func requestPairing(
         at endpoint: NWEndpoint, pairingID: UUID, requesterName: String, role: PairingRole, version: Int = version,
-        dashboardID: UUID? = nil,
+        clientID: UUID? = nil, access: MacAccess = .developer,
         confirm: @escaping @Sendable (_ macName: String, _ code: String) async throws -> Void
     ) async throws -> (pairing: HostPairing, hostID: UUID) {
         let connection = NetworkConnection(to: endpoint) { clientTLS() }
@@ -868,7 +906,7 @@ enum HostLink {
             let reply = try await within(requestTimeout) {
                 try await messages.send(.begin(
                     publicKey: publicKey, commitment: Data(SHA256.hash(data: nonce)), pairingID: pairingID,
-                    requesterName: requesterName, role: role, version: version
+                    requesterName: requesterName, role: role, version: version, access: access
                 ))
                 return try await messages.receive()
             }
@@ -877,7 +915,7 @@ enum HostLink {
             let agreement = try PairingAgreement(
                 secret: privateKey.decapsulate(encapsulation), binding: channelBinding(connection),
                 publicKey: publicKey, nonce: nonce, encapsulation: encapsulation, pairingID: pairingID,
-                requesterName: requesterName, role: role, version: version, macName: macName, hostID: hostID
+                requesterName: requesterName, role: role, version: version, macName: macName, hostID: hostID, access: access
             )
             try await messages.send(.reveal(nonce: nonce))
             // The Mac can refuse while the person compares the codes here, and the person can allow the pairing on the
@@ -888,7 +926,7 @@ enum HostLink {
                 }
                 group.addTask {
                     try await confirm(macName, agreement.code)
-                    try await messages.send(.confirm(agreement.proof(from: .requester), dashboardID: dashboardID))
+                    try await messages.send(.confirm(agreement.proof(from: .requester), clientID: clientID))
                     return nil
                 }
                 defer { group.cancelAll() }
@@ -922,7 +960,7 @@ enum HostLink {
     static func acceptPairing(
         name: String, hostID: UUID, role: PairingRole, version: Int = version, advertising service: BonjourListenerProvider?,
         ready: @escaping @Sendable (NWEndpoint.Port) async -> Void,
-        begin: @escaping @Sendable (_ connection: UUID, _ requesterName: String) async throws -> Void,
+        begin: @escaping @Sendable (_ connection: UUID, _ requesterName: String, _ access: MacAccess) async throws -> Void,
         allow: @escaping @Sendable (_ connection: UUID, _ code: String) async throws -> Void,
         save: @escaping @Sendable (HostPairing) async throws -> Void,
         ended: @escaping @Sendable (_ connection: UUID) async -> Void
@@ -937,7 +975,7 @@ enum HostLink {
             let id = UUID()
             await answerPairing(
                 on: connection, name: name, hostID: hostID, role: role, version: version,
-                begin: { requesterName in try await begin(id, requesterName) },
+                begin: { requesterName, access in try await begin(id, requesterName, access) },
                 allow: { code in try await allow(id, code) },
                 save: save
             )
@@ -948,17 +986,17 @@ enum HostLink {
     /// Answers one Mac's request to pair, with the pairing's proof or the reason this Mac refused.
     private static func answerPairing(
         on connection: NetworkConnection<TLS>, name: String, hostID: UUID, role: PairingRole, version: Int,
-        begin: @escaping @Sendable (_ requesterName: String) async throws -> Void,
+        begin: @escaping @Sendable (_ requesterName: String, _ access: MacAccess) async throws -> Void,
         allow: @escaping @Sendable (_ code: String) async throws -> Void,
         save: @escaping @Sendable (HostPairing) async throws -> Void
     ) async {
         let messages = Messages<PairingReply, PairingRequest>(connection: connection, limit: pairingMessageLimit)
         let notVerified = PairingRefusal("\(name) could not verify the pairing request.")
-        enum Step { case allowed, confirmed(dashboardID: UUID?) }
+        enum Step { case allowed, confirmed(clientID: UUID?) }
         // Cancelling a pending receive closes the connection, so the reply is sent before the group cancels it.
         await withThrowingTaskGroup(of: Step.self) { group in
             do {
-                guard case .begin(let publicKey, let commitment, let pairingID, let requesterName, let requestedRole, let requesterVersion)
+                guard case .begin(let publicKey, let commitment, let pairingID, let requesterName, let requestedRole, let requesterVersion, let access)
                         = try await within(requestTimeout, { try await messages.receive() }) else {
                     throw notVerified
                 }
@@ -969,13 +1007,13 @@ enum HostLink {
                 }
                 // The person opened this Mac to one role, so a request cannot choose another.
                 guard requestedRole == role else {
-                    throw PairingRefusal(role == .manager
-                        ? "\(name) is waiting for a manager. A dashboard can’t pair with it right now."
-                        : "\(name) is waiting for a dashboard. A manager can’t pair with it right now.")
+                    throw PairingRefusal(role == .coordinator
+                        ? "\(name) is waiting for a coordinator. Open pairing for another Mac to connect."
+                        : "\(name) is waiting for an Admin or Developer pairing.")
                 }
                 // Each encapsulation gives an intermediary another chance at a matching code.
                 // Reserve the pairing window before sending it.
-                try await begin(requesterName)
+                try await begin(requesterName, access)
                 let result = try XWingMLKEM768X25519.PublicKey(rawRepresentation: publicKey).encapsulate()
                 try await messages.send(.encapsulation(result.encapsulated, name: name, hostID: hostID, version: version))
                 guard case .reveal(let nonce) = try await within(requestTimeout, { try await messages.receive() }),
@@ -985,7 +1023,7 @@ enum HostLink {
                 let agreement = try PairingAgreement(
                     secret: result.sharedSecret, binding: channelBinding(connection),
                     publicKey: publicKey, nonce: nonce, encapsulation: result.encapsulated, pairingID: pairingID,
-                    requesterName: requesterName, role: role, version: requesterVersion, macName: name, hostID: hostID
+                    requesterName: requesterName, role: role, version: requesterVersion, macName: name, hostID: hostID, access: access
                 )
                 // Pairing needs both the person's permission here and the asking Mac's confirmation, in either order.
                 group.addTask {
@@ -993,20 +1031,20 @@ enum HostLink {
                     return .allowed
                 }
                 group.addTask {
-                    guard case .confirm(let proof, let dashboardID) = try await messages.receive(),
+                    guard case .confirm(let proof, let clientID) = try await messages.receive(),
                           agreement.isValid(proof, from: .requester) else { throw notVerified }
-                    return .confirmed(dashboardID: dashboardID)
+                    return .confirmed(clientID: clientID)
                 }
                 var isAllowed = false
                 var isConfirmed = false
-                var dashboardID: UUID?
+                var clientID: UUID?
                 // Unlike `waitForAll()`, this stops at the first failure, such as the person refusing.
                 while !(isAllowed && isConfirmed), let step = try await group.next() {
                     switch step {
                     case .allowed: isAllowed = true
                     case .confirmed(let id):
                         isConfirmed = true
-                        dashboardID = id
+                        clientID = id
                         // The asking Mac sends nothing more, so a message or the end of the connection means that
                         // it stopped pairing while the person here decides.
                         group.addTask {
@@ -1015,7 +1053,7 @@ enum HostLink {
                         }
                     }
                 }
-                try await save(HostPairing(id: pairingID, name: requesterName, key: agreement.key, dashboardID: dashboardID))
+                try await save(HostPairing(id: pairingID, name: requesterName, key: agreement.key, clientID: clientID))
                 try? await messages.send(.paired(agreement.proof(from: .mac)))
             } catch let refusal as PairingRefusal {
                 try? await messages.send(.refused(refusal.message))

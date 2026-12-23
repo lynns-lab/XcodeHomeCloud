@@ -95,7 +95,7 @@ def run(engine, checkout, output, file, event, repository, sha, ref, base, prese
         if not plan and 'XCODE_RUNNER_REMOTE_OPERATION_LEASE' in os.environ:
             # Workflow steps reopen the lease because the engine only passes standard I/O descriptors to them.
             args.extend(['--env', 'XCODE_RUNNER_REMOTE_OPERATION_LEASE=' + os.environ['XCODE_RUNNER_REMOTE_OPERATION_LEASE']])
-        for key in ('XCODE_RUNNER_DASHBOARD_CACHE_NAMESPACE', 'XCODE_RUNNER_CACHE_SOCKET'):
+        for key in ('XCODE_RUNNER_CLIENT_CACHE_NAMESPACE', 'XCODE_RUNNER_CACHE_SOCKET'):
             if not plan and key in os.environ:
                 args.extend(['--env', key + '=' + os.environ[key]])
         # act searches for its user settings in HOME and its project settings in its launch directory.
@@ -240,7 +240,7 @@ def run(engine, checkout, output, file, event, repository, sha, ref, base, prese
         summary = {'status': outcome, 'runner': runner, 'jobs': list(jobs.values())}
         if outcome == 'skipped' and 'id' not in repo['owner']:
             missing = 'github.repository_owner_id' if 'id' in repo else 'github.repository_id and github.repository_owner_id'
-            summary['message'] = (f'The manager could not determine {missing} for {repository}. '
+            summary['message'] = (f'The coordinator could not determine {missing} for {repository}. '
                                   'Check job conditions and run `xcode-runner host github reload` to refresh the repository list.')
         if failure and not any(j['status'] == 'failure' for j in jobs.values()):
             summary['message'] = failure

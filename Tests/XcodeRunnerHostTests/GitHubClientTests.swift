@@ -62,13 +62,13 @@ async throws -> (GitHubJobDispatch.Intake, GitHubTestTransport) {
          .init(path: "/_apis/distributedtask/pools/0/agents/\(runner)", body: "")]
     } + after)
     let grant = GitHubRunnerScaleSet.Grant(repository: "owner/Project\(id)", registrationToken: "host-only")
-    let set = try await GitHubRunnerScaleSet.connect(grant: grant, name: "manager", labels: labels, owner: "manager",
+    let set = try await GitHubRunnerScaleSet.connect(grant: grant, name: "coordinator", labels: labels, owner: "coordinator",
         sessionFile: root.appending(path: "\(id).json"), renewGrant: { grant }, transport: { request in
             if request.url?.path.hasPrefix("/queue") == true, let poll { return try await poll(request) }
             return try await transport.send(request)
         })
     let trace = GitHubJobTimeline.Context(timeline: GitHubJobTimeline(logsDirectory: root), repositoryID: id,
-                                          workload: .macOS, listener: .init(name: "manager"))
+                                          workload: .macOS, listener: .init(name: "coordinator"))
     return (.init(set: set, trace: trace, authorize: { nil }), transport)
 }
 
@@ -560,7 +560,7 @@ struct GitHubClientTests {
     }
 
     @MainActor @Test(.timeLimit(.minutes(1)), arguments: [false, true])
-    func managerDispatchesOldestAssignmentsAcrossMacs(native: Bool) async throws {
+    func coordinatorDispatchesOldestAssignmentsAcrossMacs(native: Bool) async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let dispatch = GitHubJobDispatch(workload: native ? .macOS : nil)
@@ -623,7 +623,7 @@ struct GitHubClientTests {
         #expect(sent["vmSlot"] as? Int == (native ? nil : 2) && sent["runnerID"] as? Int == 9)
         #expect(sent["dispatchID"] as? String == newer.id.uuidString)
         func trace(_ query: AuditQuery) async throws -> AuditPage {
-            let access = AuditEvent(actor: "local", source: "cli", mac: "manager", category: "audit", event: "audit.read", outcome: "succeeded")
+            let access = AuditEvent(actor: "local", source: "cli", mac: "coordinator", category: "audit", event: "audit.read", outcome: "succeeded")
             return try await audit.answer(.list(query), administrator: false, access: access) { true }
         }
         let initial = try await trace(.init(dispatchID: newer.id.uuidString))
@@ -815,7 +815,7 @@ struct GitHubClientTests {
     }
 
     @MainActor @Test(.timeLimit(.minutes(1)), arguments: [true, false], [false, true])
-    func managerUsesOnlyIdleMacsAndRetriesFailedDelivery(measured: Bool, native: Bool) async throws {
+    func coordinatorUsesOnlyIdleMacsAndRetriesFailedDelivery(measured: Bool, native: Bool) async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let dispatch = GitHubJobDispatch(workload: native ? .macOS : nil)
@@ -855,7 +855,7 @@ struct GitHubClientTests {
         await #expect(throws: HostLinkError.self) { _ = try await rejected.value }
         let job = try await (measured ? one : two).value
         #expect(job.runnerID == 10 && dispatch.capacity(for: 2) == 0)
-        let access = AuditEvent(actor: "local", source: "cli", mac: "manager", category: "audit", event: "audit.read", outcome: "succeeded")
+        let access = AuditEvent(actor: "local", source: "cli", mac: "coordinator", category: "audit", event: "audit.read", outcome: "succeeded")
         let choices = try await audit.answer(.list(.init(event: "dispatch.candidate", outcome: "selected")),
                                              administrator: false, access: access) { true }
         let retry = try await audit.answer(.list(.init(dispatchID: job.id.uuidString)),
@@ -883,7 +883,7 @@ struct GitHubClientTests {
     }
 
     @MainActor @Test(.timeLimit(.minutes(1)))
-    func managerReissuesPollAsSharedCapacityChanges() async throws {
+    func coordinatorReissuesPollAsSharedCapacityChanges() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let dispatch = GitHubJobDispatch()
@@ -918,7 +918,7 @@ struct GitHubClientTests {
     }
 
     @MainActor @Test(.timeLimit(.minutes(1)), arguments: [false, true])
-    func managerRestoresRunningSlotsAndRefreshesDemandWhenAnExitArrivesFirst(pickedUp: Bool) async throws {
+    func coordinatorRestoresRunningSlotsAndRefreshesDemandWhenAnExitArrivesFirst(pickedUp: Bool) async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let (intake, transport) = try await publicIntake(1, at: root, runners: [9], assigned: 1, after: [
@@ -960,7 +960,7 @@ struct GitHubClientTests {
     }
 
     @MainActor @Test(.timeLimit(.minutes(1)))
-    func managerKeepsTheFirstPickupDeadlineForLegacyRegistrations() async throws {
+    func coordinatorKeepsTheFirstPickupDeadlineForLegacyRegistrations() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let (intake, _) = try await publicIntake(1, at: root, runners: [], assigned: 1)
@@ -968,14 +968,14 @@ struct GitHubClientTests {
         let id = UUID()
         let saved = """
         {"running":[{"mac":"\(mac)","number":1},{"id":"\(id)","repository":1,"runner":9,"completed":false}],
-         "removals":{},"scaleSets":{"1":"manager"}}
+         "removals":{},"scaleSets":{"1":"coordinator"}}
         """
         try Data(saved.utf8).write(to: root.appending(path: "PublicVMRunners.json"))
         let time = Mutex(Date())
         func restart() throws -> GitHubJobDispatch {
-            let manager = GitHubJobDispatch(now: { time.withLock { $0 } })
-            try manager.restore(in: root)
-            return manager
+            let coordinator = GitHubJobDispatch(now: { time.withLock { $0 } })
+            try coordinator.restore(in: root)
+            return coordinator
         }
         #expect(try restart().plan([], for: mac).withdrawn.isEmpty)
         time.withLock { $0.addTimeInterval(240) }
@@ -985,7 +985,7 @@ struct GitHubClientTests {
     }
 
     @MainActor @Test(.timeLimit(.minutes(1)))
-    func managerRemovesTheRunnerWhenThePairingEnds() async throws {
+    func coordinatorRemovesTheRunnerWhenThePairingEnds() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let (intake, transport) = try await publicIntake(1, at: root, runners: [9], assigned: 1)
@@ -1000,7 +1000,7 @@ struct GitHubClientTests {
     }
 
     @MainActor @Test(.timeLimit(.minutes(1)))
-    func managerReportsPolicyFailureAndKeepsOtherRepositoriesOpen() async throws {
+    func coordinatorReportsPolicyFailureAndKeepsOtherRepositoriesOpen() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let (a, transport) = try await publicIntake(1, at: root, runners: [9], assigned: 1)
@@ -1019,7 +1019,7 @@ struct GitHubClientTests {
     }
 
     @MainActor @Test(.timeLimit(.minutes(1)))
-    func managerWithdrawsOnlyTheSurplusRunnerWhenAnotherJobIsRunning() async throws {
+    func coordinatorWithdrawsOnlyTheSurplusRunnerWhenAnotherJobIsRunning() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let (intake, transport) = try await publicIntake(1, at: root, runners: [], assigned: 2, after: [9, 10].map { id in
@@ -1041,7 +1041,7 @@ struct GitHubClientTests {
     }
 
     @MainActor @Test(.timeLimit(.minutes(1)), arguments: [false, true], [false, true])
-    func managerReassignsAnUnstartedJobAfterGitHubRenewsTheAssignment(native: Bool, renewedBeforeExit: Bool) async throws {
+    func coordinatorReassignsAnUnstartedJobAfterGitHubRenewsTheAssignment(native: Bool, renewedBeforeExit: Bool) async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let set = "/_apis/runtime/runnerscalesets/1"
@@ -1131,7 +1131,7 @@ struct GitHubClientTests {
     enum ScaleSetChange: CaseIterable { case none, removed, replaced }
 
     @MainActor @Test(.timeLimit(.minutes(1)), arguments: [false, true], ScaleSetChange.allCases)
-    func managerRestoresPickupRetriesOnlyForTheOriginalScaleSet(sameMac: Bool, change: ScaleSetChange) async throws {
+    func coordinatorRestoresPickupRetriesOnlyForTheOriginalScaleSet(sameMac: Bool, change: ScaleSetChange) async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let jit = "/_apis/runtime/runnerscalesets/1/generatejitconfig"
@@ -1144,7 +1144,7 @@ struct GitHubClientTests {
         let time = Mutex(Date())
         let dispatch = GitHubJobDispatch(now: { time.withLock { $0 } })
         try dispatch.restore(in: root)
-        try dispatch.updateScaleSetRegistration(for: 1, name: "manager")
+        try dispatch.updateScaleSetRegistration(for: 1, name: "coordinator")
         dispatch.open(intake)
         let mac = UUID()
         let first = GitHubJobDispatch.Slot(mac: mac, number: 1)
@@ -1162,7 +1162,7 @@ struct GitHubClientTests {
 
         let restarted = GitHubJobDispatch()
         try restarted.restore(in: root)
-        try restarted.updateScaleSetRegistration(for: 1, name: "manager")
+        try restarted.updateScaleSetRegistration(for: 1, name: "coordinator")
         let setID = change == .replaced ? 2 : 1
         let (reopened, _) = try await publicIntake(1, at: root, runners: [], setID: setID, after: [11, 12].map { id in
             .init(path: "/_apis/runtime/runnerscalesets/\(setID)/generatejitconfig", body: #"{"encodedJITConfig":"retry","runner":{"id":\#(id)}}"#)
@@ -1184,7 +1184,7 @@ struct GitHubClientTests {
     }
 
     @MainActor @Test(.timeLimit(.minutes(1)))
-    func managerReadsCurrentDemandBeforeAcknowledgingAnAssignmentWithoutStatistics() async throws {
+    func coordinatorReadsCurrentDemandBeforeAcknowledgingAnAssignmentWithoutStatistics() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let dispatch = GitHubJobDispatch()
@@ -1214,7 +1214,7 @@ struct GitHubClientTests {
     }
 
     @MainActor @Test(.timeLimit(.minutes(1)), arguments: [200, 503])
-    func managerLeavesTheMessageUnacknowledgedWhenStatisticsAreUnavailable(status: Int) async throws {
+    func coordinatorLeavesTheMessageUnacknowledgedWhenStatisticsAreUnavailable(status: Int) async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let queue = GitHubTestTransport([
@@ -1231,7 +1231,7 @@ struct GitHubClientTests {
     }
 
     @MainActor @Test(.timeLimit(.minutes(1)))
-    func managerDispatchesTheNextJobBeforeTheCompletedGuestExits() async throws {
+    func coordinatorDispatchesTheNextJobBeforeTheCompletedGuestExits() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let (intake, transport) = try await publicIntake(1, at: root, runners: [], assigned: 1, after: [9, 10].map { id in
@@ -1268,7 +1268,7 @@ struct GitHubClientTests {
     }
 
     @MainActor @Test(.timeLimit(.minutes(1)), arguments: [false, true])
-    func managerAcquiresOffersAndProvisionsFromTheAssignmentCount(initiallyIdle: Bool) async throws {
+    func coordinatorAcquiresOffersAndProvisionsFromTheAssignmentCount(initiallyIdle: Bool) async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let dispatch = GitHubJobDispatch()
@@ -1312,7 +1312,7 @@ struct GitHubClientTests {
     }
 
     @MainActor @Test(.timeLimit(.minutes(1)))
-    func managerLeavesTheOfferUnacknowledgedWhenAcquisitionFails() async throws {
+    func coordinatorLeavesTheOfferUnacknowledgedWhenAcquisitionFails() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let queue = GitHubTestTransport([
@@ -1329,7 +1329,7 @@ struct GitHubClientTests {
     }
 
     @MainActor @Test(.timeLimit(.minutes(1)))
-    func managerRetriesFailedRemovalWithoutOccupyingTheVM() async throws {
+    func coordinatorRetriesFailedRemovalWithoutOccupyingTheVM() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let runner = "/_apis/distributedtask/pools/0/agents/9"
@@ -1648,8 +1648,8 @@ struct GitHubClientTests {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let installation = HostInstallation(homeDirectory: root)
-        let manager = UUID()
-        let audit = RunnerAudit(job: job, slot: 1, manager: manager, installation: installation, settings: nil)
+        let coordinator = UUID()
+        let audit = RunnerAudit(job: job, slot: 1, coordinator: coordinator, installation: installation, settings: nil)
         var retired = false
         var measured: CompilationCacheUsage?
         let controls = PublicRunnerControls(installation: .init(homeDirectory: .temporaryDirectory), pinnedRepositoryID: 1)
@@ -1685,7 +1685,7 @@ struct GitHubClientTests {
         if report.lostGuestReport == true { audit.workerObserved() }
         audit.ended(failed: expectedError != nil || audit.cleanupFailed, withdrawn: false, cancelled: false)
         audit.cleanedUp()
-        let observations = try installation.auditQueue.delivery(for: manager).reports
+        let observations = try installation.auditQueue.delivery(for: coordinator).reports
         let result = try #require(observations.first { $0.name == "runner.listenerExit" })
         #expect(result.source == .vm && result.operation == job.id)
         #expect(observations.contains { $0.name == "runner.launched" } == (report.error == nil || report.lostGuestReport == true))
@@ -1740,14 +1740,14 @@ struct GitHubClientTests {
         }
     }
 
-    @MainActor @Test func signingBridgeAnswersRetriesWhenTheManagerIsUnavailable() async throws {
+    @MainActor @Test func signingBridgeAnswersRetriesWhenTheCoordinatorIsUnavailable() async throws {
         var sockets: [Int32] = [-1, -1]
         try #require(socketpair(AF_UNIX, SOCK_STREAM, 0, &sockets) == 0)
         defer { for fd in sockets { close(fd) } }
         let supervisor = try VMWire(sockets[0])
         let worker = try VMWire(sockets[1])
         let job = ReleaseSigning(repository: 12, runner: 27, publicVM: true)
-        async let service: Void = job.serve(supervisor, manager: nil, settings: nil)
+        async let service: Void = job.serve(supervisor, coordinator: nil, settings: nil)
         for _ in 0..<2 {
             try await worker.send(SigningFrame())
             let reply = try await worker.receive(SigningFrame.self, timeout: .seconds(2))

@@ -4,7 +4,7 @@ import SecretsManagerKit
 import Security
 import XcodeRunnerHostProtocol
 
-/// A reference to an identity on the manager. Two certificates can have the same common name.
+/// A reference to an identity on the coordinator. Two certificates can have the same common name.
 package struct DeveloperIdentity: Codable, Equatable, Identifiable, Sendable {
     package let name: String
     package let id: String
@@ -66,7 +66,7 @@ package struct DeveloperIdentity: Codable, Equatable, Identifiable, Sendable {
         let status = SecItemCopyMatching(query as CFDictionary, &result)
         if status == errSecItemNotFound { return [] }
         guard status == errSecSuccess, let identities = result as? [SecIdentity] else {
-            throw HostSettingsError("Could not list signing identities on the manager (OSStatus \(status)).")
+            throw HostSettingsError("Could not list signing identities on the coordinator (OSStatus \(status)).")
         }
         var available: [(Self, SecIdentity)] = []
         for item in identities {
@@ -151,7 +151,7 @@ package struct AutomaticSigning: Codable, Equatable, Sendable {
     }
 }
 
-/// Only metadata and grants travel back to a dashboard.
+/// Only metadata and grants travel back to a paired Mac.
 package struct ReleaseKey: Codable, Identifiable, Equatable, Sendable {
     package enum Kind: Codable, Equatable, Sendable {
         case developerID(DeveloperIdentity)
@@ -186,7 +186,7 @@ package enum ReleaseKeyRequest: Codable, Sendable {
     }
 
     case list
-    case testFlight(Int)
+    case workflowBranch(GitHubRepository)
     case grant(UUID, UUID, KeyGrant, login: String)
     case revoke(UUID, UUID, UUID)
     case pin(UUID, UUID, identity: UUID)
@@ -290,8 +290,9 @@ package actor ReleaseKeychain {
 
     package func answer(_ request: ReleaseKeyRequest,
                         resolve: @MainActor @Sendable (String) async throws -> SigningUser = { _ in
-                            throw HostSettingsError("Connect GitHub on the manager.")
+                            throw HostSettingsError("Connect GitHub on the coordinator.")
                         },
+                        environment: RepositoryEnvironment? = nil,
                         installed: @Sendable (String) -> Void = { _ in },
                         committed: @Sendable ([ReleaseKey], [ReleaseKey]) -> Void = { _, _ in },
                         authorize: @MainActor @Sendable () throws -> [GitHubRepository]) async throws -> ReleaseKeyReport {
@@ -318,11 +319,11 @@ package actor ReleaseKeychain {
         }
 
         switch request {
-        case .list, .testFlight, .identities:
+        case .list, .workflowBranch, .identities:
             _ = try await authorize()
             return ReleaseKeyReport(keys: entries.map(\.key), sync: current.cloud?.summary)
         case .test:
-            throw HostSettingsError("Request a signing test from the manager.")
+            throw HostSettingsError("Request a signing test from the coordinator.")
         case .localTest(let id, let revision, let allow):
             let i = try index(id, revision)
             guard case .developerID = entries[i].key.kind else { throw HostSettingsError("Choose a Developer ID identity.") }
@@ -404,7 +405,7 @@ package actor ReleaseKeychain {
             let i = try index(id, revision)
             guard case .notarization = entries[i].key.kind else { throw HostSettingsError("Choose a notarization key.") }
             if entries[i].key.signing?.teamID != team { entries[i].key.revision = UUID() }
-            guard team == nil else { throw HostSettingsError("Update the dashboard and select a signing identity.") }
+            guard team == nil else { throw HostSettingsError("Update the paired Mac and select a signing identity.") }
             entries[i].key.signing = nil
             entries[i].localIdentity = nil
         case .addUser(let id, let revision, let login):
@@ -439,20 +440,27 @@ package actor ReleaseKeychain {
             try Task.checkCancellation()
             guard generation == base else { throw HostSettingsError("Release keys changed. Refresh and try again.") }
             if case .grant(_, _, let grant, _) = request, !repositories.contains(grant.repository) {
-                throw HostSettingsError("Select this repository on the manager first.")
+                throw HostSettingsError("Select this repository on the coordinator first.")
             }
             if case .access(_, _, let repo, true) = request, !repositories.contains(repo) {
-                throw HostSettingsError("The repository changed or is no longer selected on the manager. Refresh and try again.")
+                throw HostSettingsError("The repository changed or is no longer selected on the coordinator. Refresh and try again.")
             }
         }
         // Keychain reads and certificate validation may have blocked behind other requests.
         try validate(await authorize())
+        if case .grant(_, _, let grant, _) = request, grant.operation == .privateRun, let name = grant.alias {
+            guard let environment else { throw HostSettingsError("Select a repository environment for private runs.") }
+            let values = try environment.executionValues()
+            guard values.variables[name] == nil && values.secrets[name] == nil else {
+                throw HostSettingsError("\(name) is already a repository secret or variable. Choose a different shared secret name.")
+            }
+        }
         if case .certificate(let data, let password) = install {
             _ = try SigningUpdate.importIdentity(data, password: password, install: true, type: "Developer ID Application")
             if let certificate { installed(certificate.id) }
         }
         if case .distribution(let data, let password) = install {
-            _ = try SigningUpdate.fingerprint(of: data, password: password, install: true)
+            installed(try SigningUpdate.fingerprint(of: data, password: password, install: true))
         }
         if let team = prepareTeam, let index = entries.firstIndex(where: { $0.key.signing?.teamID == team }),
            current.cloud == nil || entries[index].key.localOnly == true {
@@ -475,7 +483,7 @@ package actor ReleaseKeychain {
                 await updated.updateIdentities(replacing: current.cloud, team: prepareTeam, certificate: certificate?.id,
                                                installed: identities, transfer: transfer)
                 if let prepareTeam, let problem = updated.problems[prepareTeam] { throw HostSettingsError(problem) }
-                // A Keychain export prompt can outlive the dashboard's approval.
+                // A Keychain export prompt can outlive the paired Mac's approval.
                 try validate(await authorize())
                 record = updated
             }
@@ -499,7 +507,9 @@ package actor ReleaseKeychain {
             }
             generation = UUID()
         } catch where install != nil {
-            throw HostSettingsError("The identity is installed, but registration failed. Select it from the manager’s Keychain to retry. \(error.localizedDescription)")
+            let retry = if case .distribution = install { "Select the .p12 file again to retry." }
+                        else { "Select it from the coordinator’s Keychain to retry." }
+            throw HostSettingsError("The identity is installed, but registration failed. \(retry) \(error.localizedDescription)")
         }
         entries += local
         committed(previous.map(\.key), entries.map(\.key))
@@ -510,7 +520,7 @@ package actor ReleaseKeychain {
         try signingAuthorization(for: repository, team: team).get()
     }
 
-    /// Read failures throw. A readable registry can still deny access or belong to a different manager.
+    /// Read failures throw. A readable registry can still deny access or belong to a different coordinator.
     package func signingAuthorization(for repository: GitHubRepository, team: String) throws -> Result<ReleaseKey, HostSettingsError> {
         let local = try localKeys()
         return try registryAccess().flatMap { registry in
@@ -521,7 +531,7 @@ package actor ReleaseKeychain {
                   case .developerID(let certificate) = identity.key.kind,
                   certificate.teamID == team,
                   (entry.localIdentity?.fingerprint ?? registry.cloud?.automatic[team]) == certificate.id else {
-                return .failure(HostSettingsError("Review the team, repository and GitHub accounts in Manager Keychain."))
+                return .failure(HostSettingsError("Review the team, repository and GitHub accounts in Coordinator Keychain."))
             }
             var authorized = entry.key
             let users = entry.key.permissions.compactMap { grant -> SigningUser? in
@@ -549,7 +559,7 @@ package actor ReleaseKeychain {
               case .developerID(let pinned) = chosen.key.kind,
               let identity = try identities().first(where: { $0 == pinned && $0.teamID == signing.teamID }),
               let selector = identity.selector else {
-            throw HostSettingsError("Select a valid Developer ID Application identity installed on the manager.")
+            throw HostSettingsError("Select a valid Developer ID Application identity installed on the coordinator.")
         }
         return (identity.id, selector)
     }
@@ -573,7 +583,7 @@ package actor ReleaseKeychain {
             material = entry.localIdentity?.fingerprint == identity.id ? entry.localIdentity?.archive : nil
         }
         guard let archive = material else {
-            throw HostSettingsError("The current Developer ID is not prepared. Open Manager Keychain and select the identity again.")
+            throw HostSettingsError("The current Developer ID is not prepared. Open Coordinator Keychain and select the identity again.")
         }
         await progress(.identity(identity.selector))
         return try await ReleaseSigner(root: directory, lease: lease, identity: identity.selector, keyID: keyID, issuer: issuer,
@@ -617,7 +627,7 @@ package actor ReleaseKeychain {
             install = material
         case .installed(let fingerprint):
             guard let identity = try identities().first(where: { $0.id == fingerprint }) else {
-                throw HostSettingsError("Choose an identity installed on the manager.")
+                throw HostSettingsError("Choose an identity installed on the coordinator.")
             }
             kind = .developerID(identity)
         case .certificate(let data, let password):

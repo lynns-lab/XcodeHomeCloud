@@ -27,7 +27,7 @@ extension RepositoryEnvironmentRequest.Action {
 
 extension HostSettingsModel {
     func receiveActionsAudit(_ batch: AuditDelivery, from pairing: HostPairing) async throws {
-        guard management.manager == nil, management.dashboard(pairing.id) == pairing else { throw HostLinkError.rejected }
+        guard management.coordinator == nil, management.client(pairing.id) == pairing else { throw HostLinkError.rejected }
         var events = try batch.reports.map { report in
             guard report.name == "audit.missing" ||
                     (["secrets.change", "secrets.refresh"].contains(report.name) &&
@@ -36,7 +36,7 @@ extension HostSettingsModel {
                 throw HostLinkError.rejected
             }
             var event = report.event(from: pairing, localName: management.name)
-            event.source = "dashboard"
+            event.source = "client"
             event.category = report.name == "audit.missing" ? "audit" : "secrets"
             event.restricted = true
             return event
@@ -53,13 +53,44 @@ extension HostSettingsModel {
         try await audit.receive(events)
     }
 
-    func recordKeyAccess(_ name: String, _ outcome: String, dashboard: UUID, operation: UUID? = nil) {
-        recordChange("keys." + name, outcome, details: ["dashboardID": dashboard.uuidString],
+    func recordAdminRefusal(_ request: HostLinkRequest, from client: UUID) {
+        var event: AuditEvent
+        switch request {
+        case .settings(.setPaused(let paused)):
+            event = pauseEvent(paused, requester: client)
+        case .settings(.changeVM(.setPaused(let paused), let target)):
+            event = pauseEvent(paused, vm: target, requester: client)
+        case .settings(let change):
+            event = auditEvent("configuration." + (change.auditedField ?? "change"), category: "configuration", requester: client)
+        case .macs(.setPaused(let paused, let mac)):
+            event = pauseEvent(paused, requester: client, mac: mac)
+        case .macs(.changePublic(.setPaused(let paused), let target, let mac)),
+             .macs(.changeHostedVM(.setPaused(let paused), let target, let mac)):
+            event = pauseEvent(paused, vm: target, requester: client, mac: mac)
+        case .repositoryEntries(let edit):
+            event = auditEvent("secrets.change", category: "secrets", requester: client)
+            event.repository = String(edit.repository.id)
+            event.details = edit.action.audit(kind: edit.kind, store: "coordinator") ?? [:]
+            event.restricted = true
+        case .github(let change):
+            event = auditEvent(change.updatesRunnerRegistrations ? "github.repositories" : "github.request", category: "github", requester: client)
+        case .simulatorRuntimes(_, let mac):
+            event = auditEvent("configuration.runtime", category: "configuration", requester: client, mac: mac)
+        default:
+            event = auditEvent("configuration.runner", category: "configuration", requester: client)
+        }
+        event.outcome = "refused"
+        event.reason = "adminRequired"
+        submitAudit(event)
+    }
+
+    func recordKeyAccess(_ name: String, _ outcome: String, client: UUID, operation: UUID? = nil) {
+        recordChange("keys." + name, outcome, details: ["clientID": client.uuidString],
                      operation: operation, restricted: true)
     }
 }
 
-extension ManagerSource {
+extension CoordinatorSource {
     func reportActionsEdit(_ event: AuditObservation) async throws {
         switch self {
         case .local(let settings):
@@ -67,12 +98,12 @@ extension ManagerSource {
             entry.restricted = true
             settings.submitAudit(entry)
         case .remote(let hosts, let host):
-            if let queue = hosts.dashboardAudit {
+            if let queue = hosts.clientAudit {
                 try queue.enqueue(event, for: host.id)
                 hosts.scheduleActionsAudit(to: host)
             } else {
                 let batch = AuditDelivery(reports: [event], pending: 1)
-                guard case .completed = try await hosts.dashboardReply(.deliverAudit(batch), from: host) else {
+                guard case .completed = try await hosts.clientReply(.deliverAudit(batch), from: host) else {
                     throw HostLinkError.unexpectedReply
                 }
             }
@@ -82,7 +113,7 @@ extension ManagerSource {
 
 extension PairedMacs {
     func scheduleActionsAudit(to host: PairedMac) {
-        guard let queue = dashboardAudit, sendingAudit[host.id] == nil else { return }
+        guard let queue = clientAudit, sendingAudit[host.id] == nil else { return }
         sendingAudit[host.id] = Task { [weak self] in
             defer { self?.sendingAudit[host.id] = nil }
             await self?.deliverActionsAudit(queue, to: host)
@@ -95,7 +126,7 @@ extension PairedMacs {
             while !Task.isCancelled {
                 let batch = try queue.delivery(for: host.id)
                 guard !batch.reports.isEmpty || !Set(batch.unreadableIDs).isSubset(of: reportedLosses) else { return }
-                guard case .completed = try await dashboardReply(.deliverAudit(batch), from: host) else {
+                guard case .completed = try await clientReply(.deliverAudit(batch), from: host) else {
                     throw HostLinkError.unexpectedReply
                 }
                 try queue.acknowledge(batch, for: host.id)
@@ -110,7 +141,7 @@ extension PairedMacs {
 extension ReleaseKeyRequest {
     func auditFields() -> (event: String, key: UUID?, repository: Int?, fields: [String: String])? {
         switch self {
-        case .list, .testFlight, .identities: nil
+        case .list, .workflowBranch, .identities: nil
         case .pin(let key, _, let identity): ("keys.selectIdentity", key, nil, ["identity": identity.uuidString])
         case .test(let key, _, let grant): ("keys.test", key, grant?.repository.id, ["grant": grant?.id.uuidString ?? "local"])
         case .localTest(let key, _, let allow): ("keys.allowLocalTest", key, nil, ["allow": String(allow)])

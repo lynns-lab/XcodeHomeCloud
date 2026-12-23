@@ -116,12 +116,12 @@ struct GitHubHostSettingsTests {
         return (model, transport)
     }
 
-    private func manager(at root: URL, github: GitHubHostSettings, peers: [PairedMac] = []) throws -> HostSettingsModel {
+    private func coordinator(at root: URL, github: GitHubHostSettings, peers: [PairedMac] = []) throws -> HostSettingsModel {
         let store = MemorySecretStore()
         try store.write(JSONEncoder().encode(peers))
         return HostSettingsModel(installation: HostInstallation(homeDirectory: root), github: github,
-            management: HostManagement(store: MemorySecretStore(), name: "Manager", advertises: false),
-            managedMacs: PairedMacs(store: store, name: "Manager", role: .manager, browses: false),
+            management: HostManagement(store: MemorySecretStore(), name: "Coordinator", advertises: false),
+            managedMacs: PairedMacs(store: store, name: "Coordinator", role: .coordinator, browses: false),
             installedXcodes: { [] })
     }
 
@@ -164,7 +164,7 @@ struct GitHubHostSettingsTests {
         let dependent = #"{"id":11,"name":"Duplicate","status":"waiting"}"#
         var now = ContinuousClock.now
         let (model, transport) = try await actionsHost(at: root, replies: replies(queued) + replies(queued + "," + dependent), now: { now })
-        let host = try manager(at: root, github: model, peers: [peer])
+        let host = try coordinator(at: root, github: model, peers: [peer])
         func row(_ name: String, repository: Int = 1) -> RunnerSettingsRow {
             .init(directory: root.appending(path: "local"), name: "bootstrap", state: .listening,
                   configurationError: nil, jobName: name, jobRepositoryID: repository)
@@ -228,7 +228,7 @@ struct GitHubHostSettingsTests {
                 "X-RateLimit-Reset": String(Int(Date.now.timeIntervalSince1970) + 600)
             ])
         ] + admission)
-        let host = try manager(at: root, github: model, peers: [peer])
+        let host = try coordinator(at: root, github: model, peers: [peer])
         host.runners = [.init(directory: root, name: "bootstrap", state: .listening, configurationError: nil,
                               jobName: "listener", jobRepositoryID: 1)]
         func accept() async throws {
@@ -299,7 +299,7 @@ struct GitHubHostSettingsTests {
             .init(path: path + "/42/attempts/6/jobs", body: #"{"jobs":[\#(rerun)]}"#)
         ]
         let (model, _) = try await actionsHost(at: root, replies: admission + first + admission + retry + admission + next)
-        let host = try manager(at: root, github: model)
+        let host = try coordinator(at: root, github: model)
         host.runners = [.init(directory: root, name: "bootstrap", state: .listening, configurationError: nil,
                               jobName: "listener", jobRepositoryID: 1)]
         let durations = host.operations.history.durations
@@ -331,10 +331,10 @@ struct GitHubHostSettingsTests {
         ]
     }
 
-    @Test func managerNamesSeparateThreeWorkloadsAndPublicVMs() {
+    @Test func coordinatorNamesSeparateThreeWorkloadsAndPublicVMs() {
         let id = UUID()
-        let names = RunnerWorkload.allCases.map { PublicRunnerStatus.scaleSetName(manager: id, workload: $0) }
-        #expect(Set(names + [PublicRunnerStatus.scaleSetName(manager: id)]).count == 4)
+        let names = RunnerWorkload.allCases.map { PublicRunnerStatus.scaleSetName(coordinator: id, workload: $0) }
+        #expect(Set(names + [PublicRunnerStatus.scaleSetName(coordinator: id)]).count == 4)
         #expect(names.allSatisfy { $0.count <= 64 && $0.hasSuffix(id.uuidString.lowercased()) })
     }
 
@@ -354,7 +354,7 @@ struct GitHubHostSettingsTests {
             .init(path: sets + "/73/sessions/" + session.uuidString, body: "")
         ])
         let peer = PairedMac(pairing: HostPairing(id: UUID(), name: "Asleep", key: Data()), hostID: UUID())
-        let host = try manager(at: root, github: model, peers: [peer])
+        let host = try coordinator(at: root, github: model, peers: [peer])
         let jobs = try #require(model.native[.simulator])
         try jobs.restore(in: host.installation.hostRoot)
         let service = UUID()
@@ -369,7 +369,7 @@ struct GitHubHostSettingsTests {
         let requests = await transport.requests
         let body = try #require(requests.first { $0.url?.path == sets && $0.httpMethod == "POST" }?.httpBody)
         let definition = try #require(JSONSerialization.jsonObject(with: body) as? [String: Any])
-        #expect(definition["name"] as? String == PublicRunnerStatus.scaleSetName(manager: local, workload: .simulator))
+        #expect(definition["name"] as? String == PublicRunnerStatus.scaleSetName(coordinator: local, workload: .simulator))
         let sent = try #require(definition["labels"] as? [[String: String]])
         #expect(Set(sent.compactMap { $0["name"] }) == labels.union([RunnerWorkload.simulator.rawValue]))
         #expect(requests.last?.value(forHTTPHeaderField: "X-ScaleSetMaxCapacity") == "0")
@@ -443,7 +443,7 @@ struct GitHubHostSettingsTests {
             }
             return try await queue.send(request)
         })
-        let management = HostManagement(store: MemorySecretStore(), name: "Manager", advertises: false)
+        let management = HostManagement(store: MemorySecretStore(), name: "Coordinator", advertises: false)
         model.management = management
         let jobs = try #require(model.native[.macOS])
         let slot = GitHubJobDispatch.Slot(mac: management.hostID, number: 0)
@@ -484,7 +484,7 @@ struct GitHubHostSettingsTests {
         let (model, _) = try await actionsHost(at: root, replies: [
             .init(path: "/repositories/1", body: #"{"message":"Access denied"}"#, status: 403)
         ])
-        let host = try manager(at: root, github: model, peers: [peer])
+        let host = try coordinator(at: root, github: model, peers: [peer])
         let report = NativeReport(service: UUID(), labels: [.checks: [1: ["xcode-27.3"]]])
         _ = try await model.nativePlan(report, from: peer.id)
         let jobs = try #require(model.native[.checks])
@@ -514,10 +514,10 @@ struct GitHubHostSettingsTests {
             .init(path: sets, body: #"{"value":[{"id":73,"labels":[]}]}"#),
             .init(path: sets + "/73", body: "", status: 204)
         ])
-        let host = try manager(at: root, github: model)
+        let host = try coordinator(at: root, github: model)
         let jobs = GitHubJobDispatch(workload: .macOS)
         try jobs.restore(in: host.installation.hostRoot)
-        let name = PublicRunnerStatus.scaleSetName(manager: host.management.hostID, workload: .macOS)
+        let name = PublicRunnerStatus.scaleSetName(coordinator: host.management.hostID, workload: .macOS)
         try jobs.updateScaleSetRegistration(for: 1, name: name)
         let (intake, _) = try await publicIntake(1, at: root, runners: [9], assigned: 1)
         jobs.open(intake)
@@ -539,7 +539,7 @@ struct GitHubHostSettingsTests {
         #expect(removed.map { $0.url?.path } == [runner, sets + "/73"])
     }
 
-    @Test func managersListenToTheSamePublicRepositoryWithDistinctNames() async throws {
+    @Test func coordinatorsListenToTheSamePublicRepositoryWithDistinctNames() async throws {
         let first = try await publicListenerName()
         let second = try await publicListenerName()
         #expect(first != second)
@@ -555,7 +555,7 @@ struct GitHubHostSettingsTests {
             .init(path: sets + "/73/sessions/" + session.uuidString, body: "")
         ])
         let store = MemorySecretStore()
-        let management = HostManagement(store: store, name: "Manager", advertises: false)
+        let management = HostManagement(store: store, name: "Coordinator", advertises: false)
         model.management = management
         let listener = Task { await model.listen(for: model.dispatch, timeline: GitHubJobTimeline(logsDirectory: root)) }
         defer { listener.cancel() }
@@ -577,12 +577,12 @@ struct GitHubHostSettingsTests {
         await listener.value
         #expect(await transport.requests.last?.httpMethod == "DELETE")
         #expect(model.publicPlan(for: UUID()).listening.isEmpty)
-        let restarted = HostManagement(store: store, name: "Manager", advertises: false)
+        let restarted = HostManagement(store: store, name: "Coordinator", advertises: false)
         #expect(restarted.hostID == management.hostID)
         return name
     }
 
-    @Test func publicRepositoriesShareAShortManagerNameButKeepSeparateSessions() async throws {
+    @Test func publicRepositoriesShareAShortCoordinatorNameButKeepSeparateSessions() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let sets = "/_apis/runtime/runnerscalesets"
@@ -601,7 +601,7 @@ struct GitHubHostSettingsTests {
             try await Task.sleep(for: .seconds(90))
             throw URLError(.timedOut)
         })
-        let host = try manager(at: root, github: model)
+        let host = try coordinator(at: root, github: model)
         let timeline = GitHubJobTimeline(logsDirectory: root)
         try model.saveSelection([1])
         let listener = Task { await model.listen(for: model.dispatch, timeline: timeline) }
@@ -657,7 +657,7 @@ struct GitHubHostSettingsTests {
     }
 
     @Test(arguments: [true, false])
-    func managerReportsOnlyTheScaleSetErrorMessage(hasMessage: Bool) async throws {
+    func coordinatorReportsOnlyTheScaleSetErrorMessage(hasMessage: Bool) async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let body = hasMessage
@@ -667,7 +667,7 @@ struct GitHubHostSettingsTests {
             .init(path: "/_apis/runtime/runnerscalesets", body: body, status: 400)
         ]
         let (model, _) = try await actionsHost(at: root, isPrivate: false, replies: replies)
-        let host = try manager(at: root, github: model)
+        let host = try coordinator(at: root, github: model)
         let listener = Task { await host.github.listen(for: host.github.dispatch, timeline: GitHubJobTimeline(logsDirectory: root)) }
         defer { listener.cancel() }
         try await waitUntil { model.publicPlan(for: UUID()).errors[1] != nil }
@@ -677,7 +677,7 @@ struct GitHubHostSettingsTests {
         await listener.value
     }
 
-    @Test func managerRemovesTheDeselectedScaleSetAfterTheLastGuestAndRetriesAfterRestart() async throws {
+    @Test func coordinatorRemovesTheDeselectedScaleSetAfterTheLastGuestAndRetriesAfterRestart() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let session = UUID()
@@ -702,7 +702,7 @@ struct GitHubHostSettingsTests {
             try await Task.sleep(for: .seconds(90))
             throw URLError(.timedOut)
         })
-        let management = HostManagement(store: MemorySecretStore(), name: "Manager", advertises: false)
+        let management = HostManagement(store: MemorySecretStore(), name: "Coordinator", advertises: false)
         model.management = management
         let timeline = GitHubJobTimeline(logsDirectory: root)
         let listener = Task { await model.listen(for: model.dispatch, timeline: timeline) }
@@ -853,7 +853,7 @@ struct GitHubHostSettingsTests {
             .init(path: "/repositories/1/actions/jobs/4/logs", body: "expired", status: 404)
         ], now: { now })
         let attempt = ActionAttempt(run: 42, number: nil)
-        // The dashboard can refresh after the manager dropped the job listing.
+        // The paired Mac can refresh after the coordinator dropped the job listing.
         guard case .actionSummary(let partial) = await model.actionSummary(in: 1, attempt: attempt, refresh: true),
               case .actionJobs(let jobs, _, _, _, _, _) = await model.actions(in: 1, attempt: attempt) else {
             throw HostLinkError.unexpectedReply
@@ -941,11 +941,11 @@ struct GitHubHostSettingsTests {
         ], now: { now })
         guard case .refused = await model.actions(in: 2, attempt: nil) else { throw HostLinkError.unexpectedReply }
         let settings = HostSettingsModel(installation: HostInstallation(homeDirectory: root), github: model,
-            management: HostManagement(store: MemorySecretStore(), name: "Manager", advertises: false),
-            managedMacs: PairedMacs(store: MemorySecretStore(), name: "Manager", role: .manager, browses: false),
+            management: HostManagement(store: MemorySecretStore(), name: "Coordinator", advertises: false),
+            managedMacs: PairedMacs(store: MemorySecretStore(), name: "Coordinator", role: .coordinator, browses: false),
             installedXcodes: { [] })
-        let manager = try #require(serviceWindow(settings).manager)
-        let listing = try await manager.actions(in: 1, attempt: nil)
+        let coordinator = try #require(serviceWindow(settings).coordinator)
+        let listing = try await coordinator.actions(in: 1, attempt: nil)
         guard case .actionRuns(let runs, _, _) = listing else { throw HostLinkError.unexpectedReply }
         #expect(runs.count == 2)
         #expect(runs.last?.runAttempt == nil)
@@ -958,9 +958,9 @@ struct GitHubHostSettingsTests {
         try await waitUntil { !browser.history(in: [source]).rows.isEmpty }
         watch.cancel()
         await watch.value
-        let pairing = HostPairing(id: UUID(), name: "Dashboard", key: Data())
+        let pairing = HostPairing(id: UUID(), name: "Client", key: Data())
         let operation = RemoteOperation(repository: "App", name: "Reader", directory: "", command: .xcode(.init(.build)))
-        let local = HostRun(operation: operation, dashboard: pairing, requestedAt: run.createdAt.addingTimeInterval(-10))
+        let local = HostRun(operation: operation, client: pairing, requestedAt: run.createdAt.addingTimeInterval(-10))
         browser.show(RunReport(runs: [local]), selectionAtRequest: browser.selection)
         let failed = RunBrowser.ID.github(source.id, 42)
         #expect(browser.history(in: [source]).rows.map(\.id) == [.mac(local.id), failed, .github(source.id, 41)])
@@ -981,7 +981,7 @@ struct GitHubHostSettingsTests {
         #expect(browser.history(in: [source]).rows.map(\.id) == [.mac(local.id)])
         now = now.advanced(by: .seconds(30))
         let selected = ActionAttempt(run: run.id, number: run.runAttempt)
-        let detail = try await manager.actions(in: 1, attempt: selected)
+        let detail = try await coordinator.actions(in: 1, attempt: selected)
         guard case .actionJobs(let result, "completed", "failure", nil, let readAt?, _) = detail else { throw HostLinkError.unexpectedReply }
         #expect(result.map(\.name) == ["Build", "Test"])
         #expect(result.last?.steps?.first?.name == "Unit tests")
@@ -1312,7 +1312,7 @@ struct GitHubHostSettingsTests {
         for (reply, status) in [(HostLinkReply.actionJobs([]), "queued"), (.actionJobs([job]), "in_progress"),
                                 (.actionJobs([], status: "waiting"), "waiting")] {
             await details.watch(sleepUntil: { _ in
-                Issue.record("The manager did not schedule another check.")
+                Issue.record("The coordinator did not schedule another check.")
                 throw CancellationError()
             }) { _ in
                 requests += 1
@@ -1493,12 +1493,12 @@ struct GitHubHostSettingsTests {
 
     @Test func runsInProgressComeFirstAndTheSelectedRunFollowsItsDateWhenItFinishes() async throws {
         let source = actionSources[0]
-        let dashboard = HostPairing(id: UUID(), name: "Laptop", key: Data())
+        let client = HostPairing(id: UUID(), name: "Laptop", key: Data())
         let operation = RemoteOperation(repository: "App", name: "App", directory: "", command: .xcode(.init(.test)))
-        var mac = HostRun(operation: operation, dashboard: dashboard, requestedAt: Date(timeIntervalSince1970: 1))
+        var mac = HostRun(operation: operation, client: client, requestedAt: Date(timeIntervalSince1970: 1))
         mac.state = .collecting
         let plan = ArchivePlan(environment: .init(id: 1, repository: "owner/App"), commit: "abc123", number: 1, delivery: .archive)
-        var archive = DistributionRun(plan: plan, operatorID: dashboard.id)
+        var archive = DistributionRun(plan: plan, operatorID: client.id)
         archive.created = Date(timeIntervalSince1970: 3)
         archive.waitingReasons = []
         let browser = RunBrowser()
@@ -1564,7 +1564,7 @@ struct GitHubHostSettingsTests {
                         return .actionRuns([cached.run], refreshAfter: remaining, readAt: cached.readAt)
                     }
                 } else {
-                    // The manager fills the four caches one at a time.
+                    // The coordinator fills the four caches one at a time.
                     reads.advance(by: 0.25)
                 }
                 let run = action(Int64(reads.requests.count))
@@ -1674,7 +1674,7 @@ struct GitHubHostSettingsTests {
         #expect(browser.nextActionCheck == nil)
     }
 
-    @Test func aLateReplyFromAnOlderManagerStopsAutomaticRetries() async throws {
+    @Test func aLateReplyFromAnOlderCoordinatorStopsAutomaticRetries() async throws {
         let sources = actionSources
         let browser = RunBrowser()
         let reads = ActionReads()
@@ -1852,7 +1852,7 @@ struct GitHubHostSettingsTests {
     }
 
     @Test(arguments: [1, 10])
-    func dashboardsShareRunListsAndRevalidateAfterTheSelectionInterval(repositories: Int) async throws {
+    func clientsShareRunListsAndRevalidateAfterTheSelectionInterval(repositories: Int) async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let path = "/repositories/1/actions/runs"
@@ -2091,7 +2091,7 @@ struct GitHubHostSettingsTests {
         #expect(await transport.requests.filter { $0.url?.path.contains("/contents/") == true }.count == 1 + calls.count)
     }
 
-    @Test func dashboardsReadOneWorkflowPerCommitAndMatchTheLatestJobs() async throws {
+    @Test func clientsReadOneWorkflowPerCommitAndMatchTheLatestJobs() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let run = "/repositories/1/actions/runs/42"
@@ -2404,8 +2404,8 @@ struct GitHubHostSettingsTests {
         #expect(jobs.map(\.id) == [1])
 
         let store = MemorySecretStore()
-        let manager = HostPairing(id: UUID(), name: "Manager", key: nil)
-        try store.write(JSONEncoder().encode(HostManagement.Record(hostID: UUID(), manager: manager)))
+        let coordinator = HostPairing(id: UUID(), name: "Coordinator", key: nil)
+        try store.write(JSONEncoder().encode(HostManagement.Record(hostID: UUID(), coordinator: coordinator)))
         let management = HostManagement(store: store, name: "Runner", advertises: false)
         model.management = management
         model.managementChanged()
@@ -2523,8 +2523,8 @@ struct GitHubHostSettingsTests {
             .init(path: "/user/installations", body: #"{"message":"No access."}"#, status: 403),
         ])
         let settings = HostSettingsModel(installation: HostInstallation(homeDirectory: root), github: github,
-            management: HostManagement(store: MemorySecretStore(), name: "Manager", advertises: false),
-            managedMacs: PairedMacs(store: MemorySecretStore(), name: "Manager", role: .manager, browses: false),
+            management: HostManagement(store: MemorySecretStore(), name: "Coordinator", advertises: false),
+            managedMacs: PairedMacs(store: MemorySecretStore(), name: "Coordinator", role: .coordinator, browses: false),
             installedXcodes: { [] })
         let window = serviceWindow(settings, pane: .general)
         let pane = try #require(window.panes?.repositories(.privateRunners))
@@ -2633,7 +2633,7 @@ struct GitHubHostSettingsTests {
     }
 
     @Test(arguments: [false, true])
-    func removingTheSelectionOrStoppingTheManagerDiscardsCachedAndInFlightActions(shutDown: Bool) async throws {
+    func removingTheSelectionOrStoppingTheCoordinatorDiscardsCachedAndInFlightActions(shutDown: Bool) async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let path = "/repositories/1/actions/runs"
@@ -2670,7 +2670,7 @@ struct GitHubHostSettingsTests {
         #expect(requests.last?.value(forHTTPHeaderField: "If-None-Match") == nil)
     }
 
-    @Test func completedAttemptsDoNotAccumulateAcrossDashboards() async throws {
+    @Test func completedAttemptsDoNotAccumulateAcrossClients() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let path = "/repositories/1/actions/runs/42/attempts/"
@@ -2784,7 +2784,7 @@ struct GitHubHostSettingsTests {
             await model.signOut(confirmedLogin: "owner")
             do {
                 _ = try await model.acceptNativeJob(status.repository.id)
-                Issue.record("A disconnected manager authorized a new job.")
+                Issue.record("A disconnected coordinator authorized a new job.")
             } catch GitHubError.notSignedIn { }
         }
     }
@@ -2978,8 +2978,8 @@ struct GitHubHostSettingsTests {
 
         await model.restore()
         let settings = HostSettingsModel(installation: installation, github: model,
-            management: HostManagement(store: MemorySecretStore(), name: "Manager", advertises: false),
-            managedMacs: PairedMacs(store: MemorySecretStore(), name: "Manager", role: .manager, browses: false),
+            management: HostManagement(store: MemorySecretStore(), name: "Coordinator", advertises: false),
+            managedMacs: PairedMacs(store: MemorySecretStore(), name: "Coordinator", role: .coordinator, browses: false),
             installedXcodes: { [] })
         let panes = try #require(serviceWindow(settings).panes)
         if visibility == "private" {
@@ -3082,8 +3082,8 @@ struct GitHubHostSettingsTests {
         #expect(try Data(contentsOf: record) == unreadable)
         let message = try #require(model.report.configurationReadError)
         let settings = HostSettingsModel(installation: installation, github: model,
-            management: HostManagement(store: MemorySecretStore(), name: "Manager", advertises: false),
-            managedMacs: PairedMacs(store: MemorySecretStore(), name: "Manager", role: .manager, browses: false),
+            management: HostManagement(store: MemorySecretStore(), name: "Coordinator", advertises: false),
+            managedMacs: PairedMacs(store: MemorySecretStore(), name: "Coordinator", role: .coordinator, browses: false),
             installedXcodes: { [] })
         let window = serviceWindow(settings)
         let panes = try #require(window.panes)

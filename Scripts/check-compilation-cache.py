@@ -23,7 +23,7 @@ def replace(path, old, new):
 
 
 def hosted_sharing(root, tool):
-    # Give the package a pinned Git dependency so this exercises the real dashboard
+    # Give the package a pinned Git dependency so this exercises the real client
     # package workspace as well as a CI job's explicit source-packages directory.
     dependency = root / "FixtureDependency"
     source = dependency / "Sources/FixtureDependency"
@@ -67,7 +67,7 @@ let package = Package(name: "FixtureDependency",
     # Use the same Xcode build service in every job, including a clean workflow environment.
     for key in ("XCBBUILDSERVICE_PATH", "SWBBUILDSERVICE_PATH", "XCODE_RUNNER_GITHUB_JOB",
                 "XCODE_RUNNER_WORKFLOW_DIRECTORY", "XCODE_RUNNER_REMOTE_OPERATION_LEASE",
-                "XCODE_RUNNER_DASHBOARD_CACHE_NAMESPACE", "XCODE_RUNNER_DASHBOARD_CHECKOUT", "XCODE_RUNNER_PACKAGE_WORKSPACES"):
+                "XCODE_RUNNER_CLIENT_CACHE_NAMESPACE", "XCODE_RUNNER_CLIENT_CHECKOUT", "XCODE_RUNNER_PACKAGE_WORKSPACES"):
         environment.pop(key, None)
 
     def run(name, checkout, repository, kind, legacy=False, test_mode=None, actions_workspace=None):
@@ -93,13 +93,13 @@ let package = Package(name: "FixtureDependency",
                 options += ["--derived-data", "RelativeDerivedData"]
                 xcode_options += ["-clonedSourcePackagesDirPath", "RelativePackages"]
         else:
-            env["XCODE_RUNNER_DASHBOARD_CACHE_NAMESPACE"] = repository
+            env["XCODE_RUNNER_CLIENT_CACHE_NAMESPACE"] = repository
             if kind == "workflow":
                 scratch = work / name
                 scratch.mkdir()
                 env.update(GITHUB_WORKSPACE=str(checkout), XCODE_RUNNER_WORKFLOW_DIRECTORY=str(scratch))
             else:
-                env.update(XCODE_RUNNER_DASHBOARD_CHECKOUT=str(checkout),
+                env.update(XCODE_RUNNER_CLIENT_CHECKOUT=str(checkout),
                            XCODE_RUNNER_PACKAGE_WORKSPACES=str(storage / "RemotePackages" / name))
         if test_mode:
             options += ["--environment", "TEST_RUNNER_PROBE_MODE=" + test_mode]
@@ -135,11 +135,11 @@ let package = Package(name: "FixtureDependency",
         assert [marker.read_text() for marker in queue.glob("*/cleanup-probe")] == ["obsolete"], queue
 
     actions = run("actions-explicit", work / "actions" / "checkout", "101", "actions", legacy=True)
-    dashboard_obsolete = seed_obsolete("101")
-    dashboard = run("dashboard-test", work / "Remote" / "clone1" / "1" / "Checkout", "101", "direct",
+    client_obsolete = seed_obsolete("101")
+    client = run("client-test", work / "Remote" / "clone1" / "1" / "Checkout", "101", "direct",
                     test_mode="checkout")
-    check_staged(dashboard_obsolete)
-    direct = run("dashboard-first", work / "Remote" / "clone2" / "2" / "AnotherCheckout", "202", "direct")
+    check_staged(client_obsolete)
+    direct = run("client-first", work / "Remote" / "clone2" / "2" / "AnotherCheckout", "202", "direct")
     actions_obsolete = seed_obsolete("202")
     actions_checkout = work / "actions2" / "checkout"
     reverse = run("actions-default", actions_checkout, "202", "actions", test_mode="checkout")
@@ -153,18 +153,18 @@ let package = Package(name: "FixtureDependency",
     outside = run("actions-external-worktree", separate_worktree, "202", "actions", test_mode="checkout",
                   actions_workspace=actions_checkout)
     workflow = run("workflow", work / "Remote" / "clone3" / "3" / "WorkflowCheckout", "101", "workflow")
-    relocated = run("dashboard-relocated", work / "Remote" / "clone4" / "4" / "RelocatedCheckout", "101", "direct")
-    opted_out = run("dashboard-unmapped", work / "Remote" / "clone5" / "5" / "UnmappedCheckout", "101", "direct",
+    relocated = run("client-relocated", work / "Remote" / "clone4" / "4" / "RelocatedCheckout", "101", "direct")
+    opted_out = run("client-unmapped", work / "Remote" / "clone5" / "5" / "UnmappedCheckout", "101", "direct",
                     test_mode="source")
     workflow_opted_out = run("workflow-unmapped", work / "Remote" / "clone6" / "6" / "WorkflowCheckout", "101", "workflow",
                              test_mode="source")
     private = run("private-direct", work / "Remote" / "private" / "1" / "Checkout", "remote-abc", "direct")
     private_moved = run("private-moved", work / "Remote" / "private" / "2" / "Checkout", "remote-abc", "direct")
     private_workflow = run("private-workflow", work / "Remote" / "private" / "3" / "Checkout", "remote-abc", "workflow")
-    runs = [actions, dashboard, direct, reverse, outside, workflow, relocated, opted_out, workflow_opted_out,
+    runs = [actions, client, direct, reverse, outside, workflow, relocated, opted_out, workflow_opted_out,
             private, private_moved, private_workflow]
     assert actions["missNotes"] > 0 and direct["missNotes"] > 0 and private["missNotes"] > 0, runs
-    assert all(r["hitNotes"] > 0 and r["missNotes"] == 0 for r in (dashboard, reverse, outside, workflow, relocated, private_moved, private_workflow)), runs
+    assert all(r["hitNotes"] > 0 and r["missNotes"] == 0 for r in (client, reverse, outside, workflow, relocated, private_moved, private_workflow)), runs
     assert opted_out["missNotes"] > 0, runs
     return runs
 

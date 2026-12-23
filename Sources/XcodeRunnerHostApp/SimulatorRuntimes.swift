@@ -44,7 +44,7 @@ struct RuntimeInstallation: Codable, Identifiable, Equatable, Sendable {
     var progress: String?
 }
 
-/// The executing manager owns installations across dashboard connections and sheet presentations.
+/// The executing coordinator owns installations across client connections and sheet presentations.
 @MainActor
 final class SimulatorRuntimeManager {
     private final class Operation: Sendable {

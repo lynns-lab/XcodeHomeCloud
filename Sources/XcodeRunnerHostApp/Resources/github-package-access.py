@@ -1,4 +1,4 @@
-"""Serve Git upload-pack for the manager's GitHub App over authenticated loopback HTTP."""
+"""Serve Git upload-pack for the coordinator's GitHub App over authenticated loopback HTTP."""
 import base64
 import hmac
 import http.client
@@ -107,8 +107,8 @@ class Packages(http.server.BaseHTTPRequestHandler):
             headers["Content-Type"] = "application/x-git-upload-pack-request"
             if self.headers.get("Content-Encoding") == "gzip":
                 headers["Content-Encoding"] = "gzip"
-        if self.server.manager is not None:
-            self.fetch_from_manager(match[1], discovery, headers, body)
+        if self.server.coordinator is not None:
+            self.fetch_from_coordinator(match[1], discovery, headers, body)
             return
         # Only the signed app answers this private pipe. Jobs receive the Git response.
         with self.server.credential_lock:
@@ -126,11 +126,11 @@ class Packages(http.server.BaseHTTPRequestHandler):
         finally:
             upstream.close()
 
-    def fetch_from_manager(self, repository, discovery, headers, body):
+    def fetch_from_coordinator(self, repository, discovery, headers, body):
         request = {"repository": repository, "operation": "refs" if discovery else "uploadPack",
                    "protocolV2": "Git-Protocol" in headers, "gzip": "Content-Encoding" in headers}
         command = [self.server.app, "--fetch-package", json.dumps(request),
-                   "--package-manager", self.server.manager, "--package-root", str(self.server.host_root)]
+                   "--package-coordinator", self.server.coordinator, "--package-root", str(self.server.host_root)]
         self.connection.settimeout(120)
         with tempfile.TemporaryFile() as errors, subprocess.Popen(
             command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors
@@ -147,7 +147,7 @@ class Packages(http.server.BaseHTTPRequestHandler):
                 child.wait()
                 errors.seek(0)
                 reason = next((line for line in errors if line.startswith(b"Error: ")),
-                              b"The manager could not fetch this repository.\n")
+                              b"The coordinator could not fetch this repository.\n")
                 if discovery:
                     self.send_git_response(502, "text/plain; charset=utf-8", len(reason), [reason])
                 else:
@@ -162,7 +162,7 @@ class Packages(http.server.BaseHTTPRequestHandler):
                 while data := child.stdout.read1(65536):
                     yield data
                 if child.wait() != 0:
-                    raise ConnectionError("The manager did not finish the package response.")
+                    raise ConnectionError("The coordinator did not finish the package response.")
 
             try:
                 self.send_git_response(metadata["status"], metadata.get("contentType"), metadata.get("length"), chunks())
@@ -441,7 +441,7 @@ def remote(config, native, *arguments):
                         sys.stderr.buffer.write(reason)
                         sys.stderr.buffer.flush()
                     if status and denied:
-                        print(f"For private access to {repository}, check GitHub sign-in on the manager "
+                        print(f"For private access to {repository}, check GitHub sign-in on the coordinator "
                               "and the GitHub App installation and Contents: read permission on the repository.", file=sys.stderr)
                     return status
             sys.stderr.buffer.write(reason)
@@ -455,11 +455,11 @@ def remote(config, native, *arguments):
         return status
 
 
-def main(config, manager=None, app=None):
+def main(config, coordinator=None, app=None):
     os.umask(0o077)
     with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Packages) as server:
         server.authorization = "Bearer " + secrets.token_hex(32)
-        server.manager = manager
+        server.coordinator = coordinator
         server.app = app
         server.host_root = config.parent
         server.credential_lock = threading.Lock()
@@ -467,7 +467,7 @@ def main(config, manager=None, app=None):
         threading.Thread(target=server.serve_forever, daemon=True).start()
         native_dir = Path(subprocess.check_output(["/usr/bin/git", "--exec-path"], text=True).strip())
         install_transport(config, native_dir)
-        publish(config, server.server_port, server.authorization, manager is not None)
+        publish(config, server.server_port, server.authorization, coordinator is not None)
         print("ready", flush=True)
         for line in sys.stdin:
             server.credentials.put(json.loads(line)["credential"])

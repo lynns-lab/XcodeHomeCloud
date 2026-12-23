@@ -5,7 +5,7 @@ description: Run Xcode tests or a GitHub Actions workflow file from the current 
 
 # Xcode Runner
 
-Run the app helper on the dashboard. The paired manager assigns the run to an available runner. Staged, unstaged, and unignored untracked files are included without a commit or push.
+Run the app helper on the paired Mac. The paired coordinator assigns the run to an available runner. Staged, unstaged, and unignored untracked files are included without a commit or push.
 
 The standalone CLI runs builds and tests locally. Use the app helper for paired execution. Adjust it if the app is installed elsewhere.
 
@@ -26,7 +26,7 @@ log=$(mktemp)
 - Run the command on its own so that the exit status you see is its own. A nonzero exit means the run failed or was interrupted.
 - Exit 0 is a pass only if tests ran, because a selector that matches nothing also exits 0.
 
-If the dashboard has Xcode, read the result bundle named in the log.
+If the paired Mac has Xcode, read the result bundle named in the log.
 
 ```sh
 xcrun xcresulttool get test-results summary --path "/path/from/the/log/Results.xcresult"
@@ -36,21 +36,21 @@ In the summary, check that the selected tests ran, `passedTests` is above zero a
 
 ## Send generated inputs
 
-If Xcode cannot find a local package on the runner, check the path in the dashboard checkout and run `git check-ignore -- <path>`. Run the repository's generation step if the package is missing locally. If Git ignores the package, rerun with `--include-path path/to/generated/package`.
+If Xcode cannot find a local package on the runner, check the path in the paired Mac checkout and run `git check-ignore -- <path>`. Run the repository's generation step if the package is missing locally. If Git ignores the package, rerun with `--include-path path/to/generated/package`.
 
-You can repeat `--include-path` on dashboard `build`, `build-for-testing`, and `test` commands. Use existing paths relative to the current directory and inside the checkout. Select only the files or directories the job needs, and keep the results directory separate from those paths. Directory selections include their contents except for `.git` metadata.
+You can repeat `--include-path` on client `build`, `build-for-testing`, and `test` commands. Use existing paths relative to the current directory and inside the checkout. Select only the files or directories the job needs, and keep the results directory separate from those paths. Directory selections include their contents except for `.git` metadata.
 
-Direct builds and tests have no Git metadata on the runner. If a build script needs a revision or version, resolve it in the dashboard checkout and pass the input the script expects, for example `--environment "BUILD_REVISION=$(git rev-parse HEAD)"` for a script that reads `BUILD_REVISION`.
+Direct builds and tests have no Git metadata on the runner. If a build script needs a revision or version, resolve it in the paired Mac checkout and pass the input the script expects, for example `--environment "BUILD_REVISION=$(git rev-parse HEAD)"` for a script that reads `BUILD_REVISION`.
 
 ## Run tests that open source files
 
-On a runner that recognizes the checkout's GitHub remote, dashboard builds
+On a runner that recognizes the checkout's GitHub remote, client builds
 and workflows share compiler results with GitHub Actions on that Mac. The
 checkout path in `#filePath` and `__FILE__` is mapped to a stable prefix.
 
 If a test reads a checkout-root variable in CI, pass its name without the
 `TEST_RUNNER_` prefix. For example, add `--test-source-root-variable MY_SOURCE_ROOT`
-to a dashboard test whose code reads `MY_SOURCE_ROOT`. The runner supplies
+to a paired Mac test whose code reads `MY_SOURCE_ROOT`. The runner supplies
 the actual path on its Mac, including for jobs submitted from subdirectories.
 If a test must open the path recorded by the compiler itself, use
 `--no-map-source-directory` and omit explicit source prefix mappings.
@@ -65,10 +65,10 @@ mapping. Leave that flag out to use repository mapping and share with CI.
 
 The checkout needs an `origin` remote. The event defaults to `workflow_dispatch`. Add `--event pull_request --base <base>` when needed.
 
-The manager uses its GitHub App repository list to supply `github.repository_id` and `github.repository_owner_id` for job conditions and steps. If the run is `skipped`, report any missing IDs listed in `message`. Check the app’s access and run `xcode-runner host github reload` to refresh the manager’s repository list before retrying.
+The coordinator uses its GitHub App repository list to supply `github.repository_id` and `github.repository_owner_id` for job conditions and steps. If the run is `skipped`, report any missing IDs listed in `message`. Check the app’s access and run `xcode-runner host github reload` to refresh the coordinator’s repository list before retrying.
 
 Workflow steps get the same `RUNNER_NAME` and `runner.name`, such as
-`dashboard-xcode-runnerkit-checks-slot-0`. Names differ across concurrent
+`client-xcode-runnerkit-checks-slot-0`. Names differ across concurrent
 slots and from GitHub runner registrations on that Mac. Use the name with
 `GITHUB_REPOSITORY` for a persistent build directory under
 `XCODE_RUNNER_HOST_STORAGE_DIRECTORY`. A later run can reuse that directory
@@ -80,26 +80,26 @@ Report skipped jobs as skipped. If the run cannot start, report the error messag
 
 ## Keep the defaults
 
-- Leave out `--local`, Xcode version, and output directory options unless asked. The CLI sends the checkout to the paired manager, which waits for a free runner.
+- Leave out `--local`, Xcode version, and output directory options unless asked. The CLI sends the checkout to the paired coordinator, which waits for a free runner.
 - Let queued runs finish. Report test failures with the failing test or step.
 - If the requested destination cannot run, say so instead of substituting another.
 - Follow the repository's test scope. Tests the repository runs directly on this Mac can stay there, and a full workflow is not needed after every edit.
 
 ## Read a Mac's status
 
-When asked to inspect status, run `xcode-runner host status` for the manager or
+When asked to inspect status, run `xcode-runner host status` for the coordinator or
 `xcode-runner host status --mac RUNNER_ID` for a managed runner. Both return fields
 such as `.hostState` and `.runners` at the top level. For a managed runner, use
 `.status` and `.readAt` to check whether the report is current. Missing
-`.runners` means the manager has no report. Older CLI versions put managed runners'
+`.runners` means the coordinator has no report. Older CLI versions put managed runners'
 reports under `.settings`.
 
 `xcode-runner host repositories add` and `remove` return a single JSON object
 with the same fields as an entry in `host repositories list`. Read `.selected`
-to confirm the saved selection. The manager updates runners after it replies.
+to confirm the saved selection. The coordinator updates runners after it replies.
 Check `xcode-runner host github status` for registration errors.
 
-If a private GitHub dependency fails to resolve, check the manager's
+If a private GitHub dependency fails to resolve, check the coordinator's
 GitHub sign-in and the GitHub App installation's **Contents: read** permission
 on the dependency.
 

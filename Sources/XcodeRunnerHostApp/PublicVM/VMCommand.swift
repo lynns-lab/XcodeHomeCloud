@@ -133,10 +133,10 @@ extension VMCommand {
     }
 
     struct Serve: AsyncParsableCommand {
-        static let configuration = CommandConfiguration(abstract: "Accept public Actions jobs on a dedicated runner paired with the manager until interrupted.")
+        static let configuration = CommandConfiguration(abstract: "Accept public Actions jobs on a dedicated runner paired with the coordinator until interrupted.")
         @OptionGroup var options: Options
         @Option(help: "Pin this service to one selected public repository.") var repositoryID: Int?
-        @Flag(help: "Serve the public repositories selected on the paired manager.") var selectedRepositories = false
+        @Flag(help: "Serve the public repositories selected on the paired coordinator.") var selectedRepositories = false
 
         func validate() throws {
             guard (repositoryID != nil) != selectedRepositories else {

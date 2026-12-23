@@ -13,7 +13,7 @@ import XcodeRunnerHostProtocol
 import XcodeRunnerHostSupport
 import XcodeRunnerKit
 
-/// Runs the builds and tests that dashboards send, as this Mac's runners run their jobs: with its storage, its saved
+/// Runs the builds and tests that clients send, as this Mac's runners run their jobs: with its storage, its saved
 /// Xcode, and its job limit.
 @MainActor
 final class RemoteOperations {
@@ -23,7 +23,7 @@ final class RemoteOperations {
     private let runnerName: String
     private let keepaliveTimeout: Duration
     private let beginActivity: RunActivity.Begin
-    private nonisolated static let logger = Logger(subsystem: "lynnpd.xcodehomerunner", category: "Dashboard operation")
+    private nonisolated static let logger = Logger(subsystem: "lynnpd.xcodehomerunner", category: "Client operation")
     /// The storage that jobs use, once the runner prepared it.
     var storage: HostInstallation.Storage?
     weak var sharedCompilerCache: SharedCompilerCache?
@@ -61,8 +61,8 @@ final class RemoteOperations {
             let now = ContinuousClock.now
             guard now < hold.deadline else { return }
             hold.deadline = now.advanced(by: timeout)
-            // Workers hear from the dashboard through the manager. A manager cannot renew their
-            // waiters indefinitely on its own after its dashboard goes quiet.
+            // Workers hear from the paired Mac through the coordinator. A coordinator cannot renew their
+            // waiters indefinitely on its own after its client goes quiet.
             for peer in peers.values { peer.renew() }
         }
     }
@@ -88,15 +88,15 @@ final class RemoteOperations {
     private var nextRunnerIndex = 0
     private var nextGitHubRunnerIndex = 0
 
-    func githubRunnerOrder(peers: [PairedMac], manager: UUID) -> [UUID] {
-        let runners = [manager] + peers.map(\.id)
+    func githubRunnerOrder(peers: [PairedMac], coordinator: UUID) -> [UUID] {
+        let runners = [coordinator] + peers.map(\.id)
         let start = nextGitHubRunnerIndex % runners.count
         nextGitHubRunnerIndex = (start + 1) % runners.count
         return Array(runners[start...] + runners[..<start])
     }
 
-    func archiveOrder(peers: [PairedMac], manager: UUID) -> [PairedMac?] {
-        history.durations.estimates().ordered(runnerOrder(for: nil, peers: peers), manager: manager)
+    func archiveOrder(peers: [PairedMac], coordinator: UUID) -> [PairedMac?] {
+        history.durations.estimates().ordered(runnerOrder(for: nil, peers: peers), coordinator: coordinator)
     }
 
     /// nil represents this Mac. Retries keep their turn while a submission waits for capacity.
@@ -140,12 +140,12 @@ final class RemoteOperations {
             }
             request.local = (pool.directory, workload, waiter, submission.requestedAt)
             timeline.record(.init(event: .admissionQueued, workload: workload.rawValue, requestedAt: submission.requestedAt,
-                                  prioritySource: "dashboard", submissionID: submission.id, queueTime: submission.requestedAt))
+                                  prioritySource: "client", submissionID: submission.id, queueTime: submission.requestedAt))
         }
         if let reserved = try await pool.reserve(waiter) {
             request.local = nil
             timeline.record(.init(event: .slotAcquired, workload: workload.rawValue, requestedAt: submission.requestedAt,
-                                  prioritySource: "dashboard", submissionID: submission.id, queueTime: submission.requestedAt))
+                                  prioritySource: "client", submissionID: submission.id, queueTime: submission.requestedAt))
             return reserved
         }
         return nil
@@ -158,8 +158,8 @@ final class RemoteOperations {
         return entry
     }
 
-    fileprivate func resumeDispatch(_ operation: RemoteOperation, from dashboard: UUID) throws -> (Pending?, RunActivity) {
-        let key = operation.submission.map { HostRun.ID(dashboard: dashboard, submission: $0.id) }
+    fileprivate func resumeDispatch(_ operation: RemoteOperation, from client: UUID) throws -> (Pending?, RunActivity) {
+        let key = operation.submission.map { HostRun.ID(client: client, submission: $0.id) }
         if let token = operation.submissionHold {
             guard let key, pending[key]?.request.hold?.token == token else { throw SubmissionHoldEnded() }
         }
@@ -171,7 +171,7 @@ final class RemoteOperations {
 
     private func withdraw(_ waiter: HostExecutionPool.WaitingJob) {
         do { try waiter.withdraw() }
-        catch { Self.logger.error("Could not remove a dashboard waiter: \(error.localizedDescription, privacy: .private)") }
+        catch { Self.logger.error("Could not remove a paired Mac waiter: \(error.localizedDescription, privacy: .private)") }
     }
 
     fileprivate func clearLocalWaiter(_ request: Pending?, reason: String? = nil) {
@@ -180,7 +180,7 @@ final class RemoteOperations {
         withdraw(local.waiter)
         if let reason {
             timeline.record(.init(event: .admissionEnded, workload: local.workload.rawValue, requestedAt: local.requestedAt,
-                                  prioritySource: "dashboard", submissionID: request.key.submission,
+                                  prioritySource: "client", submissionID: request.key.submission,
                                   outcome: .cancelled, reason: reason))
         }
     }
@@ -200,7 +200,7 @@ final class RemoteOperations {
             if reason != nil, !request.dispatching { history.interrupt(request.key, queuedOnly: true, reason: reason ?? "connectionLost") }
             if let reason, request.local == nil, !request.peers.isEmpty {
                 let accepted = reason == "dispatchedElsewhere"
-                timeline.record(.init(event: .admissionEnded, workload: "all", prioritySource: "dashboard",
+                timeline.record(.init(event: .admissionEnded, workload: "all", prioritySource: "client",
                                       submissionID: request.key.submission,
                                       outcome: accepted ? .finished : .cancelled,
                                       reason: accepted ? "runnerAccepted" : reason))
@@ -248,7 +248,7 @@ final class RemoteOperations {
     func holdSubmission(_ submission: UUID, from sender: UUID, token: UUID,
                         next: @escaping @Sendable () async throws -> HostLinkRequest,
                         reply: @escaping @Sendable (HostLinkReply) async throws -> Void) async throws {
-        let request = pendingSubmission(HostRun.ID(dashboard: sender, submission: submission)).request
+        let request = pendingSubmission(HostRun.ID(client: sender, submission: submission)).request
         let hold = Hold(token: token, timeout: keepaliveTimeout)
         request.expires?.cancel()
         request.hold = hold
@@ -288,20 +288,20 @@ final class RemoteOperations {
         endDispatch(request, reason: reason)
     }
 
-    /// The dashboard's connection ended while it sent the checkout.
-    private struct DashboardLeft: Error {
+    /// The paired Mac's connection ended while it sent the checkout.
+    private struct ClientLeft: Error {
         let reason: any Error
     }
 
     private enum Step: Sendable {
-        /// The dashboard has every event, or it left.
+        /// The paired Mac has every event, or it left.
         case acknowledged(Result<Void, any Error>)
         case ran(Result<Void, any Error>)
         case cleaned([String])
     }
 
     private func recordStop(_ operation: RemoteOperation, workload: RunnerWorkload, output: URL, reason: String) {
-        timeline.record(.init(event: .dashboardOperationStopped, workload: workload.rawValue,
+        timeline.record(.init(event: .clientOperationStopped, workload: workload.rawValue,
                               jobID: UUID(uuidString: output.lastPathComponent), submissionID: operation.submission?.id,
                               outcome: .cancelled, reason: reason))
     }
@@ -324,7 +324,7 @@ final class RemoteOperations {
     private func stopProcesses(_ processes: OperationProcesses, output: URL) async {
         let failures = await processes.stopRemaining()
         if failures > 0 {
-            Self.logger.error("Could not stop \(failures) tracked dashboard job processes for \(output.lastPathComponent, privacy: .public).")
+            Self.logger.error("Could not stop \(failures) tracked client job processes for \(output.lastPathComponent, privacy: .public).")
         }
     }
 
@@ -334,10 +334,10 @@ final class RemoteOperations {
     /// Throws when the connection ends before the operation does, which stops the operation.
     ///
     /// - Parameters:
-    ///   - next: Waits for the dashboard's next message.
-    ///   - reply: Sends an event or a refusal to the dashboard.
+    ///   - next: Waits for the paired Mac's next message.
+    ///   - reply: Sends an event or a refusal to the paired Mac.
     func run(
-        _ operation: RemoteOperation, for dashboard: HostPairing.ID, workload: RunnerWorkload,
+        _ operation: RemoteOperation, for client: HostPairing.ID, workload: RunnerWorkload,
         jobStorage: HostInstallation.Storage?, slot: (descriptor: Int32, reservation: HostExecutionPool.Reservation)? = nil,
         labels: [String] = [], workflowXcode: String? = nil, cacheRepositoryID: Int? = nil,
         localValues: RepositoryValues? = nil, activity: RunActivity? = nil,
@@ -350,8 +350,8 @@ final class RemoteOperations {
         }
         let activity = activity ?? RunActivity(beginActivity)
         defer { withExtendedLifetime(activity) {} }
-        // Dashboards choose what they call a repository, so each dashboard's repositories get folders of their own.
-        let key = SHA256.hash(data: Data("\(dashboard.uuidString)/\(operation.repository)".utf8)).prefix(8)
+        // Clients choose what they call a repository, so each paired Mac's repositories get folders of their own.
+        let key = SHA256.hash(data: Data("\(client.uuidString)/\(operation.repository)".utf8)).prefix(8)
             .map { String(format: "%02x", $0) }.joined()
         var hostEnvironment = installation.environment(for: storage, hostExecutable: Bundle.main.executableURL, cacheStorage: cacheStorage)
         let imageUUID = storage.directory == cacheStorage.directory ? nil : storage.volumeUUID
@@ -386,7 +386,7 @@ final class RemoteOperations {
                 folders = try await operationStorage.prepare(in: storage, imageUUID: imageUUID, repository: key, workflow: false)
                 checkout = folders.checkout.url.appending(path: operation.name)
                 executable = tool
-                hostEnvironment["XCODE_RUNNER_DASHBOARD_CHECKOUT"] = checkout.path(percentEncoded: false)
+                hostEnvironment["XCODE_RUNNER_CLIENT_CHECKOUT"] = checkout.path(percentEncoded: false)
                 // Git working copies may borrow objects by absolute path. A storage move needs a new workspace.
                 let identity = [key, operation.directory, build.projectArgument].joined(separator: "\0")
                 let packageKey = SHA256.hash(data: Data(identity.utf8)).map { String(format: "%02x", $0) }.joined()
@@ -400,11 +400,11 @@ final class RemoteOperations {
         }
         let output = folders.output.url
         let descriptor = folders.lease.fileDescriptor
-        hostEnvironment["XCODE_RUNNER_DASHBOARD_CACHE_NAMESPACE"] = cacheRepositoryID.map(String.init) ?? "remote-" + key
+        hostEnvironment["XCODE_RUNNER_CLIENT_CACHE_NAMESPACE"] = cacheRepositoryID.map(String.init) ?? "remote-" + key
         hostEnvironment["XCODE_RUNNER_REMOTE_OPERATION_LEASE"] = folders.record.appending(path: "lease").path
         let environment = hostEnvironment
         let runner = runnerName
-        let contact = DashboardContact(timeout: keepaliveTimeout)
+        let contact = ClientContact(timeout: keepaliveTimeout)
         let receive: @Sendable () async throws -> HostLinkRequest = {
             return try await contact.receive(next, reply: reply)
         }
@@ -432,7 +432,7 @@ final class RemoteOperations {
                 if localValues != nil { valuesReceived() }
             }
             try await Self.receiveCheckout(into: checkout, archive: archive, storage: storage, next: receive)
-        } catch let left as DashboardLeft {
+        } catch let left as ClientLeft {
             recordStop(operation, workload: workload, output: output, reason: Self.stopReason(for: left.reason))
             _ = cleanInBackground(folders, activity: activity)
             throw left.reason
@@ -468,7 +468,7 @@ final class RemoteOperations {
                     let service: CompilerService?
                     if let id = cacheRepositoryID,
                        let session = await self.sharedCompilerCache?.open(repository: id, isPublic: nil, job: nil) {
-                        service = await CompilerJobSession(dashboard: session).serve(repository: id, storage: cacheStorage)
+                        service = await CompilerJobSession(client: session).serve(repository: id, storage: cacheStorage)
                     } else {
                         service = nil
                     }
@@ -508,7 +508,7 @@ final class RemoteOperations {
             if case .failure(let error) = command {
                 monitor.cancel()
                 await stopProcesses(processes, output: output)
-                if let left = error as? DashboardLeft {
+                if let left = error as? ClientLeft {
                     let reason = contact.expired ? "keepaliveExpired" : Self.stopReason(for: left.reason)
                     recordStop(operation, workload: workload, output: output, reason: reason)
                     _ = cleanInBackground(folders, activity: activity, workflowMayHaveStarted: workflowMayHaveStarted)
@@ -633,9 +633,9 @@ final class RemoteOperations {
         }
     }
 
-    /// Saves the archive that the dashboard sends until `filesEnd`.
+    /// Saves the archive that the paired Mac sends until `filesEnd`.
     ///
-    /// Throws `DashboardLeft` when the connection ends first, and otherwise why this Mac could not keep the files.
+    /// Throws `ClientLeft` when the connection ends first, and otherwise why this Mac could not keep the files.
     @concurrent private nonisolated static func receiveCheckout(
         into checkout: URL, archive: URL, storage: HostInstallation.Storage, next: @Sendable () async throws -> HostLinkRequest
     ) async throws {
@@ -652,16 +652,16 @@ final class RemoteOperations {
         }
         receiving: while true {
             let message: HostLinkRequest
-            do { message = try await next() } catch { throw DashboardLeft(reason: error) }
+            do { message = try await next() } catch { throw ClientLeft(reason: error) }
             switch message {
             case .operation(.files(let data)):
-                // The dashboard sends the whole archive before it reads a reply, so the rest is received after a
+                // The paired Mac sends the whole archive before it reads a reply, so the rest is received after a
                 // failure too.
                 if case .success(let handle) = saving {
                     do { try handle.write(contentsOf: data) } catch { saving = .failure(error) }
                 }
             case .operation(.filesEnd): break receiving
-            default: throw DashboardLeft(reason: HostLinkError.unexpectedReply)
+            default: throw ClientLeft(reason: HostLinkError.unexpectedReply)
             }
         }
         do {
@@ -700,7 +700,7 @@ final class RemoteOperations {
             [runner.name, (try? runner.registration(as: Registration.self))?.agentName,
              (try? runner.jobRegistration())?.name].compactMap { $0?.lowercased() }
         })
-        let base = "dashboard-\(pool.rawValue)-slot-\(index)"
+        let base = "client-\(pool.rawValue)-slot-\(index)"
         var name = base
         var suffix = 1
         while names.contains(name) {
@@ -752,7 +752,7 @@ final class RemoteOperations {
         throw HostAvailability.unavailable("No eligible workflow runner.")
     }
 
-    /// Optional metadata for the manager. A missing or malformed summary must not suppress the exit event.
+    /// Optional metadata for the coordinator. A missing or malformed summary must not suppress the exit event.
     private nonisolated static func workflowSummary(in output: URL) throws -> WorkflowSummary? {
         let jobs = try FileManager.default.contentsOfDirectory(at: output, includingPropertiesForKeys: nil)
         guard jobs.count == 1, let job = jobs.first else { return nil }
@@ -774,12 +774,12 @@ final class RemoteOperations {
         // xcodebuild after "--".
         options.inheritRemoteOperation(lease, slot: slot)
         let directory = operation.directory.isEmpty ? checkout : checkout.appending(path: operation.directory)
-        // The archive has no folders without files, and the dashboard's current directory can be one.
+        // The archive has no folders without files, and the paired Mac's current directory can be one.
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let command: ExecutionResult<CompilationCacheUsage?, SequenceOutput, CombinedErrorOutput>
         let send: @Sendable (RemoteOperationEvent) async throws -> Void = { event in
             do { try await reply(.operation(event)) }
-            catch { throw DashboardLeft(reason: error) }
+            catch { throw ClientLeft(reason: error) }
         }
         do {
             var environment = environment
@@ -856,7 +856,7 @@ final class RemoteOperations {
 
 }
 
-private final class DashboardContact: Sendable {
+private final class ClientContact: Sendable {
     private let timeout: Duration
     private let timedOut = Mutex(false)
 
@@ -876,7 +876,7 @@ private final class DashboardContact: Sendable {
                     self.timedOut.withLock { $0 = true }
                     // Cancelling the pending receive closes the connection. Send the reason first if it is still usable.
                     try? await HostLink.within(.seconds(1)) {
-                        try await reply(.refused("Lost contact with the dashboard."))
+                        try await reply(.refused("Lost contact with the paired Mac."))
                     }
                     throw HostLinkError.timedOut
                 }
@@ -885,7 +885,7 @@ private final class DashboardContact: Sendable {
                 if expired { throw HostLinkError.timedOut }
                 return try result.get()
             }
-            // The dashboard's stdout can block while its keepalive task and TCP connection remain active.
+            // The paired Mac's stdout can block while its keepalive task and TCP connection remain active.
             if case .operation(.keepalive) = message { continue }
             return message
         }
@@ -1436,15 +1436,15 @@ extension HostSettingsModel {
 
     /// Forwarded requests stay on the receiving Mac, even when it manages other runners.
     func dispatch(
-        _ operation: RemoteOperation, from dashboard: HostPairing.ID, includingManagedMacs: Bool, allowRuntimeDownload: Bool,
+        _ operation: RemoteOperation, from client: HostPairing.ID, includingManagedMacs: Bool, allowRuntimeDownload: Bool,
         next: @escaping @Sendable () async throws -> HostLinkRequest,
         reply: @escaping @Sendable (HostLinkReply) async throws -> Void
     ) async throws {
         do {
-            if includingManagedMacs, management.dashboard(dashboard) == nil {
-                throw HostSettingsError("The dashboard pairing changed.")
+            if includingManagedMacs, management.client(client) == nil {
+                throw HostSettingsError("The paired Mac pairing changed.")
             }
-            let (request, activity) = try operations.resumeDispatch(operation, from: dashboard)
+            let (request, activity) = try operations.resumeDispatch(operation, from: client)
             defer { withExtendedLifetime(activity) {} }
             if request?.dispatching == true {
                 try await reply(.operation(operation.submissionHold != nil ? .dispatchInProgress : .busy))
@@ -1458,8 +1458,8 @@ extension HostSettingsModel {
                 if let request, request.ended { operations.history.interrupt(request.key, queuedOnly: true) }
             }
             try request?.checkWaiting()
-            let run = includingManagedMacs ? management.dashboard(dashboard).map {
-                HostRun(operation: operation, dashboard: $0)
+            let run = includingManagedMacs ? management.client(client).map {
+                HostRun(operation: operation, client: $0)
             } : nil
             defer { if let run { operations.history.audit?.discardProbe(run.id) } }
             let send: RunHistory.DispatchReply
@@ -1474,7 +1474,7 @@ extension HostSettingsModel {
                 send = { answer, _ in try await reply(answer) }
             }
             do {
-                try await dispatch(operation, from: dashboard, pending: request, run: run, activity: activity, includingManagedMacs: includingManagedMacs,
+                try await dispatch(operation, from: client, pending: request, run: run, activity: activity, includingManagedMacs: includingManagedMacs,
                                    estimates: estimates, allowRuntimeDownload: allowRuntimeDownload, next: next, reply: send)
                 if request == nil, let run { operations.history.interrupt(run.id) }
             } catch let error as HostSettingsError {
@@ -1491,11 +1491,11 @@ extension HostSettingsModel {
     }
 
     private func recordForwarded(_ answer: HostLinkReply, submission: UUID) {
-        runsFromManager[submission]?.record(answer)
+        runsFromCoordinator[submission]?.record(answer)
     }
 
     private func dispatch(
-        _ operation: RemoteOperation, from dashboard: HostPairing.ID, pending request: RemoteOperations.Pending?, run: HostRun?, activity: RunActivity,
+        _ operation: RemoteOperation, from client: HostPairing.ID, pending request: RemoteOperations.Pending?, run: HostRun?, activity: RunActivity,
         includingManagedMacs: Bool, estimates: JobDurations.Estimates, allowRuntimeDownload: Bool,
         next: @escaping @Sendable () async throws -> HostLinkRequest,
         reply send: @escaping RunHistory.DispatchReply
@@ -1512,7 +1512,7 @@ extension HostSettingsModel {
         let valuesEvent: @MainActor @Sendable (String, Int?, UUID?, String?, Bool) -> Void = { outcome, repository, mac, reason, planning in
             guard let submission else { return }
             let name = planning ? "secrets.planningVariables" : "secrets.values"
-            var event = self.auditEvent(name, category: "secrets", requester: dashboard, mac: mac, outcome: outcome)
+            var event = self.auditEvent(name, category: "secrets", requester: client, mac: mac, outcome: outcome)
             event.operationID = valueID.uuidString
             event.details = ["submissionID": submission.uuidString]
             event.repository = repository.map(String.init)
@@ -1542,7 +1542,7 @@ extension HostSettingsModel {
             request?.valueRequest = valueID
             valuesEvent("requested", repositoryID, nil, nil, false)
         }
-        // Only a manager can supply an ID on the wire. A dashboard supplies the checkout's name.
+        // Only a coordinator can supply an ID on the wire. A client supplies the checkout's name.
         let cacheRepositoryID: Int?
         if !includingManagedMacs, let forwardedID = operation.cacheRepositoryID {
             cacheRepositoryID = forwardedID
@@ -1553,8 +1553,8 @@ extension HostSettingsModel {
             guard includingManagedMacs, operation.repositoryEnvironment != nil else { return nil }
             do {
                 let values = try await self.repositoryValues(for: operation)
-                guard self.management.dashboard(dashboard) != nil else {
-                    throw HostSettingsError("The dashboard pairing changed.")
+                guard self.management.client(client) != nil else {
+                    throw HostSettingsError("The paired Mac pairing changed.")
                 }
                 return values
             } catch {
@@ -1565,9 +1565,9 @@ extension HostSettingsModel {
         let peers = includingManagedMacs ? managedMacs.nativeMacs : []
         operations.forgetRemovedPeers(request, keeping: peers)
         let rotation = operations.runnerOrder(for: request, peers: peers)
-        let order = estimates.ordered(rotation, manager: management.hostID)
+        let order = estimates.ordered(rotation, coordinator: management.hostID)
         let ids = rotation.map { $0?.id ?? management.hostID }
-        let ranked = order.map { $0?.id.uuidString ?? "manager" }.joined(separator: ",")
+        let ranked = order.map { $0?.id.uuidString ?? "coordinator" }.joined(separator: ",")
         for (rank, runner) in order.enumerated() {
             try request?.checkWaiting()
             let decision: @MainActor @Sendable (String, RunnerWorkload?, Int?) -> Void = { [self] result, workload, limit in
@@ -1584,9 +1584,9 @@ extension HostSettingsModel {
                 operations.history.audit?.candidate(run, mac: runner, result: result, fields: fields)
             }
             if let mac = runner {
-                // The runner knows only its manager's pairing. Keep different dashboards' checkout folders distinct.
+                // The runner knows only its coordinator's pairing. Keep different clients' checkout folders distinct.
                 var routed = RemoteOperation(
-                    repository: "\(dashboard.uuidString)/\(operation.repository)", name: operation.name,
+                    repository: "\(client.uuidString)/\(operation.repository)", name: operation.name,
                     directory: operation.directory, command: operation.command, submission: operation.submission,
                     githubRepository: operation.githubRepository, repositoryEnvironment: operation.repositoryEnvironment,
                     cacheRepositoryID: cacheRepositoryID
@@ -1715,17 +1715,17 @@ extension HostSettingsModel {
             if let selected {
                 let reservation = selected.reservation
                 expectsRetry = true
-                // The runner knows which manager sent this job, but not the original dashboard.
-                let run = includingManagedMacs ? nil : management.manager.map { HostRun(operation: operation, dashboard: $0) }
+                // The runner knows which coordinator sent this job, but not the original client.
+                let run = includingManagedMacs ? nil : management.coordinator.map { HostRun(operation: operation, client: $0) }
                 let forwarded = run?.id.submission
-                if let forwarded { runsFromManager[forwarded] = run }
-                defer { if let forwarded { runsFromManager[forwarded] = nil } }
+                if let forwarded { runsFromCoordinator[forwarded] = run }
+                defer { if let forwarded { runsFromCoordinator[forwarded] = nil } }
                 do {
                     try await reservation.withDescriptor { descriptor in
                         let values = try await loadValues(on: nil)
                         try await request?.checkWaiting()
                         guard await !self.isPaused else { throw HostAvailability.unavailable("Paused.") }
-                        try await self.operations.run(operation, for: dashboard, workload: selected.workload,
+                        try await self.operations.run(operation, for: client, workload: selected.workload,
                                                        jobStorage: self.jobStorage(for: selected.workload, command: operation.command),
                                                        slot: (descriptor, reservation),
                                                        labels: selected.labels, workflowXcode: selected.xcode,
@@ -1880,7 +1880,7 @@ extension XcodeInvocation {
             || RunnerWorkload.forwardedDestinations(in: additionalArguments).contains(where: RunnerWorkload.isMacDestination)
     }
 
-    /// The dashboard joins each option to its value, except for empty values, which ArgumentParser reads separately.
+    /// The paired Mac joins each option to its value, except for empty values, which ArgumentParser reads separately.
     private func value(_ key: String) -> String? {
         let options = self.options
         for index in options.indices.reversed() {

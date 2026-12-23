@@ -4,7 +4,7 @@ import Subprocess
 import XcodeRunnerHostProtocol
 import XcodeRunnerHostSupport
 
-/// The runner creates the archive without a distribution identity. Only the manager exports and uploads it.
+/// The runner creates the archive without a distribution identity. Only the coordinator exports and uploads it.
 package struct ArchiveTools {
     let root: URL
     let developer: String?

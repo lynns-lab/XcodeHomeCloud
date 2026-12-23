@@ -5,7 +5,7 @@ import XcodeRunnerHostProtocol
 extension HostControl {
     struct Audit: AsyncParsableCommand {
         static let configuration = CommandConfiguration(
-            abstract: "Read the manager’s audit log.", subcommands: [List.self, Trace.self, Summary.self, Tail.self, Retention.self]
+            abstract: "Read the coordinator’s audit log.", subcommands: [List.self, Trace.self, Summary.self, Tail.self, Retention.self]
         )
 
         @MainActor static func page(_ request: AuditRequest, on host: LocalHostOption) async throws -> AuditPage {
@@ -117,7 +117,7 @@ extension HostControl {
         }
 
         struct Tail: AsyncParsableCommand {
-            static let configuration = CommandConfiguration(abstract: "Follow manager recording order. Use --since to replay history first.")
+            static let configuration = CommandConfiguration(abstract: "Follow coordinator recording order. Use --since to replay history first.")
             @OptionGroup var filters: Filters
             @Option(help: "Resume from a list page or stream record.") var cursor: String?
             @Option(help: "Comma-separated event fields. Keeps eventID and resumeCursor.") var fields: String?
@@ -177,7 +177,7 @@ extension HostControl {
         }
 
         struct Summary: AsyncParsableCommand {
-            static let configuration = CommandConfiguration(abstract: "Summarize the full matching interval on the manager.")
+            static let configuration = CommandConfiguration(abstract: "Summarize the full matching interval on the coordinator.")
             @OptionGroup var filters: Filters
             @Option(help: "Group by mac, repository or reason.") var groupBy = "mac"
             @Flag var json = false
@@ -215,7 +215,7 @@ extension HostControl {
             @Option var dispatch: String?
             @Option var githubRun: String?
             @Option var attempt: Int?
-            @Option(help: "Submitting dashboard pairing ID.") var dashboard: String?
+            @Option(help: "Submitting client pairing ID.") var client: String?
             @Option(help: "Archive or TestFlight run ID.") var distribution: String?
             @OptionGroup var host: LocalHostOption
             @Flag var json = false
@@ -224,8 +224,8 @@ extension HostControl {
                 let target = try host.destination()
                 guard [operation, distribution, submission, dispatch, githubRun].compactMap({ $0 }).count == 1,
                       attempt == nil || githubRun != nil,
-                      dashboard == nil || submission != nil else {
-                    throw ValidationError("Choose --operation ID, --distribution ID, --submission ID [--dashboard ID], --dispatch ID or --github-run ID [--attempt N].")
+                      client == nil || submission != nil else {
+                    throw ValidationError("Choose --operation ID, --distribution ID, --submission ID [--client ID], --dispatch ID or --github-run ID [--attempt N].")
                 }
                 var query = AuditQuery()
                 if let dispatch {
@@ -240,9 +240,9 @@ extension HostControl {
                 } else if let submission {
                     guard let id = UUID(uuidString: submission) else { throw ValidationError("Invalid submission ID.") }
                     query.submissionID = id.uuidString
-                    if let dashboard {
-                        guard let actor = UUID(uuidString: dashboard) else { throw ValidationError("Invalid dashboard ID.") }
-                        query.dashboardID = actor.uuidString
+                    if let client {
+                        guard let actor = UUID(uuidString: client) else { throw ValidationError("Invalid client ID.") }
+                        query.clientID = actor.uuidString
                     }
                 } else if let identifier = operation ?? distribution {
                     query.category = distribution == nil ? nil : "distribution"
@@ -258,7 +258,7 @@ extension HostControl {
                     gaps.formUnion(page.coverage.gaps)
                 } while query.cursor != nil
                 if submission != nil, Set(events.map { $0.details["initiator"] ?? $0.actor }).count > 1 {
-                    throw ValidationError("Multiple dashboards used this submission ID. Add --dashboard ID.")
+                    throw ValidationError("Multiple clients used this submission ID. Add --client ID.")
                 }
                 let trace = AuditTrace(events: events.reversed(), gaps: gaps.sorted(),
                                        workflow: githubRun != nil, dispatchID: query.dispatchID)

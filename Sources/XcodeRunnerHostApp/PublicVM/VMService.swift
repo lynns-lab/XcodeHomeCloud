@@ -23,8 +23,8 @@ final class PublicRunnerControls {
 
     let pinnedRepositoryID: Int?
     private(set) var repositories: [GitHubRepository] = []
-    var incompatibleManager = false
-    var managerChanged = false
+    var incompatibleCoordinator = false
+    var coordinatorChanged = false
     private(set) var plan: PublicRunnerPlan?
     var repositoryIDs: Set<Int> { Set(repositories.map(\.id)) }
     var memoryWarning: Bool { memoryPressure == 2 }
@@ -58,7 +58,7 @@ final class PublicRunnerControls {
         isPaused = FileManager.default.fileExists(atPath: vmPauseFile.path)
     }
     var shouldDrain: Bool {
-        host?.hasAcceptedRestart == true || host?.isPaused == true || isPaused || storage?.pending != nil || incompatibleManager || managerChanged
+        host?.hasAcceptedRestart == true || host?.isPaused == true || isPaused || storage?.pending != nil || incompatibleCoordinator || coordinatorChanged
     }
 
     init(installation: HostInstallation, storage: VMStorage? = nil, pinnedRepositoryID: Int? = nil) {
@@ -106,7 +106,7 @@ final class PublicRunnerControls {
         }
     }
 
-    // The service holds the native service lock. Only the paired manager needs these IDs.
+    // The service holds the native service lock. Only the paired coordinator needs these IDs.
     // A legacy registration without an ID or an unreadable folder cannot prove absence.
     private nonisolated static func nativeRepositoryIDs(in installation: HostInstallation) throws -> Set<Int>? {
         try installation.storage()?.requireAvailableParent()
@@ -196,7 +196,7 @@ final class PublicRunnerControls {
         }
     }
 
-    func waitForJob(on wire: VMWire, at location: GitHubJobDispatch.Slot, manager: HostPairing?) async throws -> GitHubRunnerJob? {
+    func waitForJob(on wire: VMWire, at location: GitHubJobDispatch.Slot, coordinator: HostPairing?) async throws -> GitHubRunnerJob? {
         while canWait(on: wire) {
             // Preflight itself can raise a warning. Rebooting the guest would repeat that load.
             if controls.waitingForMemory {
@@ -206,7 +206,7 @@ final class PublicRunnerControls {
                 continue
             }
             do {
-                if let job = try await offerGuest(on: wire, at: location, manager: manager) { return job }
+                if let job = try await offerGuest(on: wire, at: location, coordinator: coordinator) { return job }
             } catch let pause as PublicRunnerControls.Paused where pause.forMemoryWarning {
                 // The warning that blocked a claim may have cleared during cleanup.
                 continue
@@ -219,9 +219,9 @@ final class PublicRunnerControls {
         !draining && !controls.repositoryIDs.isEmpty && wire.isWaiting
     }
 
-    private func offerGuest(on wire: VMWire, at location: GitHubJobDispatch.Slot, manager: HostPairing?) async throws -> GitHubRunnerJob? {
+    private func offerGuest(on wire: VMWire, at location: GitHubJobDispatch.Slot, coordinator: HostPairing?) async throws -> GitHubRunnerJob? {
         try await withThrowingTaskGroup(of: GitHubRunnerJob?.self) { group in
-            group.addTask { try await self.requestJob(at: location, manager: manager) }
+            group.addTask { try await self.requestJob(at: location, coordinator: coordinator) }
             group.addTask {
                 try await self.waitUntilUnavailable(on: wire)
                 return nil
@@ -237,14 +237,14 @@ final class PublicRunnerControls {
         }
     }
 
-    private func requestJob(at location: GitHubJobDispatch.Slot, manager: HostPairing?) async throws -> GitHubRunnerJob {
+    private func requestJob(at location: GitHubJobDispatch.Slot, coordinator: HostPairing?) async throws -> GitHubRunnerJob {
         let pinned = controls.pinnedRepositoryID
         while true {
             try controls.checkAdmission(slot: number)
             state = .waitingForJob
             do {
-                if let manager {
-                    return try await HostLink.exchange(with: manager.managerEndpoint, key: manager.managerKey, identity: manager.id.uuidString) { link in
+                if let coordinator {
+                    return try await HostLink.exchange(with: coordinator.coordinatorEndpoint, key: coordinator.coordinatorKey, identity: coordinator.id.uuidString) { link in
                         try await link.send(.publicVMReady(slot: location.number, repositoryID: pinned))
                         guard case .runnerJob(let job) = try await link.receive() else { throw HostLinkError.unexpectedReply }
                         try await self.claim(job.repositoryID, name: job.repository)
@@ -262,7 +262,7 @@ final class PublicRunnerControls {
             } catch {
                 release()
                 try Task.checkCancellation()
-                // Reconnect with the same preflighted guest when the manager returns.
+                // Reconnect with the same preflighted guest when the coordinator returns.
                 state = .preparingVM
                 try await Task.sleep(for: PairedMacs.settingsInterval)
             }
@@ -329,7 +329,7 @@ final class PublicRunnerControls {
     /// Hold the guest reservation until the worker has stopped, including a cancelled preflight.
     func runIfAvailable(_ operation: @escaping @MainActor @Sendable () async throws -> Void) async throws {
         // A new offer retires the previous registration. Keep the slot free of
-        // new offers until the manager has received that registration's report.
+        // new offers until the coordinator has received that registration's report.
         if finishRetry != nil {
             state = .finishing
             try await Task.sleep(for: PairedMacs.settingsInterval)
@@ -405,12 +405,12 @@ extension VMImage {
             throw HostSettingsError("Stop the native service before serving public VMs on this Mac.")
         }
         let store = KeychainSecretStore.managingHost(hostRoot: installation.hostRoot)
-        let manager = try HostManagement.dedicatedManager(in: store)
+        let coordinator = try HostManagement.dedicatedCoordinator(in: store)
         let delivery = Task {
             while !Task.isCancelled {
                 do {
-                    try installation.auditQueue.bindAudit(to: manager.id)
-                    await installation.auditQueue.forwardAudit(to: manager)
+                    try installation.auditQueue.bindAudit(to: coordinator.id)
+                    await installation.auditQueue.forwardAudit(to: coordinator)
                     return
                 } catch {
                     do { try await Task.sleep(for: .seconds(15)) }
@@ -422,22 +422,22 @@ extension VMImage {
             delivery.cancel()
             await delivery.value
         }
-        let path = VMDeployment.storageRecord(initial, repositoryID: repositoryID, pairing: manager.id, installation: installation)
+        let path = VMDeployment.storageRecord(initial, repositoryID: repositoryID, pairing: coordinator.id, installation: installation)
         let storage = try VMStorage(initial: initial, record: path)
-        try await serve(storage: storage, repositoryID: repositoryID, manager: manager, pairing: manager.id, settings: nil)
+        try await serve(storage: storage, repositoryID: repositoryID, coordinator: coordinator, pairing: coordinator.id, settings: nil)
     }
 
-    static func serve(storage: VMStorage, repositoryID: Int?, manager: HostPairing?, pairing: UUID, settings: HostSettingsModel?) async throws {
+    static func serve(storage: VMStorage, repositoryID: Int?, coordinator: HostPairing?, pairing: UUID, settings: HostSettingsModel?) async throws {
         // The heartbeat retries transient failures, but cannot acquire a new pairing key.
-        guard manager?.needsPairing != true else { throw HostLinkError.rejected }
+        guard coordinator?.needsPairing != true else { throw HostLinkError.rejected }
         let installation = settings?.installation ?? HostInstallation()
-        let cache = settings?.sharedCompilerCache ?? manager.map { SharedCompilerCache(manager: $0) }
+        let cache = settings?.sharedCompilerCache ?? coordinator.map { SharedCompilerCache(coordinator: $0) }
         let controls = PublicRunnerControls(installation: installation, storage: storage, pinnedRepositoryID: repositoryID)
         try storage.checkActive()
         var image = try VMImage(root: storage.directory)
         for number in PublicRunnerStatus.supportedVMCounts { try image.discardInterruptedGuest(slot: number) }
         let timeline = GitHubJobTimeline(logsDirectory: installation.logsDirectory)
-        // Status is independent of admission. Losing a dashboard update must not abort a running job.
+        // Status is independent of admission. Losing a paired Mac update must not abort a running job.
         let slots = PublicRunnerStatus.supportedVMCounts.map { PublicVMSlot($0, controls: controls) }
         if let settings {
             let count = try settings.pool.configuration()?.vmCount ?? 0
@@ -506,8 +506,8 @@ extension VMImage {
                         try await Task.sleep(for: PairedMacs.settingsInterval)
                         continue
                     }
-                    guard let manager else { return }
-                    let reply = try await manager.sendToManager(.publicRunnerReport(
+                    guard let coordinator else { return }
+                    let reply = try await coordinator.sendToCoordinator(.publicRunnerReport(
                         repositoryID: repositoryID, state: reported, details: details, activity: history.samples(after: delivered)
                     ))
                     guard case .publicRunnerPlan(let plan, let change) = reply else { throw HostLinkError.unexpectedReply }
@@ -520,14 +520,14 @@ extension VMImage {
                         if case .checkNativeRunners = change.operation { continue }
                         let receipt = AuditObservation(id: change.id, operation: change.id, name: "runner.settingsAcknowledged",
                                                        outcome: controls.receipt?.error == nil ? "acknowledged" : "refused", source: .vm)
-                        do { try installation.auditQueue.enqueue(receipt, for: manager.id) }
+                        do { try installation.auditQueue.enqueue(receipt, for: coordinator.id) }
                         catch {
                             Logger(subsystem: "lynnpd.xcodehomerunner", category: "Audit").error("Could not queue a VM receipt.")
                         }
                         continue
                     }
                 } catch HostLinkError.incompatible(.older) {
-                    controls.incompatibleManager = true
+                    controls.incompatibleCoordinator = true
                     return
                 } catch {
                     // The next heartbeat includes undelivered samples still in the two-minute history.
@@ -539,15 +539,15 @@ extension VMImage {
             guard let settings else { return }
             while !Task.isCancelled {
                 do {
-                    guard settings.management.manager == manager else {
-                        controls.managerChanged = true
+                    guard settings.management.coordinator == coordinator else {
+                        controls.coordinatorChanged = true
                         settings.maximumVMCount = 0
-                        settings.vmError = "The manager changed. Reattach the VM image to confirm the new pairing."
+                        settings.vmError = "The coordinator changed. Reattach the VM image to confirm the new pairing."
                         return
                     }
                     let selected: PublicRunnerPlan
-                    if let manager {
-                        let response = try await manager.sendToManager(.publicRepositories)
+                    if let coordinator {
+                        let response = try await coordinator.sendToCoordinator(.publicRepositories)
                         guard case .publicRunnerPlan(let repositories, _) = response else { throw HostLinkError.unexpectedReply }
                         selected = repositories
                     } else { selected = settings.github.publicPlan(for: pairing) }
@@ -568,7 +568,7 @@ extension VMImage {
         }
 
         @MainActor @Sendable func run(_ slot: PublicVMSlot, on image: VMImage) async {
-            while !Task.isCancelled && !controls.incompatibleManager && storage.pending == nil {
+            while !Task.isCancelled && !controls.incompatibleCoordinator && storage.pending == nil {
                 do {
                     if slot.draining || controls.repositoryIDs.isEmpty {
                         if slot.failure != nil {
@@ -598,9 +598,9 @@ extension VMImage {
                                 slot.worker = nil
                             }
                             let location = GitHubJobDispatch.Slot(mac: pairing, number: slot.number)
-                            guard let job = try await slot.waitForJob(on: wire, at: location, manager: manager) else { return }
+                            guard let job = try await slot.waitForJob(on: wire, at: location, coordinator: coordinator) else { return }
                             defer { slot.release() }
-                            let audit = RunnerAudit(job: job, slot: slot.number, manager: manager?.id,
+                            let audit = RunnerAudit(job: job, slot: slot.number, coordinator: coordinator?.id,
                                                     installation: installation, settings: settings)
                             admission = audit
                             do { try slot.consume(job.repositoryID) }
@@ -630,7 +630,7 @@ extension VMImage {
                                         try? await Task.sleep(for: .milliseconds(250))
                                     }
                                     let signing = ReleaseSigning(repository: job.repositoryID, runner: job.runnerID, publicVM: true)
-                                    await signing.serve(listener.signingWire, manager: manager, settings: settings, localVM: pairing)
+                                    await signing.serve(listener.signingWire, coordinator: coordinator, settings: settings, localVM: pairing)
                                 }()
                                 try await Self.dispatchJob(on: wire, job: job, cacheWire: listener.cacheWire, openCache: { runner in
                                     guard let cache, await cache.hasPublicCache(for: job.repositoryID) else { return nil }
@@ -653,9 +653,9 @@ extension VMImage {
                             try await Self.withCleanup {
                                 if let result { throw result }
                             } cleanup: {
-                                if let manager {
+                                if let coordinator {
                                     try await slot.reportFinish(id: job.id, error: result?.localizedDescription, usage: usage) {
-                                        try await manager.sendToManager($0, timeout: PairedMacs.changeTimeout)
+                                        try await coordinator.sendToCoordinator($0, timeout: PairedMacs.changeTimeout)
                                     }
                                 } else if let settings {
                                     try await settings.github.dispatch.finish(location, id: job.id, error: result?.localizedDescription, usage: usage)
@@ -678,8 +678,8 @@ extension VMImage {
 
         try await Self.withCleanup {
             while !Task.isCancelled {
-                if controls.incompatibleManager {
-                    throw HostSettingsError("Update XcodeHomeRunner on the manager before serving public VMs.")
+                if controls.incompatibleCoordinator {
+                    throw HostSettingsError("Update XcodeHomeRunner on the coordinator before serving public VMs.")
                 }
                 if storage.pending != nil {
                     let verified = await storage.moveIfNeeded(prepare: {

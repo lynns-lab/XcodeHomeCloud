@@ -1,13 +1,13 @@
 import Foundation
 import Observation
 
-/// A dashboard reads and changes runner settings through its manager without pairing with each runner.
+/// A client reads and changes runner settings through its coordinator without pairing with each runner.
 @MainActor @Observable
 final class RelayedMacs: MacList {
-    /// How often the manager is asked while it lists waiting Macs or pairs with one.
+    /// How often the coordinator is asked while it lists waiting Macs or pairs with one.
     static let pairingInterval = Duration.milliseconds(500)
 
-    // The dashboard’s pairings own this list and discard it when the manager is removed.
+    // The paired Mac’s pairings own this list and discard it when the coordinator is removed.
     @ObservationIgnored private weak var hosts: PairedMacs?
     private let host: HostPairing.ID
     private var report: ManagedMacsReport?
@@ -17,9 +17,9 @@ final class RelayedMacs: MacList {
     private var refreshError: String?
     private var discoveryError: String?
     private var discovering: Task<Void, Never>?
-    /// The pairing that this dashboard started on the manager. The manager pairs for one dashboard at a time.
+    /// The pairing that this Mac started on the coordinator. The coordinator pairs for one client at a time.
     private var pairingAttempt: UUID?
-    /// The manager's session and revision of the report that is shown.
+    /// The coordinator's session and revision of the report that is shown.
     private var shown: (session: UUID, revision: Int)?
 
     init(hosts: PairedMacs, host: HostPairing.ID) {
@@ -27,23 +27,23 @@ final class RelayedMacs: MacList {
         self.host = host
     }
 
-    /// The dashboard uses the same runner panes as the manager.
-    let role = PairingRole.manager
+    /// The paired Mac uses the same runner panes as the coordinator.
+    let role = PairingRole.coordinator
     var pairedWith: MacReference { MacReference(name: hostName) }
     var relayIsOnline: Bool { hosts?.status(of: host) == .online }
     var listedMacs: [ListedMac] {
         var macs = report?.macs.map { ListedMac(id: $0.id, name: $0.name) } ?? []
-        if let service = hosts?.dashboardJobs.localService, let id = localRunner(service),
+        if let service = hosts?.clientJobs.localService, let id = localRunner(service),
            !macs.contains(where: { $0.id == id }) {
             macs.append(ListedMac(id: id, name: service.name))
         }
         return macs
     }
 
-    /// A grant binds the manager to this pairing even before the first inventory reply.
-    /// Older dashboard pairings alone can only establish membership through that reply.
+    /// A grant binds the coordinator to this pairing even before the first inventory reply.
+    /// Older client pairings alone can only establish membership through that reply.
     func localRunner(_ service: HostManagement) -> UUID? {
-        guard let id = service.manager?.id else { return nil }
+        guard let id = service.coordinator?.id else { return nil }
         if let grant = service.grantedHost {
             guard hosts?.mac(host)?.hostID == grant.hostID else { return nil }
         } else if report?.macs.contains(where: { $0.id == id }) != true { return nil }
@@ -58,12 +58,12 @@ final class RelayedMacs: MacList {
         let rest = message.dropFirst(removalReport.count).drop(while: { $0 == "\n" })
         return rest.isEmpty ? nil : String(rest)
     }
-    /// Whether the manager can pair with another Mac. Managed runners cannot add other runners.
+    /// Whether the coordinator can pair with another Mac. Managed runners cannot add other runners.
     var canAddMacs: Bool { report?.canAddMacs == true }
     var waitingMacs: [WaitingMac] { report?.waitingMacs ?? [] }
     var hasDiscoveryTask: Bool { discovering != nil }
     var discoveryMessage: String? { discoveryError ?? report?.discoveryMessage }
-    /// The code of the pairing that this dashboard started. Another dashboard's pairing shows its code there.
+    /// The code of the pairing that this Mac started. Another client's pairing shows its code there.
     var codeConfirmation: PairedMacs.CodeConfirmation? {
         guard let pairingAttempt, report?.pairingAttempt == pairingAttempt else { return nil }
         return report?.codeConfirmation
@@ -82,7 +82,7 @@ final class RelayedMacs: MacList {
         return try await hosts.readActivity(of: id, through: host, after: clock)
     }
 
-    /// Shows what the manager answered, unless a report that the manager made later is already shown. Answers can arrive in
+    /// Shows what the coordinator answered, unless a report that the coordinator made later is already shown. Answers can arrive in
     /// another order, and the earlier one can list a Mac that was removed since, or settings from before a change.
     func show(_ report: ManagedMacsReport) {
         if let shown, shown.session == report.session, report.revision <= shown.revision { return }
@@ -192,7 +192,7 @@ final class RelayedMacs: MacList {
         }
         guard let runner else { return }
         if response.macs.contains(where: { $0.id == id }) {
-            // The manager sends the removal outcome before any unrelated settings errors.
+            // The coordinator sends the removal outcome before any unrelated settings errors.
             removalReport = response.message?.components(separatedBy: "\n").first
             settings[id]?.removalError = removalReport ?? "Could not remove \(runner.name)."
             return
@@ -206,7 +206,7 @@ final class RelayedMacs: MacList {
         guard discovering == nil else { return }
         discoveryError = nil
         discovering = Task {
-            // The manager lists the Macs that it finds, and stops looking once it is no longer asked.
+            // The coordinator lists the Macs that it finds, and stops looking once it is no longer asked.
             while true {
                 do {
                     try await request(.discover)
@@ -215,7 +215,7 @@ final class RelayedMacs: MacList {
                     if !Task.isCancelled { discovering = nil }
                     return
                 } catch {
-                    discoveryError = PairedMacSettings.changeFailure(error, on: hostName ?? "The manager")
+                    discoveryError = PairedMacSettings.changeFailure(error, on: hostName ?? "The coordinator")
                 }
                 do { try await Task.sleep(for: Self.pairingInterval) } catch { return }
             }
@@ -228,9 +228,10 @@ final class RelayedMacs: MacList {
         discoveryError = nil
     }
 
-    /// Has the manager pair with a waiting Mac. The manager pairs while the person confirms the code on the dashboard and
+    /// Has the coordinator pair with a waiting Mac. The coordinator pairs while the person confirms the code on the paired Mac and
     /// allows the pairing on the Mac.
-    func pair(with id: WaitingMac.ID) async throws -> ListedMac {
+    func pair(with id: WaitingMac.ID, access: MacAccess = .developer) async throws -> ListedMac {
+        guard access == .developer else { throw HostLinkError.rejected }
         guard let hosts else { throw CancellationError() }
         let attempt = UUID()
         pairingAttempt = attempt
@@ -240,16 +241,16 @@ final class RelayedMacs: MacList {
             while true {
                 try await Task.sleep(for: Self.pairingInterval)
                 let report = try await request(.read(refreshing: nil))
-                // Another dashboard's pairing replaces this one's result once this one ended.
+                // Another client's pairing replaces this one's result once this one ended.
                 guard report.pairingAttempt == attempt else { throw HostLinkError.unexpectedReply }
                 if let mac = report.pairedMac { return mac }
                 if let error = report.pairingError { throw HostLinkError.refused(error) }
                 guard report.isPairing else { throw HostLinkError.unexpectedReply }
             }
         } catch {
-            // The manager may still be pairing for this attempt, with no dashboard left to show the code: this sheet was
-            // cancelled, or a request to the manager failed. The task that ends here may be cancelled, so another one
-            // tells the manager.
+            // The coordinator may still be pairing for this attempt, with no client left to show the code: this sheet was
+            // cancelled, or a request to the coordinator failed. The task that ends here may be cancelled, so another one
+            // tells the coordinator.
             Task {
                 if let report = try? await hosts.requestManagedMacs(.cancelPairing(attempt: attempt), from: host) {
                     show(report)
@@ -266,7 +267,7 @@ final class RelayedMacs: MacList {
 
     private var hostName: String? { hosts?.mac(host)?.name }
 
-    /// Sends a request and shows what the manager answered.
+    /// Sends a request and shows what the coordinator answered.
     @discardableResult
     private func request(_ request: ManagedMacsRequest) async throws -> ManagedMacsReport {
         guard let hosts else { throw CancellationError() }
@@ -275,7 +276,7 @@ final class RelayedMacs: MacList {
         return report
     }
 
-    /// Sends a change to one Mac's settings and returns the settings that the Mac answered the manager with.
+    /// Sends a change to one Mac's settings and returns the settings that the Mac answered the coordinator with.
     private func change(_ change: ManagedMacsRequest, of id: HostPairing.ID) async throws -> HostSettingsReport {
         guard let settings = try await request(change).macs.first(where: { $0.id == id })?.settings else {
             throw HostLinkError.unexpectedReply

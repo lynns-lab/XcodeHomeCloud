@@ -44,7 +44,7 @@ final class PrivatePackageFailure: Sendable {
             messages.append("XcodeRunner: Git reported an authentication failure during package updates without identifying the repository. \(Self.accessGuidance(for: "the dependency"))")
         }
         if failures.unidentifiedServer {
-            messages.append("XcodeRunner: Git reported an access error without identifying the server that refused the request. Check which remote Git used. For a private GitHub dependency, check the manager’s GitHub sign-in, the GitHub App installation, and its Contents: read permission.")
+            messages.append("XcodeRunner: Git reported an access error without identifying the server that refused the request. Check which remote Git used. For a private GitHub dependency, check the coordinator’s GitHub sign-in, the GitHub App installation, and its Contents: read permission.")
         }
         if failures.xcodeAuthenticationFailure {
             messages.append("XcodeRunner: Xcode reported rejected GitHub credentials without identifying the repository. Retry with -scmProvider system to use the XcodeHomeRunner package relay. \(Self.accessGuidance(for: "the dependency"))")
@@ -70,7 +70,7 @@ final class PrivatePackageFailure: Sendable {
     }
 
     private static func accessGuidance(for repository: String) -> String {
-        "Check that the manager is signed in to GitHub and that the GitHub App is installed on \(repository) with Contents: read permission."
+        "Check that the coordinator is signed in to GitHub and that the GitHub App is installed on \(repository) with Contents: read permission."
     }
 
     private struct Failure {

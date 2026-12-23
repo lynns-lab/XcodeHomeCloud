@@ -105,7 +105,7 @@ struct ActionJobGraph: Codable, Equatable, Sendable {
                        name: $0.displayName == id ? nil : $0.displayName, environment: $0.environment)
         }
         let partial = nodes.contains { $0.jobIDs == nil } || matches.values.reduce(0) { $0 + $1.count } != jobs.count
-        return Self(jobs: nodes, reason: partial ? "The manager couldn’t match every job name uniquely." : nil)
+        return Self(jobs: nodes, reason: partial ? "The coordinator couldn’t match every job name uniquely." : nil)
     }
 }
 

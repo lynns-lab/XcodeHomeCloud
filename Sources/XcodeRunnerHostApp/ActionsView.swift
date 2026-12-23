@@ -120,7 +120,7 @@ extension ActionProgress {
         guard let startedAt else { return nil }
         if state == .running {
             let elapsed = now.timeIntervalSince(startedAt)
-            // The dashboard clock can be off. Even a self-hosted job can run for at most five days.
+            // The paired Mac clock can be off. Even a self-hosted job can run for at most five days.
             guard elapsed >= 0, elapsed <= 5 * 24 * 60 * 60 else { return nil }
             return .seconds(elapsed)
         }
@@ -244,20 +244,20 @@ struct ActionRunner {
     }
 }
 
-extension DashboardWindowModel {
+extension ClientWindowModel {
     var actionRunners: [ActionRunner] {
         guard let panes else { return [] }
-        let manager = panes.manager
-        let managed = manager.managedMacs
-        let pairing = manager.remoteHost?.hostID ?? manager.localSettings?.management.hostID
+        let coordinator = panes.coordinator
+        let managed = coordinator.managedMacs
+        let pairing = coordinator.remoteHost?.hostID ?? coordinator.localSettings?.management.hostID
         var macs = managed.listedMacs.map { mac in
             let local = mac.id == panes.localRunner ? service?.runners : nil
             return ActionRunner(name: mac.name, pairing: mac.id,
                                 runners: local ?? managed.settings(of: mac.id)?.report?.runners ?? [])
         }
         if let pairing {
-            let runners = manager.localSettings?.runners ?? panes.mac.report?.runners ?? []
-            macs.append(ActionRunner(name: manager.name, pairing: pairing, runners: runners))
+            let runners = coordinator.localSettings?.runners ?? panes.mac.report?.runners ?? []
+            macs.append(ActionRunner(name: coordinator.name, pairing: pairing, runners: runners))
         }
         return macs
     }
@@ -403,7 +403,7 @@ final class ActionDetails {
 
     func status(fallback: ActionStatus) -> ActionStatus {
         if let attemptStatus { return attemptStatus }
-        // Older managers report only jobs. A running job can confirm that a queued attempt started.
+        // Older coordinators report only jobs. A running job can confirm that a queued attempt started.
         if fallback.status != "completed", jobs?.contains(where: { $0.status == "in_progress" }) == true {
             return ActionStatus(status: "in_progress", conclusion: nil)
         }
@@ -474,7 +474,7 @@ struct ActionsView: View {
         }
 
         static func selected(in report: GitHubReport?) -> [Self] {
-            guard let report, report.managerName == nil, let login = report.accountLogin else { return [] }
+            guard let report, report.coordinatorName == nil, let login = report.accountLogin else { return [] }
             return report.selectableRepositories.compactMap {
                 report.savedRepositoryIDs.contains($0.id) ? Source(login: login, repository: $0) : nil
             }
@@ -488,12 +488,12 @@ struct ActionsView: View {
         var status: ActionStatus { ActionStatus(status: run.status ?? "unknown", conclusion: run.conclusion) }
     }
 
-    let model: DashboardWindowModel
-    let manager: ManagerSource
+    let model: ClientWindowModel
+    let coordinator: CoordinatorSource
     let page: RunBrowser.ActionPage
 
     var currentSource: Source? {
-        Source.selected(in: manager.github).first(where: page.selection.source.matches)
+        Source.selected(in: coordinator.github).first(where: page.selection.source.matches)
     }
 
     var body: some View {

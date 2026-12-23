@@ -10,7 +10,7 @@ struct MacConnection {
     /// What the Mac that is paired with it does with it.
     let role: PairingRole
     let viaManagement: Bool
-    /// The Mac that is paired with it: this Mac, or the manager that a dashboard reaches it through.
+    /// The Mac that is paired with it: this Mac, or the coordinator that a paired Mac reaches it through.
     let pairedWith: MacReference
 
     @MainActor
@@ -34,7 +34,7 @@ extension PairedMacs {
 }
 
 /// What a Mac's pane shows and does: this Mac in its own window, a Mac that this Mac paired with, or a Mac that a
-/// dashboard reaches through its manager.
+/// client reaches through its coordinator.
 @MainActor @Observable
 final class MacPaneModel: PaneSaving {
     private enum Source {
@@ -57,8 +57,8 @@ final class MacPaneModel: PaneSaving {
 
     /// - Parameters:
     ///   - macs: The list that the Mac is in.
-    ///   - relay: The manager that relays dashboard requests to the runner.
-    ///   - registrationsChanged: Called after the Mac saved a different job limit or different runner labels. A manager
+    ///   - relay: The coordinator that relays client requests to the runner.
+    ///   - registrationsChanged: Called after the Mac saved a different job limit or different runner labels. A coordinator
     ///     that manages the Mac registers its runners, and updates them then.
     ///   - removed: Called after the pairing ended and the Mac left the list.
     init(
@@ -80,7 +80,7 @@ final class MacPaneModel: PaneSaving {
         if case .listed(let macs, let id) = source { macs.settings(of: id) } else { nil }
     }
 
-    /// The dashboard's runner list is only as current as the manager's last reply.
+    /// The paired Mac's runner list is only as current as the coordinator's last reply.
     private var relayAnswers: Bool { relay.map { $0.hosts.answer(of: $0.host) != nil } ?? true }
 
     /// The Mac in its list. `nil` for this Mac, and for a Mac that left the list.
@@ -94,9 +94,14 @@ final class MacPaneModel: PaneSaving {
     var isRemoved: Bool { thisMac == nil && relayAnswers && listedMac == nil }
 
     var publicVM: PublicRunnerStatus? { paired?.publicVM }
+    var canAdminister: Bool {
+        if let relay { return relay.hosts.settings(of: relay.host)?.report?.access == .admin }
+        if case .listed(let macs, _) = source, macs.role == .client { return report?.access == .admin }
+        return true
+    }
     var isOnline: Bool { thisMac != nil || (relayAnswers && connection?.status == .online) }
 
-    /// Show the manager's connection when it stops answering requests for a runner.
+    /// Show the coordinator's connection when it stops answering requests for a runner.
     var connection: MacConnection? {
         guard case .listed(let macs, _) = source else { return nil }
         if let relay, !relayAnswers {
@@ -375,7 +380,7 @@ final class MacPaneModel: PaneSaving {
         guard let storage = vm.details?.storage else { return false }
         return vm.target != nil && vm.state != .offline && storage.pending == nil
     }
-    var canSave: Bool { isOnline && (publicVM != nil ? canEditPublicStorage && hasEdits : !fieldsToSave.isEmpty) }
+    var canSave: Bool { canAdminister && isOnline && (publicVM != nil ? canEditPublicStorage && hasEdits : !fieldsToSave.isEmpty) }
 
     var hasEdits: Bool {
         if let vm = publicVM {
@@ -457,7 +462,7 @@ final class MacPaneModel: PaneSaving {
 
     var removalError: String? { paired?.removalError }
 
-    var canRemove: Bool { removalCandidate != nil && relayAnswers }
+    var canRemove: Bool { removalCandidate != nil && relayAnswers && (relay == nil || canAdminister) }
 
     private let removalCheck = RefreshTask()
     private(set) var checkingRemoval = false
@@ -490,11 +495,11 @@ final class MacPaneModel: PaneSaving {
     var removal: Removal? {
         guard case .listed(let macs, _) = source, let mac = removalCandidate else { return nil }
         return switch macs.role {
-        case .manager:
+        case .coordinator:
             Removal(mac: mac, button: isRemoving ? "Removing…" : "Remove Runner…",
                     question: "Remove \(mac.name)?", action: "Remove")
-        case .dashboard:
-            Removal(mac: mac, button: isRemoving ? "Disconnecting…" : "Disconnect Manager…",
+        case .client:
+            Removal(mac: mac, button: isRemoving ? "Disconnecting…" : "Disconnect Coordinator…",
                     question: "Disconnect \(mac.name)?", action: "Disconnect")
         }
     }
@@ -503,8 +508,8 @@ final class MacPaneModel: PaneSaving {
     func removalConsequence() async -> String {
         guard case .listed(let macs, _) = source, let mac = listedMac else { return "" }
         let pairing = switch macs.role {
-        case .manager: "\(macs.pairedWith.subject) will stop managing \(mac.name). To manage it again, pair the Macs again."
-        case .dashboard:
+        case .coordinator: "\(macs.pairedWith.subject) will stop managing \(mac.name). To manage it again, pair the Macs again."
+        case .client:
             (macs as? PairedMacs)?.continuingAccess(afterRemoving: mac.id)
                 ?? "This Mac will disconnect from \(mac.name). To show it again, pair the Macs again."
         }

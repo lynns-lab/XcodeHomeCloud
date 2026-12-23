@@ -15,17 +15,17 @@ import XcodeRunnerKit
 struct HostOptions: ParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "XcodeHomeRunner",
-        abstract: "Manage GitHub Actions runners, run jobs, or connect a dashboard to a manager."
+        abstract: "Manage GitHub Actions runners, run jobs, or connect a paired Mac to a coordinator."
     )
 
     @Option(help: .hidden) var homeDirectory: String?
-    /// Runs the XcodeHomeRunner service. The installed LaunchAgent passes this; opening the app without it shows a dashboard.
+    /// Runs the XcodeHomeRunner service. The installed LaunchAgent passes this; opening the app without it shows a paired Mac.
     @Flag(help: .hidden) var host = false
     @Flag(help: .hidden) var settingsService = false
-    /// The embedded app has access to its pairing in the Keychain. The CLI needs only the manager's ID.
+    /// The embedded app has access to its pairing in the Keychain. The CLI needs only the coordinator's ID.
     @Option(help: .hidden) var jobOptionsOwner: String?
     @Option(help: .hidden) var fetchPackage: String?
-    @Option(help: .hidden) var packageManager: String?
+    @Option(help: .hidden) var packageCoordinator: String?
     @Option(help: .hidden) var packageRoot: String?
     @Option(help: .hidden) var deleteObsoleteCompilationCache: String?
 
@@ -35,7 +35,7 @@ struct HostOptions: ParsableCommand {
     @Option(help: .hidden) var jobSlotDescriptor: Int32?
     @Option(help: .hidden) var listenerStatusDescriptor: Int32?
 
-    /// Sends the checkout through the dashboard's pairing, which belongs to the signed app.
+    /// Sends the checkout through the paired Mac's pairing, which belongs to the signed app.
     @Flag(help: .hidden) var runOnHost = false
     @Option(name: .customLong("submission-id"), help: .hidden, transform: { value in
         guard let id = UUID(uuidString: value) else { throw ValidationError("Invalid submission ID.") }
@@ -44,7 +44,7 @@ struct HostOptions: ParsableCommand {
     /// This Mac's folder for the operation's log and result bundle.
     @Option(help: .hidden) var outputDirectory: String?
     @Option(help: .hidden) var repositoryEnvironment: String?
-    /// Additional checkout paths sent by the dashboard, alongside Git's file selection.
+    /// Additional checkout paths sent by the paired Mac, alongside Git's file selection.
     @Option(help: .hidden) var includePath: [String] = []
     /// Reads or changes a service as `operation` says. `xcode-runner host` starts the app with this for the commands that
     /// send a service what its window sends it.
@@ -76,7 +76,7 @@ struct HostOptions: ParsableCommand {
     }
 
     func validate() throws {
-        // A LaunchAgent written before dashboards passes only this flag. Starting a dashboard for it would leave the
+        // A LaunchAgent written before clients passes only this flag. Starting a paired Mac for it would leave the
         // Mac's runners stopped without an error.
         if settingsService && !host {
             throw ValidationError("--settings-service requires --host. Run the installer in this app to update the LaunchAgent.")
@@ -94,9 +94,9 @@ struct HostOptions: ParsableCommand {
 /// The app's entry point. The app target calls `main()` from its `main.swift`.
 public enum RunnerHostApplication {
     /// Runs the XcodeHomeRunner service when launched with `--host`, a runner service helper when launched with
-    /// `--service-directory`, a build or test through the paired manager when launched with `--run-on-host`, and a command
+    /// `--service-directory`, a build or test through the paired coordinator when launched with `--run-on-host`, and a command
     /// that reads or changes a service when launched with `--control`. Opened without them, the app starts the service that
-    /// the installer set up on this Mac, or opens the dashboard for its paired manager when this Mac has none.
+    /// the installer set up on this Mac, or opens the paired Mac for its paired coordinator when this Mac has none.
     @MainActor public static func main() {
         main(authorization: nil, transport: { try await URLSession.shared.data(for: $0) })
     }
@@ -108,13 +108,13 @@ public enum RunnerHostApplication {
         do {
             let options = try HostOptions.parse(HostOptions.ownArguments(in: Array(CommandLine.arguments.dropFirst())))
             if let json = options.fetchPackage {
-                guard let id = options.packageManager, let manager = UUID(uuidString: id), let root = options.packageRoot else {
-                    throw ValidationError("A package fetch requires a manager and an XcodeHomeRunner installation.")
+                guard let id = options.packageCoordinator, let coordinator = UUID(uuidString: id), let root = options.packageRoot else {
+                    throw ValidationError("A package fetch requires a coordinator and an XcodeHomeRunner installation.")
                 }
                 let fetch = try JSONDecoder().decode(PackageFetch.self, from: Data(json.utf8))
                 Task {
                     do {
-                        try await fetch.run(manager: manager, root: URL(filePath: root), input: .standardInput, output: .standardOutput)
+                        try await fetch.run(coordinator: coordinator, root: URL(filePath: root), input: .standardInput, output: .standardOutput)
                         Darwin.exit(EXIT_SUCCESS)
                     } catch { HostOptions.exit(withError: error) }
                 }
@@ -123,7 +123,7 @@ public enum RunnerHostApplication {
             if let root = options.jobOptionsOwner {
                 let store = KeychainSecretStore.managingHost(hostRoot: URL(filePath: root))
                 let pairing = try store.read().map { try JSONDecoder().decode(HostManagement.Record.self, from: $0) }
-                try FileHandle.standardOutput.write(contentsOf: JSONEncoder().encode(pairing?.manager?.id))
+                try FileHandle.standardOutput.write(contentsOf: JSONEncoder().encode(pairing?.coordinator?.id))
                 return
             }
             if let cache = options.deleteObsoleteCompilationCache {
@@ -212,20 +212,20 @@ public enum RunnerHostApplication {
             if !options.host {
                 guard let label = Bundle.main.bundleIdentifier, hasInstalledHost(label, in: installation) else {
                     let application = NSApplication.shared
-                    // Only the pairings are kept, in the Keychain: a dashboard creates nothing under the service's folders.
-                    let dashboard = Dashboard(pairing: PairedMacs(dashboardOf: installation))
-                    application.delegate = dashboard
-                    withExtendedLifetime(dashboard) { application.run() }
+                    // Only the pairings are kept, in the Keychain: a paired Mac creates nothing under the service's folders.
+                    let client = Client(pairing: PairedMacs(clientOf: installation))
+                    application.delegate = client
+                    withExtendedLifetime(client) { application.run() }
                     return
                 }
                 // The service process handles AppKit launch and notifications. If launchd cannot
                 // start it, this process takes over without the settings service.
                 if startInstalledHost(label) {
-                    if options.homeDirectory == nil { DashboardLogin.retireLoginItemForHost() }
+                    if options.homeDirectory == nil { ClientLogin.retireLoginItemForHost() }
                     return
                 }
             }
-            if options.settingsService, options.homeDirectory == nil { DashboardLogin.retireLoginItemForHost() }
+            if options.settingsService, options.homeDirectory == nil { ClientLogin.retireLoginItemForHost() }
             let application = NSApplication.shared
             let host = try RunnerHost(installation: installation, settingsService: options.settingsService, authorization: authorization, transport: transport)
             application.setActivationPolicy(.accessory)
@@ -430,7 +430,7 @@ extension NativeReport {
 /// One outstanding offer per free pool slot, shared by all repositories with an idle folder.
 @MainActor final class NativeRunnerSlot {
     let offer: NativeOffer
-    let manager: HostPairing?
+    let coordinator: HostPairing?
     let folders: [Int: NativeRunnerFolder]
     private(set) var selected: NativeRunnerFolder?
     private(set) var jobStorage: HostInstallation.Storage?
@@ -438,8 +438,8 @@ extension NativeReport {
     var task: Task<Void, Never>?
     var finishing = false
 
-    init(service: UUID, workload: RunnerWorkload, number: Int, manager: HostPairing?, folders: [Int: NativeRunnerFolder]) {
-        self.manager = manager
+    init(service: UUID, workload: RunnerWorkload, number: Int, coordinator: HostPairing?, folders: [Int: NativeRunnerFolder]) {
+        self.coordinator = coordinator
         self.folders = folders
         offer = NativeOffer(service: service, workload: workload, number: number, repositories: Set(folders.keys))
     }
@@ -508,8 +508,8 @@ extension NativeReport {
             if let folder = self.selected { try await validate(folder) }
             return target
         }
-        if let manager {
-            return try await HostLink.exchange(with: manager.managerEndpoint, key: manager.managerKey, identity: manager.id.uuidString) { link in
+        if let coordinator {
+            return try await HostLink.exchange(with: coordinator.coordinatorEndpoint, key: coordinator.coordinatorKey, identity: coordinator.id.uuidString) { link in
                 try await self.receive(over: link, prepare: prepare)
             }
         }
@@ -597,13 +597,13 @@ extension NativeReport {
 
     func finish(_ job: GitHubRunnerJob, error: String?, usage: CompilationCacheUsage? = nil, on host: HostSettingsModel,
                 send: @escaping @MainActor (HostLinkRequest) async throws -> HostLinkReply) async throws {
-        guard manager != nil else {
+        guard coordinator != nil else {
             try await host.github.finishNative(.init(mac: host.management.hostID, number: offer.number),
                                                workload: offer.workload, id: job.id, error: error, usage: usage)
             return
         }
         let message = HostLinkRequest.nativeFinished(workload: offer.workload, slot: offer.number, id: job.id, error: error, usage: usage)
-        while host.management.manager == manager {
+        while host.management.coordinator == coordinator {
             let reply: HostLinkReply
             do { reply = try await send(message) }
             catch {
@@ -656,7 +656,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
     private var lastEnvironment: RunnerEnvironment.Detection?
     private var scanned = false
     private var reported: NativeReport?
-    private var reportedManager: HostPairing?
+    private var reportedCoordinator: HostPairing?
     private var nextReport = ContinuousClock.now
     private var reporting: Task<Void, Never>?
     private var plan = NativePlan()
@@ -667,7 +667,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
     private let poolMenuItem = NSMenuItem(title: "Checking execution pool…", action: nil, keyEquivalent: "")
     private var windowController: NSWindowController?
     private var statusObservation: PortableObservationTracking.Token?
-    private let dashboardPairing: PairedMacs
+    private let clientPairing: PairedMacs
     private var monitoring: Task<Void, Never>?
     private var virtualMachines: Task<Void, Never>?
     private var vmShutdown: AsyncStream<Void>?
@@ -713,8 +713,8 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
         githubTimeline = settings.operations.timeline
         self.settings = settings
         if let authorization { settings.github.probe = (authorization, transport) }
-        dashboardPairing = PairedMacs(dashboardOf: installation)
-        settings.management.attachDashboard(dashboardPairing)
+        clientPairing = PairedMacs(clientOf: installation)
+        settings.management.attachClient(clientPairing)
         super.init()
         // Recover unfinished submissions as soon as this process holds the installation lock.
         _ = settings.operations.history
@@ -734,7 +734,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
     deinit { close(lockDescriptor) }
 
     func applicationWillFinishLaunching(_ notification: Notification) {
-        RunNotifications.install(for: dashboardPairing)
+        RunNotifications.install(for: clientPairing)
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -747,7 +747,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
         jobListeners = Task {
             await settings.github.listenForJobs(timeline: githubTimeline)
         }
-        dashboardPairing.dashboardJobs.notifications?.didFinishLaunching { [weak self] in self?.openRun($0) }
+        clientPairing.clientJobs.notifications?.didFinishLaunching { [weak self] in self?.openRun($0) }
         #if arch(arm64)
         if #available(macOS 27, *) {
             let (completion, finished) = AsyncStream<Void>.makeStream()
@@ -759,7 +759,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
         }
         #endif
         DistributedNotificationCenter.default().addObserver(
-            self, selector: #selector(dashboardHostChanged(_:)), name: HostControl.dashboardHostChangedNotification,
+            self, selector: #selector(clientHostChanged(_:)), name: HostControl.clientHostChangedNotification,
             object: nil
         )
         settings.hostState = .preparingStorage
@@ -909,7 +909,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
 
     private func installStatusItem() {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-        if let button = item.button { statusObservation = dashboardPairing.observeStatusButton(button) }
+        if let button = item.button { statusObservation = clientPairing.observeStatusButton(button) }
         let menu = NSMenu()
         menu.delegate = self
         item.menu = menu
@@ -919,9 +919,9 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
         menu.addItem(poolMenuItem)
-        dashboardPairing.runMenu.addItems(to: menu, target: self, action: #selector(showMenuRun(_:)))
+        clientPairing.runMenu.addItems(to: menu, target: self, action: #selector(showMenuRun(_:)))
         menu.addItem(.separator())
-        dashboardPairing.dashboardJobs.notifications?.addMenu(to: menu)
+        clientPairing.clientJobs.notifications?.addMenu(to: menu)
         menu.addItem(withTitle: "Open XcodeHomeRunner…", action: #selector(openWindow(_:)), keyEquivalent: "").target = self
         menu.addItem(.separator())
         menu.addItem(hostQuitCommand())
@@ -937,14 +937,14 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
 
     @objc private func openWindow(_ sender: Any?) { showWindow() }
 
-    private func showWindow(_ select: ((DashboardSplitViewController) -> Void)? = nil) {
+    private func showWindow(_ select: ((ClientSplitViewController) -> Void)? = nil) {
         if windowController == nil {
-            dashboardPairing.reload()
-            dashboardPairing.start()
-            let model = DashboardWindowModel(pairing: dashboardPairing, service: settings)
-            windowController = makePaneWindowController(content: DashboardSplitViewController(model: model), autosaveName: model.autosaveName)
+            clientPairing.reload()
+            clientPairing.start()
+            let model = ClientWindowModel(pairing: clientPairing, service: settings)
+            windowController = makePaneWindowController(content: ClientSplitViewController(model: model), autosaveName: model.autosaveName)
         }
-        if let content = windowController?.contentViewController as? DashboardSplitViewController { select?(content) }
+        if let content = windowController?.contentViewController as? ClientSplitViewController { select?(content) }
         NSApplication.shared.activate()
         windowController?.showWindow(nil)
     }
@@ -957,8 +957,8 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
         showWindow { $0.openRun(id) }
     }
 
-    @objc private func dashboardHostChanged(_ notification: Notification) {
-        dashboardPairing.reload()
+    @objc private func clientHostChanged(_ notification: Notification) {
+        clientPairing.reload()
         updatePoolMenuItem()
     }
 
@@ -972,7 +972,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         if stopped { return .terminateNow }
         if quitRequested, !stopping, let message = settings.quitConsequence(
-            githubJobs: slots.values.flatMap(\.values).count { $0.selected != nil }, dashboardJobs: dashboardPairing.dashboardJobs
+            githubJobs: slots.values.flatMap(\.values).count { $0.selected != nil }, clientJobs: clientPairing.clientJobs
         ) {
             quitRequested = false
             guard sender.confirmQuit(message: message) else { return .terminateCancel }
@@ -1010,7 +1010,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
                         for await _ in completion {}
                     }
                 } catch {
-                    // Leave the registration records intact for the next launch if the manager is unreachable.
+                    // Leave the registration records intact for the next launch if the coordinator is unreachable.
                     print("VM cleanup did not finish before the service stopped.")
                 }
             }
@@ -1020,7 +1020,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
             await settings.management.shutDown()
             await settings.managedMacsRelay.shutDown()
             await stopManagedMacs
-            await dashboardPairing.shutDown()
+            await clientPairing.shutDown()
             if let completion = storageTask?.completion {
                 do {
                     try await HostLink.within(.seconds(5)) {
@@ -1165,7 +1165,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
                 let id = folder.registration.repositoryID
                 problem = plan.errors[folder.workload]?[id] ?? connectionProblem ?? problem
                 if plan.listening[folder.workload]?.contains(id) == true { state = .listening }
-            } else if settings.management.manager != nil { problem = problem ?? "Waiting for GitHub runner configuration." }
+            } else if settings.management.coordinator != nil { problem = problem ?? "Waiting for GitHub runner configuration." }
             if !running && problem != nil { state = .failed }
             var row = RunnerSettingsRow.read(runner, state: state, problem: problem)
             row.jobName = folder?.registration.name
@@ -1175,18 +1175,18 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
         }
     }
 
-    private func report(_ report: NativeReport, to manager: HostPairing?) async {
+    private func report(_ report: NativeReport, to coordinator: HostPairing?) async {
         defer { reporting = nil }
         do {
-            if let manager {
-                let reply = try await manager.sendToManager(.nativeReport(report))
+            if let coordinator {
+                let reply = try await coordinator.sendToCoordinator(.nativeReport(report))
                 if case .refused(let reason) = reply { throw HostSettingsError(reason) }
                 guard case .nativePlan(let response) = reply else { throw HostLinkError.unexpectedReply }
                 plan = response
             } else {
                 plan = try await settings.github.nativePlan(report, from: settings.management.hostID)
             }
-            reportedManager = manager
+            reportedCoordinator = coordinator
             reported = report
             connectionProblem = nil
             nextReport = .now.advanced(by: PairedMacs.settingsInterval)
@@ -1199,16 +1199,16 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
 
     private func updateOffers() {
         guard !stopping, !Task.isCancelled else { return }
-        let manager = settings.management.manager
+        let coordinator = settings.management.coordinator
         let report = NativeReport(service: nativeService, folders: folders.values)
         guard settings.runnerScanError == nil, settings.poolError == nil, scanned else {
             withdrawOffers()
             return
         }
         // A slow status reply must not delay withdrawal when a direct submission claims a slot.
-        let changed = manager != reportedManager || report != reported
+        let changed = coordinator != reportedCoordinator || report != reported
         if reporting == nil && (changed || .now >= nextReport) {
-            reporting = Task { await self.report(report, to: manager) }
+            reporting = Task { await self.report(report, to: coordinator) }
         }
         guard !changed, !settings.isPaused, connectionProblem == nil else {
             withdrawOffers()
@@ -1229,7 +1229,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
                 if let previous {
                     if previous.folders != candidates { previous.task?.cancel() }
                 } else if !candidates.isEmpty {
-                    let slot = NativeRunnerSlot(service: nativeService, workload: kind, number: number, manager: manager, folders: candidates)
+                    let slot = NativeRunnerSlot(service: nativeService, workload: kind, number: number, coordinator: coordinator, folders: candidates)
                     slots[kind, default: [:]][number] = slot
                     slot.task = Task {
                         defer { slots[kind]?[number] = nil }
@@ -1275,8 +1275,8 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
         let trace = GitHubJobTimeline.Context(timeline: githubTimeline, repositoryID: job.repositoryID,
                                              workload: folder.workload, listener: .init(name: name))
         let audit = RunnerAudit(job: job, slot: slot.offer.number, workload: folder.workload.rawValue,
-                                manager: slot.manager?.id, installation: installation, settings: settings)
-        let location = slot.manager?.id ?? settings.management.hostID
+                                coordinator: slot.coordinator?.id, installation: installation, settings: settings)
+        let location = slot.coordinator?.id ?? settings.management.hostID
         @MainActor func record(_ event: GitHubJobTimeline.Event, _ outcome: GitHubJobTimeline.Outcome? = nil) {
             trace.record(event) {
                 $0.dispatchID = job.id
@@ -1310,7 +1310,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
                     Task { await session.finish() }
                 }
                 let signing = try? NativeSigningSocket()
-                async let _: Void = signing?.serve(job: job, manager: slot.manager, settings: self.settings) ?? ()
+                async let _: Void = signing?.serve(job: job, coordinator: slot.coordinator, settings: self.settings) ?? ()
                 try await self.launchJob(runtime, name: directory.name, configuration: job.jit, jobStorage: slot.jobStorage,
                                          slot: descriptor, cache: service, signing: signing?.path, pinnedDeveloperDirectory: pinned,
                                          measurements: measurements, repository: job.repositoryID,
@@ -1327,8 +1327,8 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
         audit.cleanedUp()
         do {
             try await slot.finish(job, error: failure?.message, usage: measurements?.usage(), on: settings) { request in
-                guard let manager = slot.manager else { throw HostLinkError.unexpectedReply }
-                return try await manager.sendToManager(request, timeout: PairedMacs.changeTimeout)
+                guard let coordinator = slot.coordinator else { throw HostLinkError.unexpectedReply }
+                return try await coordinator.sendToCoordinator(request, timeout: PairedMacs.changeTimeout)
             }
         } catch {
             if !Task.isCancelled {
@@ -1425,7 +1425,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
     }
 
     /// The official run script keeps its self-updates here. JIT credentials must never replace the registration
-    /// that the manager uses to identify this work directory.
+    /// that the coordinator uses to identify this work directory.
     @concurrent private static func jobRuntime(in directory: URL, pinsXcode: Bool, installation: HostInstallation, jobBin: String?) async throws -> URL {
         let files = FileManager.default
         let runtime = directory.appending(path: ".xcode-home-runner-job")

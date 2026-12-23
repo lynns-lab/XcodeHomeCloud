@@ -1,17 +1,18 @@
 import Foundation
 import Observation
 
-/// Pairs a manager with a runner or a dashboard with a manager.
+/// Pairs a coordinator with a runner or a paired Mac with a coordinator.
 @MainActor @Observable
 final class AddMacModel {
     private let macs: any MacList
     /// Called when the sheet is done, with the Mac that it paired with unless the person cancelled.
     @ObservationIgnored var onFinish: (@MainActor (ListedMac?) -> Void)?
+    var access = MacAccess.developer
     private var chosenMac: WaitingMac.ID?
     /// The Mac selected in this sheet, until the pairing ends.
     private(set) var connectingMac: WaitingMac?
     private(set) var errorMessage: String?
-    // A manager can accept the code before its reply reaches the dashboard. Keep the
+    // A coordinator can accept the code before its reply reaches the paired Mac. Keep the
     // prompt closed even if the local service already reports that it is managed.
     private(set) var isConfirming = false
     private var confirmationError: String?
@@ -31,7 +32,7 @@ final class AddMacModel {
     /// What the Mac that pairs does with the Mac that it pairs with.
     var role: PairingRole { macs.role }
 
-    // A dashboard or command can be pairing through the same manager.
+    // A client or command can be pairing through the same coordinator.
     var codeConfirmation: PairedMacs.CodeConfirmation? { connectingMac == nil ? nil : macs.codeConfirmation }
 
     var isPairingThisMac: Bool {
@@ -87,7 +88,7 @@ final class AddMacModel {
                 confirmationError = nil
             }
             do {
-                let paired = try await macs.pair(with: mac.id)
+                let paired = try await macs.pair(with: mac.id, access: access)
                 onFinish?(paired)
             } catch is CancellationError {
             } catch {
@@ -102,7 +103,7 @@ final class AddMacModel {
         return true
     }
 
-    /// The service on this Mac checks the manager's code before the dashboard confirms it.
+    /// The service on this Mac checks the coordinator's code before the paired Mac confirms it.
     func pairThisMac() {
         guard !isConfirming, isPairingThisMac, let thisMac, let confirmation = codeConfirmation, !confirmation.isConfirmed else { return }
         confirm(confirmation, locally: thisMac)
@@ -131,8 +132,8 @@ final class AddMacModel {
             do { try await macs.confirmCode() }
             catch {
                 if codeConfirmation == confirmation {
-                    // Keep polling the manager for this attempt. Only resend the confirmation
-                    // if the user asks and the manager still hasn't acknowledged it.
+                    // Keep polling the coordinator for this attempt. Only resend the confirmation
+                    // if the user asks and the coordinator still hasn't acknowledged it.
                     confirmationError = PairedMacSettings.changeFailure(error, on: macs.pairedWith.subject)
                 }
             }

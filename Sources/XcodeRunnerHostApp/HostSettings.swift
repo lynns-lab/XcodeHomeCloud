@@ -276,6 +276,8 @@ extension HostSettingsReport {
 
 /// What a Mac sends the Macs paired with it about its status and settings.
 struct HostSettingsReport: Codable, Equatable, Sendable {
+    var accessReport: AccessReport?
+    var access: MacAccess? { accessReport?.access }
     /// Missing on builds without embedded provenance.
     let buildProvenance: BuildProvenance?
     let runnerSlots: RunnerSlots
@@ -573,15 +575,15 @@ final class HostSettingsModel {
     let installation: HostInstallation
     let pool: HostExecutionPool
     let github: GitHubHostSettings
-    /// This Mac's pairings with its manager and the dashboards that show it.
+    /// This Mac's pairings with its coordinator and the paired Macs that show it.
     let management: HostManagement
     /// The managed runners.
     let managedMacs: PairedMacs
-    /// Answers a dashboard's requests about the managed runners.
+    /// Answers a paired Mac's requests about the managed runners.
     let managedMacsRelay = ManagedMacsRelay()
     let simulatorRuntimes = SimulatorRuntimeManager()
     private let listInstalledXcodes: @Sendable () -> [InstalledXcode]
-    /// Runs the builds and tests that dashboards send to this Mac.
+    /// Runs the builds and tests that clients send to this Mac.
     let operations: RemoteOperations
     @ObservationIgnored lazy var audit = AuditLog(root: installation.hostRoot)
     @ObservationIgnored var auditReports: [UUID: AuditReportState] = [:]
@@ -589,9 +591,9 @@ final class HostSettingsModel {
     @ObservationIgnored var auditDeliveryError = false
     @ObservationIgnored lazy var sharedCompilerCache = SharedCompilerCache(settings: self)
     let beginActivity: RunActivity.Begin
-    // Only the manager records the run in history. The submission ID survives forwarding back to this Mac.
-    var runsFromManager: [UUID: HostRun] = [:]
-    var archivesFromManager = 0
+    // Only the coordinator records the run in history. The submission ID survives forwarding back to this Mac.
+    var runsFromCoordinator: [UUID: HostRun] = [:]
+    var archivesFromCoordinator = 0
     let repositoryStore: (Int) -> any SecretStore
     @ObservationIgnored var signingRequests = 0
     @ObservationIgnored lazy var releaseKeys = ReleaseKeychain(store: KeychainSecretStore.releaseKeys(hostRoot: installation.hostRoot),
@@ -608,13 +610,13 @@ final class HostSettingsModel {
         return report
     }
 
-    func workFromManager(excluding submissions: [UUID] = []) -> InterruptedWork {
-        InterruptedWork(runs: runsFromManager.keys.count { !submissions.contains($0) }, archives: archivesFromManager)
+    func workFromCoordinator(excluding submissions: [UUID] = []) -> InterruptedWork {
+        InterruptedWork(runs: runsFromCoordinator.keys.count { !submissions.contains($0) }, archives: archivesFromCoordinator)
     }
 
-    func quitConsequence(githubJobs: Int, dashboardJobs: DashboardJobs) -> String? {
-        let submitted = Set(dashboardJobs.activeJobs.map(\.id))
-        var work = workFromManager(excluding: submitted.map(\.submission))
+    func quitConsequence(githubJobs: Int, clientJobs: ClientJobs) -> String? {
+        let submitted = Set(clientJobs.activeJobs.map(\.id))
+        var work = workFromCoordinator(excluding: submitted.map(\.submission))
         let report = activeRuns
         for run in report.runs where !submitted.contains(run.id) { work.include(run) }
         for run in report.distributions ?? [] { work.include(run) }
@@ -623,13 +625,13 @@ final class HostSettingsModel {
         work.githubJobs = githubJobs
         work.vmJobs = vmControls?.activeSlots.count ?? 0
         let relay = report.runs.contains { $0.runnerID != nil } ? " This includes work on managed runners." : ""
-        return Self.quitMessage(hosted: work.message().map { $0 + relay }, dashboard: dashboardJobs.quitConfirmation)
+        return Self.quitMessage(hosted: work.message().map { $0 + relay }, client: clientJobs.quitConfirmation)
     }
 
-    static func quitMessage(hosted: String?, dashboard: DashboardJobs.QuitConfirmation?) -> String? {
+    static func quitMessage(hosted: String?, client: ClientJobs.QuitConfirmation?) -> String? {
         let services = "Quitting stops runner services and public VMs on this Mac."
-        if let dashboard {
-            return [hosted, dashboard.runMessage, services].compactMap { $0 }.joined(separator: "\n\n")
+        if let client {
+            return [hosted, client.runMessage, services].compactMap { $0 }.joined(separator: "\n\n")
         }
         return hosted.map { $0 + " " + services }
     }
@@ -765,21 +767,21 @@ final class HostSettingsModel {
     }
 
     func optionsForJobs() throws -> HostJobOptions {
-        let options = try installation.parameters.read().options(managedBy: management.manager?.id)
+        let options = try installation.parameters.read().options(managedBy: management.coordinator?.id)
         jobOptions = options
         jobOptionsReadError = nil
         return options
     }
 
     func saveJobOptions(_ edits: HostJobOptions.Edits) throws {
-        guard management.manager == nil else { throw HostSettingsError("Edit job defaults on the manager.") }
+        guard management.coordinator == nil else { throw HostSettingsError("Edit job defaults on the coordinator.") }
         jobOptions = try installation.parameters.update(edits)
         jobOptionsReadError = nil
     }
 
-    func applyJobOptions(_ options: HostJobOptions, from manager: UUID) throws {
-        guard management.manager?.id == manager else { throw HostSettingsError("Only the manager can supply job defaults.") }
-        try installation.parameters.inherit(options, from: manager)
+    func applyJobOptions(_ options: HostJobOptions, from coordinator: UUID) throws {
+        guard management.coordinator?.id == coordinator else { throw HostSettingsError("Only the coordinator can supply job defaults.") }
+        try installation.parameters.inherit(options, from: coordinator)
         jobOptions = options
         jobOptionsReadError = nil
     }
@@ -795,7 +797,7 @@ final class HostSettingsModel {
 
     /// - Parameters:
     ///   - installedXcodes: Lists the Xcode apps on this Mac. Tests pass a list in place of Launch Services.
-    ///   - operationTool: The command-line tool that runs a dashboard's build or test. Tests pass a script in place
+    ///   - operationTool: The command-line tool that runs a paired Mac's build or test. Tests pass a script in place
     ///     of the app's `xcode-runner`.
     init(
         installation: HostInstallation, github: GitHubHostSettings? = nil,
@@ -822,14 +824,14 @@ final class HostSettingsModel {
         self.operations = RemoteOperations(installation: installation, tool: operationTool, runnerName: hostManagement.name,
                                            keepaliveTimeout: operationKeepaliveTimeout, beginActivity: beginActivity)
         self.github = github ?? GitHubHostSettings(detectEnvironment: { installation in
-            let owner = await hostManagement.manager?.id
+            let owner = await hostManagement.coordinator?.id
             let defaults = try installation.parameters.read().options(managedBy: owner)
             let environment = try await RunnerEnvironment.detect(installation, jobXcode: defaults.values(for: .environment)["DEVELOPER_DIR"])
             await MainActor.run { hostManagement.settings?.runnerEnvironment = environment }
             return environment
         }, installation: installation, pool: pool)
         self.managedMacs = managedMacs ?? PairedMacs(
-            store: KeychainSecretStore.managedMacs(hostRoot: installation.hostRoot), name: HostPane.macName, role: .manager
+            store: KeychainSecretStore.managedMacs(hostRoot: installation.hostRoot), name: HostPane.macName, role: .coordinator
         )
         refreshStorageSelection()
         refreshJobOptions()
@@ -1037,9 +1039,9 @@ final class HostSettingsModel {
         }
     }
 
-    /// A manager must remove its runners before another manager can take over its registrations.
+    /// A coordinator must remove its runners before another coordinator can take over its registrations.
     var canAllowManagement: Bool { managedMacs.macs.isEmpty }
-    var canAddMacs: Bool { management.manager == nil && management.pairingWindow?.role != .manager }
+    var canAddMacs: Bool { management.coordinator == nil && management.pairingWindow?.role != .coordinator }
 
     func trimSimulatorPool() async {
         do {
@@ -1360,6 +1362,9 @@ final class HostSettingsModel {
             case .restartStoppingVMs: try acceptRestart()
             }
             var report = HostSettingsReport(self)
+            if let requester, let pairing = management.client(requester) {
+                report.accessReport = management.accessReport(admin: management.isAdmin(pairing))
+            }
             if let field, let previous {
                 report.previousAuditValues = previous
                 if field != "jobDefaults" {
@@ -1373,8 +1378,8 @@ final class HostSettingsModel {
         }
     }
 
-    /// Applies a paired Mac's changes. Runners for a changed limit are registered afterwards: by the manager, or
-    /// by this Mac after a dashboard's change.
+    /// Applies a paired Mac's changes. Runners for a changed limit are registered afterwards: by the coordinator, or
+    /// by this Mac after a paired Mac's change.
     private func applyPairedMacChanges(_ changes: HostExecutionPool.ConfigurationUpdate) async throws(HostSettingsError) {
         guard canApplyPoolConfiguration else {
             throw HostSettingsError("\(HostPane.macName) cannot apply these settings now. Try again in a moment.")
@@ -1407,7 +1412,7 @@ final class HostSettingsModel {
     /// gone. The change is saved by then, so none of this depends on the reply arriving.
     ///
     /// - Parameter registersRunners: Whether this Mac registers its runners for a changed job limit or changed
-    ///   labels, as it does after its own change. A manager registers them itself.
+    ///   labels, as it does after its own change. A coordinator registers them itself.
     func finish(_ request: HostSettingsRequest, answeredWith answer: HostLinkReply, registersRunners: Bool) async {
         guard case .settings = answer else { return }
         let registrationsChanged = switch request {

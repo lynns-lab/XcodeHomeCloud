@@ -2,7 +2,7 @@ import Foundation
 import XcodeRunnerHostProtocol
 import XcodeRunnerKit
 
-/// Defaults for xcodebuild jobs on the manager and its runners.
+/// Defaults for xcodebuild jobs on the coordinator and its runners.
 package struct HostJobOptions: Codable, Equatable, Sendable {
     package struct Entry: Codable, Equatable, Identifiable, Sendable {
         package let id: UUID

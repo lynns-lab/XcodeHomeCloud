@@ -86,13 +86,14 @@ struct RepositoryEnvironmentView: View {
             case .entries:
                 if let entries = environment.entries {
                     RepositoryEntriesView(model: model, data: entries)
+                        .disabled(!environment.actions && !model.coordinator.canAdminister)
                         .id(ObjectIdentifier(entries))
                         .safeAreaBar(edge: .top, alignment: .leading) {
                             RepositoryReleaseKeys(model: model, repository: repository)
                         }
                         .safeAreaBar(edge: .bottom, alignment: .leading) {
                             if !environment.actions {
-                                Text("Saved in the Keychain on \(model.manager.mac.object).")
+                                Text("Saved in the Keychain on \(model.coordinator.mac.object).")
                                     .foregroundStyle(.secondary).padding()
                             }
                         }
@@ -121,6 +122,7 @@ struct RepositoryEnvironmentView: View {
                             }
                         }
                         Button("Add Key…") { model.keychain.editor = ReleaseKeyEditorDraft() }
+                            .disabled(!model.keychain.canEdit)
                     }
                     if let issue = model.keychain.issue { ErrorText(issue) }
                 }.formStyle(.grouped)
@@ -172,7 +174,7 @@ final class RepositoryEntriesModel {
         do {
             let list: [RepositoryEntry]
             if let github { list = try await github.list(kind) }
-            else { list = try await model.manager.repositoryEntries(.init(repository: repository, kind: kind, action: .list)) }
+            else { list = try await model.coordinator.repositoryEntries(.init(repository: repository, kind: kind, action: .list)) }
             try Task.checkCancellation()
             entries = list
             loaded = true
@@ -196,13 +198,13 @@ final class RepositoryEntriesModel {
         defer { saving = false }
         await read.stopAndWait()
         if let github {
-            let manager = model.manager
+            let coordinator = model.coordinator
             let operation = UUID()
             var auditWarning: String?
             func report(_ name: String, _ outcome: String) async {
                 guard let details = action.audit(kind: kind, store: "githubActions", environment: github.environment) else { return }
                 do {
-                    try await manager.reportActionsEdit(.init(operation: operation, name: name, outcome: outcome,
+                    try await coordinator.reportActionsEdit(.init(operation: operation, name: name, outcome: outcome,
                                                                source: .app, details: details, repository: String(repository.id)))
                 } catch { auditWarning = "Could not record the GitHub Actions change." }
             }
@@ -217,7 +219,7 @@ final class RepositoryEntriesModel {
             if error != nil { await report("secrets.refresh", "failed") }
             if let auditWarning { error = (error ?? "Saved.") + " " + auditWarning }
         } else {
-            entries = try await model.manager.repositoryEntries(.init(repository: repository, kind: kind, action: action))
+            entries = try await model.coordinator.repositoryEntries(.init(repository: repository, kind: kind, action: action))
             loaded = true
             selection = nil
             error = nil
@@ -231,7 +233,7 @@ private struct RepositoryEntriesView: View {
     private var repository: GitHubRepository { data.repository }
     private var kind: RepositoryKeyKind { data.kind }
     private var destination: String {
-        if data.github == nil { return "XcodeHomeRunner · " + model.manager.mac.object }
+        if data.github == nil { return "XcodeHomeRunner · " + model.coordinator.mac.object }
         return "GitHub Actions · " + (data.scope.map { "Environment · " + $0 } ?? "Repository")
     }
 
@@ -345,8 +347,8 @@ final class SigningModel: Identifiable {
     init(_ model: OverviewModel) {
         read.start { [weak self] in
             do {
-                guard model.localManager == nil else { return }
-                let report = try await model.manager.distribution(.list)
+                guard model.localCoordinator == nil else { return }
+                let report = try await model.coordinator.distribution(.list)
                 try Task.checkCancellation()
                 self?.remote = report
                 self?.error = nil
@@ -362,13 +364,13 @@ private struct RepositorySigningView: View {
     var body: some View {
         VStack(alignment: .leading) {
             if let error = signing.error { ErrorText(error) }
-            else if model.localManager != nil || signing.remote != nil {
-                SigningView(repository: repository, settings: model.localManager,
-                            remote: signing.remote?.environments.first { $0.id == repository.id }, manager: model.manager) { request in
-                    signing.remote = try await model.manager.distribution(request)
+            else if model.localCoordinator != nil || signing.remote != nil {
+                SigningView(repository: repository, settings: model.localCoordinator,
+                            remote: signing.remote?.environments.first { $0.id == repository.id }, coordinator: model.coordinator) { request in
+                    signing.remote = try await model.coordinator.distribution(request)
                 }
             }
         }
-        .onDisappear { Task { await model.keychain.refresh(model.manager) } }
+        .onDisappear { Task { await model.keychain.refresh(model.coordinator) } }
     }
 }

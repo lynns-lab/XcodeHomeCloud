@@ -228,28 +228,28 @@ wait "$PID"
     return directory
 
 
-# Without --host or an installed service, the app opens as a dashboard and creates no service files.
-with tempfile.TemporaryDirectory(prefix='Dashboard test ') as temporary:
+# Without --host or an installed service, the app opens as a paired Mac and creates no service files.
+with tempfile.TemporaryDirectory(prefix='Client test ') as temporary:
     home = Path(temporary)/'home'
     home.mkdir()
-    with (Path(temporary)/'dashboard.log').open('wb') as log:
+    with (Path(temporary)/'client.log').open('wb') as log:
         # The smoke-test app must not become a login item in the CI account.
         watched = HostOutput([executable, '--home-directory', str(home), '-didSetUpDashboardLoginItem', 'YES'], log)
         try:
-            wait_for(lambda: watched.contains('Dashboard started.'), 'The app did not open as a dashboard')
-            assert not any(home.iterdir()), f'The dashboard created service files: {sorted(home.rglob("*"))}'
+            wait_for(lambda: watched.contains('Client started.'), 'The app did not open as a paired Mac')
+            assert not any(home.iterdir()), f'The paired Mac created service files: {sorted(home.rglob("*"))}'
         finally:
             watched.process.kill()
             watched.process.wait()
             watched.close()
-    # The bundled CLI passes the run to the app, which has no paired manager.
-    dashboard_env = {key: value for key, value in os.environ.items()
+    # The bundled CLI passes the run to the app, which has no paired coordinator.
+    client_env = {key: value for key, value in os.environ.items()
                      if key not in ('GITHUB_ACTIONS', 'XCODE_RUNNER_HOST_ROOT', 'XCODE_RUNNER_HOST_STORAGE_DIRECTORY')}
     sent = subprocess.run(
         [str(app/'Contents/Helpers/xcode-runner'), 'build', '--package', '.', '--scheme', 'Probe'],
-        env={**dashboard_env, 'HOME': str(home)}, cwd=temporary, capture_output=True, text=True)
+        env={**client_env, 'HOME': str(home)}, cwd=temporary, capture_output=True, text=True)
     assert sent.returncode == 1 and sent.stderr.startswith('Error: '), f'The app did not take the operation: {sent}'
-    assert not (Path(temporary)/'XcodeRunnerOutput').exists(), 'The CLI ran the build on the dashboard'
+    assert not (Path(temporary)/'XcodeRunnerOutput').exists(), 'The CLI ran the build on the paired Mac'
     assert not any(home.iterdir()), f'A remote submission created service files: {sorted(home.rglob("*"))}'
 
 
@@ -511,7 +511,7 @@ printf 'Fixture build selected %s\\n' "$DEVELOPER_DIR"''',
                 stop_host(watched.process, runners)
                 watched.close()
 
-# One direct build fills the pool. A disconnected manager must not stop an accepted job.
+# One direct build fills the pool. A disconnected coordinator must not stop an accepted job.
 with tempfile.TemporaryDirectory(prefix='RunnerHost admission ') as temporary:
     root = Path(temporary)
     home = root/'home'
@@ -584,7 +584,7 @@ with tempfile.TemporaryDirectory(prefix='RunnerHost admission ') as temporary:
                     return False
             wait_for(reclaim_slot, 'The completed GitHub job kept the slot')
             second_id = json.loads((second/'.runner').read_text())['agentId']
-            wait_for(lambda:(home/f'denied-{second_id}').exists(), 'The disconnected manager still authorized a new runner')
+            wait_for(lambda:(home/f'denied-{second_id}').exists(), 'The disconnected coordinator still authorized a new runner')
             assert not (second/'provisioned').exists()
             (home/'disconnected').unlink()
             fcntl.flock(slot, fcntl.LOCK_UN)
@@ -886,4 +886,4 @@ with tempfile.TemporaryDirectory(prefix='RunnerHost storage change ') as tempora
         finally:
             stop_host(host, runners)
 
-print('PASS: dashboard launch without service files, a remote submission handed to the app, pausing and resuming runner services around a job, runner lifecycle, hidden runner discovery, removal of runners unregistered from GitHub, prompt shutdown while storage is locked, recovery when unavailable storage returns, pool-lock independence, storage snapshot, next-launch migration, retained source and credentials, visible failure without listeners, and recovery with another storage folder')
+print('PASS: client launch without service files, a remote submission handed to the app, pausing and resuming runner services around a job, runner lifecycle, hidden runner discovery, removal of runners unregistered from GitHub, prompt shutdown while storage is locked, recovery when unavailable storage returns, pool-lock independence, storage snapshot, next-launch migration, retained source and credentials, visible failure without listeners, and recovery with another storage folder')

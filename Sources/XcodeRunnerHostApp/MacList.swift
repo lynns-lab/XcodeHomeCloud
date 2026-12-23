@@ -30,12 +30,12 @@ struct MacReference {
     var possessive: String { name.map { $0 + "'s" } ?? "this Mac's" }
 }
 
-/// Lists paired Macs and the runners a dashboard reaches through its manager.
+/// Lists paired Macs and the runners a paired Mac reaches through its coordinator.
 @MainActor
 protocol MacList: AnyObject, Observable {
     /// What the Mac that is paired with these Macs does with them.
     var role: PairingRole { get }
-    /// The Mac that is paired with these Macs: this Mac, or the manager that a dashboard reaches them through.
+    /// The Mac that is paired with these Macs: this Mac, or the coordinator that a paired Mac reaches them through.
     var pairedWith: MacReference { get }
     var relayIsOnline: Bool { get }
     var listedMacs: [ListedMac] { get }
@@ -77,7 +77,7 @@ protocol MacList: AnyObject, Observable {
     func stopDiscoveringPairableMacs()
     /// Pairs with a waiting Mac. The pairing finishes after the person confirms `codeConfirmation` with
     /// `confirmCode()` and allows the pairing on the Mac.
-    func pair(with id: WaitingMac.ID) async throws -> ListedMac
+    func pair(with id: WaitingMac.ID, access: MacAccess) async throws -> ListedMac
     func confirmCode() async throws
 }
 

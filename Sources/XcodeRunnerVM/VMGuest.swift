@@ -157,7 +157,7 @@ package enum VMGuest {
             let job = try await wire.receive(VMTask.self, timeout: nil)
             switch job {
             case .sealCache:
-                // Also warm Xcode's built-in backend for workflows with no manager connection.
+                // Also warm Xcode's built-in backend for workflows with no coordinator connection.
                 _ = try build(changed: false, socket: nil)
                 try execute("/usr/sbin/diskutil", ["unmount", cache.path])
                 try await wire.send(VMReport(usage: warm))
@@ -303,7 +303,7 @@ package enum VMGuest {
     }
 
     private static func probeCache(changed: Bool) async throws -> CompilationCacheUsage {
-        // The verified seed must hit the same local backend as a real job, with no help from the manager.
+        // The verified seed must hit the same local backend as a real job, with no help from the coordinator.
         let local: CompilerService
         do {
             local = try await CompilerService.start(root: cache.appending(component: "CAS")) { _ in nil }

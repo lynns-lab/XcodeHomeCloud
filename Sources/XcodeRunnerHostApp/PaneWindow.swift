@@ -78,10 +78,10 @@ final class WindowPanes {
     let environments: OverviewModel
     let general: OverviewModel
     let mac: MacPaneModel
-    let manager: ManagerSource
+    let coordinator: CoordinatorSource
     var localRunner: UUID?
     private let localPane: MacPaneModel?
-    private let selectPage: @MainActor (DashboardPage) -> Void
+    private let selectPage: @MainActor (ClientPage) -> Void
     @ObservationIgnored private var repositories: [RepositoryScope: OverviewModel] = [:]
     @ObservationIgnored private var runners: [UUID: MacPaneModel] = [:]
     @ObservationIgnored private var activity: MacPaneModel?
@@ -97,7 +97,7 @@ final class WindowPanes {
     /// A slot sample omits storage warnings, configuration and connection status.
     /// A slow background read must not set the pace of the selected runner.
     func startRotation() {
-        let managed = manager.managedMacs
+        let managed = coordinator.managedMacs
         rotation.poll { [weak self] in
             guard let self else { return }
             let others = managed.listedMacs.filter {
@@ -127,34 +127,34 @@ final class WindowPanes {
         await read.value
     }
 
-    init(manager: ManagerSource, localPane: MacPaneModel?, localRunner: UUID?,
-         select: @escaping @MainActor (DashboardPage) -> Void) {
-        self.manager = manager
+    init(coordinator: CoordinatorSource, localPane: MacPaneModel?, localRunner: UUID?,
+         select: @escaping @MainActor (ClientPage) -> Void) {
+        self.coordinator = coordinator
         self.localRunner = localRunner
         self.localPane = localPane
         selectPage = select
-        mac = manager.macPane(local: localPane) { select(.runs) }
-        general = OverviewModel(manager: manager, pane: .general)
-        environments = OverviewModel(manager: manager, pane: .environments)
+        mac = coordinator.macPane(local: localPane) { select(.runs) }
+        general = OverviewModel(coordinator: coordinator, pane: .general)
+        environments = OverviewModel(coordinator: coordinator, pane: .environments)
     }
 
-    func contains(_ page: DashboardPage) -> Bool {
+    func contains(_ page: ClientPage) -> Bool {
         switch page {
-        case .settings(.managedMac(let id)): manager.managedMacs.listedMacs.contains { $0.id == id }
-        case .settings(.repositories(.other)): manager.github?.hasOtherRepositories == true
+        case .settings(.managedMac(let id)): coordinator.managedMacs.listedMacs.contains { $0.id == id }
+        case .settings(.repositories(.other)): coordinator.github?.hasOtherRepositories == true
         default: true
         }
     }
 
     func repositories(_ scope: RepositoryScope) -> OverviewModel {
         if let model = repositories[scope] { return model }
-        let model = OverviewModel(manager: manager, pane: .repositories(scope))
+        let model = OverviewModel(coordinator: coordinator, pane: .repositories(scope))
         repositories[scope] = model
         return model
     }
 
     func updateRepositoryAccount() {
-        let login = manager.github?.accountLogin
+        let login = coordinator.github?.accountLogin
         guard login != repositoryLogin else { return }
         repositoryLogin = login
         for model in repositories.values {
@@ -167,7 +167,7 @@ final class WindowPanes {
         switch pane {
         case .repositories: needsRepositoryRefresh = true
         case .environments:
-            if case .shared = environments.selectedEnvironment { manager.localSettings?.refreshJobOptions() }
+            if case .shared = environments.selectedEnvironment { coordinator.localSettings?.refreshJobOptions() }
             environments.updateEnvironment(visible: true, refresh: true)
         default: break
         }
@@ -184,23 +184,23 @@ final class WindowPanes {
             needsRepositoryRefresh = true
         }
         // A save or registration can temporarily block a read. Keep one refresh pending.
-        guard needsRepositoryRefresh, !repositoryRead.isRunning, manager.connection == nil,
-              let github = manager.github, github.managerName == nil, github.canReloadRepositories,
-              !manager.isWaitingForGitHub else { return }
+        guard coordinator.canAdminister, needsRepositoryRefresh, !repositoryRead.isRunning, coordinator.connection == nil,
+              let github = coordinator.github, github.coordinatorName == nil, github.canReloadRepositories,
+              !coordinator.isWaitingForGitHub else { return }
         needsRepositoryRefresh = false
-        repositoryRead.start { [manager] in await manager.reloadRepositories() }
+        repositoryRead.start { [coordinator] in await coordinator.reloadRepositories() }
     }
 
     func runner(_ id: UUID) -> MacPaneModel {
         if id == localRunner, let localPane { return localPane }
         if let model = runners[id] { return model }
-        let model = manager.runnerPane(id, select: selectPage)
+        let model = coordinator.runnerPane(id, select: selectPage)
         runners[id] = model
         return model
     }
 
     func select(_ pane: HostPane?) {
-        let managed = manager.managedMacs
+        let managed = coordinator.managedMacs
         let ids = Set(managed.listedMacs.map(\.id))
         for id in reads.keys where !ids.contains(id) { reads.removeValue(forKey: id)?.cancel() }
         if case .managedMac(let id) = pane, id != localRunner, ids.contains(id), managed.settings(of: id)?.publicVM == nil {
@@ -296,20 +296,20 @@ struct StatusDetails: View {
 }
 
 private struct WindowStatus: View {
-    let model: DashboardWindowModel
+    let model: ClientWindowModel
 
     var body: some View {
         let pairing = model.noticePairing
         let removal = pairing.removalNotice
         let issues = model.issues
         VStack(alignment: .leading, spacing: 4) {
-            if removal == nil, let waiting = model.manager?.waitingForGroup, issues == [waiting] {
+            if removal == nil, let waiting = model.coordinator?.waitingForGroup, issues == [waiting] {
                 Text(waiting).lineLimit(3).foregroundStyle(.secondary).help(waiting)
             } else if let message = removal ?? issues.first {
                 HStack(spacing: 4) {
                     Image(systemName: "exclamationmark.triangle").foregroundStyle(.orange)
                     let title = if removal != nil { "Check disconnection" }
-                        else if model.connectionFailure != nil { "Manager unavailable" }
+                        else if model.connectionFailure != nil { "Coordinator unavailable" }
                         else { message }
                     StatusDetails(title: title, messages: [removal].compactMap { $0 } + issues)
                 }
@@ -381,11 +381,11 @@ final class PaneContainerViewController: NSViewController {
 /// A subclass makes the view controllers of its window's panes and pairs with Macs.
 @MainActor
 class PaneSplitViewController: NSSplitViewController, NSToolbarDelegate, NSMenuItemValidation {
-    let model: DashboardWindowModel
+    let model: ClientWindowModel
     private let detail = PaneContainerViewController()
     /// The pane that `detail` shows. Nothing is shown before the view loads.
-    private var shownPane: DashboardPane??
-    private var controllers: [DashboardPane: (detail: NSViewController, list: NSSplitViewItem?)] = [:]
+    private var shownPane: ClientPane??
+    private var controllers: [ClientPane: (detail: NSViewController, list: NSSplitViewItem?)] = [:]
     private var listItem: NSSplitViewItem?
     private let status = NSSplitViewItemAccessoryViewController()
     private lazy var showIssue: NSToolbarItem = {
@@ -409,7 +409,7 @@ class PaneSplitViewController: NSSplitViewController, NSToolbarDelegate, NSMenuI
     /// Drops the shown pane's edits. The toolbar shows it only while the pane has any.
     private let revertItem = NSToolbarItem(itemIdentifier: NSToolbarItem.Identifier("revert"))
 
-    init(model: DashboardWindowModel) {
+    init(model: ClientWindowModel) {
         self.model = model
         super.init(nibName: nil, bundle: nil)
         let sidebarItem = NSSplitViewItem(sidebarWithViewController: SidebarViewController(model: model))
@@ -558,7 +558,7 @@ class PaneSplitViewController: NSSplitViewController, NSToolbarDelegate, NSMenuI
     ///
     /// - Parameter paired: Called with the Mac after the sheet closed, unless the person cancelled.
     func presentAddMacSheet(for macs: any MacList, paired: @escaping @MainActor (ListedMac) -> Void) {
-        let model = AddMacModel(macs: macs, thisMac: macs.role == .manager ? self.model.login?.setup : nil)
+        let model = AddMacModel(macs: macs, thisMac: macs.role == .coordinator ? self.model.login?.setup : nil)
         let sheet = AddMacViewController(model: model)
         model.onFinish = { [weak self, weak sheet] mac in
             if let sheet { self?.dismiss(sheet) }

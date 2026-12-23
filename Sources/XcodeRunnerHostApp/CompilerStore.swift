@@ -7,7 +7,7 @@ import SQLite3
 import XcodeRunnerHostProtocol
 import XcodeRunnerHostSupport
 
-/// Scope is fixed by the manager before a job receives its cache socket.
+/// Scope is fixed by the coordinator before a job receives its cache socket.
 struct CompilerScope: Codable, Hashable, Sendable {
     let repository: Int
     let owner: Int

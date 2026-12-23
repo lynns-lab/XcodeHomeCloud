@@ -15,6 +15,13 @@ package struct KeyGrant: Codable, Equatable, Identifiable, Sendable {
         case secret = "GitHub Actions"
         case privateRun = "Private XcodeHomeRunner Runs"
 
+        package var requiresDefaultBranch: Bool {
+            switch self {
+            case .read, .upload, .export, .test: true
+            case .sign, .notarize, .privateRun, .secret: false
+            }
+        }
+
         package var workflow: String {
             switch self {
             case .read: "testflight-read"
@@ -161,7 +168,7 @@ extension ReleaseKeychain {
     }
 
     func saveLocal(_ entries: [Entry]) throws {
-        guard let localStore else { throw HostSettingsError("Local Manager Keychain is unavailable.") }
+        guard let localStore else { throw HostSettingsError("Local Coordinator Keychain is unavailable.") }
         let data = try JSONEncoder().encode(entries)
         try localStore.write(data)
         generation = UUID()
@@ -203,7 +210,7 @@ extension ReleaseKeychain {
         }
         _ = try Self.selected(entry, in: existing + additions, signing: true)
         guard try distributionIdentities().contains(entry.fingerprint) else {
-            throw HostSettingsError("Install the matching Apple Distribution identity on the manager and retry.")
+            throw HostSettingsError("Install the matching Apple Distribution identity on the coordinator and retry.")
         }
         if !additions.isEmpty { try saveLocal(localKeys() + additions) }
         return entry
@@ -224,7 +231,7 @@ extension ReleaseKeychain {
     func cleanUpLegacyKey(_ id: Int, digest: Data, ledger file: URL, store: any SecretStore) throws {
         guard let bytes = try store.read() else { return }
         guard Data(SHA256.hash(data: bytes)) == digest else {
-            throw HostSettingsError("A different legacy key is present. Stop the older manager and review this repository.")
+            throw HostSettingsError("A different legacy key is present. Stop the older coordinator and review this repository.")
         }
         let persisted = try JSONDecoder().decode(DistributionLedger.self, from: Data(contentsOf: file))
         let old = try JSONDecoder().decode(StoreCredentials.self, from: bytes)
@@ -280,6 +287,19 @@ extension ReleaseKeychain {
         return value
     }
 
+    // Both entry writes and private-run grants check the other store on this actor before writing.
+    package func repositoryEntries(_ request: RepositoryEnvironmentRequest, in environment: RepositoryEnvironment) throws -> [RepositoryEntry] {
+        if case .set(let name, _, _) = request.action {
+            let key = try RepositoryEnvironmentRequest.executionName(name)
+            if try localKeys().contains(where: { entry in
+                entry.key.permissions.contains { $0.repository.id == request.repository.id && $0.operation == .privateRun && $0.alias == key }
+            }) {
+                throw HostSettingsError("\(key) is a shared secret for private runs. Choose another name or revoke its permission.")
+            }
+        }
+        return try environment.entries(of: request.kind, applying: request.action)
+    }
+
     package func addingSecrets(to values: RepositoryValues, for repository: GitHubRepository) throws -> RepositoryValues {
         var result = values
         guard repository.allowsNativeRunner else { return result }
@@ -287,7 +307,7 @@ extension ReleaseKeychain {
             for grant in entry.key.permissions where grant.repository == repository && grant.operation == .privateRun {
                 guard let name = grant.alias, let bytes = entry.privateKey, let value = String(data: bytes, encoding: .utf8),
                       result.secrets[name] == nil, result.variables[name] == nil else {
-                    throw HostSettingsError("Check for missing or duplicate shared secrets in Manager Keychain.")
+                    throw HostSettingsError("Check for missing or duplicate shared secrets in Coordinator Keychain.")
                 }
                 result.secrets[name] = value
             }

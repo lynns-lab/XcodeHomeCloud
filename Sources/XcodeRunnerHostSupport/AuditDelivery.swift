@@ -4,7 +4,10 @@ import Synchronization
 
 /// A report contains only the observation. Pairing credentials and the reporting Mac's identity stay off the wire.
 package struct AuditObservation: Sendable, Codable, Equatable {
-    package enum Source: String, Codable, Sendable { case cli, mcp, app, dashboard, service, system, runner, vm }
+    package enum Source: String, Codable, Sendable {
+        case cli, mcp, app, service, system, runner, vm
+        case client = "dashboard"
+    }
     package let id: UUID
     package let operation: UUID
     package let occurredAt: Date
@@ -46,7 +49,7 @@ package struct AuditDelivery: Sendable, Codable {
 }
 
 extension HostInstallation {
-    package var dashboardAuditQueue: AuditQueue { AuditQueue(hostRoot: hostRoot.appending(path: "DashboardAudit")) }
+    package var clientAuditQueue: AuditQueue { AuditQueue(hostRoot: hostRoot.appending(path: "DashboardAudit")) }
     package var auditQueue: AuditQueue { AuditQueue(hostRoot: hostRoot) }
 }
 

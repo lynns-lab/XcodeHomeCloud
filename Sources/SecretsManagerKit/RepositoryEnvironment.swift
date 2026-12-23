@@ -1,9 +1,8 @@
 import Foundation
 import XcodeRunnerHostProtocol
 
-/// The only copy at rest is on the manager. The dashboard receives names and nonsecret values.
-@MainActor
-package struct RepositoryEnvironment {
+/// The only copy at rest is on the coordinator. The paired Mac receives names and nonsecret values.
+package struct RepositoryEnvironment: Sendable {
     private let store: any SecretStore
 
     package init(store: any SecretStore) { self.store = store }

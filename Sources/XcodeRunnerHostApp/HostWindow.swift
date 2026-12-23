@@ -6,24 +6,24 @@ import XcodeRunnerHostProtocol
 
 /// A settings pane in either window.
 enum HostPane: Hashable {
-    /// GitHub, dashboards, and this Mac’s roles and pairings.
+    /// GitHub, clients, and this Mac’s roles and pairings.
     case general
     case environments
     case runners
     case repositories(RepositoryScope)
-    /// The displayed manager’s runner services and execution settings, listed under Runners.
+    /// The displayed coordinator’s runner services and execution settings, listed under Runners.
     case mac
     /// A managed runner, listed under Runners.
     case managedMac(HostPairing.ID)
 
-    @MainActor func title(in manager: ManagerSource) -> String {
+    @MainActor func title(in coordinator: CoordinatorSource) -> String {
         switch self {
         case .general: "General"
         case .environments: "Environments"
         case .runners: "All Runners"
         case .repositories(let scope): scope.title
-        case .mac: manager.name
-        case .managedMac(let id): manager.managedMacs.listedMacs.first { $0.id == id }?.name ?? "Runner"
+        case .mac: coordinator.name
+        case .managedMac(let id): coordinator.managedMacs.listedMacs.first { $0.id == id }?.name ?? "Runner"
         }
     }
 
@@ -43,19 +43,19 @@ enum HostPane: Hashable {
     static let macName = Host.current().localizedName ?? "This Mac"
 }
 
-extension ManagerSource {
+extension CoordinatorSource {
     var name: String { remoteHost?.name ?? HostPane.macName }
-    var managedBy: String? { localSettings?.management.manager?.name }
+    var managedBy: String? { localSettings?.management.coordinator?.name }
     var waitingForGroup: String? {
-        guard let management = localSettings?.management, let manager = management.manager,
+        guard let management = localSettings?.management, let coordinator = management.coordinator,
               management.grantedHost == nil else { return nil }
-        if let mismatch = management.versionMismatches[manager.id] {
-            return mismatch.explanation(of: manager.name, for: .thisMac)
+        if let mismatch = management.versionMismatches[coordinator.id] {
+            return mismatch.explanation(of: coordinator.name, for: .thisMac)
         }
-        return "The group will appear after \(manager.name) connects to this Mac."
+        return "The group will appear after \(coordinator.name) connects to this Mac."
     }
 
-    func receivedFromManager(_ run: HostRun) -> Bool { localSettings?.management.manager?.id == run.id.dashboard }
+    func receivedFromCoordinator(_ run: HostRun) -> Bool { localSettings?.management.coordinator?.id == run.id.client }
     var pairingID: HostPairing.ID? { remoteHost?.id }
 
     var remoteHost: PairedMac? {
@@ -75,7 +75,7 @@ extension ManagerSource {
         }
     }
 
-    /// The runner knows its group before discovery, even when the manager is offline at launch.
+    /// The runner knows its group before discovery, even when the coordinator is offline at launch.
     var awaitingFirstGroupReport: Bool {
         guard case .remote(let hosts, let host) = self, hosts.grantedHost?.hostID == host.hostID else { return false }
         return hosts.settings(of: host.id)?.report == nil
@@ -99,7 +99,7 @@ extension ManagerSource {
         }
     }
 
-    func runnerPane(_ id: UUID, select: @escaping @MainActor (DashboardPage) -> Void) -> MacPaneModel {
+    func runnerPane(_ id: UUID, select: @escaping @MainActor (ClientPage) -> Void) -> MacPaneModel {
         switch self {
         case .local(let settings):
             MacPaneModel(macs: settings.managedMacs, id: id, registrationsChanged: { await settings.github.synchronize() },
@@ -126,7 +126,7 @@ extension ManagerSource {
     var isCurrent: Bool {
         switch self {
         case .local: true
-        case .remote(let hosts, let host): hosts.dashboardDestination(host.id) == host
+        case .remote(let hosts, let host): hosts.clientDestination(host.id) == host
         }
     }
 
@@ -148,11 +148,11 @@ extension ManagerSource {
         switch self {
         case .local(let settings):
             var report = await settings.runReport()
-            let running = settings.runsFromManager.values.sorted { $0.requestedAt > $1.requestedAt }
+            let running = settings.runsFromCoordinator.values.sorted { $0.requestedAt > $1.requestedAt }
             report.runs.insert(contentsOf: running, at: 0)
             return report
         case .remote(let hosts, let host):
-            guard case .runs(let report) = try await hosts.dashboardReply(.runs, from: host) else {
+            guard case .runs(let report) = try await hosts.clientReply(.runs, from: host) else {
                 throw HostLinkError.unexpectedReply
             }
             return report
@@ -166,7 +166,7 @@ extension ManagerSource {
             if case .refused(let reason) = answer { throw HostSettingsError(reason) }
             return answer
         case .remote(let hosts, let host):
-            return try await hosts.dashboardReply(.actions(repository: repository, attempt: attempt), from: host)
+            return try await hosts.clientReply(.actions(repository: repository, attempt: attempt), from: host)
         }
     }
 
@@ -176,7 +176,7 @@ extension ManagerSource {
         case .local(let settings):
             answer = await settings.github.actionSummary(in: repository, attempt: attempt, refresh: refresh)
         case .remote(let hosts, let host):
-            answer = try await hosts.dashboardReply(.actionSummary(repository: repository, attempt: attempt, refresh: refresh), from: host)
+            answer = try await hosts.clientReply(.actionSummary(repository: repository, attempt: attempt, refresh: refresh), from: host)
         }
         guard case .actionSummary(let summary) = answer else { throw HostLinkError.unexpectedReply }
         return summary
@@ -189,7 +189,7 @@ extension ManagerSource {
         }
     }
 
-    func submit(_ plan: RunPlan, jobs: DashboardJobs) throws -> DashboardJob {
+    func submit(_ plan: RunPlan, jobs: ClientJobs) throws -> ClientJob {
         switch self {
         case .local(let settings): try jobs.submit(plan, on: settings)
         case .remote(_, let host): jobs.submit(plan, to: host)
@@ -219,7 +219,7 @@ extension ManagerSource {
     }
 
     var runnerPairing: (any MacList)? {
-        guard connection == nil, let github, github.managerName == nil, canAddManagedMac else { return nil }
+        guard connection == nil, let github, github.coordinatorName == nil, canAddManagedMac else { return nil }
         return managedMacs
     }
 }
@@ -248,10 +248,10 @@ extension ManagerSource {
 #Preview("Managed by Another Mac") {
     HostPreview.hostWindow(pane: .general, isSignedIn: true, pairing: .managed(by: "Mac mini"))
 }
-#Preview("Shown on Dashboards") {
+#Preview("Shown on Paired Macs") {
     HostPreview.hostWindow(pane: .general, isSignedIn: true, pairing: .shown(on: ["MacBook Pro", "Mac Studio"]))
 }
-#Preview("Dashboard Pairing Request") {
+#Preview("Client Pairing Request") {
     HostPreview.hostWindow(pane: .general, isSignedIn: true, pairing: .askedToShow(by: "MacBook Pro"))
 }
 #Preview("Managed Runner") {

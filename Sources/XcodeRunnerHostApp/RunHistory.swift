@@ -38,10 +38,10 @@ struct ActionCacheHistory: Sendable {
     }
 }
 
-/// Metadata that every paired dashboard can read. Command arguments, output and local paths stay on the submitting Mac.
+/// Metadata that every paired client can read. Command arguments, output and local paths stay on the submitting Mac.
 struct HostRun: Codable, Identifiable, Sendable {
     struct ID: Codable, Hashable, Sendable {
-        let dashboard: UUID
+        let client: UUID
         let submission: UUID
     }
 
@@ -50,7 +50,7 @@ struct HostRun: Codable, Identifiable, Sendable {
     }
 
     let id: ID
-    let dashboard: String
+    let client: String
     let project: String
     let action: String
     let target: String?
@@ -60,7 +60,7 @@ struct HostRun: Codable, Identifiable, Sendable {
     var historyStartedAt: Date?
     var destination: String?
     var runner: String?
-    /// The manager's pairing with the managed runner. Local runs and older records have no pairing ID.
+    /// The coordinator's pairing with the managed runner. Local runs and older records have no pairing ID.
     var runnerID: HostPairing.ID?
     /// Set on live reports only, while this runner's grant still owns the submission.
     var submittingRunnerID: HostPairing.ID?
@@ -81,9 +81,9 @@ struct HostRun: Codable, Identifiable, Sendable {
         [action.capitalized, target].compactMap { $0 }.joined(separator: " · ")
     }
 
-    init(operation: RemoteOperation, dashboard: HostPairing, requestedAt: Date = .now) {
-        id = ID(dashboard: dashboard.id, submission: operation.submission?.id ?? UUID())
-        self.dashboard = dashboard.name
+    init(operation: RemoteOperation, client: HostPairing, requestedAt: Date = .now) {
+        id = ID(client: client.id, submission: operation.submission?.id ?? UUID())
+        self.client = client.name
         self.requestedAt = operation.submission?.requestedAt ?? requestedAt
         project = operation.githubRepository ?? operation.name
         switch operation.command {
@@ -150,7 +150,7 @@ struct RunReport: Codable, Sendable {
     }
 }
 
-/// Work tied to a connection or to this manager. A run stays in history while its results are in transit.
+/// Work tied to a connection or to this coordinator. A run stays in history while its results are in transit.
 struct InterruptedWork {
     var runs = 0
     var queued = 0
@@ -201,9 +201,9 @@ struct InterruptedWork {
 }
 
 extension HostSettingsModel {
-    func runReport(for dashboard: UUID? = nil) async -> RunReport {
+    func runReport(for client: UUID? = nil) async -> RunReport {
         var report = await operations.history.report()
-        report.authorizations = keyJobs.statuses(for: dashboard ?? management.hostID)
+        report.authorizations = keyJobs.statuses(for: client ?? management.hostID)
         managedMacs.identifySubmitters(in: &report)
         let deliveries = distribution.history(settings: self)
         if !deliveries.isEmpty { report.distributions = deliveries }
@@ -214,9 +214,11 @@ extension HostSettingsModel {
     }
 }
 
-/// Only the manager records a submission, including attempts that move between runners.
+/// Only the coordinator records a submission, including attempts that move between runners.
 @MainActor
 final class RunHistory {
+    private enum StoredField: String, CodingKey { case client }
+
     private let file: URL
     let durations: JobDurations
     let audit: SubmissionAudit?
@@ -232,18 +234,23 @@ final class RunHistory {
         file = root.appending(path: "RunHistory.json")
         durations = JobDurations(root: root)
         do {
-            runs = try JSONDecoder().decode([HostRun].self, from: Data(contentsOf: file))
+            let decoder = JSONDecoder()
+            decoder.keyDecodingStrategy = .custom { path in
+                guard let field = path.last, field.stringValue != "dashboard" else { return StoredField.client }
+                return field
+            }
+            runs = try decoder.decode([HostRun].self, from: Data(contentsOf: file))
             let unfinished = runs.indices.filter { runs[$0].finishedAt == nil }
             for index in unfinished {
                 runs[index].state = .interrupted
                 runs[index].finishedAt = .now
-                audit?.transition(runs[index], reason: "managerRestart")
+                audit?.transition(runs[index], reason: "coordinatorRestart")
             }
             if !unfinished.isEmpty { save() }
         } catch CocoaError.fileReadNoSuchFile {
         } catch {
             // Keep the previous file intact when it cannot be read.
-            readError = "The manager could not load run history. New runs will be available only until XcodeHomeRunner restarts."
+            readError = "The coordinator could not load run history. New runs will be available only until XcodeHomeRunner restarts."
         }
     }
 
@@ -273,7 +280,7 @@ final class RunHistory {
                 try JSONEncoder().encode(runs).write(to: file, options: .atomic)
                 return nil
             } catch {
-                return "Could not save run history. Check disk space and permissions on the manager."
+                return "Could not save run history. Check disk space and permissions on the coordinator."
             }
         }
     }
@@ -313,7 +320,7 @@ final class RunHistory {
     }
 
     func record(_ reply: HostLinkReply, for id: HostRun.ID, runnerID: HostPairing.ID? = nil,
-                measuring: (job: JobDurations.Job, manager: UUID)? = nil, at now: Date = .now) {
+                measuring: (job: JobDurations.Job, coordinator: UUID)? = nil, at now: Date = .now) {
         guard let index = runs.firstIndex(where: { $0.id == id }), runs[index].finishedAt == nil else { return }
         var run = runs[index]
         guard run.record(reply, runnerID: runnerID) else { return }
@@ -321,7 +328,7 @@ final class RunHistory {
         audit?.transition(run)
         // Results can take time to transfer, and a lost final reply interrupts an otherwise successful run.
         if case .operation(.exited) = reply, let measuring, let startedAt = run.startedAt {
-            collecting[id] = .init(job: measuring.job, mac: run.runnerID ?? measuring.manager, startedAt: startedAt, exitedAt: now)
+            collecting[id] = .init(job: measuring.job, mac: run.runnerID ?? measuring.coordinator, startedAt: startedAt, exitedAt: now)
         }
         if run.finishedAt != nil, let sample = collecting.removeValue(forKey: id), run.state == .succeeded, !run.skipped {
             durations.record(sample)
@@ -346,7 +353,7 @@ final class RunHistory {
     typealias DispatchReply = @Sendable (HostLinkReply, HostPairing.ID?) async throws -> Void
 
     func trackingDispatch(_ run: HostRun, tracksQueue: Bool,
-                          measuring: (job: JobDurations.Job, manager: UUID)? = nil,
+                          measuring: (job: JobDurations.Job, coordinator: UUID)? = nil,
                           reply: @escaping @Sendable (HostLinkReply) async throws -> Void) -> DispatchReply {
         let id = run.id
         if tracksQueue { begin(run) }

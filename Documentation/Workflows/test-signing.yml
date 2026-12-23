@@ -18,7 +18,7 @@ jobs:
     permissions:
       id-token: write
     steps:
-      - name: Authorize the pending manager request
+      - name: Authorize the pending coordinator request
         env:
           REQUEST_ID: ${{ inputs.request_id }}
         run: exec "$XCODE_RUNNER_HOST_ROOT/bin/xcode-runner" host authorize-key "$REQUEST_ID"

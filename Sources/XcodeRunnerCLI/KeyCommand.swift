@@ -4,11 +4,11 @@ import Foundation
 
 extension Host {
     struct AuthorizeKey: AsyncParsableCommand {
-        static let configuration = CommandConfiguration(abstract: "Authorize one pending Manager Keychain operation from GitHub Actions.")
+        static let configuration = CommandConfiguration(abstract: "Authorize one pending Coordinator Keychain operation from GitHub Actions.")
         @Argument var requestID: String
 
         func run() async throws {
-            guard let id = UUID(uuidString: requestID) else { throw ValidationError("Expected a manager request UUID.") }
+            guard let id = UUID(uuidString: requestID) else { throw ValidationError("Expected a coordinator request UUID.") }
             _ = try await KeyClient.exchange(.init(authorization: id), subject: id.uuidString)
         }
     }
@@ -20,7 +20,7 @@ extension Host {
 
         func run() async throws {
             let reply = try await KeyClient.exchange(.init(secret: name), subject: name)
-            guard let bytes = reply.bytes else { throw ValidationError("The manager did not return a secret.") }
+            guard let bytes = reply.bytes else { throw ValidationError("The coordinator did not return a secret.") }
             let fd = open(output, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW, 0o600)
             guard fd >= 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
             let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
@@ -67,16 +67,16 @@ private enum KeyClient {
             var reply = Data()
             while reply.last != 10 {
                 guard let bytes = try socket.read(upToCount: 65536), !bytes.isEmpty, reply.count < 32 * 1024 * 1024 else {
-                    throw ValidationError("Lost connection to Manager Keychain.")
+                    throw ValidationError("Lost connection to Coordinator Keychain.")
                 }
                 reply.append(bytes)
             }
             let result = try JSONDecoder().decode(Frame.self, from: reply)
-            if result.error != nil { throw ValidationError("Manager Keychain declined or stopped the operation. Check Runs.") }
+            if result.error != nil { throw ValidationError("Coordinator Keychain declined or stopped the operation. Check Runs.") }
             if result.done == true { return result }
             guard let audience = result.challenge else { frame = Frame(); continue }
             guard audience.hasPrefix("urn:xcodehomecloud:keys:"), audience.hasSuffix(":" + subject) else {
-                throw ValidationError("Unexpected manager challenge.")
+                throw ValidationError("Unexpected coordinator challenge.")
             }
             var query = URLRequest(url: base.appending(queryItems: [.init(name: "audience", value: audience)]))
             query.setValue("Bearer " + bearer, forHTTPHeaderField: "Authorization")
@@ -95,7 +95,7 @@ private enum KeyClient {
             let status = withUnsafePointer(to: &address) { ptr in
                 ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(fd, $0, socklen_t(MemoryLayout<Address>.size)) }
             }
-            guard status == 0 else { throw ValidationError("Cannot connect to Manager Keychain.") }
+            guard status == 0 else { throw ValidationError("Cannot connect to Coordinator Keychain.") }
             return handle
         }
         if let path {

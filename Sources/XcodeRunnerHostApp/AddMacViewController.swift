@@ -136,6 +136,15 @@ struct AddMacView: View {
                     }
                 } else {
                     macList
+                    if model.role == .client {
+                        Picker("Access for this Mac", selection: $model.access) {
+                            ForEach(MacAccess.allCases, id: \.self) { Text($0.title).tag($0) }
+                        }
+                        Text(model.access == .admin
+                             ? "Manage keys, runners and access for other Macs."
+                             : "Submit builds and tests and view run history.")
+                            .foregroundStyle(.secondary)
+                    }
                     if let setup = model.thisMac {
                         Section("This Mac") { ThisMacSetupRow(setup: setup) }
                     }
@@ -195,10 +204,10 @@ struct AddMacView: View {
             Text("Macs Waiting to Pair")
         } footer: {
             switch model.role {
-            case .manager:
-                Text("On the runner, open General in XcodeHomeRunner and turn off Manager under This Mac. The runner will appear here.")
-            case .dashboard:
-                Text("On the manager, open General → Dashboards in XcodeHomeRunner and choose Allow Dashboard…")
+            case .coordinator:
+                Text("On the runner, open General in XcodeHomeRunner and turn off Coordinator under This Mac. The runner will appear here.")
+            case .client:
+                Text("On the coordinator, open General → Paired Macs in XcodeHomeRunner and choose Allow Pairing…")
             }
         }
     }
@@ -217,7 +226,7 @@ struct AddMacView: View {
             } else if model.isConfirming {
                 ProgressView("Confirming pairing…").controlSize(.small)
             } else if model.isPairingThisMac {
-                Text("Choose Pair to let the manager run jobs on this Mac. This Mac will check the code automatically.")
+                Text("Choose Pair to let the coordinator run jobs on this Mac. This Mac will check the code automatically.")
             } else {
                 Text("Enter the six-digit code shown on \(confirmation.macName).")
             }
@@ -227,11 +236,11 @@ struct AddMacView: View {
     }
 }
 
-/// Offers to set up the dashboard as a runner for the selected manager.
+/// Offers to set up the paired Mac as a runner for the selected coordinator.
 @MainActor
 struct ThisMacSetupRow: View {
     let setup: ThisMacSetup
-    var window: DashboardWindowModel? = nil
+    var window: ClientWindowModel? = nil
     @State private var isConfirming = false
 
     var body: some View {
@@ -268,19 +277,19 @@ struct ThisMacSetupRow: View {
                 }
             case .waiting:
                 if let window {
-                    LabeledContent("Waiting for a manager") {
+                    LabeledContent("Waiting for a coordinator") {
                         Button("Add Runner…", action: window.addRunner)
-                            .disabled(window.manager?.canAddManagedMac != true || window.manager?.connection != nil)
+                            .disabled(window.coordinator?.canAddManagedMac != true || window.coordinator?.connection != nil)
                     }
                 } else {
-                    Text("Select this Mac above and choose Continue to pair it with the manager.").foregroundStyle(.secondary)
+                    Text("Select this Mac above and choose Continue to pair it with the coordinator.").foregroundStyle(.secondary)
                 }
             case .ended:
-                LabeledContent("No longer waiting for a manager") {
+                LabeledContent("No longer waiting for a coordinator") {
                     Button("Wait Again") { setup.start() }
                 }
             case .managed:
-                Text("This Mac is paired with a manager.").foregroundStyle(.secondary)
+                Text("This Mac is paired with a coordinator.").foregroundStyle(.secondary)
             }
             if let warning = setup.xcodeStorageWarning {
                 XcodeStorageWarning(message: warning, mac: .thisMac)
@@ -302,7 +311,7 @@ struct ThisMacSetupRow: View {
         .confirmationDialog("Set up \(HostPane.macName) as a runner?", isPresented: $isConfirming) {
             Button("Set Up") { setup.start() }
         } message: {
-            let service = "Setup installs XcodeHomeRunner in ~/Applications, starts it at login and keeps this Mac awake while you’re logged in. After pairing, the manager can run jobs on this Mac."
+            let service = "Setup installs XcodeHomeRunner in ~/Applications, starts it at login and keeps this Mac awake while you’re logged in. After pairing, the coordinator can run jobs on this Mac."
             if setup.canChooseDisk, let disk = setup.selectedDisk {
                 Text("\(service)\n\nSetup uses \(disk.directory.path). If needed, it enables ownership for the entire volume and prevents other accounts from replacing folders at its root. macOS may ask for administrator access.")
             } else {
@@ -315,18 +324,18 @@ struct ThisMacSetupRow: View {
 #if DEBUG
 #Preview("Add Runner", traits: .sizeThatFitsLayout) {
     AddMacViewController(model: AddMacModel(
-        macs: PairedMacs(store: PreviewSecretStore(), name: HostPane.macName, role: .manager, browses: false)
+        macs: PairedMacs(store: PreviewSecretStore(), name: HostPane.macName, role: .coordinator, browses: false)
     ))
 }
 #Preview("Add Runner Code", traits: .sizeThatFitsLayout) {
-    let macs = PairedMacs(store: PreviewSecretStore(), name: HostPane.macName, role: .manager, browses: false)
+    let macs = PairedMacs(store: PreviewSecretStore(), name: HostPane.macName, role: .coordinator, browses: false)
     let model = AddMacModel(macs: macs)
     HostPreview.requestPairing(from: macs, in: model, with: HostManagement(store: PreviewSecretStore(), name: "MacBook Air", advertises: false))
     return AddMacViewController(model: model)
 }
-#Preview("Dashboard Add Runner", traits: .sizeThatFitsLayout) {
+#Preview("Client Add Runner", traits: .sizeThatFitsLayout) {
     AddMacViewController(model: AddMacModel(
-        macs: PairedMacs(store: PreviewSecretStore(), name: HostPane.macName, role: .dashboard, browses: false)
+        macs: PairedMacs(store: PreviewSecretStore(), name: HostPane.macName, role: .client, browses: false)
     ))
 }
 #endif

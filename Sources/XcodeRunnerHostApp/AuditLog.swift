@@ -61,7 +61,7 @@ private struct AuditCursor: Codable {
     init(_ value: String) throws {
         guard let bytes = Data(base64Encoded: value),
               let decoded = try? JSONDecoder().decode(Self.self, from: bytes) else {
-            throw HostSettingsError("Invalid audit cursor. Use a cursor returned by the manager.")
+            throw HostSettingsError("Invalid audit cursor. Use a cursor returned by the coordinator.")
         }
         self = decoded
     }
@@ -78,7 +78,7 @@ struct AuditQuery: Codable, Sendable, Equatable {
     var outcome: String?
     var operationID: String?
     var submissionID: String?
-    var dashboardID: String?
+    var clientID: String?
     var dispatchID: String?
     var githubRunID: String?
     var githubAttempt: Int?
@@ -95,7 +95,7 @@ enum AuditRequest: Codable, Sendable {
 
 struct AuditPage: Codable, Sendable {
     struct Coverage: Codable, Sendable {
-        var scope = "managerAndRunners"
+        var scope = "coordinatorAndRunners"
         var earliestAvailableAt: Date
         var complete: Bool
         var gaps: [String]
@@ -171,7 +171,7 @@ private struct AuditState {
     }
 }
 
-/// The manager owns one database. Sequence numbers stay local so a cursor cannot disclose hidden events.
+/// The coordinator owns one database. Sequence numbers stay local so a cursor cannot disclose hidden events.
 private actor AuditStore {
     let root: URL
     private var database: DatabaseQueue?
@@ -250,6 +250,11 @@ private actor AuditStore {
                     THEN json_extract(details, '$.originalEvent') ELSE event END
                 )
                 """).execute(db)
+        }
+        migrator.registerMigration("Use coordinator identifiers in the audit log") { db in
+            try #sql("UPDATE auditEvents SET mac = 'coordinator' WHERE mac = 'manager'").execute(db)
+            try #sql("UPDATE auditEvents SET actor = 'coordinator' WHERE actor = 'manager'").execute(db)
+            try #sql("UPDATE auditEvents SET source = 'client' WHERE source = 'dashboard'").execute(db)
         }
         try migrator.migrate(queue)
         database = queue
@@ -361,7 +366,7 @@ private actor AuditStore {
             }) else { continue }
             if let id = candidate.details["dispatchID"] {
                 // Restricted evidence can rule out a match. Never copy signing fields
-                // into an operational event visible to dashboards.
+                // into an operational event visible to clients.
                 let authorizations = try AuditEvent.where {
                     $0.category.eq("signing") && $0.occurredAt.gte(cutoff) &&
                     #sql("json_extract(\($0.details), '$.dispatchID')", as: String?.self).eq(id)
@@ -465,7 +470,7 @@ private actor AuditStore {
         } catch {
             markMissing(event.occurredAt)
             Logger(subsystem: "lynnpd.xcodehomerunner", category: "Audit").error("Could not save an audit event.")
-            throw HostSettingsError("The manager could not save the audit event. Check disk space and permissions.")
+            throw HostSettingsError("The coordinator could not save the audit event. Check disk space and permissions.")
         }
     }
 
@@ -686,8 +691,8 @@ private actor AuditStore {
                 } else { rows = rows.where { $0.event.eq(event) } }
             }
             if let operation = query.operationID { rows = rows.where { $0.operationID.eq(operation) } }
-            if let dashboard = query.dashboardID {
-                rows = rows.where { #sql("coalesce(json_extract(\($0.details), '$.initiator'), \($0.actor))", as: String.self).eq(dashboard) }
+            if let client = query.clientID {
+                rows = rows.where { #sql("coalesce(json_extract(\($0.details), '$.initiator'), \($0.actor))", as: String.self).eq(client) }
             }
             if let id = query.submissionID {
                 rows = rows.where { #sql("json_extract(\($0.details), '$.submissionID')", as: String?.self).eq(id) }
@@ -835,7 +840,7 @@ final class AuditLog {
             switch request {
             case .list(let query):
                 // Each successful page authorizes only its exact continuation. Record
-                // the opening read once, including when a dashboard reconnects.
+                // the opening read once, including when a paired Mac reconnects.
                 let follower = query.streamID.flatMap { followers[$0] }
                 let continuing = follower?.actor == access.actor && follower?.next == query
                 let receipt = continuing ? follower?.receipt : nil
@@ -900,8 +905,8 @@ extension HostSettingsModel {
         let context = AuditOperation.current
         let requester = requester ?? context?.requester
         return AuditEvent(operationID: (context?.id ?? UUID()).uuidString, actor: requester?.uuidString ?? "local",
-                   actorName: requester.flatMap { management.dashboard($0)?.name } ?? context?.requesterName,
-                   source: requester == nil ? (context?.source ?? source ?? "app") : "dashboard", mac: mac?.uuidString ?? "manager",
+                   actorName: requester.flatMap { management.client($0)?.name } ?? context?.requesterName,
+                   source: requester == nil ? (context?.source ?? source ?? "app") : "client", mac: mac?.uuidString ?? "coordinator",
                    macName: mac == nil ? management.name : mac.flatMap { managedMacs.mac($0)?.name },
                    category: category, event: event, outcome: outcome)
     }
@@ -909,11 +914,11 @@ extension HostSettingsModel {
     func answerAudit(_ request: AuditRequest, from requester: UUID? = nil) async -> HostLinkReply {
         do { try management.restorePairingsIfNeeded() }
         catch { return .refused("The service could not verify its pairings.") }
-        guard management.manager == nil else { return .refused("Read the audit log on the manager.") }
+        guard management.coordinator == nil else { return .refused("Read the audit log on the coordinator.") }
         let administrator: Bool
         if let requester {
-            guard let pairing = management.dashboard(requester) else { return .refused("The dashboard pairing changed.") }
-            administrator = management.mayManageKeys(pairing)
+            guard let pairing = management.client(requester) else { return .refused("The paired Mac pairing changed.") }
+            administrator = management.isAdmin(pairing)
         } else {
             administrator = true
         }
@@ -930,15 +935,15 @@ extension HostSettingsModel {
         do {
             var page = try await audit.answer(request, administrator: administrator, access: access,
                                               distributions: distributions, importReports: importLocalChanges) {
-                guard management.manager == nil else { return false }
+                guard management.coordinator == nil else { return false }
                 guard let requester else { return true }
-                guard let pairing = management.dashboard(requester) else { return false }
-                return (!administrator || management.mayManageKeys(pairing)) && distributions == visibleDistributions()
+                guard let pairing = management.client(requester) else { return false }
+                return (!administrator || management.isAdmin(pairing)) && distributions == visibleDistributions()
             }
             if case .list(let query) = request { includeReportCoverage(in: &page, for: query) }
             return .audit(page)
         } catch let error as HostSettingsError { return .refused(error.message) }
-        catch { return .refused("The manager could not access its audit log. Check storage and permissions.") }
+        catch { return .refused("The coordinator could not access its audit log. Check storage and permissions.") }
     }
 
     func pauseEvent(_ paused: Bool, vm: PublicRunnerChange.Target? = nil, requester: UUID? = nil,

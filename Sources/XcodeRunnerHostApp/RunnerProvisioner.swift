@@ -177,7 +177,7 @@ actor RunnerProvisioner {
         return name
     }
 
-    /// Runs a manager's request on this Mac's runner folders, unless runners are being reconciled.
+    /// Runs a coordinator's request on this Mac's runner folders, unless runners are being reconciled.
     func perform<Value: Sendable>(_ operation: @Sendable (any RunnerMac) async throws -> Value) async throws -> Value {
         guard !isReconciling else { throw ProvisioningError(RunnerProvisioningProblem.reconciliationInProgress.message) }
         isReconciling = true
