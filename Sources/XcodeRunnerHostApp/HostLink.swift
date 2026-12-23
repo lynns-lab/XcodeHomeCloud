@@ -158,8 +158,7 @@ enum HostLinkRequest: Codable, Sendable {
         case .settings(let change): change.isChange
         case .macs(.read), .macs(.listRunners), .github(.read): false
         case .macs, .github, .simulatorRuntimes(.install, _): true
-        case .repositoryEntries(let request):
-            if case .list = request.action { false } else { true }
+        case .repositoryEntries(let request): request.isChange
         default: false
         }
     }

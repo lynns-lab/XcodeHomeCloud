@@ -222,9 +222,9 @@ The coordinator verifies the archive digest, exports a signed IPA and checks the
 
 ## Pair additional runners
 
-Follow the [installation steps](#install) on each additional runner. In the runner’s **General → This Mac**, turn off **Coordinator**. Within five minutes, open **All Runners** on the coordinator or a paired client and click **+** (**Add Runner…**) in the toolbar. Select the runner and click **Continue**. Enter the six-digit code shown on the runner, then choose **Allow** on the runner.
+Follow the [installation steps](#install) on each additional runner. In the runner’s **General → This Mac**, turn off **Coordinator**. Within five minutes, open **All Runners** on the coordinator or a Mac with Admin access and click **+** (**Add Runner…**) in the toolbar. Select the runner and click **Continue**. Enter the six-digit code shown on the runner, then choose **Allow** on the runner.
 
-If you use **Set Up as a Runner…** to add the paired Mac Mac itself, choose **Pair**. The local service checks the code automatically.
+If you use **Set Up as a Runner…** to add the Mac you’re using, choose **Pair**. The local service checks the code automatically.
 
 ## Install the same Xcode on several runners
 

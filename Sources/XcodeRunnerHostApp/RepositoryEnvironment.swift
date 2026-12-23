@@ -184,12 +184,19 @@ extension HostSettingsModel {
                 submitAudit(event)
             }
         }
-        guard management.coordinator == nil, github.selectedPrivateRepository(request.repository.id) == request.repository else {
-            throw HostSettingsError("Select this private repository on the coordinator first.")
+        let entries = try await releaseKeys.repositoryEntries(request) {
+            guard self.management.coordinator == nil, self.github.selectedPrivateRepository(request.repository.id) == request.repository else {
+                throw HostSettingsError("Select this private repository on the coordinator first.")
+            }
+            if let client {
+                guard let pairing = self.management.client(client) else { throw HostLinkError.rejected }
+                if request.isChange, !self.management.isAdmin(pairing) {
+                    throw HostSettingsError("Admin access is required to change repository settings.")
+                }
+            }
+            outcome = "failed"
+            return RepositoryEnvironment(store: self.repositoryStore(request.repository.id))
         }
-        outcome = "failed"
-        let environment = RepositoryEnvironment(store: repositoryStore(request.repository.id))
-        let entries = try await releaseKeys.repositoryEntries(request, in: environment)
         outcome = "succeeded"
         return entries
     }

@@ -288,7 +288,10 @@ extension ReleaseKeychain {
     }
 
     // Both entry writes and private-run grants check the other store on this actor before writing.
-    package func repositoryEntries(_ request: RepositoryEnvironmentRequest, in environment: RepositoryEnvironment) throws -> [RepositoryEntry] {
+    package func repositoryEntries(_ request: RepositoryEnvironmentRequest,
+                                   authorize: @MainActor @Sendable () throws -> RepositoryEnvironment) async throws -> [RepositoryEntry] {
+        let environment = try await authorize()
+        try Task.checkCancellation()
         if case .set(let name, _, _) = request.action {
             let key = try RepositoryEnvironmentRequest.executionName(name)
             if try localKeys().contains(where: { entry in

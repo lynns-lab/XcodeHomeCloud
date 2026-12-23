@@ -1361,16 +1361,16 @@ struct DistributionTests {
         local.alias = "DEPLOY_TOKEN"
         let environment = RepositoryEnvironment(store: MemorySecretStore())
         for kind in [RepositoryKeyKind.secret, .variable] {
-            _ = try await keys.repositoryEntries(.init(repository: repo, kind: kind, action: .set("deploy_token", "value", replacing: false)), in: environment)
+            _ = try await keys.repositoryEntries(.init(repository: repo, kind: kind, action: .set("deploy_token", "value", replacing: false))) { environment }
             await #expect(throws: HostSettingsError.self) {
                 try await keys.answer(.grant(key.id, key.revision, local, login: ""), environment: environment) { [repo] }
             }
-            _ = try await keys.repositoryEntries(.init(repository: repo, kind: kind, action: .remove("DEPLOY_TOKEN")), in: environment)
+            _ = try await keys.repositoryEntries(.init(repository: repo, kind: kind, action: .remove("DEPLOY_TOKEN"))) { environment }
         }
         _ = try await keys.answer(.grant(key.id, key.revision, local, login: ""), environment: environment) { [repo] }
         for kind in [RepositoryKeyKind.secret, .variable] {
             await #expect(throws: HostSettingsError.self) {
-                try await keys.repositoryEntries(.init(repository: repo, kind: kind, action: .set("deploy_token", "value", replacing: false)), in: environment)
+                try await keys.repositoryEntries(.init(repository: repo, kind: kind, action: .set("deploy_token", "value", replacing: false))) { environment }
             }
         }
         #expect(try await keys.addingSecrets(to: RepositoryValues(), for: repo).secrets["DEPLOY_TOKEN"] == "private-test-value")
