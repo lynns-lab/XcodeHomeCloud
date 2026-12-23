@@ -26,12 +26,13 @@ import XcodeRunnerHostProtocol
             let control = try VMWire(STDIN_FILENO)
             var awaitingGuestReport = false
             var sentResult = false
+            var cleanupFailed = false
             do {
                 let folder = try await control.receive(VMFiles.GuestFolder.self, timeout: .seconds(30))
                 let root = try folder.resolve()
                 defer { root.stopAccessingSecurityScopedResource() }
                 let image = try VMImage(root: root)
-                try await image.withGuest { wire, listener in
+                try await image.withGuest(cleanupFailed: { cleanupFailed = true }) { wire, listener in
                     guard let guest = listener.guest else { throw HostSettingsError("Missing VM preflight.") }
                     let signing = try VMWire(STDOUT_FILENO)
                     listener.onStart = {
@@ -83,6 +84,10 @@ import XcodeRunnerHostProtocol
                 if sentResult { exit(cleanupFailure) }
                 var report = VMReport(error: String(error.localizedDescription.prefix(512)))
                 report.lostGuestReport = awaitingGuestReport
+                if cleanupFailed {
+                    try? await control.send(report)
+                    exit(cleanupFailure)
+                }
                 try await control.send(report)
                 exit(1)
             }

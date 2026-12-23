@@ -61,20 +61,23 @@ import XcodeRunnerHostSupport
         let now = exitedAt ?? ProcessInfo.processInfo.systemUptime
         exitedAt = now
         var details = ["elapsedMS": milliseconds(received, now), "workerObserved": String(workerAt != nil)]
-        details["listenerMS"] = launchedAt.map { milliseconds($0, now) }
-        if let workerAt, workerAt <= now { details["executionMS"] = milliseconds(workerAt, now) }
+        let status = exitStatus ?? guestStatus
+        if status != nil || signal != nil {
+            details["listenerMS"] = launchedAt.map { milliseconds($0, now) }
+            if let workerAt, workerAt <= now { details["executionMS"] = milliseconds(workerAt, now) }
+        }
         details["exitStatus"] = exitStatus.map(String.init)
         details["signal"] = signal.map(String.init)
         details["guestStatus"] = guestStatus.map(String.init)
         details["helperSignal"] = helperSignal.map(String.init)
         details["helperStatus"] = helperStatus.map(String.init)
-        let cleanupOnly = cleanupFailed && (exitStatus ?? guestStatus) == 0 && (source == .vm || workerAt != nil)
+        let confirmedExit = status == 0 && (source == .vm || workerAt != nil)
         let result: (String, String?)
         if withdrawn && workerAt == nil { result = ("cancelled", "withdrawn") }
         else if cancelled { result = ("cancelled", "cancelled") }
         else if source == .vm && launchedAt != nil && !guestError && exitStatus == nil && signal == nil && guestStatus == nil {
             result = ("unknown", "guestStatusMissing")
-        } else if guestError || signal != nil || (exitStatus ?? guestStatus ?? 0) != 0 || (failed && !cleanupOnly) {
+        } else if guestError || signal != nil || (status ?? 0) != 0 || (failed && !confirmedExit) {
             result = ("failed", workerAt == nil ? "startupFailed" : "listenerFailed")
         } else if workerAt == nil { result = ("unknown", "workerNotObserved") }
         else if exitStatus == nil && guestStatus == nil { result = ("unknown", "listenerStatusMissing") }
