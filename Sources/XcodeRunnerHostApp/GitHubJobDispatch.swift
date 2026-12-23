@@ -141,6 +141,7 @@ final class GitHubJobDispatch {
         let deliveredAt: Date?
         let pickedUp: JobIdentity?
         let retry: PickupRetry?
+        let failedDelivery: UUID?
         let completed: Bool?
         let service: UUID?
     }
@@ -160,7 +161,7 @@ final class GitHubJobDispatch {
         var delivered: Bool { deliveredAt != nil }
         var removal: Task<Void, any Error>?
         var withdrawal: String?
-        var previousDispatch: UUID?
+        var previousDispatch: UUID? { history.previousDispatch ?? demand.previousDispatch }
 
         init(_ intake: Intake, _ demand: Demand, service: UUID?) {
             self.service = service
@@ -169,7 +170,6 @@ final class GitHubJobDispatch {
             history = PickupRetry(scaleSetID: intake.set.id)
             self.intake = intake
             self.demand = demand
-            previousDispatch = demand.previousDispatch
         }
 
         init(_ saved: Registration, now: Date) {
@@ -181,7 +181,7 @@ final class GitHubJobDispatch {
             history = saved.retry ?? PickupRetry(scaleSetID: nil)
             completed = saved.completed ?? false
             intake = nil
-            demand = Demand(event: nil, time: now, pollID: nil)
+            demand = Demand(event: nil, time: now, pollID: nil, previousDispatch: saved.failedDelivery)
             deliveredAt = saved.deliveredAt ?? now
         }
 
@@ -322,7 +322,8 @@ final class GitHubJobDispatch {
         guard let registrations else { return }
         let running = active.compactMapValues { run in
             run.runner.map { Registration(id: run.id, repository: run.repository, runner: $0, deliveredAt: run.deliveredAt,
-                                          pickedUp: run.pickedUp, retry: run.history, completed: run.completed, service: run.service) }
+                                          pickedUp: run.pickedUp, retry: run.history, failedDelivery: run.demand.previousDispatch,
+                                          completed: run.completed, service: run.service) }
         }
         // Until GitHub creates the runner, a reservation has no entry in running.
         var pending = retries
@@ -548,7 +549,6 @@ final class GitHubJobDispatch {
             let offer = waiting.remove(at: index)
             let run = Reservation(intake, intake.pending.removeFirst(), service: offer.service)
             if let retry = retries[intake.repository]?.first {
-                run.previousDispatch = retry.previousDispatch ?? run.previousDispatch
                 run.history = retry
                 retries[intake.repository]?.removeFirst()
                 if retries[intake.repository]?.isEmpty == true { retries[intake.repository] = nil }
