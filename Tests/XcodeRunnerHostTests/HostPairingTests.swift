@@ -6859,6 +6859,10 @@ struct HostPairingTests {
         await #expect(throws: HostSettingsError.self) {
             try await other.clientReply(.settings(.saveRunnerLabels(["unauthorized"])), from: developer)
         }
+        let target = UUID()
+        await #expect(throws: HostSettingsError.self) {
+            try await other.clientReply(.macs(.restart(mac: target)), from: developer)
+        }
         await #expect(throws: (any Error).self) { try await second.access(.set(developer.id, .admin)) }
         await #expect(throws: (any Error).self) { try await second.access(.set(admin.id, .developer)) }
         await #expect(throws: (any Error).self) { try await second.releaseKeys(.list) }
@@ -6883,6 +6887,7 @@ struct HostPairingTests {
         guard case .audit(let changes) = await host.answerAudit(.list(.init(category: "configuration")), from: admin.id) else {
             throw HostLinkError.unexpectedReply
         }
+        #expect(changes.events.contains { $0.event == "configuration.restartRequested" && $0.mac == target.uuidString && $0.outcome == "refused" })
         #expect(changes.events.contains { $0.event == "configuration.labels" && $0.actor == developer.id.uuidString
             && $0.outcome == "refused" && $0.reason == "adminRequired" })
         await host.audit.flush()

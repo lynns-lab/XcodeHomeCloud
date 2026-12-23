@@ -64,7 +64,10 @@ final class PairedMacSettings {
     // Keep the draft's comparison baseline while the public service hides native settings.
     private var nativeReport: HostSettingsReport?
     var report: HostSettingsReport? { readAt == nil ? nil : nativeReport }
-    func updateAccess(_ report: AccessReport) { nativeReport?.accessReport = report }
+    func updateAccess(_ report: AccessReport) {
+        changeCount += 1
+        nativeReport?.accessReport = report
+    }
     private(set) var publicVM: PublicRunnerStatus?
     var storageEdit: (target: PublicRunnerChange.Target, path: String)?
     var savingPublicStorage = false
@@ -996,7 +999,7 @@ final class PairedMacs: MacList {
             do {
                 try await browser.run { found in
                     // A Mac waits for one role, and refuses a request for the other.
-                    self.pairableMacsChanged(found.filter { $0.txtRecord[HostLink.roleKeyName] == self.role.rawValue }.map {
+                    self.pairableMacsChanged(found.filter { $0.txtRecord[HostLink.roleKeyName] == self.role.discoveryID }.map {
                         // A Mac that advertises no version runs one from before messages carried a version.
                         PairableMac(
                             id: $0.id, name: $0.name, endpoint: $0.nwEndpoint,

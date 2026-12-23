@@ -54,6 +54,9 @@ extension HostSettingsModel {
     }
 
     func recordAdminRefusal(_ request: HostLinkRequest, from client: UUID) {
+        func configuration(_ field: String, on mac: UUID) -> AuditEvent {
+            auditEvent("configuration." + field, category: "configuration", requester: client, mac: mac)
+        }
         var event: AuditEvent
         switch request {
         case .settings(.setPaused(let paused)):
@@ -67,6 +70,18 @@ extension HostSettingsModel {
         case .macs(.changePublic(.setPaused(let paused), let target, let mac)),
              .macs(.changeHostedVM(.setPaused(let paused), let target, let mac)):
             event = pauseEvent(paused, vm: target, requester: client, mac: mac)
+        case .macs(.configureRunner(_, let mac)), .macs(.configureSharedRunner(_, let mac)):
+            event = configuration("limits", on: mac)
+        case .macs(.saveRunnerLabels(_, let mac)): event = configuration("labels", on: mac)
+        case .macs(.saveStorage(_, let mac)): event = configuration("storage", on: mac)
+        case .macs(.saveXcode(_, let mac)): event = configuration("xcode", on: mac)
+        case .macs(.saveBuildService(_, let mac)): event = configuration("buildService", on: mac)
+        case .macs(.restart(let mac)), .macs(.restartStoppingVMs(let mac)): event = configuration("restartRequested", on: mac)
+        case .macs(.prepareVM(_, let mac)): event = configuration("prepareVM", on: mac)
+        case .macs(.changePublic(let operation, let target, let mac)), .macs(.changeHostedVM(let operation, let target, let mac)):
+            event = configuration(HostSettingsRequest.changeVM(operation, target: target).auditedField ?? "checkNativeRunners", on: mac)
+        case .macs(.remove(let mac)):
+            event = auditEvent("pairing.runnerRemoved", category: "pairing", requester: client, mac: mac)
         case .repositoryEntries(let edit):
             event = auditEvent("secrets.change", category: "secrets", requester: client)
             event.repository = String(edit.repository.id)

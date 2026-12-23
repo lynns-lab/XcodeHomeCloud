@@ -751,7 +751,7 @@ final class HostManagement {
         let window = PairingWindow(role: role, expiresAt: .now.addingTimeInterval(Self.pairingDuration))
         pairingWindow = window
         pairingOutcome = nil
-        let txtRecord = NWTXTRecord([HostLink.roleKeyName: role.rawValue, HostLink.versionKeyName: String(version)])
+        let txtRecord = NWTXTRecord([HostLink.roleKeyName: role.discoveryID, HostLink.versionKeyName: String(version)])
         let task = Task {
             do {
                 try await withThrowingTaskGroup { group in

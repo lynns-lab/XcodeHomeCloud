@@ -40,6 +40,14 @@ enum PairingRole: String, Codable, Sendable {
     case coordinator
     /// Shows the Mac's status and changes its settings from another Mac's window.
     case client = "mac"
+
+    // Bonjour must discover the peer before it can report a protocol mismatch.
+    var discoveryID: String {
+        switch self {
+        case .coordinator: "manager"
+        case .client: "dashboard"
+        }
+    }
 }
 
 /// Both Macs store the pairing, whether a coordinator adds a runner or a paired Mac connects to a Mac.

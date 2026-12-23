@@ -36,9 +36,18 @@ enum CoordinatorSource {
         switch self {
         case .local(let settings): return try settings.management.access(request)
         case .remote(let hosts, let host):
+            let settings = hosts.settings(of: host.id)
+            let revision = settings?.changeCount
             guard case .access(let report) = try await hosts.clientReply(.access(request), from: host)
             else { throw HostLinkError.unexpectedReply }
-            hosts.settings(of: host.id)?.updateAccess(report)
+            switch request {
+            case .set:
+                settings?.updateAccess(report)
+            case .list:
+                if settings?.changeCount == revision, settings?.report?.accessReport != report {
+                    settings?.updateAccess(report)
+                }
+            }
             return report
         }
     }
