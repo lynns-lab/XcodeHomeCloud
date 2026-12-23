@@ -282,7 +282,7 @@ private actor AuditStore {
         let keys = ["runnerID", "scaleSetJobID", "runnerRequestID", "githubRunID", "attempt"]
         let candidates = try related(to: entry, in: db, cutoff: cutoff)
         var matches = [AuditEvent]()
-        var checked = Set<String>()
+        var checked = Set([entry.operationID])
         for var candidate in candidates where checked.insert(candidate.operationID).inserted {
             let linked = try AuditEvent.where {
                 $0.operationID.eq(candidate.operationID) && $0.occurredAt.gte(cutoff) &&
@@ -303,9 +303,6 @@ private actor AuditStore {
             if let value = entry.details[key], matches.contains(where: { $0.details[key] == value }) {
                 matches.removeAll { $0.details[key] != value }
             }
-        }
-        if matches.contains(where: { $0.details["dispatchID"] != nil }) {
-            matches.removeAll { $0.details["dispatchID"] == nil }
         }
         guard matches.count == 1, let match = matches.first else { return }
         entry.mac = match.mac
@@ -480,6 +477,7 @@ private actor AuditStore {
                         else { unresolved.insert(id); traceGaps.append("unresolvedDispatch/" + id) }
                     }
                 }
+                let confirmed = ids
                 var demands = Set<String>()
                 var remaining = ids
                 while !remaining.isEmpty {
@@ -496,15 +494,16 @@ private actor AuditStore {
                         }
                     }
                 }
-                if let run = query.githubRunID {
-                    let history = try rows.where { $0.operationID.in(Array(ids)) && $0.category.eq("dispatch") }.fetchAll(db)
-                    for record in history {
-                        let fields = record.details
-                        if fields["githubRunID"].map({ $0 != run }) == true ||
-                            query.githubAttempt.map({ fields["attempt"] != nil && fields["attempt"] != String($0) }) == true {
-                            ids.remove(record.operationID)
-                            if let demand = fields["demandID"] { demands.remove(demand) }
-                        }
+                if query.githubRunID != nil {
+                    // Keep retries which never picked up a job. Only confirmed pickups
+                    // contribute job outcomes to a workflow or attempt trace.
+                    let retries = Array(ids.subtracting(confirmed))
+                    let reports = try rows.where {
+                        $0.operationID.in(retries) && $0.event.in(Self.pickupEvents + ["dispatch.actionsJob"])
+                    }.fetchAll(db)
+                    for record in reports {
+                        ids.remove(record.operationID)
+                        if let demand = record.details["demandID"] { demands.remove(demand) }
                     }
                 }
                 let dispatches = ids.map(Optional.some)

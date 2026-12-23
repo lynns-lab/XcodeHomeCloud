@@ -591,7 +591,10 @@ struct GitHubClientTests {
         let jit = try JSONDecoder().decode([String: String].self, from: data)
         #expect(jit["name"] == (native ? "native-2" : second.name))
         let picked = UUID()
-        let early = #"[{"messageType":"JobCompleted","runnerRequestId":77}]"#
+        let early = #"""
+        [{"messageType":"JobCompleted","runnerRequestId":77,"jobId":"\#(picked)"},
+         {"messageType":"JobCompleted","runnerRequestId":77,"jobId":"\#(picked)"}]
+        """#
         try dispatch.receive(JSONDecoder().decode([GitHubRunnerScaleSet.Offer].self, from: Data(early.utf8)),
                              statistics: .init(totalAssignedJobs: 1, totalAvailableJobs: 0), pollID: UUID(), in: a)
         let pickup = #"[{"messageType":"JobStarted","runnerId":9,"runnerRequestId":77}]"#
@@ -624,7 +627,7 @@ struct GitHubClientTests {
             return try await audit.answer(.list(query), administrator: false, access: access) { true }
         }
         let initial = try await trace(.init(dispatchID: newer.id.uuidString))
-        #expect(initial.events.filter { $0.event == "dispatch.jobCompleted" }.count == 3)
+        #expect(initial.events.filter { $0.event == "dispatch.jobCompleted" }.count == 4)
         #expect(initial.events.first { $0.event == "dispatch.jobCompleted" }?.details["githubRunID"] == "302")
         let actual = try #require(initial.events.first { $0.event == "dispatch.jobStarted" })
         #expect(actual.details["scaleSetJobID"] == picked.uuidString && actual.details["demandRunID"] == "301")
@@ -739,6 +742,11 @@ struct GitHubClientTests {
         replacement.operationID = UUID().uuidString
         replacement.details["dispatchID"] = replacement.operationID
         #expect(AuditTrace(events: [last, replacement], gaps: []).summary.outcome == "running")
+        var timedOut = replacement
+        timedOut.event = "dispatch.actionsJob"
+        timedOut.details["conclusion"] = "timed_out"
+        timedOut.outcome = "timed_out"
+        #expect(AuditTrace(events: [last, timedOut], gaps: []).summary.outcome == "failed")
         replacement.details["githubRunID"] = last.details["githubRunID"]
         #expect(AuditTrace(events: [last, replacement], gaps: []).summary.outcome == "completed")
         replacement.id = nil
@@ -802,6 +810,10 @@ struct GitHubClientTests {
         let choices = try await audit.answer(.list(.init(event: "dispatch.candidate", outcome: "selected")),
                                              administrator: false, access: access) { true }
         #expect(choices.events.count == 2 && choices.events.allSatisfy { $0.details["rank"] == "0" })
+        if measured {
+            #expect(choices.events.last?.details["samples"] == "1")
+            #expect(choices.events.last?.details["basis"] == "relative")
+        }
         let requests = await transport.requests
         #expect(requests.suffix(3).map(\.httpMethod) == ["POST", "DELETE", "POST"])
         let data = try #require(requests[3].httpBody)

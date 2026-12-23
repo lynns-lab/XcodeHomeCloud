@@ -158,7 +158,8 @@ struct AuditTrace: Encodable {
             if let id = runID(group), let number = attempt(group), let mostRecent = latest[id],
                number < mostRecent { return nil }
             if let confirmed = group.last(where: { $0.event == "dispatch.actionsJob" && $0.details["conclusion"] != nil }) {
-                return confirmed.outcome
+                return HostRun.State.action(status: confirmed.outcome, conclusion: confirmed.details["conclusion"]) == .failed
+                    ? "failed" : confirmed.outcome
             }
             if group.contains(where: { $0.event == "dispatch.jobCompleted" || $0.outcome == "completed" }) { return "completed" }
             if let dispatch = group.compactMap({ $0.details["dispatchID"] }).first {
