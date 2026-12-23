@@ -684,6 +684,8 @@ struct GitHubClientTests {
         restored.event = "dispatch.reserved"
         restored.outcome = "pending"
         #expect(AuditTrace(events: [restored, failed], gaps: []).summary.outcome == "failed")
+        #expect(AuditTrace(events: [restored, failed], gaps: []).gaps.isEmpty)
+        #expect(AuditTrace(events: [restored, failed], gaps: [], dispatchID: restored.operationID).gaps.count == 2)
         failed.event = "dispatch.released"
         #expect(AuditTrace(events: [actual, failed], gaps: []).summary.outcome == "unknown")
         var orphan = actual
@@ -1595,6 +1597,11 @@ struct GitHubClientTests {
         (VMReport(usage: .init(hits: 3, cacheableTasks: 5), exitStatus: 0), nil),
         (VMReport(exitStatus: 4), "The guest Actions listener ended with status 4."),
         (VMReport(), "The guest Actions listener failed."),
+        ({
+            var report = VMReport(error: "Connection lost")
+            report.lostGuestReport = true
+            return report
+        }(), "The guest Actions listener could not start. Connection lost"),
         (VMReport(error: "Proxy unavailable"), "The guest Actions listener could not start. Proxy unavailable")
     ])
     func onlyTheSingleJobConfigurationCrossesTheGuestSocket(report: VMReport, expectedError: String?) async throws {
@@ -1674,7 +1681,8 @@ struct GitHubClientTests {
         let result = try #require(observations.first { $0.name == "runner.listenerExit" })
         #expect(result.source == .vm && result.operation == job.id)
         #expect(result.details["guestStatus"] == report.exitStatus.map(String.init))
-        if report.error != nil { #expect(result.reason == "startupFailed") }
+        if report.lostGuestReport == true { #expect(result.reason == "guestStatusMissing") }
+        else if report.error != nil { #expect(result.reason == "startupFailed") }
         if report.exitStatus == nil && report.error == nil { #expect(result.outcome == "unknown") }
         #expect(measured == report.usage)
         #expect(retired)

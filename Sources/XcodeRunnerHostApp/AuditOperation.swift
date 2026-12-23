@@ -28,9 +28,10 @@ struct AuditTrace: Encodable {
         self.dispatchID = dispatchID
         var missing = Set(gaps)
         let dispatches = Dictionary(grouping: events.filter { $0.details["dispatchID"] != nil }) { $0.details["dispatchID"] }
-        for (id, group) in dispatches {
-            guard let id, group.contains(where: { $0.event == "dispatch.released" || $0.event == "dispatch.listenerExit" }),
-                  group.contains(where: { $0.event == "dispatch.dispatched" }) else { continue }
+        for (id, group) in dispatches where self.workflow {
+            guard let id, group.contains(where: { $0.event == "dispatch.listenerExit" }) ||
+                (group.contains(where: { $0.event == "dispatch.released" }) &&
+                 group.contains(where: { $0.event == "dispatch.dispatched" || $0.event == "runner.received" })) else { continue }
             for stage in ["listenerExit", "cleanup"] where !group.contains(where: { $0.event == "runner." + stage }) {
                 missing.insert("missingRunnerReport/" + id + "/" + stage)
             }

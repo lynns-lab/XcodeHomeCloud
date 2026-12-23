@@ -22,6 +22,7 @@ import XcodeRunnerHostProtocol
             if null >= 0 { close(null) }
             let cacheWire = cacheFD >= 0 && redirected ? try? VMWire(cacheFD) : nil
             let control = try VMWire(STDIN_FILENO)
+            var awaitingGuestReport = false
             do {
                 let folder = try await control.receive(VMFiles.GuestFolder.self, timeout: .seconds(30))
                 let root = try folder.resolve()
@@ -56,6 +57,7 @@ import XcodeRunnerHostProtocol
                         }
                         relay = cache == true ? cacheWire : nil
                         try await wire.send(VMTask.run(jit: jit, cache: relay != nil))
+                        awaitingGuestReport = true
                     case .writeMarkers, .checkIsolation:
                         relay = nil
                         try await wire.send(task)
@@ -68,7 +70,9 @@ import XcodeRunnerHostProtocol
                     try await control.send(result)
                 }
             } catch {
-                try await control.send(VMReport(error: String(error.localizedDescription.prefix(512))))
+                var report = VMReport(error: String(error.localizedDescription.prefix(512)))
+                report.lostGuestReport = awaitingGuestReport
+                try await control.send(report)
                 exit(1)
             }
         } catch { exit(1) }

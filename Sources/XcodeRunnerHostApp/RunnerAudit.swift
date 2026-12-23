@@ -19,6 +19,8 @@ import XcodeRunnerHostSupport
     var exitStatus: Int32?
     var signal: Int32?
     var guestStatus: Int32?
+    var helperSignal: Int32?
+    var helperStatus: Int32?
     var guestError = false
     var cleanupFailed = false
 
@@ -64,6 +66,8 @@ import XcodeRunnerHostSupport
         details["exitStatus"] = exitStatus.map(String.init)
         details["signal"] = signal.map(String.init)
         details["guestStatus"] = guestStatus.map(String.init)
+        details["helperSignal"] = helperSignal.map(String.init)
+        details["helperStatus"] = helperStatus.map(String.init)
         let result: (String, String?)
         if withdrawn && workerAt == nil { result = ("cancelled", "withdrawn") }
         else if cancelled { result = ("cancelled", "cancelled") }

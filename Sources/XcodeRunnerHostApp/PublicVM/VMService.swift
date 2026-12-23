@@ -754,7 +754,7 @@ extension VMImage {
             }
             guard let outcome else { return }
             if let message = outcome.error {
-                audit?.guestError = true
+                audit?.guestError = outcome.lostGuestReport != true
                 let description = String(message.unicodeScalars.prefix(512).filter { !CharacterSet.controlCharacters.contains($0) })
                 throw HostSettingsError("The guest Actions listener could not start. \(description)")
             }

@@ -33,6 +33,7 @@ struct HostOptions: ParsableCommand {
     @Option(help: .hidden) var parentProcessID: Int32?
     @Option(help: .hidden) var ownershipDescriptor: Int32?
     @Option(help: .hidden) var jobSlotDescriptor: Int32?
+    @Option(help: .hidden) var listenerStatusDescriptor: Int32?
 
     /// Sends the checkout through the dashboard's pairing, which belongs to the signed app.
     @Flag(help: .hidden) var runOnHost = false
@@ -165,7 +166,7 @@ public enum RunnerHostApplication {
                     throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
                 }
                 let service = RunnerService(directory: URL(filePath: directory), parent: parent, ownership: ownership, slot: slot)
-                service.start()
+                service.start(reportingTo: options.listenerStatusDescriptor)
                 withExtendedLifetime(service) { dispatchMain() }
             }
             if options.control {
@@ -280,7 +281,7 @@ private final class RunnerService {
         self.slot = slot
     }
 
-    func start() {
+    func start(reportingTo descriptor: Int32?) {
         for number in [SIGTERM, SIGINT] {
             signal(number, SIG_IGN)
             let source = DispatchSource.makeSignalSource(signal: number, queue: .main)
@@ -302,7 +303,7 @@ private final class RunnerService {
                 let serviceOptions = options
                 let directory = self.directory
                 let result = try await HostExecutionPool.withGitHubJob(slot: slot) { job in
-                    try await Subprocess.run(
+                    let result = try await Subprocess.run(
                         .path("/bin/bash"),
                         arguments: .init([directory.appending(path: "runsvc.sh").path]),
                         environment: .inherit.updating(["ACTIONS_RUNNER_SVC": "1", "XCODE_RUNNER_GITHUB_JOB": .init(job)]),
@@ -311,6 +312,16 @@ private final class RunnerService {
                         output: .currentStandardOutput,
                         error: .currentStandardError
                     ).terminationStatus
+                    // The helper itself exits with EXIT_FAILURE for a signal. Send the
+                    // service status before releasing the job marker can fail.
+                    if let descriptor {
+                        var value: Int32 = switch result {
+                        case .exited(let code): code
+                        case .signaled(let signal): -signal
+                        }
+                        _ = Darwin.send(descriptor, &value, MemoryLayout<Int32>.size, MSG_DONTWAIT)
+                    }
+                    return result
                 }
                 if case .exited(let code) = result { status = code }
                 print("Official runner service ended with \(result).")
@@ -481,21 +492,28 @@ extension NativeReport {
     func run(audit: RunnerAudit? = nil, withdrawn: @escaping @MainActor () -> Bool,
              worker: @escaping @MainActor () throws -> Bool, observed: @escaping @MainActor () -> Void,
              launch: @escaping @MainActor @Sendable (Int32) async throws -> Void) async throws {
-        var finished = false
-        defer {
-            audit?.ended(failed: !finished, withdrawn: withdrawn(), cancelled: Task.isCancelled)
-        }
-        guard let reservation else { throw CancellationError() }
-        try await reservation.withDescriptor { slot in
-            try await reservation.waitUntilReady()
-            try await Self.monitor(withdrawn: withdrawn, worker: worker, observed: {
-                audit?.workerObserved()
-                observed()
-            }) {
-                try await launch(slot)
+        do {
+            guard let reservation else { throw CancellationError() }
+            try await reservation.withDescriptor { slot in
+                try await reservation.waitUntilReady()
+                try await Self.monitor(withdrawn: withdrawn, worker: worker, observed: {
+                    audit?.workerObserved()
+                    observed()
+                }) {
+                    try await launch(slot)
+                }
             }
+            audit?.ended(failed: false, withdrawn: withdrawn(), cancelled: Task.isCancelled)
+        } catch {
+            let failure: (any Error)?
+            if let cleanup = error as? HostExecutionCleanupFailure {
+                audit?.cleanupFailed = true
+                failure = cleanup.operationError
+            } else { failure = error }
+            audit?.ended(failed: failure != nil, withdrawn: withdrawn(),
+                         cancelled: Task.isCancelled || failure is CancellationError)
+            throw error
         }
-        finished = true
     }
 
     private static func monitor(withdrawn: @escaping @MainActor () -> Bool, worker: @escaping @MainActor () throws -> Bool,
@@ -1456,7 +1474,14 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
         // The official updater searches for its Node process by the service's process group.
         options.processGroupID = 0
         // Helpers retain this same open-file lock until their services finish shutting down.
-        options.inheritOwnership(lockDescriptor, slot)
+        var sockets: [Int32] = [-1, -1]
+        let reporting = socketpair(AF_UNIX, SOCK_DGRAM, 0, &sockets) == 0
+        defer { if reporting { for socket in sockets { close(socket) } } }
+        if reporting {
+            options.inheritOwnership(lockDescriptor, slot, sockets[1])
+        } else {
+            options.inheritOwnership(lockDescriptor, slot)
+        }
         options.teardownSequence = [.gracefulShutDown(allowedDurationToNextStep: .seconds(50))]
         var jobEnvironment = environment
         if let jobStorage {
@@ -1506,7 +1531,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
                 "--parent-process-id", String(getpid()),
                 "--ownership-descriptor", String(lockDescriptor),
                 "--job-slot-descriptor", String(slot),
-            ]),
+            ] + (reporting ? ["--listener-status-descriptor", String(sockets[1])] : [])),
             environment: .inherit.updating(Dictionary(uniqueKeysWithValues: jobEnvironment.map {
                 (Subprocess.Environment.Key(stringLiteral: $0.key), Optional($0.value))
             })),
@@ -1522,10 +1547,16 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
             do { try await Self.cleanUpServiceGroupAfterExit(group) }
             catch { audit.cleanupFailed = true; throw error }
         }
-        switch result.terminationStatus {
-        case .exited(let status): audit.exitStatus = status
-        case .signaled(let signal): audit.signal = signal
+        var listener: Int32 = 0
+        if reporting, recv(sockets[0], &listener, MemoryLayout<Int32>.size, MSG_DONTWAIT) == MemoryLayout<Int32>.size {
+            if listener < 0 { audit.signal = -listener }
+            else { audit.exitStatus = listener }
         }
+        switch result.terminationStatus {
+        case .exited(let status): audit.helperStatus = status
+        case .signaled(let signal): audit.helperSignal = signal
+        }
+        if audit.exitStatus == 0, result.terminationStatus != .exited(0) { audit.cleanupFailed = true }
         guard result.terminationStatus == .exited(0) else {
             throw HostSettingsError("GitHub runner \(name) ended with \(result.terminationStatus). See \(log.path).")
         }
