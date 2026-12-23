@@ -274,7 +274,8 @@ private actor AuditStore {
         }
         if let set = entry.details["scaleSetID"] {
             let reports = AuditEvent.where {
-                $0.repository.eq(repository) && $0.occurredAt.gte(cutoff) && $0.event.in(pickupEvents) &&
+                $0.repository.eq(repository) && $0.occurredAt.gte(cutoff) &&
+                $0.event.in(pickupEvents + ["dispatch.actionsJob"]) &&
                 #sql("json_extract(\($0.details), '$.scaleSetID')", as: String?.self).eq(set)
             }
             if let uuid = entry.details["scaleSetJobID"] {
@@ -527,7 +528,9 @@ private actor AuditStore {
                     let reports = try rows.where { $0.operationID.in(operations) && $0.category.eq("dispatch") }.fetchAll(db)
                     let verified = evidence.filter { $0.category == "signing" }
                     for (id, group) in Dictionary(grouping: reports + verified, by: { $0.details["dispatchID"] ?? $0.operationID }) {
-                        let attempts = Set(group.compactMap { $0.details["attempt"] })
+                        let confirmed = group.filter { $0.event == "dispatch.actionsJob" || $0.category == "signing" }
+                        let known = Set(confirmed.compactMap { $0.details["attempt"] })
+                        let attempts = known.isEmpty ? Set(group.compactMap { $0.details["attempt"] }) : known
                         if let number = query.githubAttempt, !attempts.contains(String(number)) {
                             if attempts.isEmpty { traceGaps.append("unresolvedAttempt/" + id) }
                             continue

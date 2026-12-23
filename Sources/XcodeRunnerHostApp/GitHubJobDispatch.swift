@@ -95,6 +95,7 @@ final class GitHubJobDispatch {
         let event: GitHubRunnerScaleSet.Offer?
         let time: Date
         let pollID: UUID?
+        var previousDispatch: UUID?
 
         func matches(_ other: GitHubRunnerScaleSet.Offer) -> Bool {
             guard let event else { return false }
@@ -168,6 +169,7 @@ final class GitHubJobDispatch {
             history = PickupRetry(scaleSetID: intake.set.id)
             self.intake = intake
             self.demand = demand
+            previousDispatch = demand.previousDispatch
         }
 
         init(_ saved: Registration, now: Date) {
@@ -539,7 +541,7 @@ final class GitHubJobDispatch {
             let offer = waiting.remove(at: index)
             let run = Reservation(intake, intake.pending.removeFirst(), service: offer.service)
             if let retry = retries[intake.repository]?.first {
-                run.previousDispatch = retry.previousDispatch
+                run.previousDispatch = run.previousDispatch ?? retry.previousDispatch
                 run.history = retry
                 retries[intake.repository]?.removeFirst()
                 if retries[intake.repository]?.isEmpty == true { retries[intake.repository] = nil }
@@ -722,7 +724,11 @@ final class GitHubJobDispatch {
             }
             release()
             if let intake = intakes[repository] {
-                if !run.delivered { intake.pending.insert(run.demand, at: 0) }
+                if !run.delivered {
+                    var demand = run.demand
+                    demand.previousDispatch = run.id
+                    intake.pending.insert(demand, at: 0)
+                }
                 reconcileDemand(in: intake)
             }
             if run.runner != nil || !run.history.macs.isEmpty { try saveRegistrations() }

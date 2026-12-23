@@ -157,7 +157,9 @@ struct AuditTrace: Encodable {
             return repository + "/" + run
         }
         func attempt(_ group: [AuditEvent]) -> Int? {
-            group.compactMap { $0.details["attempt"].flatMap(Int.init) }.max()
+            let confirmed = group.filter { $0.event == "dispatch.actionsJob" || $0.category == "signing" }
+            return confirmed.compactMap { $0.details["attempt"].flatMap(Int.init) }.max()
+                ?? group.compactMap { $0.details["attempt"].flatMap(Int.init) }.max()
         }
         var latest = [String: Int]()
         for group in jobs.values {
@@ -195,7 +197,10 @@ struct AuditTrace: Encodable {
             }) { return "unknown" }
             return last.outcome
         }
-        return "pending"
+        if let exit = decisions.last(where: { $0.event == "dispatch.listenerExit" }) {
+            return exit.outcome == "failed" ? "failed" : "unknown"
+        }
+        return decisions.contains(where: { $0.event == "dispatch.released" }) ? "unknown" : "pending"
     }
 
     func encode(to encoder: any Encoder) throws {

@@ -666,6 +666,7 @@ struct GitHubClientTests {
         failed.event = "dispatch.listenerExit"
         failed.outcome = "failed"
         #expect(AuditTrace(events: [actual, failed], gaps: []).summary.outcome == "failed")
+        #expect(AuditTrace(events: [failed], gaps: []).summary.outcome == "failed")
         failed.event = "dispatch.released"
         #expect(AuditTrace(events: [actual, failed], gaps: []).summary.outcome == "unknown")
         var orphan = actual
@@ -838,6 +839,10 @@ struct GitHubClientTests {
         let access = AuditEvent(actor: "local", source: "cli", mac: "manager", category: "audit", event: "audit.read", outcome: "succeeded")
         let choices = try await audit.answer(.list(.init(event: "dispatch.candidate", outcome: "selected")),
                                              administrator: false, access: access) { true }
+        let retry = try await audit.answer(.list(.init(dispatchID: job.id.uuidString)),
+                                           administrator: false, access: access) { true }
+        #expect(retry.events.contains { $0.event == "dispatch.delivery" && $0.outcome == "failed" })
+        #expect(AuditTrace(events: retry.events.reversed(), gaps: []).attempts.count == 2)
         #expect(choices.events.count == 2 && choices.events.allSatisfy { $0.details["rank"] == "0" })
         if measured {
             #expect(choices.events.last?.details["samples"] == "1")
