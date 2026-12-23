@@ -32,6 +32,7 @@ package struct GitHubRunnerScaleSet: Sendable {
     struct Offer: Decodable, Sendable {
         struct Details: Decodable, Sendable {
             let workflowRunId: Int64?
+            let workflowRunAttempt: Int?
             let jobId: UUID?
             let requestLabels: [String]?
             let queueTime: String?
@@ -41,6 +42,7 @@ package struct GitHubRunnerScaleSet: Sendable {
 
             init(from decoder: any Decoder) throws {
                 let values = try decoder.container(keyedBy: CodingKeys.self)
+                workflowRunAttempt = try? values.decode(Int.self, forKey: .workflowRunAttempt)
                 workflowRunId = try? values.decode(Int64.self, forKey: .workflowRunId)
                 jobId = try? values.decode(UUID.self, forKey: .jobId)
                 requestLabels = try? values.decode([String].self, forKey: .requestLabels)
@@ -51,7 +53,7 @@ package struct GitHubRunnerScaleSet: Sendable {
             }
 
             private enum CodingKeys: String, CodingKey {
-                case workflowRunId, jobId, requestLabels, queueTime, scaleSetAssignTime, runnerAssignTime, finishTime
+                case workflowRunId, workflowRunAttempt, jobId, requestLabels, queueTime, scaleSetAssignTime, runnerAssignTime, finishTime
             }
 
             func record(in entry: inout GitHubJobTimeline.Entry) {

@@ -157,7 +157,7 @@ struct ActionAttempt: Codable, Hashable, Sendable {
     }
 }
 
-private extension HostRun.State {
+extension HostRun.State {
     static func action(status: String, conclusion: String?) -> Self? {
         switch conclusion ?? status {
         case "success": .succeeded

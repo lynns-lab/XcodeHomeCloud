@@ -131,7 +131,7 @@ extension JobDurations.Estimates {
                       "samples": String(sampleCounts[id] ?? 0), "comparisons": String(comparisons[id] ?? 0),
                       "tieBreak": "rotation", "unit": seconds.isEmpty ? "ratio" : "seconds"]
         fields["estimate"] = times[id].map { String($0) }
-        fields["basis"] = times[id] == nil ? "missing" : sampleCounts[id] == nil ? "relative" : "measured"
+        fields["basis"] = times[id] == nil ? "missing" : seconds.isEmpty || sampleCounts[id] == nil ? "relative" : "measured"
         if times[id] == nil { fields["fallback"] = best.map { String($0) } ?? "0" }
         fields["xcode"] = xcode
         fields["capacity"] = slots?.state ?? "unknown"

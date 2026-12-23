@@ -20,7 +20,12 @@ struct AuditTrace: Encodable {
     let events: [AuditEvent]
     let gaps: [String]
 
-    init(events: [AuditEvent], gaps: [String]) {
+    private let workflow: Bool
+    private let dispatchID: String?
+
+    init(events: [AuditEvent], gaps: [String], workflow: Bool = false, dispatchID: String? = nil) {
+        self.workflow = workflow || dispatchID != nil
+        self.dispatchID = dispatchID
         self.gaps = gaps
         // A runner may send an earlier step in a later batch. Order only its submission
         // events by the source sequence, leaving unrelated events in recording order.
@@ -51,6 +56,9 @@ struct AuditTrace: Encodable {
     }
 
     var summary: Summary {
+        if workflow && !events.contains(where: { $0.category == "dispatch" }) {
+            return Summary(outcome: "unknown", steps: events.count)
+        }
         if let latest = events.last(where: { $0.category == "submission" }) {
             return Summary(outcome: latest.event == "submission.finished" ? latest.outcome : "pending", steps: events.count)
         }
@@ -60,14 +68,157 @@ struct AuditTrace: Encodable {
         }) {
             return Summary(outcome: latest.outcome, steps: events.count)
         }
-        if let last = events.last, last.category == "signing" {
+        if let last = events.last, last.category == "signing", !events.contains(where: { $0.category == "dispatch" }) {
             let complete = last.event == "signing.receipt" || !["requested", "succeeded"].contains(last.outcome)
             return Summary(outcome: complete ? last.outcome : "pending", steps: events.count)
+        }
+        if events.contains(where: { $0.category == "dispatch" }) {
+            return Summary(outcome: dispatchOutcome, steps: events.count)
         }
         let results = Set(events.map(\.outcome))
         let outcome = ["failed", "refused", "unknown", "pending", "cancelled", "superseded"].first(where: results.contains)
             ?? events.last?.outcome ?? "unknown"
         return Summary(outcome: outcome, steps: events.count)
+    }
+
+    private var dispatchOutcome: String {
+        // A --dispatch trace includes prior attempts for context, but only the
+        // last reservation determines its outcome. Workflow traces aggregate jobs.
+        let reservation = dispatchID.map { id in
+            let predecessors = Set(events.flatMap { [$0.details["previousDispatchID"], $0.details["failedDeliveryID"]].compactMap { $0 } })
+            let latest = events.last { event in
+                guard event.category == "dispatch", let current = event.details["dispatchID"] else { return false }
+                return !predecessors.contains(current)
+            }
+            return latest?.details["dispatchID"] ?? id
+        }
+        let history = reservation.map { id in events.filter { $0.details["dispatchID"] == id } } ?? events
+        let decisions = history.filter { $0.category == "dispatch" }
+        let reports = history.filter(\.identifiesWorkflowJob).map { event in
+            guard event.category == "signing", let id = event.details["dispatchID"] else { return event }
+            // Keep the signing operation intact in the raw trace. Only use its
+            // verified assignment as pickup evidence when computing the summary.
+            var evidence = event
+            evidence.operationID = id
+            return evidence
+        }
+        let operations = Dictionary(grouping: reports, by: \.operationID)
+        // A repeated start can fill in a job UUID or runner ID that an earlier message omitted.
+        // Only join a partial report when every known runner agrees.
+        var aliases: [String: Set<String>] = [:]
+        for group in operations.values {
+            let scope = (group.first?.repository ?? "") + "/" + (group.first?.details["scaleSetID"] ?? "") + "/"
+            let jobs = Set(group.compactMap { $0.details["scaleSetJobID"] })
+            for request in Set(group.compactMap({ $0.details["runnerRequestID"] })) where request != "0" {
+                aliases[scope + request, default: []].formUnion(jobs)
+            }
+        }
+        let identities = operations.mapValues { group -> (job: String, runner: String?, dispatch: String?, run: String?, attempt: String?) in
+            func field(_ key: String) -> String? { group.lazy.compactMap { $0.details[key] }.first }
+            let scope = (group.first?.repository ?? "") + "/" + (field("scaleSetID") ?? "") + "/"
+            let job: String
+            if let id = field("scaleSetJobID") { job = scope + id }
+            else if let request = field("runnerRequestID"), request != "0" {
+                let known = aliases[scope + request] ?? []
+                job = scope + (known.count == 1 ? known.first ?? request : request)
+            }
+            else { job = group.first?.operationID ?? "" }
+            return (job, field("runnerID"), field("dispatchID"), field("githubRunID"), field("attempt"))
+        }
+        // Each JIT registration serves one job, even if the queue reuses a request ID
+        // on another attempt. A report without a runner needs an unambiguous match.
+        let byRunner = Dictionary(grouping: identities.values.filter { $0.runner != nil }, by: { $0.runner })
+        let grouped = Dictionary(grouping: identities.values, by: \.job)
+        let matches = grouped.mapValues { group in
+            (runners: Set(group.compactMap(\.runner)), dispatches: Set(group.compactMap(\.dispatch)),
+             runs: Set(group.compactMap(\.run)), attempts: Set(group.compactMap(\.attempt)))
+        }
+        let jobs = Dictionary(grouping: reports) { event -> String in
+            guard let key = identities[event.operationID], let known = matches[key.job] else { return event.operationID }
+            let inferred: String?
+            if key.runner == nil, known.attempts.count <= 1 || key.attempt != nil,
+               known.runs.count <= 1 || key.run != nil, known.dispatches.count <= 1 || key.dispatch != nil {
+                let candidates = grouped[key.job, default: []].filter { peer in
+                    if known.attempts.count > 1 && peer.attempt != key.attempt { return false }
+                    if known.runs.count > 1 && peer.run != key.run { return false }
+                    if known.dispatches.count > 1 && peer.dispatch != key.dispatch { return false }
+                    return true
+                }
+                let runners = Set(candidates.compactMap(\.runner))
+                inferred = runners.count == 1 ? runners.first : nil
+            } else { inferred = nil }
+            if let runner = key.runner ?? inferred,
+               let peers = byRunner[runner], peers.allSatisfy({ peer in
+                   (peer.run == nil || key.run == nil || peer.run == key.run) &&
+                   (peer.attempt == nil || key.attempt == nil || peer.attempt == key.attempt)
+               }) {
+                return (event.repository ?? "") + "/runner/" + runner
+            }
+            var identifier = key.job
+            if known.runs.count > 1 { identifier += "/run/" + (key.run ?? event.operationID) }
+            if known.attempts.count > 1 { identifier += "/attempt/" + (key.attempt ?? event.operationID) }
+            if known.runners.count > 1 { identifier += "/runner/" + (key.runner ?? event.operationID) }
+            if known.dispatches.count > 1 { identifier += "/dispatch/" + (key.dispatch ?? event.operationID) }
+            if known.runs.count <= 1 && known.attempts.count <= 1 && known.runners.count <= 1 && known.dispatches.count == 1 {
+                return known.dispatches.first ?? identifier
+            }
+            return identifier
+        }
+        func runID(_ group: [AuditEvent]) -> String? {
+            guard let repository = group.first?.repository,
+                  let run = group.lazy.compactMap({ $0.details["githubRunID"] }).first else { return nil }
+            return repository + "/" + run
+        }
+        func attempt(_ group: [AuditEvent]) -> Int? {
+            let confirmed = group.filter { $0.event == "dispatch.actionsJob" || $0.category == "signing" }
+            return confirmed.compactMap { $0.details["attempt"].flatMap(Int.init) }.max()
+                ?? group.compactMap { $0.details["attempt"].flatMap(Int.init) }.max()
+        }
+        var latest = [String: Int]()
+        for group in jobs.values {
+            if let id = runID(group), let number = attempt(group) {
+                latest[id] = max(latest[id] ?? number, number)
+            }
+        }
+        let outcomes = jobs.values.compactMap { group -> String? in
+            if let id = runID(group), let number = attempt(group), let mostRecent = latest[id],
+               number < mostRecent { return nil }
+            if let confirmed = group.last(where: { $0.event == "dispatch.actionsJob" && $0.details["conclusion"] != nil }) {
+                return HostRun.State.action(status: confirmed.outcome, conclusion: confirmed.details["conclusion"]) == .failed
+                    ? "failed" : confirmed.outcome
+            }
+            if group.contains(where: { $0.event == "dispatch.jobCompleted" || $0.outcome == "completed" }) { return "completed" }
+            if let dispatch = group.compactMap({ $0.details["dispatchID"] }).first {
+                let history = decisions.filter { $0.details["dispatchID"] == dispatch }
+                if let exit = history.last(where: { $0.event == "dispatch.listenerExit" }) {
+                    return exit.outcome == "failed" ? "failed" : "unknown"
+                }
+                if history.contains(where: { $0.event == "dispatch.released" }) { return "unknown" }
+            }
+            return "running"
+        }
+        if outcomes.contains("running") { return "running" }
+        if outcomes.contains("failure") || outcomes.contains("failed") { return "failed" }
+        if outcomes.contains("unknown") { return "unknown" }
+        if let outcome = outcomes.first { return outcomes.allSatisfy { $0 == outcome } ? outcome : "completed" }
+        return deliveryOutcome(decisions)
+    }
+
+    private func deliveryOutcome(_ decisions: [AuditEvent]) -> String {
+        let states = ["dispatch.reserved", "dispatch.delivery", "dispatch.withdrawn", "dispatch.dispatched", "dispatch.withdrawalRescinded"]
+        if let last = decisions.last(where: { states.contains($0.event) }) {
+            if ["delivered", "pending"].contains(last.outcome), let exit = decisions.last(where: {
+                $0.event == "dispatch.listenerExit" && $0.operationID == last.operationID
+            }) { return exit.outcome == "failed" ? "failed" : "unknown" }
+            if ["delivered", "pending"].contains(last.outcome), decisions.contains(where: {
+                $0.event == "dispatch.released" && $0.operationID == last.operationID
+            }) { return "unknown" }
+            return last.outcome
+        }
+        if let exit = decisions.last(where: { $0.event == "dispatch.listenerExit" }) {
+            return exit.outcome == "failed" ? "failed" : "unknown"
+        }
+        return decisions.contains(where: { $0.event == "dispatch.released" }) ? "unknown" : "pending"
     }
 
     func encode(to encoder: any Encoder) throws {

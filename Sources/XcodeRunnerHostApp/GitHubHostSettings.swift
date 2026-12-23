@@ -1180,6 +1180,10 @@ final class GitHubHostSettings {
                 guard current() else { throw GitHubError.authenticationChanged }
                 result = CachedActions(snapshot: snapshot, checked: queueNow())
                 if case .jobs(let jobs, let attempt, _) = snapshot {
+                    if let run = key.attempt?.run {
+                        management?.settings?.audit.identify(jobs, repository: key.repository, run: run,
+                                                             attempt: key.attempt?.number ?? attempt.contents.runAttempt)
+                    }
                     record(GitHubClient.JobTiming.successes(in: jobs, workflow: attempt.contents.path), in: key.repository)
                 }
                 accessToken = token
@@ -1679,8 +1683,12 @@ extension GitHubHostSettings {
                     let attempt = ActionAttempt(run: run.id, number: number)
                     guard history.read[attempt] == nil else { continue }
                     do {
-                        timings += try await client.completedJobs(in: repository, run: run, number: number, accessToken: token,
-                                                                 quota: quota)
+                        let jobs = try await client.completedJobs(in: repository, run: run, number: number, accessToken: token,
+                                                                  quota: quota)
+                        if !Task.isCancelled {
+                            management?.settings?.audit.identify(jobs, repository: repository, run: run.id, attempt: number)
+                        }
+                        timings += GitHubClient.JobTiming.successes(in: jobs, workflow: run.path)
                         history.read[attempt] = run.updatedAt
                     } catch is GitHubClient.QueueQuota.Pause {
                         break runs

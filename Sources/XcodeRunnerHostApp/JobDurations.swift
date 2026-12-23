@@ -139,9 +139,14 @@ final class JobDurations {
             ($0.value, $0.key.uuidString) < ($1.value, $1.key.uuidString)
         })?.key else { return estimates }
         var ratios: [UUID: [Double]] = [:]
-        for times in durations.values {
+        for (key, times) in durations {
             guard let base = times[reference] else { continue }
-            for (id, duration) in times { ratios[id, default: []].append(duration / base) }
+            for (id, duration) in times {
+                ratios[id, default: []].append(duration / base)
+                if job == nil, let runs = comparable[key]?[id] {
+                    estimates.sampleCounts[id, default: 0] += runs.count { $0.exitedAt > $0.startedAt }
+                }
+            }
         }
         estimates.ratios = ratios.compactMapValues(Self.median)
         estimates.comparisons = ratios.mapValues(\.count)

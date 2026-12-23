@@ -28,6 +28,16 @@ struct AuditEvent: Codable, Sendable {
     var retentionDays: Int?
 }
 
+extension AuditEvent {
+    var identifiesWorkflowJob: Bool {
+        switch event {
+        case "dispatch.jobStarted", "dispatch.jobCompleted", "dispatch.actionsJob": true
+        case "signing.authorization", "signing.recheck": outcome == "succeeded" && details["dispatchID"] != nil
+        default: false
+        }
+    }
+}
+
 private struct AuditCursor: Codable {
     let eventID: String
     let since: Date?
@@ -46,6 +56,9 @@ struct AuditQuery: Codable, Sendable {
     var operationID: String?
     var submissionID: String?
     var dashboardID: String?
+    var dispatchID: String?
+    var githubRunID: String?
+    var githubAttempt: Int?
     var limit = 100
     var cursor: String?
 }
@@ -184,6 +197,15 @@ private actor AuditStore {
         migrator.registerMigration("Index audit submissions") { db in
             try #sql("CREATE INDEX auditSubmission ON auditEvents(json_extract(details, '$.submissionID'))").execute(db)
         }
+        migrator.registerMigration("Index dispatch observations") { db in
+            try #sql("CREATE INDEX auditRunner ON auditEvents(repository, json_extract(details, '$.runnerID'))").execute(db)
+            try #sql("CREATE INDEX auditDispatch ON auditEvents(json_extract(details, '$.dispatchID'))").execute(db)
+            try #sql("CREATE INDEX auditPreviousDispatch ON auditEvents(json_extract(details, '$.previousDispatchID'))").execute(db)
+            try #sql("CREATE INDEX auditFailedDelivery ON auditEvents(json_extract(details, '$.failedDeliveryID'))").execute(db)
+            try #sql("CREATE INDEX auditJobIdentity ON auditEvents(repository, json_extract(details, '$.scaleSetJobID'))").execute(db)
+            try #sql("CREATE INDEX auditRequestIdentity ON auditEvents(repository, json_extract(details, '$.runnerRequestID'))").execute(db)
+            try #sql("CREATE INDEX auditGitHubRun ON auditEvents(json_extract(details, '$.githubRunID'))").execute(db)
+        }
         try migrator.migrate(queue)
         database = queue
         return queue
@@ -194,6 +216,173 @@ private actor AuditStore {
         return state
     }
 
+    func identify(_ jobs: [ActionJob], repository: Int, run: Int64, attempt: Int?) {
+        let pickedUp = jobs.filter { ($0.runnerId ?? 0) > 0 }
+        guard !pickedUp.isEmpty else { return }
+        let time = now()
+        do {
+            try open().write { db in
+                let repo = String(repository)
+                let cutoff = try Self.state(db).cutoff(at: time) ?? .distantPast
+                for job in pickedUp {
+                    guard let runner = job.runnerId else { continue }
+                    let key = String(runner)
+                    let number = attempt.map(String.init)
+                    let id = "actions/\(repo)/\(run)/\(number ?? "unknown")/\(job.id)/\(job.conclusion ?? job.status)"
+                    let matches = AuditEvent.where {
+                        $0.repository.eq(repo) && $0.occurredAt.gte(cutoff) && $0.category.eq("dispatch") &&
+                        #sql("json_extract(\($0.details), '$.runnerID')", as: String?.self).eq(key)
+                    }
+                    let candidates = try matches.order { $0.id.desc() }.fetchAll(db).filter { candidate in
+                        if let known = candidate.details["actionsJobID"], known != String(job.id) { return false }
+                        if let known = candidate.details["githubRunID"], known != String(run) { return false }
+                        if let known = candidate.details["attempt"], let number, known != number { return false }
+                        return true
+                    }
+                    guard var entry = candidates.first(where: { $0.event == "dispatch.jobStarted" }) ?? candidates.first,
+                          try AuditEvent.where({ $0.eventID.eq(id) }).fetchOne(db) == nil else { continue }
+                    entry.id = nil
+                    entry.eventID = id
+                    entry.event = "dispatch.actionsJob"
+                    entry.reason = nil
+                    entry.occurredAt = time
+                    entry.recordedAt = time
+                    entry.details["githubRunID"] = String(run)
+                    if let number { entry.details["attempt"] = number }
+                    entry.details["actionsJobID"] = String(job.id)
+                    entry.details["match"] = "actionsRunner"
+                    entry.details["conclusion"] = job.conclusion
+                    if let start = job.startedAt, let end = job.completedAt, end >= start {
+                        entry.details["executionMS"] = String(Int(end.timeIntervalSince(start) * 1000))
+                    }
+                    entry.outcome = job.conclusion ?? job.status
+                    try Self.insertReport(entry, in: db, cutoff: cutoff)
+                }
+            }
+        } catch { markMissing(time) }
+    }
+
+    private static let pickupEvents = ["dispatch.jobStarted", "dispatch.jobCompleted"]
+
+    private static func related(to entry: AuditEvent, in db: Database, cutoff: Date) throws -> [AuditEvent] {
+        guard let repository = entry.repository else { return [] }
+        var candidates = [AuditEvent]()
+        if let runner = entry.details["runnerID"] {
+            candidates += try AuditEvent.where {
+                $0.repository.eq(repository) && $0.occurredAt.gte(cutoff) &&
+                $0.category.eq("dispatch") &&
+                #sql("json_extract(\($0.details), '$.runnerID')", as: String?.self).eq(runner)
+            }.fetchAll(db)
+        }
+        if let set = entry.details["scaleSetID"] {
+            let reports = AuditEvent.where {
+                $0.repository.eq(repository) && $0.occurredAt.gte(cutoff) &&
+                $0.event.in(pickupEvents + ["dispatch.actionsJob"]) &&
+                #sql("json_extract(\($0.details), '$.scaleSetID')", as: String?.self).eq(set)
+            }
+            if let uuid = entry.details["scaleSetJobID"] {
+                candidates += try reports.where {
+                    #sql("json_extract(\($0.details), '$.scaleSetJobID')", as: String?.self).eq(uuid)
+                }.fetchAll(db)
+            }
+            if let request = entry.details["runnerRequestID"], request != "0" {
+                candidates += try reports.where {
+                    #sql("json_extract(\($0.details), '$.runnerRequestID')", as: String?.self).eq(request)
+                }.fetchAll(db)
+            }
+        }
+        var seen = Set([entry.eventID])
+        return candidates.filter { seen.insert($0.eventID).inserted }
+    }
+
+    private static let identityKeys = ["runnerID", "scaleSetJobID", "runnerRequestID", "githubRunID", "attempt"]
+
+    private static func resolve(_ entry: inout AuditEvent, in db: Database, cutoff: Date) throws {
+        let keys = identityKeys
+        let candidates = try related(to: entry, in: db, cutoff: cutoff)
+        var matches = [AuditEvent]()
+        var checked = Set([entry.operationID])
+        for var candidate in candidates where checked.insert(candidate.operationID).inserted {
+            let linked = try AuditEvent.where {
+                $0.operationID.eq(candidate.operationID) && $0.occurredAt.gte(cutoff) &&
+                $0.event.in(pickupEvents + ["dispatch.actionsJob"])
+            }.fetchAll(db)
+            for item in linked {
+                for key in keys where candidate.details[key] == nil { candidate.details[key] = item.details[key] }
+            }
+            guard !keys.contains(where: { key in
+                guard let existing = candidate.details[key], let incoming = entry.details[key] else { return false }
+                return existing != incoming
+            }) else { continue }
+            if let id = candidate.details["dispatchID"] {
+                // Restricted evidence can rule out a match. Never copy signing fields
+                // into an operational event visible to dashboards.
+                let authorizations = try AuditEvent.where {
+                    $0.category.eq("signing") && $0.occurredAt.gte(cutoff) &&
+                    #sql("json_extract(\($0.details), '$.dispatchID')", as: String?.self).eq(id)
+                }.fetchAll(db)
+                if authorizations.contains(where: { report in
+                    report.identifiesWorkflowJob && keys.contains { key in
+                        guard let existing = report.details[key], let incoming = entry.details[key] else { return false }
+                        return existing != incoming
+                    }
+                }) { continue }
+            }
+            matches.append(candidate)
+        }
+        // A request ID can recur across workflow attempts. Prefer an explicit runner
+        // or job match and leave an ambiguous observation unattached.
+        // A report carrying both a request and a job UUID can connect an
+        // unresolved group to one dispatch. All known identifiers must agree.
+        if matches.count > 1, matches.count(where: { $0.details["dispatchID"] != nil }) == 1,
+           keys.allSatisfy({ key in Set(matches.compactMap { $0.details[key] }).count <= 1 }) {
+            matches.removeAll { $0.details["dispatchID"] == nil }
+        }
+        for key in keys {
+            if let value = entry.details[key], matches.contains(where: { $0.details[key] == value }) {
+                matches.removeAll { $0.details[key] != value }
+            }
+        }
+        guard matches.count == 1, let match = matches.first else { return }
+        attach(&entry, to: match)
+        for key in keys where entry.details[key] == nil { entry.details[key] = match.details[key] }
+    }
+
+    private static func attach(_ entry: inout AuditEvent, to match: AuditEvent) {
+        entry.mac = match.mac
+        entry.macName = match.macName
+        entry.operationID = match.operationID
+        for key in ["dispatchID", "previousDispatchID", "failedDeliveryID", "attemptID", "macID", "slot", "demandID", "demandRunID", "demandJobID"] {
+            entry.details[key] = match.details[key]
+        }
+        entry.details["match"] = match.details["dispatchID"] == nil ? "unresolved" : "runner"
+    }
+
+    private static func insertReport(_ entry: AuditEvent, in db: Database, cutoff: Date) throws {
+        try AuditEvent.insert { entry }.execute(db)
+        // Completion can precede the first report that names the runner.
+        let related = try Self.related(to: entry, in: db, cutoff: cutoff)
+        var checked = Set<String>()
+        for var orphan in related where orphan.details["dispatchID"] == nil {
+            let id = orphan.operationID
+            guard id != entry.operationID, checked.insert(id).inserted else { continue }
+            let group = try AuditEvent.where {
+                $0.operationID.eq(id) && $0.category.eq("dispatch") && $0.occurredAt.gte(cutoff)
+            }.fetchAll(db)
+            for report in group {
+                for key in Self.identityKeys where orphan.details[key] == nil {
+                    orphan.details[key] = report.details[key]
+                }
+            }
+            try Self.resolve(&orphan, in: db, cutoff: cutoff)
+            guard orphan.operationID == entry.operationID || orphan.details["dispatchID"] != nil else { continue }
+            for var report in group {
+                Self.attach(&report, to: orphan)
+                try AuditEvent.update(report).execute(db)
+            }
+        }
+    }
+
     func append(_ event: AuditEvent) throws {
         var entry = event
         entry.recordedAt = now()
@@ -201,7 +390,15 @@ private actor AuditStore {
             try open(since: min(entry.occurredAt, entry.recordedAt)).write { db in
                 var settings = try Self.state(db)
                 includeFailures(in: &settings)
-                try AuditEvent.insert { entry }.execute(db)
+                if entry.category == "dispatch", Self.pickupEvents.contains(entry.event) {
+                    let cutoff = settings.cutoff(at: entry.recordedAt) ?? .distantPast
+                    if entry.details["dispatchID"] == nil {
+                        try Self.resolve(&entry, in: db, cutoff: cutoff)
+                    }
+                    try Self.insertReport(entry, in: db, cutoff: cutoff)
+                } else {
+                    try AuditEvent.insert { entry }.execute(db)
+                }
                 try settings.expire(in: db, at: entry.recordedAt)
                 if missedWrite != nil || settings.retentionDays != nil {
                     try AuditState.update(settings).execute(db)
@@ -209,7 +406,7 @@ private actor AuditStore {
             }
             clearGap()
         } catch {
-            markMissing(entry.occurredAt)
+            markMissing(event.occurredAt)
             Logger(subsystem: "lynnpd.xcodehomerunner", category: "Audit").error("Could not save an audit event.")
             throw HostSettingsError("The manager could not save the audit event. Check disk space and permissions.")
         }
@@ -320,6 +517,69 @@ private actor AuditStore {
             if let cutoff = settings.cutoff(at: now) {
                 rows = rows.where { $0.occurredAt.gte(cutoff) }
             }
+            var traceGaps: [String] = []
+            if query.githubRunID != nil || query.dispatchID != nil {
+                var ids = Set([query.dispatchID].compactMap { $0 })
+                var unresolved = Set<String>()
+                if let run = query.githubRunID {
+                    let matches = try rows.where {
+                        #sql("json_extract(\($0.details), '$.githubRunID')", as: String?.self).eq(run)
+                    }.fetchAll(db)
+                    let evidence = matches.filter(\.identifiesWorkflowJob)
+                    let operations = Array(Set(evidence.map { $0.details["dispatchID"] ?? $0.operationID }))
+                    let reports = try rows.where {
+                        $0.operationID.in(operations) && $0.event.in(Self.pickupEvents + ["dispatch.actionsJob"])
+                    }.fetchAll(db)
+                    let verified = evidence.filter { $0.category == "signing" }
+                    for (id, group) in Dictionary(grouping: reports + verified, by: { $0.details["dispatchID"] ?? $0.operationID }) {
+                        let confirmed = group.filter { $0.event == "dispatch.actionsJob" || $0.category == "signing" }
+                        let known = Set(confirmed.compactMap { $0.details["attempt"] })
+                        let attempts = known.isEmpty ? Set(group.compactMap { $0.details["attempt"] }) : known
+                        if let number = query.githubAttempt, !attempts.contains(String(number)) {
+                            if attempts.isEmpty { traceGaps.append("unresolvedAttempt/" + id) }
+                            continue
+                        }
+                        if group.contains(where: { $0.details["dispatchID"] != nil }) { ids.insert(id) }
+                        else { unresolved.insert(id); traceGaps.append("unresolvedDispatch/" + id) }
+                    }
+                }
+                let confirmed = ids
+                var demandByDispatch = [String: String]()
+                var pickedUp = Set<String>()
+                var remaining = ids
+                while !remaining.isEmpty {
+                    let batch = remaining.map(Optional.some)
+                    remaining.removeAll()
+                    let matches = try rows.where {
+                        $0.event.neq("dispatch.candidate") && (
+                        #sql("json_extract(\($0.details), '$.dispatchID')", as: String?.self).in(batch) ||
+                        #sql("json_extract(\($0.details), '$.failedDeliveryID')", as: String?.self).in(batch) ||
+                        #sql("json_extract(\($0.details), '$.previousDispatchID')", as: String?.self).in(batch))
+                    }.fetchAll(db)
+                    for match in matches {
+                        if match.identifiesWorkflowJob, let id = match.details["dispatchID"] { pickedUp.insert(id) }
+                        guard match.category == "dispatch" else { continue }
+                        if let demand = match.details["demandID"], let id = match.details["dispatchID"] {
+                            demandByDispatch[id] = demand
+                        }
+                        let linked = ["previousDispatchID", "failedDeliveryID", "dispatchID"]
+                        for id in linked.compactMap({ match.details[$0] }) {
+                            if ids.insert(id).inserted { remaining.insert(id) }
+                        }
+                    }
+                }
+                if query.githubRunID != nil {
+                    // Keep retries which never picked up a job. Only confirmed pickups
+                    // contribute job outcomes to a workflow or attempt trace.
+                    ids.subtract(pickedUp.subtracting(confirmed))
+                }
+                let demands = Set(ids.compactMap { demandByDispatch[$0] })
+                let dispatches = ids.map(Optional.some)
+                let other = Array(demands.union(unresolved))
+                rows = rows.where {
+                    #sql("json_extract(\($0.details), '$.dispatchID')", as: String?.self).in(dispatches) || $0.operationID.in(other)
+                }
+            }
             if query.cursor != nil {
                 guard let boundary = try rows.where({ $0.eventID.eq(bounds.eventID) }).fetchOne(db)?.id else {
                     throw HostSettingsError("This audit cursor is no longer available. Start a new search.")
@@ -359,6 +619,7 @@ private actor AuditStore {
             }
             for index in events.indices { events[index].id = nil }
             var page = settings.page(events, cursor: next, start: bounds.since, end: bounds.until, now: now)
+            page.coverage.gaps += traceGaps
             var losses = AuditEvent.where { $0.event.eq("audit.runnerRemovedWithGap") || $0.event.eq("audit.missing") }
             if !administrator { losses = losses.where { !$0.restricted } }
             if let start = bounds.since { losses = losses.where { $0.occurredAt.gte(start) } }
@@ -386,6 +647,14 @@ final class AuditLog {
     private let store: AuditStore
     private var pending: Task<Void, Never>?
     func receive(_ events: [AuditEvent]) async throws { try await store.receive(events) }
+
+    func identify(_ jobs: [ActionJob], repository: Int, run: Int64, attempt: Int?) {
+        let previous = pending
+        pending = Task { [store] in
+            await previous?.value
+            await store.identify(jobs, repository: repository, run: run, attempt: attempt)
+        }
+    }
     private var activeRequests = 0
     private var drainWaiters: [CheckedContinuation<Void, Never>] = []
     var isWaitingForRequests: Bool { !drainWaiters.isEmpty }

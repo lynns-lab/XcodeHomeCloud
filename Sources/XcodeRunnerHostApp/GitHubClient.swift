@@ -265,7 +265,7 @@ struct GitHubClient: Sendable {
     }
 
     func completedJobs(in repository: Int, run: CompletedRun, number: Int, accessToken: String,
-                       quota: QueueQuota) async throws -> [JobTiming] {
+                       quota: QueueQuota) async throws -> [ActionJob] {
         let source = ReadSource(quota: quota, repository: repository)
         struct Jobs: Decodable { let jobs: [ActionJob] }
         let decoder = Self.actionsDecoder()
@@ -275,7 +275,7 @@ struct GitHubClient: Sendable {
                                    previous: [:], saving: &unused) {
             try decoder.decode(Jobs.self, from: $0).jobs
         }
-        return JobTiming.successes(in: jobs, workflow: run.path)
+        return jobs
     }
 
     func removeJobScaleSet(_ name: String, in repository: GitHubRepository, accessToken: String) async throws {

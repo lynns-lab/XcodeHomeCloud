@@ -100,6 +100,9 @@ extension HostControl {
             static let configuration = CommandConfiguration(abstract: "Follow an operation through its recorded steps.")
             @Option var operation: String?
             @Option var submission: String?
+            @Option var dispatch: String?
+            @Option var githubRun: String?
+            @Option var attempt: Int?
             @Option(help: "Submitting dashboard pairing ID.") var dashboard: String?
             @Option(help: "Archive or TestFlight run ID.") var distribution: String?
             @OptionGroup var host: LocalHostOption
@@ -107,12 +110,22 @@ extension HostControl {
 
             @MainActor func run() async throws {
                 let target = try host.destination()
-                guard [operation, distribution, submission].compactMap({ $0 }).count == 1,
+                guard [operation, distribution, submission, dispatch, githubRun].compactMap({ $0 }).count == 1,
+                      attempt == nil || githubRun != nil,
                       dashboard == nil || submission != nil else {
-                    throw ValidationError("Choose --operation ID, --distribution ID or --submission ID [--dashboard ID].")
+                    throw ValidationError("Choose --operation ID, --distribution ID, --submission ID [--dashboard ID], --dispatch ID or --github-run ID [--attempt N].")
                 }
                 var query = AuditQuery()
-                if let submission {
+                if let dispatch {
+                    guard let id = UUID(uuidString: dispatch) else { throw ValidationError("Invalid dispatch ID.") }
+                    query.dispatchID = id.uuidString
+                } else if let githubRun {
+                    guard let id = Int64(githubRun), id > 0, attempt.map({ $0 > 0 }) ?? true else {
+                        throw ValidationError("Use a positive GitHub run ID and attempt.")
+                    }
+                    query.githubRunID = String(id)
+                    query.githubAttempt = attempt
+                } else if let submission {
                     guard let id = UUID(uuidString: submission) else { throw ValidationError("Invalid submission ID.") }
                     query.submissionID = id.uuidString
                     if let dashboard {
@@ -135,7 +148,8 @@ extension HostControl {
                 if submission != nil, Set(events.map { $0.details["initiator"] ?? $0.actor }).count > 1 {
                     throw ValidationError("Multiple dashboards used this submission ID. Add --dashboard ID.")
                 }
-                let trace = AuditTrace(events: events.reversed(), gaps: gaps.sorted())
+                let trace = AuditTrace(events: events.reversed(), gaps: gaps.sorted(),
+                                       workflow: githubRun != nil, dispatchID: query.dispatchID)
                 if json { return try HostControl.write(trace) }
                 for item in trace.events {
                     print(item.occurredAt.ISO8601Format(), item.eventID, item.event, item.outcome,
