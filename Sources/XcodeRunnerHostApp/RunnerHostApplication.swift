@@ -478,16 +478,24 @@ extension NativeReport {
         }
     }
 
-    func run(withdrawn: @escaping @MainActor () -> Bool,
+    func run(audit: RunnerAudit? = nil, withdrawn: @escaping @MainActor () -> Bool,
              worker: @escaping @MainActor () throws -> Bool, observed: @escaping @MainActor () -> Void,
              launch: @escaping @MainActor @Sendable (Int32) async throws -> Void) async throws {
+        var finished = false
+        defer {
+            audit?.ended(failed: !finished, withdrawn: withdrawn(), cancelled: Task.isCancelled)
+        }
         guard let reservation else { throw CancellationError() }
         try await reservation.withDescriptor { slot in
             try await reservation.waitUntilReady()
-            try await Self.monitor(withdrawn: withdrawn, worker: worker, observed: observed) {
+            try await Self.monitor(withdrawn: withdrawn, worker: worker, observed: {
+                audit?.workerObserved()
+                observed()
+            }) {
                 try await launch(slot)
             }
         }
+        finished = true
     }
 
     private static func monitor(withdrawn: @escaping @MainActor () -> Bool, worker: @escaping @MainActor () throws -> Bool,
@@ -1197,6 +1205,8 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
         let name = folder.registration.name
         let trace = GitHubJobTimeline.Context(timeline: githubTimeline, repositoryID: job.repositoryID,
                                              workload: folder.workload, listener: .init(name: name))
+        let audit = RunnerAudit(job: job, slot: slot.offer.number, workload: folder.workload.rawValue,
+                                manager: slot.manager?.id, installation: installation, settings: settings)
         let location = slot.manager?.id ?? settings.management.hostID
         @MainActor func record(_ event: GitHubJobTimeline.Event, _ outcome: GitHubJobTimeline.Outcome? = nil) {
             trace.record(event) {
@@ -1211,7 +1221,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
         var failure: NativeRunnerFolder.Failure?
         let measurements = GitHubBuildCache()
         do {
-            try await slot.run(withdrawn: { self.plan.withdrawn.contains(job.id) }, worker: {
+            try await slot.run(audit: audit, withdrawn: { self.plan.withdrawn.contains(job.id) }, worker: {
                 guard let group = self.serviceGroups[directory.name] else { return false }
                 return try Self.jobWorker(inGroup: group) != nil
             }, observed: { record(.workerObserved) }) { descriptor in
@@ -1235,7 +1245,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
                 try await self.launchJob(runtime, name: directory.name, configuration: job.jit, jobStorage: slot.jobStorage,
                                          slot: descriptor, cache: service, signing: signing?.path, pinnedDeveloperDirectory: pinned,
                                          measurements: measurements, repository: job.repositoryID,
-                                         launched: { record(.runnerLaunched) })
+                                         audit: audit, launched: { audit.launched(); record(.runnerLaunched) })
             }
             record(.admissionEnded, .finished)
         } catch {
@@ -1245,6 +1255,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
         slot.finishing = true
         slot.release(on: settings)
         endActivity()
+        audit.cleanedUp()
         do {
             try await slot.finish(job, error: failure?.message, usage: measurements?.usage(), on: settings) { request in
                 guard let manager = slot.manager else { throw HostLinkError.unexpectedReply }
@@ -1431,7 +1442,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
 
     private func launchJob(_ directory: URL, name: String, configuration: String, jobStorage: HostInstallation.Storage?,
                            slot: Int32, cache: CompilerService?, signing: String?, pinnedDeveloperDirectory: String?,
-                           measurements: GitHubBuildCache?, repository: Int,
+                           measurements: GitHubBuildCache?, repository: Int, audit: RunnerAudit,
                            launched: @MainActor @Sendable () -> Void) async throws {
         try await requireJobStorage()
         let log = logs.appending(path: name + ".log")
@@ -1508,7 +1519,12 @@ private final class RunnerHost: NSObject, NSApplicationDelegate, NSMenuDelegate 
             let group = execution.processIdentifier.value
             self.serviceGroups[name] = group
             launched()
-            try await Self.cleanUpServiceGroupAfterExit(group)
+            do { try await Self.cleanUpServiceGroupAfterExit(group) }
+            catch { audit.cleanupFailed = true; throw error }
+        }
+        switch result.terminationStatus {
+        case .exited(let status): audit.exitStatus = status
+        case .signaled(let signal): audit.signal = signal
         }
         guard result.terminationStatus == .exited(0) else {
             throw HostSettingsError("GitHub runner \(name) ended with \(result.terminationStatus). See \(log.path).")

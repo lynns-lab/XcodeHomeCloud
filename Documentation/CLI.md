@@ -82,6 +82,10 @@ A reservation records either an assignment or count-only demand. Check candidate
 
 The manager uses GitHub start messages and its existing Actions reads to resolve attempts. When GitHub has not confirmed the attempt, the filtered trace reports a gap. Omit `--attempt` to inspect all observed attempts. The absence of a match does not establish that no job ran.
 
+For each dispatch, inspect `runner.received`, `runner.launched`, `runner.workerObserved`, `runner.listenerExit` and `runner.cleanup`. The manager can receive these events later or in a different order. The trace sorts the runner’s reports by their source sequence. Check `gaps` for missing exit or cleanup reports after release. A listener exit does not confirm the GitHub conclusion. A VM launch means the job was sent to the guest. A missing guest status stays unknown. Older guests report an untyped `guestStatus`, while newer guests distinguish `exitStatus` and `signal`.
+
+`startupMS` measures receipt to the first worker observation. `executionMS` on a listener exit measures the interval from worker observation to listener termination. Both use the executing Mac’s uptime. For pickup retries, inspect each dispatch and its predecessor separately.
+
 ### Explain a dashboard run
 
 Copy the submission ID from the Runs detail or the CLI's standard error. Run `xcode-runner host audit trace --submission ID --json`. If two dashboards used the same ID, add `--dashboard PAIRING_ID`. The summary describes the latest attempt. Earlier refusals, interrupted attempts and cleanup warnings remain in the event list.

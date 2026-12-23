@@ -70,6 +70,7 @@ package struct VMReport: Codable, Sendable {
     package var iOSRuntimes: [String]?
     package var error: String?
     package var exitStatus: Int32?
+    package var signaled: Bool?
     package var supportsClockResync: Bool?
     package var supportsRelease: Bool?
     package var supportsReleaseRoutes: Bool?

@@ -583,7 +583,11 @@ extension VMImage {
                         continue
                     }
                     try await slot.runIfAvailable {
-                        try await VMWorker.withGuest(image: image, slot: slot.number) { wire, listener in
+                        var admission: RunnerAudit?
+                        try await VMWorker.withGuest(image: image, slot: slot.number, cleanedUp: { success in
+                            if !success { admission?.cleanupFailed = true }
+                            admission?.cleanedUp()
+                        }) { wire, listener in
                             slot.worker = listener
                             slot.failure = nil
                             defer {
@@ -593,7 +597,15 @@ extension VMImage {
                             let location = GitHubJobDispatch.Slot(mac: pairing, number: slot.number)
                             guard let job = try await slot.waitForJob(on: wire, at: location, manager: manager) else { return }
                             defer { slot.release() }
-                            try slot.consume(job.repositoryID)
+                            let audit = RunnerAudit(job: job, slot: slot.number, manager: manager?.id,
+                                                    installation: installation, settings: settings)
+                            admission = audit
+                            do { try slot.consume(job.repositoryID) }
+                            catch {
+                                audit.ended(failed: true, withdrawn: controls.plan?.withdrawn.contains(job.id) == true,
+                                            cancelled: Task.isCancelled)
+                                throw error
+                            }
                             let trace = GitHubJobTimeline.Context(timeline: timeline, repositoryID: job.repositoryID,
                                                                   workload: .macOS, listener: .init(name: location.name))
                             @MainActor func record(_ event: GitHubJobTimeline.Event, _ outcome: GitHubJobTimeline.Outcome? = nil) {
@@ -623,11 +635,16 @@ extension VMImage {
                                         let identity = CompilerJobID(run: run, runner: runner, name: location.name)
                                         return await cache.open(repository: job.repositoryID, isPublic: true, job: identity)
                                     }
-                                }, measured: { usage = $0 }, launched: { record(.runnerLaunched) }, monitor: {
-                                    try await slot.monitor(job, started: { listener.workerStarted }) { record(.workerObserved) }
+                                }, measured: { usage = $0 }, audit: audit, launched: { record(.runnerLaunched) }, monitor: {
+                                    try await slot.monitor(job, started: { listener.workerStarted }) {
+                                        audit.workerObserved()
+                                        record(.workerObserved)
+                                    }
                                 }, retire: { try await listener.retire() })
                                 result = nil
                             } catch { result = error }
+                            audit.ended(failed: result != nil, withdrawn: controls.plan?.withdrawn.contains(job.id) == true,
+                                        cancelled: Task.isCancelled)
                             record(.admissionEnded, result == nil ? .finished : .failed)
                             try await Self.withCleanup {
                                 if let result { throw result }
@@ -712,7 +729,8 @@ extension VMImage {
     static func dispatchJob(
         on wire: VMWire, job: GitHubRunnerJob,
         cacheWire: VMWire? = nil, openCache: @MainActor (Int) async -> CompilerJobSession? = { _ in nil },
-        measured: (CompilationCacheUsage) -> Void = { _ in }, launched: () -> Void, monitor: @escaping @MainActor @Sendable () async throws -> Void,
+        measured: (CompilationCacheUsage) -> Void = { _ in }, audit: RunnerAudit? = nil,
+        launched: () -> Void, monitor: @escaping @MainActor @Sendable () async throws -> Void,
         retire: @escaping @MainActor @Sendable () async throws -> Void
     ) async throws {
         try await withCleanup {
@@ -725,6 +743,7 @@ extension VMImage {
             } else {
                 try await wire.send(VMTask.run(jit: job.jit, cache: access))
             }
+            audit?.launched()
             launched()
             // GitHub permits five days of execution in addition to listener startup and pickup.
             let outcome = try await withThrowingTaskGroup(of: VMReport?.self) { group in
@@ -735,6 +754,7 @@ extension VMImage {
             }
             guard let outcome else { return }
             if let message = outcome.error {
+                audit?.guestError = true
                 let description = String(message.unicodeScalars.prefix(512).filter { !CharacterSet.controlCharacters.contains($0) })
                 throw HostSettingsError("The guest Actions listener could not start. \(description)")
             }
@@ -742,11 +762,19 @@ extension VMImage {
             guard let status = outcome.exitStatus else {
                 throw HostSettingsError("The guest Actions listener failed.")
             }
+            switch outcome.signaled {
+            case true: audit?.signal = status
+            case false: audit?.exitStatus = status
+            case nil: audit?.guestStatus = status
+            }
             if status != 0 {
-                // The guest reports only the termination status, which is a signal number after an uncaught signal.
                 throw HostSettingsError("The guest Actions listener ended with status \(status).")
             }
-        } cleanup: { try await retire() }
+        } cleanup: {
+            audit?.listenerStopped()
+            do { try await retire() }
+            catch { audit?.cleanupFailed = true; throw error }
+        }
     }
 }
 #endif

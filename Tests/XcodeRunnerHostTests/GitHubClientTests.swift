@@ -1594,6 +1594,7 @@ struct GitHubClientTests {
     @MainActor @Test(arguments: [
         (VMReport(usage: .init(hits: 3, cacheableTasks: 5), exitStatus: 0), nil),
         (VMReport(exitStatus: 4), "The guest Actions listener ended with status 4."),
+        (VMReport(), "The guest Actions listener failed."),
         (VMReport(error: "Proxy unavailable"), "The guest Actions listener could not start. Proxy unavailable")
     ])
     func onlyTheSingleJobConfigurationCrossesTheGuestSocket(report: VMReport, expectedError: String?) async throws {
@@ -1631,6 +1632,11 @@ struct GitHubClientTests {
             try await guest.send(report)
         }
         defer { agent.cancel() }
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let installation = HostInstallation(homeDirectory: root)
+        let manager = UUID()
+        let audit = RunnerAudit(job: job, slot: 1, manager: manager, installation: installation, settings: nil)
         var retired = false
         var measured: CompilationCacheUsage?
         let controls = PublicRunnerControls(installation: .init(homeDirectory: .temporaryDirectory), pinnedRepositoryID: 1)
@@ -1648,7 +1654,7 @@ struct GitHubClientTests {
                         #expect(run == 18)
                         return CompilerSession(read: { $0 == key ? output : nil }, submit: nil)
                     }
-                }, measured: { measured = $0 }, launched: {
+                }, measured: { measured = $0 }, audit: audit, launched: {
                     #expect(activities.active == 1)
                 }, monitor: {
                     try await slot.monitor(job, started: { false }, observed: {})
@@ -1662,6 +1668,14 @@ struct GitHubClientTests {
             #expect(error.message == expectedError)
         }
         try await agent.value
+        audit.ended(failed: expectedError != nil, withdrawn: false, cancelled: false)
+        audit.cleanedUp()
+        let observations = try installation.auditQueue.delivery(for: manager).reports
+        let result = try #require(observations.first { $0.name == "runner.listenerExit" })
+        #expect(result.source == .vm && result.operation == job.id)
+        #expect(result.details["guestStatus"] == report.exitStatus.map(String.init))
+        if report.error != nil { #expect(result.reason == "startupFailed") }
+        if report.exitStatus == nil && report.error == nil { #expect(result.outcome == "unknown") }
         #expect(measured == report.usage)
         #expect(retired)
         #expect(activities.started == 1 && activities.active == 0)

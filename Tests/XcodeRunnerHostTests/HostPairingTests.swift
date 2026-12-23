@@ -1632,6 +1632,24 @@ struct HostPairingTests {
         #expect(Set(history.events.map(\.operationID)).count == 1)
         #expect(AuditTrace(events: history.events, gaps: []).summary.outcome == "interrupted")
         #expect(history.events.allSatisfy { $0.details["target"] == "manager" })
+        let first = GitHubRunnerJob(id: UUID(), repositoryID: 1, repository: "org/project", runnerID: 2, jit: "one-job", policy: nil)
+        let audit = RunnerAudit(job: first, slot: 1, workload: "macOS", manager: id,
+                                installation: restored, settings: worker)
+        audit.launched()
+        audit.signal = 9
+        audit.ended(failed: true, withdrawn: false, cancelled: false)
+        audit.cleanedUp()
+        let reports = try restored.auditQueue.delivery(for: id)
+        #expect(!String(decoding: try JSONEncoder().encode(reports), as: UTF8.self).contains("one-job"))
+        for _ in 0..<2 { try await reopened.receiveAudit(reports, from: runner) }
+        try restored.auditQueue.acknowledge(reports, for: id)
+        guard case .audit(let launch) = await reopened.answerAudit(.list(.init(dispatchID: first.id.uuidString))) else {
+            throw HostLinkError.unexpectedReply
+        }
+        let trace = AuditTrace(events: launch.events, gaps: [], dispatchID: first.id.uuidString)
+        #expect(trace.events.map(\.event) == ["runner.received", "runner.launched", "runner.listenerExit", "runner.cleanup"])
+        #expect(trace.events.first { $0.event == "runner.listenerExit" }?.details["signal"] == "9")
+        #expect(trace.events.allSatisfy { $0.mac == id.uuidString })
         let blocked = restored.hostRoot.appending(path: "PendingAudit/" + id.uuidString)
         try FileManager.default.removeItem(at: blocked)
         try Data().write(to: blocked)
@@ -5139,16 +5157,21 @@ struct HostPairingTests {
         try dispatch.updateLabels([1: folder.labels], for: host.management.hostID)
         dispatch.open(intake)
         let job = try await slot.receive(on: host) { _ in }
+        let audit = RunnerAudit(job: job, slot: 0, workload: slot.offer.workload.rawValue, manager: nil,
+                                installation: host.installation, settings: host)
+        defer { await host.audit.flush() }
         let (launched, start) = AsyncStream<Void>.makeStream()
         let (running, done) = AsyncStream<Void>.makeStream()
         var observed = false
         let run = Task {
-            try await slot.run(withdrawn: { exit == .withdrawn }, worker: { exit == .ranJob }, observed: {
+            try await slot.run(audit: audit, withdrawn: { exit == .withdrawn }, worker: { exit == .ranJob }, observed: {
                 observed = true
                 done.finish()
             }) { _ in
+                audit.launched()
                 start.finish()
                 if exit != .unused { for await _ in running {} }
+                audit.exitStatus = 0
             }
         }
         defer { run.cancel() }
@@ -5162,6 +5185,21 @@ struct HostPairingTests {
         }
         #expect(observed == (exit == .ranJob))
         slot.release(on: host)
+        audit.cleanedUp()
+        guard case .audit(let page) = await host.answerAudit(.list(.init(dispatchID: job.id.uuidString))) else {
+            throw HostLinkError.unexpectedReply
+        }
+        let records = page.events.filter { $0.category == "runner" }
+        let listener = try #require(records.first { $0.event == "runner.listenerExit" })
+        #expect(records.first?.event == "runner.cleanup")
+        #expect(listener.mac == "manager" && listener.details["elapsedMS"] != nil)
+        #expect(records.contains { $0.event == "runner.workerObserved" } == observed)
+        switch exit {
+        case .unused: #expect(listener.reason == "startupFailed")
+        case .withdrawn: #expect(listener.reason == "withdrawn")
+        case .cancelled: #expect(listener.reason == "cancelled")
+        case .ranJob: #expect(listener.outcome == "finished" && listener.details["executionMS"] != nil)
+        }
         let failure = failures[folder.directory.url]
         if exit == .unused {
             #expect(failure?.message == "The GitHub runner exited while a job was still awaiting pickup. See the runner log.")

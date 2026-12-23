@@ -1,0 +1,105 @@
+import Foundation
+import OSLog
+import XcodeRunnerHostSupport
+
+/// One admission on one Mac. Keep the original destination even if the pairing changes mid-job.
+@MainActor final class RunnerAudit {
+    private let dispatch: UUID
+    private let repository: String
+    private let source: AuditObservation.Source
+    private let fields: [String: String]
+    private let installation: HostInstallation
+    private let manager: UUID?
+    private let settings: HostSettingsModel?
+    private let received = ProcessInfo.processInfo.systemUptime
+    private var sequence = 0
+    private var launchedAt: TimeInterval?
+    private var workerAt: TimeInterval?
+    private var exitedAt: TimeInterval?
+    var exitStatus: Int32?
+    var signal: Int32?
+    var guestStatus: Int32?
+    var guestError = false
+    var cleanupFailed = false
+
+    init(job: GitHubRunnerJob, slot: Int, workload: String? = nil, manager: UUID?,
+         installation: HostInstallation, settings: HostSettingsModel?) {
+        dispatch = job.id
+        repository = String(job.repositoryID)
+        source = workload == nil ? .vm : .runner
+        fields = ["dispatchID": job.id.uuidString, "attemptID": job.id.uuidString, "runnerID": String(job.runnerID),
+                  "slot": String(slot), "workload": workload ?? "publicVM"]
+        self.manager = manager
+        self.installation = installation
+        self.settings = settings
+        record("received", "pending")
+    }
+
+    private func milliseconds(_ start: TimeInterval, _ end: TimeInterval) -> String {
+        String(Int((end - start) * 1000))
+    }
+
+    func launched() {
+        let now = ProcessInfo.processInfo.systemUptime
+        launchedAt = now
+        record("launched", "pending", details: ["launchMS": milliseconds(received, now)])
+    }
+
+    func workerObserved() {
+        let now = ProcessInfo.processInfo.systemUptime
+        workerAt = now
+        record("workerObserved", "running", details: ["startupMS": milliseconds(received, now)])
+    }
+
+    func listenerStopped() {
+        exitedAt = ProcessInfo.processInfo.systemUptime
+    }
+
+    func ended(failed: Bool, withdrawn: Bool, cancelled: Bool) {
+        let now = exitedAt ?? ProcessInfo.processInfo.systemUptime
+        exitedAt = now
+        var details = ["elapsedMS": milliseconds(received, now), "workerObserved": String(workerAt != nil)]
+        details["listenerMS"] = launchedAt.map { milliseconds($0, now) }
+        details["executionMS"] = workerAt.map { milliseconds($0, now) }
+        details["exitStatus"] = exitStatus.map(String.init)
+        details["signal"] = signal.map(String.init)
+        details["guestStatus"] = guestStatus.map(String.init)
+        let result: (String, String?)
+        if withdrawn && workerAt == nil { result = ("cancelled", "withdrawn") }
+        else if cancelled { result = ("cancelled", "cancelled") }
+        else if source == .vm && launchedAt != nil && !guestError && exitStatus == nil && signal == nil && guestStatus == nil {
+            result = ("unknown", "guestStatusMissing")
+        } else if guestError || signal != nil || (exitStatus ?? guestStatus ?? 0) != 0 || (failed && !cleanupFailed) {
+            result = ("failed", workerAt == nil ? "startupFailed" : "listenerFailed")
+        } else if workerAt == nil { result = ("unknown", "workerNotObserved") }
+        else if exitStatus == nil && guestStatus == nil { result = ("unknown", "listenerStatusMissing") }
+        else { result = ("finished", nil) }
+        record("listenerExit", result.0, reason: result.1, details: details)
+    }
+
+    func cleanedUp() {
+        let now = ProcessInfo.processInfo.systemUptime
+        var details = [String: String]()
+        details["cleanupMS"] = exitedAt.map { milliseconds($0, now) }
+        record("cleanup", cleanupFailed ? "failed" : "succeeded",
+               reason: cleanupFailed ? "cleanupFailed" : nil, details: details)
+    }
+
+    private func record(_ stage: String, _ outcome: String, reason: String? = nil, details: [String: String] = [:]) {
+        sequence += 1
+        var values = fields.merging(details) { _, new in new }
+        values["stage"] = stage
+        values["sequence"] = String(sequence)
+        let observation = AuditObservation(operation: dispatch, name: "runner." + stage, outcome: outcome, source: source,
+                                           details: values, reason: reason, repository: repository)
+        if let manager {
+            do { try installation.auditQueue.enqueue(observation, for: manager) }
+            catch {
+                settings?.auditDeliveryError = true
+                Logger(subsystem: "lynnpd.xcodehomerunner", category: "Audit").error("Could not queue a runner observation.")
+            }
+        } else if let settings {
+            settings.audit.record(observation.event(from: nil, localName: settings.management.name))
+        }
+    }
+}

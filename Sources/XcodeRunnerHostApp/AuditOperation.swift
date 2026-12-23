@@ -26,7 +26,16 @@ struct AuditTrace: Encodable {
     init(events: [AuditEvent], gaps: [String], workflow: Bool = false, dispatchID: String? = nil) {
         self.workflow = workflow || dispatchID != nil
         self.dispatchID = dispatchID
-        self.gaps = gaps
+        var missing = Set(gaps)
+        let dispatches = Dictionary(grouping: events.filter { $0.details["dispatchID"] != nil }) { $0.details["dispatchID"] }
+        for (id, group) in dispatches {
+            guard let id, group.contains(where: { $0.event == "dispatch.released" || $0.event == "dispatch.listenerExit" }),
+                  group.contains(where: { $0.event == "dispatch.dispatched" }) else { continue }
+            for stage in ["listenerExit", "cleanup"] where !group.contains(where: { $0.event == "runner." + stage }) {
+                missing.insert("missingRunnerReport/" + id + "/" + stage)
+            }
+        }
+        self.gaps = missing.sorted()
         // A runner may send an earlier step in a later batch. Order only its submission
         // events by the source sequence, leaving unrelated events in recording order.
         let indices = events.indices.filter { events[$0].category == "submission" }
@@ -47,6 +56,13 @@ struct AuditTrace: Encodable {
             }
         }
         for (index, event) in zip(indices, steps) { ordered[index] = event }
+        let observations = events.indices.filter { events[$0].category == "runner" && events[$0].details["dispatchID"] != nil }
+        for group in Dictionary(grouping: observations, by: { events[$0].details["dispatchID"] }).values {
+            let sorted = group.sorted {
+                (Int(events[$0].details["sequence"] ?? "") ?? Int.max) < (Int(events[$1].details["sequence"] ?? "") ?? Int.max)
+            }
+            for (index, source) in zip(group, sorted) { ordered[index] = events[source] }
+        }
         self.events = ordered
     }
 
@@ -189,7 +205,10 @@ struct AuditTrace: Encodable {
             }
             if group.contains(where: { $0.event == "dispatch.jobCompleted" || $0.outcome == "completed" }) { return "completed" }
             if let dispatch = group.compactMap({ $0.details["dispatchID"] }).first {
-                let history = decisions.filter { $0.details["dispatchID"] == dispatch }
+                let history = history.filter { $0.details["dispatchID"] == dispatch }
+                if let listener = history.last(where: { $0.event == "runner.listenerExit" }) {
+                    return listener.outcome == "failed" ? "failed" : "unknown"
+                }
                 if let exit = history.last(where: { $0.event == "dispatch.listenerExit" }) {
                     return exit.outcome == "failed" ? "failed" : "unknown"
                 }
@@ -201,6 +220,9 @@ struct AuditTrace: Encodable {
         if outcomes.contains("failure") || outcomes.contains("failed") { return "failed" }
         if outcomes.contains("unknown") { return "unknown" }
         if let outcome = outcomes.first { return outcomes.allSatisfy { $0 == outcome } ? outcome : "completed" }
+        if let exit = history.last(where: { $0.event == "runner.listenerExit" }) {
+            return ["failed", "cancelled"].contains(exit.outcome) ? exit.outcome : "unknown"
+        }
         return deliveryOutcome(decisions)
     }
 
